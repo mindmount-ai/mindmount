@@ -4,9 +4,14 @@ use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use agent_fs_server::config::Config;
 use clap::{Parser, Subcommand};
 
+mod commands;
+mod lifecycle;
+
 #[derive(Parser)]
 #[command(name = "agent-fs", about = "Multi-tenant file service for agents")]
 struct Cli {
+    #[command(flatten)]
+    connection: commands::Connection,
     #[command(subcommand)]
     command: Command,
 }
@@ -22,7 +27,14 @@ enum Command {
     Migrate {
         #[arg(long, env = "AGENT_FS_MIGRATE_DATABASE_URL")]
         database_url: String,
+        /// Also install the abort-incomplete-multipart-uploads lifecycle rule (needs --config).
+        #[arg(long, requires = "config")]
+        s3_lifecycle: bool,
+        #[arg(long, env = "AGENT_FS_CONFIG")]
+        config: Option<PathBuf>,
     },
+    #[command(flatten)]
+    File(commands::FileCommand),
     /// Development key pairs.
     Keys {
         #[command(subcommand)]
@@ -74,14 +86,28 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    match cli.command {
         Command::Serve { config } => {
             agent_fs_server::app::serve(Config::load(config.as_deref())?).await
         }
-        Command::Migrate { database_url } => {
+        Command::File(command) => commands::run(&cli.connection, command).await,
+        Command::Migrate {
+            database_url,
+            s3_lifecycle,
+            config,
+        } => {
             let pool = sqlx::PgPool::connect(&database_url).await?;
             agent_fs_server::db::MIGRATOR.run(&pool).await?;
             println!("migrations applied");
+            if s3_lifecycle {
+                let config = Config::load(config.as_deref())?;
+                lifecycle::ensure_abort_incomplete_rule(&config.blobs).await?;
+                println!(
+                    "lifecycle rule installed on s3://{}/{}/",
+                    config.blobs.bucket, config.blobs.prefix
+                );
+            }
             Ok(())
         }
         Command::Keys {
@@ -121,5 +147,15 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", mint_token(&std::fs::read_to_string(key)?, &request)?);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        super::Cli::command().debug_assert();
     }
 }
