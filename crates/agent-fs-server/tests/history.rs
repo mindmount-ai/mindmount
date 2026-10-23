@@ -929,6 +929,91 @@ async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
     }
     assert_eq!(answers[0], answers[1]);
     assert_eq!(answers[0].0, 400);
+
+    // The snapshot taken inside the token's paths stays reachable by node id after the
+    // file moved outside them.
+    let by_node = app
+        .bearer(&fenced, Method::GET, "/v1/versions")
+        .query(&[("node_id", moved.node_id.to_string())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_node.status(), 200);
+    let by_node: VersionsResponse = by_node.json().await.unwrap();
+    assert_eq!(
+        by_node
+            .versions
+            .iter()
+            .map(|v| v.change_id)
+            .collect::<Vec<_>>(),
+        vec![moved.versions[0].change_id]
+    );
+}
+
+async fn versions_status_by_node(actor: Actor<'_>, node_id: uuid::Uuid) -> u16 {
+    versions(actor, &[("node_id", node_id.to_string())])
+        .await
+        .status()
+        .as_u16()
+}
+
+async fn node_id_of(app: &TestApp, path: &str, body: &str) -> uuid::Uuid {
+    let created: EntryMeta = app.root().put_text(path, body).await.json().await.unwrap();
+    created.node_id.unwrap()
+}
+
+/// `versions?node_id=` must not let a reader enumerate node ids: a live file they cannot
+/// read and a deleted file whose recorded carrier they cannot read both answer 404, as an
+/// unknown id does. (Snapshots a deleted file got while the caller could read it stay
+/// visible: history follows the recorded carrier.)
+#[tokio::test]
+async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
+    let app = TestApp::spawn().await;
+    kept_anchor(&app).await;
+    // Snapshotted while readable, then moved under a carrier the reader cannot read.
+    let moved_in = node_id_of(&app, "/kept/open.md", "open").await;
+    restrict(&app, "/kept/vault", "bob").await;
+    move_as_root(&app, "/kept/open.md", "/kept/vault/open.md").await;
+    let live = node_id_of(&app, "/kept/vault/live.md", "live").await;
+    let deleted = node_id_of(&app, "/kept/vault/deleted.md", "deleted").await;
+    assert_eq!(
+        app.root()
+            .delete_file("/kept/vault/deleted.md")
+            .await
+            .status(),
+        204
+    );
+
+    for node in [moved_in, live, deleted, uuid::Uuid::new_v4()] {
+        assert_eq!(versions_status_by_node(app.user("alice"), node).await, 404);
+    }
+    assert_eq!(versions_status_by_node(app.user("bob"), live).await, 200);
+    assert_eq!(versions_status_by_node(app.user("bob"), deleted).await, 200);
+}
+
+/// A snapshot whose recorded carrier no longer exists is visible to `fs:admin` only.
+#[tokio::test]
+async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
+    let app = TestApp::spawn().await;
+    kept_anchor(&app).await;
+    restrict(&app, "/kept/team", "alice").await;
+    let node = node_id_of(&app, "/kept/team/x.md", "x").await;
+    assert_eq!(
+        app.root().delete_file("/kept/team/x.md").await.status(),
+        204
+    );
+    assert_eq!(versions_status_by_node(app.user("alice"), node).await, 200);
+
+    let removed = app
+        .root()
+        .request(Method::DELETE, "/v1/acl")
+        .query(&[("path", "/kept/team")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 204);
+    assert_eq!(versions_status_by_node(app.user("alice"), node).await, 404);
+    assert_eq!(versions_status_by_node(app.root(), node).await, 200);
 }
 
 #[tokio::test]
