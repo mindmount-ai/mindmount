@@ -11,6 +11,13 @@ pub struct TenantSettings {
     pub snapshot_keep_last: Option<u32>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PutAnchorRequest {
+    pub path: FsPath,
+    /// `Some(true|false)` sets the subtree policy; `None` inherits.
+    pub snapshots: Option<bool>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrincipalType {

@@ -502,3 +502,12 @@ pub async fn assert_carrier_invariant(app: &TestApp) {
         assert_eq!(*carrier, expected, "{path} points at the wrong carrier");
     }
 }
+
+/// A dir anchor under the root that inherits the root's carrier, so that links can target it.
+pub async fn add_anchor(app: &TestApp, path: &str) {
+    app.owner_sql(&format!(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT $1, '{path}', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'"
+    ))
+    .await;
+}

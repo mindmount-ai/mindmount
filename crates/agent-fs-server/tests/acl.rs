@@ -4,19 +4,10 @@ use agent_fs_proto::api::{
     AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest,
 };
 use agent_fs_proto::path::FsPath;
-use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
+use common::{Actor, JwtIssuer, TestApp, add_anchor, assert_carrier_invariant, count};
 use reqwest::Method;
 
 const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
-
-/// A dir anchor under the root that inherits the root's carrier, so that links can target it.
-async fn add_anchor(app: &TestApp, path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '{path}', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'"
-    ))
-    .await;
-}
 
 fn user(id: &str, write: bool) -> AclEntry {
     AclEntry {

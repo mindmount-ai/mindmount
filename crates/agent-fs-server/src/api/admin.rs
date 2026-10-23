@@ -1,4 +1,7 @@
-use agent_fs_proto::api::{AclResponse, ReadableIdsResponse, SetAclRequest, TenantSettings};
+use agent_fs_proto::api::{
+    AclResponse, PutAnchorRequest, ReadableIdsResponse, SetAclRequest, TenantSettings,
+};
+use agent_fs_proto::types::EntryMeta;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -9,6 +12,7 @@ use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{check_requested_path, readable_carrier_ids};
 use crate::store::acl::{get_acl, readable_carriers_within_paths, remove_acl, set_acl};
+use crate::store::anchors::{delete_anchor, put_anchor};
 use crate::tenancy::load_stored_settings;
 
 const MIN_KEEP_LAST: u32 = 1;
@@ -85,6 +89,44 @@ pub async fn delete_acl(
     let tenant = state.tenant_id(&caller).await?;
     let request = request_context(&state, &caller, &headers)?;
     remove_acl(&state, tenant, &caller, &request, &path).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn put_anchor_handler(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Json(body): Json<PutAnchorRequest>,
+) -> AppResult<Json<EntryMeta>> {
+    caller.require_admin()?;
+    check_requested_path(&caller, &body.path)?;
+    let tenant = state.tenant_id(&caller).await?;
+    let request = request_context(&state, &caller, &headers)?;
+    Ok(Json(
+        put_anchor(
+            &state,
+            tenant,
+            &caller,
+            &request,
+            &body.path,
+            body.snapshots,
+        )
+        .await?,
+    ))
+}
+
+pub async fn delete_anchor_handler(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Query(query): Query<PathQuery>,
+) -> AppResult<StatusCode> {
+    caller.require_admin()?;
+    let path = parse_query_path(&query.path)?;
+    check_requested_path(&caller, &path)?;
+    let tenant = state.tenant_id(&caller).await?;
+    let request = request_context(&state, &caller, &headers)?;
+    delete_anchor(&state, tenant, &caller, &request, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
