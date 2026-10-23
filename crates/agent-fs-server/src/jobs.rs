@@ -1,6 +1,7 @@
 //! Background maintenance: snapshot retention and the two blob sweeps (spec "Blob lifecycle",
 //! "Background jobs"). Only the instance holding the leader lock runs them.
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -10,7 +11,7 @@ use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::blobs::BlobKey;
+use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::db::Db;
 use crate::error::AppResult;
 
@@ -140,7 +141,7 @@ pub async fn sweep_orphan_objects(
     tenant: Uuid,
     grace: Duration,
 ) -> AppResult<usize> {
-    let prefix = format!("{}/tenants/{tenant}/blobs", state.config.blobs.prefix);
+    let prefix = tenant_blob_prefix(&state.config.blobs.prefix, tenant);
     let older_than = SystemTime::now()
         .checked_sub(grace)
         .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -157,10 +158,12 @@ pub async fn sweep_orphan_objects(
         .fetch_all(&mut *tx)
         .await?;
         tx.rollback().await?;
-        for key in chunk
-            .iter()
-            .filter(|key| !known.iter().any(|k| k == key.as_str()))
-        {
+        // Both sides in canonical form: a listing names keys the way object storage does.
+        let known: HashSet<String> = known
+            .into_iter()
+            .map(|key| BlobKey::from_stored(key).canonical())
+            .collect();
+        for key in chunk.iter().filter(|key| !known.contains(&key.canonical())) {
             state.blobs.delete(key).await?;
             deleted += 1;
         }

@@ -273,8 +273,33 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.blobs.validate()?;
         self.limits.validate()?;
         self.jobs.validate()
+    }
+}
+
+impl BlobConfig {
+    /// Object keys are `{prefix}/tenants/…`. The orphan sweep matches listed keys against
+    /// stored ones, so the prefix must already be in object storage's canonical form: no
+    /// empty segments (leading, trailing or doubled `/`), no `.` or `..`, and nothing the
+    /// store would percent-encode.
+    pub fn validate(&self) -> Result<(), String> {
+        let canonical = self.prefix.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        });
+        if canonical {
+            return Ok(());
+        }
+        Err(format!(
+            "blobs.prefix {:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]",
+            self.prefix
+        ))
     }
 }
 
@@ -358,6 +383,42 @@ mod tests {
             });
         }
         assert!(Limits::default().validate().is_ok());
+    }
+
+    #[test]
+    fn non_canonical_blob_prefixes_are_rejected() {
+        for prefix in [
+            "",
+            "/x",
+            "agent-fs/",
+            "a//b",
+            ".",
+            "a/../b",
+            "a b",
+            "a%2F",
+            "ä",
+        ] {
+            Jail::expect_with(|jail| {
+                jail.create_file("agent-fs.toml", MINIMAL)?;
+                jail.set_env("AGENT_FS_BLOBS__PREFIX", prefix);
+                let error = Config::load(Some(Path::new("agent-fs.toml")))
+                    .expect_err("a non-canonical prefix is rejected");
+                assert!(
+                    error.to_string().contains("blobs.prefix"),
+                    "{prefix:?}: {error}"
+                );
+                Ok(())
+            });
+        }
+        for prefix in ["agent-fs", "a/b.c/d_e-1"] {
+            Jail::expect_with(|jail| {
+                jail.create_file("agent-fs.toml", MINIMAL)?;
+                jail.set_env("AGENT_FS_BLOBS__PREFIX", prefix);
+                let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+                assert_eq!(config.blobs.prefix, prefix);
+                Ok(())
+            });
+        }
     }
 
     #[test]

@@ -15,13 +15,17 @@ pub use s3::S3BlobStore;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlobKey(String);
 
+/// Where a tenant's blob objects live (no trailing slash): the orphan sweep lists it.
+pub fn tenant_blob_prefix(prefix: &str, tenant: Uuid) -> String {
+    format!("{prefix}/tenants/{tenant}/blobs")
+}
+
 impl BlobKey {
-    /// A fresh random key. Content is addressed by the `blobs` table, not by the key.
+    /// A fresh random key, in object storage's canonical form, so the key a listing returns
+    /// is the key stored. Content is addressed by the `blobs` table, not by the key.
     pub fn for_new_blob(prefix: &str, tenant: Uuid) -> Self {
-        Self(format!(
-            "{prefix}/tenants/{tenant}/blobs/{}",
-            Uuid::new_v4()
-        ))
+        let raw = format!("{}/{}", tenant_blob_prefix(prefix, tenant), Uuid::new_v4());
+        Self(object_store::path::Path::from(raw).to_string())
     }
 
     pub fn from_stored(key: String) -> Self {
@@ -30,6 +34,12 @@ impl BlobKey {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The key as object storage names it: empty segments dropped, reserved characters
+    /// percent-encoded. Listings return this form.
+    pub fn canonical(&self) -> String {
+        object_store::path::Path::from(self.0.as_str()).to_string()
     }
 }
 
@@ -105,6 +115,27 @@ mod tests {
     use agent_fs_proto::error::ErrorCode;
 
     use super::*;
+
+    #[test]
+    fn stored_and_listed_keys_agree_for_every_valid_prefix() {
+        let tenant = Uuid::new_v4();
+        for prefix in ["agent-fs", "a/b.c/d_e-1"] {
+            let key = BlobKey::for_new_blob(prefix, tenant);
+            assert_eq!(key.canonical(), key.as_str(), "{prefix}");
+            let listed_prefix =
+                object_store::path::Path::from(tenant_blob_prefix(prefix, tenant)).to_string();
+            assert!(
+                key.as_str().starts_with(&format!("{listed_prefix}/")),
+                "{prefix}: {key:?} is not under {listed_prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_key_is_compared_in_canonical_form() {
+        let raw = BlobKey::from_stored("agent-fs//tenants/t/blobs/k".to_owned());
+        assert_eq!(raw.canonical(), "agent-fs/tenants/t/blobs/k");
+    }
 
     #[test]
     fn storage_errors_do_not_reach_the_client() {
