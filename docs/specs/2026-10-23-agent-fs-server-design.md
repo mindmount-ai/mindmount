@@ -296,7 +296,7 @@ One row per affected node, for every change, in every folder.
 ```sql
 CREATE TABLE changes (
     tenant_id      UUID NOT NULL,
-    id             BIGINT GENERATED ALWAYS AS IDENTITY,
+    id             BIGINT NOT NULL DEFAULT nextval('changes_id_seq'),  -- a sequence: PG16 has no identity on partitioned tables
     operation_id   UUID NOT NULL,      -- groups rows of one request (e.g. a folder move)
     node_id        UUID NOT NULL,
     op             TEXT NOT NULL CHECK (op IN ('create','write','edit','move','delete',
