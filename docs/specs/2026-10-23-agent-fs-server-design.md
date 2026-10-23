@@ -572,8 +572,8 @@ full.
    does not change where the write lands.
 4. **Parents are implicit.** No rows are created for parent folders.
 5. **`write-batch`** does the same for all items in one transaction: one grouped resolver
-   query, locks for every item's physical path in one sorted pass, one
-   `INSERT … ON CONFLICT`, one audit insert.
+   query, locks for every item's physical path in one sorted pass, one `UPDATE` for
+   existing files and one `INSERT` for new ones, one audit insert.
    - **All or nothing.** If any item fails, nothing is written and the error names the
      failing item's index, so a sync job can drop or fix it and retry.
    - **`external_key`** upserts at the same path only. If the key already belongs to a
