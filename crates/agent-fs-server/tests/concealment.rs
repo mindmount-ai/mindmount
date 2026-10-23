@@ -225,3 +225,23 @@ async fn a_hidden_link_to_a_readable_file_neither_reads_nor_deletes_it() {
     }
     assert_eq!(alice.get_file("/shared/f.md").await.status(), 200);
 }
+
+/// A file alice cannot read obstructs `/vault/s.md/x`. The resolver reports
+/// `not_a_directory` with an obstruction; the concealment middleware turns it into the
+/// answer for a missing path, while bob, who can read the file, gets the structural error.
+#[tokio::test]
+async fn a_hidden_file_in_the_way_answers_not_found() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/vault/s.md", "x").await;
+    app.make_carrier("/vault", &[("user", "bob", true, true)])
+        .await;
+
+    for route in [Route::Get, Route::Delete, Route::Stat] {
+        let hidden = status_as(&app.user("alice"), route, "/vault/s.md/x").await;
+        assert_eq!(hidden.status(), 404, "{route:?}");
+        let visible = status_as(&app.user("bob"), route, "/vault/s.md/x").await;
+        assert_eq!(visible.status(), 409, "{route:?}");
+        let body: serde_json::Value = visible.json().await.unwrap();
+        assert_eq!(body["code"], "not_a_directory", "{route:?}");
+    }
+}

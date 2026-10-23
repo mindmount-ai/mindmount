@@ -83,10 +83,16 @@ enum TokenCommand {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    let tracer_provider = agent_fs_server::telemetry::init_tracing()?;
     let cli = Cli::parse();
+    let result = run(cli).await;
+    if let Some(provider) = tracer_provider {
+        provider.shutdown()?;
+    }
+    result
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Serve { config } => {
             agent_fs_server::app::serve(Config::load(config.as_deref())?).await

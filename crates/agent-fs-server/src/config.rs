@@ -1,3 +1,4 @@
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -7,8 +8,10 @@ use serde::Deserialize;
 
 const ENV_PREFIX: &str = "AGENT_FS_";
 const AUTH_MODE_ENV: &str = "AGENT_FS_AUTH_MODE";
+const REDACTED: &str = "<redacted>";
 
-#[derive(Debug, Clone, Deserialize)]
+/// `Debug` redacts `database_url`, which carries the database password.
+#[derive(Clone, Deserialize)]
 pub struct Config {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
@@ -20,6 +23,20 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub jobs: JobsConfig,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("listen_addr", &self.listen_addr)
+            .field("database_url", &REDACTED)
+            .field("auth", &self.auth)
+            .field("blobs", &self.blobs)
+            .field("limits", &self.limits)
+            .field("jobs", &self.jobs)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -360,6 +377,25 @@ mod tests {
             jail.set_env("AGENT_FS_BLOBS__BUCKET", "b");
             let config = Config::load(None)?;
             assert_eq!(config.database_url, "postgres://x/y");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn debug_output_never_shows_the_database_url() {
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            jail.set_env(
+                "AGENT_FS_DATABASE_URL",
+                "postgres://app:s3cret-password@db.internal/agent_fs?password=s3cret-query",
+            );
+            let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+            for rendered in [format!("{config:?}"), format!("{config:#?}")] {
+                assert!(!rendered.contains("s3cret"), "{rendered}");
+                assert!(!rendered.contains("db.internal"), "{rendered}");
+                assert!(rendered.contains("database_url"), "{rendered}");
+                assert!(rendered.contains("listen_addr"), "{rendered}");
+            }
             Ok(())
         });
     }

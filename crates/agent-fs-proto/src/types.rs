@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::path::FsPath;
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
@@ -14,6 +15,7 @@ pub enum NodeKind {
 }
 
 /// Metadata for one entry: returned by `stat`, `list`, and every write.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EntryMeta {
     pub path: FsPath,
@@ -65,6 +67,7 @@ impl EntryMeta {
     }
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListResponse {
     pub entries: Vec<EntryMeta>,

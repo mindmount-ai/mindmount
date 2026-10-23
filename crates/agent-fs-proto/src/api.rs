@@ -9,6 +9,7 @@ use crate::types::{EntryMeta, NodeKind};
 /// Stored per-tenant overrides; `None` means "use the server default". A `PUT` replaces
 /// every setting, so an unknown (misspelled) field is rejected rather than silently
 /// resetting the one it meant.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantSettings {
@@ -17,6 +18,7 @@ pub struct TenantSettings {
     pub snapshot_keep_last: Option<u32>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PutAnchorRequest {
     pub path: FsPath,
@@ -24,6 +26,7 @@ pub struct PutAnchorRequest {
     pub snapshots: Option<bool>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateLinkRequest {
     pub path: FsPath,
@@ -33,6 +36,7 @@ pub struct CreateLinkRequest {
     pub traverse: bool,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrincipalType {
@@ -60,6 +64,7 @@ impl PrincipalType {
     }
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AclEntry {
     pub principal_type: PrincipalType,
@@ -68,12 +73,14 @@ pub struct AclEntry {
     pub can_write: bool,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetAclRequest {
     pub path: FsPath,
     pub entries: Vec<AclEntry>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AclResponse {
     pub path: FsPath,
@@ -84,6 +91,7 @@ pub struct AclResponse {
     pub entries: Vec<AclEntry>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadableIdsResponse {
     /// True only for admin/root callers without a `paths` restriction: no filter applies.
@@ -95,6 +103,7 @@ pub struct ReadableIdsResponse {
     pub paths: Option<Vec<FsPath>>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetMetadataRequest {
     pub path: FsPath,
@@ -102,6 +111,7 @@ pub struct SetMetadataRequest {
     pub if_version: Option<i64>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditRequest {
     pub path: FsPath,
@@ -112,6 +122,7 @@ pub struct EditRequest {
     pub if_version: Option<i64>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoveRequest {
     pub from: FsPath,
@@ -120,6 +131,7 @@ pub struct MoveRequest {
     pub overwrite: bool,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoveResponse {
     pub from: FsPath,
@@ -128,11 +140,13 @@ pub struct MoveResponse {
     pub moved: u64,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteFolderRequest {
     pub path: FsPath,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteFolderResponse {
     /// Files deleted (anchors and links are not counted).
@@ -140,6 +154,7 @@ pub struct DeleteFolderResponse {
 }
 
 /// One file of a `write-batch`: inline UTF-8 text, written like a `PUT`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteBatchItem {
     pub path: FsPath,
@@ -150,11 +165,13 @@ pub struct WriteBatchItem {
     pub if_version: Option<i64>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteBatchRequest {
     pub items: Vec<WriteBatchItem>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteBatchResponse {
     /// One entry per item, in request order, shown at the requested path.
@@ -162,6 +179,7 @@ pub struct WriteBatchResponse {
 }
 
 /// Exactly one of `paths` and `prefix`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatchRequest {
     pub paths: Option<Vec<FsPath>>,
@@ -171,6 +189,7 @@ pub struct ReadBatchRequest {
 }
 
 /// One file's `meta` and, for inline text, its `content`; or the `error` for that path alone.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatchItem {
     pub path: FsPath,
@@ -180,12 +199,14 @@ pub struct ReadBatchItem {
 }
 
 /// The last line: `complete` is false when the byte budget or the entry cap cut the output.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatchSummary {
     pub complete: bool,
 }
 
 /// One NDJSON line of a `read-batch` response.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ReadBatchLine {
@@ -193,12 +214,14 @@ pub enum ReadBatchLine {
     Summary(ReadBatchSummary),
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupRequest {
     pub node_ids: Option<Vec<Uuid>>,
     pub external_keys: Option<Vec<String>>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupResponse {
     /// Entries at their physical paths.
@@ -206,6 +229,7 @@ pub struct LookupResponse {
 }
 
 /// Why a search stopped before covering everything it was asked to.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TruncatedReason {
@@ -215,6 +239,7 @@ pub enum TruncatedReason {
     Limit,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobRequest {
     pub path: FsPath,
@@ -222,6 +247,7 @@ pub struct GlobRequest {
     pub limit: Option<usize>,
 }
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobResponse {
     pub paths: Vec<FsPath>,
@@ -230,6 +256,7 @@ pub struct GlobResponse {
 }
 
 /// What `grep` reports for each matching file: its lines, its path, or its path and count.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrepOutput {
@@ -240,6 +267,7 @@ pub enum GrepOutput {
 }
 
 /// One entry of a `tree` walk, at the path it was reached by (virtual through a link).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeEntry {
     pub path: FsPath,
@@ -252,6 +280,7 @@ pub struct TreeEntry {
 }
 
 /// A breadth-first walk, each folder's children in name order.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TreeResponse {
     pub entries: Vec<TreeEntry>,
@@ -263,6 +292,7 @@ pub struct TreeResponse {
 
 /// Searches the inline files under `path`. Results come in search-scope order (the root
 /// folder, then each followed link), and in path order within a scope.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepRequest {
     pub path: FsPath,
@@ -284,6 +314,7 @@ pub struct GrepRequest {
 /// One NDJSON line of a `grep` response. Results come in search-scope order (the root
 /// folder, then each followed link), and in path order within a scope; the last line is
 /// always `Summary`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GrepLine {
@@ -310,6 +341,7 @@ pub enum GrepLine {
 /// One audit row of `GET /v1/changes`, at the physical path where the data lived. A side
 /// the caller may not see (unreadable, or outside the token's `paths`) is `null`, with
 /// `redacted` set.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeEntry {
     pub id: i64,
@@ -330,6 +362,7 @@ pub struct ChangeEntry {
 /// Newest first. `next_cursor` is passed back as `cursor` for the next page. A page may be
 /// empty while `next_cursor` is set (its rows were all hidden): keep paging while a cursor is
 /// returned.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangesResponse {
     pub changes: Vec<ChangeEntry>,
@@ -337,6 +370,7 @@ pub struct ChangesResponse {
 }
 
 /// One snapshot of a file, from `GET /v1/versions`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionEntry {
     pub change_id: i64,
@@ -348,6 +382,7 @@ pub struct VersionEntry {
 }
 
 /// A file's snapshots, newest first. Read one with `GET /v1/files/{path}?at_change={change_id}`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionsResponse {
     pub node_id: Uuid,
@@ -357,6 +392,7 @@ pub struct VersionsResponse {
 /// `POST /v1/restore`: writes snapshot `change_id` to `path`, which defaults to the file's
 /// current path and is required once the file is deleted. With `if_version`, the destination
 /// must exist at exactly that version.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreRequest {
     pub change_id: i64,

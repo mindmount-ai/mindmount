@@ -19,6 +19,12 @@ pub struct TreeQuery {
     pub limit: Option<usize>,
 }
 
+#[utoipa::path(
+    post, path = "/v1/glob",
+    request_body = agent_fs_proto::api::GlobRequest,
+    responses((status = 200, body = agent_fs_proto::api::GlobResponse), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "search"
+)]
 pub async fn glob_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -29,6 +35,12 @@ pub async fn glob_handler(
 }
 
 /// Matching lines (or files) as NDJSON, ending with the summary line.
+#[utoipa::path(
+    post, path = "/v1/grep",
+    request_body = agent_fs_proto::api::GrepRequest,
+    responses((status = 200, description = "One JSON line per result, then a summary line", body = agent_fs_proto::api::GrepLine, content_type = "application/x-ndjson"), (status = 400, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "search"
+)]
 pub async fn grep_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -38,6 +50,12 @@ pub async fn grep_handler(
     ndjson(&grep(&state, tenant, &caller, &body).await?)
 }
 
+#[utoipa::path(
+    get, path = "/v1/tree",
+    params(("path" = String, Query, description = "Absolute path"), ("depth" = Option<u32>, Query), ("per_dir" = Option<usize>, Query), ("limit" = Option<usize>, Query)),
+    responses((status = 200, body = agent_fs_proto::api::TreeResponse), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "search"
+)]
 pub async fn tree_handler(
     State(state): State<AppState>,
     caller: Caller,

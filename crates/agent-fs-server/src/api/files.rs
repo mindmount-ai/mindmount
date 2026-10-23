@@ -62,6 +62,13 @@ async fn preflight_write(
     Ok(())
 }
 
+#[utoipa::path(
+    put, path = "/v1/files/{path}",
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant")),
+    request_body(content = Vec<u8>, description = "File content", content_type = "application/octet-stream"),
+    responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), (status = 409, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError), (status = 413, body = agent_fs_proto::error::ApiError)),
+    tag = "files"
+)]
 pub async fn put_file(
     State(state): State<AppState>,
     caller: Caller,
@@ -353,6 +360,12 @@ fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
     }
 }
 
+#[utoipa::path(
+    get, path = "/v1/files/{path}",
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file")),
+    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "files"
+)]
 pub async fn get_file(
     State(state): State<AppState>,
     caller: Caller,
@@ -398,6 +411,12 @@ pub async fn get_file(
     Ok(response)
 }
 
+#[utoipa::path(
+    head, path = "/v1/files/{path}",
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file")),
+    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "files"
+)]
 pub async fn head_file(
     State(state): State<AppState>,
     caller: Caller,
@@ -421,6 +440,12 @@ pub async fn head_file(
     Ok(response)
 }
 
+#[utoipa::path(
+    delete, path = "/v1/files/{path}",
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    responses((status = 204, description = "Deleted"), (status = 404, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError)),
+    tag = "files"
+)]
 pub async fn delete_file_handler(
     State(state): State<AppState>,
     caller: Caller,

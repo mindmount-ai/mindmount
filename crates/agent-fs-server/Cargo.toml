@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto" }
+agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto", features = ["openapi"] }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 axum = "0.8.9"
@@ -20,8 +20,13 @@ globset = "0.4.20"
 hex = "0.4.3"
 http = "1.5.0"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
+metrics = "0.24.6"
+metrics-exporter-prometheus = "0.18.3"
 mime_guess = "2.0.5"
 object_store = { version = "0.14.2", features = ["aws"] }
+opentelemetry = "0.33.1"
+opentelemetry-otlp = "0.33.1"
+opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
 rand = "0.10.3"
 regex = "1.13.1"
 regex-syntax = "0.8.11"
@@ -34,6 +39,9 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
+tracing-opentelemetry = "0.34.0"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+utoipa = { version = "6.0.0", features = ["axum_extras", "chrono", "uuid"] }
 uuid = { version = "1.28.0", features = ["serde", "v4"] }
 
 [dev-dependencies]

@@ -24,8 +24,9 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> AppResult<Option<&'a str>> 
         .transpose()
 }
 
+#[async_trait::async_trait]
 impl Authenticate for OpenAuthenticator {
-    fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
         let tenant = header(headers, TENANT_HEADER)?
             .unwrap_or(DEFAULT_TENANT)
             .to_owned();
@@ -74,22 +75,25 @@ mod tests {
     use super::*;
     use crate::auth::Authenticate;
 
-    #[test]
-    fn no_headers_is_root_in_the_default_tenant() {
-        let caller = OpenAuthenticator.authenticate(&HeaderMap::new()).unwrap();
+    #[tokio::test]
+    async fn no_headers_is_root_in_the_default_tenant() {
+        let caller = OpenAuthenticator
+            .authenticate(&HeaderMap::new())
+            .await
+            .unwrap();
         assert!(caller.root);
         assert_eq!(caller.tenant, DEFAULT_TENANT);
         assert!(caller.bypasses_acl());
     }
 
-    #[test]
-    fn identity_headers_behave_like_claims() {
+    #[tokio::test]
+    async fn identity_headers_behave_like_claims() {
         let mut headers = HeaderMap::new();
         headers.insert(TENANT_HEADER, HeaderValue::from_static("acme"));
         headers.insert(PRINCIPAL_HEADER, HeaderValue::from_static("alice"));
         headers.insert(GROUPS_HEADER, HeaderValue::from_static("team_a, team_b"));
         headers.insert(SCOPE_HEADER, HeaderValue::from_static("fs:read"));
-        let caller = OpenAuthenticator.authenticate(&headers).unwrap();
+        let caller = OpenAuthenticator.authenticate(&headers).await.unwrap();
         assert!(!caller.root);
         assert_eq!(caller.principal, "alice");
         assert_eq!(
@@ -100,28 +104,28 @@ mod tests {
         assert!(caller.require_write().is_err());
     }
 
-    #[test]
-    fn principal_without_scope_header_gets_read_and_write() {
+    #[tokio::test]
+    async fn principal_without_scope_header_gets_read_and_write() {
         let mut headers = HeaderMap::new();
         headers.insert(PRINCIPAL_HEADER, HeaderValue::from_static("bob"));
-        let caller = OpenAuthenticator.authenticate(&headers).unwrap();
+        let caller = OpenAuthenticator.authenticate(&headers).await.unwrap();
         assert!(caller.scopes.read && caller.scopes.write && !caller.scopes.admin);
     }
 
-    #[test]
-    fn groups_or_scope_without_a_principal_are_rejected() {
+    #[tokio::test]
+    async fn groups_or_scope_without_a_principal_are_rejected() {
         for name in [GROUPS_HEADER, SCOPE_HEADER] {
             let mut headers = HeaderMap::new();
             headers.insert(name, HeaderValue::from_static("fs:admin"));
             assert!(
-                OpenAuthenticator.authenticate(&headers).is_err(),
+                OpenAuthenticator.authenticate(&headers).await.is_err(),
                 "{name} without principal"
             );
         }
     }
 
-    #[test]
-    fn oversized_or_blank_tenant_is_rejected() {
+    #[tokio::test]
+    async fn oversized_or_blank_tenant_is_rejected() {
         for tenant in [
             "",
             "   ",
@@ -131,7 +135,7 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(TENANT_HEADER, HeaderValue::from_str(tenant).unwrap());
-            assert!(OpenAuthenticator.authenticate(&headers).is_err());
+            assert!(OpenAuthenticator.authenticate(&headers).await.is_err());
         }
     }
 }

@@ -25,8 +25,10 @@ const SEGMENT_ESCAPES: &AsciiSet = &CONTROLS
     .add(b'^')
     .add(b'|');
 
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
+#[cfg_attr(feature = "openapi", schema(value_type = String))]
 pub struct FsPath(String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

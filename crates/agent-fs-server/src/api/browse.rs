@@ -33,6 +33,12 @@ pub struct ListQuery {
 
 /// Reports the node at `path`. A link in the final segment is reported itself (lstat), and
 /// only when the caller can see its target; links before it are followed.
+#[utoipa::path(
+    get, path = "/v1/stat",
+    params(("path" = String, Query, description = "Absolute path")),
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "browse"
+)]
 pub async fn stat(
     State(state): State<AppState>,
     caller: Caller,
@@ -67,6 +73,12 @@ pub async fn stat(
     Ok(Json(entry))
 }
 
+#[utoipa::path(
+    get, path = "/v1/list",
+    params(("path" = String, Query, description = "Absolute path"), ("cursor" = Option<String>, Query), ("limit" = Option<usize>, Query)),
+    responses((status = 200, body = agent_fs_proto::types::ListResponse), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "browse"
+)]
 pub async fn list(
     State(state): State<AppState>,
     caller: Caller,

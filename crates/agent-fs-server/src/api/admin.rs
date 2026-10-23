@@ -20,6 +20,11 @@ use crate::tenancy::load_stored_settings;
 
 const MIN_KEEP_LAST: u32 = 1;
 
+#[utoipa::path(
+    get, path = "/v1/tenant/settings",
+    responses((status = 200, body = agent_fs_proto::api::TenantSettings), (status = 403, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn get_settings(
     State(state): State<AppState>,
     caller: Caller,
@@ -29,6 +34,12 @@ pub async fn get_settings(
     Ok(Json(load_stored_settings(&state.db, tenant).await?))
 }
 
+#[utoipa::path(
+    put, path = "/v1/tenant/settings",
+    request_body = agent_fs_proto::api::TenantSettings,
+    responses((status = 200, body = agent_fs_proto::api::TenantSettings), (status = 400, body = agent_fs_proto::error::ApiError), (status = 403, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn put_settings(
     State(state): State<AppState>,
     caller: Caller,
@@ -68,6 +79,13 @@ pub async fn put_settings(
     Ok(Json(settings))
 }
 
+#[utoipa::path(
+    put, path = "/v1/acl",
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body = agent_fs_proto::api::SetAclRequest,
+    responses((status = 200, body = agent_fs_proto::api::AclResponse), (status = 403, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn put_acl(
     State(state): State<AppState>,
     caller: Caller,
@@ -83,6 +101,12 @@ pub async fn put_acl(
     ))
 }
 
+#[utoipa::path(
+    delete, path = "/v1/acl",
+    params(("path" = String, Query, description = "Absolute path"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    responses((status = 204, description = "The path inherits its ACL again"), (status = 403, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn delete_acl(
     State(state): State<AppState>,
     caller: Caller,
@@ -98,6 +122,13 @@ pub async fn delete_acl(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    put, path = "/v1/anchors",
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body = agent_fs_proto::api::PutAnchorRequest,
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 403, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn put_anchor_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -121,6 +152,12 @@ pub async fn put_anchor_handler(
     ))
 }
 
+#[utoipa::path(
+    delete, path = "/v1/anchors",
+    params(("path" = String, Query, description = "Absolute path"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    responses((status = 204, description = "Anchor removed"), (status = 403, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn delete_anchor_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -136,6 +173,13 @@ pub async fn delete_anchor_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post, path = "/v1/links",
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body = agent_fs_proto::api::CreateLinkRequest,
+    responses((status = 201, body = agent_fs_proto::types::EntryMeta), (status = 403, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn create_link_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -160,6 +204,12 @@ pub async fn create_link_handler(
     Ok((StatusCode::CREATED, Json(entry)))
 }
 
+#[utoipa::path(
+    delete, path = "/v1/links",
+    params(("path" = String, Query, description = "Absolute path"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    responses((status = 204, description = "Link removed"), (status = 403, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn delete_link_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -175,6 +225,12 @@ pub async fn delete_link_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get, path = "/v1/acl",
+    params(("path" = String, Query, description = "Absolute path")),
+    responses((status = 200, body = agent_fs_proto::api::AclResponse), (status = 403, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn read_acl(
     State(state): State<AppState>,
     caller: Caller,
@@ -188,6 +244,11 @@ pub async fn read_acl(
 }
 
 /// The carriers the caller can read, narrowed to the token's `paths` when it has them.
+#[utoipa::path(
+    get, path = "/v1/acl/readable-ids",
+    responses((status = 200, body = agent_fs_proto::api::ReadableIdsResponse), (status = 403, body = agent_fs_proto::error::ApiError)),
+    tag = "admin"
+)]
 pub async fn readable_ids(
     State(state): State<AppState>,
     caller: Caller,

@@ -10,6 +10,8 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tower_http::trace::TraceLayer;
+use tracing::Span;
 use uuid::Uuid;
 
 use crate::auth::{Authenticate, Caller, build_authenticator};
@@ -52,7 +54,7 @@ impl FromRequestParts<AppState> for Caller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        state.auth.authenticate(&parts.headers)
+        state.auth.authenticate(&parts.headers).await
     }
 }
 
@@ -60,6 +62,7 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
     let db = Db::connect(&config.database_url, DB_MAX_CONNECTIONS).await?;
     let auth = build_authenticator(&config.auth).await?;
     let blobs = build_blob_store(&config.blobs, &config.limits)?;
+    crate::telemetry::metrics_handle();
     let upload_slots = Arc::new(Semaphore::new(config.limits.large_upload_concurrency));
     Ok(AppState {
         config: Arc::new(config),
@@ -80,13 +83,24 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
 }
 
 /// Reuses an incoming `x-request-id` or makes one; error bodies read it from the task-local.
-async fn request_id(request: Request, next: Next) -> Response {
-    let id = request
+/// A made id is also set on the request, so the request span (`request_span`) records it.
+async fn request_id(mut request: Request, next: Next) -> Response {
+    let incoming = request
         .headers()
         .get(REQUEST_ID_HEADER)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+        .map(str::to_owned);
+    let id = match incoming {
+        Some(id) => id,
+        None => {
+            let id = Uuid::new_v4().to_string();
+            request.headers_mut().insert(
+                HeaderName::from_static(REQUEST_ID_HEADER),
+                HeaderValue::from_str(&id).expect("a UUID is a valid header value"),
+            );
+            id
+        }
+    };
     let mut response = REQUEST_ID.scope(id.clone(), next.run(request)).await;
     if let Ok(value) = HeaderValue::from_str(&id) {
         response
@@ -121,22 +135,43 @@ async fn answer_for_caller(
     headers: &HeaderMap,
     obstruction: &Obstruction,
 ) -> AppResult<Option<AppError>> {
-    let caller = state.auth.authenticate(headers)?;
+    let caller = state.auth.authenticate(headers).await?;
     let tenant = state.tenant_id(&caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     obstruction_answer(&mut tx, tenant, &caller, obstruction).await
 }
 
+/// Runs inside `request_id`, which has set the header by then.
+fn request_span(request: &Request) -> Span {
+    let request_id = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    tracing::info_span!(
+        "request",
+        method = %request.method(),
+        uri = %request.uri(),
+        request_id,
+    )
+}
+
+/// Layers run outermost first: request id, request span, obstruction concealment, then the
+/// route (with request metrics on the `/v1` routes, labelled by route template).
 pub fn router(state: AppState) -> Router {
+    let api = crate::api::routes(&state.config.limits)
+        .route("/v1/openapi.json", get(crate::openapi::openapi_json))
+        .route_layer(middleware::from_fn(crate::telemetry::track_requests));
     Router::new()
         .route("/health", get(health))
-        .merge(crate::api::routes(&state.config.limits))
+        .route("/metrics", get(crate::telemetry::render_metrics))
+        .merge(api)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             conceal_obstructions,
         ))
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(middleware::from_fn(request_id))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
 }
 

@@ -7,5 +7,7 @@ pub mod db;
 pub mod error;
 pub mod ingest;
 pub mod jobs;
+pub mod openapi;
 pub mod store;
+pub mod telemetry;
 pub mod tenancy;

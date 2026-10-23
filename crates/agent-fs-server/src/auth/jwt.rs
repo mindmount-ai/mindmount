@@ -1,5 +1,5 @@
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use agent_fs_proto::path::FsPath;
 use anyhow::Context;
@@ -16,6 +16,9 @@ const CLOCK_SKEW_SECS: u64 = 60;
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_HS256_SECRET_BYTES: usize = 32;
 const JWKS_REFRESH: Duration = Duration::from_secs(600);
+/// A token naming an unknown key id refetches the JWKS at most this often per issuer, so
+/// forged key ids cannot make the server hammer the issuer.
+const JWKS_ON_DEMAND_INTERVAL: Duration = Duration::from_secs(30);
 const ASYMMETRIC_ALGORITHMS: [Algorithm; 3] =
     [Algorithm::EdDSA, Algorithm::ES256, Algorithm::RS256];
 
@@ -41,6 +44,8 @@ pub struct IssuerKeys {
     issuer: String,
     audience: String,
     keys: RwLock<Vec<VerifyKey>>,
+    /// Set for a JWKS issuer, whose keys can be refetched when a token names an unknown key.
+    jwks: Option<JwksSource>,
 }
 
 impl IssuerKeys {
@@ -50,6 +55,7 @@ impl IssuerKeys {
             issuer,
             audience,
             keys: RwLock::new(vec![key]),
+            jwks: None,
         })
     }
 
@@ -63,11 +69,79 @@ impl IssuerKeys {
             issuer,
             audience,
             keys: RwLock::new(vec![key]),
+            jwks: None,
         }
     }
 
     fn replace_keys(&self, keys: Vec<VerifyKey>) {
         *self.keys.write().expect("issuer keys lock") = keys;
+    }
+
+    fn knows_kid(&self, kid: &str) -> bool {
+        self.keys
+            .read()
+            .expect("issuer keys lock")
+            .iter()
+            .any(|key| key.kid.as_deref() == Some(kid))
+    }
+
+    /// Keeps the previous keys when the fetch fails or returns none usable.
+    async fn refetch(&self, client: &reqwest::Client, url: &str) -> bool {
+        match fetch_jwks(client, url).await {
+            Ok(fresh) if !fresh.is_empty() => {
+                self.replace_keys(fresh);
+                true
+            }
+            Ok(_) => {
+                tracing::warn!(%url, "JWKS returned no usable keys; keeping previous keys");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%url, %error, "JWKS refresh failed; keeping previous keys");
+                false
+            }
+        }
+    }
+
+    /// The issuer may have rotated in a key since the last fetch.
+    async fn refetch_for_unknown_kid(&self, kid: &str) -> bool {
+        let Some(source) = &self.jwks else {
+            return false;
+        };
+        if self.knows_kid(kid) || !source.on_demand.try_begin(Instant::now()) {
+            return false;
+        }
+        self.refetch(&source.client, &source.url).await
+    }
+}
+
+struct JwksSource {
+    client: reqwest::Client,
+    url: String,
+    on_demand: RefreshGate,
+}
+
+/// Lets one refresh begin per interval.
+struct RefreshGate {
+    interval: Duration,
+    last_began: Mutex<Option<Instant>>,
+}
+
+impl RefreshGate {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_began: Mutex::new(None),
+        }
+    }
+
+    fn try_begin(&self, now: Instant) -> bool {
+        let mut last_began = self.last_began.lock().expect("refresh gate lock");
+        if last_began.is_some_and(|began| now.saturating_duration_since(began) < self.interval) {
+            return false;
+        }
+        *last_began = Some(now);
+        true
     }
 }
 
@@ -190,6 +264,21 @@ impl JwtAuthenticator {
         }
         None
     }
+
+    /// When a token names a key id no issuer has, the JWKS issuers refetch their keys
+    /// (each at most once per `JWKS_ON_DEMAND_INTERVAL`) and the token is verified again.
+    async fn verify_with_refresh(&self, token: &str) -> Option<Claims> {
+        if let Some(claims) = self.verify(token) {
+            return Some(claims);
+        }
+        let header = decode_header(token).ok()?;
+        let kid = header.kid.filter(|_| self.algorithm_allowed(header.alg))?;
+        let mut refreshed = false;
+        for issuer in &self.issuers {
+            refreshed |= issuer.refetch_for_unknown_kid(&kid).await;
+        }
+        if refreshed { self.verify(token) } else { None }
+    }
 }
 
 /// Returns an `Arc` because a JWKS issuer is shared with its background refresher.
@@ -215,6 +304,11 @@ async fn load_issuer(
                     .await
                     .with_context(|| format!("fetching JWKS for issuer {}", config.issuer))?,
             ),
+            jwks: Some(JwksSource {
+                client: client.clone(),
+                url: url.clone(),
+                on_demand: RefreshGate::new(JWKS_ON_DEMAND_INTERVAL),
+            }),
         });
         spawn_jwks_refresh(client.clone(), Arc::clone(&keys), url.clone());
         return Ok(keys);
@@ -264,15 +358,7 @@ fn spawn_jwks_refresh(client: reqwest::Client, keys: Arc<IssuerKeys>, url: Strin
         interval.tick().await;
         loop {
             interval.tick().await;
-            match fetch_jwks(&client, &url).await {
-                Ok(fresh) if !fresh.is_empty() => keys.replace_keys(fresh),
-                Ok(_) => {
-                    tracing::warn!(%url, "JWKS returned no usable keys; keeping previous keys")
-                }
-                Err(error) => {
-                    tracing::warn!(%url, %error, "JWKS refresh failed; keeping previous keys")
-                }
-            }
+            keys.refetch(&client, &url).await;
         }
     });
 }
@@ -285,11 +371,13 @@ fn bearer_token(headers: &HeaderMap) -> AppResult<&str> {
         .ok_or_else(|| AppError::unauthenticated("missing bearer token"))
 }
 
+#[async_trait::async_trait]
 impl Authenticate for JwtAuthenticator {
-    fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
         let token = bearer_token(headers)?;
         let claims = self
-            .verify(token)
+            .verify_with_refresh(token)
+            .await
             .ok_or_else(|| AppError::unauthenticated("invalid or expired token"))?;
         if !is_valid_tenant_id(&claims.tenant) {
             return Err(AppError::unauthenticated(
@@ -366,12 +454,13 @@ mod tests {
         JwtAuthenticator::new(vec![Arc::new(keys)], false)
     }
 
-    #[test]
-    fn accepts_a_valid_token() {
+    #[tokio::test]
+    async fn accepts_a_valid_token() {
         let keys = generate_keypair();
         let token = mint_token(&keys.private_pem, &request(now() + 300)).unwrap();
         let caller = authenticator(&keys.public_pem, AUDIENCE)
             .authenticate(&bearer(&token))
+            .await
             .unwrap();
         assert_eq!(caller.tenant, "acme");
         assert_eq!(caller.principal, "user_1");
@@ -381,13 +470,14 @@ mod tests {
         assert!(!caller.root);
     }
 
-    #[test]
-    fn rejects_expired_wrong_audience_and_missing_tokens() {
+    #[tokio::test]
+    async fn rejects_expired_wrong_audience_and_missing_tokens() {
         let keys = generate_keypair();
         let expired = mint_token(&keys.private_pem, &request(now() - 600)).unwrap();
         assert!(
             authenticator(&keys.public_pem, AUDIENCE)
                 .authenticate(&bearer(&expired))
+                .await
                 .is_err()
         );
 
@@ -395,29 +485,32 @@ mod tests {
         assert!(
             authenticator(&keys.public_pem, "other")
                 .authenticate(&bearer(&valid))
+                .await
                 .is_err()
         );
         assert!(
             authenticator(&keys.public_pem, AUDIENCE)
                 .authenticate(&HeaderMap::new())
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn rejects_a_token_signed_by_another_key() {
+    #[tokio::test]
+    async fn rejects_a_token_signed_by_another_key() {
         let signer = generate_keypair();
         let other = generate_keypair();
         let token = mint_token(&signer.private_pem, &request(now() + 300)).unwrap();
         assert!(
             authenticator(&other.public_pem, AUDIENCE)
                 .authenticate(&bearer(&token))
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn rejects_alg_none_and_unconfigured_hs256() {
+    #[tokio::test]
+    async fn rejects_alg_none_and_unconfigured_hs256() {
         let keys = generate_keypair();
         let claims = URL_SAFE_NO_PAD.encode(
             serde_json::json!({"iss": ISSUER, "aud": AUDIENCE, "exp": now() + 300,
@@ -431,6 +524,7 @@ mod tests {
         assert!(
             authenticator(&keys.public_pem, AUDIENCE)
                 .authenticate(&bearer(&none))
+                .await
                 .is_err()
         );
 
@@ -444,6 +538,7 @@ mod tests {
         assert!(
             authenticator(&keys.public_pem, AUDIENCE)
                 .authenticate(&bearer(&hs))
+                .await
                 .is_err()
         );
     }
@@ -480,8 +575,147 @@ mod tests {
         assert!(validate_hs256_secret(&"s".repeat(MIN_HS256_SECRET_BYTES)).is_ok());
     }
 
+    /// A JWKS endpoint whose key set the test replaces, counting how often it is fetched.
+    struct JwksServer {
+        url: String,
+        keys: Arc<std::sync::Mutex<serde_json::Value>>,
+        fetches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl JwksServer {
+        async fn start(keys: serde_json::Value) -> Self {
+            let keys = Arc::new(std::sync::Mutex::new(keys));
+            let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (served_keys, counter) = (Arc::clone(&keys), Arc::clone(&fetches));
+            let app = axum::Router::new().route(
+                "/jwks",
+                axum::routing::get(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = served_keys.lock().unwrap().clone();
+                    async move { axum::Json(body) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            Self { url, keys, fetches }
+        }
+
+        fn serve(&self, keys: serde_json::Value) {
+            *self.keys.lock().unwrap() = keys;
+        }
+
+        fn fetches(&self) -> usize {
+            self.fetches.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// An Ed25519 signing key published under `kid`.
+    struct KidKey {
+        kid: &'static str,
+        signing: ed25519_dalek::SigningKey,
+    }
+
+    impl KidKey {
+        fn new(kid: &'static str) -> Self {
+            Self {
+                kid,
+                signing: ed25519_dalek::SigningKey::from_bytes(&rand::random()),
+            }
+        }
+
+        fn jwk(&self) -> serde_json::Value {
+            serde_json::json!({
+                "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": self.kid,
+                "x": URL_SAFE_NO_PAD.encode(self.signing.verifying_key().to_bytes()),
+            })
+        }
+
+        fn token(&self) -> String {
+            use ed25519_dalek::pkcs8::EncodePrivateKey;
+            let der = self.signing.to_pkcs8_der().unwrap();
+            let mut header = jsonwebtoken::Header::new(Algorithm::EdDSA);
+            header.kid = Some(self.kid.to_owned());
+            let claims = serde_json::json!({"iss": ISSUER, "aud": AUDIENCE, "exp": now() + 300,
+                                            "sub": "x", "tenant": "t", "scope": "fs:read"});
+            jsonwebtoken::encode(
+                &header,
+                &claims,
+                &jsonwebtoken::EncodingKey::from_ed_der(der.as_bytes()),
+            )
+            .unwrap()
+        }
+    }
+
+    fn key_set(keys: &[&KidKey]) -> serde_json::Value {
+        serde_json::json!({ "keys": keys.iter().map(|key| key.jwk()).collect::<Vec<_>>() })
+    }
+
     #[test]
-    fn rejects_a_blank_padded_or_oversized_tenant_claim() {
+    fn the_refresh_gate_opens_once_per_interval() {
+        let gate = RefreshGate::new(JWKS_ON_DEMAND_INTERVAL);
+        let start = Instant::now();
+        assert!(gate.try_begin(start));
+        assert!(!gate.try_begin(start));
+        assert!(!gate.try_begin(start + JWKS_ON_DEMAND_INTERVAL - Duration::from_millis(1)));
+        assert!(gate.try_begin(start + JWKS_ON_DEMAND_INTERVAL));
+        assert!(!gate.try_begin(start + JWKS_ON_DEMAND_INTERVAL));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kid_refetches_the_jwks_at_most_once_per_interval() {
+        let (first, rotated, later) = (KidKey::new("a"), KidKey::new("b"), KidKey::new("c"));
+        let server = JwksServer::start(key_set(&[&first])).await;
+        let config = AuthConfig {
+            mode: AuthMode::Jwt,
+            issuers: vec![IssuerConfig {
+                issuer: ISSUER.into(),
+                audience: AUDIENCE.into(),
+                jwks_url: Some(server.url.clone()),
+                public_key_file: None,
+                hs256_secret_env: None,
+            }],
+            allow_hs256: false,
+        };
+        let authenticator = JwtAuthenticator::from_config(&config).await.unwrap();
+        assert_eq!(server.fetches(), 1, "the startup fetch");
+        assert!(
+            authenticator
+                .authenticate(&bearer(&first.token()))
+                .await
+                .is_ok()
+        );
+        assert_eq!(server.fetches(), 1, "a known kid needs no fetch");
+
+        server.serve(key_set(&[&first, &rotated]));
+        assert!(
+            authenticator
+                .authenticate(&bearer(&rotated.token()))
+                .await
+                .is_ok(),
+            "a rotated-in key is fetched on demand"
+        );
+        assert_eq!(server.fetches(), 2);
+
+        server.serve(key_set(&[&first, &rotated, &later]));
+        assert!(
+            authenticator
+                .authenticate(&bearer(&later.token()))
+                .await
+                .is_err(),
+            "a second unknown kid within the interval does not refetch"
+        );
+        assert_eq!(server.fetches(), 2);
+        assert!(
+            authenticator
+                .authenticate(&bearer(&first.token()))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_blank_padded_or_oversized_tenant_claim() {
         let keys = generate_keypair();
         for tenant in [
             String::new(),
@@ -496,6 +730,7 @@ mod tests {
             assert!(
                 authenticator(&keys.public_pem, AUDIENCE)
                     .authenticate(&bearer(&token))
+                    .await
                     .is_err()
             );
         }

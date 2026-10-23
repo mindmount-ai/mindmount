@@ -16,6 +16,13 @@ use crate::store::edit::{edit_file, set_metadata};
 use crate::store::folders::delete_folder;
 use crate::store::moves::move_path;
 
+#[utoipa::path(
+    post, path = "/v1/move",
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body = agent_fs_proto::api::MoveRequest,
+    responses((status = 200, body = agent_fs_proto::api::MoveResponse), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
+    tag = "tree"
+)]
 pub async fn move_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -41,6 +48,13 @@ pub async fn move_handler(
     ))
 }
 
+#[utoipa::path(
+    post, path = "/v1/delete-folder",
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body = agent_fs_proto::api::DeleteFolderRequest,
+    responses((status = 200, body = agent_fs_proto::api::DeleteFolderResponse), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
+    tag = "tree"
+)]
 pub async fn delete_folder_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -56,6 +70,13 @@ pub async fn delete_folder_handler(
     ))
 }
 
+#[utoipa::path(
+    post, path = "/v1/edit",
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body = agent_fs_proto::api::EditRequest,
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError), (status = 413, body = agent_fs_proto::error::ApiError)),
+    tag = "tree"
+)]
 pub async fn edit_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -70,6 +91,13 @@ pub async fn edit_handler(
     Ok(entry_response(StatusCode::OK, entry))
 }
 
+#[utoipa::path(
+    patch, path = "/v1/metadata",
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body = agent_fs_proto::api::SetMetadataRequest,
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
+    tag = "tree"
+)]
 pub async fn metadata_handler(
     State(state): State<AppState>,
     caller: Caller,

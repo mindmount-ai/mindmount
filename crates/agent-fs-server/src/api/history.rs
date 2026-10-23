@@ -29,6 +29,12 @@ pub struct ChangesQuery {
     pub limit: Option<usize>,
 }
 
+#[utoipa::path(
+    get, path = "/v1/changes",
+    params(("path" = String, Query, description = "Absolute path"), ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<String>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
+    responses((status = 200, body = agent_fs_proto::api::ChangesResponse), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "history"
+)]
 pub async fn changes_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -58,6 +64,12 @@ pub struct VersionsQuery {
     pub node_id: Option<Uuid>,
 }
 
+#[utoipa::path(
+    get, path = "/v1/versions",
+    params(("path" = Option<String>, Query, description = "Exactly one of `path` and `node_id`"), ("node_id" = Option<String>, Query, format = Uuid)),
+    responses((status = 200, body = agent_fs_proto::api::VersionsResponse), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "history"
+)]
 pub async fn versions_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -70,6 +82,13 @@ pub async fn versions_handler(
     ))
 }
 
+#[utoipa::path(
+    post, path = "/v1/restore",
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body = agent_fs_proto::api::RestoreRequest,
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
+    tag = "history"
+)]
 pub async fn restore_handler(
     State(state): State<AppState>,
     caller: Caller,

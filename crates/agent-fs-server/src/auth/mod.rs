@@ -99,8 +99,9 @@ impl Caller {
     }
 }
 
+#[async_trait::async_trait]
 pub trait Authenticate: Send + Sync {
-    fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller>;
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller>;
     fn mode(&self) -> AuthMode;
 }
 
