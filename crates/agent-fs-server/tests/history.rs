@@ -4,6 +4,8 @@ use agent_fs_proto::api::{
     AclEntry, ChangesResponse, CreateLinkRequest, EditRequest, MoveRequest, PrincipalType,
     SetAclRequest,
 };
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, link, p, restrict};
 use reqwest::Method;
 
@@ -162,6 +164,61 @@ async fn moves_into_a_restricted_folder_show_the_departure_only() {
         !ops(&log).contains(&"create"),
         "the file's earlier rows follow its current carrier"
     );
+}
+
+fn moves(log: &ChangesResponse) -> usize {
+    log.changes.iter().filter(|c| c.op == "move").count()
+}
+
+#[tokio::test]
+async fn a_hidden_destination_does_not_select_the_move() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/pub/y.md", "y").await;
+    restrict(&app, "/team", "bob").await;
+    let body = MoveRequest {
+        from: p("/pub/y.md"),
+        to: p("/team/y.md"),
+        overwrite: false,
+    };
+    let moved = app
+        .root()
+        .request(Method::POST, "/v1/move")
+        .header(
+            "x-agent-fs-context",
+            STANDARD.encode(r#"{"note":"to /team/y.md"}"#),
+        )
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), 200);
+
+    let alice = || app.user("alice");
+    assert_eq!(moves(&changes(alice(), "/team/y.md", false).await), 0);
+    assert_eq!(moves(&changes(alice(), "/team", true).await), 0);
+    let departure = changes(alice(), "/pub", true).await;
+    let row = departure.changes.iter().find(|c| c.op == "move").unwrap();
+    assert!(row.redacted);
+    assert!(
+        row.context.is_none(),
+        "a writer's context may name the hidden side"
+    );
+    let root_log = changes(app.root(), "/pub", true).await;
+    assert!(root_log.changes[0].context.is_some());
+}
+
+#[tokio::test]
+async fn a_hidden_origin_does_not_select_the_move() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/team/x.md", "x").await;
+    restrict(&app, "/team", "bob").await;
+    move_as_root(&app, "/team/x.md", "/pub/x.md").await;
+    assert_eq!(moves(&changes(app.user("alice"), "/team", true).await), 0);
+    assert_eq!(
+        moves(&changes(app.user("alice"), "/team/x.md", false).await),
+        0
+    );
+    assert_eq!(moves(&changes(app.user("alice"), "/pub", true).await), 1);
 }
 
 #[tokio::test]

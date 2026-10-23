@@ -327,7 +327,9 @@ pub struct ChangeEntry {
     pub has_snapshot: bool,
 }
 
-/// Newest first. `next_cursor` is passed back as `cursor` for the next page.
+/// Newest first. `next_cursor` is passed back as `cursor` for the next page. A page may be
+/// empty while `next_cursor` is set (its rows were all hidden): keep paging while a cursor is
+/// returned.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangesResponse {
     pub changes: Vec<ChangeEntry>,

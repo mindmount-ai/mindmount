@@ -125,8 +125,12 @@ pub async fn list_changes(
     let next_cursor = rows.last().filter(|_| has_more).map(|row| row.id);
 
     let mut changes = Vec::with_capacity(rows.len());
+    let scope = Scope {
+        path: &resolved.physical,
+        recursive: filter.recursive,
+    };
     for row in rows {
-        if let Some(entry) = visible_entry(caller, readable.as_deref(), row)? {
+        if let Some(entry) = visible_entry(caller, readable.as_deref(), &scope, row)? {
             changes.push(entry);
         }
     }
@@ -136,11 +140,26 @@ pub async fn list_changes(
     })
 }
 
-/// The row as the caller may see it, or `None` when neither side is visible. A hidden side
-/// is redacted, and so is a `link` row's target unless the caller may see it.
+/// The queried physical path, and whether its descendants count too.
+struct Scope<'a> {
+    path: &'a FsPath,
+    recursive: bool,
+}
+
+impl Scope<'_> {
+    fn contains(&self, path: &FsPath) -> bool {
+        path == self.path || (self.recursive && path.is_same_or_descendant_of(self.path))
+    }
+}
+
+/// The row as the caller may see it, or `None` when no shown side lies in `scope`. A row
+/// matched only by a hidden side would confirm what lies behind that side, so it is not
+/// returned. A hidden side is redacted, along with the row's context (a writer's context
+/// may name it), and a `link` row's target unless the caller may see it.
 fn visible_entry(
     caller: &Caller,
     readable: Option<&[Uuid]>,
+    scope: &Scope<'_>,
     row: ChangeRow,
 ) -> AppResult<Option<ChangeEntry>> {
     let can_read = |carrier: Uuid| readable.is_none_or(|ids| ids.contains(&carrier));
@@ -155,11 +174,14 @@ fn visible_entry(
         && old_path
             .as_ref()
             .is_some_and(|old| paths_allow(caller, &[old]));
-    if !show_path && !show_old_path {
+    let shown_in_scope = (show_path && scope.contains(&path))
+        || (show_old_path && old_path.as_ref().is_some_and(|old| scope.contains(old)));
+    if !shown_in_scope {
         return Ok(None);
     }
 
-    let mut context = row.context;
+    let redacted = !show_path || (old_path.is_some() && !show_old_path);
+    let mut context = if redacted { None } else { row.context };
     if row.op == ChangeOp::Link.as_str() {
         conceal_link_target(caller, &mut context)?;
     }
@@ -167,7 +189,7 @@ fn visible_entry(
         id: row.id,
         operation_id: row.operation_id,
         node_id: row.node_id,
-        redacted: !show_path || (old_path.is_some() && !show_old_path),
+        redacted,
         path: show_path.then_some(path),
         old_path: old_path.filter(|_| show_old_path),
         op: row.op,
