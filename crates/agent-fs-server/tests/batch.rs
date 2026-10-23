@@ -559,6 +559,27 @@ async fn read_batch(actor: Actor<'_>, request: &ReadBatchRequest) -> Vec<ReadBat
     read_batch_lines(response).await
 }
 
+/// The byte size of each item line of an unlimited read, newline included, as the budget
+/// charges it.
+async fn item_line_bytes(actor: Actor<'_>, request: &ReadBatchRequest) -> Vec<usize> {
+    let response = actor
+        .request(Method::POST, "/v1/read-batch")
+        .json(request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    let mut sizes: Vec<usize> = body.lines().map(|line| line.len() + 1).collect();
+    sizes.pop().expect("the summary line");
+    sizes
+}
+
+fn with_max_bytes(mut request: ReadBatchRequest, max_bytes: usize) -> ReadBatchRequest {
+    request.max_bytes = Some(max_bytes);
+    request
+}
+
 /// Each item's error code, `None` for an item that was read.
 fn item_errors(lines: &[ReadBatchLine]) -> Vec<Option<ErrorCode>> {
     lines
@@ -651,10 +672,41 @@ async fn read_batch_by_prefix_hides_unreadable_files_and_respects_the_budget() {
     );
     assert!(is_complete(&lines));
 
-    // Each entry costs 256 (overhead) + 9 (path "/kb/fN.md") + 10 (content) = 275 bytes.
-    let lines = read_batch(app.user("alice"), &prefix_request("/kb", Some(600))).await;
-    assert_eq!(lines.len(), 3, "2 entries fit in 600 bytes + summary");
+    let sizes = item_line_bytes(app.user("alice"), &prefix_request("/kb", None)).await;
+    let two_lines = sizes[0] + sizes[1];
+    let lines = read_batch(app.user("alice"), &prefix_request("/kb", Some(two_lines))).await;
+    assert_eq!(lines.len(), 3, "2 entries + summary");
     assert!(!is_complete(&lines));
+}
+
+#[tokio::test]
+async fn read_batch_charges_each_line_at_its_serialized_size() {
+    let app = TestApp::spawn().await;
+    let mut annotated = item("/m/a.md", "x");
+    annotated.metadata = Some(serde_json::json!({ "note": "n".repeat(3_000) }));
+    let quoted = item("/m/b.md", &"\"".repeat(1_000));
+    assert_eq!(batch(&app, vec![annotated, quoted]).await.status(), 200);
+    let by_paths = paths_request(&["/m/a.md", "/m/b.md"]);
+    let sizes = item_line_bytes(app.root(), &by_paths).await;
+    assert!(sizes[0] > 3_000, "the metadata counts");
+    assert!(sizes[1] > 2_000, "the escaped quotes count");
+
+    for request in [by_paths, prefix_request("/m", None)] {
+        let both = with_max_bytes(request.clone(), sizes[0] + sizes[1]);
+        let lines = read_batch(app.root(), &both).await;
+        assert_eq!(shown_paths(&lines), ["/m/a.md", "/m/b.md"]);
+        assert!(is_complete(&lines));
+
+        let first = with_max_bytes(request.clone(), sizes[0] + sizes[1] - 1);
+        let lines = read_batch(app.root(), &first).await;
+        assert_eq!(shown_paths(&lines), ["/m/a.md"]);
+        assert!(!is_complete(&lines));
+
+        let none = with_max_bytes(request, sizes[0] - 1);
+        let lines = read_batch(app.root(), &none).await;
+        assert!(shown_paths(&lines).is_empty());
+        assert!(!is_complete(&lines));
+    }
 }
 
 #[tokio::test]
@@ -669,12 +721,10 @@ async fn empty_files_still_consume_the_budget_and_the_entry_cap() {
     assert_eq!(lines.len(), 11, "10 entries (the cap) + summary");
     assert!(!is_complete(&lines));
 
-    let lines = read_batch(app.root(), &prefix_request("/empty", Some(1_000))).await;
-    assert_eq!(
-        lines.len(),
-        4,
-        "3 entries of 269 bytes (256 + 13-byte path) fit in 1,000 + summary"
-    );
+    let sizes = item_line_bytes(app.root(), &prefix_request("/empty", None)).await;
+    let three_lines = sizes[..3].iter().sum();
+    let lines = read_batch(app.root(), &prefix_request("/empty", Some(three_lines))).await;
+    assert_eq!(lines.len(), 4, "3 empty entries + summary");
     assert!(!is_complete(&lines));
 }
 

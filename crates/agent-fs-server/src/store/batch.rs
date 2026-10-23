@@ -526,14 +526,37 @@ async fn record_batch(
     Ok(())
 }
 
-/// Per-entry cost on top of the path and content bytes: the `meta` object and JSON framing.
-const ENTRY_OVERHEAD_BYTES: usize = 256;
 /// Files fetched per query while walking a prefix.
 const PREFIX_PAGE: i64 = 200;
+/// The newline that ends every NDJSON line.
+const LINE_TERMINATOR_BYTES: usize = 1;
+
+/// Counts the bytes written to it, to size a line without building it.
+#[derive(Default)]
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bytes `line` takes in the NDJSON response, newline included.
+fn line_bytes(line: &ReadBatchLine) -> AppResult<usize> {
+    let mut count = ByteCount::default();
+    serde_json::to_writer(&mut count, line)
+        .map_err(|error| AppError::internal(error.to_string()))?;
+    Ok(count.0 + LINE_TERMINATOR_BYTES)
+}
 
 struct Budget {
     remaining_bytes: usize,
-    remaining_entries: usize,
+    remaining_lines: usize,
     complete: bool,
 }
 
@@ -543,23 +566,28 @@ impl Budget {
             remaining_bytes: max_bytes
                 .unwrap_or(limits.read_batch_max_bytes)
                 .min(limits.read_batch_max_bytes),
-            remaining_entries: limits.batch_max_paths,
+            remaining_lines: limits.batch_max_paths,
             complete: true,
         }
     }
 
-    /// False once the next entry no longer fits, by bytes or by count; the batch then stops
-    /// and reports incomplete. Empty and blob files still cost their path and the overhead,
-    /// so a prefix over many of them cannot grow the response without bound.
-    fn take(&mut self, path: &FsPath, content_bytes: usize) -> bool {
-        let cost = ENTRY_OVERHEAD_BYTES + path.as_str().len() + content_bytes;
-        if cost > self.remaining_bytes || self.remaining_entries == 0 {
-            self.complete = false;
-            return false;
+    /// Stops the batch: the response reports itself incomplete.
+    fn stop(&mut self) {
+        self.complete = false;
+    }
+
+    /// Charges `line` at its serialized size. False once it no longer fits, by bytes or by
+    /// count; the batch then stops. Empty and blob files still cost their whole line, so a
+    /// prefix over many of them cannot grow the response without bound.
+    fn take(&mut self, line: &ReadBatchLine) -> AppResult<bool> {
+        let cost = line_bytes(line)?;
+        if cost > self.remaining_bytes || self.remaining_lines == 0 {
+            self.stop();
+            return Ok(false);
         }
         self.remaining_bytes -= cost;
-        self.remaining_entries -= 1;
-        true
+        self.remaining_lines -= 1;
+        Ok(true)
     }
 }
 
@@ -664,7 +692,7 @@ async fn inline_lengths(
         .collect())
 }
 
-/// The inline contents among `ids`, fetched only for entries that fit the budget.
+/// The inline contents among `ids`.
 async fn inline_contents(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -681,42 +709,99 @@ async fn inline_contents(
     Ok(rows.into_iter().collect())
 }
 
-/// Lines that fit the budget, with the inline contents filled in by one query for all of
-/// them, so content is never fetched for an entry the budget leaves out.
-#[derive(Default)]
-struct Accepted {
-    lines: Vec<ReadBatchLine>,
-    /// Line index and node id of each entry whose inline content is still to be filled.
-    pending: Vec<(usize, Uuid)>,
+/// A line the batch would emit next, before its content is fetched.
+enum Candidate<'a> {
+    Failed(FsPath, ErrorCode),
+    Entry {
+        shown: FsPath,
+        node: &'a NodeRow,
+        can_write: bool,
+        /// Byte length of the inline content; `None` for a blob file.
+        content_bytes: Option<usize>,
+    },
 }
 
-impl Accepted {
-    fn push_entry(&mut self, shown: FsPath, node: &NodeRow, can_write: bool) {
-        if node.blob_sha256.is_none() {
-            self.pending.push((self.lines.len(), node.id));
+impl Candidate<'_> {
+    /// No line is shorter than its raw path and content: JSON only adds framing and escapes.
+    fn min_bytes(&self) -> usize {
+        match self {
+            Self::Failed(path, _) => path.as_str().len(),
+            Self::Entry {
+                shown,
+                content_bytes,
+                ..
+            } => shown.as_str().len() + content_bytes.unwrap_or(0),
         }
-        self.lines.push(ReadBatchLine::Item(Box::new(ReadBatchItem {
-            meta: Some(node.to_entry(&shown, can_write)),
-            path: shown,
-            content: None,
-            error: None,
-        })));
     }
 
-    async fn into_lines(
-        mut self,
-        conn: &mut PgConnection,
-        tenant: Uuid,
-    ) -> AppResult<Vec<ReadBatchLine>> {
-        let ids: Vec<Uuid> = self.pending.iter().map(|(_, id)| *id).collect();
-        let contents = inline_contents(conn, tenant, &ids).await?;
-        for (index, id) in self.pending {
-            if let ReadBatchLine::Item(item) = &mut self.lines[index] {
-                item.content = contents.get(&id).cloned();
-            }
+    fn inline_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Entry {
+                node,
+                content_bytes: Some(_),
+                ..
+            } => Some(node.id),
+            _ => None,
         }
-        Ok(self.lines)
     }
+
+    fn into_line(self, contents: &mut HashMap<Uuid, String>) -> ReadBatchLine {
+        match self {
+            Self::Failed(path, code) => failed_item(&path, code),
+            Self::Entry {
+                shown,
+                node,
+                can_write,
+                ..
+            } => ReadBatchLine::Item(Box::new(ReadBatchItem {
+                meta: Some(node.to_entry(&shown, can_write)),
+                path: shown,
+                content: contents.remove(&node.id),
+                error: None,
+            })),
+        }
+    }
+}
+
+/// The lines for `candidates`, in order, while each fits the budget at its serialized size.
+/// Content is fetched, in one query, only for the candidates whose raw size still fits: the
+/// lines past them cannot fit either.
+async fn fill_lines(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    candidates: Vec<Candidate<'_>>,
+    budget: &mut Budget,
+) -> AppResult<Vec<ReadBatchLine>> {
+    let mut room = budget.remaining_bytes;
+    let fitting = candidates
+        .iter()
+        .take_while(|candidate| match room.checked_sub(candidate.min_bytes()) {
+            Some(left) => {
+                room = left;
+                true
+            }
+            None => false,
+        })
+        .count();
+    let ids: Vec<Uuid> = candidates[..fitting]
+        .iter()
+        .filter_map(Candidate::inline_id)
+        .collect();
+    let mut contents = inline_contents(conn, tenant, &ids).await?;
+
+    let total = candidates.len();
+    let mut lines = Vec::with_capacity(fitting);
+    for candidate in candidates.into_iter().take(fitting) {
+        let line = candidate.into_line(&mut contents);
+        if !budget.take(&line)? {
+            return Ok(lines);
+        }
+        lines.push(line);
+    }
+    if fitting < total {
+        budget.stop();
+    }
+    Ok(lines)
 }
 
 async fn read_paths(
@@ -743,20 +828,20 @@ async fn read_paths(
         .collect();
     let lengths = inline_lengths(&mut tx, tenant, &file_ids).await?;
 
-    let mut accepted = Accepted::default();
-    for (path, outcome) in paths.iter().zip(&outcomes) {
-        match outcome {
-            Err(code) => accepted.lines.push(failed_item(path, *code)),
-            Ok((node, perm)) => {
-                let content_bytes = lengths.get(&node.id).copied().unwrap_or(0);
-                if !budget.take(path, content_bytes) {
-                    break;
-                }
-                accepted.push_entry(path.clone(), node, perm.write);
-            }
-        }
-    }
-    let lines = accepted.into_lines(&mut tx, tenant).await?;
+    let candidates = paths
+        .iter()
+        .zip(&outcomes)
+        .map(|(path, outcome)| match outcome {
+            Err(code) => Candidate::Failed(path.clone(), *code),
+            Ok((node, perm)) => Candidate::Entry {
+                shown: path.clone(),
+                node,
+                can_write: perm.write,
+                content_bytes: lengths.get(&node.id).copied(),
+            },
+        })
+        .collect();
+    let lines = fill_lines(&mut tx, tenant, candidates, budget).await?;
     tx.commit().await?;
     Ok(lines)
 }
@@ -812,22 +897,20 @@ async fn read_prefix(
         after = last.node.path.clone();
         let full_page = page.len() as i64 == PREFIX_PAGE;
 
-        let mut accepted = Accepted::default();
+        let mut candidates = Vec::with_capacity(page.len());
         for row in &page {
-            let shown = stored_path(&row.node.path)?.rebase(&resolved.physical, prefix);
-            let content_bytes = row
-                .content_bytes
-                .map_or(0, |n| usize::try_from(n).unwrap_or(0));
-            if !budget.take(&shown, content_bytes) {
-                break;
-            }
             let can_write = cache
                 .perm(&mut tx, tenant, caller, row.node.acl_node_id)
                 .await?
                 .write;
-            accepted.push_entry(shown, &row.node, can_write);
+            candidates.push(Candidate::Entry {
+                shown: stored_path(&row.node.path)?.rebase(&resolved.physical, prefix),
+                node: &row.node,
+                can_write,
+                content_bytes: row.content_bytes.map(|n| usize::try_from(n).unwrap_or(0)),
+            });
         }
-        lines.extend(accepted.into_lines(&mut tx, tenant).await?);
+        lines.extend(fill_lines(&mut tx, tenant, candidates, budget).await?);
         if !budget.complete || !full_page {
             break;
         }
