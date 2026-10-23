@@ -588,8 +588,8 @@ full.
    edited and stored again.
 3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
    several without `replace_all`, gives `invalid_request`.
-   - The result's size is computed before replacing anything; above the max file size the
-     error is `too_large`, so a `replace_all` cannot exhaust memory.
+   - The result's size is computed before replacing anything; above the edit limit (5 MB, the
+     same as for blob-stored text) the error is `too_large`, so a `replace_all` cannot exhaust memory.
    - `new` must not contain NUL.
 4. Bump the version, write the `edit` audit row and a snapshot if the policy says so,
    all in one transaction.
