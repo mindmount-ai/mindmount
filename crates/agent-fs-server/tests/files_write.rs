@@ -374,6 +374,99 @@ async fn writes_through_a_folder_link_land_at_the_target() {
     );
 }
 
+/// `/shared` holds the file `f.md`; `/me/l` links to `/shared` and inherits `link_carrier`'s ACL
+/// (the root's when `None`).
+async fn link_to_shared_file(app: &TestApp, link_carrier: Option<&str>) {
+    app.owner_sql(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT $1, '/shared', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
+    )
+    .await;
+    app.owner_sql(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
+         SELECT $1, '/shared/f.md', 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
+    )
+    .await;
+    let carrier_path = link_carrier.unwrap_or("/");
+    app.owner_sql(&format!(
+        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
+         SELECT $1, '/me/l', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/shared'), true,
+                acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '{carrier_path}'"
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn structural_errors_through_an_unreadable_link_are_not_revealed() {
+    let app = TestApp::spawn().await;
+    app.make_carrier("/me", &[("user", "bob", true, true)])
+        .await;
+    link_to_shared_file(&app, Some("/me")).await;
+
+    let hidden = app.user("alice").put_text("/me/l/f.md/x", "x").await;
+    assert_eq!(
+        hidden.status(),
+        404,
+        "alice can read /shared/f.md but not the link that leads to it"
+    );
+    let visible = app.user("bob").put_text("/me/l/f.md/x", "x").await;
+    assert_eq!(
+        visible.json::<serde_json::Value>().await.unwrap()["code"],
+        "not_a_directory"
+    );
+}
+
+#[tokio::test]
+async fn structural_errors_outside_the_token_paths_are_not_revealed() {
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    link_to_shared_file(&app, None).await;
+    let put_as = |paths: Option<&[&str]>| {
+        app.client
+            .put(app.url(&Actor::file_url("/me/l/f.md/x")))
+            .bearer_auth(issuer.token(&app.tenant, "carol", "fs:read fs:write", paths))
+            .body("x")
+            .send()
+    };
+
+    let restricted = put_as(Some(&["/me"])).await.unwrap();
+    assert_eq!(
+        restricted.status(),
+        404,
+        "/shared/f.md lies outside the token's paths"
+    );
+    let unrestricted = put_as(None).await.unwrap();
+    assert_eq!(
+        unrestricted.json::<serde_json::Value>().await.unwrap()["code"],
+        "not_a_directory"
+    );
+}
+
+#[tokio::test]
+async fn external_keys_are_validated() {
+    const MAX_EXTERNAL_KEY_BYTES: usize = 512;
+    let app = TestApp::spawn().await;
+    let put_with_key = |path: &'static str, key: String| {
+        app.root()
+            .request(Method::PUT, &Actor::file_url(path))
+            .header("x-agent-fs-external-key", key)
+            .body("x")
+            .send()
+    };
+
+    for invalid in [String::new(), "k".repeat(MAX_EXTERNAL_KEY_BYTES + 1)] {
+        let response = put_with_key("/invalid.md", invalid).await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["code"],
+            "invalid_request"
+        );
+    }
+    let longest = put_with_key("/longest.md", "k".repeat(MAX_EXTERNAL_KEY_BYTES))
+        .await
+        .unwrap();
+    assert_eq!(longest.status(), 201);
+}
+
 /// Heavy: run with `cargo test -p agent-fs-server --test files_write -- --ignored`.
 #[tokio::test]
 #[ignore = "uploads 1 GiB"]

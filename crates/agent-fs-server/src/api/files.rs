@@ -21,6 +21,8 @@ use crate::store::files::{WriteRequest, commit_write};
 use crate::store::resolver::{FollowFinal, resolve};
 
 const FILES_URL_PREFIX: &str = "/v1/files/";
+/// Longer keys would exceed what the btree index on `external_key` can hold.
+const MAX_EXTERNAL_KEY_BYTES: usize = 512;
 
 /// The raw tail is still percent-encoded. axum's `Path` extractor would decode it, and
 /// `from_url_tail` decodes each segment again: `%2520` would become a space and `%2F` would
@@ -28,6 +30,18 @@ const FILES_URL_PREFIX: &str = "/v1/files/";
 pub fn path_from_uri(uri: &Uri) -> AppResult<FsPath> {
     let tail = uri.path().strip_prefix(FILES_URL_PREFIX).unwrap_or("");
     FsPath::from_url_tail(tail).map_err(AppError::invalid_path)
+}
+
+fn validate_external_key(key: Option<String>) -> AppResult<Option<String>> {
+    match key {
+        Some(key) if key.is_empty() => Err(AppError::invalid_request(format!(
+            "{EXTERNAL_KEY_HEADER} must not be empty"
+        ))),
+        Some(key) if key.len() > MAX_EXTERNAL_KEY_BYTES => Err(AppError::invalid_request(format!(
+            "{EXTERNAL_KEY_HEADER} exceeds {MAX_EXTERNAL_KEY_BYTES} bytes"
+        ))),
+        _ => Ok(key),
+    }
 }
 
 /// Fails fast on access and structure problems before any bytes are uploaded. The write
@@ -94,7 +108,7 @@ pub async fn put_file(
     let precondition = precondition(&headers)?;
     let metadata = json_header(&headers, METADATA_HEADER, limits.metadata_header_max_bytes)?;
     let context = json_header(&headers, CONTEXT_HEADER, limits.context_header_max_bytes)?;
-    let external_key = text_header(&headers, EXTERNAL_KEY_HEADER)?;
+    let external_key = validate_external_key(text_header(&headers, EXTERNAL_KEY_HEADER)?)?;
     let expected_digest = content_digest(&headers)?;
     let media_type = media_type_for(&headers, &path);
 

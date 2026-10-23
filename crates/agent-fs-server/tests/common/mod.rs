@@ -119,7 +119,10 @@ pub async fn app_pool() -> PgPool {
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::app::{AppState, build_state, serve_on};
-use agent_fs_server::config::{AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, Limits};
+use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
+use agent_fs_server::config::{
+    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, IssuerConfig, Limits,
+};
 use reqwest::Method;
 use uuid::Uuid;
 
@@ -305,6 +308,72 @@ impl TestApp {
         }
         tx.commit().await.unwrap();
         pool.close().await;
+    }
+}
+
+const JWT_ISSUER: &str = "agent-fs-test-issuer";
+const JWT_AUDIENCE: &str = "agent-fs-test";
+const JWT_TTL_SECS: i64 = 3600;
+
+/// Signs tokens that a TestApp spawned with `spawn_jwt` accepts.
+pub struct JwtIssuer {
+    private_pem: String,
+}
+
+impl JwtIssuer {
+    pub fn token(
+        &self,
+        tenant: &str,
+        subject: &str,
+        scope: &str,
+        paths: Option<&[&str]>,
+    ) -> String {
+        mint_token(
+            &self.private_pem,
+            &TokenRequest {
+                issuer: JWT_ISSUER.to_owned(),
+                audience: JWT_AUDIENCE.to_owned(),
+                tenant: tenant.to_owned(),
+                subject: subject.to_owned(),
+                groups: Vec::new(),
+                scope: scope.to_owned(),
+                paths: paths.map(|paths| paths.iter().map(|p| (*p).to_owned()).collect()),
+                expires_at: chrono::Utc::now().timestamp() + JWT_TTL_SECS,
+            },
+        )
+        .expect("mint token")
+    }
+}
+
+impl TestApp {
+    /// A TestApp in JWT mode with a fresh signing key. Set up data with `owner_sql` and
+    /// `make_carrier`; the open-mode `Actor` helpers do not authenticate here.
+    pub async fn spawn_jwt() -> (Self, JwtIssuer) {
+        let keys = generate_keypair();
+        let public_key_file =
+            std::env::temp_dir().join(format!("agent-fs-test-{}.pem", Uuid::new_v4()));
+        std::fs::write(&public_key_file, &keys.public_pem).expect("write public key");
+        let app = Self::spawn_with(|config| {
+            config.auth = AuthConfig {
+                mode: AuthMode::Jwt,
+                issuers: vec![IssuerConfig {
+                    issuer: JWT_ISSUER.to_owned(),
+                    audience: JWT_AUDIENCE.to_owned(),
+                    jwks_url: None,
+                    public_key_file: Some(public_key_file.clone()),
+                    hs256_secret_env: None,
+                }],
+                allow_hs256: false,
+            };
+        })
+        .await;
+        let _ = std::fs::remove_file(&public_key_file);
+        (
+            app,
+            JwtIssuer {
+                private_pem: keys.private_pem,
+            },
+        )
     }
 }
 
