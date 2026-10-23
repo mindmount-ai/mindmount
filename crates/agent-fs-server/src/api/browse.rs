@@ -12,7 +12,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{
-    Need, carrier_perm, check, check_route, paths_allow, readable_carrier_ids,
+    Need, Perm, carrier_perm, check, check_route, paths_allow, readable_carrier_ids,
 };
 use crate::store::listing::{has_readable_descendant, list_children};
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
@@ -37,7 +37,9 @@ fn parse(raw: &str) -> AppResult<FsPath> {
 }
 
 /// A folder is visible when the caller can read its own carrier, or when something under it
-/// is readable (folders on the way to shared content). Returns whether it is writable.
+/// is readable (folders on the way to shared content). Returns the caller's permission on
+/// the folder's own carrier: `read` is false when only the descendant fallback makes it
+/// visible, and then nothing about the folder's own node may be shown.
 ///
 /// The route (token paths, links on the way) is checked first, with its errors propagated:
 /// the descendant fallback must never make a hidden link usable.
@@ -47,16 +49,19 @@ async fn folder_visibility(
     caller: &Caller,
     resolved: &Resolved,
     readable: Option<&[Uuid]>,
-) -> AppResult<bool> {
+) -> AppResult<Perm> {
     check_route(conn, tenant, caller, resolved).await?;
     let perm = carrier_perm(conn, tenant, caller, resolved.carrier_id).await?;
     if resolved.node.is_some() && perm.read {
-        return Ok(perm.write);
+        return Ok(perm);
     }
     if !has_readable_descendant(conn, tenant, &resolved.physical, readable).await? {
         return Err(AppError::not_found(&resolved.requested));
     }
-    Ok(perm.read && perm.write)
+    Ok(Perm {
+        read: perm.read,
+        write: perm.read && perm.write,
+    })
 }
 
 pub async fn stat(
@@ -81,12 +86,12 @@ pub async fn stat(
         return Ok(Json(file.to_entry(&path, perm.write)));
     }
     let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
-    let can_write =
-        folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref()).await?;
+    let perm = folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref()).await?;
     tx.commit().await?;
+    // An anchor the caller cannot read shows exactly as `list` shows it: an implicit folder.
     Ok(Json(match &resolved.node {
-        Some(anchor) => anchor.to_entry(&path, can_write),
-        None => EntryMeta::implicit_dir(path, can_write),
+        Some(anchor) if perm.read => anchor.to_entry(&path, perm.write),
+        _ => EntryMeta::implicit_dir(path, perm.write),
     }))
 }
 
@@ -118,7 +123,9 @@ pub async fn list(
     .await?;
     let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
     let folder_writable =
-        folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref()).await?;
+        folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref())
+            .await?
+            .write;
     if resolved
         .node
         .as_ref()

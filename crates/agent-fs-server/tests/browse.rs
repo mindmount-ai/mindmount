@@ -124,8 +124,20 @@ async fn hides_unreadable_content_and_shows_folders_on_the_way_to_readable_conte
         "an anchor on the way to readable content"
     );
     let anchor: EntryMeta = anchor.json().await.unwrap();
-    assert!(!anchor.implicit);
-    assert!(!anchor.can_write);
+    assert_eq!(
+        anchor,
+        EntryMeta::implicit_dir(FsPath::parse("/team").unwrap(), false),
+        "an unreadable anchor shows nothing of its own node, exactly as list shows it"
+    );
+
+    let readable_anchor: EntryMeta = browse(&alice, "/v1/stat", "/team/projects/p1")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(!readable_anchor.implicit);
+    assert!(readable_anchor.node_id.is_some());
+    assert!(readable_anchor.can_write);
     assert_eq!(browse(&alice, "/v1/stat", "/private").await.status(), 404);
     assert_eq!(browse(&alice, "/v1/list", "/private").await.status(), 404);
 }
@@ -225,6 +237,24 @@ async fn folders_that_prefix_a_sibling_name_are_never_skipped() {
         all_pages(&app.root(), "/q", 1).await,
         vec!["a", "a-b", "a-b-c", "a-b-c-d.md", "z1", "z2"]
     );
+
+    for path in [
+        "/h/notes/x.md",
+        "/h/notes-1.md",
+        "/h/notes-2.md",
+        "/h/notes.md",
+    ] {
+        app.root().put_text(path, "x").await;
+    }
+    app.make_carrier("/h/notes", &[("user", "bob", true, true)])
+        .await;
+    for limit in 1..=2 {
+        assert_eq!(
+            all_pages(&app.user("alice"), "/h", limit).await,
+            vec!["notes-1.md", "notes-2.md", "notes.md"],
+            "a displaced folder with nothing readable below it stays hidden (limit {limit})"
+        );
+    }
 }
 
 async fn link_folder(app: &TestApp, link: &str, target: &str) {
