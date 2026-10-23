@@ -6,7 +6,7 @@ use std::sync::{Mutex, OnceLock};
 
 use reqwest::Method;
 use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id};
+use tracing::span::{Attributes, Id, Record};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::{Layer, Registry};
 
@@ -289,47 +289,61 @@ async fn metrics_label_unknown_methods_as_other() {
     );
 }
 
-/// The `request_id` field of every request span opened in this test binary.
-fn recorded_request_ids() -> &'static Mutex<Vec<String>> {
-    static IDS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    IDS.get_or_init(|| {
-        tracing::subscriber::set_global_default(Registry::default().with(RequestIdRecorder))
+/// Every field recorded on any span in this test binary, as (name, value), whether set when
+/// the span opened or recorded later.
+fn recorded_span_fields() -> &'static Mutex<Vec<(String, String)>> {
+    static FIELDS: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    FIELDS.get_or_init(|| {
+        tracing::subscriber::set_global_default(Registry::default().with(SpanFieldRecorder))
             .expect("install the span recorder");
         Mutex::new(Vec::new())
     })
 }
 
-struct RequestIdRecorder;
+fn recorded_values(field: &str) -> Vec<String> {
+    recorded_span_fields()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name == field)
+        .map(|(_, value)| value.clone())
+        .collect()
+}
 
-impl<S: tracing::Subscriber> Layer<S> for RequestIdRecorder {
+struct SpanFieldRecorder;
+
+impl<S: tracing::Subscriber> Layer<S> for SpanFieldRecorder {
     fn on_new_span(&self, attributes: &Attributes<'_>, _id: &Id, _context: Context<'_, S>) {
-        let mut visitor = RequestIdVisitor(None);
-        attributes.record(&mut visitor);
-        if let Some(id) = visitor.0 {
-            recorded_request_ids().lock().unwrap().push(id);
-        }
+        attributes.record(&mut FieldVisitor);
+    }
+
+    fn on_record(&self, _id: &Id, values: &Record<'_>, _context: Context<'_, S>) {
+        values.record(&mut FieldVisitor);
     }
 }
 
-struct RequestIdVisitor(Option<String>);
+struct FieldVisitor;
 
-impl Visit for RequestIdVisitor {
+impl Visit for FieldVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "request_id" {
-            self.0 = Some(value.to_owned());
-        }
+        recorded_span_fields()
+            .lock()
+            .unwrap()
+            .push((field.name().to_owned(), value.to_owned()));
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "request_id" {
-            self.0 = Some(format!("{value:?}").trim_matches('"').to_owned());
-        }
+        let value = format!("{value:?}").trim_matches('"').to_owned();
+        recorded_span_fields()
+            .lock()
+            .unwrap()
+            .push((field.name().to_owned(), value));
     }
 }
 
 #[tokio::test]
 async fn request_spans_carry_the_request_id() {
-    recorded_request_ids();
+    recorded_span_fields();
     let app = common::TestApp::spawn().await;
 
     let given = app
@@ -348,7 +362,68 @@ async fn request_spans_carry_the_request_id() {
         .unwrap()
         .to_owned();
 
-    let recorded = recorded_request_ids().lock().unwrap().clone();
+    let recorded = recorded_values("request_id");
     assert!(recorded.contains(&"span-req-1".to_owned()), "{recorded:?}");
     assert!(recorded.contains(&generated_id), "{recorded:?}");
+}
+
+const MAX_REQUEST_ID_BYTES: usize = 128;
+
+/// Logs and traces name the route template, never the requested file path or query values.
+#[tokio::test]
+async fn request_spans_record_the_route_template_not_the_path() {
+    recorded_span_fields();
+    let app = common::TestApp::spawn().await;
+    app.root().put_text("/span-secret/plan.md", "x").await;
+    let stat = app
+        .client
+        .get(app.url("/v1/stat"))
+        .query(&[("path", "/span-secret/plan.md")])
+        .header("x-agent-fs-tenant", &app.tenant)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stat.status(), 200);
+
+    let fields = recorded_span_fields().lock().unwrap().clone();
+    assert!(
+        fields
+            .iter()
+            .all(|(_, value)| !value.contains("span-secret")),
+        "{fields:?}"
+    );
+    let routes = recorded_values("route");
+    assert!(
+        routes.contains(&"/v1/files/{*path}".to_owned()),
+        "{routes:?}"
+    );
+    assert!(routes.contains(&"/v1/stat".to_owned()), "{routes:?}");
+}
+
+/// An oversized incoming request id is replaced, so a caller cannot push arbitrary amounts
+/// of text into every log line and error body.
+#[tokio::test]
+async fn an_oversized_request_id_is_replaced() {
+    let app = common::TestApp::spawn().await;
+    let longest = "r".repeat(MAX_REQUEST_ID_BYTES);
+    let kept = app
+        .client
+        .get(app.url("/health"))
+        .header("x-request-id", &longest)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kept.headers()["x-request-id"], longest.as_str());
+
+    let oversized = "r".repeat(MAX_REQUEST_ID_BYTES + 1);
+    let replaced = app
+        .client
+        .get(app.url("/health"))
+        .header("x-request-id", &oversized)
+        .send()
+        .await
+        .unwrap();
+    let id = replaced.headers()["x-request-id"].to_str().unwrap();
+    assert_ne!(id, oversized);
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "{id}");
 }

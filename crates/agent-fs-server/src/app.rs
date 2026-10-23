@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, header::HeaderName};
 use axum::middleware::{self, Next};
@@ -23,6 +23,8 @@ use crate::store::access::obstruction_answer;
 use crate::tenancy::{EffectiveSettings, TenantRegistry};
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Longer incoming ids are replaced: they are copied into every log line and error body.
+const MAX_REQUEST_ID_BYTES: usize = 128;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -81,13 +83,15 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "auth_mode": auth_mode }))
 }
 
-/// Reuses an incoming `x-request-id` or makes one; error bodies read it from the task-local.
-/// A made id is also set on the request, so the request span (`request_span`) records it.
+/// Reuses an incoming `x-request-id` of at most `MAX_REQUEST_ID_BYTES` or makes one; error
+/// bodies read it from the task-local. A made id is also set on the request, so the request
+/// span (`request_span`) records it.
 async fn request_id(mut request: Request, next: Next) -> Response {
     let incoming = request
         .headers()
         .get(REQUEST_ID_HEADER)
         .and_then(|value| value.to_str().ok())
+        .filter(|id| id.len() <= MAX_REQUEST_ID_BYTES)
         .map(str::to_owned);
     let id = match incoming {
         Some(id) => id,
@@ -140,7 +144,9 @@ async fn answer_for_caller(
     obstruction_answer(&mut tx, tenant, &caller, obstruction).await
 }
 
-/// Runs inside `request_id`, which has set the header by then.
+/// Runs inside `request_id`, which has set the header by then. The requested URI is not
+/// recorded: it names file paths and query values. `record_route` fills in the route
+/// template once the request is routed.
 fn request_span(request: &Request) -> Span {
     let request_id = request
         .headers()
@@ -150,24 +156,34 @@ fn request_span(request: &Request) -> Span {
     tracing::info_span!(
         "request",
         method = %request.method(),
-        uri = %request.uri(),
+        route = tracing::field::Empty,
         request_id,
     )
 }
 
-/// Layers run outermost first: request id, request span, then on every route obstruction
-/// concealment. On the `/v1` routes, request metrics (labelled by route template) wrap the
+/// A `route_layer`, so `MatchedPath` is set; runs inside the request span.
+async fn record_route(request: Request, next: Next) -> Response {
+    if let Some(route) = request.extensions().get::<MatchedPath>() {
+        Span::current().record("route", route.as_str());
+    }
+    next.run(request).await
+}
+
+/// Layers run outermost first: request id, request span, then on every route the span's
+/// route template (`record_route`) and obstruction concealment. On the `/v1` routes, request metrics (labelled by route template) wrap the
 /// concealment, so the public metrics count the status the caller saw, never a concealed one.
 pub fn router(state: AppState) -> Router {
     let conceal = middleware::from_fn_with_state(state.clone(), conceal_obstructions);
     let api = crate::api::routes(&state.config.limits)
         .route("/v1/openapi.json", get(crate::openapi::openapi_json))
         .route_layer(conceal.clone())
-        .route_layer(middleware::from_fn(crate::telemetry::track_requests));
+        .route_layer(middleware::from_fn(crate::telemetry::track_requests))
+        .route_layer(middleware::from_fn(record_route));
     let operations = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(crate::telemetry::render_metrics))
-        .route_layer(conceal);
+        .route_layer(conceal)
+        .route_layer(middleware::from_fn(record_route));
     Router::new()
         .merge(operations)
         .merge(api)
