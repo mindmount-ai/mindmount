@@ -1,8 +1,8 @@
 mod common;
 
-use agent_fs_proto::api::CreateLinkRequest;
+use agent_fs_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse};
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, NodeKind};
+use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use common::{Actor, JwtIssuer, TestApp, add_anchor, count};
 use reqwest::Method;
 
@@ -377,4 +377,91 @@ async fn stat_hides_links_whose_target_is_outside_the_token_paths() {
     assert_eq!(stat_status("/a/out/f.md").await.unwrap().status(), 403);
     let inside: EntryMeta = stat_status("/a/in").await.unwrap().json().await.unwrap();
     assert_eq!(inside.kind, NodeKind::Link);
+}
+
+async fn list_paths(actor: &Actor<'_>, path: &str) -> Vec<String> {
+    let response = actor
+        .request(Method::GET, "/v1/list")
+        .query(&[("path", path)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let listing: ListResponse = response.json().await.unwrap();
+    listing
+        .entries
+        .into_iter()
+        .map(|entry| entry.path.as_str().to_owned())
+        .collect()
+}
+
+async fn lookup_paths(actor: &Actor<'_>, ids: Vec<uuid::Uuid>) -> Vec<String> {
+    let response = actor
+        .request(Method::POST, "/v1/lookup")
+        .json(&LookupRequest {
+            node_ids: Some(ids),
+            external_keys: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let found: LookupResponse = response.json().await.unwrap();
+    found
+        .entries
+        .into_iter()
+        .map(|entry| entry.path.as_str().to_owned())
+        .collect()
+}
+
+/// `/team` is an anchor alice cannot read, with readable content below it; `/vault` is an
+/// anchor she cannot read with nothing readable below it. Both are linked from `/pub`.
+async fn links_to_unreadable_anchors(app: &TestApp) -> Vec<uuid::Uuid> {
+    app.root().put_text("/team/shared/f.md", "x").await;
+    app.root().put_text("/vault/v.md", "x").await;
+    app.make_carrier("/team", &[("user", "bob", true, true)])
+        .await;
+    app.make_carrier("/team/shared", &[("user", "alice", true, false)])
+        .await;
+    app.make_carrier("/vault", &[("user", "bob", true, true)])
+        .await;
+    app.make_carrier("/pub", &[("user", "alice", true, true)])
+        .await;
+    let mut ids = Vec::new();
+    for (path, target) in [("/pub/team", "/team"), ("/pub/vault", "/vault")] {
+        let created: EntryMeta = link(app, path, target, true).await.json().await.unwrap();
+        ids.push(created.node_id.unwrap());
+    }
+    ids
+}
+
+#[tokio::test]
+async fn stat_shows_a_link_to_a_folder_visible_only_through_its_content() {
+    let app = TestApp::spawn().await;
+    links_to_unreadable_anchors(&app).await;
+    let alice = app.user("alice");
+
+    let shown: EntryMeta = stat(&alice, "/pub/team").await.json().await.unwrap();
+    assert_eq!(shown.kind, NodeKind::Link);
+    assert!(
+        !shown.can_write,
+        "nothing about the target's own node is shown"
+    );
+    assert_eq!(stat(&alice, "/pub/vault").await.status(), 404);
+}
+
+#[tokio::test]
+async fn stat_list_and_lookup_agree_on_links_to_unreadable_anchors() {
+    let app = TestApp::spawn().await;
+    let ids = links_to_unreadable_anchors(&app).await;
+    let alice = app.user("alice");
+
+    assert_eq!(stat(&alice, "/pub/team").await.status(), 200);
+    assert_eq!(stat(&alice, "/pub/vault").await.status(), 404);
+    assert_eq!(list_paths(&alice, "/pub").await, ["/pub/team"]);
+    assert_eq!(lookup_paths(&alice, ids.clone()).await, ["/pub/team"]);
+    assert_eq!(
+        lookup_paths(&app.root(), ids).await,
+        ["/pub/team", "/pub/vault"]
+    );
 }

@@ -11,8 +11,8 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use super::access::{
-    Need, Perm, PermCache, check_requested_path, check_route, obstruction_answer, paths_allow,
-    readable_carrier_ids,
+    Need, Perm, PermCache, check_requested_path, check_route, link_target_visible,
+    obstruction_answer, paths_allow, readable_carrier_ids,
 };
 use super::acl::stored_path;
 use super::audit::{
@@ -842,11 +842,13 @@ struct LookupRow {
     node: NodeRow,
     /// Carrier of a link's target; `None` for other nodes.
     target_carrier: Option<Uuid>,
+    /// Kind of a link's target; `None` for other nodes.
+    target_kind: Option<String>,
 }
 
 /// Nodes by id or external key, at their physical paths. A node is returned only when the
-/// caller can read its carrier and the token's paths cover it; a link, only when the same
-/// holds for its target.
+/// caller can read its carrier and the token's paths cover it; a link, only when its target
+/// is visible (`link_target_visible`).
 pub async fn lookup(
     state: &AppState,
     tenant: Uuid,
@@ -867,7 +869,8 @@ pub async fn lookup(
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
     let rows: Vec<LookupRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NODE_COLUMNS}, t.acl_node_id AS target_carrier FROM {NODE_FROM}
+        "SELECT {NODE_COLUMNS}, t.acl_node_id AS target_carrier, t.kind AS target_kind
+         FROM {NODE_FROM}
          WHERE n.tenant_id = $1 AND (n.id = ANY($2) OR n.external_key = ANY($3))
            AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
          ORDER BY n.path"
@@ -879,7 +882,6 @@ pub async fn lookup(
     .fetch_all(&mut *tx)
     .await?;
 
-    let is_readable = |carrier: Uuid| readable.as_deref().is_none_or(|ids| ids.contains(&carrier));
     let mut cache = PermCache::default();
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
@@ -888,13 +890,24 @@ pub async fn lookup(
             continue;
         }
         if row.node.target_id.is_some() {
-            let target_visible = match (row.target_carrier, row.node.target_path.as_deref()) {
-                (Some(carrier), Some(target)) => {
-                    is_readable(carrier) && paths_allow(caller, &[&stored_path(target)?])
-                }
-                _ => false,
+            let (Some(carrier), Some(kind), Some(target)) = (
+                row.target_carrier,
+                row.target_kind.as_deref(),
+                row.node.target_path.as_deref(),
+            ) else {
+                continue;
             };
-            if !target_visible {
+            let visible = link_target_visible(
+                &mut tx,
+                tenant,
+                caller,
+                &stored_path(target)?,
+                carrier,
+                kind,
+                readable.as_deref(),
+            )
+            .await?;
+            if !visible {
                 continue;
             }
         }

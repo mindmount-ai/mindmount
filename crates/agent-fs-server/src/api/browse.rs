@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use axum::Json;
 use axum::extract::{Query, State};
@@ -13,8 +12,9 @@ use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{
     Need, PermCache, Target, carrier_perm, check_requested_path, classify_target,
-    folder_visibility, paths_allow,
+    folder_visibility, link_target_visible,
 };
+use crate::store::acl::stored_path;
 use crate::store::links::link_target_perm;
 use crate::store::listing::list_children;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
@@ -52,7 +52,7 @@ pub async fn stat(
     let entry =
         match classify_target(&mut tx, tenant, &caller, &resolved, Need::Read, &mut cache).await? {
             Target::Entry(link, _) if link.kind == "link" => {
-                let target_perm = link_target_perm(&mut tx, tenant, &caller, link, max_hops)
+                let target_perm = link_target_perm(&mut tx, tenant, &caller, link)
                     .await?
                     .ok_or_else(|| AppError::not_found(&path))?;
                 link.to_entry(&path, target_perm.write)
@@ -140,14 +140,15 @@ pub async fn list(
         .collect();
 
     let target_ids: Vec<Uuid> = rows.values().filter_map(|row| row.target_id).collect();
-    let target_carriers: HashMap<Uuid, Uuid> = sqlx::query_as::<_, (Uuid, Uuid)>(
-        "SELECT id, acl_node_id FROM nodes WHERE tenant_id = $1 AND id = ANY($2)",
+    let targets: HashMap<Uuid, (Uuid, String)> = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+        "SELECT id, acl_node_id, kind FROM nodes WHERE tenant_id = $1 AND id = ANY($2)",
     )
     .bind(tenant)
     .bind(&target_ids)
     .fetch_all(&mut *tx)
     .await?
     .into_iter()
+    .map(|(id, carrier, kind)| (id, (carrier, kind)))
     .collect();
 
     let mut writable_by_carrier: HashMap<Uuid, bool> = HashMap::new();
@@ -166,24 +167,29 @@ pub async fn list(
         let Some(row) = row else {
             continue;
         };
-        // A link is listed only when its target is readable and inside the token's paths:
-        // its `link_target` would otherwise reveal a path the caller may not see.
+        // A link is listed only when the caller may see its target: its `link_target` would
+        // otherwise reveal a path they may not see.
         let effective_carrier = match row.target_id {
             Some(target) => {
-                let target_path = row
-                    .target_path
-                    .as_deref()
-                    .and_then(|raw| FsPath::parse(raw).ok());
-                if !target_path.is_some_and(|target| paths_allow(&caller, &[&target])) {
-                    continue;
-                }
-                let Some(&carrier) = target_carriers.get(&target) else {
+                let (Some(target_path), Some((carrier, kind))) =
+                    (row.target_path.as_deref(), targets.get(&target))
+                else {
                     continue;
                 };
-                if !readable.as_ref().is_none_or(|ids| ids.contains(&carrier)) {
+                let visible = link_target_visible(
+                    &mut tx,
+                    tenant,
+                    &caller,
+                    &stored_path(target_path)?,
+                    *carrier,
+                    kind,
+                    readable.as_deref(),
+                )
+                .await?;
+                if !visible {
                     continue;
                 }
-                carrier
+                *carrier
             }
             None => row.acl_node_id,
         };

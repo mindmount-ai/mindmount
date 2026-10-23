@@ -256,6 +256,31 @@ pub async fn folder_visibility(
     }))
 }
 
+/// Whether a link may be shown, since its `link_target` names its target: the target must
+/// lie inside the token's paths and be readable, or, for a folder target, be visible through
+/// readable content below it, as `folder_visibility` shows a folder. `stat`, `list` and
+/// `lookup` all decide with this.
+pub async fn link_target_visible(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    target_path: &FsPath,
+    target_carrier: Uuid,
+    target_kind: &str,
+    readable: Option<&[Uuid]>,
+) -> AppResult<bool> {
+    if !paths_allow(caller, &[target_path]) {
+        return Ok(false);
+    }
+    if readable.is_none_or(|ids| ids.contains(&target_carrier)) {
+        return Ok(true);
+    }
+    if target_kind != "dir" {
+        return Ok(false);
+    }
+    has_readable_descendant(conn, tenant, target_path, readable).await
+}
+
 /// What a caller who named a path directly may learn is there.
 pub enum Target<'a> {
     /// A file or link, with the needed access on its carrier.

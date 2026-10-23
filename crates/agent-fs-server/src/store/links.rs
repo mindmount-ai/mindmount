@@ -4,7 +4,8 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Perm, PermCache, carrier_perm, check_route, folder_visibility, paths_allow};
+use super::access::{Perm, carrier_perm, check_route, link_target_visible, readable_carrier_ids};
+use super::acl::stored_path;
 use super::anchors::insert_anchor;
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{
@@ -208,30 +209,36 @@ pub async fn delete_link(
     ))
 }
 
-/// The caller's permission on a link's target, or `None` when the link must stay hidden: its
-/// `link_target` would reveal a path outside the token's paths, or one the caller cannot
-/// see. A target folder counts as seen when `folder_visibility` shows it.
+/// The caller's permission on a link's target, or `None` when the link must stay hidden
+/// (`link_target_visible`). A folder target seen only through readable content below it
+/// grants nothing on its own node.
 pub async fn link_target_perm(
     conn: &mut PgConnection,
     tenant: Uuid,
     caller: &Caller,
     link: &NodeRow,
-    max_hops: u8,
 ) -> AppResult<Option<Perm>> {
-    let target = link
-        .target_path
-        .as_deref()
-        .map(FsPath::parse)
-        .transpose()
-        .map_err(|_| AppError::internal("invalid stored path"))?
+    let target_id = link
+        .target_id
         .ok_or_else(|| AppError::internal("link without a target"))?;
-    if !paths_allow(caller, &[&target]) {
+    let target = fetch_node(conn, tenant, target_id).await?;
+    let readable = readable_carrier_ids(conn, tenant, caller).await?;
+    let visible = link_target_visible(
+        conn,
+        tenant,
+        caller,
+        &stored_path(&target.path)?,
+        target.acl_node_id,
+        &target.kind,
+        readable.as_deref(),
+    )
+    .await?;
+    if !visible {
         return Ok(None);
     }
-    let resolved = resolve(conn, tenant, &target, FollowFinal::Yes, max_hops).await?;
-    if let Some(file) = resolved.node.as_ref().filter(|node| node.kind == "file") {
-        let perm = carrier_perm(conn, tenant, caller, file.acl_node_id).await?;
-        return Ok(perm.read.then_some(perm));
-    }
-    folder_visibility(conn, tenant, caller, &resolved, &mut PermCache::default()).await
+    let perm = carrier_perm(conn, tenant, caller, target.acl_node_id).await?;
+    Ok(Some(Perm {
+        read: perm.read,
+        write: perm.read && perm.write,
+    }))
 }
