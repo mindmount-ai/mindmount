@@ -18,7 +18,8 @@ ACL changes and moves repoint `acl_node_id` with single range updates, so invari
 **Prerequisite:** Plan 1 (`docs/superpowers/plans/2026-10-23-agent-fs-1-foundation.md`) is complete. This plan relies on:
 - `FsPath`, `EntryMeta`, `etag`;
 - `AppError`, `AppState`, `Caller`;
-- `resolve`, `resolve_and_lock`, `lock_paths`, `check`, `carrier_perm`, `paths_allow`, `readable_carrier_ids`;
+- `resolve`, `resolve_and_lock`, `lock_paths`, `check`, `check_traversed_links`, `carrier_perm`, `paths_allow`, `readable_carrier_ids`;
+- `Db::tenant_tx` and `Db::tenant_read_tx` (`REPEATABLE READ READ ONLY`, for multi-query reads);
 - `record_change`, `record_snapshot`, `RequestContext`, `ChangeOp`, `claim_blob`;
 - `ingest`, `commit_write`, `fetch_node`, `has_descendants`, `list_children`;
 - the test harness `TestApp` / `Actor` / `make_carrier` / `owner_sql`.
@@ -46,6 +47,12 @@ Spec rules this plan must keep, verbatim:
 - "`write-batch` is all or nothing … the error names the failing item's index."
 - "`external_key` upserts at the same path only … `external_key_conflict`."
 - "The root anchor `/` is always a carrier. Its entries can be replaced but it cannot be removed."
+
+Decisions this plan applies on top of those rules:
+- Invariant 4 guards *creating or changing* links, anchors, ACL entries and snapshot policy. Ordinary writers may move or delete subtrees that contain links and anchors, provided every carrier in the subtree is writable: relocating or removing them never widens access.
+- `PATCH /v1/metadata` follows links like a write does.
+- An overwrite move replaces the destination like a Unix rename: the moved file inherits from the destination folder.
+- Multi-query reads (`read-batch`) run in `Db::tenant_read_tx`, so metadata and content come from one snapshot.
 
 ## New defaults
 
@@ -1298,7 +1305,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - The target must be a file or a folder. A folder without a row gets an anchor; a path with nothing under it is `not_found`.
   - The link path must be empty (no node, no descendants), otherwise `already_exists`.
   - A link whose physical path is inside its target is `invalid_request`.
-  - Locks: exclusive on the link's physical path, shared on its ancestors and on the target's physical path. Both paths are re-resolved after locking.
+  - Locks: exclusive on the link's physical path; shared on its ancestors, on the target's ancestors, and on the target's physical path. When the target is an implicit folder (an anchor will be created), the target's physical path is locked exclusively instead. Both paths are re-resolved after locking. The target-ancestor locks serialize link creation against an ACL change on a folder above the target, so the new anchor never records a stale carrier. The exclusive lock on an implicit target serializes two creations that would both create its anchor.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1363,6 +1370,25 @@ async fn invalid_links_are_rejected() {
     let body = CreateLinkRequest { path: FsPath::parse("/x").unwrap(), target: FsPath::parse("/a").unwrap(), traverse: false };
     let forbidden = app.user("alice").request(Method::POST, "/v1/links").json(&body).send().await.unwrap();
     assert_eq!(forbidden.status(), 403);
+}
+
+#[tokio::test]
+async fn concurrent_links_to_one_implicit_folder_share_one_anchor() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/shared/doc.md", "x").await;
+    let (first, second) = tokio::join!(link(&app, "/l1", "/shared", false), link(&app, "/l2", "/shared", false));
+    assert_eq!(first.status(), 201);
+    assert_eq!(second.status(), 201);
+
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let anchors: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes WHERE path = '/shared' AND kind = 'dir'")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(anchors, 1);
+    assert_eq!(target_path_of(&app, "/l1").await, "/shared");
+    assert_eq!(target_path_of(&app, "/l2").await, "/shared");
 }
 
 #[tokio::test]
@@ -1433,12 +1459,21 @@ pub async fn create_link(
         let mut tx = state.db.tenant_tx(tenant).await?;
         let target_first = resolve(&mut tx, tenant, target, FollowFinal::Yes, hops).await?;
         let link_first = resolve(&mut tx, tenant, path, FollowFinal::No, hops).await?;
+        let materializes_anchor = target_first.node.is_none();
+        let mut exclusive = vec![link_first.physical.clone()];
         let mut shared = link_first.physical.ancestors();
-        shared.push(target_first.physical.clone());
-        lock_paths(&mut tx, tenant, std::slice::from_ref(&link_first.physical), &shared).await?;
+        shared.extend(target_first.physical.ancestors());
+        if materializes_anchor {
+            exclusive.push(target_first.physical.clone());
+        } else {
+            shared.push(target_first.physical.clone());
+        }
+        lock_paths(&mut tx, tenant, &exclusive, &shared).await?;
         let target_res = resolve(&mut tx, tenant, target, FollowFinal::Yes, hops).await?;
         let link_res = resolve(&mut tx, tenant, path, FollowFinal::No, hops).await?;
-        if target_res.physical != target_first.physical || link_res.physical != link_first.physical {
+        let moved = target_res.physical != target_first.physical || link_res.physical != link_first.physical;
+        let anchor_unlocked = target_res.node.is_none() && !materializes_anchor;
+        if moved || anchor_unlocked {
             tx.rollback().await?;
             continue;
         }
@@ -1594,7 +1629,7 @@ Route:
 - [ ] **Step 6: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test links`
-Expected: 4 tests pass.
+Expected: 5 tests pass.
 
 - [ ] **Step 7: Commit**
 
@@ -1619,13 +1654,17 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - Proto: `MoveRequest { from: FsPath, to: FsPath, #[serde(default)] overwrite: bool }`, `MoveResponse { from: FsPath, to: FsPath, moved: u64 }`.
   - `store::files::delete_file_locked(conn, tenant, request, node: &NodeRow, physical: &FsPath) -> AppResult<()>`: deletes one file, plus `delete` and `unlink` audit rows. Plan 1's `delete_file` now calls it.
   - `store::moves::move_path(state, tenant, caller, request, from, to, overwrite) -> AppResult<MoveResponse>`
+  - `store::moves::LINKS_IN_SUBTREE_SQL` and `store::moves::LINKS_INTO_SUBTREE_SQL` (`pub const`, binds `$1` tenant, `$2` root, `$3`/`$4` descendant bounds). Plan 3's query-plan tests `EXPLAIN` both.
   - Route `POST /v1/move` (`fs:write`).
 - Rules (spec "Move"):
   - Locks: exclusive on both physical paths, shared on their ancestors, then re-resolve.
   - Rejected: moving into itself, or moving the root (`invalid_request`); a destination that exists (`already_exists`) unless `overwrite` and file-onto-file.
   - All or nothing: every carrier in the moved subtree, and the destination, must be writable (`forbidden`).
   - Moved nodes whose carrier lies outside the subtree take the destination's carrier; carriers inside the subtree keep their entries.
-  - A move that leaves a link inside its target is `invalid_request` and is rolled back.
+  - Overwrite replaces the destination file like a Unix rename: if the replaced file was its own carrier, its entries go with it, and the moved file inherits from the destination folder.
+  - Every rebased path must stay within `MAX_PATH_BYTES` (`invalid_path`, checked before anything changes).
+  - Ordinary writers may move subtrees that contain links and anchors. Invariant 4 guards creating links, anchors, ACLs and policy, which widen access. A move only relocates them: content stays governed by each target's carrier, and inner carriers keep their entries. Every carrier in the subtree must still be writable.
+  - A move that leaves a link inside its target is `invalid_request` and is rolled back. The check runs `LINKS_IN_SUBTREE_SQL` and `LINKS_INTO_SUBTREE_SQL`, each driven by one `(tenant_id, path)` range, and compares the paths in Rust.
   - One `move` audit row per node, recording `path`, `old_path`, `acl_node_id` and `old_acl_node_id`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1728,6 +1767,45 @@ async fn links_follow_moved_targets_and_cannot_end_inside_them() {
 
     assert_eq!(mv(&app, "/me", "/archive/c1/me", false).await.status(), 400, "link would sit inside its target");
     assert_eq!(app.root().get_file("/me/c1/t.md").await.status(), 200, "rolled back");
+}
+
+#[tokio::test]
+async fn overwriting_a_file_that_is_its_own_carrier_inherits_the_destination_folder() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/a.md", "new").await;
+    app.root().put_text("/dst/f.md", "old").await;
+    acl(&app, "/dst", "carol", true).await;
+    acl(&app, "/dst/f.md", "bob", true).await;
+    assert_eq!(mv(&app, "/a.md", "/dst/f.md", true).await.status(), 200);
+    assert_eq!(app.user("carol").get_file("/dst/f.md").await.text().await.unwrap(), "new");
+    assert_eq!(app.user("bob").get_file("/dst/f.md").await.status(), 404, "the replaced file's entries are gone");
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn rejects_a_move_whose_rebased_paths_get_too_long() {
+    let app = TestApp::spawn().await;
+    let deep = format!("/a{}", format!("/{}", "x".repeat(250)).repeat(15));
+    app.root().put_text(&format!("{deep}/f.md"), "x").await;
+    let destination = format!("/{}/{}", "y".repeat(250), "z".repeat(250));
+    let response = mv(&app, "/a", &destination, false).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(app.root().get_file(&format!("{deep}/f.md")).await.status(), 200, "nothing moved");
+}
+
+#[tokio::test]
+async fn a_writer_moves_a_folder_that_contains_a_link() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/real/doc.md", "hi").await;
+    app.root().put_text("/work/notes.md", "x").await;
+    let link = CreateLinkRequest { path: p("/work/ref"), target: p("/real"), traverse: false };
+    app.root().request(Method::POST, "/v1/links").json(&link).send().await.unwrap();
+
+    let body = MoveRequest { from: p("/work"), to: p("/archive/work"), overwrite: false };
+    let response = app.user("alice").request(Method::POST, "/v1/move").json(&body).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(app.user("alice").get_file("/archive/work/ref/doc.md").await.text().await.unwrap(), "hi");
+    assert_carrier_invariant(&app).await;
 }
 ```
 
@@ -1839,7 +1917,7 @@ Run `cargo test -p agent-fs-server --test files_delete`. Plan 1's 4 delete tests
 use std::collections::HashSet;
 
 use agent_fs_proto::api::MoveResponse;
-use agent_fs_proto::path::FsPath;
+use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -1876,22 +1954,49 @@ async fn subtree(conn: &mut PgConnection, tenant: Uuid, root: &FsPath) -> AppRes
     .await?)
 }
 
-/// True when some link touching `root`'s subtree sits at or inside its own target.
+/// `(link path, target path)` for links that sit in a subtree. Driven by the
+/// `(tenant_id, path)` range on the link side. `$2` is the root, `$3`/`$4` its descendant bounds.
+pub const LINKS_IN_SUBTREE_SQL: &str = "SELECT l.path, t.path FROM nodes l
+ JOIN nodes t ON t.tenant_id = l.tenant_id AND t.id = l.target_id
+ WHERE l.tenant_id = $1 AND l.kind = 'link' AND (l.path = $2 OR (l.path > $3 AND l.path < $4))";
+
+/// `(link path, target path)` for links whose target sits in a subtree. Driven by the
+/// `(tenant_id, path)` range on the target side, then `nodes_target`.
+pub const LINKS_INTO_SUBTREE_SQL: &str = "SELECT l.path, t.path FROM nodes t
+ JOIN nodes l ON l.tenant_id = t.tenant_id AND l.target_id = t.id
+ WHERE t.tenant_id = $1 AND (t.path = $2 OR (t.path > $3 AND t.path < $4))";
+
+/// True when some link touching `root`'s subtree sits at or inside its own target. Two
+/// queries, each driven by one index range: an `OR` across both join sides could use neither.
 async fn link_inside_its_target(conn: &mut PgConnection, tenant: Uuid, root: &FsPath) -> AppResult<bool> {
     let (lo, hi) = root.descendant_bounds();
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM nodes l JOIN nodes t ON t.tenant_id = l.tenant_id AND t.id = l.target_id
-            WHERE l.tenant_id = $1 AND l.kind = 'link'
-              AND (l.path = t.path OR (l.path > t.path || '/' AND l.path < t.path || '0'))
-              AND (l.path = $2 OR (l.path > $3 AND l.path < $4) OR t.path = $2 OR (t.path > $3 AND t.path < $4)))",
-    )
-    .bind(tenant)
-    .bind(root.as_str())
-    .bind(lo)
-    .bind(hi)
-    .fetch_one(&mut *conn)
-    .await?)
+    for sql in [LINKS_IN_SUBTREE_SQL, LINKS_INTO_SUBTREE_SQL] {
+        let pairs: Vec<(String, String)> = sqlx::query_as(sql)
+            .bind(tenant)
+            .bind(root.as_str())
+            .bind(&lo)
+            .bind(&hi)
+            .fetch_all(&mut *conn)
+            .await?;
+        for (link, target) in pairs {
+            let link = FsPath::parse(&link).map_err(AppError::invalid_path)?;
+            let target = FsPath::parse(&target).map_err(AppError::invalid_path)?;
+            if link.is_same_or_descendant_of(&target) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Rejects a move whose deepest rebased path would exceed `MAX_PATH_BYTES`. Segments are
+/// unchanged by a rebase, so the total length is the only rule that can break.
+fn check_rebased_lengths(rows: &[SubtreeRow], src: &FsPath, dst: &FsPath) -> AppResult<()> {
+    let longest = rows.iter().map(|r| r.path.len()).max().unwrap_or(0);
+    if longest - src.as_str().len() + dst.as_str().len() > MAX_PATH_BYTES {
+        return Err(AppError::invalid_path(PathError::TooLong));
+    }
+    Ok(())
 }
 
 pub async fn move_path(
@@ -1934,15 +2039,19 @@ pub async fn move_path(
         if rows.is_empty() {
             return Err(AppError::not_found(from));
         }
+        check_rebased_lengths(&rows, &src.physical, &dst.physical)?;
         let single_file = rows.len() == 1 && rows[0].path == src.physical.as_str() && rows[0].kind == "file";
-        match &dst.node {
+        let destination_carrier = match &dst.node {
             Some(existing) if overwrite && single_file && existing.kind == "file" => {
                 delete_file_locked(&mut tx, tenant, request, existing, &dst.physical).await?;
+                // The replaced file may have been its own carrier, and that carrier is gone
+                // now. Like a Unix rename, the moved file inherits from the destination folder.
+                resolve(&mut tx, tenant, to, FollowFinal::No, hops).await?.carrier_id
             }
             Some(_) => return Err(AppError::already_exists(to)),
             None if has_descendants(&mut tx, tenant, &dst.physical).await? => return Err(AppError::already_exists(to)),
-            None => {}
-        }
+            None => dst.carrier_id,
+        };
 
         if !caller.bypasses_acl() {
             let carriers: HashSet<Uuid> = rows.iter().map(|r| r.acl_node_id).collect();
@@ -1963,7 +2072,7 @@ pub async fn move_path(
         .bind(src.physical.as_str())
         .bind(&lo)
         .bind(&hi)
-        .bind(dst.carrier_id)
+        .bind(destination_carrier)
         .bind(&inner_carriers)
         .execute(&mut *tx)
         .await?;
@@ -1988,7 +2097,7 @@ pub async fn move_path(
         for row in &rows {
             let old_path = FsPath::parse(&row.path).map_err(AppError::invalid_path)?;
             let new_path = old_path.rebase(&src.physical, &dst.physical);
-            let new_carrier = if inner_carriers.contains(&row.acl_node_id) { row.acl_node_id } else { dst.carrier_id };
+            let new_carrier = if inner_carriers.contains(&row.acl_node_id) { row.acl_node_id } else { destination_carrier };
             record_change(
                 &mut tx,
                 tenant,
@@ -2053,7 +2162,7 @@ In `src/api/mod.rs`, add `pub mod tree_ops;` and:
 - [ ] **Step 7: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test moves --test files_delete`
-Expected: 5 + 4 tests pass.
+Expected: 8 + 4 tests pass.
 
 - [ ] **Step 8: Commit**
 
@@ -2081,7 +2190,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - Route `POST /v1/delete-folder` (`fs:write`).
 - Rules (spec "Delete"):
   - All or nothing: every carrier in the subtree must be writable.
-  - A subtree containing anchors needs `fs:admin`.
+  - Ordinary writers may delete subtrees that contain links and anchors. Invariant 4 guards creating links, anchors, ACLs and policy, which widen access; deleting them only removes access. The writable-carrier rule above still applies to every carrier in the subtree, including anchors that carry ACLs.
   - An exclusive lock on the folder, shared locks on its ancestors.
   - A link at the path, or a file at the path, is `invalid_request`. The root is `invalid_request`. An empty path is `not_found`.
   - Audit: `delete` for each file or anchor, `unlink` for each link (inside the subtree, or outside it but targeting inside).
@@ -2125,12 +2234,17 @@ async fn deletes_everything_under_the_folder() {
 }
 
 #[tokio::test]
-async fn anchors_need_admin_and_read_only_parts_block_everything() {
+async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything() {
     let app = TestApp::spawn().await;
     app.root().put_text("/d/a.md", "x").await;
+    app.root().put_text("/real/r.md", "x").await;
     let anchor = PutAnchorRequest { path: p("/d/kept"), snapshots: Some(true) };
     app.root().request(Method::PUT, "/v1/anchors").json(&anchor).send().await.unwrap();
-    assert_eq!(delete_folder(app.user("alice"), "/d").await.status(), 403);
+    let link = CreateLinkRequest { path: p("/d/ref"), target: p("/real"), traverse: false };
+    app.root().request(Method::POST, "/v1/links").json(&link).send().await.unwrap();
+    assert_eq!(delete_folder(app.user("alice"), "/d").await.status(), 200);
+    assert_eq!(count(&app, "SELECT count(*) FROM nodes WHERE path = '/d' OR path LIKE '/d/%'").await, 0);
+    assert_eq!(count(&app, "SELECT count(*) FROM nodes WHERE path = '/real/r.md'").await, 1, "the link's target is kept");
 
     app.root().put_text("/e/a.md", "x").await;
     app.root().put_text("/e/ro/b.md", "x").await;
@@ -2141,8 +2255,6 @@ async fn anchors_need_admin_and_read_only_parts_block_everything() {
     app.root().request(Method::PUT, "/v1/acl").json(&acl).send().await.unwrap();
     assert_eq!(delete_folder(app.user("alice"), "/e").await.status(), 403);
     assert_eq!(count(&app, "SELECT count(*) FROM nodes WHERE path = '/e/a.md'").await, 1);
-
-    assert_eq!(delete_folder(app.root(), "/d").await.status(), 200);
 }
 
 #[tokio::test]
@@ -2258,9 +2370,6 @@ pub async fn delete_folder(
             return Err(AppError::not_found(path));
         }
         if !caller.bypasses_acl() {
-            if doomed.iter().any(|r| r.kind == "dir") {
-                return Err(AppError::forbidden("the folder contains anchors; deleting it requires fs:admin"));
-            }
             let carriers: HashSet<Uuid> = doomed.iter().map(|r| r.acl_node_id).collect();
             for carrier in carriers {
                 if !carrier_perm(&mut tx, tenant, caller, carrier).await?.write {
@@ -2405,6 +2514,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Rules (spec "Edit"):
   - Lock and check `if_version` first.
   - The file must be text: inline, or a blob of at most 5 MB.
+  - The edited text is built in memory, so it is held to the same cap (`edit_blob_max_bytes`). Its length is computed with checked arithmetic from the occurrence count before any allocation; overflow or a result above the cap is `too_large`. Without this, a `replace_all` of one byte by 1 MB in a 5 MB file would try to allocate terabytes.
   - `old` must occur exactly once unless `replace_all`. Zero occurrences, or several without `replace_all`, is `invalid_request`.
   - The edited text is re-stored inline or as a blob according to the tenant's inline limit.
   - Audit op `edit`, plus a snapshot if the policy says so.
@@ -2483,6 +2593,16 @@ async fn binary_files_and_folders_cannot_be_edited() {
     assert_eq!(send(app.root(), &edit("/b.bin", "x", "y", false, None)).await.status(), 400);
     app.root().put_text("/d/x.md", "x").await;
     assert_eq!(send(app.root(), &edit("/d", "x", "y", false, None)).await.status(), 404);
+}
+
+#[tokio::test]
+async fn an_edit_that_would_grow_past_the_cap_is_rejected_before_allocating() {
+    let app = TestApp::spawn_with(|config| config.limits.edit_blob_max_bytes = 1_000).await;
+    app.root().put_text("/a.md", &"a".repeat(600)).await;
+    let response = send(app.root(), &edit("/a.md", "a", "bb", true, None)).await;
+    assert_eq!(response.status(), 413);
+    assert_eq!(app.root().get_file("/a.md").await.text().await.unwrap(), "a".repeat(600), "unchanged");
+    assert_eq!(send(app.root(), &edit("/a.md", "aa", "b", true, None)).await.status(), 200, "shrinking is fine");
 }
 ```
 
@@ -2568,18 +2688,27 @@ use crate::ingest::{IngestLimits, ingest};
 
 const MAX_RESOLVE_RETRIES: usize = 3;
 
-fn apply_edit(text: &str, edit: &EditRequest) -> AppResult<String> {
+/// Length of the edited text, or `None` on overflow.
+fn edited_len(text_len: usize, replaced: usize, old_len: usize, new_len: usize) -> Option<u64> {
+    let removed = replaced.checked_mul(old_len)?;
+    let added = replaced.checked_mul(new_len)?;
+    let len = text_len.checked_sub(removed)?.checked_add(added)?;
+    u64::try_from(len).ok()
+}
+
+fn apply_edit(text: &str, edit: &EditRequest, max_output_bytes: u64) -> AppResult<String> {
     let occurrences = text.matches(edit.old.as_str()).count();
     if occurrences == 0 {
         return Err(AppError::invalid_request("old text not found"));
     }
-    if edit.replace_all {
-        return Ok(text.replace(&edit.old, &edit.new));
-    }
-    if occurrences > 1 {
+    if occurrences > 1 && !edit.replace_all {
         return Err(AppError::invalid_request(format!("old text occurs {occurrences} times; set replace_all")));
     }
-    Ok(text.replacen(&edit.old, &edit.new, 1))
+    let output_len = edited_len(text.len(), occurrences, edit.old.len(), edit.new.len());
+    if output_len.is_none_or(|len| len > max_output_bytes) {
+        return Err(AppError::too_large(format!("the edited file would exceed {max_output_bytes} bytes")));
+    }
+    Ok(text.replace(&edit.old, &edit.new))
 }
 
 pub async fn edit_file(
@@ -2612,7 +2741,7 @@ pub async fn edit_file(
         }
 
         let text = read_text(state, &mut tx, tenant, &node, limits.edit_blob_max_bytes).await?;
-        let edited = apply_edit(&text, edit)?;
+        let edited = apply_edit(&text, edit, limits.edit_blob_max_bytes)?;
         let ingest_limits = IngestLimits {
             inline_max: settings.inline_text_max_bytes,
             max_file_bytes: limits.max_file_bytes,
@@ -2686,7 +2815,7 @@ Route:
 - [ ] **Step 7: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test edit --test files_write`
-Expected: 4 edit tests pass; the Plan 1 write tests still pass.
+Expected: 5 edit tests pass; the Plan 1 write tests still pass.
 
 - [ ] **Step 8: Commit**
 
@@ -2711,7 +2840,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Produces:
   - Proto: `SetMetadataRequest { path: FsPath, metadata: serde_json::Value, if_version: Option<i64> }`.
   - `store::edit::set_metadata(state, tenant, caller, request, body: &SetMetadataRequest) -> AppResult<EntryMeta>`
-  - Route `PATCH /v1/metadata` (`fs:write`). It replaces `nodes.metadata` on any existing node (file, anchor or link), bumps the version, and writes a `metadata` audit row. Serialized metadata larger than `limits.metadata_max_bytes` is `too_large`.
+  - Route `PATCH /v1/metadata` (`fs:write`). It replaces `nodes.metadata` on an existing file or anchor, bumps the version, and writes a `metadata` audit row. Serialized metadata larger than `limits.metadata_max_bytes` is `too_large`.
+- Rules:
+  - Links are followed, as for writes: patching a link path changes the metadata of the file or folder it points at. A link's own row carries no metadata of interest, so it is not addressable here.
 
 - [ ] **Step 1: Append the failing tests to `tests/edit.rs`**
 
@@ -2742,6 +2873,21 @@ async fn metadata_patch_replaces_bumps_version_and_audits() {
         if_version: None,
     };
     assert_eq!(app.root().request(Method::PATCH, "/v1/metadata").json(&huge).send().await.unwrap().status(), 413);
+}
+
+#[tokio::test]
+async fn metadata_patch_through_a_link_changes_the_target() {
+    use agent_fs_proto::api::CreateLinkRequest;
+
+    let app = TestApp::spawn().await;
+    app.root().put_text("/m.md", "x").await;
+    let link = CreateLinkRequest { path: FsPath::parse("/alias.md").unwrap(), target: FsPath::parse("/m.md").unwrap(), traverse: false };
+    app.root().request(Method::POST, "/v1/links").json(&link).send().await.unwrap();
+    let body = SetMetadataRequest { path: FsPath::parse("/alias.md").unwrap(), metadata: serde_json::json!({"k": 1}), if_version: None };
+    assert_eq!(app.root().request(Method::PATCH, "/v1/metadata").json(&body).send().await.unwrap().status(), 200);
+
+    let target: EntryMeta = app.root().request(Method::GET, "/v1/stat").query(&[("path", "/m.md")]).send().await.unwrap().json().await.unwrap();
+    assert_eq!(target.metadata.unwrap()["k"], 1);
 }
 ```
 
@@ -2860,7 +3006,7 @@ Route:
 - [ ] **Step 5: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test edit`
-Expected: 5 tests pass.
+Expected: 7 tests pass.
 
 - [ ] **Step 6: Commit**
 
@@ -2888,7 +3034,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - Proto:
     - `WriteBatchItem { path: FsPath, content: String, media_type: Option<String>, external_key: Option<String>, metadata: Option<Value>, if_version: Option<i64> }`
     - `WriteBatchRequest { items: Vec<WriteBatchItem> }`, `WriteBatchResponse { items: Vec<EntryMeta> }` (same order as the request)
-  - `store::resolver::resolve_batch(conn, tenant, paths: &[FsPath], max_hops: u8) -> AppResult<Vec<Resolved>>`. It runs one query for every chain, and falls back to `resolve` per item only for items that cross a link. Links are followed, including a final one.
+  - `store::resolver::resolve_batch(conn, tenant, paths: &[FsPath], max_hops: u8) -> AppResult<Vec<Resolved>>`. It runs one query for every chain, and falls back to `resolve` per item only for items that cross a link. Links are followed, including a final one. A resolution error (`not_a_directory`, `link_loop`, `not_found` on a dangling link) carries the failing item's `item_index`.
   - `store::access::PermCache` (`Default`) and `check_cached(conn, tenant, caller, resolved, need, cache: &mut PermCache) -> AppResult<Perm>`. Same semantics as `check`, but each carrier is queried once.
   - `store::audit::record_changes_batch(conn, tenant, request, records: &[ChangeRecord<'_>]) -> AppResult<HashMap<Uuid, i64>>`: node id to change id, in one `INSERT … SELECT FROM unnest`.
   - `store::batch::write_batch(state, tenant, caller, request, items: &[WriteBatchItem]) -> AppResult<Vec<EntryMeta>>`
@@ -2897,8 +3043,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Rules (spec "Writes", item 5):
   - One transaction; all or nothing; every error carries `item_index`.
   - Item content is UTF-8 text no longer than the tenant's inline limit; larger or binary content goes through `PUT`.
-  - Paths may not repeat, may not nest inside another item's path, and may not map to the same physical path.
-  - `external_key` only upserts at the same path; otherwise `external_key_conflict`.
+  - Paths may not repeat, may not nest inside another item's path, and may not map to the same physical path. Nesting is checked twice: on the requested paths before any query, and on the physical paths under the locks, because a link can make `/alias/new` and `/target/new/child` nest although their requested paths do not. A nested item fails with `not_a_directory` on the descendant item.
+  - `external_key` only upserts at the same path; otherwise `external_key_conflict`. Two batches can both pass the key precheck and race on the `nodes_external_key` unique index. The loser's unique violation is reported as `external_key_conflict`, with the item index of the item whose key appears in the violation detail.
   - The `nodes` update and insert are each one statement, and so is the audit insert.
 
 - [ ] **Step 1: Write the failing tests**
@@ -2974,6 +3120,55 @@ async fn validation_errors_name_the_item() {
     let huge = "x".repeat(300 * 1024);
     let (status, _, index) = error_of(batch(&app, vec![item("/big.md", &huge)]).await).await;
     assert_eq!((status, index), (413, Some(0)));
+}
+
+#[tokio::test]
+async fn resolution_errors_name_the_item() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/f.md", "x").await;
+    let (status, code, index) = error_of(batch(&app, vec![item("/ok.md", "x"), item("/f.md/x.md", "y")]).await).await;
+    assert_eq!((status, code.as_str(), index), (409, "not_a_directory", Some(1)));
+}
+
+#[tokio::test]
+async fn items_that_nest_through_a_link_are_rejected() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/target/existing.md", "x").await;
+    let link = CreateLinkRequest { path: FsPath::parse("/alias").unwrap(), target: FsPath::parse("/target").unwrap(), traverse: false };
+    app.root().request(Method::POST, "/v1/links").json(&link).send().await.unwrap();
+
+    let (status, code, index) = error_of(batch(&app, vec![item("/alias/new", "a"), item("/target/new/child", "b")]).await).await;
+    assert_eq!((status, code.as_str(), index), (409, "not_a_directory", Some(1)));
+    assert_eq!(count(&app, "SELECT count(*) FROM nodes WHERE path LIKE '/target/new%'").await, 0);
+}
+
+#[tokio::test]
+async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/seed.md", "x").await;
+    let tenant = app.tenant_uuid().await;
+
+    // A concurrent writer inserts the key without committing: the batch's precheck cannot see
+    // it, and the batch's insert then waits on the unique index until the writer commits.
+    let mut racer = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256, size_bytes, created_by, modified_by)
+         SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', sha256('x'::bytea), 1, 'racer', 'racer'
+         FROM nodes WHERE path = '/'",
+    )
+    .execute(&mut *racer)
+    .await
+    .unwrap();
+    let commit_later = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        racer.commit().await.unwrap();
+    };
+    let mut keyed = item("/kb/x.md", "x");
+    keyed.external_key = Some("src:race".into());
+    let (response, ()) = tokio::join!(batch(&app, vec![item("/kb/plain.md", "p"), keyed]), commit_later);
+
+    let (status, code, index) = error_of(response).await;
+    assert_eq!((status, code.as_str(), index), (409, "external_key_conflict", Some(1)));
 }
 
 #[tokio::test]
@@ -3143,8 +3338,9 @@ pub async fn resolve_batch(conn: &mut PgConnection, tenant: Uuid, paths: &[FsPat
     let rows: HashMap<String, NodeRow> = rows.into_iter().map(|r| (r.path.clone(), r)).collect();
 
     let mut resolved = Vec::with_capacity(paths.len());
-    for path in paths {
-        match evaluate_chain(path, path, &rows, FollowFinal::Yes)? {
+    for (index, path) in paths.iter().enumerate() {
+        let at_item = |error: AppError| error.with_item_index(index);
+        match evaluate_chain(path, path, &rows, FollowFinal::Yes).map_err(at_item)? {
             ChainOutcome::Done { carrier_id, snapshots, node } => resolved.push(Resolved {
                 requested: path.clone(),
                 physical: path.clone(),
@@ -3153,7 +3349,9 @@ pub async fn resolve_batch(conn: &mut PgConnection, tenant: Uuid, paths: &[FsPat
                 snapshots,
                 traversed_links: Vec::new(),
             }),
-            ChainOutcome::Follow { .. } => resolved.push(resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await?),
+            ChainOutcome::Follow { .. } => {
+                resolved.push(resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await.map_err(at_item)?);
+            }
         }
     }
     Ok(resolved)
@@ -3360,6 +3558,41 @@ pub async fn write_batch(
     Err(AppError::unavailable("paths kept changing during the batch; retry"))
 }
 
+/// Links can make two items nest physically although their requested paths do not
+/// (`/alias/new` and `/target/new/child` with `/alias -> /target`). Inserting both would put a
+/// file above another node (invariant 2), so the descendant item fails.
+fn reject_physical_nesting(resolved: &[Resolved]) -> AppResult<()> {
+    let physical: HashSet<&str> = resolved.iter().map(|r| r.physical.as_str()).collect();
+    for (index, r) in resolved.iter().enumerate() {
+        if r.physical.ancestors().iter().any(|a| physical.contains(a.as_str())) {
+            return Err(AppError::not_a_directory(&r.requested).with_item_index(index));
+        }
+    }
+    Ok(())
+}
+
+/// Another transaction can claim an `external_key` between the precheck and this write, and
+/// the unique index then rejects ours. Report that as the conflict it is, naming the item
+/// whose key appears in the violation detail (`Key (tenant_id, external_key)=(…, key)`).
+fn external_key_race<'p>(batch: &'p [&'p Prepared<'p>]) -> impl Fn(sqlx::Error) -> AppError + 'p {
+    move |error| {
+        let Some(db) = error.as_database_error() else { return AppError::from(error) };
+        let is_key_violation = db.is_unique_violation() && db.constraint().is_some_and(|c| c.contains("external_key"));
+        if !is_key_violation {
+            return AppError::from(error);
+        }
+        let detail = db.try_downcast_ref::<sqlx::postgres::PgDatabaseError>().and_then(|pg| pg.detail()).unwrap_or_default();
+        let culprit = batch.iter().find_map(|p| {
+            let key = p.item.external_key.as_deref()?;
+            detail.contains(&format!(", {key})")).then_some((p.index, key))
+        });
+        match culprit {
+            Some((index, key)) => AppError::external_key_conflict(key).with_item_index(index),
+            None => AppError::external_key_conflict("claimed by a concurrent write"),
+        }
+    }
+}
+
 struct Prepared<'a> {
     index: usize,
     item: &'a WriteBatchItem,
@@ -3387,6 +3620,7 @@ async fn write_locked_batch(
             return Err(AppError::is_a_directory(&r.requested).with_item_index(index));
         }
     }
+    reject_physical_nesting(resolved)?;
 
     let existing_ids: Vec<Uuid> = resolved.iter().filter_map(|r| r.node.as_ref().map(|n| n.id)).collect();
     let versions: HashMap<Uuid, i64> = sqlx::query_as::<_, (Uuid, i64)>(
@@ -3526,7 +3760,8 @@ async fn apply_updates(conn: &mut PgConnection, tenant: Uuid, request: &RequestC
     .bind(&keys)
     .bind(&request.actor)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .map_err(external_key_race(updates))?;
     Ok(())
 }
 
@@ -3566,10 +3801,15 @@ async fn apply_inserts(
     .bind(&keys)
     .bind(&request.actor)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .map_err(external_key_race(inserts))?;
     Ok(rows.into_iter().collect())
 }
 ```
+
+`AppError::external_key_conflict` maps to `409 external_key_conflict`. Each partition of the
+`nodes_external_key` index gets its own index name derived from the parent's, so the
+constraint name is matched with `contains("external_key")` rather than equality.
 
 Add `pub mod batch;` to `store/mod.rs`.
 
@@ -3624,7 +3864,7 @@ In `app.rs::router`, call `crate::api::routes(&state.config.limits)`. Add `pub m
 - [ ] **Step 9: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test batch --test resolver`
-Expected: 6 batch tests and 6 resolver tests pass.
+Expected: 9 batch tests and 6 resolver tests pass.
 
 - [ ] **Step 10: Commit**
 
@@ -3644,6 +3884,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Modify: `crates/agent-fs-server/tests/batch.rs` (append tests)
 
 **Interfaces:**
+- Consumes (Plan 1): `Db::tenant_read_tx(tenant)` (a `REPEATABLE READ READ ONLY` tenant transaction), `access::check_traversed_links(conn, tenant, caller, resolved) -> AppResult<()>` (`not_found` when a traversed link's carrier is unreadable), `files::has_descendants`.
 - Produces:
   - Proto:
     - `ReadBatchRequest { paths: Option<Vec<FsPath>>, prefix: Option<FsPath>, max_bytes: Option<usize> }`: exactly one of `paths` or `prefix`.
@@ -3656,9 +3897,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - `POST /v1/read-batch` (`fs:read`) returns `application/x-ndjson`: one `ReadBatchItem` per line, then one `ReadBatchSummary`.
   - `POST /v1/lookup` (`fs:read`) returns `LookupResponse`.
 - Rules:
-  - **`paths` mode:** at most `limits.batch_max_paths` paths. Each item reports its own error (`not_found`, `is_a_directory`) and never fails the whole response.
-  - **`prefix` mode:** returns readable files under the prefix in byte order. It does not descend into links; searching through links is `glob`/`grep` in Plan 3. Paths are shown under the requested prefix.
-  - **Both modes:** blob files return `meta` without `content`. Output stops when the next item's content would exceed `max_bytes` (default and cap: `limits.read_batch_max_bytes`); the summary then says `complete: false`.
+  - **`paths` mode:** at most `limits.batch_max_paths` paths. Each item reports its own error and never fails the whole response: `not_found`, or `is_a_directory` for an anchor or an implicit folder.
+  - **`prefix` mode:** returns readable files under the prefix in byte order. It does not descend into links; searching through links is `glob`/`grep` in Plan 3. Paths are shown under the requested prefix. Every link traversed to reach the prefix must be readable (`check_traversed_links`); otherwise the request is `not_found`, exactly like a normal read through that link. At most `limits.batch_max_paths` entries.
+  - **Both modes:** blob files return `meta` without `content`. Each entry costs its content bytes plus its path bytes plus `ENTRY_OVERHEAD_BYTES` (256, for `meta` and JSON framing), so empty and blob files are not free. Output stops when the next entry would exceed `max_bytes` (default and cap: `limits.read_batch_max_bytes`) or the entry cap; the summary then says `complete: false`.
+  - **Consistency:** both modes read inside `Db::tenant_read_tx` (`REPEATABLE READ READ ONLY`), so every entry's metadata and content come from one snapshot.
   - **`lookup`:** returns only nodes whose carrier the caller can read and whose physical path passes `paths`. It returns physical paths. At most `limits.batch_max_paths` ids or keys.
 
 The response is assembled in memory up to `read_batch_max_bytes` (32 MiB by default) and
@@ -3685,7 +3927,7 @@ async fn read_batch_by_paths_reports_per_item_errors() {
     app.root().put_text("/d/x.md", "x").await;
     app.root().request(Method::PUT, &common::Actor::file_url("/b.bin")).body(vec![0xff_u8; 10]).send().await.unwrap();
     let request = ReadBatchRequest {
-        paths: Some(["/a.md", "/missing.md", "/b.bin"].iter().map(|p| FsPath::parse(p).unwrap()).collect()),
+        paths: Some(["/a.md", "/missing.md", "/b.bin", "/d"].iter().map(|p| FsPath::parse(p).unwrap()).collect()),
         prefix: None,
         max_bytes: None,
     };
@@ -3696,7 +3938,9 @@ async fn read_batch_by_paths_reports_per_item_errors() {
     assert_eq!(missing.error, Some(ErrorCode::NotFound));
     let ReadBatchLine::Item(blob) = &lines[2] else { panic!() };
     assert!(blob.meta.is_some() && blob.content.is_none());
-    assert!(matches!(lines[3], ReadBatchLine::Summary(ref s) if s.complete));
+    let ReadBatchLine::Item(folder) = &lines[3] else { panic!() };
+    assert_eq!(folder.error, Some(ErrorCode::IsADirectory), "implicit folder");
+    assert!(matches!(lines[4], ReadBatchLine::Summary(ref s) if s.complete));
 }
 
 #[tokio::test]
@@ -3716,10 +3960,66 @@ async fn read_batch_by_prefix_hides_unreadable_files_and_respects_the_budget() {
     let lines = read_batch(app.user("alice"), &all).await;
     assert_eq!(lines.len(), 6, "5 readable files + summary");
 
-    let budget = ReadBatchRequest { paths: None, prefix: Some(FsPath::parse("/kb").unwrap()), max_bytes: Some(25) };
+    // Each entry costs 256 (overhead) + 9 (path "/kb/fN.md") + 10 (content) = 275 bytes.
+    let budget = ReadBatchRequest { paths: None, prefix: Some(FsPath::parse("/kb").unwrap()), max_bytes: Some(600) };
     let lines = read_batch(app.user("alice"), &budget).await;
-    assert_eq!(lines.len(), 3, "2 files fit in 25 bytes + summary");
+    assert_eq!(lines.len(), 3, "2 entries fit in 600 bytes + summary");
     assert!(matches!(lines[2], ReadBatchLine::Summary(ref s) if !s.complete));
+}
+
+#[tokio::test]
+async fn empty_files_still_consume_the_budget_and_the_entry_cap() {
+    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 10).await;
+    let items: Vec<_> = (0..20).map(|i| item(&format!("/empty/e{i:02}.md"), "")).collect();
+    assert_eq!(batch(&app, items).await.status(), 200);
+
+    let capped = ReadBatchRequest { paths: None, prefix: Some(FsPath::parse("/empty").unwrap()), max_bytes: None };
+    let lines = read_batch(app.root(), &capped).await;
+    assert_eq!(lines.len(), 11, "10 entries (the cap) + summary");
+    assert!(matches!(lines[10], ReadBatchLine::Summary(ref s) if !s.complete));
+
+    let small = ReadBatchRequest { paths: None, prefix: Some(FsPath::parse("/empty").unwrap()), max_bytes: Some(1_000) };
+    let lines = read_batch(app.root(), &small).await;
+    assert_eq!(lines.len(), 4, "3 entries of 269 bytes (256 + 13-byte path) fit in 1,000 + summary");
+    assert!(matches!(lines[3], ReadBatchLine::Summary(ref s) if !s.complete));
+}
+
+#[tokio::test]
+async fn prefix_through_an_unreadable_link_is_not_found() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/shared/doc.md", "x").await;
+    app.root().put_text("/private/own.md", "x").await;
+    let link = CreateLinkRequest { path: FsPath::parse("/private/alias").unwrap(), target: FsPath::parse("/shared").unwrap(), traverse: false };
+    app.root().request(Method::POST, "/v1/links").json(&link).send().await.unwrap();
+    let acl = SetAclRequest {
+        path: FsPath::parse("/private").unwrap(),
+        entries: vec![AclEntry { principal_type: PrincipalType::User, principal_id: "bob".into(), can_read: true, can_write: true }],
+    };
+    app.root().request(Method::PUT, "/v1/acl").json(&acl).send().await.unwrap();
+
+    let request = ReadBatchRequest { paths: None, prefix: Some(FsPath::parse("/private/alias").unwrap()), max_bytes: None };
+    let response = app.user("alice").request(Method::POST, "/v1/read-batch").json(&request).send().await.unwrap();
+    assert_eq!(response.status(), 404, "alice can read /shared but not the link that leads there");
+    assert_eq!(read_batch(app.user("bob"), &request).await.len(), 2, "1 file + summary");
+}
+
+#[tokio::test]
+async fn item_errors_do_not_reveal_unreadable_files() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/private/secret.md", "x").await;
+    let acl = SetAclRequest {
+        path: FsPath::parse("/private").unwrap(),
+        entries: vec![AclEntry { principal_type: PrincipalType::User, principal_id: "bob".into(), can_read: true, can_write: true }],
+    };
+    app.root().request(Method::PUT, "/v1/acl").json(&acl).send().await.unwrap();
+
+    let request = ReadBatchRequest { paths: Some(vec![FsPath::parse("/private/secret.md/x").unwrap()]), prefix: None, max_bytes: None };
+    let error_of = |lines: Vec<ReadBatchLine>| match &lines[0] {
+        ReadBatchLine::Item(item) => item.error,
+        ReadBatchLine::Summary(_) => panic!("expected an item"),
+    };
+    assert_eq!(error_of(read_batch(app.user("alice"), &request).await), Some(ErrorCode::NotFound));
+    assert_eq!(error_of(read_batch(app.user("bob"), &request).await), Some(ErrorCode::NotADirectory));
 }
 
 #[tokio::test]
@@ -3799,11 +4099,15 @@ pub struct LookupResponse {
 ```rust
 use agent_fs_proto::api::{LookupRequest, ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary};
 
-use super::access::{carrier_perm, check, paths_allow, readable_carrier_ids};
-use super::files::read_inline_content;
+use agent_fs_proto::error::ErrorCode;
+
+use super::access::{carrier_perm, check, check_traversed_links, paths_allow, readable_carrier_ids};
+use super::files::{has_descendants, read_inline_content};
 use super::resolver::{FollowFinal, resolve};
 
 const PREFIX_PAGE: i64 = 200;
+/// Per-entry cost on top of the path and content bytes: the `meta` object and JSON framing.
+const ENTRY_OVERHEAD_BYTES: usize = 256;
 
 #[derive(sqlx::FromRow)]
 struct NodeWithContent {
@@ -3813,18 +4117,23 @@ struct NodeWithContent {
 }
 
 struct Budget {
-    remaining: usize,
+    remaining_bytes: usize,
+    remaining_entries: usize,
     complete: bool,
 }
 
 impl Budget {
-    /// False once `bytes` no longer fits; the batch then stops and reports incomplete.
-    fn take(&mut self, bytes: usize) -> bool {
-        if bytes > self.remaining {
+    /// False once the next entry no longer fits, by bytes or by count; the batch then stops
+    /// and reports incomplete. Empty and blob files still cost their path and the overhead,
+    /// so a prefix over many of them cannot grow the response without bound.
+    fn take(&mut self, path: &FsPath, content: Option<&str>) -> bool {
+        let cost = ENTRY_OVERHEAD_BYTES + path.as_str().len() + content.map_or(0, str::len);
+        if cost > self.remaining_bytes || self.remaining_entries == 0 {
             self.complete = false;
             return false;
         }
-        self.remaining -= bytes;
+        self.remaining_bytes -= cost;
+        self.remaining_entries -= 1;
         true
     }
 }
@@ -3832,7 +4141,8 @@ impl Budget {
 pub async fn read_batch(state: &AppState, tenant: Uuid, caller: &Caller, request: &ReadBatchRequest) -> AppResult<Vec<ReadBatchLine>> {
     let limits = &state.config.limits;
     let mut budget = Budget {
-        remaining: request.max_bytes.unwrap_or(limits.read_batch_max_bytes).min(limits.read_batch_max_bytes),
+        remaining_bytes: request.max_bytes.unwrap_or(limits.read_batch_max_bytes).min(limits.read_batch_max_bytes),
+        remaining_entries: limits.batch_max_paths,
         complete: true,
     };
     let mut lines = match (&request.paths, &request.prefix) {
@@ -3849,15 +4159,29 @@ pub async fn read_batch(state: &AppState, tenant: Uuid, caller: &Caller, request
     Ok(lines)
 }
 
+/// Per-item errors travel inside a 200 body, so the `conceal_obstructions` middleware never
+/// sees them: a structural error caused by a node the caller cannot read becomes `not_found`
+/// here instead.
+async fn item_error_code(conn: &mut PgConnection, tenant: Uuid, caller: &Caller, error: &AppError) -> AppResult<ErrorCode> {
+    let Some(carrier) = error.obstruction_carrier else {
+        return Ok(error.code);
+    };
+    if carrier_perm(conn, tenant, caller, carrier).await?.read {
+        Ok(error.code)
+    } else {
+        Ok(ErrorCode::NotFound)
+    }
+}
+
 async fn read_paths(state: &AppState, tenant: Uuid, caller: &Caller, paths: &[FsPath], budget: &mut Budget) -> AppResult<Vec<ReadBatchLine>> {
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let mut lines = Vec::new();
     for path in paths {
         let failed = |code| ReadBatchLine::Item(ReadBatchItem { path: path.clone(), meta: None, content: None, error: Some(code) });
         let resolved = match resolve(&mut tx, tenant, path, FollowFinal::Yes, state.config.limits.max_link_hops).await {
             Ok(resolved) => resolved,
             Err(error) => {
-                lines.push(failed(error.code));
+                lines.push(failed(item_error_code(&mut tx, tenant, caller, &error).await?));
                 continue;
             }
         };
@@ -3868,12 +4192,23 @@ async fn read_paths(state: &AppState, tenant: Uuid, caller: &Caller, paths: &[Fs
                 continue;
             }
         };
-        let Some(node) = resolved.node.filter(|n| n.kind == "file") else {
-            lines.push(failed(agent_fs_proto::error::ErrorCode::NotFound));
-            continue;
+        let node = match resolved.node {
+            Some(node) if node.kind == "file" => node,
+            Some(_) => {
+                lines.push(failed(ErrorCode::IsADirectory));
+                continue;
+            }
+            None if has_descendants(&mut tx, tenant, &resolved.physical).await? => {
+                lines.push(failed(ErrorCode::IsADirectory));
+                continue;
+            }
+            None => {
+                lines.push(failed(ErrorCode::NotFound));
+                continue;
+            }
         };
         let content = if node.blob_sha256.is_none() { Some(read_inline_content(&mut tx, tenant, node.id).await?) } else { None };
-        if !budget.take(content.as_ref().map_or(0, String::len)) {
+        if !budget.take(path, content.as_deref()) {
             break;
         }
         lines.push(ReadBatchLine::Item(ReadBatchItem { path: path.clone(), meta: Some(node.to_entry(path, perm.write)), content, error: None }));
@@ -3883,11 +4218,12 @@ async fn read_paths(state: &AppState, tenant: Uuid, caller: &Caller, paths: &[Fs
 }
 
 async fn read_prefix(state: &AppState, tenant: Uuid, caller: &Caller, prefix: &FsPath, budget: &mut Budget) -> AppResult<Vec<ReadBatchLine>> {
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, prefix, FollowFinal::Yes, state.config.limits.max_link_hops).await?;
     if !paths_allow(caller, &[&resolved.requested, &resolved.physical]) {
         return Err(AppError::forbidden("path is outside the token's allowed paths"));
     }
+    check_traversed_links(&mut tx, tenant, caller, &resolved).await?;
     let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
     let (lo, hi) = resolved.physical.descendant_bounds();
     let mut after = lo;
@@ -3911,7 +4247,8 @@ async fn read_prefix(state: &AppState, tenant: Uuid, caller: &Caller, prefix: &F
         after = last.node.path.clone();
         let page_len = page.len() as i64;
         for row in page {
-            if !budget.take(row.content.as_ref().map_or(0, String::len)) {
+            let shown = row.node.fs_path().rebase(&resolved.physical, prefix);
+            if !budget.take(&shown, row.content.as_deref()) {
                 tx.commit().await?;
                 return Ok(lines);
             }
@@ -3923,7 +4260,6 @@ async fn read_prefix(state: &AppState, tenant: Uuid, caller: &Caller, prefix: &F
                     w
                 }
             };
-            let shown = row.node.fs_path().rebase(&resolved.physical, prefix);
             lines.push(ReadBatchLine::Item(ReadBatchItem {
                 meta: Some(row.node.to_entry(&shown, can_write)),
                 path: shown,
@@ -3945,7 +4281,7 @@ pub async fn lookup(state: &AppState, tenant: Uuid, caller: &Caller, request: &L
     if ids.len() + keys.len() > state.config.limits.batch_max_paths {
         return Err(AppError::too_large(format!("at most {} ids and keys", state.config.limits.batch_max_paths)));
     }
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
     let rows: Vec<NodeRow> = sqlx::query_as(&format!(
         "SELECT {NODE_COLUMNS} FROM {NODE_FROM}
@@ -4027,7 +4363,7 @@ Routes:
 - [ ] **Step 6: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test batch`
-Expected: 9 tests pass.
+Expected: 15 tests pass.
 
 - [ ] **Step 7: Run the whole suite**
 

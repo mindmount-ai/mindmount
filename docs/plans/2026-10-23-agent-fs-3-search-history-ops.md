@@ -20,7 +20,8 @@
 **Spec:** `docs/superpowers/specs/2026-10-23-agent-fs-server-design.md`
 
 **Prerequisites:** Plans 1 and 2 are complete. This plan uses:
-- `resolve`, `resolve_and_lock`, `check`, `check_cached`, `PermCache`, `carrier_perm`, `paths_allow`, `readable_carrier_ids`;
+- `Db::tenant_read_tx` (`REPEATABLE READ, READ ONLY`) for every read path;
+- `resolve`, `resolve_and_lock`, `check`, `check_traversed_links`, `check_cached`, `PermCache`, `carrier_perm`, `paths_allow`, `readable_carrier_ids`;
 - `list_children`, `has_readable_descendant`;
 - `commit_write`, `WriteRequest` (with `op_override`), `Precondition`, `read_inline_content`, `blob_object_key`;
 - `record_change`, `ChangeOp`, `RequestContext`;
@@ -33,6 +34,9 @@
 Plans 1–2's constraints apply unchanged. The ones this plan leans on:
 - **Index rule under row-level security.** An indexed column may only be compared to a literal, a `$n` parameter, or a column. Compute bounds in Rust, or materialize them as CTE columns.
 - **The ACL filter** is `acl_node_id = ANY($n::uuid[])`. `None` means no filter (admin or root).
+- **Reads use `tenant_read_tx`.** Search, tree and history read one snapshot of the tenant. They end with `rollback()`: the transaction is read-only, and rollback also clears a transaction aborted by a statement timeout.
+- **A traversed link is checked before any descendant fallback.** "Readable because something under it is readable" never applies through an unreadable link (`check_traversed_links` first).
+- **The token's `paths` restriction applies to every path a response reveals**, including history rows, snapshots and link targets, and to `fs:admin` tokens.
 - **Dependencies** are added with `cargo add`. **Commit after every task**, ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
 Spec rules for this plan, verbatim:
@@ -106,8 +110,11 @@ apps/agent-fs/README.md
   - `store::search`:
     - `Scope { physical: FsPath, virtual_path: FsPath, lo: String, hi: String }`
     - `SearchRoot { resolved: Resolved, readable: Option<Vec<Uuid>> }`
-    - `open_search_root(conn, tenant, caller, path, max_hops) -> AppResult<SearchRoot>`: resolve the path with links followed, then check read on it, or accept it when something readable is under it.
-    - `load_scopes(conn, tenant, caller, root: &SearchRoot, limits: &Limits) -> AppResult<(Vec<Scope>, bool /*truncated*/)>`
+    - `open_search_root(conn, tenant, caller, path, max_hops) -> AppResult<SearchRoot>`: resolve the path with links followed, require every traversed link to be readable, then check read on it, or accept it when something readable is under it.
+    - `load_scopes(conn, tenant, caller, root: &SearchRoot, limits: &Limits) -> Result<(Vec<Scope>, bool /*truncated*/), sqlx::Error>`: returns the raw `sqlx::Error` so callers can tell a statement timeout apart.
+    - `limit_statement_time(conn, deadline: Instant) -> AppResult<bool>`: sets `statement_timeout` (transaction-local) to the time left; `false` when the budget is already spent.
+    - `within_budget<T>(result: Result<T, sqlx::Error>) -> AppResult<Option<T>>`: `None` when the query hit the statement timeout (SQLSTATE `57014`).
+    - `budgeted_scopes(conn, tenant, caller, root, limits, deadline: Instant) -> AppResult<Option<(Vec<Scope>, bool)>>`: `load_scopes` under the budget; `None` when time ran out.
     - `literal_prefix(pattern: &str) -> Vec<String>`: the leading glob segments that contain no `*?[{`.
     - `glob(state, tenant, caller, request: &GlobRequest) -> AppResult<GlobResponse>`
     - `SCOPES_SQL`: a `pub const` (Task 9 runs `EXPLAIN` on it).
@@ -117,6 +124,7 @@ apps/agent-fs/README.md
   - Results are virtual paths, sorted, and capped.
   - Only files are matched; file links are listed but never searched.
   - A pattern of the form `**/<name>` with no glob characters in `<name>` uses the `(tenant_id, name, path)` index.
+  - The time budget bounds the database too: every scope and page query runs with `statement_timeout` set to the time left. A timeout ends the search with `truncated_reason = time` and the results found so far.
 
 - [ ] **Step 1: Add dependencies**
 
@@ -219,9 +227,46 @@ async fn hides_unreadable_files_and_reports_truncation() {
     assert!(!found.complete);
     assert_eq!(found.truncated_reason, Some(agent_fs_proto::api::TruncatedReason::Limit));
 }
+
+#[tokio::test]
+async fn an_unreadable_link_is_not_searchable_even_when_its_target_is_readable() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/shared/doc.md", "x").await;
+    app.root().put_text("/private/own.md", "x").await;
+    restrict(&app, "/private", "bob").await;
+    link(&app, "/private/alias", "/shared", true).await;
+    let body = GlobRequest { path: p("/private/alias"), pattern: "**/*.md".into(), limit: None };
+    let through_hidden_link = app.user("alice").request(Method::POST, "/v1/glob").json(&body).send().await.unwrap();
+    assert_eq!(through_hidden_link.status(), 404);
+    assert_eq!(strs(&glob(app.user("alice"), "/shared", "**/*.md", None).await.paths), vec!["/shared/doc.md"]);
+}
+
+#[tokio::test]
+async fn a_spent_time_budget_returns_partial_results() {
+    let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 0).await;
+    app.root().put_text("/kb/a.md", "x").await;
+    let found = glob(app.root(), "/kb", "**/*.md", None).await;
+    assert!(!found.complete);
+    assert_eq!(found.truncated_reason, Some(agent_fs_proto::api::TruncatedReason::Time));
+}
+
+#[tokio::test]
+async fn a_statement_timeout_counts_as_an_exhausted_budget() {
+    use agent_fs_server::store::search::{limit_statement_time, within_budget};
+    use std::time::{Duration, Instant};
+
+    let app = TestApp::spawn().await;
+    let mut tx = app.state.db.tenant_read_tx(app.tenant_uuid().await).await.unwrap();
+    assert!(limit_statement_time(&mut tx, Instant::now() + Duration::from_millis(20)).await.unwrap());
+    let slept = sqlx::query("SELECT pg_sleep(1)").execute(&mut *tx).await;
+    assert!(within_budget(slept).unwrap().is_none());
+    tx.rollback().await.unwrap();
+}
 ```
 
 In `link_cycles_terminate`, the scope query visits `/a`, then `/b` (as `/a/to-b`). The next step would revisit `/a`. Postgres still emits that row, but with `is_cycle = true`, and `WHERE NOT is_cycle` drops it. The walk ends with two scopes.
+
+In `an_unreadable_link_is_not_searchable_even_when_its_target_is_readable`, the link sits in `/private`, so it inherits `/private`'s carrier, which Alice can't read. Without `check_traversed_links`, the "something under it is readable" fallback would accept `/private/alias` because `/shared/doc.md` is readable.
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
@@ -271,7 +316,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Need, check, paths_allow, readable_carrier_ids};
+use super::access::{Need, check, check_traversed_links, paths_allow, readable_carrier_ids};
 use super::listing::has_readable_descendant;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
@@ -281,6 +326,7 @@ use crate::error::{AppError, AppResult};
 
 const GLOB_CHARS: &[char] = &['*', '?', '[', '{'];
 const SCAN_PAGE: i64 = 1_000;
+const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
 
 #[derive(Debug, Clone)]
 pub struct Scope {
@@ -323,11 +369,36 @@ WITH RECURSIVE scopes (phys, virt, lo, hi, depth) AS (
 SELECT phys, virt, lo, hi FROM scopes WHERE NOT is_cycle LIMIT $8
 "#;
 
+/// Caps every following statement in this transaction at the time left in the search
+/// budget, so a slow scan can't outlive it. `false` when the budget is already spent.
+pub async fn limit_statement_time(conn: &mut PgConnection, deadline: Instant) -> AppResult<bool> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Ok(false);
+    }
+    let millis = left.as_millis().max(1).to_string();
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)").bind(millis).execute(&mut *conn).await?;
+    Ok(true)
+}
+
+/// Tells a statement timeout (the budget ran out mid-query: `None`) apart from real errors.
+/// After a timeout the transaction is aborted; the caller stops and rolls back.
+pub fn within_budget<T>(result: Result<T, sqlx::Error>) -> AppResult<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.as_database_error().and_then(|e| e.code()).is_some_and(|code| code == STATEMENT_TIMEOUT_SQLSTATE) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub async fn open_search_root(conn: &mut PgConnection, tenant: Uuid, caller: &Caller, path: &FsPath, max_hops: u8) -> AppResult<SearchRoot> {
     let resolved = resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await?;
     if resolved.node.as_ref().is_some_and(|n| n.kind == "file") {
         return Err(AppError::not_a_directory(path));
     }
+    check_traversed_links(conn, tenant, caller, &resolved).await?;
     let readable = readable_carrier_ids(conn, tenant, caller).await?;
     match check(conn, tenant, caller, &resolved, Need::Read).await {
         Ok(_) => {}
@@ -341,7 +412,13 @@ pub async fn open_search_root(conn: &mut PgConnection, tenant: Uuid, caller: &Ca
     Ok(SearchRoot { resolved, readable })
 }
 
-pub async fn load_scopes(conn: &mut PgConnection, tenant: Uuid, caller: &Caller, root: &SearchRoot, limits: &Limits) -> AppResult<(Vec<Scope>, bool)> {
+pub async fn load_scopes(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    root: &SearchRoot,
+    limits: &Limits,
+) -> Result<(Vec<Scope>, bool), sqlx::Error> {
     let (lo, hi) = root.resolved.physical.descendant_bounds();
     let rows: Vec<(String, String, String, String)> = sqlx::query_as(SCOPES_SQL)
         .bind(tenant)
@@ -365,6 +442,21 @@ pub async fn load_scopes(conn: &mut PgConnection, tenant: Uuid, caller: &Caller,
         })
         .collect();
     Ok((scopes, truncated))
+}
+
+/// `load_scopes` under the time budget. `None` when the budget ran out first.
+pub async fn budgeted_scopes(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    root: &SearchRoot,
+    limits: &Limits,
+    deadline: Instant,
+) -> AppResult<Option<(Vec<Scope>, bool)>> {
+    if !limit_statement_time(conn, deadline).await? {
+        return Ok(None);
+    }
+    within_budget(load_scopes(conn, tenant, caller, root, limits).await)
 }
 
 pub fn literal_prefix(pattern: &str) -> Vec<String> {
@@ -441,23 +533,25 @@ pub async fn glob(state: &AppState, tenant: Uuid, caller: &Caller, request: &Glo
     let literal = literal_prefix(&request.pattern);
     let deadline = Instant::now() + Duration::from_millis(limits.search_time_budget_ms);
 
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let root = open_search_root(&mut tx, tenant, caller, &request.path, limits.max_link_hops).await?;
-    let (scopes, scopes_truncated) = load_scopes(&mut tx, tenant, caller, &root, limits).await?;
     let mut matches: Vec<FsPath> = Vec::new();
-    let mut reason = scopes_truncated.then_some(TruncatedReason::Scopes);
+    let (scopes, mut reason) = match budgeted_scopes(&mut tx, tenant, caller, &root, limits, deadline).await? {
+        Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
+        None => (Vec::new(), Some(TruncatedReason::Time)),
+    };
 
-    for scope in &scopes {
+    'scopes: for scope in &scopes {
         let base = relative_base(scope, &root.resolved.requested);
         let Some((lo, hi)) = narrowed_bounds(scope, &base, &literal) else { continue };
         let mut scope_matches = 0;
         let mut after = lo;
         'pages: loop {
-            if Instant::now() > deadline {
+            if !limit_statement_time(&mut tx, deadline).await? {
                 reason = Some(TruncatedReason::Time);
-                break;
+                break 'scopes;
             }
-            let page: Vec<String> = match basename_only(&request.pattern) {
+            let page: Result<Vec<String>, sqlx::Error> = match basename_only(&request.pattern) {
                 Some(name) => sqlx::query_scalar(
                     "SELECT path FROM nodes WHERE tenant_id = $1 AND name = $2 AND path > $3 AND path < $4
                        AND kind = 'file' AND ($5::uuid[] IS NULL OR acl_node_id = ANY($5))
@@ -478,7 +572,11 @@ pub async fn glob(state: &AppState, tenant: Uuid, caller: &Caller, request: &Glo
             .bind(root.readable.as_deref())
             .bind(SCAN_PAGE)
             .fetch_all(&mut *tx)
-            .await?;
+            .await;
+            let Some(page) = within_budget(page)? else {
+                reason = Some(TruncatedReason::Time);
+                break 'scopes;
+            };
             let Some(last) = page.last() else { break };
             after = last.clone();
             let full_page = page.len() as i64 == SCAN_PAGE;
@@ -497,7 +595,7 @@ pub async fn glob(state: &AppState, tenant: Uuid, caller: &Caller, request: &Glo
             }
         }
     }
-    tx.commit().await?;
+    tx.rollback().await?;
 
     matches.sort();
     matches.dedup();
@@ -510,6 +608,8 @@ pub async fn glob(state: &AppState, tenant: Uuid, caller: &Caller, request: &Glo
 ```
 
 The non-basename branch binds a constant `NULL` as `$2`, so both queries share one parameter layout. `$2::text IS NULL` is constant-folded by the planner.
+
+`statement_timeout` is set with `set_config(…, true)`, the parameterized form of `SET LOCAL`, so it ends with the transaction and never leaks to the pooled connection.
 
 `FsPath` needs one more helper. Add to `crates/agent-fs-proto/src/path.rs`:
 
@@ -554,7 +654,7 @@ Route in `api/mod.rs` (add `pub mod search;`):
 - [ ] **Step 7: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test search && cargo test -p agent-fs-proto`
-Expected: 4 search tests pass; proto tests still pass.
+Expected: 7 search tests pass; proto tests still pass.
 
 - [ ] **Step 8: Commit**
 
@@ -594,6 +694,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
     - the literal set is infinite or larger than 16;
     - a literal is shorter than 2 bytes;
     - the search is case-insensitive and a literal is non-ASCII (Postgres `lower()` under `COLLATE "C"` folds ASCII only).
+  - Case-insensitive pre-filtering lowercases the content with `lower(translate(content, U&'\212A\017F', 'ks'))`. Rust's Unicode case folding maps the Kelvin sign (U+212A) to `k` and the long s (U+017F) to `s`, the only two non-ASCII characters that fold onto ASCII letters. Without the `translate`, `kiss` would match `\u{212A}iss` in Rust but be dropped by SQL.
+  - Matching stops reading a file's lines once enough matches are found for the remaining limit, and context membership is a binary search, so the work per file is linear.
   - Without a pre-filter, the scan stops after `grep_max_scan_bytes` with `truncated_reason = bytes`.
   - `include_glob` matches the file name, or the path relative to the search root when the glob contains `/`.
 
@@ -610,7 +712,7 @@ Unit tests at the bottom of `src/store/search.rs`:
 ```rust
 #[cfg(test)]
 mod tests {
-    use super::required_literals;
+    use super::{line_hits, required_literals};
 
     #[test]
     fn extracts_required_literals() {
@@ -743,6 +845,26 @@ async fn grep_truncates_at_the_limit_and_rejects_bad_regex() {
     let bad = app.root().request(Method::POST, "/v1/grep").json(&grep_request("/kb", "(unclosed")).send().await.unwrap();
     assert_eq!(bad.status(), 400);
 }
+
+#[tokio::test]
+async fn case_insensitive_prefilter_keeps_unicode_folds_onto_ascii() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/kb/kelvin.md", "\u{212A}iss me").await;
+    let mut ci = grep_request("/kb", "kiss");
+    ci.case_insensitive = true;
+    assert_eq!(matches(&grep(app.root(), &ci).await), vec![("/kb/kelvin.md".into(), 1, "\u{212A}iss me".into())]);
+}
+```
+
+A third unit test in the same `tests` module guards the per-file work bound (200,000 matching lines, 2 wanted):
+
+```rust
+    #[test]
+    fn line_hits_stops_once_enough_matches_are_found() {
+        let regex = regex::Regex::new("a").unwrap();
+        let content = "a\n".repeat(200_000);
+        assert_eq!(line_hits(&content, &regex, 0, 2).len(), 2);
+    }
 ```
 
 - [ ] **Step 3: Run the tests to verify they fail**
@@ -855,11 +977,12 @@ impl IncludeFilter {
     }
 }
 
-/// Matching lines with up to `context` lines around them; context lines are flagged and
-/// never repeated.
-fn line_hits(content: &str, regex: &Regex, context: usize) -> Vec<(u64, String, bool)> {
+/// The first `max_matches` matching lines, with up to `context` lines around them; context
+/// lines are flagged and never repeated. Stops scanning once `max_matches` are found.
+fn line_hits(content: &str, regex: &Regex, context: usize, max_matches: usize) -> Vec<(u64, String, bool)> {
     let lines: Vec<&str> = content.lines().collect();
-    let matched: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| regex.is_match(l)).map(|(i, _)| i).collect();
+    let matched: Vec<usize> =
+        lines.iter().enumerate().filter(|(_, l)| regex.is_match(l)).map(|(i, _)| i).take(max_matches).collect();
     let mut emitted = BTreeSet::new();
     let mut hits = Vec::new();
     for &index in &matched {
@@ -867,7 +990,7 @@ fn line_hits(content: &str, regex: &Regex, context: usize) -> Vec<(u64, String, 
         let end = (index + context).min(lines.len().saturating_sub(1));
         for i in start..=end {
             if emitted.insert(i) {
-                hits.push((i as u64 + 1, lines[i].to_owned(), !matched.contains(&i)));
+                hits.push((i as u64 + 1, lines[i].to_owned(), matched.binary_search(&i).is_err()));
             }
         }
     }
@@ -894,21 +1017,21 @@ pub async fn grep(state: &AppState, tenant: Uuid, caller: &Caller, request: &Gre
     let literals = required_literals(&literal_source, request.case_insensitive);
     let deadline = Instant::now() + Duration::from_millis(limits.search_time_budget_ms);
 
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let root = open_search_root(&mut tx, tenant, caller, &request.path, limits.max_link_hops).await?;
-    let (scopes, scopes_truncated) = load_scopes(&mut tx, tenant, caller, &root, limits).await?;
-    let mut run = GrepState {
-        lines: Vec::new(),
-        hits: 0,
-        files_scanned: 0,
-        skipped_blob_files: 0,
-        bytes_scanned: 0,
-        reason: scopes_truncated.then_some(TruncatedReason::Scopes),
+    let (scopes, reason) = match budgeted_scopes(&mut tx, tenant, caller, &root, limits, deadline).await? {
+        Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
+        None => (Vec::new(), Some(TruncatedReason::Time)),
     };
+    let mut run = GrepState { lines: Vec::new(), hits: 0, files_scanned: 0, skipped_blob_files: 0, bytes_scanned: 0, reason };
 
     'scopes: for scope in &scopes {
         let base = relative_base(scope, &root.resolved.requested);
-        run.skipped_blob_files += sqlx::query_scalar::<_, i64>(
+        if !limit_statement_time(&mut tx, deadline).await? {
+            run.reason = Some(TruncatedReason::Time);
+            break 'scopes;
+        }
+        let blob_count = sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
                AND kind = 'file' AND blob_sha256 IS NOT NULL AND ($4::uuid[] IS NULL OR acl_node_id = ANY($4))",
         )
@@ -917,21 +1040,28 @@ pub async fn grep(state: &AppState, tenant: Uuid, caller: &Caller, request: &Gre
         .bind(&scope.hi)
         .bind(root.readable.as_deref())
         .fetch_one(&mut *tx)
-        .await? as u64;
+        .await;
+        let Some(blob_count) = within_budget(blob_count)? else {
+            run.reason = Some(TruncatedReason::Time);
+            break 'scopes;
+        };
+        run.skipped_blob_files += blob_count as u64;
 
         let mut after = scope.lo.clone();
         loop {
-            if Instant::now() > deadline {
+            if !limit_statement_time(&mut tx, deadline).await? {
                 run.reason = Some(TruncatedReason::Time);
                 break 'scopes;
             }
-            let page: Vec<(String, String)> = sqlx::query_as(
+            // `translate` maps the Kelvin sign and the long s, which Rust's Unicode case
+            // folding turns into `k` and `s`; `lower()` under COLLATE "C" folds ASCII only.
+            let page: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
                 "SELECT path, content FROM nodes
                  WHERE tenant_id = $1 AND path > $2 AND path < $3 AND kind = 'file' AND content IS NOT NULL
                    AND ($4::uuid[] IS NULL OR acl_node_id = ANY($4))
                    AND ($5::text[] IS NULL OR EXISTS (
                         SELECT 1 FROM unnest($5::text[]) AS lit
-                        WHERE strpos(CASE WHEN $6 THEN lower(content) ELSE content END, lit) > 0))
+                        WHERE strpos(CASE WHEN $6 THEN lower(translate(content, U&'\\212A\\017F', 'ks')) ELSE content END, lit) > 0))
                  ORDER BY path LIMIT $7",
             )
             .bind(tenant)
@@ -942,7 +1072,11 @@ pub async fn grep(state: &AppState, tenant: Uuid, caller: &Caller, request: &Gre
             .bind(request.case_insensitive)
             .bind(GREP_PAGE)
             .fetch_all(&mut *tx)
-            .await?;
+            .await;
+            let Some(page) = within_budget(page)? else {
+                run.reason = Some(TruncatedReason::Time);
+                break 'scopes;
+            };
             let Some((last, _)) = page.last() else { break };
             after = last.clone();
             let full_page = page.len() as i64 == GREP_PAGE;
@@ -968,7 +1102,7 @@ pub async fn grep(state: &AppState, tenant: Uuid, caller: &Caller, request: &Gre
             }
         }
     }
-    tx.commit().await?;
+    tx.rollback().await?;
     run.lines.push(GrepLine::Summary {
         complete: run.reason.is_none(),
         truncated_reason: run.reason,
@@ -983,7 +1117,9 @@ pub async fn grep(state: &AppState, tenant: Uuid, caller: &Caller, request: &Gre
 fn emit_file(run: &mut GrepState, path: &FsPath, content: &str, regex: &Regex, output: GrepOutput, context: usize, limit: usize) -> bool {
     match output {
         GrepOutput::Lines => {
-            for (line_number, line, is_context) in line_hits(content, regex, context) {
+            // One match past the remaining limit, so reaching it reports `truncated_reason = limit`.
+            let wanted = limit - run.hits + 1;
+            for (line_number, line, is_context) in line_hits(content, regex, context, wanted) {
                 if !is_context {
                     if run.hits == limit {
                         return true;
@@ -1011,7 +1147,7 @@ fn emit_file(run: &mut GrepState, path: &FsPath, content: &str, regex: &Regex, o
 }
 ```
 
-The limit check runs before a hit is added. So `limit = 3` emits 3 matches, and the 4th sets `truncated_reason = limit`. That is what the truncation test expects.
+The limit check runs before a hit is added. So `limit = 3` emits 3 matches, and the 4th sets `truncated_reason = limit`. That is what the truncation test expects. `run.hits` never exceeds `limit` (the search stops when it would), so `limit - run.hits + 1` can't underflow.
 
 - [ ] **Step 6: Add the handler and route**
 
@@ -1053,7 +1189,7 @@ Switch Plan 2's `read_batch_handler` to the shared `search::ndjson` helper as we
 - [ ] **Step 7: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --lib search && cargo test -p agent-fs-server --test search --test batch`
-Expected: the 2 unit tests, 8 search tests, and the batch tests pass.
+Expected: the 3 unit tests, 12 search tests, and the batch tests pass.
 
 - [ ] **Step 8: Commit**
 
@@ -1071,6 +1207,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Modify: `crates/agent-fs-server/src/config.rs` (add tree limits)
 - Create: `crates/agent-fs-server/src/store/tree.rs`; modify `src/store/mod.rs`
 - Modify: `src/api/search.rs`, `src/api/mod.rs`
+- Modify: `crates/agent-fs-server/tests/common/mod.rs` (shared search helpers, JWT helpers)
 - Create: `crates/agent-fs-server/tests/tree.rs`
 
 **Interfaces:**
@@ -1083,13 +1220,81 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - Route `GET /v1/tree?path=&depth=&per_dir=&limit=` (`fs:read`).
 - Rules:
   - Breadth-first, using Plan 1's `list_children` for each folder.
+  - A link is listed only when its target is readable **and** inside the token's `paths`; otherwise it is skipped, so its target path is never revealed.
   - It descends into a link only when `traverse = true`, the target is a readable folder inside `paths`, and the target hasn't been visited yet (cycle guard).
   - Non-traversable links appear as leaves with `link_target`.
   - `depth = 1` means direct children only.
+  - Children come from `list_children`, so they are in name order, and a folder is never lost to a sibling whose name extends it (`notes`, `notes-old.md`, `notes.md`).
+  - The search time budget applies: before each folder's queries, `statement_timeout` is set to the time left. Running out ends the walk with `truncated_reason = time`.
+- Test helpers (`tests/common/mod.rs`), used again in Task 5:
+  - `ADMIN_SCOPES: &str` (`"fs:read fs:write fs:admin"`)
+  - `TestApp::spawn_jwt() -> (TestApp, JwtMinter)`: an app in JWT mode trusting a fresh dev key pair
+  - `JwtMinter::token(&self, scope: &str, paths: Option<&[&str]>) -> String`
+  - `TestApp::bearer(&self, token: &str, method: Method, url_path: &str) -> reqwest::RequestBuilder`
 
-- [ ] **Step 1: Move the shared search helpers into `common`**
+- [ ] **Step 1: Move the shared search helpers into `common`, and add JWT helpers**
 
-Move `p`, `link` and `restrict` from `tests/search.rs` into `tests/common/mod.rs` as `pub` functions, along with the `CreateLinkRequest`, `SetAclRequest`, `AclEntry` and `PrincipalType` imports they need. In `tests/search.rs`, replace their definitions with `use common::{link, p, restrict};`. Run `cargo test -p agent-fs-server --test search`; it must still pass.
+Move `p`, `link` and `restrict` from `tests/search.rs` into `tests/common/mod.rs` as `pub` functions, along with the `CreateLinkRequest`, `SetAclRequest`, `AclEntry` and `PrincipalType` imports they need. In `tests/search.rs`, replace their definitions with `use common::{link, p, restrict};`.
+
+Open mode can't express a `paths` restriction, so tests that need one run the app in JWT mode. Add to `tests/common/mod.rs`:
+
+```rust
+use agent_fs_server::auth::dev::{DevKeyPair, TokenRequest, generate_keypair, mint_token};
+use agent_fs_server::config::{AuthMode, IssuerConfig};
+
+pub const ADMIN_SCOPES: &str = "fs:read fs:write fs:admin";
+const JWT_ISSUER: &str = "test";
+const JWT_AUDIENCE: &str = "agent-fs";
+const JWT_TTL_SECS: i64 = 300;
+
+pub struct JwtMinter {
+    keys: DevKeyPair,
+    tenant: String,
+}
+
+impl JwtMinter {
+    /// A token for subject "agent" in this app's tenant. `paths: None` means unrestricted.
+    pub fn token(&self, scope: &str, paths: Option<&[&str]>) -> String {
+        mint_token(&self.keys.private_pem, &TokenRequest {
+            issuer: JWT_ISSUER.into(),
+            audience: JWT_AUDIENCE.into(),
+            tenant: self.tenant.clone(),
+            subject: "agent".into(),
+            groups: vec![],
+            scope: scope.into(),
+            paths: paths.map(|allowed| allowed.iter().map(|p| (*p).to_owned()).collect()),
+            expires_at: chrono::Utc::now().timestamp() + JWT_TTL_SECS,
+        })
+        .unwrap()
+    }
+}
+
+impl TestApp {
+    pub async fn spawn_jwt() -> (TestApp, JwtMinter) {
+        let keys = generate_keypair();
+        let key_file = std::env::temp_dir().join(format!("agent-fs-{}.pub", Uuid::new_v4()));
+        std::fs::write(&key_file, &keys.public_pem).unwrap();
+        let app = TestApp::spawn_with(|config| {
+            config.auth.mode = AuthMode::Jwt;
+            config.auth.issuers = vec![IssuerConfig {
+                issuer: JWT_ISSUER.into(),
+                audience: JWT_AUDIENCE.into(),
+                jwks_url: None,
+                public_key_file: Some(key_file.clone()),
+                hs256_secret_env: None,
+            }];
+        })
+        .await;
+        (app, JwtMinter { keys, tenant: format!("jwt-{}", Uuid::new_v4()) })
+    }
+
+    pub fn bearer(&self, token: &str, method: Method, url_path: &str) -> reqwest::RequestBuilder {
+        self.client.request(method, self.url(url_path)).bearer_auth(token)
+    }
+}
+```
+
+Run `cargo test -p agent-fs-server --test search`; it must still pass.
 
 - [ ] **Step 2: Write the failing tests**
 
@@ -1098,9 +1303,9 @@ Move `p`, `link` and `restrict` from `tests/search.rs` into `tests/common/mod.rs
 ```rust
 mod common;
 
-use agent_fs_proto::api::{TreeResponse, TruncatedReason};
+use agent_fs_proto::api::{CreateLinkRequest, TreeResponse, TruncatedReason};
 use agent_fs_proto::types::NodeKind;
-use common::{Actor, TestApp, link, restrict};
+use common::{ADMIN_SCOPES, Actor, TestApp, link, p, restrict};
 use reqwest::Method;
 
 async fn tree(actor: Actor<'_>, path: &str, depth: u32, per_dir: usize, limit: usize) -> TreeResponse {
@@ -1147,7 +1352,35 @@ async fn descends_only_into_traversable_readable_links() {
     assert_eq!(walked.entries[0].kind, NodeKind::Link);
     assert_eq!(walked.entries[0].link_target.as_ref().unwrap().as_str(), "/crm/acme");
 }
+
+#[tokio::test]
+async fn a_folder_sorts_before_siblings_whose_names_extend_it() {
+    let app = TestApp::spawn().await;
+    for f in ["/n/notes/a.md", "/n/notes-old.md", "/n/notes.md"] {
+        app.root().put_text(f, "x").await;
+    }
+    assert_eq!(paths(&tree(app.root(), "/n", 1, 1, 500).await), vec!["/n/notes"]);
+    assert_eq!(paths(&tree(app.root(), "/n", 1, 3, 500).await), vec!["/n/notes", "/n/notes-old.md", "/n/notes.md"]);
+}
+
+#[tokio::test]
+async fn links_to_targets_outside_the_token_paths_are_not_listed() {
+    let (app, jwt) = TestApp::spawn_jwt().await;
+    let admin = jwt.token(ADMIN_SCOPES, None);
+    for f in ["/private/plan.md", "/work/notes.md"] {
+        app.bearer(&admin, Method::PUT, &Actor::file_url(f)).body("x").send().await.unwrap();
+    }
+    let body = CreateLinkRequest { path: p("/work/private"), target: p("/private"), traverse: false };
+    assert_eq!(app.bearer(&admin, Method::POST, "/v1/links").json(&body).send().await.unwrap().status(), 201);
+
+    let fenced = jwt.token(ADMIN_SCOPES, Some(&["/work"]));
+    let walked: TreeResponse =
+        app.bearer(&fenced, Method::GET, "/v1/tree").query(&[("path", "/work")]).send().await.unwrap().json().await.unwrap();
+    assert_eq!(paths(&walked), vec!["/work/notes.md"], "the link would reveal /private");
+}
 ```
+
+`a_folder_sorts_before_siblings_whose_names_extend_it` is the tree side of Plan 1's listing fix: in path order `/n/notes-old.md` and `/n/notes.md` come before `/n/notes/a.md`, so a walk that stopped after one probe would miss the folder.
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
@@ -1184,6 +1417,7 @@ Add to `Limits` (and `Default`): `tree_default_depth: u32 = 3`, `tree_max_depth:
 
 ```rust
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use agent_fs_proto::api::{TreeEntry, TreeResponse, TruncatedReason};
 use agent_fs_proto::path::FsPath;
@@ -1193,7 +1427,7 @@ use uuid::Uuid;
 use super::access::paths_allow;
 use super::listing::list_children;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
-use super::search::open_search_root;
+use super::search::{limit_statement_time, open_search_root, within_budget};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -1222,7 +1456,8 @@ pub async fn tree(
     limit: usize,
 ) -> AppResult<TreeResponse> {
     caller.require_read()?;
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let deadline = Instant::now() + Duration::from_millis(state.config.limits.search_time_budget_ms);
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let root = open_search_root(&mut tx, tenant, caller, path, state.config.limits.max_link_hops).await?;
     let readable = root.readable.clone();
     let is_readable = |carrier: &Uuid| readable.as_ref().is_none_or(|ids| ids.contains(carrier));
@@ -1234,7 +1469,20 @@ pub async fn tree(
     let mut queue = VecDeque::from([Folder { physical: root.resolved.physical.clone(), shown: path.clone(), level: 1 }]);
 
     'walk: while let Some(folder) = queue.pop_front() {
-        let mut children = list_children(&mut tx, tenant, &folder.physical, readable.as_deref(), None, per_dir).await?;
+        if !limit_statement_time(&mut tx, deadline).await? {
+            reason = Some(TruncatedReason::Time);
+            break 'walk;
+        }
+        // `list_children` returns an `AppError`, which drops the SQLSTATE. A failure once the
+        // budget has run out is the statement timeout firing at the deadline.
+        let mut children = match list_children(&mut tx, tenant, &folder.physical, readable.as_deref(), None, per_dir).await {
+            Ok(children) => children,
+            Err(_) if Instant::now() >= deadline => {
+                reason = Some(TruncatedReason::Time);
+                break 'walk;
+            }
+            Err(error) => return Err(error),
+        };
         if children.len() > per_dir {
             more.push(folder.shown.clone());
             children.truncate(per_dir);
@@ -1244,27 +1492,31 @@ pub async fn tree(
             .filter(|c| c.explicit_kind.is_some())
             .map(|c| format!("{}{}", folder.physical.child_prefix(), c.name))
             .collect();
-        let rows: HashMap<String, NodeRow> = sqlx::query_as::<_, NodeRow>(&format!(
+        let rows = sqlx::query_as::<_, NodeRow>(&format!(
             "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
         ))
         .bind(tenant)
         .bind(&explicit)
         .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .map(|r| (r.fs_path().name().to_owned(), r))
-        .collect();
+        .await;
+        let Some(rows) = within_budget(rows)? else {
+            reason = Some(TruncatedReason::Time);
+            break 'walk;
+        };
+        let rows: HashMap<String, NodeRow> = rows.into_iter().map(|r| (r.fs_path().name().to_owned(), r)).collect();
         let target_ids: Vec<Uuid> = rows.values().filter_map(|r| r.target_id).collect();
-        let targets: HashMap<Uuid, LinkTarget> = sqlx::query_as::<_, LinkTarget>(
+        let targets = sqlx::query_as::<_, LinkTarget>(
             "SELECT id, path, kind, acl_node_id FROM nodes WHERE tenant_id = $1 AND id = ANY($2)",
         )
         .bind(tenant)
         .bind(&target_ids)
         .fetch_all(&mut *tx)
-        .await?
-        .into_iter()
-        .map(|t| (t.id, t))
-        .collect();
+        .await;
+        let Some(targets) = within_budget(targets)? else {
+            reason = Some(TruncatedReason::Time);
+            break 'walk;
+        };
+        let targets: HashMap<Uuid, LinkTarget> = targets.into_iter().map(|t| (t.id, t)).collect();
 
         for child in &children {
             if entries.len() == limit {
@@ -1302,16 +1554,19 @@ pub async fn tree(
                         continue;
                     }
                     let target_path = FsPath::parse(&target.path).map_err(AppError::invalid_path)?;
+                    if !paths_allow(caller, &[&target_path]) {
+                        continue;
+                    }
                     entries.push(entry(NodeKind::Link, false, Some(target_path.clone()), None));
                     let traversable = row.traverse == Some(true) && target.kind == "dir";
-                    if traversable && descend && paths_allow(caller, &[&target_path]) && visited.insert(target.path.clone()) {
+                    if traversable && descend && visited.insert(target.path.clone()) {
                         queue.push_back(Folder { physical: target_path, shown: shown.clone(), level: folder.level + 1 });
                     }
                 }
             }
         }
     }
-    tx.commit().await?;
+    tx.rollback().await?;
     Ok(TreeResponse { entries, more, complete: reason.is_none(), truncated_reason: reason })
 }
 ```
@@ -1358,7 +1613,7 @@ Route:
 - [ ] **Step 7: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test tree --test search`
-Expected: 2 tree tests and 8 search tests pass.
+Expected: 4 tree tests and 12 search tests pass.
 
 - [ ] **Step 8: Commit**
 
@@ -1391,7 +1646,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - **History access rule** (the spec's "History access", tightened):
   - A row is visible when the caller can read its recorded `acl_node_id` **and**, if the node still exists, the node's current carrier.
   - The second condition makes restricting a folder later, by giving it a new carrier, also hide history written before the restriction. The recorded carrier alone would leave that history readable.
-  - Move rows are visible when either side is readable. The unreadable side is redacted (`path` or `old_path` is `null`, `redacted: true`).
+  - Move rows are judged per side:
+    - the **new** side is visible when its recorded carrier is readable and, if the node still exists, its current carrier is too;
+    - the **old** side is visible when `old_acl_node_id` is readable;
+    - the row is visible when either side is. The hidden side is redacted (`path` or `old_path` is `null`, `redacted: true`). A move into a restricted folder therefore shows that the file left, not where it went.
+  - A side whose path is outside the token's `paths` is redacted the same way.
   - `acl` and `policy` rows are visible to `fs:admin` only.
   - A row whose recorded carrier no longer exists has no readable entries, so it is admin only.
 - Paths in the log are physical paths: history is stored where the data lived.
@@ -1469,6 +1728,21 @@ async fn moves_out_of_a_restricted_folder_are_redacted() {
 }
 
 #[tokio::test]
+async fn moves_into_a_restricted_folder_show_the_departure_only() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/pub/y.md", "y").await;
+    set_acl(&app, "/team", &["bob"]).await;
+    let mv = MoveRequest { from: p("/pub/y.md"), to: p("/team/y.md"), overwrite: false };
+    app.root().request(Method::POST, "/v1/move").json(&mv).send().await.unwrap();
+    let log = changes(app.user("alice"), "/pub", true).await;
+    let moved = log.changes.iter().find(|c| c.op == "move").expect("the departure stays visible");
+    assert!(moved.redacted);
+    assert!(moved.path.is_none());
+    assert_eq!(moved.old_path.as_ref().unwrap().as_str(), "/pub/y.md");
+    assert!(!ops(&log).contains(&"create"), "the file's earlier rows follow its current carrier");
+}
+
+#[tokio::test]
 async fn acl_rows_are_admin_only_and_pages_chain() {
     let app = TestApp::spawn().await;
     for i in 0..5 {
@@ -1538,11 +1812,13 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 
-/// `$11` is the caller's readable carriers (`NULL` = admin). A row is visible when its
-/// recorded carrier (or, for moves, either recorded carrier) is readable AND the node's
-/// current carrier is readable when the node still exists.
+/// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
+/// visible when its recorded carrier is readable AND the node's current carrier is readable
+/// when the node still exists. The old side of a move is visible when its recorded carrier
+/// is readable. A row is returned when either side is visible; Rust redacts the other side.
 pub const CHANGES_SQL: &str = r#"
 SELECT c.id, c.operation_id, c.node_id, c.op, c.path, c.old_path, c.acl_node_id, c.old_acl_node_id,
+       n.acl_node_id AS current_acl,
        c.content_sha256, c.size_bytes, c.actor, c.context, c.created_at,
        EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = c.tenant_id AND s.change_id = c.id) AS has_snapshot
 FROM changes c
@@ -1557,8 +1833,8 @@ WHERE c.tenant_id = $1
   AND ($10::bigint IS NULL OR c.id < $10)
   AND ($11::uuid[] IS NULL OR (
         c.op NOT IN ('acl', 'policy')
-        AND (c.acl_node_id = ANY($11) OR (c.op = 'move' AND c.old_acl_node_id = ANY($11)))
-        AND (n.id IS NULL OR n.acl_node_id = ANY($11))))
+        AND ((c.acl_node_id = ANY($11) AND (n.id IS NULL OR n.acl_node_id = ANY($11)))
+             OR (c.op = 'move' AND c.old_acl_node_id = ANY($11)))))
 ORDER BY c.id DESC
 LIMIT $12
 "#;
@@ -1584,6 +1860,7 @@ struct ChangeRow {
     old_path: Option<String>,
     acl_node_id: Uuid,
     old_acl_node_id: Option<Uuid>,
+    current_acl: Option<Uuid>,
     content_sha256: Option<Vec<u8>>,
     size_bytes: Option<i64>,
     actor: String,
@@ -1594,7 +1871,7 @@ struct ChangeRow {
 
 pub async fn list_changes(state: &AppState, tenant: Uuid, caller: &Caller, filter: &ChangesFilter) -> AppResult<ChangesResponse> {
     caller.require_read()?;
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, &filter.path, FollowFinal::Yes, state.config.limits.max_link_hops).await?;
     if !paths_allow(caller, &[&resolved.requested, &resolved.physical]) {
         return Err(AppError::forbidden("path is outside the token's allowed paths"));
@@ -1616,7 +1893,7 @@ pub async fn list_changes(state: &AppState, tenant: Uuid, caller: &Caller, filte
         .bind((filter.limit + 1) as i64)
         .fetch_all(&mut *tx)
         .await?;
-    tx.commit().await?;
+    tx.rollback().await?;
 
     let has_more = rows.len() > filter.limit;
     let can_read = |carrier: Uuid| readable.as_ref().is_none_or(|ids| ids.contains(&carrier));
@@ -1624,7 +1901,9 @@ pub async fn list_changes(state: &AppState, tenant: Uuid, caller: &Caller, filte
     for row in rows.into_iter().take(filter.limit) {
         let path = FsPath::parse(&row.path).ok();
         let old_path = row.old_path.as_deref().and_then(|p| FsPath::parse(p).ok());
-        let show_path = can_read(row.acl_node_id) && path.as_ref().is_some_and(|p| paths_allow(caller, &[p]));
+        let show_path = can_read(row.acl_node_id)
+            && row.current_acl.is_none_or(can_read)
+            && path.as_ref().is_some_and(|p| paths_allow(caller, &[p]));
         let show_old = row.old_acl_node_id.is_none_or(can_read) && old_path.as_ref().is_none_or(|p| paths_allow(caller, &[p]));
         if !show_path && !(row.op == "move" && show_old && old_path.is_some()) {
             continue;
@@ -1710,7 +1989,7 @@ In `api/mod.rs`, add `pub mod history;` and:
 - [ ] **Step 6: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test history`
-Expected: 4 tests pass.
+Expected: 5 tests pass.
 
 - [ ] **Step 7: Commit**
 
@@ -1738,8 +2017,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
     - `VersionsResponse { node_id: Uuid, versions: Vec<VersionEntry> }` (newest first)
     - `RestoreRequest { change_id: i64, path: Option<FsPath>, if_version: Option<i64> }`
   - `Precondition::IfVersion(i64)`: the target must exist at exactly that version.
-  - `store::history::SnapshotRow` fields: `change_id`, `node_id`, `acl_node_id`, `content: Option<String>`, `blob_sha256: Option<Vec<u8>>`, `content_sha256: Vec<u8>`, `size_bytes: i64`, `current_acl: Option<Uuid>`
-  - `store::history::load_snapshot(conn, tenant, caller, change_id) -> AppResult<SnapshotRow>`: `not_found` when missing or not visible under the history access rule.
+  - `store::history::SnapshotRow` fields: `change_id`, `node_id`, `acl_node_id`, `recorded_path: String`, `content: Option<String>`, `blob_sha256: Option<Vec<u8>>`, `content_sha256: Vec<u8>`, `size_bytes: i64`, `current_acl: Option<Uuid>`
+  - `store::history::load_snapshot(conn, tenant, caller, change_id) -> AppResult<SnapshotRow>`: `not_found` when missing, not visible under the history access rule, or recorded at a path outside the token's `paths` (for every caller, `fs:admin` included).
+  - `store::history::touch_snapshot_blob(conn, tenant, sha256: &[u8]) -> AppResult<BlobKey>`: bumps the blob's `last_used_at` and returns its key.
   - `store::history::list_versions(state, tenant, caller, path: Option<&FsPath>, node_id: Option<Uuid>) -> AppResult<VersionsResponse>`
   - `store::history::restore(state, tenant, caller, request, body: &RestoreRequest) -> AppResult<EntryMeta>`
   - Routes (`fs:read` unless noted):
@@ -1751,12 +2031,16 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - A deleted file's versions are reached by `node_id`.
   - Restore needs a readable snapshot and write access at the destination. It runs through `commit_write`, with `op_override = Restore`.
   - A blob snapshot is restored by reusing its blob (`claim_blob` returns the existing key), so nothing is re-uploaded.
+  - Restore reads the snapshot and writes the destination in two transactions. In between, retention could prune the snapshot and the sweep could collect its blob. The first transaction therefore bumps the blob's `last_used_at`; the sweep's one-hour grace then keeps the blob until `commit_write` references it again.
+  - The token's `paths` restriction applies to the snapshot's recorded path (versions, snapshot reads, restore), as well as to the destination.
+  - Snapshot reads honour `If-None-Match` with the snapshot's own ETag.
 
 - [ ] **Step 1: Append the failing tests to `tests/history.rs`**
 
 ```rust
 use agent_fs_proto::api::{PutAnchorRequest, RestoreRequest, VersionsResponse};
 use agent_fs_proto::types::EntryMeta;
+use common::ADMIN_SCOPES;
 
 async fn kept_anchor(app: &TestApp) {
     let anchor = PutAnchorRequest { path: p("/kept"), snapshots: Some(true) };
@@ -1844,7 +2128,56 @@ async fn restore_checks_versions_write_access_and_snapshot_visibility() {
     assert_eq!(ok.status(), 200);
     assert_eq!(app.root().get_file("/kept/a.md").await.text().await.unwrap(), "v1");
 }
+
+#[tokio::test]
+async fn snapshot_reads_honour_if_none_match() {
+    let app = TestApp::spawn().await;
+    kept_anchor(&app).await;
+    app.root().put_text("/kept/a.md", "v1").await;
+    app.root().put_text("/kept/a.md", "v2").await;
+    let listed: VersionsResponse = versions(app.root(), &[("path", "/kept/a.md".into())]).await.json().await.unwrap();
+    let first = listed.versions.last().unwrap().change_id;
+    let url = format!("{}?at_change={first}", Actor::file_url("/kept/a.md"));
+    let fresh = app.root().request(Method::GET, &url).send().await.unwrap();
+    let etag = fresh.headers()["etag"].to_str().unwrap().to_owned();
+    let cached = app.root().request(Method::GET, &url).header("if-none-match", &etag).send().await.unwrap();
+    assert_eq!(cached.status(), 304);
+}
+
+#[tokio::test]
+async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
+    let (app, jwt) = TestApp::spawn_jwt().await;
+    let full = jwt.token(ADMIN_SCOPES, None);
+    let fenced = jwt.token(ADMIN_SCOPES, Some(&["/kept/allowed"]));
+    let anchor = PutAnchorRequest { path: p("/kept"), snapshots: Some(true) };
+    app.bearer(&full, Method::PUT, "/v1/anchors").json(&anchor).send().await.unwrap();
+    let put = |token: &str, path: &str, body: &'static str| app.bearer(token, Method::PUT, &Actor::file_url(path)).body(body).send();
+    let live: EntryMeta = put(&full, "/kept/outside/live.md", "live secret").await.unwrap().json().await.unwrap();
+    let gone: EntryMeta = put(&full, "/kept/outside/gone.md", "gone secret").await.unwrap().json().await.unwrap();
+    put(&fenced, "/kept/allowed/own.md", "mine").await.unwrap();
+    let versions_of = |token: &str, node: &EntryMeta| {
+        app.bearer(token, Method::GET, "/v1/versions").query(&[("node_id", node.node_id.unwrap().to_string())]).send()
+    };
+    let live_change = versions_of(&full, &live).await.unwrap().json::<VersionsResponse>().await.unwrap().versions[0].change_id;
+    let gone_change = versions_of(&full, &gone).await.unwrap().json::<VersionsResponse>().await.unwrap().versions[0].change_id;
+    app.bearer(&full, Method::DELETE, &Actor::file_url("/kept/outside/gone.md")).send().await.unwrap();
+
+    for (node, change_id) in [(&live, live_change), (&gone, gone_change)] {
+        assert_eq!(versions_of(&fenced, node).await.unwrap().status(), 404);
+        let body = RestoreRequest { change_id, path: Some(p("/kept/allowed/copy.md")), if_version: None };
+        assert_eq!(app.bearer(&fenced, Method::POST, "/v1/restore").json(&body).send().await.unwrap().status(), 404);
+    }
+    let snapshot_url = format!("{}?at_change={live_change}", Actor::file_url("/kept/outside/live.md"));
+    assert_eq!(app.bearer(&fenced, Method::GET, &snapshot_url).send().await.unwrap().status(), 403);
+
+    let own = app.bearer(&fenced, Method::GET, "/v1/versions").query(&[("path", "/kept/allowed/own.md")]).send().await.unwrap();
+    let own_change = own.json::<VersionsResponse>().await.unwrap().versions[0].change_id;
+    let body = RestoreRequest { change_id: own_change, path: Some(p("/kept/allowed/copy.md")), if_version: None };
+    assert_eq!(app.bearer(&fenced, Method::POST, "/v1/restore").json(&body).send().await.unwrap().status(), 200);
+}
 ```
+
+The fenced token is `fs:admin`, which bypasses the ACL but not `paths`. Change ids are sequential, so without the recorded-path check it could restore any snapshot in the tenant into its own folder. The snapshot read at the outside path is `403` because the requested path itself is outside `paths`; the other probes are `404` so they don't confirm that a change id exists.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
@@ -1898,7 +2231,8 @@ use sqlx::PgConnection;
 
 use super::access::{Need, carrier_perm, check};
 use super::audit::{ChangeOp, RequestContext};
-use super::files::{Precondition, WriteRequest, blob_object_key, commit_write};
+use super::files::{Precondition, WriteRequest, commit_write};
+use crate::blobs::BlobKey;
 use crate::ingest::{Ingested, Stored};
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -1906,6 +2240,7 @@ pub struct SnapshotRow {
     pub change_id: i64,
     pub node_id: Uuid,
     pub acl_node_id: Uuid,
+    pub recorded_path: String,
     pub content: Option<String>,
     pub blob_sha256: Option<Vec<u8>>,
     pub content_sha256: Vec<u8>,
@@ -1913,10 +2248,18 @@ pub struct SnapshotRow {
     pub current_acl: Option<Uuid>,
 }
 
-const SNAPSHOT_SQL: &str = "SELECT s.change_id, s.node_id, s.acl_node_id, s.content, s.blob_sha256, s.content_sha256,
-        s.size_bytes, n.acl_node_id AS current_acl
- FROM snapshots s LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
+const SNAPSHOT_SQL: &str = "SELECT s.change_id, s.node_id, s.acl_node_id, c.path AS recorded_path, s.content, s.blob_sha256,
+        s.content_sha256, s.size_bytes, n.acl_node_id AS current_acl
+ FROM snapshots s
+ JOIN changes c ON c.tenant_id = s.tenant_id AND c.id = s.change_id
+ LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
  WHERE s.tenant_id = $1 AND s.change_id = $2";
+
+/// Whether the token's `paths` restriction covers where the snapshot was taken. Applies to
+/// `fs:admin` too: admin bypasses the ACL, never `paths`.
+fn recorded_path_allowed(caller: &Caller, recorded_path: &str) -> bool {
+    FsPath::parse(recorded_path).is_ok_and(|path| paths_allow(caller, &[&path]))
+}
 
 pub async fn load_snapshot(conn: &mut PgConnection, tenant: Uuid, caller: &Caller, change_id: i64) -> AppResult<SnapshotRow> {
     let snapshot: SnapshotRow = sqlx::query_as(SNAPSHOT_SQL)
@@ -1925,6 +2268,9 @@ pub async fn load_snapshot(conn: &mut PgConnection, tenant: Uuid, caller: &Calle
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| AppError::not_found(format!("change {change_id}")))?;
+    if !recorded_path_allowed(caller, &snapshot.recorded_path) {
+        return Err(AppError::not_found(format!("change {change_id}")));
+    }
     let recorded = carrier_perm(conn, tenant, caller, snapshot.acl_node_id).await?.read;
     let current = match snapshot.current_acl {
         Some(carrier) => carrier_perm(conn, tenant, caller, carrier).await?.read,
@@ -1940,6 +2286,7 @@ pub async fn load_snapshot(conn: &mut PgConnection, tenant: Uuid, caller: &Calle
 struct VersionRow {
     change_id: i64,
     op: String,
+    recorded_path: String,
     created_at: DateTime<Utc>,
     actor: String,
     size_bytes: i64,
@@ -1954,7 +2301,7 @@ pub async fn list_versions(
     node_id: Option<Uuid>,
 ) -> AppResult<VersionsResponse> {
     caller.require_read()?;
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let node_id = match (path, node_id) {
         (Some(path), None) => {
             let resolved = resolve(&mut tx, tenant, path, FollowFinal::Yes, state.config.limits.max_link_hops).await?;
@@ -1966,7 +2313,7 @@ pub async fn list_versions(
     };
     let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
     let rows: Vec<VersionRow> = sqlx::query_as(
-        "SELECT s.change_id, c.op, s.created_at, c.actor, s.size_bytes, s.content_sha256
+        "SELECT s.change_id, c.op, c.path AS recorded_path, s.created_at, c.actor, s.size_bytes, s.content_sha256
          FROM snapshots s
          JOIN changes c ON c.tenant_id = s.tenant_id AND c.id = s.change_id
          LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
@@ -1979,7 +2326,8 @@ pub async fn list_versions(
     .bind(readable.as_deref())
     .fetch_all(&mut *tx)
     .await?;
-    tx.commit().await?;
+    tx.rollback().await?;
+    let rows: Vec<VersionRow> = rows.into_iter().filter(|r| recorded_path_allowed(caller, &r.recorded_path)).collect();
     if rows.is_empty() && path.is_none() {
         return Err(AppError::not_found(format!("node {node_id}")));
     }
@@ -2017,7 +2365,7 @@ pub async fn restore(state: &AppState, tenant: Uuid, caller: &Caller, request: &
     };
     let stored = match (&snapshot.content, &snapshot.blob_sha256) {
         (Some(text), _) => Stored::Inline(text.clone()),
-        (None, Some(sha)) => Stored::Blob(blob_object_key(&mut tx, tenant, sha).await?),
+        (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, tenant, sha).await?),
         (None, None) => return Err(AppError::internal("snapshot has no content")),
     };
     tx.commit().await?;
@@ -2036,17 +2384,49 @@ pub async fn restore(state: &AppState, tenant: Uuid, caller: &Caller, request: &
     let outcome = commit_write(state, tenant, caller, request, &write).await?;
     Ok(outcome.node.to_entry(&destination, true))
 }
+
+/// Restore reads the snapshot and writes the destination in separate transactions. Between
+/// them, retention may prune the snapshot and leave its blob unreferenced. Bumping
+/// `last_used_at` here puts the blob inside the unreferenced sweep's grace period, so it
+/// survives until `commit_write` references it again.
+pub async fn touch_snapshot_blob(conn: &mut PgConnection, tenant: Uuid, sha256: &[u8]) -> AppResult<BlobKey> {
+    let key: String = sqlx::query_scalar(
+        "UPDATE blobs SET last_used_at = now() WHERE tenant_id = $1 AND sha256 = $2 RETURNING object_key",
+    )
+    .bind(tenant)
+    .bind(sha256)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| AppError::internal("snapshot blob row is missing"))?;
+    Ok(BlobKey::from_stored(key))
+}
 ```
 
-The snapshot's blob is still referenced by the snapshot row, so the unreferenced-blob sweep can't collect it. `commit_write`'s `claim_blob` returns the same key, so `orphaned_upload` is `None`.
+`commit_write`'s `claim_blob` returns the same key, so `orphaned_upload` is `None`.
 
 - [ ] **Step 6: Serve `?at_change=` in `api/files.rs`**
 
 1. Add `pub at_change: Option<i64>` to `ReadQuery`.
 
-2. Give `FileRead` two fields, `etag: String` and `size: u64`. Change `file_headers` to take `(response, read: &FileRead)` and use `read.etag`, `read.size` and `read.node.media_type`, instead of the node's version and size. For a normal read, set `etag: etag(node.id, node.version)` and `size: node.size_bytes.unwrap_or(0) as u64`.
+2. Plan 1 already gives `FileRead` a `size: u64` and has `file_headers(response, &FileRead, range)`. Add one field, `etag: String`, and make `file_headers` set the `ETag` header from `read.etag` instead of the node's version. For a normal read, set `etag: etag(node.id, node.version)`.
 
-3. In `load_file`, right after `node.kind != "file"` is checked, branch on snapshots:
+3. Extract the live read's `If-None-Match` block in `load_file` into a helper, and call it there with the live ETag:
+
+```rust
+/// `304 Not Modified` when the client already holds `tag`.
+fn not_modified(headers: &HeaderMap, tag: &str) -> Option<Response> {
+    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) != Some(tag) {
+        return None;
+    }
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    response.headers_mut().insert(header::ETAG, HeaderValue::from_str(tag).expect("etag is ASCII"));
+    Some(response)
+}
+```
+
+The live branch becomes `if let Some(response) = not_modified(headers, &tag) { return Ok(Err(response)); }`.
+
+4. In `load_file`, right after `node.kind != "file"` is checked and before the live ETag is handled, branch on snapshots. The snapshot's ETag is computed first, so a conditional request never loads content:
 
 ```rust
     if let Some(change_id) = query.at_change {
@@ -2054,29 +2434,38 @@ The snapshot's blob is still referenced by the snapshot row, so the unreferenced
         if snapshot.node_id != node.id {
             return Err(AppError::not_found(path));
         }
-        let size = snapshot.size_bytes as u64;
-        let range = byte_range(headers, size);
-        let payload = match (want_body, snapshot.content, snapshot.blob_sha256) {
-            (false, _, _) => Payload::Headers,
-            (true, Some(text), _) => Payload::Inline(text),
+        let etag = format!("\"{}:c{change_id}\"", node.id);
+        if let Some(response) = not_modified(headers, &etag) {
+            tx.rollback().await?;
+            return Ok(Err(response));
+        }
+        let recorded_size = snapshot.size_bytes as u64;
+        let (payload, size) = match (want_body, snapshot.content, snapshot.blob_sha256) {
+            (false, _, _) => (Payload::Headers, recorded_size),
+            (true, Some(text), _) => {
+                let size = text.len() as u64;
+                (Payload::Inline(text), size)
+            }
             (true, None, Some(sha)) => {
                 let key = blob_object_key(&mut tx, tenant, &sha).await?;
                 if query.redirect.as_deref() == Some(PRESIGNED_REDIRECT) {
                     let ttl = std::time::Duration::from_secs(state.config.limits.presign_ttl_secs);
-                    Payload::Redirect(state.blobs.presign_get(&key, ttl).await?)
+                    (Payload::Redirect(state.blobs.presign_get(&key, ttl).await?), recorded_size)
                 } else {
-                    Payload::Blob(key)
+                    (Payload::Blob(key), recorded_size)
                 }
             }
             (true, None, None) => return Err(AppError::internal("snapshot has no content")),
         };
-        tx.commit().await?;
-        let etag = format!("\"{}:c{change_id}\"", node.id);
-        return Ok(Ok(FileRead { node, payload, range, etag, size }));
+        tx.rollback().await?;
+        let range = byte_range(headers, size);
+        return Ok(Ok(FileRead { node, payload, size, range, etag }));
     }
 ```
 
-4. In `get_file` and `head_file`, call `file_headers(&mut response, &read)`.
+As in Plan 1's live branch, `size` is the length of the representation actually loaded and the range is computed from it after loading. `load_file` runs in Plan 1's `tenant_read_tx`, so the snapshot, the node and the blob key come from one snapshot of the database; the read-only transaction ends with `rollback()`.
+
+5. `get_file` and `head_file` keep calling `file_headers(&mut response, &read, …)` as in Plan 1; the ETag now comes from `read.etag`.
 
 - [ ] **Step 7: Add the handlers and routes**
 
@@ -2121,7 +2510,7 @@ Routes:
 - [ ] **Step 8: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test history --test files_read`
-Expected: 8 history tests pass; the Plan 1 read tests still pass after the `FileRead` change.
+Expected: 11 history tests pass; the Plan 1 read tests still pass after the `FileRead` change.
 
 - [ ] **Step 9: Commit**
 
@@ -2161,6 +2550,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - The orphan sweep deletes objects that have no `blobs` row and are older than 24 h.
   - Retention keeps the last `snapshot_keep_last` snapshots per file, and deletes older ones past `snapshot_retention_days`.
   - The leader lock is a session-level advisory lock and must be released before its connection returns to the pool.
+  - The grace period also covers restore's gap between its two transactions: Task 5's `touch_snapshot_blob` refreshes `last_used_at`, so a blob whose snapshot is pruned mid-restore survives the sweep. A test pins this.
 
 - [ ] **Step 1: Add the indexes**
 
@@ -2187,6 +2577,7 @@ use agent_fs_proto::api::{PutAnchorRequest, TenantSettings};
 use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{prune_snapshots, release_lead, sweep_orphan_objects, sweep_unreferenced_blobs, try_lead};
 use agent_fs_server::store::blob_rows::claim_blob;
+use agent_fs_server::store::history::touch_snapshot_blob;
 use bytes::Bytes;
 use common::{Actor, TestApp, p};
 use reqwest::Method;
@@ -2263,6 +2654,41 @@ async fn retention_keeps_the_last_n_snapshots() {
     }
     let tenant = app.tenant_uuid().await;
     assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 3);
+}
+
+/// Restore's window: its first transaction touched the snapshot's blob, then retention
+/// pruned the snapshot before `commit_write` ran. The sweep must keep the blob.
+#[tokio::test]
+async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
+    let app = TestApp::spawn().await;
+    let anchor = PutAnchorRequest { path: p("/kept"), snapshots: Some(true) };
+    app.root().request(Method::PUT, "/v1/anchors").json(&anchor).send().await.unwrap();
+    put_blob(&app, "/kept/r.bin", 5).await;
+    put_blob(&app, "/kept/r.bin", 6).await;
+    let tenant = app.tenant_uuid().await;
+    let (sha, key): (Vec<u8>, String) = {
+        let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+        sqlx::query_as(
+            "SELECT b.sha256, b.object_key FROM blobs b
+             WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = b.tenant_id AND n.blob_sha256 = b.sha256)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+    };
+    let age_blobs = "UPDATE blobs SET last_used_at = now() - interval '2 hours' WHERE tenant_id = $1";
+    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+
+    app.owner_sql(age_blobs).await;
+    let mut restoring = app.state.db.tenant_tx(tenant).await.unwrap();
+    touch_snapshot_blob(&mut restoring, tenant, &sha).await.unwrap();
+    restoring.commit().await.unwrap();
+    app.owner_sql("DELETE FROM snapshots WHERE tenant_id = $1").await;
+    assert_eq!(sweep_unreferenced_blobs(&app.state, tenant, grace).await.unwrap(), 0);
+    assert!(app.state.blobs.head(&BlobKey::from_stored(key.clone())).await.unwrap().is_some());
+
+    app.owner_sql(age_blobs).await;
+    assert_eq!(sweep_unreferenced_blobs(&app.state, tenant, grace).await.unwrap(), 1, "control: an untouched blob is swept");
 }
 
 #[tokio::test]
@@ -2481,7 +2907,7 @@ Add `pub mod jobs;` to `lib.rs`. In `app::serve`, build the state, call `crate::
 - [ ] **Step 6: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test jobs`
-Expected: 5 tests pass.
+Expected: 6 tests pass.
 
 - [ ] **Step 7: Commit**
 
@@ -2508,7 +2934,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - CLI: `agent-fs [--server URL] [--token T | --tenant T] <ls|cat|put|mv|rm|grep|glob|log> …`
   - `--server` reads `AGENT_FS_SERVER` (default `http://localhost:7070`).
   - `--token` reads `AGENT_FS_TOKEN`; `--tenant` reads `AGENT_FS_TENANT`. Without a token the CLI uses open mode.
-- CLI: `agent-fs migrate --s3-lifecycle --config <file>` also installs the bucket rule "abort incomplete multipart uploads after 1 day" on the blob prefix. It merges with existing rules and replaces any older rule with the same id.
+- CLI: `agent-fs migrate --s3-lifecycle --config <file>` also installs the bucket rule "abort incomplete multipart uploads after 1 day" on the blob prefix. It merges with existing rules and replaces any older rule with the same id. Only a `NoSuchLifecycleConfiguration` answer counts as "no existing rules"; any other read failure aborts before the PUT, which would otherwise erase the bucket's other rules.
 
 - [ ] **Step 1: Create the crate and add dependencies**
 
@@ -2937,12 +3363,21 @@ cd crates/agent-fs-cli && cargo add aws-config aws-sdk-s3 && cd ../..
 
 ```rust
 use agent_fs_server::config::BlobConfig;
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::types::{
     AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, ExpirationStatus, LifecycleRule, LifecycleRuleFilter,
 };
 
 const RULE_ID: &str = "agent-fs-abort-incomplete-uploads";
 const ABORT_AFTER_DAYS: i32 = 1;
+const NO_LIFECYCLE_CONFIGURATION: &str = "NoSuchLifecycleConfiguration";
+
+/// Only S3's explicit "no configuration" answer means there are no rules to keep. Any
+/// other failure (access denied, throttling, a network error) must stop the install: the
+/// PUT below replaces every rule on the bucket.
+fn is_missing_configuration(code: Option<&str>) -> bool {
+    code == Some(NO_LIFECYCLE_CONFIGURATION)
+}
 
 /// Installs (or replaces) the "abort incomplete multipart uploads" rule on the blob prefix,
 /// keeping every other rule on the bucket.
@@ -2956,7 +3391,8 @@ pub async fn ensure_abort_incomplete_rule(blobs: &BlobConfig) -> anyhow::Result<
 
     let existing = match client.get_bucket_lifecycle_configuration().bucket(&blobs.bucket).send().await {
         Ok(output) => output.rules.unwrap_or_default(),
-        Err(_) => Vec::new(),
+        Err(error) if is_missing_configuration(error.as_service_error().and_then(|e| e.code())) => Vec::new(),
+        Err(error) => return Err(anyhow::Error::new(error).context("reading the bucket's lifecycle rules")),
     };
     let mut rules: Vec<LifecycleRule> = existing.into_iter().filter(|r| r.id.as_deref() != Some(RULE_ID)).collect();
     rules.push(
@@ -2980,6 +3416,23 @@ pub async fn ensure_abort_incomplete_rule(blobs: &BlobConfig) -> anyhow::Result<
 ```
 
 If the resolved `aws-sdk-s3` exposes `LifecycleRuleFilter` as an enum (older SDKs), use `LifecycleRuleFilter::Prefix(...)` instead. Check with `cargo doc -p aws-sdk-s3 --open`.
+
+At the bottom of `lifecycle.rs`:
+
+```rust
+#[cfg(test)]
+mod tests {
+    use super::is_missing_configuration;
+
+    #[test]
+    fn only_a_missing_configuration_counts_as_no_rules() {
+        assert!(is_missing_configuration(Some("NoSuchLifecycleConfiguration")));
+        assert!(!is_missing_configuration(Some("AccessDenied")));
+        assert!(!is_missing_configuration(Some("SlowDown")));
+        assert!(!is_missing_configuration(None), "a network error has no service code");
+    }
+}
+```
 
 Wire both into `main.rs`:
 
@@ -3047,7 +3500,7 @@ mod tests {
 - [ ] **Step 7: Verify the CLI**
 
 Run: `cargo test -p agent-fs-cli`
-Expected: `cli_definition_is_valid` passes.
+Expected: `cli_definition_is_valid` and `only_a_missing_configuration_counts_as_no_rules` pass.
 
 Manual check, from `apps/agent-fs`:
 1. Run `docker compose up -d`.
@@ -3074,13 +3527,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Interfaces:**
 - Produces:
-  - `GET /v1/openapi.json`: the OpenAPI 3.1 document listing all 31 operations below.
+  - `GET /v1/openapi.json`: the OpenAPI 3.1 document listing all 29 operations below.
   - `GET /metrics`: Prometheus text format, with `agent_fs_http_requests_total{method,route,status}` and `agent_fs_http_request_duration_seconds{method,route,status}`.
   - `telemetry::metrics_handle() -> &'static PrometheusHandle`: the recorder is installed once per process.
   - `telemetry::track_requests`: a middleware used as a `route_layer`, so `MatchedPath` is set.
   - `telemetry::init_tracing() -> anyhow::Result<Option<SdkTracerProvider>>`: a JSON-capable fmt layer, plus OTLP export when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
 
-The 31 operations (method, path, handler):
+The 29 operations (method, path, handler):
 
 | Method | Path | Handler |
 |---|---|---|
@@ -3151,7 +3604,7 @@ async fn openapi_lists_every_operation() {
         assert!(paths.contains_key(path), "missing {path}");
     }
     let operations: usize = paths.values().map(|ops| ops.as_object().unwrap().len()).sum();
-    assert_eq!(operations, 31);
+    assert_eq!(operations, 29);
 }
 
 #[tokio::test]
@@ -3391,7 +3844,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Interfaces:**
 - Produces:
-  - SQL exposed for tests: `resolver::chain_sql()`, `files::HAS_DESCENDANTS_SQL`, `files::READ_CONTENT_SQL`. `listing::LIST_CHILDREN_SQL`, `history::CHANGES_SQL` and `search::SCOPES_SQL` are already `pub`.
+  - SQL exposed for tests: `resolver::chain_sql()`, `files::HAS_DESCENDANTS_SQL`, `files::READ_CONTENT_SQL`. Already `pub`: `listing::LIST_CHILDREN_SQL` and `listing::EXISTING_FOLDERS_SQL` (Plan 1), `moves::LINKS_IN_SUBTREE_SQL` and `moves::LINKS_INTO_SUBTREE_SQL` (Plan 2), `history::CHANGES_SQL`, `search::SCOPES_SQL`.
   - `TestApp::owner_raw(sql)`: runs SQL as the owner with no parameters, for `ANALYZE`.
 - Rule: running as the RLS role, none of these queries may plan a `Seq Scan` on a `nodes_p*` or `changes_p*` partition. This is the guard for the index rule (spec "Index-usage rules").
 
@@ -3436,7 +3889,8 @@ mod common;
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::store::files::{HAS_DESCENDANTS_SQL, READ_CONTENT_SQL};
 use agent_fs_server::store::history::CHANGES_SQL;
-use agent_fs_server::store::listing::LIST_CHILDREN_SQL;
+use agent_fs_server::store::listing::{EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL};
+use agent_fs_server::store::moves::{LINKS_INTO_SUBTREE_SQL, LINKS_IN_SUBTREE_SQL};
 use agent_fs_server::store::resolver::chain_sql;
 use agent_fs_server::store::search::SCOPES_SQL;
 use common::TestApp;
@@ -3519,6 +3973,19 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             .bind(202_i64).bind(Option::<String>::None).bind(101_i64)
     })
     .await;
+    assert_indexed(&mut tx, "existing folders", EXISTING_FOLDERS_SQL, |q| {
+        let (f7_lo, f7_hi) = folder.descendant_bounds();
+        q.bind(tenant).bind(vec!["f7".to_owned()]).bind(vec![f7_lo]).bind(vec![f7_hi]).bind(readable.clone())
+    })
+    .await;
+    assert_indexed(&mut tx, "links in subtree", LINKS_IN_SUBTREE_SQL, |q| {
+        q.bind(tenant).bind("/kb/f7").bind(lo.clone()).bind(hi.clone())
+    })
+    .await;
+    assert_indexed(&mut tx, "links into subtree", LINKS_INTO_SUBTREE_SQL, |q| {
+        q.bind(tenant).bind("/kb/f7").bind(lo.clone()).bind(hi.clone())
+    })
+    .await;
     for recursive in [false, true] {
         let path = if recursive { "/kb/f7" } else { "/kb/f7/doc1500.md" };
         assert_indexed(&mut tx, "changes", CHANGES_SQL, |q| {
@@ -3599,15 +4066,16 @@ fn percentile(samples: &mut [Duration], pct: f64) -> Duration {
     samples[((samples.len() as f64 - 1.0) * pct).round() as usize]
 }
 
+/// Times `runs` requests. `call` returns `RequestBuilder::send()`'s future as is.
 async fn time<F, Fut>(runs: usize, mut call: F) -> Vec<Duration>
 where
     F: FnMut(usize) -> Fut,
-    Fut: std::future::Future<Output = reqwest::Response>,
+    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
 {
     let mut samples = Vec::with_capacity(runs);
     for i in 0..runs {
         let started = Instant::now();
-        let response = call(i).await;
+        let response = call(i).await.expect("request failed");
         assert!(response.status().is_success(), "{}", response.status());
         response.bytes().await.unwrap();
         samples.push(started.elapsed());
@@ -4105,7 +4573,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - `cargo test` is green: Plans 1–3 suites, query-plan guards, and openapi/metrics tests.
 - The benchmark meets every spec target.
-- `/v1/openapi.json` lists all 31 operations.
+- `/v1/openapi.json` lists all 29 operations.
 - CI passes on the branch.
 - Every row of the spec's API tables is implemented and tested, and every spec testing suite exists: tenant isolation, ACL matrix, ACL changes, links, concurrency, streaming, blob lifecycle, batch writes, audit and snapshots, history access, query plans.
 

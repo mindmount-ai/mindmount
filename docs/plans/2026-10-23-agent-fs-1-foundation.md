@@ -29,7 +29,7 @@ Each plan ends with working, tested software.
   - is filtered by row-level security on `agent_fs.tenant`.
 - **Path and text columns use `COLLATE "C"`.**
 - **Query rules under row-level security:**
-  - Compare indexed columns only to literals, parameters, or scalar subqueries.
+  - Compare indexed columns only to literals, parameters, scalar subqueries, or columns (for example of an `unnest($n::text[])` of parameters). Never write a computed bound such as `p || '/'` inline: `textcat` is not leakproof, so the index is not used.
   - The ACL filter is `acl_node_id = ANY($n::uuid[])`, never `IN (SELECT …)`.
   - There is no `(tenant_id, acl_node_id)` index.
 - **Auth mode:** `AGENT_FS_AUTH_MODE=jwt|none`, default `jwt`.
@@ -39,6 +39,9 @@ Each plan ends with working, tested software.
   - At most 4,096 bytes; each segment at most 255 bytes.
   - URL segments are percent-encoded UTF-8, decoded exactly once.
 - **ETags:** `"{node_id}:{version}"`.
+- **Reads run in `Db::tenant_read_tx`** (`REPEATABLE READ, READ ONLY`), so metadata and content come from one snapshot. Writes use `Db::tenant_tx`.
+- **`/v1/files` handlers take the path from `OriginalUri` via `path_from_uri`**, never from `Path<String>`, which would decode it a second time.
+- **Structural errors name nodes:** a resolver or handler error caused by a node the caller may not see (a file where a folder was expected) carries `.obstructed_by(carrier)`. The concealment middleware then turns it into `not_found` for callers who cannot read that carrier.
 - **Dependencies:** add them with `cargo add` so versions resolve to the latest release. Never hand-write a version number.
 - **Commit after every task.** Message format: `feat(agent-fs): …` / `test(agent-fs): …`, ending with the line `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - **Run commands from `apps/agent-fs`** unless a step says otherwise.
@@ -1033,8 +1036,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
     - `Db::connect(url: &str, max_connections: u32) -> Result<Db, sqlx::Error>`
     - `Db::pool(&self) -> &PgPool`
     - `Db::tenant_tx(&self, tenant: Uuid) -> Result<Transaction<'static, Postgres>, AppError>`
+    - `Db::tenant_read_tx(&self, tenant: Uuid) -> Result<Transaction<'static, Postgres>, AppError>`: `REPEATABLE READ, READ ONLY`. Every read endpoint uses it, so metadata and content come from one snapshot.
   - `agent_fs_server::error::{AppError, AppResult<T>}`
-    - `AppError` fields: `code`, `message`, `path`, `item_index`, `redacted`, `retry_after_secs`
+    - `AppError` fields: `code`, `message`, `path`, `item_index`, `redacted`, `retry_after_secs`, `obstruction_carrier: Option<Uuid>` (never serialized)
+    - `obstructed_by(carrier: Uuid) -> Self`. `IntoResponse` puts an `error::Obstruction { carrier, path, item_index }` response extension on errors that have one. `Obstruction::concealed() -> AppError` gives the `not_found` replacement and keeps `item_index`.
     - Constructors: `not_found(path)`, `forbidden(msg)`, `invalid_path(PathError)`, `invalid_request(msg)`, `unauthenticated(msg)`, `version_conflict(msg)`, `already_exists(path)`, `not_a_directory(path)`, `is_a_directory(path)`, `link_loop(path)`, `external_key_conflict(key)`, `too_large(msg)`, `unavailable(msg)`, `internal(msg)`
     - `with_item_index(i)`; `IntoResponse`; `From<sqlx::Error>`
   - `REQUEST_ID` task-local: `tokio::task_local! { pub static REQUEST_ID: String; }`
@@ -1231,6 +1236,7 @@ use agent_fs_proto::path::PathError;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use uuid::Uuid;
 
 tokio::task_local! {
     /// Set per request by the request-id middleware; read when rendering errors.
@@ -1248,11 +1254,47 @@ pub struct AppError {
     pub item_index: Option<usize>,
     pub redacted: Option<bool>,
     pub retry_after_secs: Option<u64>,
+    /// Carrier of the node that caused a structural error (a file where a folder was
+    /// expected). Never serialized: the concealment middleware turns the error into
+    /// `not_found` when the caller cannot read that carrier.
+    pub obstruction_carrier: Option<Uuid>,
+}
+
+/// Response extension that carries `AppError::obstruction_carrier` to the concealment middleware.
+#[derive(Debug, Clone)]
+pub struct Obstruction {
+    pub carrier: Uuid,
+    pub path: Option<String>,
+    pub item_index: Option<usize>,
+}
+
+impl Obstruction {
+    /// The error shown instead when the caller cannot read the obstructing node.
+    pub fn concealed(&self) -> AppError {
+        let error = AppError::not_found(self.path.clone().unwrap_or_default());
+        match self.item_index {
+            Some(index) => error.with_item_index(index),
+            None => error,
+        }
+    }
 }
 
 impl AppError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), path: None, item_index: None, redacted: None, retry_after_secs: None }
+        Self {
+            code,
+            message: message.into(),
+            path: None,
+            item_index: None,
+            redacted: None,
+            retry_after_secs: None,
+            obstruction_carrier: None,
+        }
+    }
+
+    pub fn obstructed_by(mut self, carrier: Uuid) -> Self {
+        self.obstruction_carrier = Some(carrier);
+        self
     }
 
     fn at(mut self, path: impl ToString) -> Self {
@@ -1335,6 +1377,11 @@ impl IntoResponse for AppError {
         let request_id = REQUEST_ID.try_with(Clone::clone).unwrap_or_default();
         let status = self.status();
         let retry_after = self.retry_after_secs;
+        let obstruction = self.obstruction_carrier.map(|carrier| Obstruction {
+            carrier,
+            path: self.path.clone(),
+            item_index: self.item_index,
+        });
         let body = ApiError {
             code: self.code,
             message: if self.code == ErrorCode::Internal { "internal error".into() } else { self.message },
@@ -1346,6 +1393,9 @@ impl IntoResponse for AppError {
         let mut response = (status, Json(body)).into_response();
         if let Some(seconds) = retry_after {
             response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        if let Some(obstruction) = obstruction {
+            response.extensions_mut().insert(obstruction);
         }
         response
     }
@@ -1393,14 +1443,34 @@ impl Db {
     /// A transaction scoped to one tenant: row-level security sees only that tenant's rows.
     pub async fn tenant_tx(&self, tenant: Uuid) -> AppResult<Transaction<'static, Postgres>> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("SELECT set_config('agent_fs.tenant', $1, true)")
-            .bind(tenant.to_string())
+        scope_to_tenant(&mut tx, tenant).await?;
+        Ok(tx)
+    }
+
+    /// A read-only tenant transaction on one snapshot. Reads take metadata (version, size,
+    /// ETag) and content in separate queries; under READ COMMITTED a concurrent overwrite
+    /// between them would pair an old ETag with new bytes.
+    pub async fn tenant_read_tx(&self, tenant: Uuid) -> AppResult<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
+        scope_to_tenant(&mut tx, tenant).await?;
         Ok(tx)
     }
 }
+
+async fn scope_to_tenant(tx: &mut Transaction<'static, Postgres>, tenant: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT set_config('agent_fs.tenant', $1, true)")
+        .bind(tenant.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
 ```
+
+`SET TRANSACTION` must be the first statement in the transaction, so it runs before
+`set_config`.
 
 `src/lib.rs`:
 
@@ -1576,6 +1646,34 @@ async fn nothing_is_visible_without_a_tenant() {
 }
 
 #[tokio::test]
+async fn read_transactions_see_one_snapshot_and_cannot_write() {
+    let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
+    let tenant = Uuid::new_v4();
+    insert_root(&db, tenant).await;
+
+    let mut read = db.tenant_read_tx(tenant).await.unwrap();
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes").fetch_one(&mut *read).await.unwrap();
+    let root: Uuid = sqlx::query_scalar("SELECT id FROM nodes WHERE path = '/'").fetch_one(&mut *read).await.unwrap();
+
+    let mut write = db.tenant_tx(tenant).await.unwrap();
+    sqlx::query(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
+         VALUES ($1, '/late.md', 'file', $2, 'x', '\\x00', 1, 't', 't')",
+    )
+    .bind(tenant)
+    .bind(root)
+    .execute(&mut *write)
+    .await
+    .unwrap();
+    write.commit().await.unwrap();
+
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes").fetch_one(&mut *read).await.unwrap();
+    assert_eq!(before, after, "a read transaction must not see rows committed after it started");
+    let rejected = sqlx::query("DELETE FROM nodes WHERE path = '/late.md'").execute(&mut *read).await;
+    assert!(rejected.is_err(), "read transactions are READ ONLY");
+}
+
+#[tokio::test]
 async fn generated_name_is_the_last_segment() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
     let tenant = Uuid::new_v4();
@@ -1601,7 +1699,7 @@ async fn generated_name_is_the_last_segment() {
 - [ ] **Step 6: Run the tests**
 
 Run: `cargo test -p agent-fs-server --test schema`
-Expected: all 4 pass. Docker must be running. The first run pulls `postgres:16-alpine` and `adobe/s3mock:4.7.0`.
+Expected: all 5 pass. Docker must be running. The first run pulls `postgres:16-alpine` and `adobe/s3mock:4.7.0`.
 
 If a test fails, fix the migration or `db.rs`. Don't weaken the assertions: they are the isolation guarantee.
 
@@ -3415,6 +3513,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - `store::locks::lock_paths(conn: &mut PgConnection, tenant: Uuid, exclusive: &[FsPath], shared: &[FsPath]) -> AppResult<()>`
   - `store::resolver::{resolve, Resolved, TraversedLink, FollowFinal}`
     - `resolve(conn: &mut PgConnection, tenant: Uuid, requested: &FsPath, follow_final: FollowFinal, max_hops: u8) -> AppResult<Resolved>`
+    - A file ancestor fails with `not_a_directory(..).obstructed_by(file.acl_node_id)`, so the error is concealed from callers who cannot read that file (Task 13).
     - `Resolved` fields: `requested: FsPath`, `physical: FsPath`, `node: Option<NodeRow>`, `carrier_id: Uuid`, `snapshots: bool`, `traversed_links: Vec<TraversedLink>`
     - `TraversedLink { link_path: FsPath, link_carrier: Uuid }`
     - `FollowFinal::{Yes, No}`: whether a link at the requested path itself is followed
@@ -3498,6 +3597,7 @@ async fn file_ancestor_is_not_a_directory() {
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let error = resolve(&mut tx, tenant, &p("/a.md/x"), FollowFinal::Yes, HOPS).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::NotADirectory);
+    assert_eq!(error.obstruction_carrier, Some(node_id(&app, "/").await), "the file's carrier travels with the error");
 }
 
 #[tokio::test]
@@ -3761,7 +3861,9 @@ pub async fn resolve(
             let Some(row) = rows.get(step.as_str()) else { continue };
             let is_final = depth == last;
             match row.kind.as_str() {
-                "file" if !is_final => return Err(AppError::not_a_directory(requested)),
+                "file" if !is_final => {
+                    return Err(AppError::not_a_directory(requested).obstructed_by(row.acl_node_id));
+                }
                 "link" if !is_final || follow_final == FollowFinal::Yes => {
                     let target = row
                         .target_path
@@ -3835,10 +3937,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 **Interfaces:**
 - Consumes: `Caller`, `Resolved`, `FsPath`.
 - Produces:
-  - `store::access::{Need, Perm, carrier_perm, check, paths_allow, readable_carrier_ids}`
+  - `store::access::{Need, Perm, carrier_perm, check, check_traversed_links, paths_allow, readable_carrier_ids}`
   - `Need::{Read, Write}`; `Perm { read: bool, write: bool }`
   - `carrier_perm(conn, tenant, caller, carrier: Uuid) -> AppResult<Perm>`: the ACL intersected with scopes. Admin and root get everything.
   - `paths_allow(caller, paths: &[&FsPath]) -> bool`: every path must sit inside some allowed prefix.
+  - `check_traversed_links(conn, tenant, caller, resolved: &Resolved) -> AppResult<()>`: `not_found` when any link on the way is unreadable. `check` calls it. So does every folder or search fallback that grants access through readable descendants, and it runs **before** the fallback.
   - `check(conn, tenant, caller, resolved: &Resolved, need: Need) -> AppResult<Perm>`:
     - outside `paths` gives `forbidden`;
     - an unreadable traversed link or carrier gives `not_found`;
@@ -3932,6 +4035,27 @@ async fn paths_restriction_applies_to_admins_too() {
 }
 
 #[tokio::test]
+async fn unreadable_link_hides_a_readable_target() {
+    let app = TestApp::spawn().await;
+    app.make_carrier("/private", &[("user", "bob", true, true)]).await;
+    app.owner_sql(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT $1, '/shared', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
+    )
+    .await;
+    app.owner_sql(
+        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
+         SELECT $1, '/private/alias', 'link', s.id, true, p.id, 't', 't'
+         FROM nodes s, nodes p
+         WHERE s.tenant_id = $1 AND s.path = '/shared' AND p.tenant_id = $1 AND p.path = '/private'",
+    )
+    .await;
+    let alice = caller(&app, "alice", &[], RW);
+    assert_eq!(check_path(&app, &alice, "/shared/doc.md", Need::Read).await, Ok(()));
+    assert_eq!(check_path(&app, &alice, "/private/alias/doc.md", Need::Read).await, Err(ErrorCode::NotFound));
+}
+
+#[tokio::test]
 async fn readable_ids_list_root_and_group_carriers() {
     let app = TestApp::spawn().await;
     app.make_carrier("/team", &[("group", "team_a", true, false)]).await;
@@ -4017,11 +4141,7 @@ pub async fn check(
     if !paths_allow(caller, &[&resolved.requested, &resolved.physical]) {
         return Err(AppError::forbidden("path is outside the token's allowed paths"));
     }
-    for link in &resolved.traversed_links {
-        if !carrier_perm(conn, tenant, caller, link.link_carrier).await?.read {
-            return Err(AppError::not_found(&resolved.requested));
-        }
-    }
+    check_traversed_links(conn, tenant, caller, resolved).await?;
     let perm = carrier_perm(conn, tenant, caller, resolved.carrier_id).await?;
     if !perm.read {
         return Err(AppError::not_found(&resolved.requested));
@@ -4030,6 +4150,17 @@ pub async fn check(
         return Err(AppError::forbidden("no write access"));
     }
     Ok(perm)
+}
+
+/// A path reached through a link the caller cannot read does not exist for them, even when
+/// the target's content is readable on its own path.
+pub async fn check_traversed_links(conn: &mut PgConnection, tenant: Uuid, caller: &Caller, resolved: &Resolved) -> AppResult<()> {
+    for link in &resolved.traversed_links {
+        if !carrier_perm(conn, tenant, caller, link.link_carrier).await?.read {
+            return Err(AppError::not_found(&resolved.requested));
+        }
+    }
+    Ok(())
 }
 
 /// Carriers the caller may read, for `acl_node_id = ANY(..)` filters. `None` means no filter.
@@ -4058,7 +4189,7 @@ Add `pub mod access;` to `src/store/mod.rs`.
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test access`
-Expected: 7 tests pass.
+Expected: 8 tests pass.
 
 - [ ] **Step 5: Commit**
 
@@ -4081,7 +4212,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Produces:
   - `ingest::{Stored, Ingested, IngestLimits, ingest}`
   - `Stored::{Inline(String), Blob(BlobKey)}`
-  - `Ingested { stored: Stored, sha256: [u8; 32], size: u64 }`
+  - `Ingested { stored: Stored, sha256: [u8; 32], size: u64 }`. Content is inline only when it fits `inline_max`, is UTF-8, and has no NUL byte (PostgreSQL `TEXT` cannot hold NUL); everything else is a blob.
   - `IngestLimits { inline_max: usize, max_file_bytes: u64, key_prefix: String }`
   - `ingest<S, E>(body: S, blobs: &dyn BlobStore, tenant: Uuid, limits: &IngestLimits, expected_sha256: Option<[u8; 32]>, upload_slots: &Semaphore) -> AppResult<Ingested>`, where `S: Stream<Item = Result<Bytes, E>> + Unpin` and `E: Display`
 
@@ -4156,6 +4287,19 @@ async fn binary_and_large_text_become_blobs() {
     let stored: Vec<u8> = blobs.get(&key, None).await.unwrap().map_ok(|b| b.to_vec()).try_concat().await.unwrap();
     assert_eq!(stored, large.as_bytes());
     assert_eq!(result.sha256, sha(large.as_bytes()));
+}
+
+#[tokio::test]
+async fn utf8_with_nul_becomes_a_blob() {
+    let blobs = build_blob_store(&common::test_config().blobs, &Default::default()).unwrap();
+    let slots = Semaphore::new(1);
+    let data = b"a\0b";
+    let result = ingest(chunks(data, 3), blobs.as_ref(), Uuid::new_v4(), &limits(1024, 1 << 20), None, &slots)
+        .await
+        .unwrap();
+    let Stored::Blob(key) = result.stored else { panic!("NUL cannot be stored in TEXT") };
+    let stored: Vec<u8> = blobs.get(&key, None).await.unwrap().map_ok(|b| b.to_vec()).try_concat().await.unwrap();
+    assert_eq!(stored, data);
 }
 
 #[tokio::test]
@@ -4247,6 +4391,9 @@ impl Progress {
     }
 }
 
+/// Valid UTF-8, but PostgreSQL `TEXT` cannot store it, so such content goes to a blob.
+const NUL: u8 = 0;
+
 fn interrupted(error: impl Display) -> AppError {
     AppError::invalid_request(format!("upload interrupted: {error}"))
 }
@@ -4258,8 +4405,8 @@ fn verify_digest(actual: &[u8; 32], expected: Option<[u8; 32]>) -> AppResult<()>
     }
 }
 
-/// Buffers at most `inline_max` bytes. If the body ends within that and is UTF-8, it is
-/// stored inline. Otherwise the buffered prefix and the rest of the stream go to object
+/// Buffers at most `inline_max` bytes. If the body ends within that and is UTF-8 without a
+/// NUL byte, it is stored inline. Otherwise the buffered prefix and the rest of the stream go to object
 /// storage, hashed chunk by chunk.
 pub async fn ingest<S, E>(
     mut body: S,
@@ -4287,7 +4434,7 @@ where
         head.extend_from_slice(&chunk);
     }
 
-    if overflow.is_none() {
+    if overflow.is_none() && !head.contains(&NUL) {
         match String::from_utf8(head) {
             Ok(text) => {
                 let sha256: [u8; 32] = progress.hasher.finalize().into();
@@ -4345,7 +4492,7 @@ where
 - [ ] **Step 5: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test ingest`
-Expected: 5 tests pass.
+Expected: 6 tests pass.
 
 - [ ] **Step 6: Commit**
 
@@ -4656,7 +4803,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Files:**
 - Create: `crates/agent-fs-server/src/api/headers.rs`, `src/api/files.rs`, `src/store/files.rs`
-- Modify: `src/api/mod.rs`, `src/store/mod.rs` (add `pub mod files;`)
+- Modify: `src/api/mod.rs`, `src/store/mod.rs` (add `pub mod files;`), `src/app.rs` (the concealment middleware)
 - Create: `crates/agent-fs-server/tests/files_write.rs`
 
 **Interfaces:**
@@ -4678,6 +4825,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
     - `content_length(&HeaderMap) -> Option<u64>`
     - `media_type_for(&HeaderMap, &FsPath) -> Option<String>`
     - constants `CONTEXT_HEADER`, `METADATA_HEADER`, `EXTERNAL_KEY_HEADER`
+  - `api::files::path_from_uri(uri: &Uri) -> AppResult<FsPath>`: takes the raw, still-encoded tail after `/v1/files/` and decodes it exactly once (`FsPath::from_url_tail`). Every `/v1/files` handler extracts `OriginalUri`, never `Path<String>`, which would decode a second time.
+  - `app::conceal_obstructions`: middleware. When an error response carries an `Obstruction`, it re-authenticates the caller and returns `obstruction.concealed()` (`not_found`) unless the caller can read the obstructing carrier. It applies to every route, so later plans get it for free.
   - The route `PUT /v1/files/{*path}`. It returns `201` when it creates a file and `200` when it updates one, with `ETag` and an `EntryMeta` JSON body.
 
 - [ ] **Step 1: Add the dependency**
@@ -4766,6 +4915,29 @@ async fn structural_conflicts() {
     app.root().put_text("/dir/inner.md", "x").await;
     let over_folder = app.root().put_text("/dir", "x").await;
     assert_eq!(over_folder.json::<serde_json::Value>().await.unwrap()["code"], "is_a_directory");
+}
+
+#[tokio::test]
+async fn structural_errors_do_not_reveal_unreadable_files() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/secret.md", "x").await;
+    app.make_carrier("/secret.md", &[("user", "bob", true, true)]).await;
+    let hidden = app.user("alice").put_text("/secret.md/x.md", "x").await;
+    assert_eq!(hidden.status(), 404, "alice must not learn that /secret.md is a file");
+    let visible = app.user("bob").put_text("/secret.md/x.md", "x").await;
+    assert_eq!(visible.json::<serde_json::Value>().await.unwrap()["code"], "not_a_directory");
+}
+
+#[tokio::test]
+async fn url_paths_are_decoded_exactly_once() {
+    let app = TestApp::spawn().await;
+    assert_eq!(app.root().put_text("/a%20b", "literal percent").await.status(), 201);
+    assert_eq!(app.root().put_text("/a b", "space").await.status(), 201);
+    assert_eq!(count(&app, "SELECT count(*) FROM nodes WHERE path IN ('/a%20b', '/a b')").await, 2);
+
+    let encoded_slash = app.root().request(Method::PUT, "/v1/files/x%2Fy").body("x").send().await.unwrap();
+    assert_eq!(encoded_slash.status(), 400);
+    assert_eq!(encoded_slash.json::<serde_json::Value>().await.unwrap()["code"], "invalid_path");
 }
 
 #[tokio::test]
@@ -5222,8 +5394,8 @@ review fix #1). Only the `INSERT` uses the inherited `resolved.carrier_id`.
 use agent_fs_proto::path::FsPath;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{OriginalUri, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use uuid::Uuid;
 
@@ -5240,7 +5412,13 @@ use crate::store::audit::RequestContext;
 use crate::store::files::{WriteRequest, commit_write};
 use crate::store::resolver::{FollowFinal, resolve};
 
-pub fn parse_path(tail: &str) -> AppResult<FsPath> {
+const FILES_URL_PREFIX: &str = "/v1/files/";
+
+/// The raw tail is still percent-encoded. axum's `Path` extractor would decode it, and
+/// `from_url_tail` decodes each segment again: `%2520` would become a space and `%2F` would
+/// split a segment. Taking the tail from the URI keeps decoding to exactly once.
+pub fn path_from_uri(uri: &Uri) -> AppResult<FsPath> {
+    let tail = uri.path().strip_prefix(FILES_URL_PREFIX).unwrap_or("");
     FsPath::from_url_tail(tail).map_err(AppError::invalid_path)
 }
 
@@ -5260,12 +5438,12 @@ async fn preflight_write(state: &AppState, tenant: Uuid, caller: &Caller, path: 
 pub async fn put_file(
     State(state): State<AppState>,
     caller: Caller,
-    Path(tail): Path<String>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Response> {
     caller.require_write()?;
-    let path = parse_path(&tail)?;
+    let path = path_from_uri(&uri)?;
     if path.is_root() {
         return Err(AppError::is_a_directory(&path));
     }
@@ -5338,6 +5516,56 @@ pub fn routes() -> Router<AppState> {
 
 Add `pub mod files;` to `store/mod.rs`.
 
+Conceal structural errors in `src/app.rs`. Add the middleware below, and layer it inside
+`request_id` so the replacement error still carries the request id. Change the existing
+imports `use axum::response::Response;` and `use crate::error::{AppError, AppResult, REQUEST_ID};`
+to the first and third lines here:
+
+```rust
+use axum::response::{IntoResponse, Response};
+use axum::http::HeaderMap;
+use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
+use crate::store::access::carrier_perm;
+
+/// A structural error (a file where a folder was expected) names a node the caller may not
+/// be allowed to see. Unless the caller can read that node, answer as if the path did not exist.
+async fn conceal_obstructions(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let headers = request.headers().clone();
+    let response = next.run(request).await;
+    let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
+        return response;
+    };
+    match obstruction_is_readable(&state, &headers, obstruction.carrier).await {
+        Ok(true) => response,
+        _ => obstruction.concealed().into_response(),
+    }
+}
+
+async fn obstruction_is_readable(state: &AppState, headers: &HeaderMap, carrier: Uuid) -> AppResult<bool> {
+    let caller = state.auth.authenticate(headers)?;
+    let tenant = state.tenant_id(&caller).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    Ok(carrier_perm(&mut tx, tenant, &caller, carrier).await?.read)
+}
+```
+
+In `router`:
+
+```rust
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .merge(crate::api::routes())
+        .layer(middleware::from_fn_with_state(state.clone(), conceal_obstructions))
+        .layer(middleware::from_fn(request_id))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .with_state(state)
+}
+```
+
+Per-item errors written inside a `200` body (Plan 2's `read-batch`) never pass through this
+middleware. Those call sites must apply the same rule themselves.
+
 Tenant settings (Plan 2) will replace `limits.inline_text_max_bytes` with the per-tenant
 value. The limit is read in exactly one place (the `IngestLimits` above), to keep that
 change small.
@@ -5345,7 +5573,7 @@ change small.
 - [ ] **Step 7: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test files_write`
-Expected: 8 tests pass; 1 ignored.
+Expected: 10 tests pass; 1 ignored.
 
 Run: `cargo test -p agent-fs-server --test files_write -- --ignored`
 Expected: the 1 GiB test passes.
@@ -5368,8 +5596,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Modify: `tests/health.rs` (remove the `#[ignore]` from `errors_carry_the_request_id`)
 
 **Interfaces:**
-- Consumes: `resolve`, `check`, `BlobStore::get`, `BlobStore::presign_get`, `etag`.
+- Consumes: `resolve`, `check`, `BlobStore::get`, `BlobStore::presign_get`, `etag`, `Db::tenant_read_tx`, `path_from_uri`.
 - Produces:
+  - In `api/files.rs`: `FileRead { node, payload, size: u64, range }`. `size` is the length of the representation actually loaded, and `file_headers(response, read: &FileRead, range)` uses it. Reads run in `tenant_read_tx`, and the range is computed from `size` after the content is loaded, so slicing can never go out of bounds.
   - `api::headers::byte_range(&HeaderMap, size: u64) -> Option<ByteRange>`: a single range (`bytes=a-b`, `bytes=a-`, `bytes=-n`). Invalid or unsatisfiable ranges give `None`, and the full body is served.
   - `store::files::read_inline_content(conn, tenant, node_id) -> AppResult<String>`
   - `store::files::blob_object_key(conn, tenant, sha256: &[u8]) -> AppResult<BlobKey>`
@@ -5489,6 +5718,16 @@ async fn missing_folder_and_unreadable_paths() {
 }
 
 #[tokio::test]
+async fn small_content_with_nul_round_trips() {
+    let app = TestApp::spawn().await;
+    let written = app.root().request(Method::PUT, &Actor::file_url("/nul.bin")).body(b"a\0b".to_vec()).send().await.unwrap();
+    assert_eq!(written.status(), 201);
+    let read = app.root().get_file("/nul.bin").await;
+    assert_eq!(read.headers()["content-length"], "3");
+    assert_eq!(read.bytes().await.unwrap().as_ref(), b"a\0b");
+}
+
+#[tokio::test]
 async fn reads_through_a_file_link() {
     let app = TestApp::spawn().await;
     app.root().put_text("/real.md", "target").await;
@@ -5583,9 +5822,14 @@ enum Payload {
 struct FileRead {
     node: NodeRow,
     payload: Payload,
+    /// Bytes in the representation served: the inline text's own length, or the node's size
+    /// for a blob. Headers and ranges use this, never a separately read value.
+    size: u64,
     range: Option<ByteRange>,
 }
 
+/// Runs in one read-only snapshot (`tenant_read_tx`), so the version, size and content all
+/// describe the same write even while another request overwrites the file.
 async fn load_file(
     state: &AppState,
     caller: &Caller,
@@ -5596,7 +5840,7 @@ async fn load_file(
 ) -> AppResult<Result<FileRead, Response>> {
     caller.require_read()?;
     let tenant = state.tenant_id(caller).await?;
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, path, FollowFinal::Yes, state.config.limits.max_link_hops).await?;
     check(&mut tx, tenant, caller, &resolved, Need::Read).await?;
     let node = resolved.node.ok_or_else(|| AppError::not_found(path))?;
@@ -5609,35 +5853,39 @@ async fn load_file(
         response.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).expect("etag is ASCII"));
         return Ok(Err(response));
     }
-    let size = node.size_bytes.unwrap_or(0) as u64;
-    let range = byte_range(headers, size);
-    let payload = match (&node.blob_sha256, want_body) {
-        (_, false) => Payload::Headers,
-        (None, true) => Payload::Inline(read_inline_content(&mut tx, tenant, node.id).await?),
+    let recorded_size = node.size_bytes.unwrap_or(0) as u64;
+    let (payload, size) = match (&node.blob_sha256, want_body) {
+        (_, false) => (Payload::Headers, recorded_size),
+        (None, true) => {
+            let text = read_inline_content(&mut tx, tenant, node.id).await?;
+            let size = text.len() as u64;
+            (Payload::Inline(text), size)
+        }
         (Some(sha), true) => {
             let key = blob_object_key(&mut tx, tenant, sha).await?;
             if query.redirect.as_deref() == Some(PRESIGNED_REDIRECT) {
                 let ttl = std::time::Duration::from_secs(state.config.limits.presign_ttl_secs);
-                Payload::Redirect(state.blobs.presign_get(&key, ttl).await?)
+                (Payload::Redirect(state.blobs.presign_get(&key, ttl).await?), recorded_size)
             } else {
-                Payload::Blob(key)
+                (Payload::Blob(key), recorded_size)
             }
         }
     };
     tx.commit().await?;
-    Ok(Ok(FileRead { node, payload, range }))
+    let range = byte_range(headers, size);
+    Ok(Ok(FileRead { node, payload, size, range }))
 }
 
-fn file_headers(response: &mut Response, node: &NodeRow, range: Option<ByteRange>) {
-    let size = node.size_bytes.unwrap_or(0) as u64;
+fn file_headers(response: &mut Response, read: &FileRead, range: Option<ByteRange>) {
+    let size = read.size;
     let headers = response.headers_mut();
     let set = |headers: &mut HeaderMap, name: header::HeaderName, value: String| {
         if let Ok(value) = HeaderValue::from_str(&value) {
             headers.insert(name, value);
         }
     };
-    set(headers, header::ETAG, etag(node.id, node.version));
-    set(headers, header::CONTENT_TYPE, node.media_type.clone().unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_owned()));
+    set(headers, header::ETAG, etag(read.node.id, read.node.version));
+    set(headers, header::CONTENT_TYPE, read.node.media_type.clone().unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_owned()));
     set(headers, header::ACCEPT_RANGES, "bytes".to_owned());
     match range {
         Some(r) => {
@@ -5648,53 +5896,56 @@ fn file_headers(response: &mut Response, node: &NodeRow, range: Option<ByteRange
     }
 }
 
+/// `byte_range` clamps to `size`, which for inline content is the text's own length, so
+/// the slice is always in bounds.
+fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
+    let bytes = bytes::Bytes::copy_from_slice(text.as_bytes());
+    match range {
+        Some(r) => bytes.slice(r.start as usize..r.end_exclusive as usize),
+        None => bytes,
+    }
+}
+
 pub async fn get_file(
     State(state): State<AppState>,
     caller: Caller,
-    Path(tail): Path<String>,
+    OriginalUri(uri): OriginalUri,
     Query(query): Query<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let path = parse_path(&tail)?;
+    let path = path_from_uri(&uri)?;
     let read = match load_file(&state, &caller, &path, &headers, &query, true).await? {
         Ok(read) => read,
         Err(not_modified) => return Ok(not_modified),
     };
     let status = if read.range.is_some() { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
-    let mut response = match read.payload {
+    let mut response = match &read.payload {
         Payload::Redirect(url) => {
             let mut response = StatusCode::FOUND.into_response();
-            response.headers_mut().insert(header::LOCATION, HeaderValue::from_str(&url).map_err(|_| AppError::internal("bad presigned url"))?);
+            response.headers_mut().insert(header::LOCATION, HeaderValue::from_str(url).map_err(|_| AppError::internal("bad presigned url"))?);
             return Ok(response);
         }
-        Payload::Inline(text) => {
-            let bytes = bytes::Bytes::from(text.into_bytes());
-            let body = match read.range {
-                Some(r) => bytes.slice(r.start as usize..r.end_exclusive as usize),
-                None => bytes,
-            };
-            (status, body).into_response()
-        }
-        Payload::Blob(key) => (status, Body::from_stream(state.blobs.get(&key, read.range).await?)).into_response(),
+        Payload::Inline(text) => (status, inline_body(text, read.range)).into_response(),
+        Payload::Blob(key) => (status, Body::from_stream(state.blobs.get(key, read.range).await?)).into_response(),
         Payload::Headers => status.into_response(),
     };
-    file_headers(&mut response, &read.node, read.range);
+    file_headers(&mut response, &read, read.range);
     Ok(response)
 }
 
 pub async fn head_file(
     State(state): State<AppState>,
     caller: Caller,
-    Path(tail): Path<String>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let path = parse_path(&tail)?;
+    let path = path_from_uri(&uri)?;
     let read = match load_file(&state, &caller, &path, &headers, &ReadQuery::default(), false).await? {
         Ok(read) => read,
         Err(not_modified) => return Ok(not_modified),
     };
     let mut response = StatusCode::OK.into_response();
-    file_headers(&mut response, &read.node, None);
+    file_headers(&mut response, &read, None);
     Ok(response)
 }
 ```
@@ -5725,7 +5976,7 @@ Remove `#[ignore = "enabled in Task 14"]` from `errors_carry_the_request_id` in 
 - [ ] **Step 8: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test files_read --test health`
-Expected: 6 + 2 tests pass.
+Expected: 7 + 2 tests pass.
 
 - [ ] **Step 9: Commit**
 
@@ -5748,7 +5999,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Produces:
   - `store::listing::{ListedChild, list_children, has_readable_descendant}`
     - `ListedChild { name: String, explicit_kind: Option<String> }`
-    - `list_children(conn, tenant, folder: &FsPath, readable: Option<&[Uuid]>, after: Option<&str>, limit: usize) -> AppResult<Vec<ListedChild>>`: sorted by name in byte order. It returns up to `limit + 1` children, so the caller can tell there is a next page.
+    - `list_children(conn, tenant, folder: &FsPath, readable: Option<&[Uuid]>, after: Option<&str>, limit: usize) -> AppResult<Vec<ListedChild>>`: sorted by name in byte order, and complete across pages. Implicit folders displaced in path order (`notes/` after `notes.md`) are found by a batched probe. It returns up to `limit + 1` children, so the caller can tell there is a next page. Plan 3's `tree` walks folders through this function, so it inherits the fix.
     - `has_readable_descendant(conn, tenant, folder: &FsPath, readable: Option<&[Uuid]>) -> AppResult<bool>`
   - `GET /v1/stat?path=` returns `EntryMeta`.
   - `GET /v1/list?path=&cursor=&limit=` returns `ListResponse`:
@@ -5759,7 +6010,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 1. Find the first readable row under the folder.
 2. Take its first path segment as a child.
 3. Jump: if the row is deeper than one level, to `prefix || child || '0'`, past that child's whole subtree; if it is a direct child, to `path || chr(1)`.
-4. Repeat.
+4. Repeat, for at most `2 * limit + 2` steps.
+5. **Probe for displaced folders.** Children are listed by name, but the walk runs in path
+   order, and the two disagree: every byte below `/` (space, `!`, `-`, `.`, …) sorts before
+   `/`. So `notes-old.md` and `notes.md` come before the rows of folder `notes/` in the
+   index, although `notes` comes first by name. A walk that stops early would drop `notes`
+   for good, because the next page starts after a cursor that is already past it. The only
+   folders that can be missed this way are proper prefixes of walked names, followed by a
+   byte below `/` (proof in the code comment). One batched query probes those candidates
+   for a readable row below them. The results are merged, sorted by name, and truncated.
 
 An anchor row `a` sorts before its sibling `a.txt`, which sorts before `a/…`, so a folder can
 be visited twice. `DISTINCT ON (child)` removes the duplicate and keeps the explicit row.
@@ -5774,7 +6033,12 @@ prefixes. Listing an ancestor of an allowed prefix returns `forbidden`.
 ```rust
 mod common;
 
+use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
+use agent_fs_server::api::browse::{self, ListQuery};
+use agent_fs_server::auth::{Caller, Scopes};
+use axum::Json;
+use axum::extract::{Query, State};
 use common::{Actor, TestApp};
 use reqwest::Method;
 
@@ -5877,6 +6141,92 @@ async fn links_are_listed_only_when_the_target_is_readable() {
     assert_eq!(through.entries[0].path.as_str(), "/me/c1/t.md", "virtual path is kept");
 }
 
+async fn all_pages(actor: &Actor<'_>, path: &str, limit: usize) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = list(actor, path, cursor.as_deref(), limit).await;
+        seen.extend(names(&page));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return seen,
+        }
+    }
+}
+
+/// Bytes below `/` sort before it, so `notes-1.md`…`notes.md` come before the rows of the
+/// folder `notes/` in the index. With enough such siblings the walk stops before reaching
+/// `notes/`; the folder must still appear, first and exactly once.
+#[tokio::test]
+async fn folders_that_prefix_a_sibling_name_are_never_skipped() {
+    let app = TestApp::spawn().await;
+    for path in ["/n/notes/x.md", "/n/notes-1.md", "/n/notes-2.md", "/n/notes-3.md", "/n/notes-4.md", "/n/notes.md"] {
+        app.root().put_text(path, "x").await;
+    }
+    let expected = vec!["notes", "notes-1.md", "notes-2.md", "notes-3.md", "notes-4.md", "notes.md"];
+    for limit in 1..=3 {
+        assert_eq!(all_pages(&app.root(), "/n", limit).await, expected, "limit {limit}");
+    }
+
+    for path in ["/s/a!", "/s/a#", "/s/a$", "/s/a%", "/s/a/x"] {
+        app.root().put_text(path, "x").await;
+    }
+    assert_eq!(all_pages(&app.root(), "/s", 1).await, vec!["a", "a!", "a#", "a$", "a%"]);
+}
+
+async fn link_folder(app: &TestApp, link: &str, target: &str) {
+    app.owner_sql(&format!(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT $1, '{target}', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'
+         ON CONFLICT DO NOTHING"
+    ))
+    .await;
+    let link_parent = link.rsplit_once('/').map(|(parent, _)| if parent.is_empty() { "/" } else { parent }).unwrap();
+    app.owner_sql(&format!(
+        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
+         SELECT $1, '{link}', 'link', t.id, true,
+                (SELECT acl_node_id FROM nodes WHERE tenant_id = $1 AND path = ANY(ARRAY['/', '{link_parent}'])
+                 ORDER BY length(path) DESC LIMIT 1),
+                't', 't'
+         FROM nodes t WHERE t.tenant_id = $1 AND t.path = '{target}'"
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn listing_through_an_unreadable_link_is_not_found() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/shared/doc.md", "x").await;
+    app.make_carrier("/private", &[("user", "bob", true, true)]).await;
+    link_folder(&app, "/private/alias", "/shared").await;
+
+    let alice = app.user("alice");
+    assert_eq!(names(&list(&alice, "/shared", None, 100).await), vec!["doc.md"]);
+    let hidden = alice.request(Method::GET, "/v1/list").query(&[("path", "/private/alias")]).send().await.unwrap();
+    assert_eq!(hidden.status(), 404, "a link alice cannot read must not work, even to readable content");
+}
+
+#[tokio::test]
+async fn links_to_targets_outside_the_token_paths_are_not_listed() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/me/target/a.md", "x").await;
+    app.root().put_text("/conv/c1/t.md", "x").await;
+    link_folder(&app, "/me/in", "/me/target").await;
+    link_folder(&app, "/me/out", "/conv/c1").await;
+
+    let restricted = Caller {
+        tenant: app.tenant.clone(),
+        principal: "alice".into(),
+        groups: Vec::new(),
+        scopes: Scopes::parse("fs:read"),
+        paths: Some(vec![FsPath::parse("/me").unwrap()]),
+        root: false,
+    };
+    let query = ListQuery { path: "/me".into(), cursor: None, limit: None };
+    let Json(listing) = browse::list(State(app.state.clone()), restricted, Query(query)).await.unwrap();
+    assert_eq!(names(&listing), vec!["in", "target"]);
+}
+
 #[tokio::test]
 async fn stat_reports_files_implicit_folders_and_missing_paths() {
     let app = TestApp::spawn().await;
@@ -5902,6 +6252,8 @@ Expected: failures with 404 (routes missing).
 - [ ] **Step 3: Implement `store/listing.rs`**
 
 ```rust
+use std::collections::BTreeSet;
+
 use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -5916,7 +6268,7 @@ pub struct ListedChild {
 }
 
 /// Index skip-scan, one probe per child. `$5` is the folder's child prefix ("/" or "/p/").
-const LIST_CHILDREN_SQL: &str = r#"
+pub const LIST_CHILDREN_SQL: &str = r#"
 WITH RECURSIVE walk (child, explicit_kind, next_lo, n) AS (
     SELECT s.child, s.explicit_kind, s.next_lo, 1
     FROM (SELECT c.path, c.kind FROM nodes c
@@ -5970,7 +6322,7 @@ pub async fn list_children(
         None => lo,
     };
     let max_steps = (2 * limit + 2) as i64;
-    Ok(sqlx::query_as(LIST_CHILDREN_SQL)
+    let walked: Vec<ListedChild> = sqlx::query_as(LIST_CHILDREN_SQL)
         .bind(tenant)
         .bind(lower_exclusive)
         .bind(hi)
@@ -5979,6 +6331,82 @@ pub async fn list_children(
         .bind(max_steps)
         .bind(after)
         .bind((limit + 1) as i64)
+        .fetch_all(&mut *conn)
+        .await?;
+
+    let candidates = displaced_folder_candidates(&walked, after);
+    let found = existing_folders(conn, tenant, folder, readable, &candidates).await?;
+    let mut children = walked;
+    children.extend(found.into_iter().map(|name| ListedChild { name, explicit_kind: None }));
+    children.sort_by(|a, b| a.name.cmp(&b.name));
+    children.truncate(limit + 1);
+    Ok(children)
+}
+
+/// The walk follows path order, but children are listed by name. A folder `notes` sorts
+/// first by name, yet its rows (`notes/…`) sort after `notes-old.md` and `notes.md`, because
+/// every byte below `/` (space, `!`, `-`, `.`, …) sorts before `/`. When the walk stops
+/// before reaching `notes/`, the folder would be skipped for good: the next page starts
+/// after a cursor that is already past `notes`.
+///
+/// Only such folders can be missed. Take a folder F that is not a prefix of a walked name N
+/// but sorts before N: they differ at a byte inside F, so `F/…` also sorts before N, and the
+/// walk already passed it. So the candidates are the proper prefixes of walked names that are
+/// followed by a byte below `/`.
+fn displaced_folder_candidates(walked: &[ListedChild], after: Option<&str>) -> Vec<String> {
+    let walked_names: BTreeSet<&str> = walked.iter().map(|child| child.name.as_str()).collect();
+    let mut candidates = BTreeSet::new();
+    for child in walked {
+        for (index, byte) in child.name.bytes().enumerate().skip(1) {
+            if byte >= b'/' {
+                continue;
+            }
+            // `byte` is ASCII, so `index` is a char boundary.
+            let prefix = &child.name[..index];
+            let after_cursor = after.is_none_or(|cursor| prefix > cursor);
+            if after_cursor && !walked_names.contains(prefix) {
+                candidates.insert(prefix.to_owned());
+            }
+        }
+    }
+    candidates.into_iter().collect()
+}
+
+/// One batched probe: which candidate names have at least one readable row below them.
+/// Bounds are passed as arrays, never computed inline (the RLS index rule).
+pub const EXISTING_FOLDERS_SQL: &str = "
+SELECT c.name FROM unnest($2::text[], $3::text[], $4::text[]) AS c (name, lo, hi)
+WHERE EXISTS (SELECT 1 FROM nodes n
+              WHERE n.tenant_id = $1 AND n.path > c.lo AND n.path < c.hi
+                AND ($5::uuid[] IS NULL OR n.acl_node_id = ANY($5)))";
+
+async fn existing_folders(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    folder: &FsPath,
+    readable: Option<&[Uuid]>,
+    candidates: &[String],
+) -> AppResult<Vec<String>> {
+    let mut names = Vec::new();
+    let mut lows = Vec::new();
+    let mut highs = Vec::new();
+    for name in candidates {
+        // A prefix that is not a valid segment (for example ".") cannot be a folder.
+        let Ok(child) = folder.join(name) else { continue };
+        let (lo, hi) = child.descendant_bounds();
+        names.push(name.clone());
+        lows.push(lo);
+        highs.push(hi);
+    }
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(EXISTING_FOLDERS_SQL)
+        .bind(tenant)
+        .bind(&names)
+        .bind(&lows)
+        .bind(&highs)
+        .bind(readable)
         .fetch_all(&mut *conn)
         .await?)
 }
@@ -6019,7 +6447,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
-use crate::store::access::{Need, carrier_perm, check, paths_allow, readable_carrier_ids};
+use crate::store::access::{Need, carrier_perm, check, check_traversed_links, paths_allow, readable_carrier_ids};
 use crate::store::listing::{has_readable_descendant, list_children};
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
@@ -6044,6 +6472,7 @@ fn parse(raw: &str) -> AppResult<FsPath> {
 
 /// Readable when the caller can read the path's carrier, or when something under it is
 /// readable (folders on the way to shared content). Returns whether the folder itself is writable.
+/// Links on the way are checked first: the descendant fallback must not make a hidden link usable.
 async fn folder_visibility(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -6051,6 +6480,7 @@ async fn folder_visibility(
     resolved: &Resolved,
     readable: Option<&[Uuid]>,
 ) -> AppResult<bool> {
+    check_traversed_links(conn, tenant, caller, resolved).await?;
     match check(conn, tenant, caller, resolved, Need::Read).await {
         Ok(perm) => Ok(perm.write),
         Err(error) if error.code == agent_fs_proto::error::ErrorCode::NotFound => {
@@ -6068,7 +6498,7 @@ pub async fn stat(State(state): State<AppState>, caller: Caller, Query(query): Q
     caller.require_read()?;
     let path = parse(&query.path)?;
     let tenant = state.tenant_id(&caller).await?;
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, &path, FollowFinal::Yes, state.config.limits.max_link_hops).await?;
     if !paths_allow(&caller, &[&resolved.requested, &resolved.physical]) {
         return Err(AppError::forbidden("path is outside the token's allowed paths"));
@@ -6090,13 +6520,13 @@ pub async fn list(State(state): State<AppState>, caller: Caller, Query(query): Q
     let path = parse(&query.path)?;
     let limit = query.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, state.config.limits.list_max);
     let tenant = state.tenant_id(&caller).await?;
-    let mut tx = state.db.tenant_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, &path, FollowFinal::Yes, state.config.limits.max_link_hops).await?;
     if !paths_allow(&caller, &[&resolved.requested, &resolved.physical]) {
         return Err(AppError::forbidden("path is outside the token's allowed paths"));
     }
-    if resolved.node.as_ref().is_some_and(|n| n.kind == "file") {
-        return Err(AppError::not_a_directory(&path));
+    if let Some(file) = resolved.node.as_ref().filter(|n| n.kind == "file") {
+        return Err(AppError::not_a_directory(&path).obstructed_by(file.acl_node_id));
     }
     let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
     let folder_writable = folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref()).await?;
@@ -6140,6 +6570,10 @@ pub async fn list(State(state): State<AppState>, caller: Caller, Query(query): Q
         };
         let effective_carrier = match row.target_id {
             Some(target) => {
+                let target_path = row.target_path.as_deref().and_then(|t| FsPath::parse(t).ok());
+                if !target_path.is_some_and(|t| paths_allow(&caller, &[&t])) {
+                    continue;
+                }
                 let Some(carrier) = target_carriers.get(&target) else { continue };
                 let target_readable = readable.as_ref().is_none_or(|ids| ids.contains(carrier));
                 if !target_readable {
@@ -6168,6 +6602,9 @@ pub async fn list(State(state): State<AppState>, caller: Caller, Query(query): Q
 The `name` used as a `HashMap` key is the last path segment; explicit rows all sit directly
 under the listed folder, so names are unique.
 
+A link is listed only when its target is inside the token's `paths` as well as readable:
+its `link_target` would otherwise reveal a path the token may not see.
+
 - [ ] **Step 5: Route stat and list**
 
 In `src/api/mod.rs` add `pub mod browse;` and two routes:
@@ -6184,7 +6621,7 @@ Add `pub mod listing;` to `src/store/mod.rs`.
 - [ ] **Step 6: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test browse`
-Expected: 6 tests pass.
+Expected: 9 tests pass.
 
 - [ ] **Step 7: Commit**
 
@@ -6393,11 +6830,11 @@ use crate::store::files::delete_file;
 pub async fn delete_file_handler(
     State(state): State<AppState>,
     caller: Caller,
-    Path(tail): Path<String>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> AppResult<StatusCode> {
     caller.require_write()?;
-    let path = parse_path(&tail)?;
+    let path = path_from_uri(&uri)?;
     let context = json_header(&headers, CONTEXT_HEADER, state.config.limits.context_header_max_bytes)?;
     let tenant = state.tenant_id(&caller).await?;
     let request = RequestContext::new(&caller, context);
@@ -6444,7 +6881,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   - `curl localhost:7070/v1/files/docs/readme.md` returns the content;
   - `curl 'localhost:7070/v1/list?path=/docs'` lists it.
 - Plans 2 and 3 build on these interfaces:
-  - `resolve`, `resolve_and_lock`, `check`, `readable_carrier_ids`;
+  - `resolve`, `resolve_and_lock`, `check`, `check_traversed_links`, `readable_carrier_ids`;
+  - `Db::tenant_read_tx`, `AppError::obstructed_by`, `path_from_uri`;
   - `record_change`, `record_snapshot`, `claim_blob`;
   - `commit_write`, `list_children`;
   - `AppState`, `TestApp`.

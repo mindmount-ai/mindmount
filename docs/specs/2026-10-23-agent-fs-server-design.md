@@ -358,7 +358,11 @@ tests cover each one:
 1. No link targets another link. Creating a link to a link resolves to the final target.
 2. No file is an ancestor of another node.
 3. A link cannot target one of its own ancestors.
-4. Links, anchors, ACL entries, and snapshot settings require `fs:admin`.
+4. Creating or removing links and anchors, and changing ACL entries or snapshot settings,
+   require `fs:admin`. A writer may still move or delete a folder that contains links or
+   anchors when it can write every carrier in it: those operations never widen access,
+   because a link grants nothing beyond its target's ACL and a moved carrier keeps its
+   entries.
 5. Every file has exactly one of `content` or `blob_sha256`, plus `content_sha256` and `size_bytes`.
 6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
    the deepest carrier among its ancestors. Creation, moves, and ACL changes keep this
@@ -376,7 +380,8 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
   - Absolute and normalized. Not allowed: `.` or `..`, empty segments, NUL bytes, or a
     trailing slash on a file.
   - Each segment is at most 255 bytes; the whole path at most 4,096 bytes.
-  - In URLs, each segment is percent-encoded UTF-8 and the server decodes exactly once.
+  - In URLs, each segment is percent-encoded UTF-8 and the server decodes exactly once,
+    from the raw request URI. An encoded `/` (`%2F`) inside a segment is `invalid_path`.
     The client library and CLI encode automatically.
 - **Version tags:**
   - `ETag: "{node_id}:{version}"` on every file response.
@@ -403,11 +408,11 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/edit` | `{path, old, new, replace_all, if_version}`: atomic replacement on the server. |
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. |
 | `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. |
-| `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata`. Bumps the version and writes a `metadata` audit row. |
+| `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
 | `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. |
 | `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
-| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Blob files return metadata only. |
-| `POST /v1/write-batch` | `{items: [{path, content, media_type, external_key, metadata, if_version}]}`: one transaction for up to 1,000 items. `content` is UTF-8 text within the inline limit; larger or binary files go through `PUT`. |
+| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Blob files return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
+| `POST /v1/write-batch` | `{items: [{path, content, media_type, external_key, metadata, if_version}]}`: one transaction for up to 1,000 items. `content` is UTF-8 text without NUL characters, within the inline limit; larger or binary files go through `PUT`. |
 | `POST /v1/lookup` | `{node_ids[]}` or `{external_keys[]}`: paths and metadata for the nodes the caller can read. |
 
 ### Search (`fs:read`)
@@ -425,7 +430,7 @@ Every endpoint here follows "History access".
 | Endpoint | Behaviour |
 |---|---|
 | `GET /v1/changes?path=&recursive=&since=&until=&actor=&op=&cursor=&limit=` | Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. |
-| `GET /v1/versions?path=` or `?node_id=` | The snapshots of a file. `node_id` reaches the versions of a deleted file. |
+| `GET /v1/versions?path=` or `?node_id=` | The snapshots of a file. `node_id` reaches the versions of a deleted file. Snapshots whose recorded path is outside the token's `paths` are never returned. |
 | `POST /v1/restore` | `{change_id, path, if_version}` (`fs:write`): writes a snapshot's content to `path` as a new change (`op = restore`). `path` defaults to the file's current path; it is required when the file was deleted. |
 
 ### Admin (`fs:admin`)
@@ -452,7 +457,8 @@ There is one resolver for every request:
    `path = ANY(:ancestors_and_self)`.
 2. If the deepest link among the ancestors is readable, the path is rewritten onto the
    link's target and step 1 repeats. After 8 hops the error is `link_loop`.
-3. If any ancestor is a file, the error is `not_a_directory`.
+3. If any ancestor is a file, the error is `not_a_directory`, unless the caller cannot
+   read that file, in which case it is `not_found` (no existence leaks).
 4. The result is:
    - the virtual path and the physical path;
    - the node, if it exists;
@@ -472,7 +478,11 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
   - A carrier with no entries is admin only.
 - **Links are only navigation:**
   - Access is checked on the target.
-  - A link appears in a listing only if the caller can read both the link and its target.
+  - Every link followed on the way must also be readable. This check comes before any
+    other rule, including the "something under it is readable" rule for folders, so a
+    hidden link is never usable through listing, search or batch reads.
+  - A link appears in a listing or tree only if the caller can read both the link and its
+    target, and the target's physical path is inside the token's `paths`.
 - **`paths`:** both the virtual and the physical path must fall inside one of the allowed
   prefixes, so a link cannot escape the restriction. It applies to `fs:admin` tokens too.
 - **No existence leaks:**
@@ -483,7 +493,8 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
 ### Streaming uploads
 
 1. **Inline or blob.** The server reads up to the tenant's inline limit (default 256 KB).
-   If the stream ends there and the bytes are valid UTF-8, the file is stored inline.
+   If the stream ends there and the bytes are valid UTF-8 without a NUL byte, the file is
+   stored inline (Postgres `TEXT` cannot hold NUL).
    Otherwise it starts an S3 multipart upload, sends the buffered prefix, and keeps
    streaming.
 2. **Hash while uploading.** Every chunk updates an incremental SHA-256 and fills an
@@ -577,6 +588,9 @@ full.
    edited and stored again.
 3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
    several without `replace_all`, gives `invalid_request`.
+   - The result's size is computed before replacing anything; above the max file size the
+     error is `too_large`, so a `replace_all` cannot exhaust memory.
+   - `new` must not contain NUL.
 4. Bump the version, write the `edit` audit row and a snapshot if the policy says so,
    all in one transaction.
 
@@ -595,7 +609,11 @@ full.
 - **Rejected:**
   - a folder moved into itself;
   - an existing destination, unless `overwrite` is set (file onto file only);
+  - a folder move whose rebased descendant paths would exceed the path limits;
   - a move that would leave a link targeting one of its own ancestors.
+- **Overwrite** replaces the destination like a Unix rename: the destination file is
+  deleted, and its ACL goes with it if it was its own carrier. The moved file then takes
+  the destination folder's carrier, unless it is its own carrier.
 - **Links** reference targets by ID, so links into the moved subtree keep working.
 - **Locks:** exclusive advisory locks on the physical `from` and `to`, shared locks on
   their ancestors, then resolve again under the locks as in "Writes". Writes inside the
@@ -607,8 +625,8 @@ full.
 ### Delete
 
 - **File:** delete the row and write a `delete` audit row with the last content hash.
-- **Folder:** all or nothing, like a move. It needs write access on every node, and
-  `fs:admin` if the subtree contains anchors. It takes an exclusive advisory lock on the
+- **Folder:** all or nothing, like a move. It needs write access on every carrier in the
+  subtree, including anchors (see invariant 4). It takes an exclusive advisory lock on the
   folder path and shared locks on its ancestors.
 - **Links:** links targeting deleted nodes are removed by the cascade. Each gets an
   `unlink` audit row in the same transaction; the service collects them before the delete.
@@ -667,6 +685,11 @@ access to a folder also hides its history.
     authorized by each snapshot's recorded carrier.
 - **Restore** needs read access to the snapshot (by its recorded carrier) and write access
   at the destination path. Restoring a deleted file creates a new node there.
+  - Restore refreshes the blob's `last_used_at` in the transaction that reads the
+    snapshot, so the unreferenced-blob sweep's one-hour grace protects the object until
+    the destination write commits, even if the snapshot is pruned in between.
+- **`paths` applies to history too.** A snapshot, version, or restore source whose
+  recorded path is outside the token's `paths` is `not_found`, for `fs:admin` as well.
 
 ### Listing and tree
 
@@ -677,6 +700,14 @@ access to a folder also hides its history.
     derived from deeper paths.
   - Sort order is by name in byte order, with no folders-first ordering.
   - The cursor is the last name returned.
+  - **Folders the walk passes over.** The walk runs in path order, but `/` sorts after
+    characters such as space, `-` and `.`, so the folder `notes` (at `notes/…`) comes
+    after `notes-old.md` and `notes.md` in the index, while it comes first by name. A
+    folder can be missed this way only if its name is a proper prefix of a name the walk
+    visited and the next character sorts before `/`: any other folder differs from the
+    visited name inside its own name, so it sorts before it and was already visited.
+    After each walk, one batched indexed query probes those candidate prefixes, the
+    folders found are merged in, and the page is sorted and cut by name.
   - Totals above 1,000 are reported as `1000+`.
 - **Tree** walks the same way, with the per-folder and total caps.
 
@@ -701,6 +732,14 @@ access to a folder also hides its history.
   - `**/name.ext` patterns use the `(tenant_id, name, path)` index.
   - `globset` does the exact matching.
   - Results are sorted and capped.
+- **Deadlines bound the database too.** Each search query runs with
+  `SET LOCAL statement_timeout` set to the remaining time budget. A timeout ends the search
+  with `truncated_reason: time` and the results found so far.
+- **Case-insensitive pre-filter.** Literals are lowercased in ASCII, and the SQL side
+  lowercases with `lower(translate(content, 'Kſ', 'ks'))`. The Kelvin sign and the long s
+  are the only non-ASCII characters whose case folding is an ASCII letter, so the
+  pre-filter never drops a match the Unicode-aware regex would find. A non-ASCII literal
+  disables the pre-filter.
 - **Index-usage rules** (learned from the VFS benchmarks under row-level security):
   - Compare indexed columns only to literals, parameters or scalar subqueries.
   - Never use `IN (SELECT …)` for the ACL filter.
@@ -709,8 +748,11 @@ access to a folder also hides its history.
 ### Reads
 
 - Resolve the path, check access, then serve.
+- Read endpoints run in a `REPEATABLE READ READ ONLY` transaction, so the metadata, ETag
+  and content of a response all come from one snapshot. Readers never take locks.
 - Inline text is returned directly. A blob is streamed from S3, with `Range` support.
-- Every response carries an `ETag`; `If-None-Match` returns `304`.
+- Every response carries an `ETag`; `If-None-Match` returns `304`. A snapshot read's ETag
+  is `"{node_id}:c{change_id}"` and honours `If-None-Match` the same way.
 - Snapshot reads (`?at_change=`) follow "History access".
 
 ## Errors
@@ -721,13 +763,15 @@ access to a folder also hides its history.
 | 401 | `unauthenticated` | Missing, expired, or untrusted token |
 | 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
 | 404 | `not_found` | Missing, or not readable by the caller |
-| 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts; a batch item's `external_key` belongs to a node at another path |
+| 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts on readable paths; a batch item's `external_key` belongs to a node at another path, including when a concurrent batch claimed it first |
 | 412 | `version_conflict` | `If-Match` or `if_version` mismatch |
 | 413 | `too_large` | A size limit was exceeded |
 | 503 | `unavailable` | Postgres or S3 unreachable; includes `Retry-After` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
-- A failed `write-batch` adds `item_index` to the error body.
+- A failed `write-batch` adds `item_index` to the error body, including for resolution
+  errors (`link_loop`, `not_a_directory`) and for two items whose physical paths would
+  make one file the ancestor of another (`is_a_directory`).
 - Search returns partial results flagged `complete: false`, with `truncated_reason` set to
   `time`, `bytes`, `scopes` or `limit`, instead of failing.
 - A failure partway through never leaves a partial file:
@@ -809,21 +853,32 @@ tests can assert that presigned URLs are produced, not that they expire.
     carriers keep their overrides; removing a carrier restores inheritance; overwriting a
     file that is its own carrier keeps its ACL; invariant 6 holds after every operation.
   - **Links:** `traverse`, cycles, link-to-link flattening, link-to-ancestor rejection,
-    the cascade on target delete, escaping a `paths` restriction.
+    the cascade on target delete, escaping a `paths` restriction; a hidden link to a
+    readable folder is unusable through list, search and prefix reads; concurrent links
+    to the same implicit folder.
+  - **Paths in URLs:** decoded once (`a%20b` and `a b` are different files; `%2F` is
+    rejected), tested over HTTP.
+  - **Listing:** pages at every size return each child exactly once in name order,
+    including a folder `notes` beside `notes-old.md` and `notes.md`.
   - **Concurrency:** the file-versus-folder race, `If-Match` conflicts, concurrent edits,
     a folder move during writes, a write through a link while the link's target moves,
     an ACL change during writes.
   - **Streaming:** peak RSS stays bounded while uploading 1 GiB; deduplication; abort on
     disconnect.
-  - **Blob lifecycle:** a write reusing a blob while the unreferenced-blob sweep runs never
-    leaves a committed node without its object; the orphan-object sweep removes only
-    objects without a `blobs` row.
-  - **Batch writes:** all or nothing with `item_index`; `external_key_conflict`.
+  - **Blob lifecycle:** a write or restore reusing a blob while the unreferenced-blob sweep
+    runs never leaves a committed node without its object; the orphan-object sweep removes
+    only objects without a `blobs` row.
+  - **Batch writes:** all or nothing with `item_index`; `external_key_conflict`; two items
+    nesting through a link are rejected.
+  - **Resource bounds:** `replace_all` growth, prefix read-batch over many empty files,
+    grep over a file with many matching lines, and a search hitting its time budget all
+    stay within their limits.
   - **Audit and snapshots:** an audit row for every change everywhere; snapshots only
     where configured; moves visible through `old_path`; restore.
   - **History access:** revoked access hides history; move rows redact the unreadable
     side; `at_change` rejects snapshots of a previous file at the same path; deleted
-    files' versions by `node_id`; `acl` rows admin only.
+    files' versions by `node_id`; `acl` rows admin only; a `paths`-restricted token
+    (also `fs:admin`) cannot read, list or restore snapshots from outside its paths.
 - **Query-plan tests:** `EXPLAIN` as the row-level-security role. Fail if stat, read,
   list, resolve or the change-log queries plan a full scan of `nodes` or `changes`.
 - **Benchmark harness** (manual or scheduled, not CI): one tenant with 110k nodes plus
@@ -864,5 +919,14 @@ tests can assert that presigned URLs are produced, not that they expire.
 - Source ACLs (for example, mirrored Drive permissions) intersected with the native ACL.
 - Moving nodes by `external_key` inside `write-batch` (a `moves[]` section reusing the
   move implementation), and per-item partial success for batches.
+- Listing in name order straight from the index: index a sort key in which `/` sorts
+  lowest (for example `translate(path, '/', E'\x01')`, with control characters banned
+  from names). It would replace the missed-folder probe, at the cost of changing the path
+  index's key.
+- Indexes whose operators are not leakproof (trigram for grep, for example): read queries
+  can go through a per-tenant view (`WHERE tenant_id = agent_fs_current_tenant()`, not
+  `security_barrier`) where the planner may use them, while row-level security keeps
+  guarding writes on the base tables. This is safe only because the server writes every
+  SQL statement itself.
 - Richer history semantics: whether a reader keeps seeing history they could read at the
   time after losing access, and "as of a date" queries.
