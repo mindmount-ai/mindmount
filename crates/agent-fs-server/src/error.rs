@@ -35,13 +35,19 @@ pub struct Obstruction {
     pub carriers: Vec<Uuid>,
     /// Physical path of the obstructing node; checked against the token's `paths`.
     pub path: FsPath,
+    /// The path the caller asked for; the only path a concealed error may show, because
+    /// `path` can be a physical location behind a link the caller cannot see.
+    pub requested_path: Option<String>,
     pub item_index: Option<usize>,
 }
 
 impl Obstruction {
     /// The error shown instead when the caller cannot read the obstructing node.
     pub fn concealed(&self) -> AppError {
-        let error = AppError::not_found(&self.path);
+        let error = match &self.requested_path {
+            Some(requested) => AppError::not_found(requested),
+            None => AppError::new(ErrorCode::NotFound, "not found"),
+        };
         match self.item_index {
             Some(index) => error.with_item_index(index),
             None => error,
@@ -66,6 +72,7 @@ impl AppError {
         self.obstruction = Some(Box::new(Obstruction {
             carriers,
             path,
+            requested_path: self.path.clone(),
             item_index: self.item_index,
         }));
         self
@@ -230,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn concealed_obstruction_is_not_found_at_the_obstructing_path_with_the_item_index() {
+    fn concealed_obstruction_is_not_found_at_the_requested_path_with_the_item_index() {
         let error = AppError::not_a_directory("/a/b/c")
             .with_item_index(2)
             .obstructed_by(vec![Uuid::new_v4()], path("/a/b"));
@@ -238,7 +245,7 @@ mod tests {
         let concealed = error.obstruction.unwrap().concealed();
 
         assert_eq!(concealed.code, ErrorCode::NotFound);
-        assert_eq!(concealed.path.as_deref(), Some("/a/b"));
+        assert_eq!(concealed.path.as_deref(), Some("/a/b/c"));
         assert_eq!(concealed.item_index, Some(2));
         assert!(concealed.obstruction.is_none());
     }

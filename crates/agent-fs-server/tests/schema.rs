@@ -59,6 +59,8 @@ async fn rows_for_another_tenant_are_rejected() {
 
 #[tokio::test]
 async fn nothing_is_visible_without_a_tenant() {
+    let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
+    insert_root(&db, Uuid::new_v4()).await;
     let pool = common::app_pool().await;
     let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes")
         .fetch_one(&pool)
