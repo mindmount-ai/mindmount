@@ -151,7 +151,7 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 |---|---|
 | `fs:read` | Read operations, subject to the ACL |
 | `fs:write` | Write operations, subject to the ACL |
-| `fs:admin` | Manage links, anchors, ACL entries, snapshot settings and tenant settings. Bypasses the ACL. |
+| `fs:admin` | Manage links, anchors, ACL entries, snapshot settings and tenant settings. Bypasses the ACL, but not the token's `paths` restriction. |
 
 **Validation rules:**
 
@@ -261,13 +261,14 @@ CREATE TABLE blobs (
     object_key  TEXT NOT NULL,       -- {prefix}/tenants/{tenant_id}/blobs/{blob_uuid}
     size_bytes  BIGINT NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, sha256)
 ) PARTITION BY HASH (tenant_id);
 ```
 
 The object key is a random UUID chosen before the upload starts, because the hash is
-only known once the upload ends. Deduplication happens on insert (see "Streaming
-uploads").
+only known once the upload ends. Deduplication happens inside the write transaction,
+under the protocol in "Blob lifecycle".
 
 ### `acl_entries`
 
@@ -299,9 +300,12 @@ CREATE TABLE changes (
     operation_id   UUID NOT NULL,      -- groups rows of one request (e.g. a folder move)
     node_id        UUID NOT NULL,
     op             TEXT NOT NULL CHECK (op IN ('create','write','edit','move','delete',
-                                               'link','unlink','acl','policy','restore')),
+                                               'link','unlink','acl','policy','restore',
+                                               'metadata')),
     path           TEXT COLLATE "C" NOT NULL,
     old_path       TEXT COLLATE "C",
+    acl_node_id     UUID NOT NULL,     -- carrier of `path` at the time of the change
+    old_acl_node_id UUID,              -- move only: carrier of `old_path` before the move
     content_sha256 BYTEA,
     size_bytes     BIGINT,
     actor          TEXT NOT NULL,
@@ -318,6 +322,9 @@ CREATE INDEX ON changes (tenant_id, node_id, id DESC);
 `operation_id` is for display only. Every row stands alone, so a future undo never
 depends on grouping. TigerFS (ADR-017) dropped batch grouping for exactly this reason.
 
+The recorded carriers are not foreign keys: history outlives the nodes and anchors it
+describes. "History access" defines how they are used.
+
 ### `snapshots`
 
 ```sql
@@ -325,6 +332,7 @@ CREATE TABLE snapshots (
     tenant_id      UUID NOT NULL,
     change_id      BIGINT NOT NULL,
     node_id        UUID NOT NULL,
+    acl_node_id    UUID NOT NULL,     -- carrier at snapshot time (same as the change row)
     content        TEXT,
     blob_sha256    BYTEA,
     content_sha256 BYTEA NOT NULL,
@@ -352,6 +360,11 @@ tests cover each one:
 3. A link cannot target one of its own ancestors.
 4. Links, anchors, ACL entries, and snapshot settings require `fs:admin`.
 5. Every file has exactly one of `content` or `blob_sha256`, plus `content_sha256` and `size_bytes`.
+6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
+   the deepest carrier among its ancestors. Creation, moves, and ACL changes keep this
+   true (see "Writes", "Move", "ACL changes").
+7. A blob referenced by a committed node or snapshot always has its object in storage
+   (see "Blob lifecycle").
 
 ## API
 
@@ -390,7 +403,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/edit` | `{path, old, new, replace_all, if_version}`: atomic replacement on the server. |
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. |
 | `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. |
-| `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata`. |
+| `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata`. Bumps the version and writes a `metadata` audit row. |
 | `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. |
 | `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
 | `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Blob files return metadata only. |
@@ -405,13 +418,15 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/glob` | `{path, pattern, limit}`: sorted virtual paths. |
 | `POST /v1/grep` | `{path, pattern, fixed, case_insensitive, include_glob, output: files\|lines\|count, context_lines, limit}`: streamed results with a final summary (`complete`, `truncated_reason`, `skipped_blob_files`). |
 
-### History (`fs:read`)
+### History (`fs:read`; `restore` needs `fs:write`)
+
+Every endpoint here follows "History access".
 
 | Endpoint | Behaviour |
 |---|---|
 | `GET /v1/changes?path=&recursive=&since=&until=&actor=&op=&cursor=&limit=` | Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. |
-| `GET /v1/versions?path=` | The snapshots of a file. |
-| `POST /v1/restore` | `{path, change_id, if_version}`: writes a snapshot's content as a new change (`op = restore`). |
+| `GET /v1/versions?path=` or `?node_id=` | The snapshots of a file. `node_id` reaches the versions of a deleted file. |
+| `POST /v1/restore` | `{change_id, path, if_version}` (`fs:write`): writes a snapshot's content to `path` as a new change (`op = restore`). `path` defaults to the file's current path; it is required when the file was deleted. |
 
 ### Admin (`fs:admin`)
 
@@ -420,8 +435,9 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/links` | `{path, target, traverse}`: create a file or folder link. Missing folder targets become anchors. |
 | `DELETE /v1/links?path=` | Remove a link. The target is unaffected. |
 | `PUT /v1/anchors` | `{path, snapshots}`: create an anchor, or set its snapshot policy. |
-| `DELETE /v1/anchors?path=` | Remove an anchor. Its nodes fall back to the parent's carrier; its ACL entries are removed. Rejected while links target it. |
-| `PUT /v1/acl` | `{path, entries[]}`: replace the explicit entries at a path, creating the anchor if needed. A file path makes the file its own carrier. |
+| `DELETE /v1/anchors?path=` | Remove an anchor. Its ACL entries are removed and its inheriting nodes fall back to the parent's carrier (see "ACL changes"). Rejected while links target it. |
+| `PUT /v1/acl` | `{path, entries[]}`: replace the explicit entries at a path, creating the carrier if needed (see "ACL changes"). A file path makes the file its own carrier. |
+| `DELETE /v1/acl?path=` | Stop the path being a carrier: its nodes inherit again. An anchor that has no snapshot policy and no link pointing at it is removed. |
 | `GET /v1/acl?path=` | The explicit and effective entries. |
 | `GET /v1/acl/readable-ids` | The caller's readable ACL carrier IDs, for integrators that filter their own derived data. Available with `fs:read`. |
 | `PUT /v1/tenant/settings` | Inline text limit and snapshot retention. |
@@ -458,7 +474,7 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
   - Access is checked on the target.
   - A link appears in a listing only if the caller can read both the link and its target.
 - **`paths`:** both the virtual and the physical path must fall inside one of the allowed
-  prefixes, so a link cannot escape the restriction.
+  prefixes, so a link cannot escape the restriction. It applies to `fs:admin` tokens too.
 - **No existence leaks:**
   - Without read access the answer is `not_found`.
   - `forbidden` means "readable but not writable", or a missing scope.
@@ -478,11 +494,42 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
    arrive.
 4. **Complete.** Complete the multipart upload, finalize the hash, and check
    `Content-Digest` if it was sent (on mismatch: abort with `invalid_request`).
-5. **Deduplicate.** `INSERT INTO blobs … ON CONFLICT DO NOTHING`. If the hash already
-   existed, delete the object just uploaded and use the existing blob.
+5. **Deduplicate inside the write transaction**, as defined in "Blob lifecycle". The
+   object just uploaded is deleted only after that transaction commits, and only if an
+   existing blob was used.
 6. **Failure or disconnect.** Abort the multipart upload. As a safety net, a bucket
-   lifecycle rule aborts incomplete uploads after one day, and the blob sweep removes
-   completed objects that are never referenced.
+   lifecycle rule aborts incomplete uploads after one day, and the orphan-object sweep
+   removes completed objects that never got a `blobs` row.
+
+### Blob lifecycle
+
+A database foreign key protects `blobs` rows, not the objects they point to. Reusing a
+blob and collecting it are therefore serialized through the `blobs` row lock:
+
+- **Writer** (inside the write transaction, before inserting or updating the node):
+
+  ```sql
+  INSERT INTO blobs (tenant_id, sha256, object_key, size_bytes)
+  VALUES (:tenant, :sha, :new_object_key, :size)
+  ON CONFLICT (tenant_id, sha256) DO UPDATE SET last_used_at = now()
+  RETURNING object_key;
+  ```
+
+  The upsert locks the row until commit. The node references the returned `object_key`'s
+  blob. After commit, if the returned key differs from the key just uploaded, the new
+  object is deleted. On rollback, the new object is left for the orphan-object sweep.
+- **Unreferenced-blob sweep** (background):
+  1. In one transaction, delete the `blobs` rows with no referencing node or snapshot
+     and `last_used_at` older than one hour, locking with `FOR UPDATE SKIP LOCKED` and
+     returning their object keys. Commit.
+  2. Only then delete those objects from storage.
+
+  A row a writer has locked is skipped. If the sweep commits first, the writer's upsert
+  inserts a fresh row that points at the writer's own object, which still exists because
+  the writer has not deleted it.
+- **Orphan-object sweep** (background): list objects under the tenant prefixes older
+  than 24 hours that have no `blobs` row, and delete them. These come from uploads whose
+  transaction never committed. This is the only place the 24-hour grace period applies.
 
 Downloads stream from S3 chunk by chunk, with `Range` support, and are never buffered in
 full.
@@ -492,22 +539,35 @@ full.
 1. Content is stored first, outside any transaction: inline buffer or S3. The transaction
    only touches metadata.
 2. The transaction:
-   - takes advisory locks scoped to the transaction (see below);
-   - resolves the path;
+   - resolves the path to its physical path;
+   - takes advisory locks on the **physical** path (see below);
+   - resolves again under the locks. If the physical path changed (a link or an ancestor
+     moved in between), the transaction rolls back and retries, up to 3 times, then
+     returns `unavailable`;
    - locks the node row (`SELECT … FOR UPDATE`) or confirms it is absent;
    - checks `If-Match` / `If-None-Match`;
    - rejects writing a file at a path that has nodes under it (`is_a_directory`);
-   - upserts the node: physical path, `version + 1`, inherited `acl_node_id`;
-   - writes the audit row (`create` or `write`);
+   - upserts the blob row if the content is a blob (see "Blob lifecycle");
+   - inserts the node with the inherited `acl_node_id`, or updates it **keeping its
+     existing `acl_node_id`** (a file that is its own carrier stays one); `version + 1`;
+   - writes the audit row (`create` or `write`) with the node's carrier;
    - writes a snapshot if the policy says so;
    - commits.
-3. **Locks.** Shared locks on every ancestor path, an exclusive lock on the path itself,
-   taken in sorted order. They serialize "create file `/a`" against "create `/a/b`",
-   which keeps invariant 2 under concurrency.
+3. **Locks.** Shared locks on every ancestor of the physical path, an exclusive lock on
+   the physical path itself, taken in sorted order. They serialize "create file `/a`"
+   against "create `/a/b`" (invariant 2), and a write against a move, delete, or ACL
+   change of any folder above it. Locking the virtual path is not needed: the data and
+   the access check both live at the physical path, and a link removed after resolution
+   does not change where the write lands.
 4. **Parents are implicit.** No rows are created for parent folders.
 5. **`write-batch`** does the same for all items in one transaction: one grouped resolver
-   query, one `INSERT … ON CONFLICT`, one audit insert. With `external_key`, an item
-   updates the node that already has that key, moving it to the new path if needed.
+   query, locks for every item's physical path in one sorted pass, one
+   `INSERT … ON CONFLICT`, one audit insert.
+   - **All or nothing.** If any item fails, nothing is written and the error names the
+     failing item's index, so a sync job can drop or fix it and retry.
+   - **`external_key`** upserts at the same path only. If the key already belongs to a
+     node at a different path, the item fails with `external_key_conflict`; the client
+     moves the node with `/v1/move` first. Moving by key inside a batch is future work.
 6. **`media_type`** comes from `Content-Type`, or is guessed from the extension.
 
 ### Edit
@@ -537,10 +597,12 @@ full.
   - an existing destination, unless `overwrite` is set (file onto file only);
   - a move that would leave a link targeting one of its own ancestors.
 - **Links** reference targets by ID, so links into the moved subtree keep working.
-- **Locks:** exclusive advisory locks on `from` and `to`, shared locks on their ancestors.
-  Writes inside the folder hold a shared lock on it as an ancestor, so a move and a
-  concurrent write to the same folder are serialized.
-- **Audit:** one `move` row per moved node, sharing an `operation_id`. No snapshots.
+- **Locks:** exclusive advisory locks on the physical `from` and `to`, shared locks on
+  their ancestors, then resolve again under the locks as in "Writes". Writes inside the
+  folder hold a shared lock on it as an ancestor, so a move and a concurrent write to the
+  same folder are serialized.
+- **Audit:** one `move` row per moved node, sharing an `operation_id`, recording both the
+  new carrier (`acl_node_id`) and the old one (`old_acl_node_id`). No snapshots.
 
 ### Delete
 
@@ -550,6 +612,59 @@ full.
   folder path and shared locks on its ancestors.
 - **Links:** links targeting deleted nodes are removed by the cascade. Each gets an
   `unlink` audit row in the same transaction; the service collects them before the delete.
+
+### ACL changes
+
+Reads filter on the stored `acl_node_id`, so every change to which node is a carrier must
+rewrite the inheriting nodes in the same transaction (invariant 6).
+
+- **Locks.** Exclusive advisory lock on the carrier's physical path and shared locks on
+  its ancestors. Every write, move, and delete under that path holds a shared lock on it
+  as an ancestor, so ACL changes are serialized against them.
+- **A new carrier at `P`** (via `PUT /v1/acl` on a path that is not yet a carrier):
+  create the anchor if `P` is a folder without one, set its `acl_node_id` to itself,
+  insert the entries, then:
+
+  ```sql
+  UPDATE nodes SET acl_node_id = :new_carrier
+  WHERE tenant_id = :tenant
+    AND path >= :p || '/' AND path < :p || '0'
+    AND acl_node_id = :previous_carrier;
+  ```
+
+  Nodes under a nested carrier point at that nested carrier, so the
+  `acl_node_id = :previous_carrier` condition leaves them, and their overrides, untouched.
+- **Replacing entries on an existing carrier:** replace the rows in `acl_entries`. No node
+  changes; reads pick up the new entries immediately.
+- **Removing a carrier** (`DELETE /v1/acl` or `DELETE /v1/anchors`): the same update in
+  reverse, pointing the nodes that referenced it at the parent carrier, then delete its
+  entries (and the anchor row, when it is being removed).
+- **Audit.** One `acl` row on the carrier for each change, recording the actor and the new
+  entries in `context`.
+
+The root anchor `/` is always a carrier. Its entries can be replaced but it cannot be
+removed.
+
+### History access
+
+Audit rows and snapshots outlive the nodes they describe, so they are authorized by the
+carrier recorded on the row, checked against that carrier's **current** entries. Revoking
+access to a folder also hides its history.
+
+- **A row is visible** when the caller can read its `acl_node_id`. If that carrier no
+  longer exists, the row is visible to `fs:admin` only.
+- **Move rows** are visible when the caller can read either side. The side the caller
+  cannot read is redacted: the path is returned as `null` with `"redacted": true`. A
+  move into a restricted folder therefore shows that a file left, not where it went.
+- **`acl` and `policy` rows** are visible to `fs:admin` only.
+- **Snapshots** are bound to a node, not a path:
+  - `GET /v1/files/{path}?at_change={id}` succeeds only if `id` is a snapshot of the node
+    currently at `path`. Otherwise the answer is `not_found`, even if the path once held a
+    different file.
+  - The versions of a deleted file are reached by `node_id` (`/v1/versions?node_id=`) and
+    authorized by each snapshot's recorded carrier.
+- **Restore** needs read access to the snapshot (by its recorded carrier) and write access
+  at the destination path. Restoring a deleted file creates a new node there.
 
 ### Listing and tree
 
@@ -594,7 +709,7 @@ full.
 - Resolve the path, check access, then serve.
 - Inline text is returned directly. A blob is streamed from S3, with `Range` support.
 - Every response carries an `ETag`; `If-None-Match` returns `304`.
-- Snapshot reads (`?at_change=`) are checked against the file's current location.
+- Snapshot reads (`?at_change=`) follow "History access".
 
 ## Errors
 
@@ -604,17 +719,19 @@ full.
 | 401 | `unauthenticated` | Missing, expired, or untrusted token |
 | 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
 | 404 | `not_found` | Missing, or not readable by the caller |
-| 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop` | Structural conflicts |
+| 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts; a batch item's `external_key` belongs to a node at another path |
 | 412 | `version_conflict` | `If-Match` or `if_version` mismatch |
 | 413 | `too_large` | A size limit was exceeded |
 | 503 | `unavailable` | Postgres or S3 unreachable; includes `Retry-After` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
+- A failed `write-batch` adds `item_index` to the error body.
 - Search returns partial results flagged `complete: false`, with `truncated_reason` set to
   `time`, `bytes`, `scopes` or `limit`, instead of failing.
 - A failure partway through never leaves a partial file:
   - an S3 error aborts the upload before any database change;
-  - a database error after the upload leaves an unreferenced object, which the sweep removes.
+  - a database error after the upload leaves an object with no `blobs` row, which the
+    orphan-object sweep removes.
 
 ## Limits
 
@@ -640,9 +757,9 @@ All limits are configurable. Defaults:
 
 `serve` runs these on the one instance that holds a Postgres advisory lock:
 
-- **Blob sweep:** delete objects and `blobs` rows not referenced by any node or snapshot,
-  older than 24 hours.
+- **Unreferenced-blob sweep** and **orphan-object sweep**, as defined in "Blob lifecycle".
 - **Snapshot retention:** prune per tenant settings, always keeping the last M per file.
+  Blobs freed by pruning are collected by the next unreferenced-blob sweep.
 
 ## Object storage
 
@@ -685,15 +802,26 @@ tests can assert that presigned URLs are produced, not that they expire.
   - **Tenant isolation:** a token for tenant A reaches nothing of tenant B through any
     endpoint, including links, lookup, changes, versions, readable-ids and presigned URLs.
   - **ACL matrix:** users, groups, `tenant:*`, explicit versus inherited entries,
-    admin-only carriers, the `paths` restriction.
+    admin-only carriers, the `paths` restriction (including on `fs:admin` tokens).
+  - **ACL changes:** restricting a folder immediately hides its existing files; nested
+    carriers keep their overrides; removing a carrier restores inheritance; overwriting a
+    file that is its own carrier keeps its ACL; invariant 6 holds after every operation.
   - **Links:** `traverse`, cycles, link-to-link flattening, link-to-ancestor rejection,
     the cascade on target delete, escaping a `paths` restriction.
   - **Concurrency:** the file-versus-folder race, `If-Match` conflicts, concurrent edits,
-    a folder move during writes.
+    a folder move during writes, a write through a link while the link's target moves,
+    an ACL change during writes.
   - **Streaming:** peak RSS stays bounded while uploading 1 GiB; deduplication; abort on
-    disconnect; the blob sweep.
+    disconnect.
+  - **Blob lifecycle:** a write reusing a blob while the unreferenced-blob sweep runs never
+    leaves a committed node without its object; the orphan-object sweep removes only
+    objects without a `blobs` row.
+  - **Batch writes:** all or nothing with `item_index`; `external_key_conflict`.
   - **Audit and snapshots:** an audit row for every change everywhere; snapshots only
     where configured; moves visible through `old_path`; restore.
+  - **History access:** revoked access hides history; move rows redact the unreadable
+    side; `at_change` rejects snapshots of a previous file at the same path; deleted
+    files' versions by `node_id`; `acl` rows admin only.
 - **Query-plan tests:** `EXPLAIN` as the row-level-security role. Fail if stat, read,
   list, resolve or the change-log queries plan a full scan of `nodes` or `changes`.
 - **Benchmark harness** (manual or scheduled, not CI): one tenant with 110k nodes plus
@@ -732,3 +860,7 @@ tests can assert that presigned URLs are produced, not that they expire.
 - GCS and Azure `BlobStore` implementations.
 - Undo built on the audit log and snapshots.
 - Source ACLs (for example, mirrored Drive permissions) intersected with the native ACL.
+- Moving nodes by `external_key` inside `write-batch` (a `moves[]` section reusing the
+  move implementation), and per-item partial success for batches.
+- Richer history semantics: whether a reader keeps seeing history they could read at the
+  time after losing access, and "as of a date" queries.
