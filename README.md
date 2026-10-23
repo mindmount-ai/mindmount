@@ -179,23 +179,24 @@ tenant with 110,000 files (22,000 folders) and 20 neighbour tenants in the same 
 then times requests over loopback HTTP. The targets are steady-state: before sampling, the
 benchmark opens every pooled database connection and sends each kind of request across all
 of them, and every request is built before its timer starts. Results on an Apple-silicon Mac
-with Postgres in Docker Desktop (database round trip ≈ 0.36 ms), release build, two runs
+with Postgres in Docker Desktop (database round trip ≈ 0.28 ms), release build, two runs
 (the slower one shown):
 
 | Operation | Target | p50 | p99 | Met |
 |---|---|---|---|---|
-| stat | p99 < 10 ms | 1.4 ms | 2.5 ms | yes |
-| inline read | p99 < 10 ms | 1.6 ms | 3.9 ms | yes |
-| list, first page of 22k children | p50 < 5 ms | 4.2 ms | 13.4 ms | yes |
-| literal grep over 110k files | p50 < 500 ms | 263 ms | 265 ms | yes |
-| `write-batch`, 1,000 files | p50 < 300 ms | 193 ms | 197 ms | yes |
-| `write-batch`, 1,000 files, deep paths | — | 229 ms | 230 ms | — |
+| stat | p99 < 10 ms | 1.0 ms | 1.5 ms | yes |
+| inline read | p99 < 10 ms | 1.0 ms | 3.2 ms | yes |
+| list, first page of 22k children | p50 < 5 ms | 3.1 ms | 6.0 ms | yes |
+| literal grep over 110k files | p50 < 500 ms | 170 ms | 190 ms | yes |
+| `write-batch`, 1,000 files | p50 < 300 ms | 139 ms | 149 ms | yes |
+| `write-batch`, 1,000 files, deep paths | — | 146 ms | 152 ms | — |
 
 The first request on a fresh connection pool is slower and is not held to the targets:
-stat 7.7–10.2 ms, inline read 5.8–5.9 ms, list 49–52 ms. The list p50 sits close to its
-target, so it can miss on a slower database link. A batch takes all its advisory locks in one
-statement, so its time no longer grows with one database round trip per lock (it did before:
-1,000-file batch p50 359 ms, deep 927 ms).
+stat about 6 ms, inline read 4–5 ms, list about 39 ms. A batch takes all its advisory locks in
+one statement, so its time no longer grows with one database round trip per lock (before:
+1,000-file batch p50 359 ms, deep 927 ms, with a 0.33 ms round trip). The list query is
+planned for its actual parameters on every call: a cached generic plan made the list p50
+flip between runs from about 3 ms to about 12.5 ms.
 
 ## Development
 

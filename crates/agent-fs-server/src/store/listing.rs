@@ -87,6 +87,10 @@ pub async fn list_children(
         .bind(max_steps)
         .bind(after)
         .bind((limit + 1) as i64)
+        // Planned for these parameters on every call. A cached prepared statement switches to
+        // a generic plan after five runs, which made the first page about four times slower
+        // in some runs.
+        .persistent(false)
         .fetch_all(&mut *conn)
         .await?;
 
