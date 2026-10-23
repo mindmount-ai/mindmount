@@ -17,7 +17,7 @@ use crate::blobs::{BlobStore, build_blob_store};
 use crate::config::{AuthMode, Config};
 use crate::db::Db;
 use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
-use crate::store::access::{carrier_perm, paths_allow};
+use crate::store::access::obstruction_answer;
 use crate::tenancy::TenantRegistry;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -91,8 +91,8 @@ async fn request_id(request: Request, next: Next) -> Response {
 }
 
 /// A structural error (a file where a folder was expected) names a node the caller may not
-/// be allowed to see. Unless the caller can read every carrier on the way to that node and
-/// the token's paths include it, answer as if the requested path did not exist.
+/// be allowed to see. The caller gets the answer the route they asked about would give
+/// (`obstruction_answer`); when that cannot be decided, the path does not exist for them.
 async fn conceal_obstructions(
     State(state): State<AppState>,
     request: Request,
@@ -103,29 +103,22 @@ async fn conceal_obstructions(
     let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
         return response;
     };
-    match obstruction_is_visible(&state, &headers, &obstruction).await {
-        Ok(true) => response,
-        _ => obstruction.concealed().into_response(),
+    match answer_for_caller(&state, &headers, &obstruction).await {
+        Ok(None) => response,
+        Ok(Some(answer)) => answer.into_response(),
+        Err(_) => obstruction.concealed().into_response(),
     }
 }
 
-async fn obstruction_is_visible(
+async fn answer_for_caller(
     state: &AppState,
     headers: &HeaderMap,
     obstruction: &Obstruction,
-) -> AppResult<bool> {
+) -> AppResult<Option<AppError>> {
     let caller = state.auth.authenticate(headers)?;
-    if !paths_allow(&caller, &[&obstruction.path]) {
-        return Ok(false);
-    }
     let tenant = state.tenant_id(&caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    for carrier in &obstruction.carriers {
-        if !carrier_perm(&mut tx, tenant, &caller, *carrier).await?.read {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    obstruction_answer(&mut tx, tenant, &caller, obstruction).await
 }
 
 pub fn router(state: AppState) -> Router {

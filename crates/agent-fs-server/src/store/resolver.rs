@@ -5,7 +5,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, Obstruction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowFinal {
@@ -27,6 +27,40 @@ pub struct Resolved {
     pub carrier_id: Uuid,
     pub snapshots: bool,
     pub traversed_links: Vec<TraversedLink>,
+}
+
+impl Resolved {
+    /// Names the node (its carrier and physical path) that makes a request on this route
+    /// fail structurally, so callers who cannot see it get `not_found` instead.
+    pub fn obstruction(&self, node_carrier: Uuid, path: FsPath) -> Obstruction {
+        route_obstruction(
+            &self.requested,
+            &self.traversed_links,
+            &self.physical,
+            node_carrier,
+            path,
+        )
+    }
+}
+
+fn route_obstruction(
+    requested: &FsPath,
+    traversed_links: &[TraversedLink],
+    physical: &FsPath,
+    node_carrier: Uuid,
+    path: FsPath,
+) -> Obstruction {
+    Obstruction {
+        requested: requested.clone(),
+        link_carriers: traversed_links
+            .iter()
+            .map(|link| link.link_carrier)
+            .collect(),
+        physical: physical.clone(),
+        node_carrier,
+        path,
+        item_index: None,
+    }
 }
 
 async fn chain_rows(
@@ -76,14 +110,15 @@ pub async fn resolve(
             let is_final = depth == last;
             match row.kind.as_str() {
                 "file" if !is_final => {
-                    let carriers = traversed_links
-                        .iter()
-                        .map(|link| link.link_carrier)
-                        .chain([row.acl_node_id])
-                        .collect();
-                    return Err(
-                        AppError::not_a_directory(requested).obstructed_by(carriers, step.clone())
-                    );
+                    return Err(AppError::not_a_directory(requested).obstructed_by(
+                        route_obstruction(
+                            requested,
+                            &traversed_links,
+                            &physical,
+                            row.acl_node_id,
+                            step.clone(),
+                        ),
+                    ));
                 }
                 "link" if !is_final || follow_final == FollowFinal::Yes => {
                     let target = row
@@ -123,5 +158,17 @@ pub async fn resolve(
             traversed_links,
         });
     }
-    Err(AppError::link_loop(requested))
+    // The loop is reached through the first link, so it is revealed only to callers who
+    // can see that link.
+    let loop_error = AppError::link_loop(requested);
+    Err(match traversed_links.first() {
+        Some(first) => loop_error.obstructed_by(route_obstruction(
+            requested,
+            &traversed_links,
+            &physical,
+            first.link_carrier,
+            first.link_path.clone(),
+        )),
+        None => loop_error,
+    })
 }

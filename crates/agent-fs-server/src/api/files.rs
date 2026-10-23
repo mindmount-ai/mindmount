@@ -17,11 +17,11 @@ use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore, ByteRange};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
-use crate::store::access::{Need, check};
+use crate::store::access::{Need, check_requested_path};
 use crate::store::audit::RequestContext;
 use crate::store::files::{
-    WriteRequest, blob_object_key, commit_write, delete_file, missing_node_error,
-    read_inline_content,
+    WriteRequest, blob_object_key, check_existing_file, check_file_write, commit_write,
+    delete_file, read_inline_content,
 };
 use crate::store::node::NodeRow;
 use crate::store::resolver::{FollowFinal, resolve};
@@ -69,14 +69,7 @@ async fn preflight_write(
         state.config.limits.max_link_hops,
     )
     .await?;
-    check(&mut tx, tenant, caller, &resolved, Need::Write).await?;
-    if resolved
-        .node
-        .as_ref()
-        .is_some_and(|node| node.kind != "file")
-    {
-        return Err(AppError::is_a_directory(path));
-    }
+    check_file_write(&mut tx, tenant, caller, &resolved).await?;
     tx.rollback().await?;
     Ok(())
 }
@@ -103,6 +96,7 @@ pub async fn put_file(
 ) -> AppResult<Response> {
     caller.require_write()?;
     let path = path_from_uri(&uri)?;
+    check_requested_path(&caller, &path)?;
     if path.is_root() {
         return Err(AppError::is_a_directory(&path));
     }
@@ -202,6 +196,7 @@ async fn load_file(
     want_body: bool,
 ) -> AppResult<Result<FileRead, Response>> {
     caller.require_read()?;
+    check_requested_path(caller, path)?;
     let tenant = state.tenant_id(caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
@@ -212,13 +207,7 @@ async fn load_file(
         state.config.limits.max_link_hops,
     )
     .await?;
-    let Some(node) = resolved.node.clone() else {
-        return Err(missing_node_error(&mut tx, tenant, caller, &resolved).await?);
-    };
-    check(&mut tx, tenant, caller, &resolved, Need::Read).await?;
-    if node.kind != "file" {
-        return Err(AppError::is_a_directory(path));
-    }
+    let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Read).await?;
     let tag = etag(node.id, node.version);
     if headers
         .get(header::IF_NONE_MATCH)
@@ -380,6 +369,7 @@ pub async fn delete_file_handler(
 ) -> AppResult<StatusCode> {
     caller.require_write()?;
     let path = path_from_uri(&uri)?;
+    check_requested_path(&caller, &path)?;
     let context = json_header(
         &headers,
         CONTEXT_HEADER,

@@ -2,9 +2,10 @@ use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::listing::has_readable_descendant;
 use super::resolver::Resolved;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, Obstruction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
@@ -71,6 +72,15 @@ pub fn paths_allow(caller: &Caller, paths: &[&FsPath]) -> bool {
     })
 }
 
+/// The token's `paths` must cover the requested path. Handlers check this before resolving,
+/// so that nothing stored on the way (a file, a link) can change the answer.
+pub fn check_requested_path(caller: &Caller, requested: &FsPath) -> AppResult<()> {
+    if !paths_allow(caller, &[requested]) {
+        return Err(AppError::forbidden(OUTSIDE_PATHS));
+    }
+    Ok(())
+}
+
 /// Whether the route to a path may be used at all: the token's `paths` cover the requested
 /// and the physical path, and every link on the way is readable. Run it before any
 /// "something below is readable" fallback, so that the fallback never makes a hidden link
@@ -84,9 +94,7 @@ pub async fn check_route(
     caller: &Caller,
     resolved: &Resolved,
 ) -> AppResult<()> {
-    if !paths_allow(caller, &[&resolved.requested]) {
-        return Err(AppError::forbidden(OUTSIDE_PATHS));
-    }
+    check_requested_path(caller, &resolved.requested)?;
     check_traversed_links(conn, tenant, caller, resolved).await?;
     if !paths_allow(caller, &[&resolved.physical]) {
         return Err(AppError::forbidden(OUTSIDE_PATHS));
@@ -110,6 +118,67 @@ pub async fn check(
         return Err(AppError::forbidden("no write access"));
     }
     Ok(perm)
+}
+
+/// A folder is visible when the caller can read its own node, or when something under it is
+/// readable (folders on the way to shared content). An anchor the caller cannot read is
+/// therefore visible exactly like an implicit folder. Returns `None` when the folder is not
+/// visible, and otherwise the caller's permission on the folder's carrier, with `read` (and
+/// so `write`) false when only the descendant fallback makes it visible: nothing about the
+/// folder's own node may then be shown.
+///
+/// The route (token paths, links on the way) is checked first, with its errors propagated:
+/// the descendant fallback must never make a hidden link usable.
+pub async fn folder_visibility(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    readable: Option<&[Uuid]>,
+) -> AppResult<Option<Perm>> {
+    check_route(conn, tenant, caller, resolved).await?;
+    let perm = carrier_perm(conn, tenant, caller, resolved.carrier_id).await?;
+    if resolved.node.is_some() && perm.read {
+        return Ok(Some(perm));
+    }
+    if !has_readable_descendant(conn, tenant, &resolved.physical, readable).await? {
+        return Ok(None);
+    }
+    Ok(Some(Perm {
+        read: perm.read,
+        write: perm.read && perm.write,
+    }))
+}
+
+/// The answer for a structural error caused by `obstruction`, decided in `check_route`'s
+/// order: `None` reveals the error. The obstructing node must also lie inside the token's
+/// paths, since the error tells that something is there.
+pub async fn obstruction_answer(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    obstruction: &Obstruction,
+) -> AppResult<Option<AppError>> {
+    let outside_paths = || Some(obstruction.replaced_by(AppError::forbidden(OUTSIDE_PATHS)));
+    if !paths_allow(caller, &[&obstruction.requested]) {
+        return Ok(outside_paths());
+    }
+    for carrier in &obstruction.link_carriers {
+        if !carrier_perm(conn, tenant, caller, *carrier).await?.read {
+            return Ok(Some(obstruction.concealed()));
+        }
+    }
+    if !paths_allow(caller, &[&obstruction.physical]) {
+        return Ok(outside_paths());
+    }
+    if !paths_allow(caller, &[&obstruction.path])
+        || !carrier_perm(conn, tenant, caller, obstruction.node_carrier)
+            .await?
+            .read
+    {
+        return Ok(Some(obstruction.concealed()));
+    }
+    Ok(None)
 }
 
 /// A path reached through a link the caller cannot read does not exist for them, even when

@@ -2,12 +2,11 @@ use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Need, check, check_route, readable_carrier_ids};
+use super::access::{Need, check, folder_visibility, readable_carrier_ids};
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
 use super::blob_rows::claim_blob;
-use super::listing;
 use super::locks::lock_paths;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -73,33 +72,66 @@ pub async fn has_descendants(
     .await?)
 }
 
-/// Whether the caller can read the carrier of any node below `path`: an implicit folder is
-/// visible to them exactly then.
-pub async fn has_readable_descendant(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    path: &FsPath,
-) -> AppResult<bool> {
-    let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    listing::has_readable_descendant(conn, tenant, path, readable.as_deref()).await
-}
-
-/// A path with no node but nodes below it is a folder to every caller who can see one of
-/// those nodes, and does not exist for everyone else. Links and token paths are checked
-/// first so that a hidden link never reveals what lies behind it; errors name the requested
-/// path, never the physical one.
-pub async fn missing_node_error(
+async fn is_visible_folder(
     conn: &mut PgConnection,
     tenant: Uuid,
     caller: &Caller,
     resolved: &Resolved,
-) -> AppResult<AppError> {
-    check_route(conn, tenant, caller, resolved).await?;
-    if has_readable_descendant(conn, tenant, caller, &resolved.physical).await? {
-        return Ok(AppError::is_a_directory(&resolved.requested));
+) -> AppResult<bool> {
+    let readable = readable_carrier_ids(conn, tenant, caller).await?;
+    Ok(
+        folder_visibility(conn, tenant, caller, resolved, readable.as_deref())
+            .await?
+            .is_some(),
+    )
+}
+
+fn file_node(resolved: &Resolved) -> Option<&NodeRow> {
+    resolved.node.as_ref().filter(|node| node.kind == "file")
+}
+
+/// Reads and deletes need a file at the path. Anything else is a folder to callers who can
+/// see one there (`folder_visibility`), and does not exist for everyone else. Errors name
+/// the requested path, never the physical one.
+pub async fn check_existing_file(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    need: Need,
+) -> AppResult<NodeRow> {
+    let Some(file) = file_node(resolved) else {
+        return Err(
+            if is_visible_folder(conn, tenant, caller, resolved).await? {
+                AppError::is_a_directory(&resolved.requested)
+            } else {
+                AppError::not_found(&resolved.requested)
+            },
+        );
+    };
+    check(conn, tenant, caller, resolved, need).await?;
+    Ok(file.clone())
+}
+
+/// Writes need a file or a free path. A folder the caller can see is `is_a_directory`
+/// whatever their write access, as a read answers it; an anchor they cannot see is
+/// `not_found`.
+pub async fn check_file_write(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+) -> AppResult<()> {
+    if file_node(resolved).is_none() {
+        if is_visible_folder(conn, tenant, caller, resolved).await? {
+            return Err(AppError::is_a_directory(&resolved.requested));
+        }
+        if resolved.node.is_some() {
+            return Err(AppError::not_found(&resolved.requested));
+        }
     }
-    Ok(AppError::not_found(&resolved.requested))
+    check(conn, tenant, caller, resolved, Need::Write).await?;
+    Ok(())
 }
 
 pub async fn read_inline_content(
@@ -168,7 +200,7 @@ pub async fn commit_write(
             tx.rollback().await?;
             continue;
         };
-        check(&mut tx, tenant, caller, &resolved, Need::Write).await?;
+        check_file_write(&mut tx, tenant, caller, &resolved).await?;
         let outcome = write_locked(&mut tx, tenant, caller, request, write, &resolved).await?;
         tx.commit().await?;
         return Ok(outcome);
@@ -235,7 +267,7 @@ async fn reject_implicit_folder(
     }
     let descendant_path =
         FsPath::parse(&path).map_err(|_| AppError::internal("invalid stored path"))?;
-    Err(error.obstructed_by(vec![carrier], descendant_path))
+    Err(error.obstructed_by(resolved.obstruction(carrier, descendant_path)))
 }
 
 async fn ensure_external_key_free(
@@ -420,19 +452,17 @@ pub async fn delete_file(
             tx.rollback().await?;
             continue;
         };
-        let Some(node) = resolved.node.clone() else {
-            return Err(missing_node_error(&mut tx, tenant, caller, &resolved).await?);
-        };
-        check(&mut tx, tenant, caller, &resolved, Need::Write).await?;
-        match node.kind.as_str() {
-            "link" => {
-                return Err(AppError::invalid_request(
-                    "path is a link; use DELETE /v1/links",
-                ));
-            }
-            "dir" => return Err(AppError::is_a_directory(&resolved.requested)),
-            _ => {}
+        if resolved
+            .node
+            .as_ref()
+            .is_some_and(|node| node.kind == "link")
+        {
+            check(&mut tx, tenant, caller, &resolved, Need::Write).await?;
+            return Err(AppError::invalid_request(
+                "path is a link; use DELETE /v1/links",
+            ));
         }
+        let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Write).await?;
         let version = locked_version(&mut tx, tenant, node.id).await?;
         check_precondition(precondition, Some((node.id, version)))?;
 

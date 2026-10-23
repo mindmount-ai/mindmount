@@ -28,30 +28,39 @@ pub struct AppError {
 }
 
 /// Response extension that carries `AppError::obstruction` to the concealment middleware.
+///
+/// The middleware decides in the order `check_route` uses, so that a caller gets the answer
+/// the route they asked about would give, whatever is stored beyond what they may see: the
+/// token's `paths` on `requested`, then every link carrier, then the `paths` on `physical`,
+/// and only then the obstructing node itself.
 #[derive(Debug, Clone)]
 pub struct Obstruction {
-    /// Every carrier the caller must be able to read for the structural error to be revealed:
-    /// the obstructing node's carrier plus the carrier of each traversed link.
-    pub carriers: Vec<Uuid>,
-    /// Physical path of the obstructing node; checked against the token's `paths`.
+    /// The path the caller asked for; the only path a concealed error may show, because the
+    /// other paths can be physical locations behind a link the caller cannot see.
+    pub requested: FsPath,
+    /// Carriers of the links followed on the way, which must all be readable.
+    pub link_carriers: Vec<Uuid>,
+    /// The physical path the request reached through those links.
+    pub physical: FsPath,
+    /// Carrier of the node that caused the error.
+    pub node_carrier: Uuid,
+    /// Physical path of the node that caused the error.
     pub path: FsPath,
-    /// The path the caller asked for; the only path a concealed error may show, because
-    /// `path` can be a physical location behind a link the caller cannot see.
-    pub requested_path: Option<String>,
     pub item_index: Option<usize>,
 }
 
 impl Obstruction {
-    /// The error shown instead when the caller cannot read the obstructing node.
-    pub fn concealed(&self) -> AppError {
-        let error = match &self.requested_path {
-            Some(requested) => AppError::not_found(requested),
-            None => AppError::new(ErrorCode::NotFound, "not found"),
-        };
+    /// `error` in place of the structural error, keeping the batch item index.
+    pub fn replaced_by(&self, error: AppError) -> AppError {
         match self.item_index {
             Some(index) => error.with_item_index(index),
             None => error,
         }
+    }
+
+    /// The error shown instead when the caller cannot see the obstructing node.
+    pub fn concealed(&self) -> AppError {
+        self.replaced_by(AppError::not_found(&self.requested))
     }
 }
 
@@ -68,12 +77,10 @@ impl AppError {
         }
     }
 
-    pub fn obstructed_by(mut self, carriers: Vec<Uuid>, path: FsPath) -> Self {
+    pub fn obstructed_by(mut self, obstruction: Obstruction) -> Self {
         self.obstruction = Some(Box::new(Obstruction {
-            carriers,
-            path,
-            requested_path: self.path.clone(),
             item_index: self.item_index,
+            ..obstruction
         }));
         self
     }
@@ -211,26 +218,38 @@ mod tests {
         FsPath::parse(raw).unwrap()
     }
 
+    fn obstruction_at(node_path: &str) -> Obstruction {
+        Obstruction {
+            requested: path("/a/b/c"),
+            link_carriers: vec![Uuid::new_v4()],
+            physical: path("/a/b/c"),
+            node_carrier: Uuid::new_v4(),
+            path: path(node_path),
+            item_index: None,
+        }
+    }
+
     #[test]
     fn obstruction_travels_as_a_response_extension_and_is_not_serialized() {
-        let carriers = vec![Uuid::new_v4(), Uuid::new_v4()];
+        let sent = obstruction_at("/a/b");
         let response = AppError::not_a_directory("/a/b/c")
-            .obstructed_by(carriers.clone(), path("/a/b"))
+            .obstructed_by(sent.clone())
             .into_response();
 
         let obstruction = response.extensions().get::<Obstruction>().unwrap();
-        assert_eq!(obstruction.carriers, carriers);
+        assert_eq!(obstruction.link_carriers, sent.link_carriers);
+        assert_eq!(obstruction.node_carrier, sent.node_carrier);
         assert_eq!(obstruction.path, path("/a/b"));
     }
 
     #[test]
     fn with_item_index_keeps_the_obstruction_in_sync_in_either_order() {
         let before = AppError::not_a_directory("/a/b/c")
-            .obstructed_by(vec![Uuid::new_v4()], path("/a/b"))
+            .obstructed_by(obstruction_at("/a/b"))
             .with_item_index(3);
         let after = AppError::not_a_directory("/a/b/c")
             .with_item_index(3)
-            .obstructed_by(vec![Uuid::new_v4()], path("/a/b"));
+            .obstructed_by(obstruction_at("/a/b"));
 
         assert_eq!(before.obstruction.unwrap().item_index, Some(3));
         assert_eq!(after.obstruction.unwrap().item_index, Some(3));
@@ -240,7 +259,7 @@ mod tests {
     fn concealed_obstruction_is_not_found_at_the_requested_path_with_the_item_index() {
         let error = AppError::not_a_directory("/a/b/c")
             .with_item_index(2)
-            .obstructed_by(vec![Uuid::new_v4()], path("/a/b"));
+            .obstructed_by(obstruction_at("/a/b"));
 
         let concealed = error.obstruction.unwrap().concealed();
 

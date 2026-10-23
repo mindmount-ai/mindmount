@@ -5,18 +5,18 @@ use agent_fs_proto::types::{EntryMeta, ListResponse};
 use axum::Json;
 use axum::extract::{Query, State};
 use serde::Deserialize;
-use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{
-    Need, Perm, carrier_perm, check, check_route, paths_allow, readable_carrier_ids,
+    Need, carrier_perm, check, check_requested_path, folder_visibility, paths_allow,
+    readable_carrier_ids,
 };
-use crate::store::listing::{has_readable_descendant, list_children};
+use crate::store::listing::list_children;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
-use crate::store::resolver::{FollowFinal, Resolved, resolve};
+use crate::store::resolver::{FollowFinal, resolve};
 
 const DEFAULT_LIST_LIMIT: usize = 100;
 
@@ -36,34 +36,6 @@ fn parse(raw: &str) -> AppResult<FsPath> {
     FsPath::parse(raw).map_err(AppError::invalid_path)
 }
 
-/// A folder is visible when the caller can read its own carrier, or when something under it
-/// is readable (folders on the way to shared content). Returns the caller's permission on
-/// the folder's own carrier: `read` is false when only the descendant fallback makes it
-/// visible, and then nothing about the folder's own node may be shown.
-///
-/// The route (token paths, links on the way) is checked first, with its errors propagated:
-/// the descendant fallback must never make a hidden link usable.
-async fn folder_visibility(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    readable: Option<&[Uuid]>,
-) -> AppResult<Perm> {
-    check_route(conn, tenant, caller, resolved).await?;
-    let perm = carrier_perm(conn, tenant, caller, resolved.carrier_id).await?;
-    if resolved.node.is_some() && perm.read {
-        return Ok(perm);
-    }
-    if !has_readable_descendant(conn, tenant, &resolved.physical, readable).await? {
-        return Err(AppError::not_found(&resolved.requested));
-    }
-    Ok(Perm {
-        read: perm.read,
-        write: perm.read && perm.write,
-    })
-}
-
 pub async fn stat(
     State(state): State<AppState>,
     caller: Caller,
@@ -71,6 +43,7 @@ pub async fn stat(
 ) -> AppResult<Json<EntryMeta>> {
     caller.require_read()?;
     let path = parse(&query.path)?;
+    check_requested_path(&caller, &path)?;
     let tenant = state.tenant_id(&caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
@@ -86,7 +59,9 @@ pub async fn stat(
         return Ok(Json(file.to_entry(&path, perm.write)));
     }
     let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
-    let perm = folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref()).await?;
+    let perm = folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref())
+        .await?
+        .ok_or_else(|| AppError::not_found(&path))?;
     tx.commit().await?;
     // An anchor the caller cannot read shows exactly as `list` shows it: an implicit folder.
     Ok(Json(match &resolved.node {
@@ -102,6 +77,7 @@ pub async fn list(
 ) -> AppResult<Json<ListResponse>> {
     caller.require_read()?;
     let path = parse(&query.path)?;
+    check_requested_path(&caller, &path)?;
     if let Some(cursor) = &query.cursor {
         path.join(cursor)
             .map_err(|_| AppError::invalid_request("cursor must be a single name"))?;
@@ -125,15 +101,11 @@ pub async fn list(
     let folder_writable =
         folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref())
             .await?
+            .ok_or_else(|| AppError::not_found(&path))?
             .write;
-    if resolved
-        .node
-        .as_ref()
-        .is_some_and(|node| node.kind == "file")
-    {
-        let mut carriers = vec![resolved.carrier_id];
-        carriers.extend(resolved.traversed_links.iter().map(|l| l.link_carrier));
-        return Err(AppError::not_a_directory(&path).obstructed_by(carriers, resolved.physical));
+    if let Some(file) = resolved.node.as_ref().filter(|node| node.kind == "file") {
+        let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
+        return Err(AppError::not_a_directory(&path).obstructed_by(obstruction));
     }
 
     let mut children = list_children(
@@ -149,19 +121,19 @@ pub async fn list(
     children.truncate(limit);
 
     let child_prefix = resolved.physical.child_prefix();
-    let explicit_paths: Vec<String> = children
+    let child_paths: Vec<String> = children
         .iter()
-        .filter(|child| child.explicit_kind.is_some())
         .map(|child| format!("{child_prefix}{}", child.name))
         .collect();
     let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
     )))
     .bind(tenant)
-    .bind(&explicit_paths)
+    .bind(&child_paths)
     .fetch_all(&mut *tx)
     .await?;
-    // Explicit rows all sit directly under the listed folder, so their names are unique.
+    // The rows all sit directly under the listed folder, so their names are unique. A child
+    // listed as implicit can still have a row: an anchor the caller cannot read.
     let rows: HashMap<String, NodeRow> = rows
         .into_iter()
         .map(|row| (row.path.rsplit('/').next().unwrap_or("").to_owned(), row))
@@ -182,8 +154,16 @@ pub async fn list(
     let mut entries = Vec::with_capacity(children.len());
     for child in &children {
         let shown = path.join(&child.name).map_err(AppError::invalid_path)?;
-        let Some(row) = rows.get(&child.name) else {
-            entries.push(EntryMeta::implicit_dir(shown, folder_writable));
+        let row = rows.get(&child.name);
+        if child.explicit_kind.is_none() {
+            let is_unreadable_anchor = row.is_some();
+            entries.push(EntryMeta::implicit_dir(
+                shown,
+                folder_writable && !is_unreadable_anchor,
+            ));
+            continue;
+        }
+        let Some(row) = row else {
             continue;
         };
         // A link is listed only when its target is readable and inside the token's paths:

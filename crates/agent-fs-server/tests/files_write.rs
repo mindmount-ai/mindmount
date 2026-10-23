@@ -423,10 +423,10 @@ async fn structural_errors_outside_the_token_paths_are_not_revealed() {
     };
 
     let restricted = put_as(Some(&["/me"])).await.unwrap();
+    let restricted: serde_json::Value = restricted.json().await.unwrap();
     assert_eq!(
-        restricted.status(),
-        404,
-        "/shared/f.md lies outside the token's paths"
+        restricted["code"], "forbidden",
+        "the readable link leads outside the token's paths, as it would to a free path"
     );
     let unrestricted = put_as(None).await.unwrap();
     assert_eq!(

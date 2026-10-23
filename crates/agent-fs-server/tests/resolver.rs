@@ -76,11 +76,13 @@ async fn file_ancestor_is_not_a_directory() {
     assert_eq!(error.code, ErrorCode::NotADirectory);
     let obstruction = error.obstruction.expect("obstruction attached");
     assert_eq!(
-        obstruction.carriers,
-        vec![node_id(&app, "/").await],
+        obstruction.node_carrier,
+        node_id(&app, "/").await,
         "the file's carrier travels with the error"
     );
+    assert!(obstruction.link_carriers.is_empty());
     assert_eq!(obstruction.path, p("/a.md"));
+    assert_eq!(obstruction.physical, p("/a.md/x"));
 }
 
 #[tokio::test]
@@ -100,12 +102,14 @@ async fn file_ancestor_behind_a_link_carries_the_link_carrier_too() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::NotADirectory);
     let obstruction = error.obstruction.expect("obstruction attached");
+    assert_eq!(obstruction.link_carriers, vec![root], "the link's carrier");
     assert_eq!(
-        obstruction.carriers,
-        vec![root, folder_carrier],
-        "link carrier, then the file's carrier"
+        obstruction.node_carrier, folder_carrier,
+        "the file's carrier"
     );
     assert_eq!(obstruction.path, p("/conv/c1/notes.md"));
+    assert_eq!(obstruction.physical, p("/conv/c1/notes.md/x"));
+    assert_eq!(obstruction.requested, p("/l/notes.md/x"));
     assert_eq!(error.path.as_deref(), Some("/l/notes.md/x"));
 }
 
@@ -166,6 +170,9 @@ async fn self_referencing_link_is_a_loop() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::LinkLoop);
+    let obstruction = error.obstruction.expect("the loop names the first link");
+    assert_eq!(obstruction.path, p("/loop"));
+    assert_eq!(obstruction.node_carrier, node_id(&app, "/").await);
 }
 
 #[tokio::test]
