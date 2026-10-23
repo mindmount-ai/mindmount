@@ -487,6 +487,9 @@ async fn current_path(
 /// them, retention may prune the snapshot and leave its blob unreferenced. Bumping
 /// `last_used_at` here puts the blob inside the unreferenced sweep's grace period, so it
 /// survives until `commit_write` references it again.
+///
+/// A row the sweep deleted after this transaction read the snapshot (retention pruned the
+/// snapshot in between) is gone with the snapshot: the answer is `not_found`.
 pub async fn touch_snapshot_blob(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -500,6 +503,6 @@ pub async fn touch_snapshot_blob(
     .bind(sha256)
     .fetch_optional(&mut *conn)
     .await?
-    .ok_or_else(|| AppError::internal("snapshot blob row is missing"))?;
+    .ok_or_else(change_not_found)?;
     Ok(BlobKey::from_stored(key))
 }
