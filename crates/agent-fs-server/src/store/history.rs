@@ -4,6 +4,8 @@ use agent_fs_proto::api::{
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
+use std::time::{Duration, Instant};
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -19,6 +21,7 @@ use super::files::{
     guess_media_type,
 };
 use super::resolver::{FollowFinal, resolve};
+use super::search::{limit_statement_time, within_budget};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::BlobKey;
@@ -34,7 +37,7 @@ pub const CHANGES_SQL: &str = r#"
 SELECT c.id, c.operation_id, c.node_id, c.op, c.path, c.old_path, c.acl_node_id, c.old_acl_node_id,
        n.acl_node_id AS current_acl,
        c.content_sha256, c.size_bytes, c.actor, c.context, c.created_at,
-       EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = c.tenant_id AND s.change_id = c.id) AS has_snapshot
+       EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.change_id = c.id) AS has_snapshot
 FROM changes c
 LEFT JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
 WHERE c.tenant_id = $1
@@ -98,6 +101,8 @@ pub async fn list_changes(
 ) -> AppResult<ChangesResponse> {
     caller.require_read()?;
     check_requested_path(caller, &filter.path)?;
+    let limits = &state.config.limits;
+    let deadline = Instant::now() + Duration::from_millis(limits.search_time_budget_ms);
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,
@@ -110,7 +115,11 @@ pub async fn list_changes(
     check_route(&mut tx, tenant, caller, &resolved).await?;
     let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
     let (lower, upper) = resolved.physical.descendant_bounds();
-    let mut rows: Vec<ChangeRow> = sqlx::query_as(CHANGES_SQL)
+    if !limit_statement_time(&mut tx, deadline).await? {
+        tx.rollback().await?;
+        return Err(change_log_out_of_time());
+    }
+    let rows: Result<Vec<ChangeRow>, sqlx::Error> = sqlx::query_as(CHANGES_SQL)
         .bind(tenant)
         .bind(resolved.physical.as_str())
         .bind(filter.recursive)
@@ -128,8 +137,10 @@ pub async fn list_changes(
                 .saturating_add(1),
         )
         .fetch_all(&mut *tx)
-        .await?;
+        .await;
+    // Rollback also clears a transaction aborted by the statement timeout.
     tx.rollback().await?;
+    let mut rows = within_budget(rows)?.ok_or_else(change_log_out_of_time)?;
 
     // The cursor follows the rows scanned, not the rows shown, so that a page whose rows
     // are all hidden below does not end the listing early.
@@ -151,6 +162,15 @@ pub async fn list_changes(
         changes,
         next_cursor,
     })
+}
+
+/// A recursive query over a huge tree can scan more of the log than the search time budget
+/// allows. Unlike search, a page of the log cannot be partial, so the caller retries with a
+/// narrower query (a time window, an actor, an op, or a smaller subtree).
+fn change_log_out_of_time() -> AppError {
+    AppError::unavailable(
+        "the change log query ran out of its time budget; narrow it (since, until, actor, op or path) and retry",
+    )
 }
 
 /// The queried physical path, and whether its descendants count too.

@@ -57,7 +57,10 @@ agent-fs token mint --key ./dev-keys/issuer.key --tenant demo --sub alice --scop
 - **Links** (admin-only) point at a file or folder. Access is checked on the target. Search
   follows a link only when it was created with `traverse: true`.
 - **History**: every change is in the audit log (`/v1/changes`); content snapshots are kept
-  under anchors with `snapshots: true` and pruned by tenant retention settings.
+  under anchors with `snapshots: true` and pruned by tenant retention settings. A
+  `/v1/changes` query runs under the search time budget (`limits.search_time_budget_ms`,
+  10 s): a recursive query over a huge tree that runs out answers 503 with `Retry-After`;
+  narrow it with `since`, `until`, `actor`, `op` or a smaller `path`.
 
 ## API
 

@@ -458,6 +458,37 @@ async fn a_page_filtered_entirely_still_carries_a_cursor() {
     assert_eq!(second.next_cursor, None);
 }
 
+const LARGE_LOG_ROWS: i64 = 300_000;
+
+/// A recursive query over a huge log is bounded by the search time budget: when it runs
+/// out, the answer is 503 with Retry-After, not a request that runs for as long as it takes.
+#[tokio::test]
+async fn the_change_log_query_is_bounded_by_the_time_budget() {
+    let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 1).await;
+    app.root().put_text("/big/seed.md", "x").await;
+    app.owner_sql(&format!(
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+         SELECT $1, gen_random_uuid(), gen_random_uuid(), 'write', '/big/f' || i,
+                (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/'), 'seed'
+         FROM generate_series(1, {LARGE_LOG_ROWS}) i"
+    ))
+    .await;
+    let response = app
+        .root()
+        .request(Method::GET, "/v1/changes")
+        .query(&[("path", "/big"), ("recursive", "true"), ("actor", "nobody")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert!(response.headers().contains_key("retry-after"));
+    let error: serde_json::Value = response.json().await.unwrap();
+    assert!(
+        error["message"].as_str().unwrap().contains("time budget"),
+        "{error}"
+    );
+}
+
 async fn kept_anchor(app: &TestApp) {
     let anchor = PutAnchorRequest {
         path: p("/kept"),
