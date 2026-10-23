@@ -212,6 +212,28 @@ async fn check_subtree_writable(
     Ok(())
 }
 
+/// The caller needs write access on the destination: every moved node that does not keep an
+/// inner carrier ends up governed by the destination's carrier.
+async fn check_destination_carrier_writable(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    rows: &[SubtreeRow],
+    rebase: &Rebase<'_>,
+) -> AppResult<()> {
+    let inherits_destination = rows
+        .iter()
+        .any(|row| !rebase.inner_carriers.contains(&row.acl_node_id));
+    if inherits_destination
+        && !carrier_perm(conn, tenant, caller, rebase.destination_carrier)
+            .await?
+            .write
+    {
+        return Err(AppError::forbidden("no write access at the destination"));
+    }
+    Ok(())
+}
+
 /// Rejects a move whose longest rebased path would exceed `MAX_PATH_BYTES`. A rebase keeps
 /// every segment, so the total length is the only rule it can break.
 fn check_rebased_lengths(
@@ -383,22 +405,13 @@ pub async fn move_path(
             }
         };
         let rows = subtree(&mut tx, tenant, &source.physical).await?;
-        check_subtree_writable(&mut tx, tenant, caller, &rows).await?;
-        check_rebased_lengths(&rows, &source.physical, &destination.physical)
-            .map_err(|error| error.at(to))?;
-
+        // A replaced file that carries its own entries takes them with it, like a Unix
+        // rename: the moved file then inherits from the destination folder.
         let destination_carrier = match &replaced {
-            Some(file) => {
-                delete_file_locked(&mut tx, tenant, request, file, &destination.physical).await?;
-                // A replaced file that carried its own entries took them with it; the moved
-                // file then inherits from the destination folder.
-                if file.is_carrier() {
-                    parent_carrier(&mut tx, tenant, &destination.physical, max_hops).await?
-                } else {
-                    file.acl_node_id
-                }
+            Some(file) if file.is_carrier() => {
+                parent_carrier(&mut tx, tenant, &destination.physical, max_hops).await?
             }
-            None => destination.carrier_id,
+            _ => destination.carrier_id,
         };
         let rebase = Rebase {
             source: &source.physical,
@@ -410,6 +423,14 @@ pub async fn move_path(
                 .collect(),
             destination_carrier,
         };
+        check_subtree_writable(&mut tx, tenant, caller, &rows).await?;
+        check_destination_carrier_writable(&mut tx, tenant, caller, &rows, &rebase).await?;
+        check_rebased_lengths(&rows, &source.physical, &destination.physical)
+            .map_err(|error| error.at(to))?;
+
+        if let Some(file) = &replaced {
+            delete_file_locked(&mut tx, tenant, request, file, &destination.physical).await?;
+        }
         apply_rebase(&mut tx, tenant, &rebase, &request.actor).await?;
         reject_link_inside_its_target(&mut tx, tenant, &destination).await?;
         record_moves(&mut tx, tenant, request, &rows, &rebase).await?;

@@ -360,6 +360,64 @@ async fn a_link_inside_its_hidden_target_answers_not_found() {
     );
 }
 
+#[tokio::test]
+async fn overwrite_needs_write_access_on_the_carrier_the_file_ends_up_with() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/a.md", "new").await;
+    app.root().put_text("/dst/f.md", "old").await;
+    app.make_carrier("/dst", &[("user", "carol", true, true)])
+        .await;
+    app.make_carrier("/dst/f.md", &[("user", "alice", true, true)])
+        .await;
+    assert_eq!(
+        move_as(&app.user("alice"), "/a.md", "/dst/f.md", true)
+            .await
+            .status(),
+        403,
+        "the moved file would inherit /dst, which alice cannot write"
+    );
+    assert_eq!(text(&app.root(), "/a.md").await, "new");
+    assert_eq!(text(&app.user("alice"), "/dst/f.md").await, "old");
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op IN ('move', 'delete')"
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_read_only_destination_refuses_moves() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/mine.md", "x").await;
+    app.root().put_text("/src/a.md", "x").await;
+    app.root().put_text("/ro/f.md", "old").await;
+    app.make_carrier("/ro", &[("user", "alice", true, false)])
+        .await;
+    let alice = app.user("alice");
+    assert_eq!(
+        move_as(&alice, "/src", "/ro/src", false).await.status(),
+        403,
+        "a writable subtree into a read-only folder"
+    );
+    assert_eq!(
+        move_as(&alice, "/mine.md", "/ro/f.md", true).await.status(),
+        403,
+        "overwriting a readable file alice cannot write"
+    );
+    assert_eq!(text(&alice, "/ro/f.md").await, "old");
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op IN ('move', 'delete')"
+        )
+        .await,
+        0
+    );
+}
+
 async fn move_with_token(app: &TestApp, token: &str, from: &str, to: &str) -> reqwest::StatusCode {
     app.client
         .post(app.url("/v1/move"))
