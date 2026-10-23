@@ -100,8 +100,7 @@ pub async fn run(connection: &Connection, command: FileCommand) -> anyhow::Resul
     let mut out = std::io::stdout().lock();
     match command {
         FileCommand::Ls { path } => {
-            let listing = client.list(&fs_path(&path)?, None, None).await?;
-            for entry in listing.entries {
+            for entry in client.list_all(&fs_path(&path)?).await? {
                 let kind = match entry.kind {
                     NodeKind::File => "file",
                     NodeKind::Link => "link",
@@ -212,6 +211,9 @@ pub async fn run(connection: &Connection, command: FileCommand) -> anyhow::Resul
                     change.actor,
                     change.op
                 )?;
+            }
+            if log.next_cursor.is_some() {
+                eprintln!("more changes exist; raise -n or narrow the query");
             }
         }
     }

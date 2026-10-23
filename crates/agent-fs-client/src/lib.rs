@@ -61,6 +61,9 @@ pub enum ClientError {
     },
     #[error(transparent)]
     Http(#[from] reqwest::Error),
+    /// A line of a streamed (NDJSON) response that is not the expected JSON.
+    #[error("malformed NDJSON line: {0}")]
+    Decode(#[source] serde_json::Error),
 }
 
 impl ClientError {
@@ -140,15 +143,7 @@ impl Client {
 
     async fn ndjson<T: DeserializeOwned>(builder: RequestBuilder) -> Result<Vec<T>> {
         let text = Self::checked(builder.send().await?).await?.text().await?;
-        text.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                serde_json::from_str(line).map_err(|e| ClientError::Api {
-                    status: 200,
-                    error: Some(malformed_line(e)),
-                })
-            })
-            .collect()
+        parse_ndjson(&text)
     }
 
     /// Uploads `body`; pass `Body::wrap_stream` to upload without buffering the file.
@@ -202,6 +197,20 @@ impl Client {
             query.push(("limit", limit.to_string()));
         }
         Self::json(self.request(Method::GET, "/v1/list").query(&query)).await
+    }
+
+    /// Every entry of a folder, following `next_cursor` page by page.
+    pub async fn list_all(&self, path: &FsPath) -> Result<Vec<EntryMeta>> {
+        let mut entries = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self.list(path, cursor.as_deref(), None).await?;
+            entries.extend(page.entries);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(entries),
+            }
+        }
     }
 
     pub async fn delete(&self, path: &FsPath) -> Result<()> {
@@ -265,13 +274,29 @@ impl Client {
     }
 }
 
-fn malformed_line(error: serde_json::Error) -> ApiError {
-    ApiError {
-        code: ErrorCode::Internal,
-        message: format!("malformed NDJSON line: {error}"),
-        path: None,
-        request_id: String::new(),
-        item_index: None,
-        redacted: None,
+/// One value per non-blank line.
+fn parse_ndjson<T: DeserializeOwned>(text: &str) -> Result<Vec<T>> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).map_err(ClientError::Decode))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_proto::api::GrepLine;
+
+    use super::*;
+
+    #[test]
+    fn a_malformed_ndjson_line_is_a_decode_error() {
+        let parsed = parse_ndjson::<GrepLine>("{\"kind\":\n");
+        assert!(matches!(parsed, Err(ClientError::Decode(_))), "{parsed:?}");
+        let error = parsed.unwrap_err();
+        assert!(
+            error.to_string().contains("malformed NDJSON line"),
+            "{error}"
+        );
+        assert_eq!(error.code(), None);
     }
 }

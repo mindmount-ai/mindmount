@@ -105,6 +105,28 @@ async fn paths_with_reserved_characters_are_encoded_once() {
 }
 
 #[tokio::test]
+async fn list_all_follows_the_cursor_to_the_last_page() {
+    let app = TestApp::spawn_with(|config| config.limits.list_max = 2).await;
+    let fs = client(&app);
+    for i in 0..5 {
+        fs.put(&p(&format!("/many/f{i}.md")), "x", None)
+            .await
+            .unwrap();
+    }
+    let first_page = fs.list(&p("/many"), None, None).await.unwrap();
+    assert_eq!(first_page.entries.len(), 2);
+    assert!(first_page.next_cursor.is_some());
+    let names: Vec<String> = fs
+        .list_all(&p("/many"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(names, ["f0.md", "f1.md", "f2.md", "f3.md", "f4.md"]);
+}
+
+#[tokio::test]
 async fn api_errors_carry_the_server_error_body() {
     let app = TestApp::spawn().await;
     let fs = client(&app);
