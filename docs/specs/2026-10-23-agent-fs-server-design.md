@@ -1,0 +1,734 @@
+# agent-fs Server v1 — Design
+
+**Date:** 2026-10-23
+**Branch:** `worktree-agent-fs` (from `main`)
+**Status:** Draft — awaiting review
+**Related:** spec 3 (FUSE mount, `agent-fs mount`) follows in the same branch. Ventos
+integration is a later, separate project.
+
+## Problem
+
+Agents work on files: they read, edit, write, list, glob, grep, and run scripts over
+them. Ventos keeps agent files in a Postgres-backed VFS inside the Python backend. It
+has grown several limits:
+
+- **No folder links.** A conversation folder cannot appear under each member's
+  personal folder.
+- **No real permission model.** Access is prefix lists in code; there are no per-folder
+  or per-file grants, and no groups.
+- **No history.** There is no record of who changed what, and no way to read an old
+  version.
+- **Not reachable from the sandbox.** Code running in the agent sandbox cannot open VFS
+  files; the agent copies each file in and out by hand.
+- **Many writers.** Several backend paths write the VFS tables directly, bypassing the
+  access layer.
+
+`agent-fs` is a new, standalone, multi-tenant file service. It owns file storage
+and enforces every rule behind one HTTP API. It is built on the side; nothing in Ventos
+moves to it as part of this spec.
+
+## Goals
+
+- A multi-tenant file service. Tenants are fully isolated from each other.
+- Files, implicit folders, and admin-managed links to files and folders.
+- Text files stored inline in Postgres up to a size limit; larger or binary files in
+  S3-compatible object storage, deduplicated by content hash.
+- Streaming upload and download with bounded server memory, whatever the file size.
+- Per-folder and per-file ACLs for users, groups, and the whole tenant, enforced inside
+  every query (read, list, tree, glob, grep, history).
+- A full audit log of every change in every folder. Content snapshots only in folders
+  configured for them.
+- Agent-shaped operations: server-side atomic edit, optimistic concurrency with
+  version tags, batch read and batch write, glob, grep, tree.
+- Standalone: no knowledge of Ventos, its auth, its backend, or Kubernetes. Usable as an
+  open-source project.
+
+## Non-goals
+
+- Migrating anything in the Ventos backend or frontend.
+- The FUSE mount (spec 3).
+- Semantic search, chunking, or embeddings.
+- Webhooks or change subscriptions. The audit log's ordered `id` is the future cursor.
+- Frontmatter parsing or metadata indexing.
+- Grep inside blob-stored files.
+- Presigned or resumable (tus) uploads.
+- Object storage other than S3-compatible (the `BlobStore` trait allows GCS and Azure later).
+- A local-disk blob backend.
+- Rate limiting. That belongs to the gateway in front of `agent-fs`.
+- Executable bits, `chmod`, hard links, extended attributes.
+
+## Architecture
+
+### Repository layout
+
+`apps/agent-fs` is a self-contained Cargo workspace. It imports nothing from the rest of
+the repository, so it can move to its own repository unchanged.
+
+```
+apps/agent-fs/
+├── crates/
+│   ├── agent-fs-proto/    # API types, error codes, normalized Path type (shared)
+│   ├── agent-fs-server/   # axum HTTP server: auth, tenancy, store, ACL, links, blobs, audit, search
+│   ├── agent-fs-client/   # async Rust client library (streaming up/down, ETags)
+│   └── agent-fs-cli/      # the `agent-fs` binary
+├── migrations/            # sqlx migrations, embedded in the binary
+├── docker-compose.yml     # postgres + adobe/s3mock + agent-fs
+└── README.md
+```
+
+### The `agent-fs` binary
+
+| Subcommand | Purpose |
+|---|---|
+| `serve` | Run the API server and its background jobs |
+| `migrate` | Apply database migrations (`--s3-lifecycle` also sets the bucket's abort-incomplete-multipart rule) |
+| `keys generate` | Write a development signing key pair |
+| `token mint` | Sign a development JWT (`--tenant --sub --groups --scope --paths --ttl`) |
+| `ls`, `cat`, `put`, `mv`, `rm`, `grep`, `glob`, `log` | Thin CLI over `agent-fs-client`, for testing and scripts |
+
+`mount` is added by spec 3, behind a cargo feature, on top of `agent-fs-client`.
+
+### Dependencies
+
+- **PostgreSQL 16+, no extensions.** Runs on RDS, Cloud SQL, or stock Postgres.
+- **S3-compatible object storage** (AWS S3, R2, s3mock), accessed through the `object_store`
+  crate behind a `BlobStore` trait.
+- **No other services.** No Redis, no queue.
+
+### Server properties
+
+- Stateless; scales horizontally. State lives in Postgres and object storage.
+- Configured by `agent-fs.toml`, overridden by `AGENT_FS_*` environment variables.
+- `tracing` with an OpenTelemetry (OTLP) exporter; Prometheus metrics at `/metrics`.
+
+### Request flow
+
+```
+HTTP → auth layer (JWT | open mode) → Caller{tenant, principal, groups, scopes, paths}
+     → handler → Resolver (path + links → physical node, ACL carrier, snapshot policy)
+     → AccessCheck (ACL ∩ scopes ∩ paths)
+     → Store (Postgres transaction, SET LOCAL agent_fs.tenant) + BlobStore (S3)
+     → AuditLog (+ snapshot if the subtree has snapshots on), same transaction
+```
+
+A committed change always has its audit row: both are written in the same transaction.
+
+## Identity and authentication
+
+### JWT mode (default, `AGENT_FS_AUTH_MODE=jwt`)
+
+`agent-fs` stores no users. It trusts JWTs signed by configured issuers. This is the same
+model as PostgREST, Supabase Storage, Hasura, and the Kubernetes API server.
+
+```toml
+[[auth.issuers]]
+issuer   = "https://app.example.com"
+audience = "agent-fs"
+jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodically
+# or: public_key_file = "/etc/agent-fs/issuer.pub"
+```
+
+**Required claims:**
+
+```json
+{
+  "iss": "https://app.example.com",
+  "aud": "agent-fs",
+  "exp": 1793450000,
+  "sub": "user_8f3a",
+  "tenant": "tenant_acme",
+  "groups": ["team_mgmt"],
+  "scope": "fs:read fs:write",
+  "paths": ["/conversations/c-123/"]
+}
+```
+
+`groups` and `paths` are optional.
+
+**Scopes:**
+
+| Scope | Grants |
+|---|---|
+| `fs:read` | Read operations, subject to the ACL |
+| `fs:write` | Write operations, subject to the ACL |
+| `fs:admin` | Manage links, anchors, ACL entries, snapshot settings and tenant settings. Bypasses the ACL. |
+
+**Validation rules:**
+
+- Signature, `iss`, `aud` and `exp` are required, with 60 s of clock skew allowed.
+- Allowed algorithms: EdDSA, ES256, RS256. `none` is always rejected. HS256 is accepted
+  only when explicitly configured.
+- Keys rotate by `kid` through the key set. Revocation relies on short lifetimes
+  (5–15 minutes recommended); there is no server-side token state.
+
+### Open mode (`AGENT_FS_AUTH_MODE=none`)
+
+- **Tenant:** taken from the `X-Agent-Fs-Tenant` header, or `default` when the header is absent.
+- **Caller:**
+  - With no identity header, the request runs as **root**: admin scope, no ACL checks.
+  - The optional headers `X-Agent-Fs-Principal`, `X-Agent-Fs-Groups` and
+    `X-Agent-Fs-Scope` make the request behave exactly like a JWT with those claims.
+    Tests use this to exercise the ACL.
+- **Safety:** the server logs a prominent warning at startup, and `/health` reports `auth_mode: none`.
+
+Both modes produce the same `Caller`. Nothing past the auth layer knows which mode is on.
+
+### Tenants
+
+Tenant IDs in tokens are opaque strings. The first valid request for an unknown tenant
+creates it. Creating a tenant also creates its root anchor `/` with the ACL entry
+`tenant:* read+write`. Integrators tighten it through the admin API.
+
+## Data model
+
+`tenants` is a small lookup table with no row-level security; the server maps the token's
+tenant to its UUID before it sets `agent_fs.tenant`. All other tables are
+`PARTITION BY HASH (tenant_id)` with 32 partitions, and every
+index leads with `tenant_id`. Row-level security filters on
+`tenant_id = current_setting('agent_fs.tenant')::uuid`. The server connects as a role
+that does not own the tables, so row-level security applies to it.
+
+### `tenants`
+
+```sql
+CREATE TABLE tenants (
+    id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    external_id  TEXT NOT NULL UNIQUE,
+    settings     JSONB NOT NULL DEFAULT '{}',   -- inline_text_max_bytes, snapshot retention
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+### `nodes`
+
+One row per file, link, or anchor. Folders are implicit: a folder exists while a path
+under it exists. Explicit `dir` rows, called **anchors**, exist only to carry ACL
+entries, snapshot settings, or to be link targets.
+
+```sql
+CREATE TABLE nodes (
+    tenant_id      UUID NOT NULL,
+    id             UUID NOT NULL DEFAULT gen_random_uuid(),
+    path           TEXT COLLATE "C" NOT NULL,
+    name           TEXT COLLATE "C" GENERATED ALWAYS AS (substring(path FROM '[^/]*$')) STORED,
+    kind           TEXT NOT NULL CHECK (kind IN ('file', 'link', 'dir')),
+    target_id      UUID,              -- link: target node (file or anchor)
+    traverse       BOOLEAN,           -- link: followed by tree/glob/grep (NOT NULL for links, default false)
+    acl_node_id    UUID NOT NULL,     -- nearest ACL carrier; self if this node is a carrier
+    external_key   TEXT,              -- optional client-assigned stable key
+    content        TEXT,              -- file: inline UTF-8 text
+    blob_sha256    BYTEA,             -- file: blob in object storage (via blobs)
+    content_sha256 BYTEA,             -- file: hash of the content, inline or blob
+    size_bytes     BIGINT,            -- file: exact byte size
+    media_type     TEXT,
+    version        BIGINT NOT NULL DEFAULT 1,
+    snapshots      BOOLEAN,           -- anchor: snapshot policy for the subtree; NULL = inherit
+    metadata       JSONB NOT NULL DEFAULT '{}',   -- opaque to agent-fs
+    created_by     TEXT NOT NULL,
+    modified_by    TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    modified_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id),
+    FOREIGN KEY (tenant_id, target_id)   REFERENCES nodes (tenant_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id, acl_node_id) REFERENCES nodes (tenant_id, id),
+    FOREIGN KEY (tenant_id, blob_sha256) REFERENCES blobs (tenant_id, sha256),
+    CHECK (kind <> 'file' OR (target_id IS NULL AND traverse IS NULL AND snapshots IS NULL
+           AND content_sha256 IS NOT NULL AND size_bytes IS NOT NULL
+           AND ((content IS NULL) <> (blob_sha256 IS NULL)))),
+    CHECK (kind <> 'link' OR (target_id IS NOT NULL AND traverse IS NOT NULL AND snapshots IS NULL
+           AND content IS NULL AND blob_sha256 IS NULL)),
+    CHECK (kind <> 'dir'  OR (target_id IS NULL AND traverse IS NULL
+           AND content IS NULL AND blob_sha256 IS NULL))
+) PARTITION BY HASH (tenant_id);
+
+CREATE UNIQUE INDEX ON nodes (tenant_id, path)
+    INCLUDE (acl_node_id, kind, size_bytes, modified_at, version);   -- stat answered from the index
+CREATE INDEX ON nodes (tenant_id, path) WHERE kind = 'link';
+CREATE INDEX ON nodes (tenant_id, name, path);                       -- basename glob
+CREATE INDEX ON nodes (tenant_id, target_id) WHERE target_id IS NOT NULL;
+CREATE UNIQUE INDEX ON nodes (tenant_id, external_key) WHERE external_key IS NOT NULL;
+```
+
+There is deliberately no `(tenant_id, acl_node_id)` index. The VFS benchmarks showed it
+leads the planner into slow plans.
+
+### `blobs`
+
+```sql
+CREATE TABLE blobs (
+    tenant_id   UUID NOT NULL,
+    sha256      BYTEA NOT NULL,
+    object_key  TEXT NOT NULL,       -- {prefix}/tenants/{tenant_id}/blobs/{blob_uuid}
+    size_bytes  BIGINT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, sha256)
+) PARTITION BY HASH (tenant_id);
+```
+
+The object key is a random UUID chosen before the upload starts, because the hash is
+only known once the upload ends. Deduplication happens on insert (see "Streaming
+uploads").
+
+### `acl_entries`
+
+```sql
+CREATE TABLE acl_entries (
+    tenant_id       UUID NOT NULL,
+    acl_node_id     UUID NOT NULL,
+    principal_type  TEXT NOT NULL CHECK (principal_type IN ('user', 'group', 'tenant')),
+    principal_id    TEXT NOT NULL,          -- '*' when principal_type = 'tenant'
+    can_read        BOOLEAN NOT NULL,
+    can_write       BOOLEAN NOT NULL CHECK (can_read OR NOT can_write),
+    granted_by      TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, acl_node_id, principal_type, principal_id),
+    FOREIGN KEY (tenant_id, acl_node_id) REFERENCES nodes (tenant_id, id) ON DELETE CASCADE
+) PARTITION BY HASH (tenant_id);
+
+CREATE INDEX ON acl_entries (tenant_id, principal_type, principal_id, acl_node_id);
+```
+
+### `changes` (audit log)
+
+One row per affected node, for every change, in every folder.
+
+```sql
+CREATE TABLE changes (
+    tenant_id      UUID NOT NULL,
+    id             BIGINT GENERATED ALWAYS AS IDENTITY,
+    operation_id   UUID NOT NULL,      -- groups rows of one request (e.g. a folder move)
+    node_id        UUID NOT NULL,
+    op             TEXT NOT NULL CHECK (op IN ('create','write','edit','move','delete',
+                                               'link','unlink','acl','policy','restore')),
+    path           TEXT COLLATE "C" NOT NULL,
+    old_path       TEXT COLLATE "C",
+    content_sha256 BYTEA,
+    size_bytes     BIGINT,
+    actor          TEXT NOT NULL,
+    context        JSONB,              -- from X-Agent-Fs-Context
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, id)
+) PARTITION BY HASH (tenant_id);
+
+CREATE INDEX ON changes (tenant_id, path, id DESC);
+CREATE INDEX ON changes (tenant_id, old_path, id DESC) WHERE old_path IS NOT NULL;
+CREATE INDEX ON changes (tenant_id, node_id, id DESC);
+```
+
+`operation_id` is for display only. Every row stands alone, so a future undo never
+depends on grouping. TigerFS (ADR-017) dropped batch grouping for exactly this reason.
+
+### `snapshots`
+
+```sql
+CREATE TABLE snapshots (
+    tenant_id      UUID NOT NULL,
+    change_id      BIGINT NOT NULL,
+    node_id        UUID NOT NULL,
+    content        TEXT,
+    blob_sha256    BYTEA,
+    content_sha256 BYTEA NOT NULL,
+    size_bytes     BIGINT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, change_id),
+    FOREIGN KEY (tenant_id, blob_sha256) REFERENCES blobs (tenant_id, sha256),
+    CHECK ((content IS NULL) <> (blob_sha256 IS NULL))
+) PARTITION BY HASH (tenant_id);
+
+CREATE INDEX ON snapshots (tenant_id, node_id, change_id DESC);
+```
+
+A snapshot is written for `create`, `write`, `edit` and `restore` when the nearest
+anchor with a non-null `snapshots` value has it set to `true`. Retention is a tenant
+setting: keep N days, and always keep the last M snapshots per file.
+
+### Invariants
+
+The service enforces these in code, under the write locks described in "Writes", and
+tests cover each one:
+
+1. No link targets another link. Creating a link to a link resolves to the final target.
+2. No file is an ancestor of another node.
+3. A link cannot target one of its own ancestors.
+4. Links, anchors, ACL entries, and snapshot settings require `fs:admin`.
+5. Every file has exactly one of `content` or `blob_sha256`, plus `content_sha256` and `size_bytes`.
+
+## API
+
+All endpoints are under `/v1`. The tenant always comes from the caller, never from the URL.
+
+### Conventions
+
+- **Paths:**
+  - Absolute and normalized. Not allowed: `.` or `..`, empty segments, NUL bytes, or a
+    trailing slash on a file.
+  - Each segment is at most 255 bytes; the whole path at most 4,096 bytes.
+  - In URLs, each segment is percent-encoded UTF-8 and the server decodes exactly once.
+    The client library and CLI encode automatically.
+- **Version tags:**
+  - `ETag: "{node_id}:{version}"` on every file response.
+  - Writes accept `If-Match` (reject if the file changed since it was read) and
+    `If-None-Match: *` (create only).
+  - Reads accept `If-None-Match` and return `304`.
+- **Request headers:**
+  - `X-Agent-Fs-Context`: base64 of UTF-8 JSON, at most 1 KB. Stored on the request's audit rows.
+  - `X-Agent-Fs-Metadata`: base64 of UTF-8 JSON, at most 4 KB. Stored in `nodes.metadata`.
+    Larger metadata goes through `PATCH /v1/metadata`.
+  - `X-Agent-Fs-External-Key`: optional; sets `nodes.external_key`.
+- **Errors:** JSON `{ "code", "message", "path", "request_id" }` (see "Errors").
+- **OpenAPI** is generated with `utoipa` and served at `/v1/openapi.json`. `/health` and
+  `/metrics` sit outside `/v1`.
+
+### Files (`fs:read`, `fs:write`)
+
+| Endpoint | Behaviour |
+|---|---|
+| `GET /v1/files/{*path}` | Stream the content. Supports `Range`. `?at_change={id}` reads a snapshot. `?redirect=presigned` returns `302` to a short-lived S3 URL (blob files only). |
+| `HEAD /v1/files/{*path}` | Metadata in headers only. |
+| `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`) and `Content-Digest: sha-256=…` (integrity check). Returns metadata and the new ETag. |
+| `DELETE /v1/files/{*path}` | Delete one file. Accepts `If-Match`. |
+| `POST /v1/edit` | `{path, old, new, replace_all, if_version}`: atomic replacement on the server. |
+| `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. |
+| `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. |
+| `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata`. |
+| `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. |
+| `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
+| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Blob files return metadata only. |
+| `POST /v1/write-batch` | `{items: [{path, content, media_type, external_key, metadata, if_version}]}`: one transaction for up to 1,000 items. `content` is UTF-8 text within the inline limit; larger or binary files go through `PUT`. |
+| `POST /v1/lookup` | `{node_ids[]}` or `{external_keys[]}`: paths and metadata for the nodes the caller can read. |
+
+### Search (`fs:read`)
+
+| Endpoint | Behaviour |
+|---|---|
+| `GET /v1/tree?path=&depth=&per_dir=&limit=` | Tree view. Defaults: depth 3, 20 entries per folder plus a "more" marker, 500 total. |
+| `POST /v1/glob` | `{path, pattern, limit}`: sorted virtual paths. |
+| `POST /v1/grep` | `{path, pattern, fixed, case_insensitive, include_glob, output: files\|lines\|count, context_lines, limit}`: streamed results with a final summary (`complete`, `truncated_reason`, `skipped_blob_files`). |
+
+### History (`fs:read`)
+
+| Endpoint | Behaviour |
+|---|---|
+| `GET /v1/changes?path=&recursive=&since=&until=&actor=&op=&cursor=&limit=` | Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. |
+| `GET /v1/versions?path=` | The snapshots of a file. |
+| `POST /v1/restore` | `{path, change_id, if_version}`: writes a snapshot's content as a new change (`op = restore`). |
+
+### Admin (`fs:admin`)
+
+| Endpoint | Behaviour |
+|---|---|
+| `POST /v1/links` | `{path, target, traverse}`: create a file or folder link. Missing folder targets become anchors. |
+| `DELETE /v1/links?path=` | Remove a link. The target is unaffected. |
+| `PUT /v1/anchors` | `{path, snapshots}`: create an anchor, or set its snapshot policy. |
+| `DELETE /v1/anchors?path=` | Remove an anchor. Its nodes fall back to the parent's carrier; its ACL entries are removed. Rejected while links target it. |
+| `PUT /v1/acl` | `{path, entries[]}`: replace the explicit entries at a path, creating the anchor if needed. A file path makes the file its own carrier. |
+| `GET /v1/acl?path=` | The explicit and effective entries. |
+| `GET /v1/acl/readable-ids` | The caller's readable ACL carrier IDs, for integrators that filter their own derived data. Available with `fs:read`. |
+| `PUT /v1/tenant/settings` | Inline text limit and snapshot retention. |
+
+## Behaviour
+
+### Path resolution
+
+There is one resolver for every request:
+
+1. One query loads the rows for every ancestor and the path itself:
+   `path = ANY(:ancestors_and_self)`.
+2. If the deepest link among the ancestors is readable, the path is rewritten onto the
+   link's target and step 1 repeats. After 8 hops the error is `link_loop`.
+3. If any ancestor is a file, the error is `not_a_directory`.
+4. The result is:
+   - the virtual path and the physical path;
+   - the node, if it exists;
+   - the nearest ACL carrier;
+   - the nearest anchor with a snapshot policy.
+
+Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
+
+### Access checks
+
+**Effective access** = ACL ∩ token scopes ∩ the `paths` restriction.
+
+- **ACL:**
+  - The nearest carrier decides; explicit entries replace inherited ones.
+  - A principal matches by user, by any of its groups, or by `tenant:*`. Grants from
+    matching entries combine.
+  - A carrier with no entries is admin only.
+- **Links are only navigation:**
+  - Access is checked on the target.
+  - A link appears in a listing only if the caller can read both the link and its target.
+- **`paths`:** both the virtual and the physical path must fall inside one of the allowed
+  prefixes, so a link cannot escape the restriction.
+- **No existence leaks:**
+  - Without read access the answer is `not_found`.
+  - `forbidden` means "readable but not writable", or a missing scope.
+  - An implicit folder appears only if the caller can read something under it.
+
+### Streaming uploads
+
+1. **Inline or blob.** The server reads up to the tenant's inline limit (default 256 KB).
+   If the stream ends there and the bytes are valid UTF-8, the file is stored inline.
+   Otherwise it starts an S3 multipart upload, sends the buffered prefix, and keeps
+   streaming.
+2. **Hash while uploading.** Every chunk updates an incremental SHA-256 and fills an
+   8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two parts
+   are in flight.
+3. **Bounded memory.** About 16 MiB per upload. A server-wide semaphore caps concurrent
+   large uploads (default 32); further uploads wait. `max_file_bytes` is checked as bytes
+   arrive.
+4. **Complete.** Complete the multipart upload, finalize the hash, and check
+   `Content-Digest` if it was sent (on mismatch: abort with `invalid_request`).
+5. **Deduplicate.** `INSERT INTO blobs … ON CONFLICT DO NOTHING`. If the hash already
+   existed, delete the object just uploaded and use the existing blob.
+6. **Failure or disconnect.** Abort the multipart upload. As a safety net, a bucket
+   lifecycle rule aborts incomplete uploads after one day, and the blob sweep removes
+   completed objects that are never referenced.
+
+Downloads stream from S3 chunk by chunk, with `Range` support, and are never buffered in
+full.
+
+### Writes (`PUT`, `write-batch`)
+
+1. Content is stored first, outside any transaction: inline buffer or S3. The transaction
+   only touches metadata.
+2. The transaction:
+   - takes advisory locks scoped to the transaction (see below);
+   - resolves the path;
+   - locks the node row (`SELECT … FOR UPDATE`) or confirms it is absent;
+   - checks `If-Match` / `If-None-Match`;
+   - rejects writing a file at a path that has nodes under it (`is_a_directory`);
+   - upserts the node: physical path, `version + 1`, inherited `acl_node_id`;
+   - writes the audit row (`create` or `write`);
+   - writes a snapshot if the policy says so;
+   - commits.
+3. **Locks.** Shared locks on every ancestor path, an exclusive lock on the path itself,
+   taken in sorted order. They serialize "create file `/a`" against "create `/a/b`",
+   which keeps invariant 2 under concurrency.
+4. **Parents are implicit.** No rows are created for parent folders.
+5. **`write-batch`** does the same for all items in one transaction: one grouped resolver
+   query, one `INSERT … ON CONFLICT`, one audit insert. With `external_key`, an item
+   updates the node that already has that key, moving it to the new path if needed.
+6. **`media_type`** comes from `Content-Type`, or is guessed from the extension.
+
+### Edit
+
+1. Lock the row and check `if_version`.
+2. The file must be text: inline, or a text blob of at most 5 MB, which is fetched,
+   edited and stored again.
+3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
+   several without `replace_all`, gives `invalid_request`.
+4. Bump the version, write the `edit` audit row and a snapshot if the policy says so,
+   all in one transaction.
+
+### Move
+
+- **Updates:**
+  - A file move updates `path`.
+  - A folder move is one range update:
+    `path = :to || substr(path, length(:from) + 1)` over
+    `path >= :from || '/' AND path < :from || '0'`, plus the anchor at `:from` if any.
+- **Permissions follow the location:**
+  - Moved nodes whose carrier lay outside the moved subtree take the destination's carrier.
+  - Anchors inside the subtree keep their entries.
+- **All or nothing:** the caller needs write access on the destination and on every moved
+  node. Otherwise the error is `forbidden` and nothing moves.
+- **Rejected:**
+  - a folder moved into itself;
+  - an existing destination, unless `overwrite` is set (file onto file only);
+  - a move that would leave a link targeting one of its own ancestors.
+- **Links** reference targets by ID, so links into the moved subtree keep working.
+- **Locks:** exclusive advisory locks on `from` and `to`, shared locks on their ancestors.
+  Writes inside the folder hold a shared lock on it as an ancestor, so a move and a
+  concurrent write to the same folder are serialized.
+- **Audit:** one `move` row per moved node, sharing an `operation_id`. No snapshots.
+
+### Delete
+
+- **File:** delete the row and write a `delete` audit row with the last content hash.
+- **Folder:** all or nothing, like a move. It needs write access on every node, and
+  `fs:admin` if the subtree contains anchors. It takes an exclusive advisory lock on the
+  folder path and shared locks on its ancestors.
+- **Links:** links targeting deleted nodes are removed by the cascade. Each gets an
+  `unlink` audit row in the same transaction; the service collects them before the delete.
+
+### Listing and tree
+
+- **Listing** skips from child to child over the `(tenant_id, path)` index. It probes for
+  the first readable row after a bound, then jumps past that child's subtree. Measured at
+  about 0.5 ms for the first 100 children of a 20k-entry folder.
+  - Children are files, links (with their target path), anchors, and implicit folders
+    derived from deeper paths.
+  - Sort order is by name in byte order, with no folders-first ordering.
+  - The cursor is the last name returned.
+  - Totals above 1,000 are reported as `1000+`.
+- **Tree** walks the same way, with the per-folder and total caps.
+
+### Search through links
+
+- **Scope discovery.** A recursive query collects `(physical, virtual)` folder pairs:
+  - It follows only links with `traverse = true` whose target the caller can read.
+  - It detects cycles (`CYCLE … SET is_cycle`) and stops at 4 link levels and 50 scopes.
+- **Scanning.** Each scope is scanned in its own `LATERAL (…) OFFSET 0` subquery, with the
+  ACL filter `acl_node_id = ANY((SELECT ids FROM readable)::uuid[])` inside the scan.
+- **grep:**
+  - Patterns use Rust `regex` syntax, which runs in linear time.
+  - `regex-syntax` extracts the literals every match must contain. SQL keeps only
+    candidate files containing them (`strpos(content, literal) > 0`, or a `lower(...)`
+    comparison when case-insensitive), and Rust matches the candidates for the real
+    result. The pre-filter never drops a true match, and only one regex engine decides.
+  - A pattern with no required literal scans every inline file in scope, within the
+    time and byte limits.
+  - Blob-stored files are counted in `skipped_blob_files` and never read.
+- **glob:**
+  - The pattern's literal prefix becomes a path range.
+  - `**/name.ext` patterns use the `(tenant_id, name, path)` index.
+  - `globset` does the exact matching.
+  - Results are sorted and capped.
+- **Index-usage rules** (learned from the VFS benchmarks under row-level security):
+  - Compare indexed columns only to literals, parameters or scalar subqueries.
+  - Never use `IN (SELECT …)` for the ACL filter.
+  - `tenant_id` leads every predicate.
+
+### Reads
+
+- Resolve the path, check access, then serve.
+- Inline text is returned directly. A blob is streamed from S3, with `Range` support.
+- Every response carries an `ETag`; `If-None-Match` returns `304`.
+- Snapshot reads (`?at_change=`) are checked against the file's current location.
+
+## Errors
+
+| HTTP | `code` | When |
+|---|---|---|
+| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch |
+| 401 | `unauthenticated` | Missing, expired, or untrusted token |
+| 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
+| 404 | `not_found` | Missing, or not readable by the caller |
+| 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop` | Structural conflicts |
+| 412 | `version_conflict` | `If-Match` or `if_version` mismatch |
+| 413 | `too_large` | A size limit was exceeded |
+| 503 | `unavailable` | Postgres or S3 unreachable; includes `Retry-After` |
+
+- Logs carry the `request_id` and never include tokens, content, or metadata values.
+- Search returns partial results flagged `complete: false`, with `truncated_reason` set to
+  `time`, `bytes`, `scopes` or `limit`, instead of failing.
+- A failure partway through never leaves a partial file:
+  - an S3 error aborts the upload before any database change;
+  - a database error after the upload leaves an unreferenced object, which the sweep removes.
+
+## Limits
+
+All limits are configurable. Defaults:
+
+| Limit | Default |
+|---|---|
+| Max file size | 5 GiB |
+| Inline text (per-tenant setting) | 256 KB |
+| `edit` on a blob-stored text file | 5 MB |
+| `write-batch` | 1,000 items, 50 MB, each item ≤ the inline limit |
+| `read-batch` | 32 MB per response |
+| `list` page | 1,000 |
+| `tree` | depth ≤ 10, 20 per folder, 500 total |
+| `glob` results | 1,000 |
+| `grep` | 1,000 matches; 50 scopes; 10 s; 200 MB scanned without a literal |
+| Link hops when resolving / link depth when searching | 8 / 4 |
+| Path / segment | 4,096 / 255 bytes |
+| Metadata header / context header | 4 KB / 1 KB |
+| Concurrent large uploads per instance | 32 |
+
+## Background jobs
+
+`serve` runs these on the one instance that holds a Postgres advisory lock:
+
+- **Blob sweep:** delete objects and `blobs` rows not referenced by any node or snapshot,
+  older than 24 hours.
+- **Snapshot retention:** prune per tenant settings, always keeping the last M per file.
+
+## Object storage
+
+```rust
+#[async_trait]
+pub trait BlobStore: Send + Sync {
+    async fn put(&self, key: &BlobKey, body: ByteStream) -> Result<PutResult>;
+    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream>;
+    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>>;
+    async fn delete(&self, key: &BlobKey) -> Result<()>;
+    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<Url>;
+}
+```
+
+```toml
+[blobs]
+backend = "s3"                    # the only variant in v1
+bucket = "agent-fs"
+region = "us-east-1"
+endpoint = "http://s3:9090"       # optional: s3mock, R2, …
+force_path_style = true
+# credentials: the standard AWS chain (env, IAM role / IRSA, profile); never in the file
+```
+
+`S3BlobStore` wraps `object_store`'s S3 client. GCS and Azure become new config variants
+and implementations later. Local development and tests use `adobe/s3mock:4.7.0`, the
+image the rest of the repository already uses. s3mock does not verify signatures, so
+tests can assert that presigned URLs are produced, not that they expire.
+
+## Testing
+
+- **Unit tests:**
+  - path normalization and percent-decoding;
+  - glob-to-path-range conversion;
+  - regex required-literal extraction;
+  - ACL evaluation (nearest carrier, groups, `tenant:*`, scopes, `paths`);
+  - JWT validation (issuer, audience, expiry, algorithm allow-list).
+- **Integration tests** against Postgres 16 and s3mock in containers, covering every
+  endpoint, plus these suites:
+  - **Tenant isolation:** a token for tenant A reaches nothing of tenant B through any
+    endpoint, including links, lookup, changes, versions, readable-ids and presigned URLs.
+  - **ACL matrix:** users, groups, `tenant:*`, explicit versus inherited entries,
+    admin-only carriers, the `paths` restriction.
+  - **Links:** `traverse`, cycles, link-to-link flattening, link-to-ancestor rejection,
+    the cascade on target delete, escaping a `paths` restriction.
+  - **Concurrency:** the file-versus-folder race, `If-Match` conflicts, concurrent edits,
+    a folder move during writes.
+  - **Streaming:** peak RSS stays bounded while uploading 1 GiB; deduplication; abort on
+    disconnect; the blob sweep.
+  - **Audit and snapshots:** an audit row for every change everywhere; snapshots only
+    where configured; moves visible through `old_path`; restore.
+- **Query-plan tests:** `EXPLAIN` as the row-level-security role. Fail if stat, read,
+  list, resolve or the change-log queries plan a full scan of `nodes` or `changes`.
+- **Benchmark harness** (manual or scheduled, not CI): one tenant with 110k nodes plus
+  noise tenants. Server-side targets:
+
+  | Operation | Target |
+  |---|---|
+  | stat, inline read | p99 < 10 ms |
+  | list, first page | < 5 ms |
+  | literal grep over 110k files | < 500 ms |
+  | 1,000-file `write-batch` | < 300 ms |
+
+- **CI:** a GitHub workflow filtered to `apps/agent-fs/**` that runs
+  `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, and a Docker image build.
+
+## Prior art
+
+- **TigerFS** (timescale/tigerfs, MIT) — reviewed as a reference, not a dependency.
+  Lessons taken:
+  - audit rows are kept one per file;
+  - history captured in the same transaction as the change;
+  - path-cache and stat-cache ideas for spec 3.
+
+  Not used: it keeps one Postgres table per workspace, needs TimescaleDB for history, has
+  no per-user permissions, and has no folder links.
+- **Supabase Storage, PostgREST, Hasura** — external-JWT trust model.
+- **Ventos VFS benchmarks** (this design's predecessor brainstorm) — stored-path model,
+  index skip-scan listing, ACL filter shape, and query rules under row-level security.
+
+## Future work
+
+- Spec 3: the FUSE mount (`agent-fs mount`) on `agent-fs-client`.
+- Change subscriptions or webhooks, using `changes.id` as the cursor.
+- Grep inside blob-stored text, with a size cap.
+- Presigned and resumable (tus) uploads.
+- GCS and Azure `BlobStore` implementations.
+- Undo built on the audit log and snapshots.
+- Source ACLs (for example, mirrored Drive permissions) intersected with the native ACL.
