@@ -25,7 +25,7 @@ ACL changes and moves repoint `acl_node_id` with single range updates, so invari
 
 ## Global Constraints
 
-The constraints in Plan 1 apply unchanged. In particular:
+The constraints in Plan 1 apply unchanged. One rule matters especially in this plan: an indexed column may only be compared to a literal, a `$n` parameter, or a column. A computed value such as a `p || '/'` bound must be computed in Rust and passed in, or materialized as a CTE column, never written inline in the comparison. Plan 1's other constraints, in particular:
 - `apps/agent-fs` is self-contained;
 - Postgres 16 with no extensions;
 - S3 via `BlobStore` only;
@@ -3311,13 +3311,20 @@ fn validate_items(items: &[WriteBatchItem], max_items: usize, inline_max: usize)
     Ok(())
 }
 
-async fn new_paths_with_descendants(conn: &mut PgConnection, tenant: Uuid, paths: &[String]) -> AppResult<HashSet<String>> {
+/// Bounds are computed in Rust and passed as columns. Under row-level security an index
+/// condition must compare against a parameter or column, never an expression like `p || '/'`
+/// (`textcat` is not leakproof, so it would force a scan per path).
+async fn new_paths_with_descendants(conn: &mut PgConnection, tenant: Uuid, paths: &[FsPath]) -> AppResult<HashSet<String>> {
+    let (los, his): (Vec<String>, Vec<String>) = paths.iter().map(FsPath::descendant_bounds).unzip();
+    let raw: Vec<&str> = paths.iter().map(FsPath::as_str).collect();
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT p FROM unnest($2::text[]) AS p
-         WHERE EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.path > p || '/' AND n.path < p || '0')",
+        "SELECT u.p FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
+         WHERE EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.path > u.lo AND n.path < u.hi)",
     )
     .bind(tenant)
-    .bind(paths)
+    .bind(&raw)
+    .bind(&los)
+    .bind(&his)
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().collect())
@@ -3392,7 +3399,7 @@ async fn write_locked_batch(
     .into_iter()
     .collect();
 
-    let new_paths: Vec<String> = resolved.iter().filter(|r| r.node.is_none()).map(|r| r.physical.as_str().to_owned()).collect();
+    let new_paths: Vec<FsPath> = resolved.iter().filter(|r| r.node.is_none()).map(|r| r.physical.clone()).collect();
     let blocked = new_paths_with_descendants(conn, tenant, &new_paths).await?;
     let keys: Vec<String> = items.iter().filter_map(|i| i.external_key.clone()).collect();
     let key_holders: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
