@@ -93,11 +93,11 @@ LIMIT $8
 
 /// One page of a scope's files, in path order. `$2` is a basename (answered from the
 /// `(tenant_id, name, path)` index) or `NULL` for every file in the range.
-const BASENAME_PAGE_SQL: &str = "SELECT path FROM nodes
+pub const BASENAME_PAGE_SQL: &str = "SELECT path FROM nodes
     WHERE tenant_id = $1 AND name = $2 AND path > $3 AND path < $4
       AND kind = 'file' AND ($5::uuid[] IS NULL OR acl_node_id = ANY($5))
     ORDER BY path LIMIT $6";
-const RANGE_PAGE_SQL: &str = "SELECT path FROM nodes
+pub const RANGE_PAGE_SQL: &str = "SELECT path FROM nodes
     WHERE tenant_id = $1 AND $2::text IS NULL AND path > $3 AND path < $4
       AND kind = 'file' AND ($5::uuid[] IS NULL OR acl_node_id = ANY($5))
     ORDER BY path LIMIT $6";
@@ -515,7 +515,7 @@ const LIKE_ESCAPE: char = '\\';
 /// only, matching the ASCII-lowercased literals. `translate` first maps the Kelvin sign and
 /// the long s, the only non-ASCII characters Rust's case folding turns into ASCII letters
 /// (`k` and `s`). `LIKE ANY` evaluates the folded content once per row.
-const GREP_PAGE_SQL: &str = r#"SELECT path, content FROM nodes
+pub const GREP_PAGE_SQL: &str = r#"SELECT path, content FROM nodes
     WHERE tenant_id = $1 AND path > $2 AND path < $3 AND kind = 'file'
       AND ($4::uuid[] IS NULL OR acl_node_id = ANY($4))
       AND (content IS NULL OR $5::text[] IS NULL

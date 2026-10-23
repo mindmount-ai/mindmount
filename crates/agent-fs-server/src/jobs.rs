@@ -22,7 +22,7 @@ const SECS_PER_DAY: u64 = 86_400;
 
 /// Locks candidates without waiting: a row a writer is claiming (`claim_blob`) or restore is
 /// touching (`touch_snapshot_blob`) is skipped, not collected.
-const LOCK_UNREFERENCED_SQL: &str = "SELECT b.sha256 FROM blobs b
+pub const LOCK_UNREFERENCED_SQL: &str = "SELECT b.sha256 FROM blobs b
      WHERE b.tenant_id = $1 AND b.last_used_at < $2
        AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
        AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.blob_sha256 = b.sha256)
@@ -31,7 +31,7 @@ const LOCK_UNREFERENCED_SQL: &str = "SELECT b.sha256 FROM blobs b
 
 /// A fresh statement snapshot re-checks the grace and the references on the locked rows, so a
 /// claim or a reference committed between the scan and the lock keeps the blob.
-const DELETE_LOCKED_SQL: &str = "DELETE FROM blobs b
+pub const DELETE_LOCKED_SQL: &str = "DELETE FROM blobs b
      WHERE b.tenant_id = $1 AND b.sha256 = ANY($2) AND b.last_used_at < $3
        AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
        AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.blob_sha256 = b.sha256)
@@ -39,7 +39,7 @@ const DELETE_LOCKED_SQL: &str = "DELETE FROM blobs b
 
 /// Keeps the newest `$3` snapshots of every file; older ones go once created before `$2`.
 /// The change log is the audit trail and is never pruned.
-const PRUNE_SNAPSHOTS_SQL: &str = "DELETE FROM snapshots s
+pub const PRUNE_SNAPSHOTS_SQL: &str = "DELETE FROM snapshots s
      USING (SELECT change_id,
                    row_number() OVER (PARTITION BY node_id ORDER BY change_id DESC) AS newest_first
             FROM snapshots WHERE tenant_id = $1) ranked

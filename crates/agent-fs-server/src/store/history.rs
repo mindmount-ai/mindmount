@@ -250,7 +250,7 @@ pub struct SnapshotRow {
     pub current_acl: Option<Uuid>,
 }
 
-const SNAPSHOT_SQL: &str = "
+pub const SNAPSHOT_SQL: &str = "
 SELECT s.change_id, s.node_id, s.acl_node_id, c.path AS recorded_path, s.content, s.blob_sha256,
        s.content_sha256, s.size_bytes, n.acl_node_id AS current_acl
 FROM snapshots s
@@ -260,7 +260,7 @@ WHERE s.tenant_id = $1 AND s.change_id = $2";
 
 /// `$3` is the caller's readable carriers (`NULL` = admin). Visibility follows the history
 /// rule of `CHANGES_SQL`: the recorded carrier, and the current one while the node exists.
-const VERSIONS_SQL: &str = "
+pub const VERSIONS_SQL: &str = "
 SELECT s.change_id, c.op, c.path AS recorded_path, s.created_at, c.actor, s.size_bytes,
        s.content_sha256
 FROM snapshots s

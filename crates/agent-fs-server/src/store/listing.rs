@@ -132,12 +132,15 @@ fn displaced_folder_candidates(walked: &[ListedChild], after: Option<&str>) -> V
 }
 
 /// One batched probe: which candidate names have at least one readable row below them.
-/// Bounds are passed as arrays, never computed inline (the RLS index rule).
+/// Bounds are passed as arrays, never computed inline (the RLS index rule). The probe is a
+/// `LATERAL … LIMIT 1` rather than `EXISTS`: a generic plan does not know how few candidates
+/// there are, and would turn `EXISTS` into a semi-join over all of the tenant's rows.
 pub const EXISTING_FOLDERS_SQL: &str = "
 SELECT c.name FROM unnest($2::text[], $3::text[], $4::text[]) AS c (name, lo, hi)
-WHERE EXISTS (SELECT 1 FROM nodes n
-              WHERE n.tenant_id = $1 AND n.path > c.lo AND n.path < c.hi
-                AND ($5::uuid[] IS NULL OR n.acl_node_id = ANY($5)))";
+CROSS JOIN LATERAL (SELECT 1 FROM nodes n
+                    WHERE n.tenant_id = $1 AND n.path > c.lo AND n.path < c.hi
+                      AND ($5::uuid[] IS NULL OR n.acl_node_id = ANY($5))
+                    LIMIT 1) found";
 
 async fn existing_folders(
     conn: &mut PgConnection,
@@ -282,6 +285,10 @@ pub async fn visible_children(
     Ok(visible)
 }
 
+pub const READABLE_DESCENDANTS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
+                    AND acl_node_id = ANY($4::uuid[]))";
+
 /// Whether any node below `folder` has a carrier in `readable` (`None`: no ACL filter). An
 /// implicit folder is visible to a caller exactly then.
 pub async fn has_readable_descendant(
@@ -294,14 +301,11 @@ pub async fn has_readable_descendant(
         return has_descendants(conn, tenant, folder).await;
     };
     let (lo, hi) = folder.descendant_bounds();
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
-                        AND acl_node_id = ANY($4::uuid[]))",
-    )
-    .bind(tenant)
-    .bind(lo)
-    .bind(hi)
-    .bind(readable)
-    .fetch_one(&mut *conn)
-    .await?)
+    Ok(sqlx::query_scalar(READABLE_DESCENDANTS_SQL)
+        .bind(tenant)
+        .bind(lo)
+        .bind(hi)
+        .bind(readable)
+        .fetch_one(&mut *conn)
+        .await?)
 }

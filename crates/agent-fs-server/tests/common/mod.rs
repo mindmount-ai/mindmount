@@ -224,6 +224,16 @@ impl TestApp {
         pool.close().await;
     }
 
+    /// Owner SQL without parameters (`ANALYZE`, DDL).
+    pub async fn owner_raw(&self, sql: &'static str) {
+        let pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
     /// Makes `path` an ACL carrier with `entries` and repoints inheriting descendants,
     /// as Plan 2's `PUT /v1/acl` does. Creates a dir anchor if no node exists at `path`.
     pub async fn make_carrier(&self, path: &str, entries: &[(&str, &str, bool, bool)]) {

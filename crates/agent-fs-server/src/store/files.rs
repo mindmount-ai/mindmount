@@ -105,20 +105,22 @@ pub async fn fetch_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppR
     .await?)
 }
 
+pub const HAS_DESCENDANTS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3)";
+pub const READ_CONTENT_SQL: &str = "SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2";
+
 pub async fn has_descendants(
     conn: &mut PgConnection,
     tenant: Uuid,
     path: &FsPath,
 ) -> AppResult<bool> {
     let (lower, upper) = path.descendant_bounds();
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3)",
-    )
-    .bind(tenant)
-    .bind(lower)
-    .bind(upper)
-    .fetch_one(&mut *conn)
-    .await?)
+    Ok(sqlx::query_scalar(HAS_DESCENDANTS_SQL)
+        .bind(tenant)
+        .bind(lower)
+        .bind(upper)
+        .fetch_one(&mut *conn)
+        .await?)
 }
 
 fn file_node(resolved: &Resolved) -> Option<&NodeRow> {
@@ -314,13 +316,11 @@ pub async fn read_inline_content(
     tenant: Uuid,
     node_id: Uuid,
 ) -> AppResult<String> {
-    Ok(
-        sqlx::query_scalar("SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant)
-            .bind(node_id)
-            .fetch_one(&mut *conn)
-            .await?,
-    )
+    Ok(sqlx::query_scalar(READ_CONTENT_SQL)
+        .bind(tenant)
+        .bind(node_id)
+        .fetch_one(&mut *conn)
+        .await?)
 }
 
 pub async fn blob_object_key(
