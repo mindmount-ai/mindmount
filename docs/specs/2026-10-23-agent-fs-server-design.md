@@ -305,7 +305,7 @@ CREATE TABLE changes (
     path           TEXT COLLATE "C" NOT NULL,
     old_path       TEXT COLLATE "C",
     acl_node_id     UUID NOT NULL,     -- carrier of `path` at the time of the change
-    old_acl_node_id UUID,              -- move only: carrier of `old_path` before the move
+    old_acl_node_id UUID,              -- move: carrier of `old_path` before the move; acl: the previous carrier
     content_sha256 BYTEA,
     size_bytes     BIGINT,
     actor          TEXT NOT NULL,
