@@ -3,6 +3,7 @@ pub mod batch;
 pub mod browse;
 pub mod files;
 pub mod headers;
+pub mod history;
 pub mod search;
 pub mod tree_ops;
 
@@ -50,6 +51,7 @@ pub fn routes(limits: &Limits) -> Router<AppState> {
         .route("/v1/glob", post(search::glob_handler))
         .route("/v1/grep", post(search::grep_handler))
         .route("/v1/tree", get(search::tree_handler))
+        .route("/v1/changes", get(history::changes_handler))
         .route(
             "/v1/tenant/settings",
             get(admin::get_settings).put(admin::put_settings),

@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -304,4 +305,31 @@ pub enum GrepLine {
         skipped_blob_files: u64,
         files_scanned: u64,
     },
+}
+
+/// One audit row of `GET /v1/changes`, at the physical path where the data lived. A side
+/// the caller may not see (unreadable, or outside the token's `paths`) is `null`, with
+/// `redacted` set.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeEntry {
+    pub id: i64,
+    pub operation_id: Uuid,
+    pub node_id: Uuid,
+    pub op: String,
+    pub path: Option<FsPath>,
+    pub old_path: Option<FsPath>,
+    pub redacted: bool,
+    pub content_sha256: Option<String>,
+    pub size_bytes: Option<i64>,
+    pub actor: String,
+    pub context: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub has_snapshot: bool,
+}
+
+/// Newest first. `next_cursor` is passed back as `cursor` for the next page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangesResponse {
+    pub changes: Vec<ChangeEntry>,
+    pub next_cursor: Option<i64>,
 }

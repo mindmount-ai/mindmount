@@ -7,6 +7,7 @@ pub mod blob_rows;
 pub mod edit;
 pub mod files;
 pub mod folders;
+pub mod history;
 pub mod links;
 pub mod listing;
 pub mod locks;
