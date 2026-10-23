@@ -66,6 +66,21 @@ pub fn json_header(
     Ok(Some(value))
 }
 
+/// A file's metadata is a JSON object; arrays and scalars are rejected.
+pub fn json_object_header(
+    headers: &HeaderMap,
+    name: &str,
+    max_bytes: usize,
+) -> AppResult<Option<serde_json::Value>> {
+    let value = json_header(headers, name, max_bytes)?;
+    if value.as_ref().is_some_and(|value| !value.is_object()) {
+        return Err(AppError::invalid_request(format!(
+            "{name} must be a JSON object"
+        )));
+    }
+    Ok(value)
+}
+
 /// RFC 9530 `Content-Digest: sha-256=:<base64>:`; other algorithms are ignored.
 pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<[u8; 32]>> {
     let Some(raw) = text_header(headers, CONTENT_DIGEST_HEADER)? else {

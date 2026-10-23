@@ -167,6 +167,48 @@ async fn warn_if_isolation_is_bypassed(db: &Db) {
     );
 }
 
+/// Ctrl-C, or SIGTERM from a process manager such as Kubernetes.
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
+            Err(error) => tracing::warn!(%error, "could not listen for SIGTERM"),
+        }
+    }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_starts_a_graceful_shutdown() {
+        let mut shutdown = Box::pin(shutdown_signal());
+        assert!(
+            futures::poll!(&mut shutdown).is_pending(),
+            "the first poll registers the signal handlers"
+        );
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(SHUTDOWN_WAIT, shutdown)
+            .await
+            .expect("SIGTERM ends the wait for shutdown");
+    }
 }

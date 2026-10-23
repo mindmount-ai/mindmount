@@ -286,6 +286,31 @@ async fn metadata_context_and_external_key_are_stored() {
     );
 }
 
+#[tokio::test]
+async fn metadata_must_be_a_json_object() {
+    let app = TestApp::spawn().await;
+    for not_an_object in ["[1,2]", "\"text\"", "42", "null"] {
+        let response = app
+            .root()
+            .request(Method::PUT, &Actor::file_url("/m.md"))
+            .header("x-agent-fs-metadata", STANDARD.encode(not_an_object))
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{not_an_object}");
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["code"],
+            "invalid_request",
+            "{not_an_object}"
+        );
+    }
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM nodes WHERE path = '/m.md'").await,
+        0
+    );
+}
+
 /// The pre-insert lookup cannot see an uncommitted claim on the key, so the unique index
 /// decides. The test holds such a claim open until the write is blocked on it.
 #[tokio::test]

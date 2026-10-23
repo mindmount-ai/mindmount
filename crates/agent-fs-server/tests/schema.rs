@@ -3,6 +3,9 @@ mod common;
 use agent_fs_server::db::Db;
 use uuid::Uuid;
 
+/// SQLSTATE of a row-level security policy violation.
+const INSUFFICIENT_PRIVILEGE: &str = "42501";
+
 async fn insert_root(db: &Db, tenant: Uuid) -> Uuid {
     let id = Uuid::new_v4();
     let mut tx = db.tenant_tx(tenant).await.unwrap();
@@ -51,9 +54,14 @@ async fn rows_for_another_tenant_are_rejected() {
     .bind(id)
     .execute(&mut *tx)
     .await;
-    assert!(
-        result.is_err(),
-        "WITH CHECK must reject another tenant's row"
+    let error = result.expect_err("WITH CHECK must reject another tenant's row");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|db| db.code())
+            .as_deref(),
+        Some(INSUFFICIENT_PRIVILEGE),
+        "the row-level security policy rejects it, not some other error: {error}"
     );
 }
 

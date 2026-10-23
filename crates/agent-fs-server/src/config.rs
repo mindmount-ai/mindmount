@@ -110,6 +110,30 @@ impl Default for Limits {
     }
 }
 
+impl Limits {
+    /// Zero would hang uploads (no part size, no upload slots) or make every request fail.
+    pub fn validate(&self) -> Result<(), String> {
+        let must_be_positive = [
+            ("max_file_bytes", self.max_file_bytes),
+            ("upload_part_bytes", self.upload_part_bytes as u64),
+            ("upload_parts_in_flight", self.upload_parts_in_flight as u64),
+            (
+                "large_upload_concurrency",
+                self.large_upload_concurrency as u64,
+            ),
+            ("list_max", self.list_max as u64),
+            ("write_batch_max_items", self.write_batch_max_items as u64),
+            ("write_batch_max_bytes", self.write_batch_max_bytes as u64),
+            ("read_batch_max_bytes", self.read_batch_max_bytes as u64),
+            ("presign_ttl_secs", self.presign_ttl_secs),
+        ];
+        match must_be_positive.iter().find(|(_, value)| *value == 0) {
+            Some((name, _)) => Err(format!("limits.{name} must be at least 1")),
+            None => Ok(()),
+        }
+    }
+}
+
 fn default_listen_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 7070))
 }
@@ -131,14 +155,16 @@ impl Config {
         if let Some(file) = file {
             figment = figment.merge(Toml::file(file));
         }
-        figment
+        let config: Self = figment
             .merge(Env::prefixed(ENV_PREFIX).split("__").ignore(&["auth_mode"]))
             .merge(
                 Env::raw()
                     .only(&[AUTH_MODE_ENV])
                     .map(|_| "auth.mode".into()),
             )
-            .extract()
+            .extract()?;
+        config.limits.validate()?;
+        Ok(config)
     }
 }
 
@@ -185,6 +211,32 @@ mod tests {
             assert_eq!(config.limits.list_max, 50);
             Ok(())
         });
+    }
+
+    #[test]
+    fn limits_that_must_be_positive_are_validated() {
+        let positive = [
+            "max_file_bytes",
+            "upload_part_bytes",
+            "upload_parts_in_flight",
+            "large_upload_concurrency",
+            "list_max",
+            "write_batch_max_items",
+            "write_batch_max_bytes",
+            "read_batch_max_bytes",
+            "presign_ttl_secs",
+        ];
+        for limit in positive {
+            Jail::expect_with(|jail| {
+                jail.create_file("agent-fs.toml", MINIMAL)?;
+                jail.set_env(format!("AGENT_FS_LIMITS__{}", limit.to_uppercase()), "0");
+                let error = Config::load(Some(Path::new("agent-fs.toml")))
+                    .expect_err("a zero limit is rejected");
+                assert!(error.to_string().contains(limit), "{limit}: {error}");
+                Ok(())
+            });
+        }
+        assert!(Limits::default().validate().is_ok());
     }
 
     #[test]

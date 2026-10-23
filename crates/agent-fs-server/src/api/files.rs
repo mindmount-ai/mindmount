@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::headers::{
     CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER, byte_range, content_digest,
-    content_length, json_header, media_type_for, precondition, text_header,
+    content_length, json_header, json_object_header, media_type_for, precondition, text_header,
 };
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -108,7 +108,7 @@ pub async fn put_file(
         )));
     }
     let precondition = precondition(&headers)?;
-    let metadata = json_header(&headers, METADATA_HEADER, limits.metadata_header_max_bytes)?;
+    let metadata = json_object_header(&headers, METADATA_HEADER, limits.metadata_header_max_bytes)?;
     let context = json_header(&headers, CONTEXT_HEADER, limits.context_header_max_bytes)?;
     let external_key = validate_external_key(text_header(&headers, EXTERNAL_KEY_HEADER)?)?;
     let expected_digest = content_digest(&headers)?;

@@ -150,6 +150,9 @@ impl FsPath {
     }
 
     pub fn join(&self, segment: &str) -> Result<Self, PathError> {
+        if segment.is_empty() {
+            return Err(PathError::EmptySegment);
+        }
         if segment.contains('/') {
             return Err(PathError::SlashInSegment);
         }
@@ -290,6 +293,12 @@ mod tests {
         assert_eq!(p("/a").join("b").unwrap(), p("/a/b"));
         assert_eq!(FsPath::root().join("a").unwrap(), p("/a"));
         assert_eq!(FsPath::root().join("a/b"), Err(PathError::SlashInSegment));
+    }
+
+    #[test]
+    fn joining_an_empty_name_is_an_empty_segment_for_every_base() {
+        assert_eq!(FsPath::root().join(""), Err(PathError::EmptySegment));
+        assert_eq!(p("/a").join(""), Err(PathError::EmptySegment));
     }
 
     #[test]

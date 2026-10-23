@@ -220,7 +220,7 @@ async fn load_issuer(
         return Ok(keys);
     }
     if let (true, Some(env_name)) = (allow_hs256, &config.hs256_secret_env) {
-        let secret = std::env::var(env_name).with_context(|| {
+        let secret = read_secret_env(env_name).with_context(|| {
             format!(
                 "issuer {}: reading hs256_secret_env {env_name}",
                 config.issuer
@@ -238,6 +238,16 @@ async fn load_issuer(
         "issuer {} needs public_key_file, jwks_url, or (with allow_hs256) hs256_secret_env",
         config.issuer
     )
+}
+
+/// `VarError::NotUnicode` displays the value, so the error is rebuilt without it.
+fn read_secret_env(name: &str) -> anyhow::Result<String> {
+    std::env::var(name).map_err(|error| match error {
+        std::env::VarError::NotPresent => anyhow::anyhow!("environment variable {name} is not set"),
+        std::env::VarError::NotUnicode(_) => {
+            anyhow::anyhow!("environment variable {name} is not valid UTF-8")
+        }
+    })
 }
 
 fn validate_hs256_secret(secret: &str) -> anyhow::Result<()> {
@@ -436,6 +446,31 @@ mod tests {
                 .authenticate(&bearer(&hs))
                 .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_utf8_hs256_secret_is_rejected_without_echoing_it() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        const ENV_NAME: &str = "AGENT_FS_TEST_NON_UTF8_HS256_SECRET";
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var(ENV_NAME, OsStr::from_bytes(b"do-not-print-me-\xff")) };
+        let config = IssuerConfig {
+            issuer: ISSUER.into(),
+            audience: AUDIENCE.into(),
+            jwks_url: None,
+            public_key_file: None,
+            hs256_secret_env: Some(ENV_NAME.into()),
+        };
+        let error = load_issuer(&reqwest::Client::new(), &config, true)
+            .await
+            .err()
+            .expect("a non-UTF-8 secret is rejected");
+        let message = format!("{error:#} {error:?}");
+        assert!(!message.contains("do-not-print-me"), "{message}");
+        assert!(message.contains("not valid UTF-8"), "{message}");
     }
 
     #[test]
