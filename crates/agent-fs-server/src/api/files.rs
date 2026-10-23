@@ -1,4 +1,3 @@
-use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::etag;
 use axum::Json;
@@ -18,13 +17,13 @@ use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore, ByteRange};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
-use crate::store::access::{Need, check};
+use crate::store::access::{Need, OUTSIDE_PATHS, check, check_traversed_links, paths_allow};
 use crate::store::audit::RequestContext;
 use crate::store::files::{
     WriteRequest, blob_object_key, commit_write, has_readable_descendant, read_inline_content,
 };
 use crate::store::node::NodeRow;
-use crate::store::resolver::{FollowFinal, resolve};
+use crate::store::resolver::{FollowFinal, Resolved, resolve};
 
 const PRESIGNED_REDIRECT: &str = "presigned";
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
@@ -192,17 +191,26 @@ struct FileRead {
 }
 
 /// A path with no node but nodes below it is a folder to every caller who can see one of
-/// those nodes, and does not exist for everyone else.
+/// those nodes, and does not exist for everyone else. Links and token paths are checked
+/// first so that a hidden link never reveals what lies behind it; errors name the requested
+/// path, never the physical one.
 async fn missing_node_error(
     conn: &mut sqlx::PgConnection,
     tenant: Uuid,
     caller: &Caller,
-    path: &FsPath,
+    resolved: &Resolved,
 ) -> AppResult<AppError> {
-    if has_readable_descendant(conn, tenant, caller, path).await? {
-        return Ok(AppError::is_a_directory(path));
+    if !paths_allow(caller, &[&resolved.requested]) {
+        return Err(AppError::forbidden(OUTSIDE_PATHS));
     }
-    Ok(AppError::not_found(path))
+    check_traversed_links(conn, tenant, caller, resolved).await?;
+    if !paths_allow(caller, &[&resolved.physical]) {
+        return Err(AppError::forbidden(OUTSIDE_PATHS));
+    }
+    if has_readable_descendant(conn, tenant, caller, &resolved.physical).await? {
+        return Ok(AppError::is_a_directory(&resolved.requested));
+    }
+    Ok(AppError::not_found(&resolved.requested))
 }
 
 /// Runs in one read-only snapshot (`tenant_read_tx`), so the version, size and content all
@@ -226,15 +234,10 @@ async fn load_file(
         state.config.limits.max_link_hops,
     )
     .await?;
-    let access = check(&mut tx, tenant, caller, &resolved, Need::Read).await;
     let Some(node) = resolved.node.clone() else {
-        // The nearest carrier may be unreadable while a deeper one is readable.
-        return match access {
-            Err(error) if error.code != ErrorCode::NotFound => Err(error),
-            _ => Err(missing_node_error(&mut tx, tenant, caller, &resolved.physical).await?),
-        };
+        return Err(missing_node_error(&mut tx, tenant, caller, &resolved).await?);
     };
-    access?;
+    check(&mut tx, tenant, caller, &resolved, Need::Read).await?;
     if node.kind != "file" {
         return Err(AppError::is_a_directory(path));
     }

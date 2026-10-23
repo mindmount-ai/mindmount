@@ -179,3 +179,65 @@ async fn reads_through_a_file_link() {
         "target"
     );
 }
+
+/// A folder link `<carrier_path>/l` to `/shared`, inheriting the carrier at `carrier_path`.
+async fn link_to_shared(app: &TestApp, carrier_path: &str) {
+    app.owner_sql(&format!(
+        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
+         SELECT $1, '{carrier_path}/l', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/shared'),
+                true, id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '{carrier_path}'"
+    ))
+    .await;
+}
+
+/// `/shared/sub` is implicit and has a descendant alice can read.
+async fn share_folder_with_alice(app: &TestApp) {
+    app.make_carrier("/shared", &[("user", "alice", true, false)])
+        .await;
+    app.make_carrier("/shared/sub/d", &[("user", "alice", true, false)])
+        .await;
+}
+
+#[tokio::test]
+async fn a_hidden_link_never_reveals_a_folder_behind_it() {
+    let app = TestApp::spawn().await;
+    share_folder_with_alice(&app).await;
+    app.make_carrier("/hid", &[("user", "bob", true, true)])
+        .await;
+    app.make_carrier("/pub", &[("user", "alice", true, false)])
+        .await;
+    link_to_shared(&app, "/hid").await;
+    link_to_shared(&app, "/pub").await;
+
+    let hidden = app.user("alice").get_file("/hid/l/sub").await;
+    assert_eq!(hidden.status(), 404);
+    let body: serde_json::Value = hidden.json().await.unwrap();
+    assert_eq!(body["path"], "/hid/l/sub");
+
+    let visible = app.user("alice").get_file("/pub/l/sub").await;
+    assert_eq!(visible.status(), 409);
+    let body: serde_json::Value = visible.json().await.unwrap();
+    assert_eq!(body["path"], "/pub/l/sub");
+}
+
+#[tokio::test]
+async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    share_folder_with_alice(&app).await;
+    app.make_carrier("/hid", &[("user", "bob", true, true)])
+        .await;
+    app.make_carrier("/pub", &[("user", "alice", true, false)])
+        .await;
+    link_to_shared(&app, "/hid").await;
+    link_to_shared(&app, "/pub").await;
+    let get = |token: String, path: &'static str| {
+        let url = app.url(&Actor::file_url(path));
+        let client = app.client.clone();
+        async move { client.get(url).bearer_auth(token).send().await.unwrap() }
+    };
+
+    let narrow = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/hid"]));
+    assert_eq!(get(narrow, "/hid/l/sub").await.status(), 404);
+    let wide = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/pub", "/shared"]));
+    assert_eq!(get(wide, "/pub/l/sub").await.status(), 409);
+}

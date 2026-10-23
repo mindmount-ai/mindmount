@@ -18,7 +18,7 @@ pub struct Perm {
     pub write: bool,
 }
 
-const OUTSIDE_PATHS: &str = "path is outside the token's allowed paths";
+pub const OUTSIDE_PATHS: &str = "path is outside the token's allowed paths";
 
 /// Entries that apply to the caller: their user, any of their groups, or the whole tenant.
 fn principal_match(user_param: usize, groups_param: usize) -> String {
