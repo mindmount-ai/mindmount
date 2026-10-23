@@ -5,6 +5,7 @@ pub mod files;
 pub mod headers;
 pub mod tree_ops;
 
+use agent_fs_proto::path::MAX_PATH_BYTES;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, patch, post, put};
@@ -12,8 +13,8 @@ use axum::routing::{get, patch, post, put};
 use crate::app::AppState;
 use crate::config::Limits;
 
-/// Room for an edit's JSON framing and escaping beyond its `old` and `new` texts.
-const EDIT_BODY_OVERHEAD_BYTES: usize = 64 * 1024;
+/// Room for JSON framing and escaping beyond the texts and paths a request carries.
+const JSON_BODY_OVERHEAD_BYTES: usize = 64 * 1024;
 
 /// An edit carries `old` and `new`, each up to the editable size, so that an oversize edit
 /// is answered by the edit itself rather than by the body limit.
@@ -21,7 +22,17 @@ fn edit_body_limit(limits: &Limits) -> usize {
     usize::try_from(limits.edit_blob_max_bytes)
         .unwrap_or(usize::MAX)
         .saturating_mul(2)
-        .saturating_add(EDIT_BODY_OVERHEAD_BYTES)
+        .saturating_add(JSON_BODY_OVERHEAD_BYTES)
+}
+
+/// Room for a full `read-batch` or `lookup` request (`batch_max_paths` paths of the longest
+/// size, which also covers ids and external keys), so that every request within the item
+/// limit reaches the endpoint.
+fn read_batch_body_limit(limits: &Limits) -> usize {
+    limits
+        .batch_max_paths
+        .saturating_mul(MAX_PATH_BYTES)
+        .saturating_add(JSON_BODY_OVERHEAD_BYTES)
 }
 
 pub fn routes(limits: &Limits) -> Router<AppState> {
@@ -65,5 +76,14 @@ pub fn routes(limits: &Limits) -> Router<AppState> {
             "/v1/write-batch",
             post(batch::write_batch_handler)
                 .layer(DefaultBodyLimit::max(limits.write_batch_max_bytes)),
+        )
+        .route(
+            "/v1/read-batch",
+            post(batch::read_batch_handler)
+                .layer(DefaultBodyLimit::max(read_batch_body_limit(limits))),
+        )
+        .route(
+            "/v1/lookup",
+            post(batch::lookup_handler).layer(DefaultBodyLimit::max(read_batch_body_limit(limits))),
         )
 }

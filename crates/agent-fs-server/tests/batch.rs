@@ -1,8 +1,10 @@
 mod common;
 
 use agent_fs_proto::api::{
-    CreateLinkRequest, PutAnchorRequest, WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
+    CreateLinkRequest, LookupRequest, LookupResponse, PutAnchorRequest, ReadBatchLine,
+    ReadBatchRequest, WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use common::{Actor, JwtIssuer, TestApp, add_anchor, count};
@@ -517,4 +519,505 @@ async fn an_edit_body_above_the_default_json_limit_reaches_the_app() {
         .unwrap();
     let (status, code, _) = error_of(response).await;
     assert_eq!((status, code.as_str()), (400, "invalid_request"));
+}
+
+fn paths_request(paths: &[&str]) -> ReadBatchRequest {
+    ReadBatchRequest {
+        paths: Some(paths.iter().map(|p| FsPath::parse(p).unwrap()).collect()),
+        prefix: None,
+        max_bytes: None,
+    }
+}
+
+fn prefix_request(prefix: &str, max_bytes: Option<usize>) -> ReadBatchRequest {
+    ReadBatchRequest {
+        paths: None,
+        prefix: Some(FsPath::parse(prefix).unwrap()),
+        max_bytes,
+    }
+}
+
+async fn read_batch_lines(response: reqwest::Response) -> Vec<ReadBatchLine> {
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["content-type"], "application/x-ndjson");
+    response
+        .text()
+        .await
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+async fn read_batch(actor: Actor<'_>, request: &ReadBatchRequest) -> Vec<ReadBatchLine> {
+    let response = actor
+        .request(Method::POST, "/v1/read-batch")
+        .json(request)
+        .send()
+        .await
+        .unwrap();
+    read_batch_lines(response).await
+}
+
+/// Each item's error code, `None` for an item that was read.
+fn item_errors(lines: &[ReadBatchLine]) -> Vec<Option<ErrorCode>> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            ReadBatchLine::Item(item) => Some(item.error),
+            ReadBatchLine::Summary(_) => None,
+        })
+        .collect()
+}
+
+fn shown_paths(lines: &[ReadBatchLine]) -> Vec<&str> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            ReadBatchLine::Item(item) => Some(item.path.as_str()),
+            ReadBatchLine::Summary(_) => None,
+        })
+        .collect()
+}
+
+fn is_complete(lines: &[ReadBatchLine]) -> bool {
+    match lines.last() {
+        Some(ReadBatchLine::Summary(summary)) => summary.complete,
+        _ => panic!("the last line is the summary"),
+    }
+}
+
+#[tokio::test]
+async fn read_batch_by_paths_reports_per_item_errors() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/a.md", "alpha").await;
+    app.root().put_text("/d/x.md", "x").await;
+    app.root()
+        .request(Method::PUT, &Actor::file_url("/b.bin"))
+        .body(vec![0xff_u8; 10])
+        .send()
+        .await
+        .unwrap();
+    let request = paths_request(&["/a.md", "/missing.md", "/b.bin", "/d"]);
+    let lines = read_batch(app.root(), &request).await;
+    let ReadBatchLine::Item(a) = &lines[0] else {
+        panic!()
+    };
+    assert_eq!(a.content.as_deref(), Some("alpha"));
+    assert_eq!(a.meta.as_ref().unwrap().version, Some(1));
+    let ReadBatchLine::Item(missing) = &lines[1] else {
+        panic!()
+    };
+    assert_eq!(missing.error, Some(ErrorCode::NotFound));
+    assert_eq!(missing.path.as_str(), "/missing.md");
+    let ReadBatchLine::Item(blob) = &lines[2] else {
+        panic!()
+    };
+    assert!(blob.meta.is_some() && blob.content.is_none());
+    let ReadBatchLine::Item(folder) = &lines[3] else {
+        panic!()
+    };
+    assert_eq!(
+        folder.error,
+        Some(ErrorCode::IsADirectory),
+        "implicit folder"
+    );
+    assert_eq!(lines.len(), 5);
+    assert!(is_complete(&lines));
+}
+
+#[tokio::test]
+async fn read_batch_by_prefix_hides_unreadable_files_and_respects_the_budget() {
+    let app = TestApp::spawn().await;
+    for i in 0..5 {
+        app.root()
+            .put_text(&format!("/kb/f{i}.md"), "0123456789")
+            .await;
+    }
+    app.root().put_text("/kb/secret/s.md", "hidden").await;
+    app.make_carrier("/kb/secret", &[("user", "bob", true, true)])
+        .await;
+
+    let lines = read_batch(app.user("alice"), &prefix_request("/kb", None)).await;
+    assert_eq!(
+        shown_paths(&lines),
+        [
+            "/kb/f0.md",
+            "/kb/f1.md",
+            "/kb/f2.md",
+            "/kb/f3.md",
+            "/kb/f4.md"
+        ]
+    );
+    assert!(is_complete(&lines));
+
+    // Each entry costs 256 (overhead) + 9 (path "/kb/fN.md") + 10 (content) = 275 bytes.
+    let lines = read_batch(app.user("alice"), &prefix_request("/kb", Some(600))).await;
+    assert_eq!(lines.len(), 3, "2 entries fit in 600 bytes + summary");
+    assert!(!is_complete(&lines));
+}
+
+#[tokio::test]
+async fn empty_files_still_consume_the_budget_and_the_entry_cap() {
+    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 10).await;
+    let items: Vec<_> = (0..20)
+        .map(|i| item(&format!("/empty/e{i:02}.md"), ""))
+        .collect();
+    assert_eq!(batch(&app, items).await.status(), 200);
+
+    let lines = read_batch(app.root(), &prefix_request("/empty", None)).await;
+    assert_eq!(lines.len(), 11, "10 entries (the cap) + summary");
+    assert!(!is_complete(&lines));
+
+    let lines = read_batch(app.root(), &prefix_request("/empty", Some(1_000))).await;
+    assert_eq!(
+        lines.len(),
+        4,
+        "3 entries of 269 bytes (256 + 13-byte path) fit in 1,000 + summary"
+    );
+    assert!(!is_complete(&lines));
+}
+
+#[tokio::test]
+async fn read_batch_rejects_ambiguous_and_oversized_requests() {
+    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 2).await;
+    let both = ReadBatchRequest {
+        paths: Some(vec![FsPath::parse("/a").unwrap()]),
+        prefix: Some(FsPath::parse("/a").unwrap()),
+        max_bytes: None,
+    };
+    let neither = ReadBatchRequest {
+        paths: None,
+        prefix: None,
+        max_bytes: None,
+    };
+    for (request, expected) in [
+        (both, 400),
+        (neither, 400),
+        (paths_request(&["/a", "/b", "/c"]), 413),
+    ] {
+        let response = app
+            .root()
+            .request(Method::POST, "/v1/read-batch")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn prefix_through_an_unreadable_link_is_not_found() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/shared/doc.md", "x").await;
+    app.root().put_text("/private/own.md", "x").await;
+    add_anchor(&app, "/shared").await;
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+    app.add_link("/private/alias", "/shared", false).await;
+
+    let request = prefix_request("/private/alias", None);
+    let response = app
+        .user("alice")
+        .request(Method::POST, "/v1/read-batch")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        404,
+        "alice can read /shared but not the link that leads there"
+    );
+    let lines = read_batch(app.user("bob"), &request).await;
+    assert_eq!(shown_paths(&lines), ["/private/alias/doc.md"]);
+}
+
+#[tokio::test]
+async fn prefix_mode_does_not_descend_into_links() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/kb/own.md", "x").await;
+    app.root().put_text("/other/far.md", "x").await;
+    add_anchor(&app, "/other").await;
+    app.add_link("/kb/alias", "/other", true).await;
+    let lines = read_batch(app.root(), &prefix_request("/kb", None)).await;
+    assert_eq!(shown_paths(&lines), ["/kb/own.md"]);
+}
+
+#[tokio::test]
+async fn a_hidden_link_is_not_found_in_paths_mode() {
+    let app = TestApp::spawn().await;
+    add_anchor(&app, "/shared").await;
+    app.root().put_text("/shared/f.md", "secret target").await;
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+    app.add_link("/private/alias", "/shared", true).await;
+    app.add_link("/private/file-alias.md", "/shared/f.md", false)
+        .await;
+    let request = paths_request(&[
+        "/private/alias/f.md",
+        "/private/file-alias.md",
+        "/private/alias/f.md/x",
+    ]);
+    let alice = read_batch(app.user("alice"), &request).await;
+    assert_eq!(item_errors(&alice), [Some(ErrorCode::NotFound); 3]);
+    let bob = read_batch(app.user("bob"), &request).await;
+    assert_eq!(
+        item_errors(&bob),
+        [None, None, Some(ErrorCode::NotADirectory)]
+    );
+    assert_eq!(shown_paths(&bob)[1], "/private/file-alias.md");
+}
+
+#[tokio::test]
+async fn item_errors_do_not_reveal_unreadable_files() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/private/secret.md", "x").await;
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+
+    let request = paths_request(&["/private/secret.md/x"]);
+    assert_eq!(
+        item_errors(&read_batch(app.user("alice"), &request).await),
+        [Some(ErrorCode::NotFound)]
+    );
+    assert_eq!(
+        item_errors(&read_batch(app.user("bob"), &request).await),
+        [Some(ErrorCode::NotADirectory)]
+    );
+}
+
+#[tokio::test]
+async fn folders_with_only_unreadable_content_are_not_found() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/private/s.md", "x").await;
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+    app.root().put_text("/implicit/s.md", "x").await;
+    app.make_carrier("/implicit/s.md", &[("user", "bob", true, true)])
+        .await;
+
+    let request = paths_request(&["/private", "/implicit"]);
+    assert_eq!(
+        item_errors(&read_batch(app.user("alice"), &request).await),
+        [Some(ErrorCode::NotFound); 2]
+    );
+    assert_eq!(
+        item_errors(&read_batch(app.user("bob"), &request).await),
+        [Some(ErrorCode::IsADirectory); 2]
+    );
+}
+
+#[tokio::test]
+async fn read_batch_keeps_the_tokens_paths_restriction() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
+    let scoped = issuer.token(&app.tenant, "scoped", "fs:read", Some(&["/a", "/private"]));
+    for file in ["/a/f.md", "/b.md", "/outside/t.md", "/private/own.md"] {
+        let written = app
+            .client
+            .put(app.url(&Actor::file_url(file)))
+            .bearer_auth(&unrestricted)
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert!(written.status().is_success(), "{file}");
+    }
+    add_anchor(&app, "/outside").await;
+    app.add_link("/a/out", "/outside", true).await;
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+    app.add_link("/private/hidden", "/outside", true).await;
+
+    let post = |request: ReadBatchRequest| {
+        app.client
+            .post(app.url("/v1/read-batch"))
+            .bearer_auth(&scoped)
+            .json(&request)
+            .send()
+    };
+    let lines = read_batch_lines(
+        post(paths_request(&[
+            "/a/f.md",
+            "/b.md",
+            "/b.md/x",
+            "/a/out/t.md",
+            "/private/hidden/t.md",
+        ]))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        item_errors(&lines),
+        [
+            None,
+            Some(ErrorCode::Forbidden),
+            Some(ErrorCode::Forbidden),
+            Some(ErrorCode::Forbidden),
+            Some(ErrorCode::NotFound),
+        ],
+        "a hidden link to a target outside the paths is not_found, not forbidden"
+    );
+
+    for (prefix, expected) in [("/b.md", 403), ("/a/out", 403), ("/private/hidden", 404)] {
+        let response = post(prefix_request(prefix, None)).await.unwrap();
+        assert_eq!(response.status(), expected, "{prefix}");
+    }
+    let lines = read_batch_lines(post(prefix_request("/a", None)).await.unwrap()).await;
+    assert_eq!(shown_paths(&lines), ["/a/f.md"]);
+}
+
+#[tokio::test]
+async fn a_read_batch_body_above_the_default_json_limit_reaches_the_app() {
+    let app = TestApp::spawn().await;
+    let folder = format!("/{}", "n".repeat(250)).repeat(11);
+    let paths: Vec<String> = (0..1_000).map(|i| format!("{folder}/{i}.md")).collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let lines = read_batch(app.root(), &paths_request(&paths)).await;
+    assert_eq!(item_errors(&lines), vec![Some(ErrorCode::NotFound); 1_000]);
+}
+
+async fn lookup(actor: Actor<'_>, request: &LookupRequest) -> Vec<String> {
+    let response = actor
+        .request(Method::POST, "/v1/lookup")
+        .json(request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let found: LookupResponse = response.json().await.unwrap();
+    found
+        .entries
+        .into_iter()
+        .map(|entry| entry.path.as_str().to_owned())
+        .collect()
+}
+
+fn by_ids(ids: Vec<uuid::Uuid>) -> LookupRequest {
+    LookupRequest {
+        node_ids: Some(ids),
+        external_keys: None,
+    }
+}
+
+#[tokio::test]
+async fn lookup_by_id_and_external_key_filters_unreadable() {
+    let app = TestApp::spawn().await;
+    let mut keyed = item("/kb/k.md", "x");
+    keyed.external_key = Some("src:9".into());
+    let written: WriteBatchResponse = batch(&app, vec![keyed, item("/private/p.md", "y")])
+        .await
+        .json()
+        .await
+        .unwrap();
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+
+    let request = LookupRequest {
+        node_ids: Some(
+            written
+                .items
+                .iter()
+                .map(|entry| entry.node_id.unwrap())
+                .collect(),
+        ),
+        external_keys: Some(vec!["src:9".into()]),
+    };
+    assert_eq!(lookup(app.user("alice"), &request).await, ["/kb/k.md"]);
+    assert_eq!(
+        lookup(app.user("bob"), &request).await,
+        ["/kb/k.md", "/private/p.md"]
+    );
+}
+
+#[tokio::test]
+async fn lookup_hides_links_that_are_or_lead_somewhere_hidden() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/shared/f.md", "x").await;
+    app.root().put_text("/vault/v.md", "x").await;
+    add_anchor(&app, "/shared").await;
+    app.make_carrier("/vault", &[("user", "bob", true, true)])
+        .await;
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+    app.add_link("/private/alias", "/shared", true).await;
+    app.add_link("/open-to-vault", "/vault", true).await;
+    app.add_link("/open-to-shared", "/shared", true).await;
+    let mut ids = Vec::new();
+    for link in ["/private/alias", "/open-to-vault", "/open-to-shared"] {
+        ids.push(stat(&app, link).await.node_id.unwrap());
+    }
+    assert_eq!(
+        lookup(app.user("alice"), &by_ids(ids.clone())).await,
+        ["/open-to-shared"]
+    );
+    assert_eq!(lookup(app.user("bob"), &by_ids(ids)).await.len(), 3);
+}
+
+#[tokio::test]
+async fn lookup_keeps_the_tokens_paths_restriction() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
+    let scoped = issuer.token(&app.tenant, "scoped", "fs:read", Some(&["/a"]));
+    for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
+        let written = app
+            .client
+            .put(app.url(&Actor::file_url(file)))
+            .bearer_auth(&unrestricted)
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert!(written.status().is_success(), "{file}");
+    }
+    add_anchor(&app, "/outside").await;
+    app.add_link("/a/out", "/outside", true).await;
+    let mut ids = Vec::new();
+    for path in ["/a/f.md", "/b.md", "/a/out"] {
+        let entry: EntryMeta = app
+            .client
+            .get(app.url("/v1/stat"))
+            .query(&[("path", path)])
+            .bearer_auth(&unrestricted)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        ids.push(entry.node_id.unwrap());
+    }
+    let found: LookupResponse = app
+        .client
+        .post(app.url("/v1/lookup"))
+        .bearer_auth(&scoped)
+        .json(&by_ids(ids))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paths: Vec<&str> = found.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["/a/f.md"]);
+}
+
+#[tokio::test]
+async fn lookup_rejects_too_many_ids_and_keys() {
+    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 2).await;
+    let request = LookupRequest {
+        node_ids: Some(vec![uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]),
+        external_keys: Some(vec!["k".into()]),
+    };
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/lookup")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 413);
 }

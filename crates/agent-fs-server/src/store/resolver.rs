@@ -226,6 +226,22 @@ pub async fn resolve_batch(
     paths: &[FsPath],
     max_hops: u8,
 ) -> AppResult<Vec<Resolved>> {
+    resolve_each(conn, tenant, paths, max_hops)
+        .await?
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| item.map_err(|error| error.with_item_index(index)))
+        .collect()
+}
+
+/// `resolve_batch` with every item's outcome kept, for batches that report errors per item.
+/// The outer error is a failure of the batch itself (a database error), never of one item.
+pub async fn resolve_each(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    paths: &[FsPath],
+    max_hops: u8,
+) -> AppResult<Vec<AppResult<Resolved>>> {
     let chains: BTreeSet<String> = paths
         .iter()
         .flat_map(FsPath::ancestors_and_self)
@@ -235,25 +251,26 @@ pub async fn resolve_batch(
     let rows = rows_at(conn, tenant, &chains).await?;
 
     let mut resolved = Vec::with_capacity(paths.len());
-    for (index, path) in paths.iter().enumerate() {
-        let at_item = |error: AppError| error.with_item_index(index);
-        let item = match evaluate_chain(path, path, &[], &rows, FollowFinal::Yes)
-            .map_err(at_item)?
-        {
-            ChainOutcome::Done {
+    for path in paths {
+        let item = match evaluate_chain(path, path, &[], &rows, FollowFinal::Yes) {
+            Ok(ChainOutcome::Done {
                 carrier_id,
                 snapshots,
-            } => Resolved {
+            }) => Ok(Resolved {
                 requested: path.clone(),
                 physical: path.clone(),
                 node: rows.get(path.as_str()).cloned(),
                 carrier_id,
                 snapshots,
                 traversed_links: Vec::new(),
-            },
-            ChainOutcome::Follow { .. } => resolve(conn, tenant, path, FollowFinal::Yes, max_hops)
-                .await
-                .map_err(at_item)?,
+            }),
+            Ok(ChainOutcome::Follow { .. }) => {
+                match resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await {
+                    Err(error) if error.status().is_server_error() => return Err(error),
+                    outcome => outcome,
+                }
+            }
+            Err(error) => Err(error),
         };
         resolved.push(item);
     }

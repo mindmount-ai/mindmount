@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::error::ErrorCode;
 use crate::path::FsPath;
 use crate::types::EntryMeta;
 
@@ -154,4 +155,48 @@ pub struct WriteBatchRequest {
 pub struct WriteBatchResponse {
     /// One entry per item, in request order, shown at the requested path.
     pub items: Vec<EntryMeta>,
+}
+
+/// Exactly one of `paths` and `prefix`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadBatchRequest {
+    pub paths: Option<Vec<FsPath>>,
+    pub prefix: Option<FsPath>,
+    /// Response budget; defaults to, and is capped by, the server's `read_batch_max_bytes`.
+    pub max_bytes: Option<usize>,
+}
+
+/// One file's `meta` and, for inline text, its `content`; or the `error` for that path alone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadBatchItem {
+    pub path: FsPath,
+    pub meta: Option<EntryMeta>,
+    pub content: Option<String>,
+    pub error: Option<ErrorCode>,
+}
+
+/// The last line: `complete` is false when the byte budget or the entry cap cut the output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadBatchSummary {
+    pub complete: bool,
+}
+
+/// One NDJSON line of a `read-batch` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ReadBatchLine {
+    Item(Box<ReadBatchItem>),
+    Summary(ReadBatchSummary),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookupRequest {
+    pub node_ids: Option<Vec<Uuid>>,
+    pub external_keys: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookupResponse {
+    /// Entries at their physical paths.
+    pub entries: Vec<EntryMeta>,
 }

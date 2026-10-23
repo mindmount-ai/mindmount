@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use agent_fs_proto::api::WriteBatchItem;
+use agent_fs_proto::api::{
+    LookupRequest, ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary, WriteBatchItem,
+};
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use sha2::{Digest, Sha256};
@@ -8,9 +11,10 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use super::access::{
-    Need, PermCache, check_cached, check_carrier_cached, check_route_cached, folder_visibility,
-    readable_carrier_ids,
+    Need, Perm, PermCache, check_cached, check_carrier_cached, check_requested_path, check_route,
+    check_route_cached, folder_visibility, obstruction_answer, paths_allow, readable_carrier_ids,
 };
+use super::acl::stored_path;
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
 };
@@ -20,7 +24,7 @@ use super::files::{
 };
 use super::locks::lock_paths;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
-use super::resolver::{Resolved, resolve_batch};
+use super::resolver::{FollowFinal, Resolved, resolve, resolve_batch, resolve_each};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::Limits;
@@ -613,4 +617,423 @@ async fn record_batch(
         .map_err(at(p.index))?;
     }
     Ok(())
+}
+
+/// Per-entry cost on top of the path and content bytes: the `meta` object and JSON framing.
+const ENTRY_OVERHEAD_BYTES: usize = 256;
+/// Files fetched per query while walking a prefix.
+const PREFIX_PAGE: i64 = 200;
+
+struct Budget {
+    remaining_bytes: usize,
+    remaining_entries: usize,
+    complete: bool,
+}
+
+impl Budget {
+    fn new(limits: &Limits, max_bytes: Option<usize>) -> Self {
+        Self {
+            remaining_bytes: max_bytes
+                .unwrap_or(limits.read_batch_max_bytes)
+                .min(limits.read_batch_max_bytes),
+            remaining_entries: limits.batch_max_paths,
+            complete: true,
+        }
+    }
+
+    /// False once the next entry no longer fits, by bytes or by count; the batch then stops
+    /// and reports incomplete. Empty and blob files still cost their path and the overhead,
+    /// so a prefix over many of them cannot grow the response without bound.
+    fn take(&mut self, path: &FsPath, content_bytes: usize) -> bool {
+        let cost = ENTRY_OVERHEAD_BYTES + path.as_str().len() + content_bytes;
+        if cost > self.remaining_bytes || self.remaining_entries == 0 {
+            self.complete = false;
+            return false;
+        }
+        self.remaining_bytes -= cost;
+        self.remaining_entries -= 1;
+        true
+    }
+}
+
+/// Reads many files from one snapshot, by `paths` (each item answers for itself) or under a
+/// `prefix`, followed by a summary line. The caller must hold `fs:read`.
+pub async fn read_batch(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &ReadBatchRequest,
+) -> AppResult<Vec<ReadBatchLine>> {
+    let limits = &state.config.limits;
+    let mut budget = Budget::new(limits, request.max_bytes);
+    let mut lines = match (&request.paths, &request.prefix) {
+        (Some(paths), None) => {
+            if paths.len() > limits.batch_max_paths {
+                return Err(AppError::too_large(format!(
+                    "at most {} paths per read-batch",
+                    limits.batch_max_paths
+                )));
+            }
+            read_paths(state, tenant, caller, paths, &mut budget).await?
+        }
+        (None, Some(prefix)) => read_prefix(state, tenant, caller, prefix, &mut budget).await?,
+        _ => {
+            return Err(AppError::invalid_request(
+                "set exactly one of paths or prefix",
+            ));
+        }
+    };
+    lines.push(ReadBatchLine::Summary(ReadBatchSummary {
+        complete: budget.complete,
+    }));
+    Ok(lines)
+}
+
+fn failed_item(path: &FsPath, code: ErrorCode) -> ReadBatchLine {
+    ReadBatchLine::Item(Box::new(ReadBatchItem {
+        path: path.clone(),
+        meta: None,
+        content: None,
+        error: Some(code),
+    }))
+}
+
+/// The code an item reports for `error`. Item errors travel inside a 200 body, out of the
+/// concealment middleware's reach, so an obstruction is decided here by the same rule. A
+/// server error fails the whole batch.
+async fn item_error_code(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    error: AppError,
+) -> AppResult<ErrorCode> {
+    if error.status().is_server_error() {
+        return Err(error);
+    }
+    let Some(obstruction) = &error.obstruction else {
+        return Ok(error.code);
+    };
+    Ok(obstruction_answer(conn, tenant, caller, obstruction)
+        .await?
+        .map_or(error.code, |answer| answer.code))
+}
+
+/// `check_existing_file` for reads, with carrier permissions cached across the batch: a
+/// file the caller can read, else `is_a_directory` for a folder they can see, else
+/// `not_found`.
+async fn readable_file(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    readable: Option<&[Uuid]>,
+    cache: &mut PermCache,
+) -> AppResult<(NodeRow, Perm)> {
+    match &resolved.node {
+        Some(node) if node.kind == "file" => {
+            let perm = check_cached(conn, tenant, caller, resolved, Need::Read, cache).await?;
+            Ok((node.clone(), perm))
+        }
+        _ => Err(
+            match folder_visibility(conn, tenant, caller, resolved, readable).await? {
+                Some(_) => AppError::is_a_directory(&resolved.requested),
+                None => AppError::not_found(&resolved.requested),
+            },
+        ),
+    }
+}
+
+/// One requested path's outcome once the token's paths cover it: a resolution error, or
+/// the route and the file itself, each answered as the single-file read would.
+async fn read_item(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: AppResult<Resolved>,
+    readable: Option<&[Uuid]>,
+    cache: &mut PermCache,
+) -> AppResult<Result<(NodeRow, Perm), ErrorCode>> {
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => return Ok(Err(item_error_code(conn, tenant, caller, error).await?)),
+    };
+    match readable_file(conn, tenant, caller, &resolved, readable, cache).await {
+        Ok(file) => Ok(Ok(file)),
+        Err(error) => Ok(Err(item_error_code(conn, tenant, caller, error).await?)),
+    }
+}
+
+/// Byte lengths of the inline contents among `ids`; blob files have none.
+async fn inline_lengths(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, usize>> {
+    let rows: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT id, octet_length(content) FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
+    )
+    .bind(tenant)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, length)| (id, usize::try_from(length).unwrap_or(0)))
+        .collect())
+}
+
+/// The inline contents among `ids`, fetched only for entries that fit the budget.
+async fn inline_contents(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, String>> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, content FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
+    )
+    .bind(tenant)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Lines that fit the budget, with the inline contents filled in by one query for all of
+/// them, so content is never fetched for an entry the budget leaves out.
+#[derive(Default)]
+struct Accepted {
+    lines: Vec<ReadBatchLine>,
+    /// Line index and node id of each entry whose inline content is still to be filled.
+    pending: Vec<(usize, Uuid)>,
+}
+
+impl Accepted {
+    fn push_entry(&mut self, shown: FsPath, node: &NodeRow, can_write: bool) {
+        if node.blob_sha256.is_none() {
+            self.pending.push((self.lines.len(), node.id));
+        }
+        self.lines.push(ReadBatchLine::Item(Box::new(ReadBatchItem {
+            meta: Some(node.to_entry(&shown, can_write)),
+            path: shown,
+            content: None,
+            error: None,
+        })));
+    }
+
+    async fn into_lines(
+        mut self,
+        conn: &mut PgConnection,
+        tenant: Uuid,
+    ) -> AppResult<Vec<ReadBatchLine>> {
+        let ids: Vec<Uuid> = self.pending.iter().map(|(_, id)| *id).collect();
+        let contents = inline_contents(conn, tenant, &ids).await?;
+        for (index, id) in self.pending {
+            if let ReadBatchLine::Item(item) = &mut self.lines[index] {
+                item.content = contents.get(&id).cloned();
+            }
+        }
+        Ok(self.lines)
+    }
+}
+
+async fn read_paths(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    paths: &[FsPath],
+    budget: &mut Budget,
+) -> AppResult<Vec<ReadBatchLine>> {
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let resolved = resolve_each(&mut tx, tenant, paths, state.config.limits.max_link_hops).await?;
+    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
+    let mut cache = PermCache::default();
+    let mut outcomes = Vec::with_capacity(paths.len());
+    for (path, resolved) in paths.iter().zip(resolved) {
+        let outcome = match check_requested_path(caller, path) {
+            Err(error) => Err(error.code),
+            Ok(()) => {
+                read_item(
+                    &mut tx,
+                    tenant,
+                    caller,
+                    resolved,
+                    readable.as_deref(),
+                    &mut cache,
+                )
+                .await?
+            }
+        };
+        outcomes.push(outcome);
+    }
+    let file_ids: Vec<Uuid> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().ok().map(|(node, _)| node.id))
+        .collect();
+    let lengths = inline_lengths(&mut tx, tenant, &file_ids).await?;
+
+    let mut accepted = Accepted::default();
+    for (path, outcome) in paths.iter().zip(&outcomes) {
+        match outcome {
+            Err(code) => accepted.lines.push(failed_item(path, *code)),
+            Ok((node, perm)) => {
+                let content_bytes = lengths.get(&node.id).copied().unwrap_or(0);
+                if !budget.take(path, content_bytes) {
+                    break;
+                }
+                accepted.push_entry(path.clone(), node, perm.write);
+            }
+        }
+    }
+    let lines = accepted.into_lines(&mut tx, tenant).await?;
+    tx.commit().await?;
+    Ok(lines)
+}
+
+#[derive(sqlx::FromRow)]
+struct PrefixRow {
+    #[sqlx(flatten)]
+    node: NodeRow,
+    /// Byte length of the inline content; `None` for a blob file.
+    content_bytes: Option<i32>,
+}
+
+/// Readable files under `prefix` in byte order, shown under the requested prefix. Links
+/// below the prefix are not followed; those on the way to it must be readable.
+async fn read_prefix(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    prefix: &FsPath,
+    budget: &mut Budget,
+) -> AppResult<Vec<ReadBatchLine>> {
+    check_requested_path(caller, prefix)?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let resolved = resolve(
+        &mut tx,
+        tenant,
+        prefix,
+        FollowFinal::Yes,
+        state.config.limits.max_link_hops,
+    )
+    .await?;
+    check_route(&mut tx, tenant, caller, &resolved).await?;
+    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
+    let (lower, upper) = resolved.physical.descendant_bounds();
+    let mut after = lower;
+    let mut cache = PermCache::default();
+    let mut lines = Vec::new();
+    loop {
+        let page: Vec<PrefixRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes FROM {NODE_FROM}
+             WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = 'file'
+               AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
+             ORDER BY n.path LIMIT $5"
+        )))
+        .bind(tenant)
+        .bind(&after)
+        .bind(&upper)
+        .bind(readable.as_deref())
+        .bind(PREFIX_PAGE)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = page.last() else { break };
+        after = last.node.path.clone();
+        let full_page = page.len() as i64 == PREFIX_PAGE;
+
+        let mut accepted = Accepted::default();
+        for row in &page {
+            let shown = stored_path(&row.node.path)?.rebase(&resolved.physical, prefix);
+            let content_bytes = row
+                .content_bytes
+                .map_or(0, |n| usize::try_from(n).unwrap_or(0));
+            if !budget.take(&shown, content_bytes) {
+                break;
+            }
+            let can_write = cache
+                .perm(&mut tx, tenant, caller, row.node.acl_node_id)
+                .await?
+                .write;
+            accepted.push_entry(shown, &row.node, can_write);
+        }
+        lines.extend(accepted.into_lines(&mut tx, tenant).await?);
+        if !budget.complete || !full_page {
+            break;
+        }
+    }
+    tx.commit().await?;
+    Ok(lines)
+}
+
+#[derive(sqlx::FromRow)]
+struct LookupRow {
+    #[sqlx(flatten)]
+    node: NodeRow,
+    /// Carrier of a link's target; `None` for other nodes.
+    target_carrier: Option<Uuid>,
+}
+
+/// Nodes by id or external key, at their physical paths. A node is returned only when the
+/// caller can read its carrier and the token's paths cover it; a link, only when the same
+/// holds for its target.
+pub async fn lookup(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &LookupRequest,
+) -> AppResult<Vec<EntryMeta>> {
+    let ids = request.node_ids.as_deref().unwrap_or_default();
+    let keys = request.external_keys.as_deref().unwrap_or_default();
+    let max = state.config.limits.batch_max_paths;
+    if ids.len() + keys.len() > max {
+        return Err(AppError::too_large(format!(
+            "at most {max} ids and keys per lookup"
+        )));
+    }
+    for key in keys {
+        validate_external_key(key)?;
+    }
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
+    let rows: Vec<LookupRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NODE_COLUMNS}, t.acl_node_id AS target_carrier FROM {NODE_FROM}
+         WHERE n.tenant_id = $1 AND (n.id = ANY($2) OR n.external_key = ANY($3))
+           AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
+         ORDER BY n.path"
+    )))
+    .bind(tenant)
+    .bind(ids)
+    .bind(keys)
+    .bind(readable.as_deref())
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let is_readable = |carrier: Uuid| readable.as_deref().is_none_or(|ids| ids.contains(&carrier));
+    let mut cache = PermCache::default();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let path = stored_path(&row.node.path)?;
+        if !paths_allow(caller, &[&path]) {
+            continue;
+        }
+        if row.node.target_id.is_some() {
+            let target_visible = match (row.target_carrier, row.node.target_path.as_deref()) {
+                (Some(carrier), Some(target)) => {
+                    is_readable(carrier) && paths_allow(caller, &[&stored_path(target)?])
+                }
+                _ => false,
+            };
+            if !target_visible {
+                continue;
+            }
+        }
+        let can_write = cache
+            .perm(&mut tx, tenant, caller, row.node.acl_node_id)
+            .await?
+            .write;
+        entries.push(row.node.to_entry(&path, can_write));
+    }
+    tx.commit().await?;
+    Ok(entries)
 }
