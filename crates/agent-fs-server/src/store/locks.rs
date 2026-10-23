@@ -6,6 +6,11 @@ use uuid::Uuid;
 
 use crate::error::AppResult;
 
+/// The text hashed into the advisory lock key for `path` (`hashtextextended(key, 0)`).
+pub fn lock_key(tenant: Uuid, path: &str) -> String {
+    format!("{tenant}:{path}")
+}
+
 /// Takes transaction-scoped advisory locks in path order (ancestors before descendants),
 /// so every writer acquires locks in one global order and cannot deadlock.
 /// A path requested both ways is locked exclusively.
@@ -29,7 +34,7 @@ pub async fn lock_paths(
             "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))"
         };
         sqlx::query(sql)
-            .bind(format!("{tenant}:{path}"))
+            .bind(lock_key(tenant, path))
             .execute(&mut *conn)
             .await?;
     }

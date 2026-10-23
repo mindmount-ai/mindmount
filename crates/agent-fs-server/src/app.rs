@@ -23,7 +23,6 @@ use crate::store::access::obstruction_answer;
 use crate::tenancy::{EffectiveSettings, TenantRegistry};
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
-const DB_MAX_CONNECTIONS: u32 = 32;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -59,7 +58,7 @@ impl FromRequestParts<AppState> for Caller {
 }
 
 pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
-    let db = Db::connect(&config.database_url, DB_MAX_CONNECTIONS).await?;
+    let db = Db::connect(&config.database_url, config.limits.db_max_connections).await?;
     let auth = build_authenticator(&config.auth).await?;
     let blobs = build_blob_store(&config.blobs, &config.limits)?;
     crate::telemetry::metrics_handle();

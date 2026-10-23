@@ -17,7 +17,7 @@ use agent_fs_proto::api::{
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
-use agent_fs_server::store::locks::lock_paths;
+use agent_fs_server::store::locks::{lock_key, lock_paths};
 use chrono::{DateTime, Utc};
 use common::{Actor, TestApp, assert_carrier_invariant, link, p};
 use futures::future::join_all;
@@ -27,12 +27,11 @@ use sqlx::{Postgres, Transaction};
 const LOCK_WAIT_POLL: Duration = Duration::from_millis(10);
 const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(20);
 const WRITERS: usize = 8;
+/// Writers parked on a held path lock each keep a connection. With the lock holder, the
+/// other operation and the poll, they stay within the test pool of 8 connections.
+const QUEUED_WRITERS: usize = 4;
 const RACE_ROUNDS: usize = 12;
 const BLOB_SIZE: usize = 300_000;
-/// Each test holds many connections at once (every queued writer keeps one), and the test
-/// threads would together exhaust Postgres' `max_connections`, failing requests instead of
-/// queuing them. The tests therefore run one at a time.
-static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const AGE_BLOBS_SQL: &str =
     "UPDATE blobs SET last_used_at = now() - interval '2 hours' WHERE tenant_id = $1";
 
@@ -98,7 +97,7 @@ async fn hold_path_lock(app: &TestApp, path: &str) -> Transaction<'static, Postg
 
 /// Waits until `expected` requests are queued for the advisory lock on `path`.
 async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
-    let key = format!("{}:{path}", app.tenant_uuid().await);
+    let key = lock_key(app.tenant_uuid().await, path);
     let started = std::time::Instant::now();
     loop {
         let waiting: i64 = sqlx::query_scalar(
@@ -171,12 +170,13 @@ async fn put_all(app: &TestApp, paths: Vec<String>) -> Vec<u16> {
 }
 
 fn numbered(prefix: &str) -> Vec<String> {
-    (0..WRITERS).map(|i| format!("{prefix}{i}.md")).collect()
+    (0..QUEUED_WRITERS)
+        .map(|i| format!("{prefix}{i}.md"))
+        .collect()
 }
 
 #[tokio::test]
 async fn file_and_folder_creation_race_has_one_winner() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let app = TestApp::spawn().await;
     let pairs = (0..RACE_ROUNDS).map(|round| {
         let (file, folder) = (app.root(), app.root());
@@ -198,7 +198,6 @@ async fn file_and_folder_creation_race_has_one_winner() {
 
 #[tokio::test]
 async fn concurrent_if_match_writes_have_exactly_one_winner() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let app = TestApp::spawn().await;
     let etag = app.root().put_text("/c.md", "v0").await.headers()["etag"]
         .to_str()
@@ -252,7 +251,6 @@ async fn edit(app: &TestApp, old: &str, new: &str, if_version: Option<i64>) -> u
 
 #[tokio::test]
 async fn concurrent_edits_with_a_version_have_exactly_one_winner() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let app = TestApp::spawn().await;
     app.root().put_text("/e.md", "draft").await;
     let edits = (0..WRITERS).map(|i| {
@@ -275,7 +273,6 @@ async fn concurrent_edits_with_a_version_have_exactly_one_winner() {
 
 #[tokio::test]
 async fn concurrent_edits_lose_no_update() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let app = TestApp::spawn().await;
     let original: Vec<String> = (0..WRITERS).map(|i| format!("line-{i}")).collect();
     app.root().put_text("/e.md", &original.join("\n")).await;
@@ -297,7 +294,6 @@ async fn concurrent_edits_lose_no_update() {
 /// queued after it land at the old location afterwards. Either way each write exists once.
 #[tokio::test]
 async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
         app.root().put_text("/src/seed.md", "x").await;
@@ -305,10 +301,10 @@ async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
         let writes = put_all(&app, numbered("/src/w"));
         let (moved, written) = if writes_first {
             let (written, moved) =
-                queued_in_order(&app, "/src", (writes, WRITERS as i64), (mv, 1)).await;
+                queued_in_order(&app, "/src", (writes, QUEUED_WRITERS as i64), (mv, 1)).await;
             (moved, written)
         } else {
-            queued_in_order(&app, "/src", (mv, 1), (writes, WRITERS as i64)).await
+            queued_in_order(&app, "/src", (mv, 1), (writes, QUEUED_WRITERS as i64)).await
         };
         assert_eq!(moved, 200);
         assert!(written.iter().all(|s| *s == 201), "{written:?}");
@@ -323,14 +319,14 @@ async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
             all.iter()
                 .filter(|path| path.starts_with(writes_folder))
                 .count(),
-            WRITERS,
+            QUEUED_WRITERS,
             "writes_first={writes_first}: {all:?}"
         );
         assert_eq!(
             all.iter()
                 .filter(|path| path.starts_with("/src/") || path.starts_with("/dst/"))
                 .count(),
-            WRITERS + 1,
+            QUEUED_WRITERS + 1,
             "every file exists exactly once under {expected_folder}: {all:?}"
         );
         assert_carrier_invariant(&app).await;
@@ -341,7 +337,6 @@ async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
 /// in between, the write sees the change under its locks and retries at the new location.
 #[tokio::test]
 async fn writes_through_a_link_follow_its_target_when_it_moves() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
         app.root().put_text("/projects/p-1/seed.md", "x").await;
@@ -349,11 +344,22 @@ async fn writes_through_a_link_follow_its_target_when_it_moves() {
         let mv = move_as_root(&app, "/projects/p-1", "/archive/p-1");
         let writes = put_all(&app, numbered("/me/p-1/x"));
         let (moved, written) = if writes_first {
-            let (written, moved) =
-                queued_in_order(&app, "/projects/p-1", (writes, WRITERS as i64), (mv, 1)).await;
+            let (written, moved) = queued_in_order(
+                &app,
+                "/projects/p-1",
+                (writes, QUEUED_WRITERS as i64),
+                (mv, 1),
+            )
+            .await;
             (moved, written)
         } else {
-            queued_in_order(&app, "/projects/p-1", (mv, 1), (writes, WRITERS as i64)).await
+            queued_in_order(
+                &app,
+                "/projects/p-1",
+                (mv, 1),
+                (writes, QUEUED_WRITERS as i64),
+            )
+            .await
         };
         assert_eq!(moved, 200);
         assert!(written.iter().all(|s| *s == 201), "{written:?}");
@@ -366,7 +372,7 @@ async fn writes_through_a_link_follow_its_target_when_it_moves() {
             all.iter()
                 .filter(|path| path.starts_with("/archive/p-1/x"))
                 .count(),
-            WRITERS,
+            QUEUED_WRITERS,
             "writes_first={writes_first}: {all:?}"
         );
         assert_carrier_invariant(&app).await;
@@ -377,7 +383,6 @@ async fn writes_through_a_link_follow_its_target_when_it_moves() {
 /// the new carrier. No write lands with the carrier it saw before taking its locks.
 #[tokio::test]
 async fn acl_changes_during_writes_keep_invariant_six() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
         app.root().put_text("/team/seed.md", "x").await;
@@ -403,10 +408,10 @@ async fn acl_changes_during_writes_keep_invariant_six() {
         let writes = put_all(&app, numbered("/team/f"));
         let (set, written) = if writes_first {
             let (written, set) =
-                queued_in_order(&app, "/team", (writes, WRITERS as i64), (acl, 1)).await;
+                queued_in_order(&app, "/team", (writes, QUEUED_WRITERS as i64), (acl, 1)).await;
             (set, written)
         } else {
-            queued_in_order(&app, "/team", (acl, 1), (writes, WRITERS as i64)).await
+            queued_in_order(&app, "/team", (acl, 1), (writes, QUEUED_WRITERS as i64)).await
         };
         assert_eq!(set, 200);
         assert!(written.iter().all(|s| *s == 201), "{written:?}");
@@ -428,7 +433,6 @@ async fn acl_changes_during_writes_keep_invariant_six() {
 
 #[tokio::test]
 async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let app = TestApp::spawn().await;
     for round in 0..RACE_ROUNDS {
         let key = format!("src:race-{round}");
@@ -535,7 +539,6 @@ async fn restore_in_place(app: &TestApp, change_id: i64) -> u16 {
 /// retention and the sweep then run, and the blob survives until restore references it.
 #[tokio::test]
 async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
     let tenant = app.tenant_uuid().await;
@@ -599,7 +602,6 @@ async fn wait_for_row_lock_waiter(app: &TestApp, statement_prefix: &str) {
 /// the object; restore must then fail without committing a node that references them.
 #[tokio::test]
 async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
-    let _one_at_a_time = ONE_AT_A_TIME.lock().await;
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
     let tenant = app.tenant_uuid().await;

@@ -25,6 +25,8 @@ const SECRET_PATH: &str = "/kept/secret.md";
 const SECRET_TEXT: &str = "tenant A data";
 const BLOB_PATH: &str = "/kept/big.bin";
 const BLOB_SIZE: usize = 300_000;
+const A_BLOB_FILL: u8 = 7;
+const B_BLOB_FILL: u8 = 9;
 const KEYED_PATH: &str = "/kept/keyed.md";
 const EXTERNAL_KEY: &str = "src:shared";
 const LINK_PATH: &str = "/me/kept";
@@ -131,7 +133,7 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
         .unwrap();
     let blob: EntryMeta = a
         .file(Method::PUT, BLOB_PATH)
-        .body(vec![7u8; BLOB_SIZE])
+        .body(vec![A_BLOB_FILL; BLOB_SIZE])
         .send()
         .await
         .unwrap()
@@ -535,10 +537,121 @@ async fn assert_tenant_a_intact(a: &Probe<'_>, before: &TenantAState) {
     )
     .await;
     assert!(acl.explicit && acl.entries.len() == 1, "{acl:?}");
+    let by_node = LookupRequest {
+        node_ids: Some(vec![before.secret.node_id.unwrap()]),
+        external_keys: None,
+    };
+    let found: LookupResponse = json_of(
+        a.request(Method::POST, "/v1/lookup", "/v1/lookup")
+            .json(&by_node),
+    )
+    .await;
+    assert_eq!(
+        found.entries.len(),
+        1,
+        "control: A finds its own node by id"
+    );
+    let versions = a
+        .request(Method::GET, "/v1/versions", "/v1/versions")
+        .query(&[("node_id", before.secret.node_id.unwrap().to_string())]);
+    assert_eq!(
+        status_of(versions).await,
+        200,
+        "control: A reads its versions by node id"
+    );
     let settings: TenantSettings =
         json_of(a.request(Method::GET, "/v1/tenant/settings", "/v1/tenant/settings")).await;
     assert_eq!(settings, SETTINGS_A);
+    assert!(before.change_count > 0);
     assert_eq!(changes_of(a).await.changes.len(), before.change_count);
+}
+
+/// The object key of the blob whose content is `fill` repeated, in `tenant`.
+async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
+    let tenant = app
+        .state
+        .tenants
+        .resolve(&app.state.db, tenant)
+        .await
+        .unwrap();
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let key = sqlx::query_scalar("SELECT object_key FROM blobs WHERE sha256 = sha256($1)")
+        .bind(vec![fill; BLOB_SIZE])
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    key
+}
+
+/// Follows `?redirect=presigned` by hand: the redirect must name `expected_key`, and the
+/// presigned URL must serve `fill` bytes.
+async fn assert_presigned_serves(probe: &Probe<'_>, expected_key: &str, fill: u8) {
+    let no_redirect = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let url = probe.app.url(&format!(
+        "{}?redirect=presigned",
+        Actor::file_url(BLOB_PATH)
+    ));
+    let response = no_redirect
+        .get(url)
+        .bearer_auth(&probe.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 302);
+    let location = response.headers()["location"].to_str().unwrap().to_owned();
+    assert!(
+        location.contains(expected_key),
+        "{location} does not name {expected_key}"
+    );
+    let body = reqwest::get(&location)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(body.len() == BLOB_SIZE && body.iter().all(|byte| *byte == fill));
+}
+
+/// Once B owns nodes at A's paths, path resolution succeeds in B: A's change id and A's blob
+/// must still be out of reach, while A keeps reaching both.
+async fn probe_names_b_now_owns(
+    a: &Probe<'_>,
+    b: &Probe<'_>,
+    before: &TenantAState,
+    b_tenant: &str,
+) {
+    let snapshot_url = format!(
+        "{}?at_change={}",
+        Actor::file_url(SECRET_PATH),
+        before.change_id
+    );
+    let stolen = b.request(Method::GET, "/v1/files/{*path}", &snapshot_url);
+    assert_eq!(
+        status_of(stolen).await,
+        404,
+        "A's change id is no snapshot of B's file"
+    );
+    let own = a
+        .request(Method::GET, "/v1/files/{*path}", &snapshot_url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own.status(), 200, "control: A reads its snapshot");
+    assert_eq!(own.text().await.unwrap(), SECRET_TEXT);
+
+    let put = b
+        .file(Method::PUT, BLOB_PATH)
+        .body(vec![B_BLOB_FILL; BLOB_SIZE]);
+    assert_eq!(status_of(put).await, 201);
+    let a_key = object_key(a.app, &a.app.tenant, A_BLOB_FILL).await;
+    let b_key = object_key(b.app, b_tenant, B_BLOB_FILL).await;
+    assert_ne!(a_key, b_key);
+    assert_presigned_serves(b, &b_key, B_BLOB_FILL).await;
+    assert_presigned_serves(a, &a_key, A_BLOB_FILL).await;
 }
 
 #[tokio::test]
@@ -560,13 +673,23 @@ async fn another_tenant_reaches_nothing_through_any_endpoint() {
         json_of(b_reader.request(Method::GET, "/v1/acl/readable-ids", "/v1/acl/readable-ids"))
             .await;
     assert!(!ids.all);
+    assert!(!ids.ids.is_empty(), "B's reader sees B's own root carrier");
     assert!(
         ids.ids.iter().all(|id| !before.carrier_ids.contains(id)),
         "{:?} shares a carrier with {:?}",
         ids.ids,
         before.carrier_ids
     );
+    let a_reader = probe(&app.tenant, READER_SCOPE);
+    let ids: ReadableIdsResponse =
+        json_of(a_reader.request(Method::GET, "/v1/acl/readable-ids", "/v1/acl/readable-ids"))
+            .await;
+    assert!(
+        ids.ids.contains(&before.carrier_ids[0]),
+        "control: A's reader sees /kept"
+    );
     write_same_names_in_b(&b).await;
+    probe_names_b_now_owns(&a, &b, &before, &other_tenant).await;
     assert_tenant_a_intact(&a, &before).await;
 
     let mut covered = b.covered.into_inner();

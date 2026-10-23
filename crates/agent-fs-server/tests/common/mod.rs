@@ -127,6 +127,10 @@ use agent_fs_server::config::{
 use reqwest::Method;
 use uuid::Uuid;
 
+/// Test binaries run many apps at once against one Postgres (`max_connections` 100), so each
+/// app gets a small pool.
+const TEST_DB_MAX_CONNECTIONS: u32 = 8;
+
 pub struct TestApp {
     pub base_url: String,
     pub client: reqwest::Client,
@@ -152,7 +156,10 @@ pub fn test_config() -> Config {
             force_path_style: true,
             prefix: "agent-fs".into(),
         },
-        limits: Limits::default(),
+        limits: Limits {
+            db_max_connections: TEST_DB_MAX_CONNECTIONS,
+            ..Limits::default()
+        },
         jobs: JobsConfig {
             enabled: false,
             ..JobsConfig::default()

@@ -122,6 +122,8 @@ pub struct Limits {
     pub tree_max_depth: u32,
     pub tree_per_dir: usize,
     pub tree_max_entries: usize,
+    /// Database connections per instance.
+    pub db_max_connections: u32,
 }
 
 const KIB: usize = 1024;
@@ -163,6 +165,7 @@ impl Default for Limits {
             tree_max_depth: 10,
             tree_per_dir: 20,
             tree_max_entries: 500,
+            db_max_connections: 32,
         }
     }
 }
@@ -197,6 +200,7 @@ impl Limits {
             ("grep_max_scan_bytes", self.grep_max_scan_bytes),
             ("tree_max_depth", u64::from(self.tree_max_depth)),
             ("tree_max_entries", self.tree_max_entries as u64),
+            ("db_max_connections", u64::from(self.db_max_connections)),
         ];
         match must_be_positive.iter().find(|(_, value)| *value == 0) {
             Some((name, _)) => Err(format!("limits.{name} must be at least 1")),
