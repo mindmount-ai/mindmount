@@ -260,6 +260,9 @@ async fn visible_scopes(
     max_scopes: usize,
     deadline: Instant,
 ) -> AppResult<Option<(Vec<Scope>, bool)>> {
+    // The query stops at `max_scopes + 1` rows: more than `max_scopes` means some scopes were
+    // never fetched, even if rows dropped below leave fewer than that.
+    let rows_fetched = rows.len();
     let mut allowed: Vec<Scope> = Vec::new();
     let mut dropped: Vec<FsPath> = Vec::new();
     for (phys, virt, lo, hi, target_carrier) in rows {
@@ -288,7 +291,7 @@ async fn visible_scopes(
                 .any(|gone| scope.virtual_path.is_same_or_descendant_of(gone))
         })
         .collect();
-    let truncated = kept.len() > max_scopes;
+    let truncated = rows_fetched > max_scopes || kept.len() > max_scopes;
     kept.truncate(max_scopes);
     Ok(Some((kept, truncated)))
 }

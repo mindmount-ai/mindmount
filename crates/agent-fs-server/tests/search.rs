@@ -248,6 +248,37 @@ async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
     assert!(found.complete, "{:?}", found.truncated_reason);
 }
 
+/// A link path under `/s` whose length, plus `/l2`, passes the 4,096-byte path limit.
+fn link_path_at_the_length_limit() -> String {
+    let mut path = String::from("/s");
+    while path.len() + 202 < 4_094 {
+        path.push('/');
+        path.push_str(&"a".repeat(200));
+    }
+    let tail = 4_094 - path.len() - 1;
+    format!("{path}/{}", "b".repeat(tail))
+}
+
+/// When the scope query returned more rows than the limit, scopes were left unfetched even
+/// if some fetched ones were dropped afterwards (here, one whose virtual path is too long to
+/// name), so the search is partial.
+#[tokio::test]
+async fn scopes_cut_by_the_query_limit_mark_the_search_partial() {
+    let app = TestApp::spawn_with(|config| config.limits.search_max_scopes = 2).await;
+    app.root().put_text("/t/x.md", "x").await;
+    app.root().put_text("/u/y.md", "x").await;
+    let long_link = link_path_at_the_length_limit();
+    assert_eq!(long_link.len(), 4_094);
+    link(&app, &long_link, "/t", true).await;
+    link(&app, "/t/l2", "/u", true).await;
+
+    // Scopes: `/s`, `/t` through the long link, and `/u` through `/t/l2`, whose virtual path
+    // is past the limit. Three rows for a limit of two; the third is dropped in Rust.
+    let found = glob(app.root(), "/s", "**/*.md", None).await;
+    assert!(!found.complete);
+    assert_eq!(found.truncated_reason, Some(TruncatedReason::Scopes));
+}
+
 #[tokio::test]
 async fn a_spent_time_budget_returns_partial_results() {
     let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 0).await;
