@@ -5,4 +5,5 @@ pub mod blobs;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod store;
 pub mod tenancy;

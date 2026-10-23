@@ -41,6 +41,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "figment",
  "futures",
+ "hex",
  "http",
  "jsonwebtoken",
  "object_store",
