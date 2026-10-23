@@ -211,6 +211,85 @@ async fn a_search_root_that_is_a_file_answers_by_visibility() {
     assert_eq!(glob_status(alice(), "/private/to-file", "*").await, 404);
 }
 
+/// Hidden scopes are neither searched nor counted, so they can't push visible ones out or
+/// reveal themselves through a `scopes` truncation.
+#[tokio::test]
+async fn hidden_scopes_do_not_count_against_the_scope_limit() {
+    let app = TestApp::spawn_with(|config| config.limits.search_max_scopes = 3).await;
+    app.root().put_text("/kb/own.md", "x").await;
+    for i in 0..4 {
+        app.root().put_text(&format!("/vault/v{i}/s.md"), "x").await;
+        restrict(&app, &format!("/vault/v{i}"), "bob").await;
+        link(
+            &app,
+            &format!("/kb/a-hidden-{i}"),
+            &format!("/vault/v{i}"),
+            true,
+        )
+        .await;
+    }
+    for i in 0..2 {
+        app.root().put_text(&format!("/pub/p{i}/t.md"), "x").await;
+        link(
+            &app,
+            &format!("/kb/z-open-{i}"),
+            &format!("/pub/p{i}"),
+            true,
+        )
+        .await;
+    }
+    let found = glob(app.user("alice"), "/kb", "**/*.md", None).await;
+    assert_eq!(
+        strs(&found.paths),
+        vec!["/kb/own.md", "/kb/z-open-0/t.md", "/kb/z-open-1/t.md"]
+    );
+    assert!(found.complete, "{:?}", found.truncated_reason);
+}
+
+#[tokio::test]
+async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
+    use agent_fs_server::auth::{Caller, Scopes};
+
+    let app = TestApp::spawn_with(|config| config.limits.search_max_scopes = 3).await;
+    app.root().put_text("/me/own.md", "x").await;
+    for i in 0..4 {
+        app.root().put_text(&format!("/out/o{i}/s.md"), "x").await;
+        link(&app, &format!("/me/a-out-{i}"), &format!("/out/o{i}"), true).await;
+    }
+    for i in 0..2 {
+        app.root().put_text(&format!("/me/in/p{i}/t.md"), "x").await;
+        link(
+            &app,
+            &format!("/me/z-in-{i}"),
+            &format!("/me/in/p{i}"),
+            true,
+        )
+        .await;
+    }
+    let restricted = Caller {
+        tenant: app.tenant.clone(),
+        principal: "agent".into(),
+        groups: Vec::new(),
+        scopes: Scopes::parse("fs:read fs:admin"),
+        paths: Some(vec![p("/me")]),
+        root: false,
+    };
+    let request = GlobRequest {
+        path: p("/me"),
+        pattern: "*/t.md".into(),
+        limit: None,
+    };
+    let tenant = app.tenant_uuid().await;
+    let found = agent_fs_server::store::search::glob(&app.state, tenant, &restricted, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        strs(&found.paths),
+        vec!["/me/z-in-0/t.md", "/me/z-in-1/t.md"]
+    );
+    assert!(found.complete, "{:?}", found.truncated_reason);
+}
+
 #[tokio::test]
 async fn a_spent_time_budget_returns_partial_results() {
     let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 0).await;

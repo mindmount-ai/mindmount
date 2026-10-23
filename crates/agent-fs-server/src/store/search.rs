@@ -39,11 +39,16 @@ pub struct SearchRoot {
     pub readable: Option<Arc<[Uuid]>>,
 }
 
-/// Scopes reachable from the root through readable `traverse` links to folders. `lo`/`hi`
-/// are carried as columns so the link probe compares `l.path` to columns, not expressions
-/// (index rule under RLS). The target's carrier is returned, not filtered on: whether a
-/// link's target may be shown is decided by `link_target_visible`, as everywhere else, and
-/// the files of every scope are filtered by their own carriers.
+/// Scopes reachable from the root through readable `traverse` links to folders, at most
+/// `$8`. `lo`/`hi` are carried as columns so the probes compare `path` to columns, not
+/// expressions (index rule under RLS).
+///
+/// Scopes the caller may not search are pruned here, so they are neither expanded nor
+/// counted against the limit: a target outside the token's paths (`$9`..`$11`: each allowed
+/// path with its descendant bounds; `NULL` for no restriction) is never entered, and the
+/// final filter keeps a target only when `link_target_visible` would show it (its carrier is
+/// readable, or something below it is). A target hidden by that filter has no readable link
+/// inside it, so nothing is reached through it. `link_target_visible` still decides, in Rust.
 pub const SCOPES_SQL: &str = r#"
 WITH RECURSIVE scopes (phys, virt, lo, hi, target_carrier, depth) AS (
     SELECT $2::text COLLATE "C", $3::text COLLATE "C", $4::text COLLATE "C", $5::text COLLATE "C",
@@ -66,8 +71,17 @@ WITH RECURSIVE scopes (phys, virt, lo, hi, target_carrier, depth) AS (
     ) l
     JOIN nodes t ON t.tenant_id = $1 AND t.id = l.target_id AND t.kind = 'dir'
     WHERE s.depth < $7
+      AND ($9::text[] IS NULL OR EXISTS (
+            SELECT 1 FROM unnest($9::text[], $10::text[], $11::text[]) AS a(p, lo, hi)
+            WHERE t.path = a.p OR (t.path > a.lo AND t.path < a.hi)))
 ) CYCLE phys SET is_cycle USING visited
-SELECT phys, virt, lo, hi, target_carrier FROM scopes WHERE NOT is_cycle LIMIT $8
+SELECT s.phys, s.virt, s.lo, s.hi, s.target_carrier FROM scopes s
+WHERE NOT s.is_cycle
+  AND (s.target_carrier IS NULL OR $6::uuid[] IS NULL OR s.target_carrier = ANY($6)
+       OR EXISTS (SELECT 1 FROM nodes d
+                  WHERE d.tenant_id = $1 AND d.path > s.lo AND d.path < s.hi
+                    AND d.acl_node_id = ANY($6)))
+LIMIT $8
 "#;
 
 /// One page of a scope's files, in path order. `$2` is a basename (answered from the
@@ -149,10 +163,16 @@ pub async fn open_search_root(
 async fn load_scope_rows(
     conn: &mut PgConnection,
     tenant: Uuid,
+    caller: &Caller,
     root: &SearchRoot,
     limits: &Limits,
 ) -> Result<Vec<ScopeRow>, sqlx::Error> {
     let (lo, hi) = root.resolved.physical.descendant_bounds();
+    let allowed = caller.paths.as_deref().map(allowed_bounds);
+    let (allowed_paths, allowed_lows, allowed_highs) = match allowed {
+        Some((paths, lows, highs)) => (Some(paths), Some(lows), Some(highs)),
+        None => (None, None, None),
+    };
     sqlx::query_as(SCOPES_SQL)
         .bind(tenant)
         .bind(root.resolved.physical.as_str())
@@ -162,14 +182,68 @@ async fn load_scope_rows(
         .bind(root.readable.as_deref())
         .bind(limits.search_link_depth)
         .bind(limits.search_max_scopes.saturating_add(1) as i64)
+        .bind(allowed_paths)
+        .bind(allowed_lows)
+        .bind(allowed_highs)
         .fetch_all(&mut *conn)
         .await
 }
 
-/// The scopes the caller may search, at most `max_scopes`, and whether some were cut. A
-/// scope is dropped when its physical or virtual path lies outside the token's `paths`, or
-/// its link's target is not visible; so is every scope reached through a dropped one, since
-/// its virtual path would name the links inside it.
+/// The token's allowed paths with their descendant bounds, as `SCOPES_SQL` takes them.
+fn allowed_bounds(allowed: &[FsPath]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut paths = Vec::with_capacity(allowed.len());
+    let mut lows = Vec::with_capacity(allowed.len());
+    let mut highs = Vec::with_capacity(allowed.len());
+    for path in allowed {
+        let (lo, hi) = path.descendant_bounds();
+        paths.push(path.as_str().to_owned());
+        lows.push(lo);
+        highs.push(hi);
+    }
+    (paths, lows, highs)
+}
+
+/// Whether one scope may be searched on its own: its paths lie inside the token's `paths`,
+/// and its link's target is visible. `None` when the time budget ran out.
+async fn scope_allowed(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    root: &SearchRoot,
+    scope: &Scope,
+    target_carrier: Option<Uuid>,
+    deadline: Instant,
+) -> AppResult<Option<bool>> {
+    if !paths_allow(caller, &[&scope.physical, &scope.virtual_path]) {
+        return Ok(Some(false));
+    }
+    // The root, which `open_search_root` already checked.
+    let Some(carrier) = target_carrier else {
+        return Ok(Some(true));
+    };
+    if !limit_statement_time(conn, deadline).await? {
+        return Ok(None);
+    }
+    let visible = link_target_visible(
+        conn,
+        tenant,
+        caller,
+        &scope.physical,
+        carrier,
+        SCOPE_KIND,
+        root.readable.as_deref(),
+    )
+    .await;
+    match visible {
+        Err(error) if ran_out_of_time(&error, deadline) => Ok(None),
+        visible => visible.map(Some),
+    }
+}
+
+/// The scopes the caller may search, at most `max_scopes`, and whether some were cut; `None`
+/// when the time budget ran out. A scope is dropped when it is not allowed on its own, and
+/// so is every scope reached through a dropped one, since its virtual path would name the
+/// links inside it.
 async fn visible_scopes(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -177,9 +251,9 @@ async fn visible_scopes(
     root: &SearchRoot,
     rows: Vec<ScopeRow>,
     max_scopes: usize,
-) -> AppResult<(Vec<Scope>, bool)> {
-    let truncated = rows.len() > max_scopes;
-    let mut kept: Vec<Scope> = Vec::new();
+    deadline: Instant,
+) -> AppResult<Option<(Vec<Scope>, bool)>> {
+    let mut allowed: Vec<Scope> = Vec::new();
     let mut dropped: Vec<FsPath> = Vec::new();
     for (phys, virt, lo, hi, target_carrier) in rows {
         let physical = stored_path(&phys)?;
@@ -187,40 +261,29 @@ async fn visible_scopes(
         let Ok(virtual_path) = FsPath::parse(&virt) else {
             continue;
         };
-        let reached_through_dropped = dropped
-            .iter()
-            .any(|scope| virtual_path.is_same_or_descendant_of(scope));
-        let visible = !reached_through_dropped
-            && paths_allow(caller, &[&physical, &virtual_path])
-            && match target_carrier {
-                // The root, which `open_search_root` already checked.
-                None => true,
-                Some(carrier) => {
-                    link_target_visible(
-                        conn,
-                        tenant,
-                        caller,
-                        &physical,
-                        carrier,
-                        SCOPE_KIND,
-                        root.readable.as_deref(),
-                    )
-                    .await?
-                }
-            };
-        if visible {
-            kept.push(Scope {
-                physical,
-                virtual_path,
-                lo,
-                hi,
-            });
-        } else {
-            dropped.push(virtual_path);
+        let scope = Scope {
+            physical,
+            virtual_path,
+            lo,
+            hi,
+        };
+        match scope_allowed(conn, tenant, caller, root, &scope, target_carrier, deadline).await? {
+            None => return Ok(None),
+            Some(true) => allowed.push(scope),
+            Some(false) => dropped.push(scope.virtual_path),
         }
     }
+    let mut kept: Vec<Scope> = allowed
+        .into_iter()
+        .filter(|scope| {
+            !dropped
+                .iter()
+                .any(|gone| scope.virtual_path.is_same_or_descendant_of(gone))
+        })
+        .collect();
+    let truncated = kept.len() > max_scopes;
     kept.truncate(max_scopes);
-    Ok((kept, truncated))
+    Ok(Some((kept, truncated)))
 }
 
 /// The search scopes under the time budget, and whether some were cut. `None` when the
@@ -236,13 +299,20 @@ pub async fn budgeted_scopes(
     if !limit_statement_time(conn, deadline).await? {
         return Ok(None);
     }
-    let Some(rows) = within_budget(load_scope_rows(conn, tenant, root, limits).await)? else {
+    let rows = load_scope_rows(conn, tenant, caller, root, limits).await;
+    let Some(rows) = within_budget(rows)? else {
         return Ok(None);
     };
-    match visible_scopes(conn, tenant, caller, root, rows, limits.search_max_scopes).await {
-        Err(error) if ran_out_of_time(&error, deadline) => Ok(None),
-        outcome => outcome.map(Some),
-    }
+    visible_scopes(
+        conn,
+        tenant,
+        caller,
+        root,
+        rows,
+        limits.search_max_scopes,
+        deadline,
+    )
+    .await
 }
 
 /// The leading folder segments of a pattern that contain no glob characters.
