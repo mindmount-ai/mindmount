@@ -94,6 +94,11 @@ pub struct Limits {
     pub glob_max: usize,
     pub glob_default: usize,
     pub search_time_budget_ms: u64,
+    pub grep_max: usize,
+    pub grep_default: usize,
+    pub grep_max_scan_bytes: u64,
+    pub grep_max_context: u32,
+    pub regex_size_limit: usize,
 }
 
 const KIB: usize = 1024;
@@ -126,6 +131,11 @@ impl Default for Limits {
             glob_max: 1_000,
             glob_default: 200,
             search_time_budget_ms: 10_000,
+            grep_max: 1_000,
+            grep_default: 200,
+            grep_max_scan_bytes: 200_000_000,
+            grep_max_context: 10,
+            regex_size_limit: 10 * MIB,
         }
     }
 }
@@ -155,6 +165,8 @@ impl Limits {
             ("batch_max_paths", self.batch_max_paths as u64),
             ("search_max_scopes", self.search_max_scopes as u64),
             ("glob_max", self.glob_max as u64),
+            ("grep_max", self.grep_max as u64),
+            ("regex_size_limit", self.regex_size_limit as u64),
         ];
         match must_be_positive.iter().find(|(_, value)| *value == 0) {
             Some((name, _)) => Err(format!("limits.{name} must be at least 1")),
@@ -260,6 +272,8 @@ mod tests {
             "batch_max_paths",
             "search_max_scopes",
             "glob_max",
+            "grep_max",
+            "regex_size_limit",
         ];
         for limit in positive {
             Jail::expect_with(|jail| {

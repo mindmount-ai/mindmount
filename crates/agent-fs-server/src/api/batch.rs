@@ -3,17 +3,15 @@ use agent_fs_proto::api::{
 };
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::HeaderMap;
+use axum::response::Response;
 
-use super::headers::request_context;
+use super::headers::{ndjson, request_context};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::store::access::check_requested_path;
 use crate::store::batch::{lookup, read_batch, write_batch};
-
-const NDJSON: &str = "application/x-ndjson";
 
 pub async fn write_batch_handler(
     State(state): State<AppState>,
@@ -31,8 +29,7 @@ pub async fn write_batch_handler(
     Ok(Json(WriteBatchResponse { items }))
 }
 
-/// One JSON line per item, then the summary. The lines are assembled in memory up to the
-/// response budget and sent as one body; the wire format allows streaming them later.
+/// One JSON line per item, then the summary, within the response budget.
 pub async fn read_batch_handler(
     State(state): State<AppState>,
     caller: Caller,
@@ -40,18 +37,7 @@ pub async fn read_batch_handler(
 ) -> AppResult<Response> {
     caller.require_read()?;
     let tenant = state.tenant_id(&caller).await?;
-    let lines = read_batch(&state, tenant, &caller, &body).await?;
-    let mut ndjson = Vec::new();
-    for line in &lines {
-        serde_json::to_writer(&mut ndjson, line)
-            .map_err(|error| AppError::internal(error.to_string()))?;
-        ndjson.push(b'\n');
-    }
-    let mut response = ndjson.into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
-    Ok(response)
+    ndjson(&read_batch(&state, tenant, &caller, &body).await?)
 }
 
 pub async fn lookup_handler(

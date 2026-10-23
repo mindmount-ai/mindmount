@@ -48,6 +48,7 @@ pub fn routes(limits: &Limits) -> Router<AppState> {
         .route("/v1/stat", get(browse::stat))
         .route("/v1/list", get(browse::list))
         .route("/v1/glob", post(search::glob_handler))
+        .route("/v1/grep", post(search::grep_handler))
         .route(
             "/v1/tenant/settings",
             get(admin::get_settings).put(admin::put_settings),

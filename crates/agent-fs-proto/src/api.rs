@@ -227,3 +227,55 @@ pub struct GlobResponse {
     pub complete: bool,
     pub truncated_reason: Option<TruncatedReason>,
 }
+
+/// What `grep` reports for each matching file: its lines, its path, or its path and count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrepOutput {
+    Files,
+    #[default]
+    Lines,
+    Count,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrepRequest {
+    pub path: FsPath,
+    /// Rust `regex` syntax, or a literal string when `fixed` is set.
+    pub pattern: String,
+    #[serde(default)]
+    pub fixed: bool,
+    #[serde(default)]
+    pub case_insensitive: bool,
+    /// Matches the file name, or the path relative to `path` when it contains `/`.
+    pub include_glob: Option<String>,
+    #[serde(default)]
+    pub output: GrepOutput,
+    #[serde(default)]
+    pub context_lines: u32,
+    pub limit: Option<usize>,
+}
+
+/// One NDJSON line of a `grep` response. The last line is always `Summary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GrepLine {
+    /// A matching line, or a context line around one. A line longer than the server's
+    /// line limit is cut and ends with `…`.
+    Match {
+        path: FsPath,
+        line_number: u64,
+        line: String,
+        context: bool,
+    },
+    File {
+        path: FsPath,
+        count: Option<u64>,
+    },
+    Summary {
+        complete: bool,
+        truncated_reason: Option<TruncatedReason>,
+        skipped_blob_files: u64,
+        files_scanned: u64,
+    },
+}

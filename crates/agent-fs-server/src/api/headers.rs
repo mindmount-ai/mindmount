@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -22,6 +22,7 @@ const CONTENT_DIGEST_HEADER: &str = "content-digest";
 const GENERIC_BINARY: &str = "application/octet-stream";
 const SHA256_DIGEST_PREFIX: &str = "sha-256=:";
 const ANY_ETAG: &str = "*";
+const NDJSON: &str = "application/x-ndjson";
 
 /// The entry as JSON, with its `ETag` header.
 pub fn entry_response(status: StatusCode, entry: EntryMeta) -> Response {
@@ -34,6 +35,22 @@ pub fn entry_response(status: StatusCode, entry: EntryMeta) -> Response {
         response.headers_mut().insert(header::ETAG, etag);
     }
     response
+}
+
+/// One JSON line per item. The lines are assembled in memory (their producers bound the
+/// total size) and sent as one body; the wire format allows streaming them later.
+pub fn ndjson<T: Serialize>(lines: &[T]) -> AppResult<Response> {
+    let mut body = Vec::new();
+    for line in lines {
+        serde_json::to_writer(&mut body, line)
+            .map_err(|error| AppError::internal(error.to_string()))?;
+        body.push(b'\n');
+    }
+    let mut response = body.into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
+    Ok(response)
 }
 
 /// `?path=` for endpoints that address one path.
