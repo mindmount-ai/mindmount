@@ -651,8 +651,10 @@ Audit rows and snapshots outlive the nodes they describe, so they are authorized
 carrier recorded on the row, checked against that carrier's **current** entries. Revoking
 access to a folder also hides its history.
 
-- **A row is visible** when the caller can read its `acl_node_id`. If that carrier no
-  longer exists, the row is visible to `fs:admin` only.
+- **A row is visible** when the caller can read its `acl_node_id` **and**, if the node
+  still exists, the node's current carrier. The second condition makes a folder restricted
+  later (by becoming a new carrier) also hide history written before the restriction. If
+  the recorded carrier no longer exists, the row is visible to `fs:admin` only.
 - **Move rows** are visible when the caller can read either side. The side the caller
   cannot read is redacted: the path is returned as `null` with `"redacted": true`. A
   move into a restricted folder therefore shows that a file left, not where it went.
