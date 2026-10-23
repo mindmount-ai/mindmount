@@ -18,6 +18,15 @@ pub struct PutAnchorRequest {
     pub snapshots: Option<bool>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateLinkRequest {
+    pub path: FsPath,
+    pub target: FsPath,
+    /// Whether tree/glob/grep descend into this link. Defaults to false.
+    #[serde(default)]
+    pub traverse: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrincipalType {

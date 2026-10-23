@@ -15,6 +15,7 @@ use crate::store::access::{
     Need, carrier_perm, check, check_requested_path, folder_visibility, paths_allow,
     readable_carrier_ids,
 };
+use crate::store::links::link_target_perm;
 use crate::store::listing::list_children;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use crate::store::resolver::{FollowFinal, resolve};
@@ -33,6 +34,8 @@ pub struct ListQuery {
     pub limit: Option<usize>,
 }
 
+/// Reports the node at `path`. A link in the final segment is reported itself (lstat), and
+/// only when the caller can see its target; links before it are followed.
 pub async fn stat(
     State(state): State<AppState>,
     caller: Caller,
@@ -42,15 +45,17 @@ pub async fn stat(
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
     let tenant = state.tenant_id(&caller).await?;
+    let max_hops = state.config.limits.max_link_hops;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let resolved = resolve(
-        &mut tx,
-        tenant,
-        &path,
-        FollowFinal::Yes,
-        state.config.limits.max_link_hops,
-    )
-    .await?;
+    let resolved = resolve(&mut tx, tenant, &path, FollowFinal::No, max_hops).await?;
+    if let Some(link) = resolved.node.as_ref().filter(|node| node.kind == "link") {
+        check(&mut tx, tenant, &caller, &resolved, Need::Read).await?;
+        let target_perm = link_target_perm(&mut tx, tenant, &caller, link, max_hops)
+            .await?
+            .ok_or_else(|| AppError::not_found(&path))?;
+        tx.commit().await?;
+        return Ok(Json(link.to_entry(&path, target_perm.write)));
+    }
     if let Some(file) = resolved.node.as_ref().filter(|node| node.kind == "file") {
         let perm = check(&mut tx, tenant, &caller, &resolved, Need::Read).await?;
         return Ok(Json(file.to_entry(&path, perm.write)));

@@ -1,0 +1,240 @@
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
+use serde_json::json;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::access::{
+    Perm, carrier_perm, check_route, folder_visibility, paths_allow, readable_carrier_ids,
+};
+use super::anchors::insert_anchor;
+use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
+use super::files::{
+    MAX_RESOLVE_ATTEMPTS, fetch_node, has_descendants, resolve_and_lock, wait_before_attempt,
+};
+use super::locks::lock_paths;
+use super::node::NodeRow;
+use super::resolver::{FollowFinal, Resolved, resolve};
+use crate::app::AppState;
+use crate::auth::Caller;
+use crate::error::{AppError, AppResult};
+
+/// The link path and the target, resolved and locked in one transaction.
+struct LockedLink {
+    link: Resolved,
+    target: Resolved,
+}
+
+/// Locks the link's physical path exclusively, and shared its ancestors, the target's
+/// ancestors (so an ACL change above the target cannot give a new anchor a stale carrier) and
+/// the target. An implicit target is locked exclusively instead, so two creations cannot both
+/// create its anchor. Returns `None` when either path changed before the locks were taken.
+async fn resolve_and_lock_link(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    path: &FsPath,
+    target: &FsPath,
+    max_hops: u8,
+) -> AppResult<Option<LockedLink>> {
+    let first_target = resolve(conn, tenant, target, FollowFinal::Yes, max_hops).await?;
+    let first_link = resolve(conn, tenant, path, FollowFinal::No, max_hops).await?;
+    let materializes_anchor = first_target.node.is_none();
+    let mut exclusive = vec![first_link.physical.clone()];
+    let mut shared = first_link.physical.ancestors();
+    shared.extend(first_target.physical.ancestors());
+    if materializes_anchor {
+        exclusive.push(first_target.physical.clone());
+    } else {
+        shared.push(first_target.physical.clone());
+    }
+    lock_paths(conn, tenant, &exclusive, &shared).await?;
+
+    let target_resolved = resolve(conn, tenant, target, FollowFinal::Yes, max_hops).await?;
+    let link_resolved = resolve(conn, tenant, path, FollowFinal::No, max_hops).await?;
+    let moved = target_resolved.physical != first_target.physical
+        || link_resolved.physical != first_link.physical;
+    let target_unlocked = target_resolved.node.is_none() && !materializes_anchor;
+    if moved || target_unlocked {
+        return Ok(None);
+    }
+    Ok(Some(LockedLink {
+        link: link_resolved,
+        target: target_resolved,
+    }))
+}
+
+/// Creates a link at `path` to the final node behind `target`, anchoring an implicit target
+/// folder. The caller must hold `fs:admin` and have passed `check_requested_path` on both.
+pub async fn create_link(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    path: &FsPath,
+    target: &FsPath,
+    traverse: bool,
+) -> AppResult<EntryMeta> {
+    let max_hops = state.config.limits.max_link_hops;
+    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+        wait_before_attempt(attempt).await;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(LockedLink { link, target: goal }) =
+            resolve_and_lock_link(&mut tx, tenant, path, target, max_hops).await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        check_route(&mut tx, tenant, caller, &link).await?;
+        check_route(&mut tx, tenant, caller, &goal).await?;
+
+        if link.node.is_some() || has_descendants(&mut tx, tenant, &link.physical).await? {
+            return Err(AppError::already_exists(path));
+        }
+        if link.physical.is_same_or_descendant_of(&goal.physical) {
+            return Err(
+                AppError::invalid_request("a link cannot target one of its own ancestors").at(path),
+            );
+        }
+        let target_id = match &goal.node {
+            Some(node) => node.id,
+            None if has_descendants(&mut tx, tenant, &goal.physical).await? => {
+                insert_anchor(
+                    &mut tx,
+                    tenant,
+                    &goal.physical,
+                    goal.carrier_id,
+                    None,
+                    &request.actor,
+                )
+                .await?
+            }
+            None => return Err(AppError::not_found(target)),
+        };
+
+        let link_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
+             VALUES ($1, $2, 'link', $3, $4, $5, $6, $6) RETURNING id",
+        )
+        .bind(tenant)
+        .bind(link.physical.as_str())
+        .bind(target_id)
+        .bind(traverse)
+        .bind(link.carrier_id)
+        .bind(&request.actor)
+        .fetch_one(&mut *tx)
+        .await?;
+        let audit = RequestContext {
+            context: Some(json!({
+                "target": goal.physical,
+                "traverse": traverse,
+                "caller_context": request.context,
+            })),
+            ..request.clone()
+        };
+        record_change(
+            &mut tx,
+            tenant,
+            &audit,
+            &ChangeRecord {
+                node_id: link_id,
+                op: ChangeOp::Link,
+                path: &link.physical,
+                old_path: None,
+                acl_node_id: link.carrier_id,
+                old_acl_node_id: None,
+                content_sha256: None,
+                size_bytes: None,
+            },
+        )
+        .await?;
+        let node = fetch_node(&mut tx, tenant, link_id).await?;
+        tx.commit().await?;
+        return Ok(node.to_entry(path, true));
+    }
+    Err(AppError::unavailable(
+        "the paths kept changing during the link change; retry",
+    ))
+}
+
+/// Removes the link at `path`; its target stays. The caller must hold `fs:admin` and have
+/// passed `check_requested_path`.
+pub async fn delete_link(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    path: &FsPath,
+) -> AppResult<()> {
+    let max_hops = state.config.limits.max_link_hops;
+    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+        wait_before_attempt(attempt).await;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(resolved) =
+            resolve_and_lock(&mut tx, tenant, path, FollowFinal::No, max_hops).await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        check_route(&mut tx, tenant, caller, &resolved).await?;
+        let link = match &resolved.node {
+            Some(node) if node.kind == "link" => node.clone(),
+            Some(_) => return Err(AppError::invalid_request("path is not a link").at(path)),
+            None => return Err(AppError::not_found(path)),
+        };
+        sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(link.id)
+            .execute(&mut *tx)
+            .await?;
+        record_change(
+            &mut tx,
+            tenant,
+            request,
+            &ChangeRecord {
+                node_id: link.id,
+                op: ChangeOp::Unlink,
+                path: &resolved.physical,
+                old_path: None,
+                acl_node_id: link.acl_node_id,
+                old_acl_node_id: None,
+                content_sha256: None,
+                size_bytes: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    Err(AppError::unavailable(
+        "the path kept changing during the link change; retry",
+    ))
+}
+
+/// The caller's permission on a link's target, or `None` when the link must stay hidden: its
+/// `link_target` would reveal a path outside the token's paths, or one the caller cannot
+/// see. A target folder counts as seen when `folder_visibility` shows it.
+pub async fn link_target_perm(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    link: &NodeRow,
+    max_hops: u8,
+) -> AppResult<Option<Perm>> {
+    let target = link
+        .target_path
+        .as_deref()
+        .map(FsPath::parse)
+        .transpose()
+        .map_err(|_| AppError::internal("invalid stored path"))?
+        .ok_or_else(|| AppError::internal("link without a target"))?;
+    if !paths_allow(caller, &[&target]) {
+        return Ok(None);
+    }
+    let resolved = resolve(conn, tenant, &target, FollowFinal::Yes, max_hops).await?;
+    if let Some(file) = resolved.node.as_ref().filter(|node| node.kind == "file") {
+        let perm = carrier_perm(conn, tenant, caller, file.acl_node_id).await?;
+        return Ok(perm.read.then_some(perm));
+    }
+    let readable = readable_carrier_ids(conn, tenant, caller).await?;
+    folder_visibility(conn, tenant, caller, &resolved, readable.as_deref()).await
+}

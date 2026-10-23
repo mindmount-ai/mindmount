@@ -4,7 +4,7 @@ pub mod files;
 pub mod headers;
 
 use axum::Router;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 
 use crate::app::AppState;
 
@@ -33,5 +33,9 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/v1/anchors",
             put(admin::put_anchor_handler).delete(admin::delete_anchor_handler),
+        )
+        .route(
+            "/v1/links",
+            post(admin::create_link_handler).delete(admin::delete_link_handler),
         )
 }
