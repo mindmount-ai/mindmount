@@ -193,6 +193,14 @@ impl FsPath {
         let base = if to.is_root() { "" } else { to.as_str() };
         FsPath(format!("{base}{rest}"))
     }
+
+    /// Appends a relative path ("a/b/c.md"); `None` if any segment is invalid.
+    pub fn join_relative(&self, relative: &str) -> Option<FsPath> {
+        if relative.is_empty() {
+            return Some(self.clone());
+        }
+        FsPath::parse(&format!("{}{}", self.child_prefix(), relative)).ok()
+    }
 }
 
 fn validate_segment(segment: &str) -> Result<(), PathError> {
@@ -323,5 +331,14 @@ mod tests {
         assert!(p("/x").is_same_or_descendant_of(&FsPath::root()));
         assert_eq!(p("/a/b/c").rebase(&p("/a"), &p("/z")), p("/z/b/c"));
         assert_eq!(p("/a").rebase(&p("/a"), &p("/z/y")), p("/z/y"));
+    }
+
+    #[test]
+    fn joins_relative_paths() {
+        assert_eq!(p("/a").join_relative("b/c.md"), Some(p("/a/b/c.md")));
+        assert_eq!(FsPath::root().join_relative("b"), Some(p("/b")));
+        assert_eq!(p("/a").join_relative(""), Some(p("/a")));
+        assert_eq!(p("/a").join_relative("../b"), None);
+        assert_eq!(p("/a").join_relative("b//c"), None);
     }
 }

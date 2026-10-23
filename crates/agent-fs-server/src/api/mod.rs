@@ -3,6 +3,7 @@ pub mod batch;
 pub mod browse;
 pub mod files;
 pub mod headers;
+pub mod search;
 pub mod tree_ops;
 
 use agent_fs_proto::path::MAX_PATH_BYTES;
@@ -46,6 +47,7 @@ pub fn routes(limits: &Limits) -> Router<AppState> {
         )
         .route("/v1/stat", get(browse::stat))
         .route("/v1/list", get(browse::list))
+        .route("/v1/glob", post(search::glob_handler))
         .route(
             "/v1/tenant/settings",
             get(admin::get_settings).put(admin::put_settings),

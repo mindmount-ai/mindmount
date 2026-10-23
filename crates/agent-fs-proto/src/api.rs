@@ -203,3 +203,27 @@ pub struct LookupResponse {
     /// Entries at their physical paths.
     pub entries: Vec<EntryMeta>,
 }
+
+/// Why a search stopped before covering everything it was asked to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TruncatedReason {
+    Time,
+    Bytes,
+    Scopes,
+    Limit,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobRequest {
+    pub path: FsPath,
+    pub pattern: String,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobResponse {
+    pub paths: Vec<FsPath>,
+    pub complete: bool,
+    pub truncated_reason: Option<TruncatedReason>,
+}
