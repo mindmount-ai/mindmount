@@ -7,5 +7,6 @@ pub mod files;
 pub mod links;
 pub mod listing;
 pub mod locks;
+pub mod moves;
 pub mod node;
 pub mod resolver;

@@ -56,7 +56,7 @@ pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
     Ok(())
 }
 
-fn stored_path(raw: &str) -> AppResult<FsPath> {
+pub(crate) fn stored_path(raw: &str) -> AppResult<FsPath> {
     FsPath::parse(raw).map_err(|_| AppError::internal("invalid stored path"))
 }
 

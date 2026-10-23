@@ -88,3 +88,19 @@ pub struct ReadableIdsResponse {
     /// it, so integrators filter by these prefixes as well as by `ids`.
     pub paths: Option<Vec<FsPath>>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveRequest {
+    pub from: FsPath,
+    pub to: FsPath,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MoveResponse {
+    pub from: FsPath,
+    pub to: FsPath,
+    /// Nodes that moved: the folder's anchor if it has one, and every node under it.
+    pub moved: u64,
+}

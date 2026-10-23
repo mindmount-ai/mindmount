@@ -2,6 +2,7 @@ pub mod admin;
 pub mod browse;
 pub mod files;
 pub mod headers;
+pub mod tree_ops;
 
 use axum::Router;
 use axum::routing::{get, post, put};
@@ -38,4 +39,5 @@ pub fn routes() -> Router<AppState> {
             "/v1/links",
             post(admin::create_link_handler).delete(admin::delete_link_handler),
         )
+        .route("/v1/move", post(tree_ops::move_handler))
 }

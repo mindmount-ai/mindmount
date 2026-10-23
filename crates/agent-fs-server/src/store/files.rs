@@ -486,61 +486,74 @@ pub async fn delete_file(
         let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Write).await?;
         let version = locked_version(&mut tx, tenant, node.id).await?;
         check_precondition(precondition, Some((node.id, version)))?;
-
-        let links: Vec<LinkToFile> = sqlx::query_as(
-            "SELECT id, path, acl_node_id FROM nodes WHERE tenant_id = $1 AND target_id = $2",
-        )
-        .bind(tenant)
-        .bind(node.id)
-        .fetch_all(&mut *tx)
-        .await?;
-        sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant)
-            .bind(node.id)
-            .execute(&mut *tx)
-            .await?;
-        record_change(
-            &mut tx,
-            tenant,
-            request,
-            &ChangeRecord {
-                node_id: node.id,
-                op: ChangeOp::Delete,
-                path: &resolved.physical,
-                old_path: None,
-                acl_node_id: node.acl_node_id,
-                old_acl_node_id: None,
-                content_sha256: node.content_sha256.as_deref(),
-                size_bytes: node.size_bytes,
-            },
-        )
-        .await?;
-        for link in &links {
-            let link_path =
-                FsPath::parse(&link.path).map_err(|_| AppError::internal("invalid stored path"))?;
-            record_change(
-                &mut tx,
-                tenant,
-                request,
-                &ChangeRecord {
-                    node_id: link.id,
-                    op: ChangeOp::Unlink,
-                    path: &link_path,
-                    old_path: None,
-                    acl_node_id: link.acl_node_id,
-                    old_acl_node_id: None,
-                    content_sha256: None,
-                    size_bytes: None,
-                },
-            )
-            .await?;
-        }
+        delete_file_locked(&mut tx, tenant, request, &node, &resolved.physical).await?;
         tx.commit().await?;
         return Ok(());
     }
     Err(AppError::unavailable(
         "the path kept changing during the delete; retry",
     ))
+}
+
+/// Deletes one file row and audits `delete`, plus `unlink` for every link that targeted it
+/// (the foreign-key cascade removes those links). The caller holds the path locks and has
+/// checked access and preconditions.
+pub async fn delete_file_locked(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    request: &RequestContext,
+    node: &NodeRow,
+    physical: &FsPath,
+) -> AppResult<()> {
+    let links: Vec<LinkToFile> = sqlx::query_as(
+        "SELECT id, path, acl_node_id FROM nodes WHERE tenant_id = $1 AND target_id = $2",
+    )
+    .bind(tenant)
+    .bind(node.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(node.id)
+        .execute(&mut *conn)
+        .await?;
+    record_change(
+        conn,
+        tenant,
+        request,
+        &ChangeRecord {
+            node_id: node.id,
+            op: ChangeOp::Delete,
+            path: physical,
+            old_path: None,
+            acl_node_id: node.acl_node_id,
+            old_acl_node_id: None,
+            content_sha256: node.content_sha256.as_deref(),
+            size_bytes: node.size_bytes,
+        },
+    )
+    .await?;
+    for link in &links {
+        let link_path =
+            FsPath::parse(&link.path).map_err(|_| AppError::internal("invalid stored path"))?;
+        record_change(
+            conn,
+            tenant,
+            request,
+            &ChangeRecord {
+                node_id: link.id,
+                op: ChangeOp::Unlink,
+                path: &link_path,
+                old_path: None,
+                acl_node_id: link.acl_node_id,
+                old_acl_node_id: None,
+                content_sha256: None,
+                size_bytes: None,
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
