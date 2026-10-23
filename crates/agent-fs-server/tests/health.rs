@@ -12,7 +12,6 @@ async fn health_reports_auth_mode_and_request_id() {
 }
 
 #[tokio::test]
-#[ignore = "enabled in Task 14"]
 async fn errors_carry_the_request_id() {
     let app = common::TestApp::spawn().await;
     let response = app

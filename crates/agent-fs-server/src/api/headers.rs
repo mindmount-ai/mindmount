@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
+use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
 use crate::store::files::Precondition;
 
@@ -108,5 +109,31 @@ pub fn media_type_for(headers: &HeaderMap, path: &FsPath) -> Option<String> {
         mime_guess::from_path(path.name())
             .first()
             .map(|mime| mime.essence_str().to_owned())
+    })
+}
+
+/// One `bytes=` range. Anything else (multiple ranges, malformed, unsatisfiable) gives
+/// `None`, and the full body is served, which HTTP permits.
+pub fn byte_range(headers: &HeaderMap, size: u64) -> Option<ByteRange> {
+    let spec = headers
+        .get(header::RANGE)?
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes=")?;
+    if spec.contains(',') || size == 0 {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let (start, end_inclusive) = match (start.trim(), end.trim()) {
+        ("", suffix) => {
+            let len: u64 = suffix.parse().ok()?;
+            (size.saturating_sub(len), size - 1)
+        }
+        (start, "") => (start.parse().ok()?, size - 1),
+        (start, end) => (start.parse().ok()?, end.parse::<u64>().ok()?.min(size - 1)),
+    };
+    (start <= end_inclusive && start < size).then_some(ByteRange {
+        start,
+        end_exclusive: end_inclusive + 1,
     })
 }

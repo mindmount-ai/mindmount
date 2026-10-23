@@ -72,6 +72,58 @@ pub async fn has_descendants(
     .await?)
 }
 
+/// Whether the caller can read the carrier of any node below `path`: an implicit folder is
+/// visible to them exactly then.
+pub async fn has_readable_descendant(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    path: &FsPath,
+) -> AppResult<bool> {
+    let Some(readable) = readable_carrier_ids(conn, tenant, caller).await? else {
+        return has_descendants(conn, tenant, path).await;
+    };
+    let (lower, upper) = path.descendant_bounds();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
+                        AND acl_node_id = ANY($4::uuid[]))",
+    )
+    .bind(tenant)
+    .bind(lower)
+    .bind(upper)
+    .bind(readable)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+pub async fn read_inline_content(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    node_id: Uuid,
+) -> AppResult<String> {
+    Ok(
+        sqlx::query_scalar("SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(node_id)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
+pub async fn blob_object_key(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    sha256: &[u8],
+) -> AppResult<BlobKey> {
+    let key: String =
+        sqlx::query_scalar("SELECT object_key FROM blobs WHERE tenant_id = $1 AND sha256 = $2")
+            .bind(tenant)
+            .bind(sha256)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(BlobKey::from_stored(key))
+}
+
 /// Resolve, lock the physical path (exclusive) and its ancestors (shared), and resolve again.
 /// Returns `None` when the physical path changed in between; the caller retries in a fresh
 /// transaction.

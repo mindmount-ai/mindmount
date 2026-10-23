@@ -1,25 +1,33 @@
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::etag;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{OriginalUri, State};
+use axum::extract::{OriginalUri, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use super::headers::{
-    CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER, content_digest, content_length,
-    json_header, media_type_for, precondition, text_header,
+    CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER, byte_range, content_digest,
+    content_length, json_header, media_type_for, precondition, text_header,
 };
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::blobs::{BlobKey, BlobStore};
+use crate::blobs::{BlobKey, BlobStore, ByteRange};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
 use crate::store::access::{Need, check};
 use crate::store::audit::RequestContext;
-use crate::store::files::{WriteRequest, commit_write};
+use crate::store::files::{
+    WriteRequest, blob_object_key, commit_write, has_readable_descendant, read_inline_content,
+};
+use crate::store::node::NodeRow;
 use crate::store::resolver::{FollowFinal, resolve};
 
+const PRESIGNED_REDIRECT: &str = "presigned";
+const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 const FILES_URL_PREFIX: &str = "/v1/files/";
 /// Longer keys would exceed what the btree index on `external_key` can hold.
 const MAX_EXTERNAL_KEY_BYTES: usize = 512;
@@ -159,5 +167,226 @@ pub async fn put_file(
     {
         response.headers_mut().insert(header::ETAG, etag);
     }
+    Ok(response)
+}
+
+#[derive(Deserialize, Default)]
+pub struct ReadQuery {
+    pub redirect: Option<String>,
+}
+
+enum Payload {
+    Headers,
+    Inline(String),
+    Blob(BlobKey),
+    Redirect(String),
+}
+
+struct FileRead {
+    node: NodeRow,
+    payload: Payload,
+    /// Bytes in the representation served: the inline text's own length, or the node's size
+    /// for a blob. Headers and ranges use this, never a separately read value.
+    size: u64,
+    range: Option<ByteRange>,
+}
+
+/// A path with no node but nodes below it is a folder to every caller who can see one of
+/// those nodes, and does not exist for everyone else.
+async fn missing_node_error(
+    conn: &mut sqlx::PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    path: &FsPath,
+) -> AppResult<AppError> {
+    if has_readable_descendant(conn, tenant, caller, path).await? {
+        return Ok(AppError::is_a_directory(path));
+    }
+    Ok(AppError::not_found(path))
+}
+
+/// Runs in one read-only snapshot (`tenant_read_tx`), so the version, size and content all
+/// describe the same write even while another request overwrites the file.
+async fn load_file(
+    state: &AppState,
+    caller: &Caller,
+    path: &FsPath,
+    headers: &HeaderMap,
+    query: &ReadQuery,
+    want_body: bool,
+) -> AppResult<Result<FileRead, Response>> {
+    caller.require_read()?;
+    let tenant = state.tenant_id(caller).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let resolved = resolve(
+        &mut tx,
+        tenant,
+        path,
+        FollowFinal::Yes,
+        state.config.limits.max_link_hops,
+    )
+    .await?;
+    let access = check(&mut tx, tenant, caller, &resolved, Need::Read).await;
+    let Some(node) = resolved.node.clone() else {
+        // The nearest carrier may be unreadable while a deeper one is readable.
+        return match access {
+            Err(error) if error.code != ErrorCode::NotFound => Err(error),
+            _ => Err(missing_node_error(&mut tx, tenant, caller, &resolved.physical).await?),
+        };
+    };
+    access?;
+    if node.kind != "file" {
+        return Err(AppError::is_a_directory(path));
+    }
+    let tag = etag(node.id, node.version);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        == Some(tag.as_str())
+    {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response.headers_mut().insert(
+            header::ETAG,
+            HeaderValue::from_str(&tag).expect("etag is ASCII"),
+        );
+        return Ok(Err(response));
+    }
+    let recorded_size = node.size_bytes.unwrap_or(0) as u64;
+    let (payload, size) = match (&node.blob_sha256, want_body) {
+        (_, false) => (Payload::Headers, recorded_size),
+        (None, true) => {
+            let text = read_inline_content(&mut tx, tenant, node.id).await?;
+            let size = text.len() as u64;
+            (Payload::Inline(text), size)
+        }
+        (Some(sha), true) => {
+            let key = blob_object_key(&mut tx, tenant, sha).await?;
+            if query.redirect.as_deref() == Some(PRESIGNED_REDIRECT) {
+                let ttl = std::time::Duration::from_secs(state.config.limits.presign_ttl_secs);
+                (
+                    Payload::Redirect(state.blobs.presign_get(&key, ttl).await?),
+                    recorded_size,
+                )
+            } else {
+                (Payload::Blob(key), recorded_size)
+            }
+        }
+    };
+    tx.commit().await?;
+    let range = byte_range(headers, size);
+    Ok(Ok(FileRead {
+        node,
+        payload,
+        size,
+        range,
+    }))
+}
+
+fn file_headers(response: &mut Response, read: &FileRead, range: Option<ByteRange>) {
+    let size = read.size;
+    let headers = response.headers_mut();
+    let set = |headers: &mut HeaderMap, name: header::HeaderName, value: String| {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            headers.insert(name, value);
+        }
+    };
+    set(headers, header::ETAG, etag(read.node.id, read.node.version));
+    set(
+        headers,
+        header::CONTENT_TYPE,
+        read.node
+            .media_type
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_owned()),
+    );
+    set(headers, header::ACCEPT_RANGES, "bytes".to_owned());
+    match range {
+        Some(range) => {
+            set(
+                headers,
+                header::CONTENT_LENGTH,
+                (range.end_exclusive - range.start).to_string(),
+            );
+            set(
+                headers,
+                header::CONTENT_RANGE,
+                format!("bytes {}-{}/{size}", range.start, range.end_exclusive - 1),
+            );
+        }
+        None => set(headers, header::CONTENT_LENGTH, size.to_string()),
+    }
+}
+
+/// `byte_range` clamps to `size`, which for inline content is the text's own length, so
+/// the slice is always in bounds.
+fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
+    let bytes = bytes::Bytes::copy_from_slice(text.as_bytes());
+    match range {
+        Some(range) => bytes.slice(range.start as usize..range.end_exclusive as usize),
+        None => bytes,
+    }
+}
+
+pub async fn get_file(
+    State(state): State<AppState>,
+    caller: Caller,
+    OriginalUri(uri): OriginalUri,
+    Query(query): Query<ReadQuery>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let path = path_from_uri(&uri)?;
+    let read = match load_file(&state, &caller, &path, &headers, &query, true).await? {
+        Ok(read) => read,
+        Err(not_modified) => return Ok(not_modified),
+    };
+    let status = if read.range.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut response = match &read.payload {
+        Payload::Redirect(url) => {
+            let mut response = StatusCode::FOUND.into_response();
+            response.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::from_str(url)
+                    .map_err(|_| AppError::internal("presigned url is not a valid header"))?,
+            );
+            return Ok(response);
+        }
+        Payload::Inline(text) => (status, inline_body(text, read.range)).into_response(),
+        Payload::Blob(key) => (
+            status,
+            Body::from_stream(state.blobs.get(key, read.range).await?),
+        )
+            .into_response(),
+        Payload::Headers => status.into_response(),
+    };
+    file_headers(&mut response, &read, read.range);
+    Ok(response)
+}
+
+pub async fn head_file(
+    State(state): State<AppState>,
+    caller: Caller,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let path = path_from_uri(&uri)?;
+    let read = match load_file(
+        &state,
+        &caller,
+        &path,
+        &headers,
+        &ReadQuery::default(),
+        false,
+    )
+    .await?
+    {
+        Ok(read) => read,
+        Err(not_modified) => return Ok(not_modified),
+    };
+    let mut response = StatusCode::OK.into_response();
+    file_headers(&mut response, &read, None);
     Ok(response)
 }
