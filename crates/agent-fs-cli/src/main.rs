@@ -86,8 +86,10 @@ async fn main() -> anyhow::Result<()> {
     let tracer_provider = agent_fs_server::telemetry::init_tracing()?;
     let cli = Cli::parse();
     let result = run(cli).await;
-    if let Some(provider) = tracer_provider {
-        provider.shutdown()?;
+    if let Some(provider) = tracer_provider
+        && let Err(error) = provider.shutdown()
+    {
+        tracing::warn!(%error, "could not flush traces on exit");
     }
     result
 }

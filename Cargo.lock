@@ -18,6 +18,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -2874,19 +2875,11 @@ checksum = "1db0d8f1fc9e62caebd0319e11eaec5822b0186c171568f0480b46a0137f9108"
 dependencies = [
  "base64 0.22.1",
  "evmap",
- "http-body-util",
- "hyper 1.12.0",
- "hyper-rustls 0.27.10",
- "hyper-util",
  "indexmap 2.14.2",
- "ipnet",
  "metrics",
  "metrics-util",
  "quanta",
- "rustls 0.23.46",
  "thiserror",
- "tokio",
- "tracing",
 ]
 
 [[package]]

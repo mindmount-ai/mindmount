@@ -134,6 +134,62 @@ async fn every_documented_operation_is_routed() {
     }
 }
 
+/// The router cannot list its routes, so the paths are read from the `api::routes` source.
+const API_ROUTES_SOURCE: &str = include_str!("../src/api/mod.rs");
+const ALL_METHODS: [&str; 6] = ["GET", "HEAD", "PUT", "POST", "DELETE", "PATCH"];
+
+/// Router to document: every path registered in `api::routes` is documented, and every
+/// method a documented path answers is documented (axum serves HEAD with a GET handler).
+#[tokio::test]
+async fn every_routed_operation_is_documented() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let paths = document["paths"].as_object().unwrap();
+
+    let route_pattern = regex::Regex::new(r#"\.route\(\s*"([^"]+)""#).unwrap();
+    let routed: Vec<String> = route_pattern
+        .captures_iter(API_ROUTES_SOURCE)
+        .map(|captures| captures[1].replace("{*path}", "{path}"))
+        .collect();
+    assert_eq!(routed.len(), EXPECTED_PATHS.len(), "{routed:?}");
+    for path in &routed {
+        assert!(
+            paths.contains_key(path),
+            "{path} is routed but not documented"
+        );
+    }
+
+    for (path, operations) in paths {
+        let documented: Vec<String> = operations
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|method| method.to_uppercase())
+            .collect();
+        let url_path = path.replace("{path}", "routed-check.md");
+        for method in ALL_METHODS {
+            let served_by_get = method == "HEAD" && documented.iter().any(|m| m == "GET");
+            if documented.iter().any(|m| m == method) || served_by_get {
+                continue;
+            }
+            let response = app
+                .client
+                .request(
+                    Method::from_bytes(method.as_bytes()).unwrap(),
+                    app.url(&url_path),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                405,
+                "{method} {path} is routed but not documented"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn metrics_count_requests_by_route() {
     let app = common::TestApp::spawn().await;
@@ -157,6 +213,40 @@ async fn metrics_count_requests_by_route() {
         !body.contains(r#"route="/v1/files/m.md""#),
         "raw paths are never labels: {body}"
     );
+}
+
+/// Metrics are public, so a status must be counted as the caller saw it: a request blocked
+/// by a hidden file counts as 404, never as the 409 that would reveal the file.
+#[tokio::test]
+async fn metrics_count_the_concealed_status() {
+    let app = common::TestApp::spawn().await;
+    app.root().put_text("/vault/s.md", "x").await;
+    app.make_carrier("/vault", &[("user", "bob", true, true)])
+        .await;
+    let response = app
+        .user("alice")
+        .request(Method::DELETE, "/v1/files/vault/s.md/x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+
+    let body = app
+        .client
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let file_deletes = |status: &str| {
+        format!(
+            r#"agent_fs_http_requests_total{{method="DELETE",route="/v1/files/{{*path}}",status="{status}"}}"#
+        )
+    };
+    assert!(body.contains(&file_deletes("404")), "{body}");
+    assert!(!body.contains(&file_deletes("409")), "{body}");
 }
 
 #[tokio::test]

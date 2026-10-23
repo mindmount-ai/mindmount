@@ -156,20 +156,22 @@ fn request_span(request: &Request) -> Span {
     )
 }
 
-/// Layers run outermost first: request id, request span, obstruction concealment, then the
-/// route (with request metrics on the `/v1` routes, labelled by route template).
+/// Layers run outermost first: request id, request span, then on every route obstruction
+/// concealment. On the `/v1` routes, request metrics (labelled by route template) wrap the
+/// concealment, so the public metrics count the status the caller saw, never a concealed one.
 pub fn router(state: AppState) -> Router {
+    let conceal = middleware::from_fn_with_state(state.clone(), conceal_obstructions);
     let api = crate::api::routes(&state.config.limits)
         .route("/v1/openapi.json", get(crate::openapi::openapi_json))
+        .route_layer(conceal.clone())
         .route_layer(middleware::from_fn(crate::telemetry::track_requests));
-    Router::new()
+    let operations = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(crate::telemetry::render_metrics))
+        .route_layer(conceal);
+    Router::new()
+        .merge(operations)
         .merge(api)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            conceal_obstructions,
-        ))
         .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(middleware::from_fn(request_id))
         .with_state(state)

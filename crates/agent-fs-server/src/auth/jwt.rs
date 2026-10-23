@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use agent_fs_proto::path::FsPath;
@@ -103,46 +103,38 @@ impl IssuerKeys {
         }
     }
 
-    /// The issuer may have rotated in a key since the last fetch.
-    async fn refetch_for_unknown_kid(&self, kid: &str) -> bool {
+    /// Whether this JWKS issuer has `kid` now: another request may have fetched it since the
+    /// token was checked, or the issuer rotated it in and this call refetches. One fetch runs
+    /// at a time per issuer, and callers wait for it rather than being turned away.
+    async fn obtain_kid(&self, kid: &str) -> bool {
         let Some(source) = &self.jwks else {
             return false;
         };
-        if self.knows_kid(kid) || !source.on_demand.try_begin(Instant::now()) {
+        if self.knows_kid(kid) {
+            return true;
+        }
+        let mut last_fetch = source.last_on_demand_fetch.lock().await;
+        if self.knows_kid(kid) {
+            return true;
+        }
+        let now = Instant::now();
+        if !on_demand_fetch_due(*last_fetch, now) {
             return false;
         }
-        self.refetch(&source.client, &source.url).await
+        *last_fetch = Some(now);
+        self.refetch(&source.client, &source.url).await && self.knows_kid(kid)
     }
 }
 
 struct JwksSource {
     client: reqwest::Client,
     url: String,
-    on_demand: RefreshGate,
+    /// Held while an on-demand fetch runs, so concurrent callers share it.
+    last_on_demand_fetch: tokio::sync::Mutex<Option<Instant>>,
 }
 
-/// Lets one refresh begin per interval.
-struct RefreshGate {
-    interval: Duration,
-    last_began: Mutex<Option<Instant>>,
-}
-
-impl RefreshGate {
-    fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            last_began: Mutex::new(None),
-        }
-    }
-
-    fn try_begin(&self, now: Instant) -> bool {
-        let mut last_began = self.last_began.lock().expect("refresh gate lock");
-        if last_began.is_some_and(|began| now.saturating_duration_since(began) < self.interval) {
-            return false;
-        }
-        *last_began = Some(now);
-        true
-    }
+fn on_demand_fetch_due(last_fetch: Option<Instant>, now: Instant) -> bool {
+    last_fetch.is_none_or(|at| now.saturating_duration_since(at) >= JWKS_ON_DEMAND_INTERVAL)
 }
 
 fn pem_key(pem: &str) -> anyhow::Result<VerifyKey> {
@@ -265,19 +257,20 @@ impl JwtAuthenticator {
         None
     }
 
-    /// When a token names a key id no issuer has, the JWKS issuers refetch their keys
-    /// (each at most once per `JWKS_ON_DEMAND_INTERVAL`) and the token is verified again.
+    /// When verification fails for a token naming a key id, each JWKS issuer makes sure it
+    /// has that key (refetching at most once per `JWKS_ON_DEMAND_INTERVAL`), and the token is
+    /// verified again if any issuer has it.
     async fn verify_with_refresh(&self, token: &str) -> Option<Claims> {
         if let Some(claims) = self.verify(token) {
             return Some(claims);
         }
         let header = decode_header(token).ok()?;
         let kid = header.kid.filter(|_| self.algorithm_allowed(header.alg))?;
-        let mut refreshed = false;
+        let mut obtained = false;
         for issuer in &self.issuers {
-            refreshed |= issuer.refetch_for_unknown_kid(&kid).await;
+            obtained |= issuer.obtain_kid(&kid).await;
         }
-        if refreshed { self.verify(token) } else { None }
+        if obtained { self.verify(token) } else { None }
     }
 }
 
@@ -307,7 +300,7 @@ async fn load_issuer(
             jwks: Some(JwksSource {
                 client: client.clone(),
                 url: url.clone(),
-                on_demand: RefreshGate::new(JWKS_ON_DEMAND_INTERVAL),
+                last_on_demand_fetch: tokio::sync::Mutex::new(None),
             }),
         });
         spawn_jwks_refresh(client.clone(), Arc::clone(&keys), url.clone());
@@ -652,32 +645,70 @@ mod tests {
     }
 
     #[test]
-    fn the_refresh_gate_opens_once_per_interval() {
-        let gate = RefreshGate::new(JWKS_ON_DEMAND_INTERVAL);
+    fn an_on_demand_fetch_is_due_once_per_interval() {
         let start = Instant::now();
-        assert!(gate.try_begin(start));
-        assert!(!gate.try_begin(start));
-        assert!(!gate.try_begin(start + JWKS_ON_DEMAND_INTERVAL - Duration::from_millis(1)));
-        assert!(gate.try_begin(start + JWKS_ON_DEMAND_INTERVAL));
-        assert!(!gate.try_begin(start + JWKS_ON_DEMAND_INTERVAL));
+        assert!(on_demand_fetch_due(None, start));
+        assert!(!on_demand_fetch_due(Some(start), start));
+        assert!(!on_demand_fetch_due(
+            Some(start),
+            start + JWKS_ON_DEMAND_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(on_demand_fetch_due(
+            Some(start),
+            start + JWKS_ON_DEMAND_INTERVAL
+        ));
+    }
+
+    fn jwks_config(url: &str) -> AuthConfig {
+        AuthConfig {
+            mode: AuthMode::Jwt,
+            issuers: vec![IssuerConfig {
+                issuer: ISSUER.into(),
+                audience: AUDIENCE.into(),
+                jwks_url: Some(url.to_owned()),
+                public_key_file: None,
+                hs256_secret_env: None,
+            }],
+            allow_hs256: false,
+        }
+    }
+
+    /// Requests that arrive together with a rotated-in key share one fetch, and each is
+    /// accepted once the key is there, instead of all but the first being turned away.
+    #[tokio::test]
+    async fn concurrent_requests_with_a_new_kid_share_one_fetch() {
+        let (first, rotated) = (KidKey::new("a"), KidKey::new("b"));
+        let server = JwksServer::start(key_set(&[&first])).await;
+        let authenticator = JwtAuthenticator::from_config(&jwks_config(&server.url))
+            .await
+            .unwrap();
+        server.serve(key_set(&[&first, &rotated]));
+
+        let (one, two, three) = (
+            bearer(&rotated.token()),
+            bearer(&rotated.token()),
+            bearer(&rotated.token()),
+        );
+        let (one, two, three) = tokio::join!(
+            authenticator.authenticate(&one),
+            authenticator.authenticate(&two),
+            authenticator.authenticate(&three),
+        );
+        assert!(one.is_ok() && two.is_ok() && three.is_ok());
+        assert_eq!(
+            server.fetches(),
+            2,
+            "the startup fetch and one shared refetch"
+        );
     }
 
     #[tokio::test]
     async fn an_unknown_kid_refetches_the_jwks_at_most_once_per_interval() {
         let (first, rotated, later) = (KidKey::new("a"), KidKey::new("b"), KidKey::new("c"));
         let server = JwksServer::start(key_set(&[&first])).await;
-        let config = AuthConfig {
-            mode: AuthMode::Jwt,
-            issuers: vec![IssuerConfig {
-                issuer: ISSUER.into(),
-                audience: AUDIENCE.into(),
-                jwks_url: Some(server.url.clone()),
-                public_key_file: None,
-                hs256_secret_env: None,
-            }],
-            allow_hs256: false,
-        };
-        let authenticator = JwtAuthenticator::from_config(&config).await.unwrap();
+        let authenticator = JwtAuthenticator::from_config(&jwks_config(&server.url))
+            .await
+            .unwrap();
         assert_eq!(server.fetches(), 1, "the startup fetch");
         assert!(
             authenticator
