@@ -659,3 +659,40 @@ async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
     assert_eq!(body.as_ref(), vec![6u8; BLOB_SIZE].as_slice());
     assert_referenced_blobs_have_objects(&app).await;
 }
+
+/// Restore in place finds the file's path in its first transaction and writes in a second.
+/// If another file took that path in between, the restore must not overwrite it: the write
+/// is bound to the node (and version) the first transaction read.
+#[tokio::test]
+async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
+    let app = TestApp::spawn().await;
+    let change_id = blob_only_in_a_snapshot(&app).await;
+    app.root().put_text("/kept/other.md", "another file").await;
+
+    let mut held = hold_path_lock(&app, "/kept/r.bin").await;
+    let swap_while_parked = async {
+        wait_for_lock_waiters(&app, "/kept/r.bin", 1).await;
+        for (from, to) in [
+            ("/kept/r.bin", "/kept/aside.bin"),
+            ("/kept/other.md", "/kept/r.bin"),
+        ] {
+            sqlx::query("UPDATE nodes SET path = $2 WHERE path = $1")
+                .bind(from)
+                .bind(to)
+                .execute(&mut *held)
+                .await
+                .unwrap();
+        }
+        held.commit().await.unwrap();
+    };
+    let (restored, ()) = tokio::join!(restore_in_place(&app, change_id), swap_while_parked);
+    assert_eq!(restored, 412);
+    let body = app
+        .root()
+        .get_file("/kept/r.bin")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "another file");
+}

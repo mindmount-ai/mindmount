@@ -86,7 +86,7 @@ pub async fn versions_handler(
     post, path = "/v1/restore",
     params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
     request_body = agent_fs_proto::api::RestoreRequest,
-    responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 400, description = "Restore in place, but the file has no current path the caller may use; set `path`", body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError), (status = 412, description = "In place: the file changed, or another file took its path, since the snapshot was read", body = agent_fs_proto::error::ApiError)),
     tag = "history"
 )]
 pub async fn restore_handler(

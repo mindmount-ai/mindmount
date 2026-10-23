@@ -417,9 +417,23 @@ pub async fn restore(
     }
     let mut tx = state.db.tenant_tx(tenant).await?;
     let snapshot = load_snapshot(&mut tx, tenant, caller, body.change_id).await?;
-    let destination = match &body.path {
-        Some(path) => path.clone(),
-        None => current_path(&mut tx, tenant, caller, snapshot.node_id).await?,
+    // In place, the write is bound to the node read here: a file that takes the path before
+    // the write commits is never overwritten (version conflict instead).
+    let (destination, precondition) = match &body.path {
+        Some(path) => (
+            path.clone(),
+            body.if_version
+                .map_or(Precondition::None, Precondition::IfVersion),
+        ),
+        None => {
+            let (path, version) =
+                current_location(&mut tx, tenant, caller, snapshot.node_id).await?;
+            let precondition = Precondition::IfMatch {
+                node_id: snapshot.node_id,
+                version: body.if_version.unwrap_or(version),
+            };
+            (path, precondition)
+        }
     };
     let stored = match (&snapshot.content, &snapshot.blob_sha256) {
         (Some(text), _) => Stored::Inline(text.clone()),
@@ -448,9 +462,7 @@ pub async fn restore(
         media_type: body.path.as_ref().and_then(guess_media_type),
         metadata: None,
         external_key: None,
-        precondition: body
-            .if_version
-            .map_or(Precondition::None, Precondition::IfVersion),
+        precondition,
         op_override: Some(ChangeOp::Restore),
     };
     let outcome = commit_write(state, tenant, caller, request, &write).await?;
@@ -460,27 +472,29 @@ pub async fn restore(
     Ok(outcome.node.to_entry(&destination, true))
 }
 
-/// Where the snapshot's node lives now: the default restore destination. A deleted file needs
-/// an explicit one. A file moved outside the token's `paths` answers like a hidden snapshot.
-async fn current_path(
+/// The default restore destination: where the snapshot's node lives now, at the version read
+/// here. A deleted file needs an explicit destination, and so does a file moved outside the
+/// token's `paths`: the caller cannot tell the two apart, since the snapshot itself is
+/// visible to them either way.
+async fn current_location(
     conn: &mut PgConnection,
     tenant: Uuid,
     caller: &Caller,
     node_id: Uuid,
-) -> AppResult<FsPath> {
-    let current: Option<String> =
-        sqlx::query_scalar("SELECT path FROM nodes WHERE tenant_id = $1 AND id = $2")
+) -> AppResult<(FsPath, i64)> {
+    let current: Option<(String, i64)> =
+        sqlx::query_as("SELECT path, version FROM nodes WHERE tenant_id = $1 AND id = $2")
             .bind(tenant)
             .bind(node_id)
             .fetch_optional(&mut *conn)
             .await?;
-    let current =
-        current.ok_or_else(|| AppError::invalid_request("the file was deleted; set path"))?;
+    let no_current_path = || AppError::invalid_request("the file has no current path; set path");
+    let (current, version) = current.ok_or_else(no_current_path)?;
     let path = stored_path(&current)?;
     if !paths_allow(caller, &[&path]) {
-        return Err(change_not_found());
+        return Err(no_current_path());
     }
-    Ok(path)
+    Ok((path, version))
 }
 
 /// Restore reads the snapshot and writes the destination in separate transactions. Between

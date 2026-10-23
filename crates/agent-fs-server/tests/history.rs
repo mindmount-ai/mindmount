@@ -817,6 +817,89 @@ async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
     assert_eq!(restored.status(), 200);
 }
 
+/// A snapshots anchor at `/kept`, set up with `token`.
+async fn kept_anchor_as(app: &TestApp, token: &str) {
+    let anchor = PutAnchorRequest {
+        path: p("/kept"),
+        snapshots: Some(true),
+    };
+    let response = app
+        .bearer(token, Method::PUT, "/v1/anchors")
+        .json(&anchor)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+}
+
+async fn first_version_by_path(app: &TestApp, token: &str, path: &str) -> VersionsResponse {
+    let response = app
+        .bearer(token, Method::GET, "/v1/versions")
+        .query(&[("path", path)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{path}");
+    response.json().await.unwrap()
+}
+
+/// Restoring in place needs the file's current path. A token fenced to `paths` must not
+/// learn whether a file it snapshotted was deleted or moved outside its paths: both get the
+/// deleted-file answer.
+#[tokio::test]
+async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
+    let (app, jwt, full) = jwt_app().await;
+    let fenced = jwt.token(&app.tenant, "agent", ADMIN_SCOPES, Some(&["/kept/allowed"]));
+    kept_anchor_as(&app, &full).await;
+    put_as(&app, &fenced, "/kept/allowed/moved.md").await;
+    put_as(&app, &fenced, "/kept/allowed/deleted.md").await;
+    let moved = first_version_by_path(&app, &fenced, "/kept/allowed/moved.md").await;
+    let deleted = first_version_by_path(&app, &fenced, "/kept/allowed/deleted.md").await;
+
+    let body = MoveRequest {
+        from: p("/kept/allowed/moved.md"),
+        to: p("/kept/outside/moved.md"),
+        overwrite: false,
+    };
+    let response = app
+        .bearer(&full, Method::POST, "/v1/move")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let response = app
+        .bearer(
+            &full,
+            Method::DELETE,
+            &Actor::file_url("/kept/allowed/deleted.md"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 204);
+
+    let mut answers = Vec::new();
+    for listed in [&moved, &deleted] {
+        let body = RestoreRequest {
+            change_id: listed.versions[0].change_id,
+            path: None,
+            if_version: None,
+        };
+        let response = app
+            .bearer(&fenced, Method::POST, "/v1/restore")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let error: serde_json::Value = response.json().await.unwrap();
+        answers.push((status, error["code"].clone(), error["message"].clone()));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0].0, 400);
+}
+
 #[tokio::test]
 async fn blob_snapshots_are_served_and_restored_from_their_blob() {
     let app = TestApp::spawn().await;
