@@ -1,5 +1,5 @@
 listen_addr = "0.0.0.0:7070"
-database_url = "postgres://agent_fs_server:change-me@localhost:5432/agent_fs"
+database_url = "postgres://agent_fs_server:change-me@localhost:5433/agent_fs"
 
 [auth]
 mode = "jwt"            # or "none" (open mode; also AGENT_FS_AUTH_MODE=none)

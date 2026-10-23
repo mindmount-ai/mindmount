@@ -17,13 +17,14 @@ use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore, ByteRange};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
-use crate::store::access::{Need, check, check_route};
+use crate::store::access::{Need, check};
 use crate::store::audit::RequestContext;
 use crate::store::files::{
-    WriteRequest, blob_object_key, commit_write, has_readable_descendant, read_inline_content,
+    WriteRequest, blob_object_key, commit_write, delete_file, missing_node_error,
+    read_inline_content,
 };
 use crate::store::node::NodeRow;
-use crate::store::resolver::{FollowFinal, Resolved, resolve};
+use crate::store::resolver::{FollowFinal, resolve};
 
 const PRESIGNED_REDIRECT: &str = "presigned";
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
@@ -188,23 +189,6 @@ struct FileRead {
     /// for a blob. Headers and ranges use this, never a separately read value.
     size: u64,
     range: Option<ByteRange>,
-}
-
-/// A path with no node but nodes below it is a folder to every caller who can see one of
-/// those nodes, and does not exist for everyone else. Links and token paths are checked
-/// first so that a hidden link never reveals what lies behind it; errors name the requested
-/// path, never the physical one.
-async fn missing_node_error(
-    conn: &mut sqlx::PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-) -> AppResult<AppError> {
-    check_route(conn, tenant, caller, resolved).await?;
-    if has_readable_descendant(conn, tenant, caller, &resolved.physical).await? {
-        return Ok(AppError::is_a_directory(&resolved.requested));
-    }
-    Ok(AppError::not_found(&resolved.requested))
 }
 
 /// Runs in one read-only snapshot (`tenant_read_tx`), so the version, size and content all
@@ -386,4 +370,31 @@ pub async fn head_file(
     let mut response = StatusCode::OK.into_response();
     file_headers(&mut response, &read, None);
     Ok(response)
+}
+
+pub async fn delete_file_handler(
+    State(state): State<AppState>,
+    caller: Caller,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> AppResult<StatusCode> {
+    caller.require_write()?;
+    let path = path_from_uri(&uri)?;
+    let context = json_header(
+        &headers,
+        CONTEXT_HEADER,
+        state.config.limits.context_header_max_bytes,
+    )?;
+    let tenant = state.tenant_id(&caller).await?;
+    let request = RequestContext::new(&caller, context);
+    delete_file(
+        &state,
+        tenant,
+        &caller,
+        &request,
+        &path,
+        precondition(&headers)?,
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

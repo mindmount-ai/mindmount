@@ -13,7 +13,8 @@ pub fn routes() -> Router<AppState> {
             "/v1/files/{*path}",
             get(files::get_file)
                 .head(files::head_file)
-                .put(files::put_file),
+                .put(files::put_file)
+                .delete(files::delete_file_handler),
         )
         .route("/v1/stat", get(browse::stat))
         .route("/v1/list", get(browse::list))

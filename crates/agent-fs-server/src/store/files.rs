@@ -2,7 +2,7 @@ use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Need, check, readable_carrier_ids};
+use super::access::{Need, check, check_route, readable_carrier_ids};
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
@@ -83,6 +83,23 @@ pub async fn has_readable_descendant(
 ) -> AppResult<bool> {
     let readable = readable_carrier_ids(conn, tenant, caller).await?;
     listing::has_readable_descendant(conn, tenant, path, readable.as_deref()).await
+}
+
+/// A path with no node but nodes below it is a folder to every caller who can see one of
+/// those nodes, and does not exist for everyone else. Links and token paths are checked
+/// first so that a hidden link never reveals what lies behind it; errors name the requested
+/// path, never the physical one.
+pub async fn missing_node_error(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+) -> AppResult<AppError> {
+    check_route(conn, tenant, caller, resolved).await?;
+    if has_readable_descendant(conn, tenant, caller, &resolved.physical).await? {
+        return Ok(AppError::is_a_directory(&resolved.requested));
+    }
+    Ok(AppError::not_found(&resolved.requested))
 }
 
 pub async fn read_inline_content(
@@ -374,4 +391,103 @@ async fn write_locked(
         created: existing.is_none(),
         orphaned_upload,
     })
+}
+
+#[derive(sqlx::FromRow)]
+struct LinkToFile {
+    id: Uuid,
+    path: String,
+    acl_node_id: Uuid,
+}
+
+/// Deletes the file at `path` (following links on the way, never a link at the path itself).
+/// The links that targeted it go with it through the foreign-key cascade; each is audited as
+/// an `unlink`.
+pub async fn delete_file(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    path: &FsPath,
+    precondition: Precondition,
+) -> AppResult<()> {
+    let max_hops = state.config.limits.max_link_hops;
+    for _ in 0..MAX_RESOLVE_ATTEMPTS {
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(resolved) =
+            resolve_and_lock(&mut tx, tenant, path, FollowFinal::No, max_hops).await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        let Some(node) = resolved.node.clone() else {
+            return Err(missing_node_error(&mut tx, tenant, caller, &resolved).await?);
+        };
+        check(&mut tx, tenant, caller, &resolved, Need::Write).await?;
+        match node.kind.as_str() {
+            "link" => {
+                return Err(AppError::invalid_request(
+                    "path is a link; use DELETE /v1/links",
+                ));
+            }
+            "dir" => return Err(AppError::is_a_directory(&resolved.requested)),
+            _ => {}
+        }
+        let version = locked_version(&mut tx, tenant, node.id).await?;
+        check_precondition(precondition, Some((node.id, version)))?;
+
+        let links: Vec<LinkToFile> = sqlx::query_as(
+            "SELECT id, path, acl_node_id FROM nodes WHERE tenant_id = $1 AND target_id = $2",
+        )
+        .bind(tenant)
+        .bind(node.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant)
+            .bind(node.id)
+            .execute(&mut *tx)
+            .await?;
+        record_change(
+            &mut tx,
+            tenant,
+            request,
+            &ChangeRecord {
+                node_id: node.id,
+                op: ChangeOp::Delete,
+                path: &resolved.physical,
+                old_path: None,
+                acl_node_id: node.acl_node_id,
+                old_acl_node_id: None,
+                content_sha256: node.content_sha256.as_deref(),
+                size_bytes: node.size_bytes,
+            },
+        )
+        .await?;
+        for link in &links {
+            let link_path =
+                FsPath::parse(&link.path).map_err(|_| AppError::internal("invalid stored path"))?;
+            record_change(
+                &mut tx,
+                tenant,
+                request,
+                &ChangeRecord {
+                    node_id: link.id,
+                    op: ChangeOp::Unlink,
+                    path: &link_path,
+                    old_path: None,
+                    acl_node_id: link.acl_node_id,
+                    old_acl_node_id: None,
+                    content_sha256: None,
+                    size_bytes: None,
+                },
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        return Ok(());
+    }
+    Err(AppError::unavailable(
+        "the path kept changing during the delete; retry",
+    ))
 }

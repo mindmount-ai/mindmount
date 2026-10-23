@@ -466,3 +466,10 @@ impl Actor<'_> {
             .unwrap()
     }
 }
+
+/// Runs a `SELECT count(*)` query in the app's tenant, under row-level security.
+pub async fn count(app: &TestApp, sql: &'static str) -> i64 {
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap()
+}

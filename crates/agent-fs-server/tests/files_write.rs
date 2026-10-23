@@ -5,14 +5,8 @@ use std::time::Duration;
 use agent_fs_proto::types::EntryMeta;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::{Actor, TestApp, env};
+use common::{Actor, TestApp, count, env};
 use reqwest::Method;
-
-async fn count(app: &TestApp, sql: &'static str) -> i64 {
-    let tenant = app.tenant_uuid().await;
-    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap()
-}
 
 #[tokio::test]
 async fn creates_then_updates_with_versions_and_audit() {
