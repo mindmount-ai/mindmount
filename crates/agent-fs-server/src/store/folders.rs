@@ -5,7 +5,7 @@ use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Need, check, folder_visibility, readable_carrier_ids};
+use super::access::{Need, PermCache, Target, classify_target};
 use super::acl::stored_path;
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
 use super::files::{MAX_RESOLVE_ATTEMPTS, resolve_and_lock, wait_before_attempt};
@@ -39,20 +39,17 @@ async fn check_folder_target(
     caller: &Caller,
     resolved: &Resolved,
 ) -> AppResult<()> {
-    if let Some(node) = resolved.node.as_ref().filter(|node| node.kind != "dir") {
-        check(conn, tenant, caller, resolved, Need::Read).await?;
-        return Err(AppError::invalid_request(if node.kind == "link" {
-            "path is a link; use DELETE /v1/links"
-        } else {
-            "path is a file; use DELETE /v1/files"
-        }));
-    }
-    let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    if folder_visibility(conn, tenant, caller, resolved, readable.as_deref())
-        .await?
-        .is_none()
-    {
-        return Err(AppError::not_found(&resolved.requested));
+    let mut cache = PermCache::default();
+    match classify_target(conn, tenant, caller, resolved, Need::Read, &mut cache).await? {
+        Target::Entry(node, _) => {
+            return Err(AppError::invalid_request(if node.kind == "link" {
+                "path is a link; use DELETE /v1/links"
+            } else {
+                "path is a file; use DELETE /v1/files"
+            }));
+        }
+        Target::Hidden => return Err(AppError::not_found(&resolved.requested)),
+        Target::Folder(_) => {}
     }
     if resolved.physical.is_root() {
         return Err(AppError::invalid_request("the root cannot be deleted"));

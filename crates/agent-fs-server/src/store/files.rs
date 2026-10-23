@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use agent_fs_proto::path::FsPath;
@@ -5,7 +6,11 @@ use futures::TryStreamExt;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Need, check, folder_visibility, readable_carrier_ids};
+use super::access::{
+    Need, Perm, PermCache, check, check_cached, check_carrier_cached, check_route_cached,
+    folder_visibility, readable_carrier_ids,
+};
+use super::acl::stored_path;
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
@@ -104,22 +109,12 @@ pub async fn has_descendants(
     .await?)
 }
 
-async fn is_visible_folder(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-) -> AppResult<bool> {
-    let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    Ok(
-        folder_visibility(conn, tenant, caller, resolved, readable.as_deref())
-            .await?
-            .is_some(),
-    )
-}
-
 fn file_node(resolved: &Resolved) -> Option<&NodeRow> {
     resolved.node.as_ref().filter(|node| node.kind == "file")
+}
+
+fn is_readable(readable: Option<&[Uuid]>, carrier: Uuid) -> bool {
+    readable.is_none_or(|ids| ids.contains(&carrier))
 }
 
 /// Reads and deletes need a file at the path. Anything else is a folder to callers who can
@@ -132,38 +127,174 @@ pub async fn check_existing_file(
     resolved: &Resolved,
     need: Need,
 ) -> AppResult<NodeRow> {
+    let (file, _) = check_existing_file_cached(
+        conn,
+        tenant,
+        caller,
+        resolved,
+        need,
+        &mut PermCache::default(),
+    )
+    .await?;
+    Ok(file)
+}
+
+/// `check_existing_file` with permissions cached across a request, returning the caller's
+/// permission on the file as well.
+pub async fn check_existing_file_cached(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    need: Need,
+    cache: &mut PermCache,
+) -> AppResult<(NodeRow, Perm)> {
     let Some(file) = file_node(resolved) else {
         return Err(
-            if is_visible_folder(conn, tenant, caller, resolved).await? {
-                AppError::is_a_directory(&resolved.requested)
-            } else {
-                AppError::not_found(&resolved.requested)
+            match folder_visibility(conn, tenant, caller, resolved, cache).await? {
+                Some(_) => AppError::is_a_directory(&resolved.requested),
+                None => AppError::not_found(&resolved.requested),
             },
         );
     };
-    check(conn, tenant, caller, resolved, need).await?;
-    Ok(file.clone())
+    let perm = check_cached(conn, tenant, caller, resolved, need, cache).await?;
+    Ok((file.clone(), perm))
 }
 
 /// Writes need a file or a free path. A folder the caller can see is `is_a_directory`
 /// whatever their write access, as a read answers it; an anchor they cannot see is
-/// `not_found`.
+/// `not_found`. Nodes below a free path that the caller cannot see are left to
+/// `reject_nodes_below`.
 pub async fn check_file_write(
     conn: &mut PgConnection,
     tenant: Uuid,
     caller: &Caller,
     resolved: &Resolved,
 ) -> AppResult<()> {
-    if file_node(resolved).is_none() {
-        if is_visible_folder(conn, tenant, caller, resolved).await? {
-            return Err(AppError::is_a_directory(&resolved.requested));
+    let mut cache = PermCache::default();
+    let below = match &resolved.node {
+        Some(_) => None,
+        None => {
+            let readable = cache.readable(conn, tenant, caller).await?;
+            node_below(conn, tenant, &resolved.physical, readable.as_deref()).await?
         }
-        if resolved.node.is_some() {
-            return Err(AppError::not_found(&resolved.requested));
+    };
+    check_file_write_cached(conn, tenant, caller, resolved, below.as_ref(), &mut cache).await
+}
+
+/// `check_file_write` with permissions cached across a request. `below` is a node under a
+/// free path (`node_below`), if any.
+pub async fn check_file_write_cached(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    below: Option<&NodeBelow>,
+    cache: &mut PermCache,
+) -> AppResult<()> {
+    match &resolved.node {
+        Some(node) if node.kind == "file" => {
+            check_cached(conn, tenant, caller, resolved, Need::Write, cache).await?;
+            Ok(())
+        }
+        Some(_) => Err(
+            match folder_visibility(conn, tenant, caller, resolved, cache).await? {
+                Some(_) => AppError::is_a_directory(&resolved.requested),
+                None => AppError::not_found(&resolved.requested),
+            },
+        ),
+        None => {
+            check_route_cached(conn, tenant, caller, resolved, cache).await?;
+            let readable = cache.readable(conn, tenant, caller).await?;
+            if below.is_some_and(|node| is_readable(readable.as_deref(), node.carrier)) {
+                return Err(AppError::is_a_directory(&resolved.requested));
+            }
+            check_carrier_cached(conn, tenant, caller, resolved, Need::Write, cache).await?;
+            Ok(())
         }
     }
-    check(conn, tenant, caller, resolved, Need::Write).await?;
-    Ok(())
+}
+
+/// A node under a new file's path, preferring one the caller can read.
+pub struct NodeBelow {
+    pub carrier: Uuid,
+    pub path: FsPath,
+}
+
+/// For each new physical path with nodes under it, one such node. Bounds are computed in
+/// Rust and passed as columns: under row-level security an index condition must compare
+/// against a parameter or column, never an expression like `p || '/'`.
+pub async fn nodes_below(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    new_paths: &[&FsPath],
+    readable: Option<&[Uuid]>,
+) -> AppResult<HashMap<String, NodeBelow>> {
+    if new_paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let (lowers, uppers): (Vec<String>, Vec<String>) = new_paths
+        .iter()
+        .map(|path| path.descendant_bounds())
+        .unzip();
+    let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
+    let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
+        "SELECT u.p, d.acl_node_id, d.path
+         FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
+         CROSS JOIN LATERAL (
+             SELECT n.acl_node_id, n.path FROM nodes n
+             WHERE n.tenant_id = $1 AND n.path > u.lo AND n.path < u.hi
+             ORDER BY n.acl_node_id = ANY($5::uuid[]) DESC LIMIT 1
+         ) d",
+    )
+    .bind(tenant)
+    .bind(&raw)
+    .bind(&lowers)
+    .bind(&uppers)
+    .bind(readable.unwrap_or_default())
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.into_iter()
+        .map(|(new_path, carrier, path)| {
+            Ok((
+                new_path,
+                NodeBelow {
+                    carrier,
+                    path: stored_path(&path)?,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// `nodes_below` for one path.
+pub async fn node_below(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    path: &FsPath,
+    readable: Option<&[Uuid]>,
+) -> AppResult<Option<NodeBelow>> {
+    Ok(nodes_below(conn, tenant, &[path], readable)
+        .await?
+        .remove(path.as_str()))
+}
+
+/// A new file cannot sit where nodes exist below it. The error names a descendant, so it is
+/// revealed only if the caller can read it; otherwise it carries the obstruction and the
+/// concealment rule decides.
+pub fn reject_nodes_below(
+    resolved: &Resolved,
+    below: Option<&NodeBelow>,
+    readable: Option<&[Uuid]>,
+) -> AppResult<()> {
+    let Some(node) = below else {
+        return Ok(());
+    };
+    let error = AppError::is_a_directory(&resolved.requested);
+    if is_readable(readable, node.carrier) {
+        return Err(error);
+    }
+    Err(error.obstructed_by(resolved.obstruction(node.carrier, node.path.clone())))
 }
 
 pub async fn read_inline_content(
@@ -299,27 +430,8 @@ async fn reject_implicit_folder(
     resolved: &Resolved,
 ) -> AppResult<()> {
     let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    let (lower, upper) = resolved.physical.descendant_bounds();
-    let descendant: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT acl_node_id, path FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
-         ORDER BY acl_node_id = ANY($4::uuid[]) DESC LIMIT 1",
-    )
-    .bind(tenant)
-    .bind(lower)
-    .bind(upper)
-    .bind(readable.as_deref().unwrap_or_default())
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((carrier, path)) = descendant else {
-        return Ok(());
-    };
-    let error = AppError::is_a_directory(&resolved.requested);
-    if readable.is_none_or(|ids| ids.contains(&carrier)) {
-        return Err(error);
-    }
-    let descendant_path =
-        FsPath::parse(&path).map_err(|_| AppError::internal("invalid stored path"))?;
-    Err(error.obstructed_by(resolved.obstruction(carrier, descendant_path)))
+    let below = node_below(conn, tenant, &resolved.physical, readable.as_deref()).await?;
+    reject_nodes_below(resolved, below.as_ref(), readable.as_deref())
 }
 
 async fn ensure_external_key_free(

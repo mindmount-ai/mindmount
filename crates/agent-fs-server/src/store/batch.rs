@@ -11,8 +11,8 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use super::access::{
-    Need, Perm, PermCache, check_cached, check_carrier_cached, check_requested_path, check_route,
-    check_route_cached, folder_visibility, obstruction_answer, paths_allow, readable_carrier_ids,
+    Need, Perm, PermCache, check_requested_path, check_route, obstruction_answer, paths_allow,
+    readable_carrier_ids,
 };
 use super::acl::stored_path;
 use super::audit::{
@@ -20,7 +20,9 @@ use super::audit::{
 };
 use super::edit::validate_metadata;
 use super::files::{
-    MAX_RESOLVE_ATTEMPTS, is_external_key_violation, validate_external_key, wait_before_attempt,
+    MAX_RESOLVE_ATTEMPTS, check_existing_file_cached, check_file_write_cached,
+    is_external_key_violation, nodes_below, reject_nodes_below, validate_external_key,
+    wait_before_attempt,
 };
 use super::locks::lock_paths;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
@@ -150,94 +152,6 @@ async fn resolve_and_lock_batch(
     Ok(unchanged.then_some(locked))
 }
 
-/// A node under a new item's path, preferring one the caller can read.
-struct NodeBelow {
-    carrier: Uuid,
-    path: FsPath,
-}
-
-/// For each new physical path with nodes under it, one such node. Bounds are computed in
-/// Rust and passed as columns: under row-level security an index condition must compare
-/// against a parameter or column, never an expression like `p || '/'`.
-async fn nodes_below(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    new_paths: &[&FsPath],
-    readable: Option<&[Uuid]>,
-) -> AppResult<HashMap<String, NodeBelow>> {
-    if new_paths.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let (lowers, uppers): (Vec<String>, Vec<String>) = new_paths
-        .iter()
-        .map(|path| path.descendant_bounds())
-        .unzip();
-    let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
-    let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
-        "SELECT u.p, d.acl_node_id, d.path
-         FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
-         CROSS JOIN LATERAL (
-             SELECT n.acl_node_id, n.path FROM nodes n
-             WHERE n.tenant_id = $1 AND n.path > u.lo AND n.path < u.hi
-             ORDER BY n.acl_node_id = ANY($5::uuid[]) DESC LIMIT 1
-         ) d",
-    )
-    .bind(tenant)
-    .bind(&raw)
-    .bind(&lowers)
-    .bind(&uppers)
-    .bind(readable.unwrap_or_default())
-    .fetch_all(&mut *conn)
-    .await?;
-    rows.into_iter()
-        .map(|(new_path, carrier, path)| {
-            let path =
-                FsPath::parse(&path).map_err(|_| AppError::internal("invalid stored path"))?;
-            Ok((new_path, NodeBelow { carrier, path }))
-        })
-        .collect()
-}
-
-/// Plan 1's `PUT` rules for one item, in the concealment order: the route, then a folder the
-/// caller can see (`is_a_directory` whatever their write access), then write access, and
-/// only then nodes the caller cannot see (an obstruction, concealed as `not_found`).
-async fn check_item_write(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    below: Option<&NodeBelow>,
-    readable: Option<&[Uuid]>,
-    cache: &mut PermCache,
-) -> AppResult<()> {
-    match &resolved.node {
-        Some(node) if node.kind == "file" => {
-            check_cached(conn, tenant, caller, resolved, Need::Write, cache).await?;
-            Ok(())
-        }
-        Some(_) => {
-            let visible = folder_visibility(conn, tenant, caller, resolved, readable).await?;
-            Err(match visible {
-                Some(_) => AppError::is_a_directory(&resolved.requested),
-                None => AppError::not_found(&resolved.requested),
-            })
-        }
-        None => {
-            check_route_cached(conn, tenant, caller, resolved, cache).await?;
-            let is_readable = |carrier: Uuid| readable.is_none_or(|ids| ids.contains(&carrier));
-            if below.is_some_and(|node| is_readable(node.carrier)) {
-                return Err(AppError::is_a_directory(&resolved.requested));
-            }
-            check_carrier_cached(conn, tenant, caller, resolved, Need::Write, cache).await?;
-            match below {
-                Some(node) => Err(AppError::is_a_directory(&resolved.requested)
-                    .obstructed_by(resolved.obstruction(node.carrier, node.path.clone()))),
-                None => Ok(()),
-            }
-        }
-    }
-}
-
 /// Two items that reach the same file through links would write it twice.
 fn reject_shared_physical(resolved: &[Resolved]) -> AppResult<()> {
     let mut seen = HashSet::new();
@@ -352,27 +266,20 @@ async fn write_locked_batch(
     items: &[WriteBatchItem],
     resolved: &[Resolved],
 ) -> AppResult<Vec<EntryMeta>> {
-    let readable = readable_carrier_ids(conn, tenant, caller).await?;
+    let mut cache = PermCache::default();
+    let readable = cache.readable(conn, tenant, caller).await?;
     let new_paths: Vec<&FsPath> = resolved
         .iter()
         .filter(|r| r.node.is_none())
         .map(|r| &r.physical)
         .collect();
     let below = nodes_below(conn, tenant, &new_paths, readable.as_deref()).await?;
-    let mut cache = PermCache::default();
     for (index, r) in resolved.iter().enumerate() {
         let below = below.get(r.physical.as_str());
-        check_item_write(
-            conn,
-            tenant,
-            caller,
-            r,
-            below,
-            readable.as_deref(),
-            &mut cache,
-        )
-        .await
-        .map_err(at(index))?;
+        check_file_write_cached(conn, tenant, caller, r, below, &mut cache)
+            .await
+            .map_err(at(index))?;
+        reject_nodes_below(r, below, readable.as_deref()).map_err(at(index))?;
     }
     reject_shared_physical(resolved)?;
     // Links can make two items nest physically although their requested paths do not
@@ -718,31 +625,6 @@ async fn item_error_code(
         .map_or(error.code, |answer| answer.code))
 }
 
-/// `check_existing_file` for reads, with carrier permissions cached across the batch: a
-/// file the caller can read, else `is_a_directory` for a folder they can see, else
-/// `not_found`.
-async fn readable_file(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    readable: Option<&[Uuid]>,
-    cache: &mut PermCache,
-) -> AppResult<(NodeRow, Perm)> {
-    match &resolved.node {
-        Some(node) if node.kind == "file" => {
-            let perm = check_cached(conn, tenant, caller, resolved, Need::Read, cache).await?;
-            Ok((node.clone(), perm))
-        }
-        _ => Err(
-            match folder_visibility(conn, tenant, caller, resolved, readable).await? {
-                Some(_) => AppError::is_a_directory(&resolved.requested),
-                None => AppError::not_found(&resolved.requested),
-            },
-        ),
-    }
-}
-
 /// One requested path's outcome once the token's paths cover it: a resolution error, or
 /// the route and the file itself, each answered as the single-file read would.
 async fn read_item(
@@ -750,14 +632,13 @@ async fn read_item(
     tenant: Uuid,
     caller: &Caller,
     resolved: AppResult<Resolved>,
-    readable: Option<&[Uuid]>,
     cache: &mut PermCache,
 ) -> AppResult<Result<(NodeRow, Perm), ErrorCode>> {
     let resolved = match resolved {
         Ok(resolved) => resolved,
         Err(error) => return Ok(Err(item_error_code(conn, tenant, caller, error).await?)),
     };
-    match readable_file(conn, tenant, caller, &resolved, readable, cache).await {
+    match check_existing_file_cached(conn, tenant, caller, &resolved, Need::Read, cache).await {
         Ok(file) => Ok(Ok(file)),
         Err(error) => Ok(Err(item_error_code(conn, tenant, caller, error).await?)),
     }
@@ -847,23 +728,12 @@ async fn read_paths(
 ) -> AppResult<Vec<ReadBatchLine>> {
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve_each(&mut tx, tenant, paths, state.config.limits.max_link_hops).await?;
-    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
     let mut cache = PermCache::default();
     let mut outcomes = Vec::with_capacity(paths.len());
     for (path, resolved) in paths.iter().zip(resolved) {
         let outcome = match check_requested_path(caller, path) {
             Err(error) => Err(error.code),
-            Ok(()) => {
-                read_item(
-                    &mut tx,
-                    tenant,
-                    caller,
-                    resolved,
-                    readable.as_deref(),
-                    &mut cache,
-                )
-                .await?
-            }
+            Ok(()) => read_item(&mut tx, tenant, caller, resolved, &mut cache).await?,
         };
         outcomes.push(outcome);
     }

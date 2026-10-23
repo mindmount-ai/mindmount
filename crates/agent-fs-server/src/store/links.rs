@@ -4,9 +4,7 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{
-    Perm, carrier_perm, check_route, folder_visibility, paths_allow, readable_carrier_ids,
-};
+use super::access::{Perm, PermCache, carrier_perm, check_route, folder_visibility, paths_allow};
 use super::anchors::insert_anchor;
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{
@@ -235,6 +233,5 @@ pub async fn link_target_perm(
         let perm = carrier_perm(conn, tenant, caller, file.acl_node_id).await?;
         return Ok(perm.read.then_some(perm));
     }
-    let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    folder_visibility(conn, tenant, caller, &resolved, readable.as_deref()).await
+    folder_visibility(conn, tenant, caller, &resolved, &mut PermCache::default()).await
 }

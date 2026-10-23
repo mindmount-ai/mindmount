@@ -12,8 +12,8 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{
-    Need, carrier_perm, check, check_requested_path, folder_visibility, paths_allow,
-    readable_carrier_ids,
+    Need, PermCache, Target, carrier_perm, check_requested_path, classify_target,
+    folder_visibility, paths_allow,
 };
 use crate::store::links::link_target_perm;
 use crate::store::listing::list_children;
@@ -48,28 +48,26 @@ pub async fn stat(
     let max_hops = state.config.limits.max_link_hops;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, &path, FollowFinal::No, max_hops).await?;
-    if let Some(link) = resolved.node.as_ref().filter(|node| node.kind == "link") {
-        check(&mut tx, tenant, &caller, &resolved, Need::Read).await?;
-        let target_perm = link_target_perm(&mut tx, tenant, &caller, link, max_hops)
-            .await?
-            .ok_or_else(|| AppError::not_found(&path))?;
-        tx.commit().await?;
-        return Ok(Json(link.to_entry(&path, target_perm.write)));
-    }
-    if let Some(file) = resolved.node.as_ref().filter(|node| node.kind == "file") {
-        let perm = check(&mut tx, tenant, &caller, &resolved, Need::Read).await?;
-        return Ok(Json(file.to_entry(&path, perm.write)));
-    }
-    let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
-    let perm = folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref())
-        .await?
-        .ok_or_else(|| AppError::not_found(&path))?;
+    let mut cache = PermCache::default();
+    let entry =
+        match classify_target(&mut tx, tenant, &caller, &resolved, Need::Read, &mut cache).await? {
+            Target::Entry(link, _) if link.kind == "link" => {
+                let target_perm = link_target_perm(&mut tx, tenant, &caller, link, max_hops)
+                    .await?
+                    .ok_or_else(|| AppError::not_found(&path))?;
+                link.to_entry(&path, target_perm.write)
+            }
+            Target::Entry(file, perm) => file.to_entry(&path, perm.write),
+            // An anchor the caller cannot read shows exactly as `list` shows it: an implicit
+            // folder.
+            Target::Folder(perm) => match &resolved.node {
+                Some(anchor) if perm.read => anchor.to_entry(&path, perm.write),
+                _ => EntryMeta::implicit_dir(path, perm.write),
+            },
+            Target::Hidden => return Err(AppError::not_found(&path)),
+        };
     tx.commit().await?;
-    // An anchor the caller cannot read shows exactly as `list` shows it: an implicit folder.
-    Ok(Json(match &resolved.node {
-        Some(anchor) if perm.read => anchor.to_entry(&path, perm.write),
-        _ => EntryMeta::implicit_dir(path, perm.write),
-    }))
+    Ok(Json(entry))
 }
 
 pub async fn list(
@@ -99,12 +97,12 @@ pub async fn list(
         state.config.limits.max_link_hops,
     )
     .await?;
-    let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
-    let folder_writable =
-        folder_visibility(&mut tx, tenant, &caller, &resolved, readable.as_deref())
-            .await?
-            .ok_or_else(|| AppError::not_found(&path))?
-            .write;
+    let mut cache = PermCache::default();
+    let folder_writable = folder_visibility(&mut tx, tenant, &caller, &resolved, &mut cache)
+        .await?
+        .ok_or_else(|| AppError::not_found(&path))?
+        .write;
+    let readable = cache.readable(&mut tx, tenant, &caller).await?;
     if let Some(file) = resolved.node.as_ref().filter(|node| node.kind == "file") {
         let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
         return Err(AppError::not_a_directory(&path).obstructed_by(obstruction));

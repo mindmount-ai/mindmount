@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::listing::has_readable_descendant;
+use super::node::NodeRow;
 use super::resolver::Resolved;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, Obstruction};
@@ -96,14 +98,10 @@ pub async fn check_route(
     caller: &Caller,
     resolved: &Resolved,
 ) -> AppResult<()> {
-    check_requested_path(caller, &resolved.requested)?;
-    check_traversed_links(conn, tenant, caller, resolved).await?;
-    if !paths_allow(caller, &[&resolved.physical]) {
-        return Err(AppError::forbidden(OUTSIDE_PATHS));
-    }
-    Ok(())
+    check_route_cached(conn, tenant, caller, resolved, &mut PermCache::default()).await
 }
 
+/// `check_route`, then read (and for `Need::Write`, write) access on the node's carrier.
 pub async fn check(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -111,21 +109,25 @@ pub async fn check(
     resolved: &Resolved,
     need: Need,
 ) -> AppResult<Perm> {
-    check_route(conn, tenant, caller, resolved).await?;
-    let perm = carrier_perm(conn, tenant, caller, resolved.carrier_id).await?;
-    if !perm.read {
-        return Err(AppError::not_found(&resolved.requested));
-    }
-    if need == Need::Write && !perm.write {
-        return Err(AppError::forbidden("no write access"));
-    }
-    Ok(perm)
+    check_cached(
+        conn,
+        tenant,
+        caller,
+        resolved,
+        need,
+        &mut PermCache::default(),
+    )
+    .await
 }
 
-/// Carrier permissions already looked up in one request, so a batch queries each carrier
-/// once.
+/// What one request already looked up about the caller's access, so that each carrier's
+/// permission and the readable-carrier set are queried at most once.
 #[derive(Debug, Default)]
-pub struct PermCache(HashMap<Uuid, Perm>);
+pub struct PermCache {
+    perms: HashMap<Uuid, Perm>,
+    /// `readable_carrier_ids`, once looked up.
+    readable: Option<Option<Arc<[Uuid]>>>,
+}
 
 impl PermCache {
     pub async fn perm(
@@ -135,16 +137,35 @@ impl PermCache {
         caller: &Caller,
         carrier: Uuid,
     ) -> AppResult<Perm> {
-        if let Some(perm) = self.0.get(&carrier) {
+        if let Some(perm) = self.perms.get(&carrier) {
             return Ok(*perm);
         }
         let perm = carrier_perm(conn, tenant, caller, carrier).await?;
-        self.0.insert(carrier, perm);
+        self.perms.insert(carrier, perm);
         Ok(perm)
+    }
+
+    /// The carriers the caller may read (`None`: no filter), looked up once.
+    pub async fn readable(
+        &mut self,
+        conn: &mut PgConnection,
+        tenant: Uuid,
+        caller: &Caller,
+    ) -> AppResult<Option<Arc<[Uuid]>>> {
+        if let Some(readable) = &self.readable {
+            return Ok(readable.clone());
+        }
+        let readable = readable_carrier_ids(conn, tenant, caller)
+            .await?
+            .map(Arc::from);
+        self.readable = Some(readable.clone());
+        Ok(readable)
     }
 }
 
-/// `check_route` with cached link carriers, in the same order.
+/// The concealment order for a route, in one place: the token's `paths` on the requested
+/// path, then every traversed link readable (`not_found` otherwise), then `paths` on the
+/// physical path.
 pub async fn check_route_cached(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -216,20 +237,56 @@ pub async fn folder_visibility(
     tenant: Uuid,
     caller: &Caller,
     resolved: &Resolved,
-    readable: Option<&[Uuid]>,
+    cache: &mut PermCache,
 ) -> AppResult<Option<Perm>> {
-    check_route(conn, tenant, caller, resolved).await?;
-    let perm = carrier_perm(conn, tenant, caller, resolved.carrier_id).await?;
+    check_route_cached(conn, tenant, caller, resolved, cache).await?;
+    let perm = cache
+        .perm(conn, tenant, caller, resolved.carrier_id)
+        .await?;
     if resolved.node.is_some() && perm.read {
         return Ok(Some(perm));
     }
-    if !has_readable_descendant(conn, tenant, &resolved.physical, readable).await? {
+    let readable = cache.readable(conn, tenant, caller).await?;
+    if !has_readable_descendant(conn, tenant, &resolved.physical, readable.as_deref()).await? {
         return Ok(None);
     }
     Ok(Some(Perm {
         read: perm.read,
         write: perm.read && perm.write,
     }))
+}
+
+/// What a caller who named a path directly may learn is there.
+pub enum Target<'a> {
+    /// A file or link, with the needed access on its carrier.
+    Entry(&'a NodeRow, Perm),
+    /// A folder (an anchor or an implicit folder) the caller can see; see `folder_visibility`.
+    Folder(Perm),
+    /// Nothing the caller can see.
+    Hidden,
+}
+
+/// The shared rule for a path that may hold a file, a link or a folder: a file or link
+/// needs `need` on its own carrier (with `check`'s errors), anything else is a folder that
+/// must be visible.
+pub async fn classify_target<'a>(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &'a Resolved,
+    need: Need,
+    cache: &mut PermCache,
+) -> AppResult<Target<'a>> {
+    if let Some(node) = resolved.node.as_ref().filter(|node| node.kind != "dir") {
+        let perm = check_cached(conn, tenant, caller, resolved, need, cache).await?;
+        return Ok(Target::Entry(node, perm));
+    }
+    Ok(
+        match folder_visibility(conn, tenant, caller, resolved, cache).await? {
+            Some(perm) => Target::Folder(perm),
+            None => Target::Hidden,
+        },
+    )
 }
 
 /// The answer for a structural error caused by `obstruction`, decided in `check_route`'s
@@ -261,25 +318,6 @@ pub async fn obstruction_answer(
         return Ok(Some(obstruction.concealed()));
     }
     Ok(None)
-}
-
-/// A path reached through a link the caller cannot read does not exist for them, even when
-/// the target's content is readable on its own path.
-pub async fn check_traversed_links(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-) -> AppResult<()> {
-    for link in &resolved.traversed_links {
-        if !carrier_perm(conn, tenant, caller, link.link_carrier)
-            .await?
-            .read
-        {
-            return Err(AppError::not_found(&resolved.requested));
-        }
-    }
-    Ok(())
 }
 
 /// Carriers the caller may read, for `acl_node_id = ANY(..)` filters. `None` means no filter.

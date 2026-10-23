@@ -4,7 +4,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{
-    Need, carrier_perm, check, check_route, folder_visibility, readable_carrier_ids,
+    Need, PermCache, Target, carrier_perm, check_cached, check_route_cached, classify_target,
 };
 use super::acl::{parent_carrier, stored_path};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
@@ -101,19 +101,12 @@ async fn check_source(
     tenant: Uuid,
     caller: &Caller,
     source: &Resolved,
-    readable: Option<&[Uuid]>,
+    cache: &mut PermCache,
 ) -> AppResult<()> {
-    if source.node.as_ref().is_some_and(|node| node.kind != "dir") {
-        check(conn, tenant, caller, source, Need::Write).await?;
-        return Ok(());
+    match classify_target(conn, tenant, caller, source, Need::Write, cache).await? {
+        Target::Entry(..) | Target::Folder(_) => Ok(()),
+        Target::Hidden => Err(AppError::not_found(&source.requested)),
     }
-    if folder_visibility(conn, tenant, caller, source, readable)
-        .await?
-        .is_none()
-    {
-        return Err(AppError::not_found(&source.requested));
-    }
-    Ok(())
 }
 
 /// Any one node under `root`. Used once `folder_visibility` found none of them readable, so
@@ -142,21 +135,12 @@ async fn check_destination(
     tenant: Uuid,
     caller: &Caller,
     destination: &Resolved,
-    readable: Option<&[Uuid]>,
+    cache: &mut PermCache,
 ) -> AppResult<Destination> {
-    if let Some(node) = destination.node.as_ref().filter(|node| node.kind != "dir") {
-        check(conn, tenant, caller, destination, Need::Read).await?;
-        return Ok(if node.kind == "file" {
-            Destination::File
-        } else {
-            Destination::Occupied
-        });
-    }
-    if folder_visibility(conn, tenant, caller, destination, readable)
-        .await?
-        .is_some()
-    {
-        return Ok(Destination::Occupied);
+    match classify_target(conn, tenant, caller, destination, Need::Read, cache).await? {
+        Target::Entry(node, _) if node.kind == "file" => return Ok(Destination::File),
+        Target::Entry(..) | Target::Folder(_) => return Ok(Destination::Occupied),
+        Target::Hidden => {}
     }
     if destination.node.is_some() {
         return Err(AppError::not_found(&destination.requested));
@@ -165,10 +149,9 @@ async fn check_destination(
         let obstruction = destination.obstruction(carrier, stored_path(&path)?);
         return Err(AppError::already_exists(&destination.requested).obstructed_by(obstruction));
     }
-    check(conn, tenant, caller, destination, Need::Write).await?;
+    check_cached(conn, tenant, caller, destination, Need::Write, cache).await?;
     Ok(Destination::Free)
 }
-
 /// The caller needs write access on the destination: every moved node that does not keep an
 /// inner carrier ends up governed by the destination's carrier.
 async fn check_destination_carrier_writable(
@@ -337,12 +320,11 @@ pub async fn move_path(
             tx.rollback().await?;
             continue;
         };
-        check_route(&mut tx, tenant, caller, &source).await?;
-        check_route(&mut tx, tenant, caller, &destination).await?;
-        let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
-        check_source(&mut tx, tenant, caller, &source, readable.as_deref()).await?;
-        let found =
-            check_destination(&mut tx, tenant, caller, &destination, readable.as_deref()).await?;
+        let mut cache = PermCache::default();
+        check_route_cached(&mut tx, tenant, caller, &source, &mut cache).await?;
+        check_route_cached(&mut tx, tenant, caller, &destination, &mut cache).await?;
+        check_source(&mut tx, tenant, caller, &source, &mut cache).await?;
+        let found = check_destination(&mut tx, tenant, caller, &destination, &mut cache).await?;
 
         if destination
             .physical
@@ -354,7 +336,15 @@ pub async fn move_path(
         let replaced = match found {
             Destination::Free => None,
             Destination::File if overwrite && source_is_file => {
-                check(&mut tx, tenant, caller, &destination, Need::Write).await?;
+                check_cached(
+                    &mut tx,
+                    tenant,
+                    caller,
+                    &destination,
+                    Need::Write,
+                    &mut cache,
+                )
+                .await?;
                 destination.node.clone()
             }
             Destination::File | Destination::Occupied => {
