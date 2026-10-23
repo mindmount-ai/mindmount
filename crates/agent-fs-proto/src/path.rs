@@ -1,0 +1,318 @@
+use std::fmt;
+
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use serde::{Deserialize, Serialize};
+
+pub const MAX_PATH_BYTES: usize = 4096;
+pub const MAX_SEGMENT_BYTES: usize = 255;
+
+/// Characters escaped inside one URL path segment.
+const SEGMENT_ESCAPES: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}')
+    .add(b'[')
+    .add(b']')
+    .add(b'\\')
+    .add(b'^')
+    .add(b'|');
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct FsPath(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PathError {
+    #[error("path must start with '/'")]
+    NotAbsolute,
+    #[error("path is longer than {MAX_PATH_BYTES} bytes")]
+    TooLong,
+    #[error("a path segment is longer than {MAX_SEGMENT_BYTES} bytes")]
+    SegmentTooLong,
+    #[error("path contains an empty segment")]
+    EmptySegment,
+    #[error("path contains a '.' or '..' segment")]
+    DotSegment,
+    #[error("path contains a NUL byte")]
+    Nul,
+    #[error("path must not end with '/'")]
+    TrailingSlash,
+    #[error("path is not valid percent-encoded UTF-8")]
+    BadEncoding,
+    #[error("a path segment must not contain '/'")]
+    SlashInSegment,
+}
+
+impl FsPath {
+    pub fn root() -> Self {
+        Self("/".to_owned())
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, PathError> {
+        if !raw.starts_with('/') {
+            return Err(PathError::NotAbsolute);
+        }
+        if raw.len() > MAX_PATH_BYTES {
+            return Err(PathError::TooLong);
+        }
+        if raw.contains('\0') {
+            return Err(PathError::Nul);
+        }
+        if raw == "/" {
+            return Ok(Self::root());
+        }
+        if raw.ends_with('/') {
+            return Err(PathError::TrailingSlash);
+        }
+        for segment in raw[1..].split('/') {
+            validate_segment(segment)?;
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Decodes the URL tail after `/v1/files/` (no leading slash), once per segment, so an
+    /// encoded `%2F` can never create a segment boundary.
+    pub fn from_url_tail(tail: &str) -> Result<Self, PathError> {
+        if tail.is_empty() {
+            return Ok(Self::root());
+        }
+        let mut decoded = Vec::new();
+        for raw_segment in tail.split('/') {
+            let segment = percent_decode_str(raw_segment)
+                .decode_utf8()
+                .map_err(|_| PathError::BadEncoding)?;
+            if segment.contains('/') {
+                return Err(PathError::BadEncoding);
+            }
+            decoded.push(segment.into_owned());
+        }
+        Self::parse(&format!("/{}", decoded.join("/")))
+    }
+
+    pub fn to_url_tail(&self) -> String {
+        self.segments()
+            .map(|segment| utf8_percent_encode(segment, SEGMENT_ESCAPES).to_string())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.0 == "/"
+    }
+
+    pub fn name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or("")
+    }
+
+    pub fn segments(&self) -> impl Iterator<Item = &str> {
+        self.0.split('/').filter(|segment| !segment.is_empty())
+    }
+
+    pub fn parent(&self) -> Option<Self> {
+        if self.is_root() {
+            return None;
+        }
+        let cut = self.0.rfind('/').unwrap_or(0);
+        Some(if cut == 0 {
+            Self::root()
+        } else {
+            Self(self.0[..cut].to_owned())
+        })
+    }
+
+    pub fn ancestors(&self) -> Vec<Self> {
+        let mut chain = Vec::new();
+        let mut current = self.parent();
+        while let Some(path) = current {
+            current = path.parent();
+            chain.push(path);
+        }
+        chain.reverse();
+        chain
+    }
+
+    pub fn ancestors_and_self(&self) -> Vec<Self> {
+        let mut chain = self.ancestors();
+        chain.push(self.clone());
+        chain
+    }
+
+    pub fn join(&self, segment: &str) -> Result<Self, PathError> {
+        if segment.contains('/') {
+            return Err(PathError::SlashInSegment);
+        }
+        Self::parse(&format!("{}{}", self.child_prefix(), segment))
+    }
+
+    pub fn child_prefix(&self) -> String {
+        if self.is_root() {
+            "/".to_owned()
+        } else {
+            format!("{}/", self.0)
+        }
+    }
+
+    /// Descendants are exactly the paths with `lo < path < hi` in byte order.
+    /// `'0'` is the byte after `'/'`, so `p + "0"` is above every `p + "/…"`.
+    pub fn descendant_bounds(&self) -> (String, String) {
+        if self.is_root() {
+            return ("/".to_owned(), "0".to_owned());
+        }
+        (format!("{}/", self.0), format!("{}0", self.0))
+    }
+
+    pub fn is_same_or_descendant_of(&self, other: &FsPath) -> bool {
+        other.is_root() || self.0 == other.0 || self.0.starts_with(&other.child_prefix())
+    }
+
+    /// Replaces the `from` prefix with `to`. The caller guarantees `self` is within `from`.
+    pub fn rebase(&self, from: &FsPath, to: &FsPath) -> FsPath {
+        let rest = if from.is_root() {
+            &self.0[..]
+        } else {
+            &self.0[from.0.len()..]
+        };
+        if rest.is_empty() {
+            return to.clone();
+        }
+        let base = if to.is_root() { "" } else { to.as_str() };
+        FsPath(format!("{base}{rest}"))
+    }
+}
+
+fn validate_segment(segment: &str) -> Result<(), PathError> {
+    if segment.is_empty() {
+        return Err(PathError::EmptySegment);
+    }
+    if segment == "." || segment == ".." {
+        return Err(PathError::DotSegment);
+    }
+    if segment.len() > MAX_SEGMENT_BYTES {
+        return Err(PathError::SegmentTooLong);
+    }
+    Ok(())
+}
+
+impl fmt::Display for FsPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for FsPath {
+    type Error = PathError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<FsPath> for String {
+    fn from(value: FsPath) -> Self {
+        value.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(raw: &str) -> FsPath {
+        FsPath::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn parses_valid_paths() {
+        assert_eq!(p("/").as_str(), "/");
+        assert_eq!(p("/a/b.md").as_str(), "/a/b.md");
+        assert_eq!(p("/ünï cödé/x").as_str(), "/ünï cödé/x");
+    }
+
+    #[test]
+    fn rejects_invalid_paths() {
+        assert_eq!(FsPath::parse("a/b"), Err(PathError::NotAbsolute));
+        assert_eq!(FsPath::parse("/a//b"), Err(PathError::EmptySegment));
+        assert_eq!(FsPath::parse("/a/./b"), Err(PathError::DotSegment));
+        assert_eq!(FsPath::parse("/a/../b"), Err(PathError::DotSegment));
+        assert_eq!(FsPath::parse("/a/"), Err(PathError::TrailingSlash));
+        assert_eq!(FsPath::parse("/a\0b"), Err(PathError::Nul));
+        assert_eq!(
+            FsPath::parse(&format!("/{}", "x".repeat(256))),
+            Err(PathError::SegmentTooLong)
+        );
+        let long = format!("/{}", vec!["y".repeat(200); 25].join("/"));
+        assert_eq!(FsPath::parse(&long), Err(PathError::TooLong));
+    }
+
+    #[test]
+    fn decodes_url_tail_exactly_once() {
+        assert_eq!(
+            FsPath::from_url_tail("reports/q3%20final.md")
+                .unwrap()
+                .as_str(),
+            "/reports/q3 final.md"
+        );
+        assert_eq!(
+            FsPath::from_url_tail("a/100%2525").unwrap().as_str(),
+            "/a/100%25"
+        );
+        assert_eq!(FsPath::from_url_tail("").unwrap(), FsPath::root());
+        assert_eq!(FsPath::from_url_tail("a%2Fb"), Err(PathError::BadEncoding));
+        assert_eq!(FsPath::from_url_tail("a/%FF"), Err(PathError::BadEncoding));
+    }
+
+    #[test]
+    fn encodes_url_tail_round_trip() {
+        let path = p("/a b/c#d?e%f/ü.md");
+        assert_eq!(FsPath::from_url_tail(&path.to_url_tail()).unwrap(), path);
+        assert_eq!(FsPath::root().to_url_tail(), "");
+    }
+
+    #[test]
+    fn navigates_ancestors() {
+        let path = p("/a/b/c.md");
+        assert_eq!(path.name(), "c.md");
+        assert_eq!(path.parent(), Some(p("/a/b")));
+        assert_eq!(FsPath::root().parent(), None);
+        assert_eq!(path.ancestors(), vec![p("/"), p("/a"), p("/a/b")]);
+        assert_eq!(path.ancestors_and_self().last(), Some(&path));
+        assert_eq!(p("/a").join("b").unwrap(), p("/a/b"));
+        assert_eq!(FsPath::root().join("a").unwrap(), p("/a"));
+        assert_eq!(FsPath::root().join("a/b"), Err(PathError::SlashInSegment));
+    }
+
+    #[test]
+    fn computes_descendant_bounds() {
+        assert_eq!(
+            p("/a").descendant_bounds(),
+            ("/a/".to_string(), "/a0".to_string())
+        );
+        assert_eq!(
+            FsPath::root().descendant_bounds(),
+            ("/".to_string(), "0".to_string())
+        );
+        assert_eq!(p("/a").child_prefix(), "/a/");
+        assert_eq!(FsPath::root().child_prefix(), "/");
+    }
+
+    #[test]
+    fn rebases_and_compares_subtrees() {
+        assert!(p("/a/b").is_same_or_descendant_of(&p("/a")));
+        assert!(p("/a").is_same_or_descendant_of(&p("/a")));
+        assert!(!p("/ab").is_same_or_descendant_of(&p("/a")));
+        assert!(p("/x").is_same_or_descendant_of(&FsPath::root()));
+        assert_eq!(p("/a/b/c").rebase(&p("/a"), &p("/z")), p("/z/b/c"));
+        assert_eq!(p("/a").rebase(&p("/a"), &p("/z/y")), p("/z/y"));
+    }
+}
