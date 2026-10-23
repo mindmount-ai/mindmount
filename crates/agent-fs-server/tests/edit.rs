@@ -1,6 +1,6 @@
 mod common;
 
-use agent_fs_proto::api::{EditRequest, PutAnchorRequest, TenantSettings};
+use agent_fs_proto::api::{EditRequest, PutAnchorRequest, SetMetadataRequest, TenantSettings};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use common::{Actor, JwtIssuer, TestApp, add_anchor, count};
@@ -285,4 +285,175 @@ async fn tokens_keep_their_paths_restriction_on_edits() {
         .await
         .unwrap();
     assert_eq!(untouched.text().await.unwrap(), "x");
+}
+
+fn set_metadata(
+    path: &str,
+    metadata: serde_json::Value,
+    if_version: Option<i64>,
+) -> SetMetadataRequest {
+    SetMetadataRequest {
+        path: FsPath::parse(path).unwrap(),
+        metadata,
+        if_version,
+    }
+}
+
+async fn patch_metadata(actor: Actor<'_>, body: &SetMetadataRequest) -> reqwest::Response {
+    actor
+        .request(Method::PATCH, "/v1/metadata")
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn stat(app: &TestApp, path: &str) -> EntryMeta {
+    app.root()
+        .request(Method::GET, "/v1/stat")
+        .query(&[("path", path)])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn metadata_patch_replaces_bumps_version_and_audits() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/m.md", "x").await;
+    let body = set_metadata("/m.md", serde_json::json!({"tags": ["a"]}), Some(1));
+    let response = patch_metadata(app.root(), &body).await;
+    assert_eq!(response.status(), 200);
+    assert!(response.headers().contains_key("etag"));
+    let entry: EntryMeta = response.json().await.unwrap();
+    assert_eq!(entry.version, Some(2));
+    assert_eq!(entry.metadata.unwrap()["tags"][0], "a");
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes WHERE op = 'metadata'").await,
+        1
+    );
+
+    assert_eq!(patch_metadata(app.root(), &body).await.status(), 412);
+}
+
+#[tokio::test]
+async fn metadata_must_be_an_object_within_the_size_limit() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/m.md", "x").await;
+    for not_an_object in [
+        serde_json::json!([1]),
+        serde_json::json!("text"),
+        serde_json::json!(null),
+    ] {
+        let body = set_metadata("/m.md", not_an_object, None);
+        assert_eq!(patch_metadata(app.root(), &body).await.status(), 400);
+    }
+    let huge = set_metadata(
+        "/m.md",
+        serde_json::json!({"blob": "x".repeat(100_000)}),
+        None,
+    );
+    assert_eq!(patch_metadata(app.root(), &huge).await.status(), 413);
+    assert_eq!(
+        stat(&app, "/m.md").await.version,
+        Some(1),
+        "rejected patches change nothing"
+    );
+}
+
+#[tokio::test]
+async fn metadata_patch_through_a_link_changes_the_target() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/m.md", "x").await;
+    app.add_link("/alias.md", "/m.md", false).await;
+    let body = set_metadata("/alias.md", serde_json::json!({"k": 1}), None);
+    assert_eq!(patch_metadata(app.root(), &body).await.status(), 200);
+    assert_eq!(stat(&app, "/m.md").await.metadata.unwrap()["k"], 1);
+}
+
+#[tokio::test]
+async fn metadata_patch_on_folders_answers_like_a_read_does() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/d/x.md", "x").await;
+    app.root().put_text("/vault/s.md", "x").await;
+    add_anchor(&app, "/anchored").await;
+    app.make_carrier("/vault", &[("user", "bob", true, true)])
+        .await;
+
+    for folder in ["/d", "/anchored", "/vault"] {
+        let body = set_metadata(folder, serde_json::json!({}), None);
+        let response = patch_metadata(app.root(), &body).await;
+        assert_eq!(response.status(), 409, "{folder}");
+    }
+    for path in ["/vault", "/nothing"] {
+        let body = set_metadata(path, serde_json::json!({}), None);
+        let response = patch_metadata(app.user("alice"), &body).await;
+        assert_eq!(response.status(), 404, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_hidden_link_does_not_patch_or_reveal_its_target() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/shared/f.md", "keep me").await;
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+    app.add_link("/private/alias", "/shared", true).await;
+    app.add_link("/private/file-alias.md", "/shared/f.md", false)
+        .await;
+
+    for path in ["/private/alias/f.md", "/private/file-alias.md"] {
+        let body = set_metadata(path, serde_json::json!({"k": 1}), None);
+        let response = patch_metadata(app.user("alice"), &body).await;
+        assert_eq!(response.status(), 404, "{path}");
+    }
+    assert_eq!(stat(&app, "/shared/f.md").await.version, Some(1));
+}
+
+#[tokio::test]
+async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
+    let scoped = issuer.token(&app.tenant, "scoped", WRITER_SCOPE, Some(&["/a"]));
+    for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
+        let written = app
+            .client
+            .put(app.url(&Actor::file_url(file)))
+            .bearer_auth(&unrestricted)
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert!(written.status().is_success(), "{file}");
+    }
+    add_anchor(&app, "/outside").await;
+    app.add_link("/a/out", "/outside", true).await;
+
+    let attempt = |path: &str| {
+        app.client
+            .patch(app.url("/v1/metadata"))
+            .bearer_auth(&scoped)
+            .json(&set_metadata(path, serde_json::json!({"k": 1}), None))
+            .send()
+    };
+    for refused in ["/b.md", "/a/out/t.md", "/b.md/x"] {
+        let response = attempt(refused).await.unwrap();
+        assert_eq!(response.status(), 403, "{refused}");
+    }
+    assert_eq!(attempt("/a/f.md").await.unwrap().status(), 200);
+    let untouched: EntryMeta = app
+        .client
+        .get(app.url("/v1/stat"))
+        .query(&[("path", "/outside/t.md")])
+        .bearer_auth(&unrestricted)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(untouched.version, Some(1));
 }

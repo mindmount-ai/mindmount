@@ -1,17 +1,18 @@
 use agent_fs_proto::api::{
     DeleteFolderRequest, DeleteFolderResponse, EditRequest, MoveRequest, MoveResponse,
+    SetMetadataRequest,
 };
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderValue, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 
-use super::headers::request_context;
+use super::headers::{entry_response, request_context};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::AppResult;
 use crate::store::access::check_requested_path;
-use crate::store::edit::edit_file;
+use crate::store::edit::{edit_file, set_metadata};
 use crate::store::folders::delete_folder;
 use crate::store::moves::move_path;
 
@@ -66,13 +67,19 @@ pub async fn edit_handler(
     let tenant = state.tenant_id(&caller).await?;
     let request = request_context(&state, &caller, &headers)?;
     let entry = edit_file(&state, tenant, &caller, &request, &body).await?;
-    let etag = entry
-        .etag
-        .as_deref()
-        .and_then(|etag| HeaderValue::from_str(etag).ok());
-    let mut response = Json(entry).into_response();
-    if let Some(etag) = etag {
-        response.headers_mut().insert(header::ETAG, etag);
-    }
-    Ok(response)
+    Ok(entry_response(StatusCode::OK, entry))
+}
+
+pub async fn metadata_handler(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Json(body): Json<SetMetadataRequest>,
+) -> AppResult<Response> {
+    caller.require_write()?;
+    check_requested_path(&caller, &body.path)?;
+    let tenant = state.tenant_id(&caller).await?;
+    let request = request_context(&state, &caller, &headers)?;
+    let entry = set_metadata(&state, tenant, &caller, &request, &body).await?;
+    Ok(entry_response(StatusCode::OK, entry))
 }

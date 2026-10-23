@@ -1,6 +1,5 @@
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::etag;
-use axum::Json;
 use axum::body::Body;
 use axum::extract::{OriginalUri, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -10,7 +9,8 @@ use uuid::Uuid;
 
 use super::headers::{
     CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER, byte_range, content_digest,
-    content_length, json_header, json_object_header, media_type_for, precondition, text_header,
+    content_length, entry_response, json_header, json_object_header, media_type_for, precondition,
+    text_header,
 };
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -141,15 +141,7 @@ pub async fn put_file(
     } else {
         StatusCode::OK
     };
-    let mut response = (status, Json(&entry)).into_response();
-    if let Some(etag) = entry
-        .etag
-        .as_deref()
-        .and_then(|etag| HeaderValue::from_str(etag).ok())
-    {
-        response.headers_mut().insert(header::ETAG, etag);
-    }
-    Ok(response)
+    Ok(entry_response(status, entry))
 }
 
 #[derive(Deserialize, Default)]

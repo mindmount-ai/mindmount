@@ -1,6 +1,9 @@
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::types::parse_etag;
-use axum::http::{HeaderMap, header};
+use axum::Json;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
@@ -19,6 +22,19 @@ const CONTENT_DIGEST_HEADER: &str = "content-digest";
 const GENERIC_BINARY: &str = "application/octet-stream";
 const SHA256_DIGEST_PREFIX: &str = "sha-256=:";
 const ANY_ETAG: &str = "*";
+
+/// The entry as JSON, with its `ETag` header.
+pub fn entry_response(status: StatusCode, entry: EntryMeta) -> Response {
+    let etag = entry
+        .etag
+        .as_deref()
+        .and_then(|etag| HeaderValue::from_str(etag).ok());
+    let mut response = (status, Json(entry)).into_response();
+    if let Some(etag) = etag {
+        response.headers_mut().insert(header::ETAG, etag);
+    }
+    response
+}
 
 /// `?path=` for endpoints that address one path.
 #[derive(Deserialize)]

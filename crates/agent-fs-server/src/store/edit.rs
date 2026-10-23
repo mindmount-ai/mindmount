@@ -1,15 +1,15 @@
 use std::convert::Infallible;
 
-use agent_fs_proto::api::EditRequest;
+use agent_fs_proto::api::{EditRequest, SetMetadataRequest};
 use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 use uuid::Uuid;
 
 use super::access::Need;
-use super::audit::{ChangeOp, RequestContext};
+use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{
     MAX_RESOLVE_ATTEMPTS, Precondition, WriteRequest, check_existing_file, delete_orphaned_upload,
-    locked_version, read_text, resolve_and_lock, wait_before_attempt, write_locked,
+    fetch_node, locked_version, read_text, resolve_and_lock, wait_before_attempt, write_locked,
 };
 use super::resolver::FollowFinal;
 use crate::app::AppState;
@@ -128,4 +128,79 @@ pub async fn edit_file(
     Err(AppError::unavailable(
         "the path kept changing during the edit; retry",
     ))
+}
+
+fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) -> AppResult<()> {
+    if !metadata.is_object() {
+        return Err(AppError::invalid_request("metadata must be a JSON object"));
+    }
+    if metadata.to_string().len() > max_bytes {
+        return Err(AppError::too_large(format!(
+            "metadata exceeds {max_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Replaces the metadata of the file at the requested path (following links like a write).
+pub async fn set_metadata(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    body: &SetMetadataRequest,
+) -> AppResult<EntryMeta> {
+    let limits = &state.config.limits;
+    validate_metadata(&body.metadata, limits.metadata_max_bytes)?;
+    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+        wait_before_attempt(attempt).await;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(resolved) = resolve_and_lock(
+            &mut tx,
+            tenant,
+            &body.path,
+            FollowFinal::Yes,
+            limits.max_link_hops,
+        )
+        .await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Write).await?;
+        let version = locked_version(&mut tx, tenant, node.id).await?;
+        if body.if_version.is_some_and(|expected| expected != version) {
+            return Err(AppError::version_conflict("file changed since it was read"));
+        }
+        sqlx::query(
+            "UPDATE nodes SET metadata = $3, version = version + 1, modified_by = $4, modified_at = now()
+             WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant)
+        .bind(node.id)
+        .bind(&body.metadata)
+        .bind(&request.actor)
+        .execute(&mut *tx)
+        .await?;
+        record_change(
+            &mut tx,
+            tenant,
+            request,
+            &ChangeRecord {
+                node_id: node.id,
+                op: ChangeOp::Metadata,
+                path: &resolved.physical,
+                old_path: None,
+                acl_node_id: node.acl_node_id,
+                old_acl_node_id: None,
+                content_sha256: None,
+                size_bytes: None,
+            },
+        )
+        .await?;
+        let updated = fetch_node(&mut tx, tenant, node.id).await?;
+        tx.commit().await?;
+        return Ok(updated.to_entry(&body.path, true));
+    }
+    Err(AppError::unavailable("the path kept changing; retry"))
 }

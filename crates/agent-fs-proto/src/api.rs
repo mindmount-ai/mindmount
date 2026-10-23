@@ -90,6 +90,13 @@ pub struct ReadableIdsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetMetadataRequest {
+    pub path: FsPath,
+    pub metadata: serde_json::Value,
+    pub if_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditRequest {
     pub path: FsPath,
     pub old: String,

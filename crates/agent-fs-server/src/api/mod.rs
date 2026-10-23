@@ -5,7 +5,7 @@ pub mod headers;
 pub mod tree_ops;
 
 use axum::Router;
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 
 use crate::app::AppState;
 
@@ -40,6 +40,7 @@ pub fn routes() -> Router<AppState> {
             post(admin::create_link_handler).delete(admin::delete_link_handler),
         )
         .route("/v1/edit", post(tree_ops::edit_handler))
+        .route("/v1/metadata", patch(tree_ops::metadata_handler))
         .route("/v1/move", post(tree_ops::move_handler))
         .route("/v1/delete-folder", post(tree_ops::delete_folder_handler))
 }
