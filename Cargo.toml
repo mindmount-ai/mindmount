@@ -6,3 +6,11 @@ members = ["crates/*"]
 edition = "2024"
 license = "MIT"
 publish = false
+
+# Keep debug builds small: line numbers for our crates, no debug info for dependencies.
+# Full debug info left ~40 GB of stale object files behind over a few dozen test builds.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
