@@ -37,16 +37,48 @@ so the server logs that row-level security is bypassed; production does not (see
   RS256. A token naming an unknown key id triggers a JWKS refetch, at most once every 30 s
   per issuer.
 
+  HS256 (a shared secret) is off by default. To accept it from one issuer, set
+  `auth.allow_hs256 = true` and name the environment variable holding the secret, which
+  must be at least 32 bytes; the secret itself never goes in the config file:
+
+  ```toml
+  [auth]
+  allow_hs256 = true
+
+  [[auth.issuers]]
+  issuer = "https://app.example.com"
+  audience = "agent-fs"
+  hs256_secret_env = "AGENT_FS_ISSUER_SECRET"
+  ```
+
 - **`none`** (open mode, development only). The caller is taken from headers:
   `x-agent-fs-tenant` (default `default`), `x-agent-fs-principal`, `x-agent-fs-groups`
   (comma-separated) and `x-agent-fs-scope`. Without a principal the request runs as root.
 
-For development:
+### Development tokens
+
+`agent-fs.example.toml` trusts the development issuer `agent-fs-dev` with the key in
+`./dev-keys`, which is what `agent-fs token mint` signs for by default (issuer
+`agent-fs-dev`, audience `agent-fs`; override with `--issuer` and `--audience`). From
+`apps/agent-fs`:
 
 ```bash
+docker compose up -d postgres s3
+agent-fs migrate --database-url postgres://postgres:postgres@localhost:5433/agent_fs
+docker compose exec postgres psql -U postgres -d agent_fs \
+  -c "CREATE ROLE agent_fs_server LOGIN PASSWORD 'change-me' IN ROLE agent_fs_app"
 agent-fs keys generate --out ./dev-keys
-agent-fs token mint --key ./dev-keys/issuer.key --tenant demo --sub alice --scope "fs:read fs:write"
+AWS_ACCESS_KEY_ID=dev AWS_SECRET_ACCESS_KEY=dev agent-fs serve --config agent-fs.example.toml &
+
+export AGENT_FS_TOKEN=$(agent-fs token mint --key ./dev-keys/issuer.key \
+  --tenant demo --sub alice --scope "fs:read fs:write fs:admin")
+curl -H "Authorization: Bearer $AGENT_FS_TOKEN" -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
+agent-fs ls /docs                      # the CLI reads AGENT_FS_TOKEN
 ```
+
+A new tenant's root carries no ACL entries, so only `fs:admin` tokens can use it until an
+admin grants access (`PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs`
+is not installed.
 
 ## Concepts
 
