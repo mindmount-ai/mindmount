@@ -238,6 +238,8 @@ pub enum GrepOutput {
     Count,
 }
 
+/// Searches the inline files under `path`. Results come in search-scope order (the root
+/// folder, then each followed link), and in path order within a scope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrepRequest {
     pub path: FsPath,
@@ -256,7 +258,9 @@ pub struct GrepRequest {
     pub limit: Option<usize>,
 }
 
-/// One NDJSON line of a `grep` response. The last line is always `Summary`.
+/// One NDJSON line of a `grep` response. Results come in search-scope order (the root
+/// folder, then each followed link), and in path order within a scope; the last line is
+/// always `Summary`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GrepLine {

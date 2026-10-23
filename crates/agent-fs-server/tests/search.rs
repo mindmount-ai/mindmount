@@ -717,3 +717,18 @@ async fn a_paths_token_greps_nothing_outside_its_paths() {
     assert_eq!(grep_with_token("/a").await.unwrap().status(), 403);
     assert_eq!(grep_with_token("/me/out").await.unwrap().status(), 403);
 }
+
+#[tokio::test]
+async fn a_nul_in_the_pattern_searches_without_a_prefilter() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/kb/a.md", "abcd").await;
+    let escaped = grep(app.root(), &grep_request("/kb", r"ab\x00cd")).await;
+    assert!(matches(&escaped).is_empty());
+    assert_eq!(summary(&escaped), (true, None, 0));
+
+    let mut fixed = grep_request("/kb", "ab\u{0}cd");
+    fixed.fixed = true;
+    let literal = grep(app.root(), &fixed).await;
+    assert!(matches(&literal).is_empty());
+    assert_eq!(summary(&literal), (true, None, 0));
+}

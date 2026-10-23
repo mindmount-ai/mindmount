@@ -526,7 +526,8 @@ const GREP_PAGE_SQL: &str = r#"SELECT path, content FROM nodes
 /// Literals at least one of which every match contains, or `None` when no safe pre-filter
 /// exists. Prefix and suffix sets are both tried, keeping the set whose shortest literal is
 /// longest (it filters best). Case-insensitive literals are ASCII-lowercased; a non-ASCII
-/// one disables the pre-filter, since SQL folds ASCII only.
+/// one disables the pre-filter, since SQL folds ASCII only. So does a literal with a NUL,
+/// which Postgres text cannot hold (no stored text contains one either).
 pub fn required_literals(pattern: &str, case_insensitive: bool) -> Option<Vec<String>> {
     let hir = ParserBuilder::new().build().parse(pattern).ok()?;
     [ExtractKind::Prefix, ExtractKind::Suffix]
@@ -541,6 +542,7 @@ pub fn required_literals(pattern: &str, case_insensitive: bool) -> Option<Vec<St
             for literal in literals {
                 let text = std::str::from_utf8(literal.as_bytes()).ok()?;
                 if text.len() < MIN_PREFILTER_LITERAL_BYTES
+                    || text.contains('\0')
                     || (case_insensitive && !text.is_ascii())
                 {
                     return None;
@@ -706,17 +708,17 @@ impl GrepRun {
     fn push(&mut self, line: GrepLine) -> AppResult<bool> {
         let cost = line_bytes(&line)?;
         if cost > self.response_bytes_left {
-            self.reason = Some(TruncatedReason::Bytes);
-            return Ok(false);
+            return Ok(self.stop(TruncatedReason::Bytes));
         }
         self.response_bytes_left -= cost;
         self.lines.push(line);
         Ok(true)
     }
 
-    /// Stops the search for `reason`.
+    /// Stops the search for `reason`. An earlier reason (`scopes`, found before the scan)
+    /// is kept, as in `glob`.
     fn stop(&mut self, reason: TruncatedReason) -> bool {
-        self.reason = Some(reason);
+        self.reason.get_or_insert(reason);
         false
     }
 
@@ -1007,6 +1009,10 @@ mod tests {
     fn refuses_unsafe_prefilters() {
         assert!(required_literals(r"\d{4}", false).is_none());
         assert!(required_literals("a|bc", false).is_none(), "1-byte literal");
+        assert!(
+            required_literals("ab\\x00cd", false).is_none(),
+            "Postgres text cannot hold a NUL"
+        );
         assert!(
             required_literals("Ünïcode", true).is_none(),
             "non-ASCII with case folding"

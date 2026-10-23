@@ -167,6 +167,7 @@ impl Limits {
             ("glob_max", self.glob_max as u64),
             ("grep_max", self.grep_max as u64),
             ("regex_size_limit", self.regex_size_limit as u64),
+            ("grep_max_scan_bytes", self.grep_max_scan_bytes),
         ];
         match must_be_positive.iter().find(|(_, value)| *value == 0) {
             Some((name, _)) => Err(format!("limits.{name} must be at least 1")),
@@ -274,6 +275,7 @@ mod tests {
             "glob_max",
             "grep_max",
             "regex_size_limit",
+            "grep_max_scan_bytes",
         ];
         for limit in positive {
             Jail::expect_with(|jail| {
