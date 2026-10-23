@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use agent_fs_proto::api::{GrepOutput, GrepRequest, WriteBatchItem, WriteBatchRequest};
 use agent_fs_proto::path::FsPath;
 use common::{Actor, TestApp, env, neighbour_roots_sql, p};
-use reqwest::Method;
+use futures::future::join_all;
+use reqwest::{Method, Request, RequestBuilder};
 
 const SEEDED_FILES: i64 = 110_000;
 const NEIGHBOURS: i64 = 20;
@@ -20,6 +21,9 @@ const FILES_PER_NEIGHBOUR: i64 = 5_000;
 const POINT_SAMPLES: usize = 200;
 const LIST_SAMPLES: usize = 50;
 const GREP_SAMPLES: usize = 5;
+const WARM_UP_WAVES: usize = 3;
+/// Rounds of untimed warm-up batches, apart from the timed and the lock-measuring ones.
+const WARM_UP_ROUND: usize = 100;
 const BATCH_ROUNDS: usize = 3;
 const BATCH_ITEMS: usize = 1_000;
 const SHALLOW_BATCH_FOLDERS: usize = 50;
@@ -51,21 +55,47 @@ fn percentile(samples: &mut [Duration], pct: f64) -> Duration {
     samples[((samples.len() as f64 - 1.0) * pct).round() as usize]
 }
 
-/// Times `runs` requests. `call` returns `RequestBuilder::send()`'s future as is.
-async fn time<F, Fut>(runs: usize, mut call: F) -> Vec<Duration>
-where
-    F: FnMut(usize) -> Fut,
-    Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
-{
-    let mut samples = Vec::with_capacity(runs);
-    for i in 0..runs {
+/// Builds `runs` requests (bodies serialized) before any is timed.
+fn build(runs: usize, mut make: impl FnMut(usize) -> RequestBuilder) -> Vec<Request> {
+    (0..runs).map(|i| make(i).build().unwrap()).collect()
+}
+
+/// Sends `request` and reads the whole body; the response must be a success.
+async fn execute(app: &TestApp, request: Request) {
+    let response = app.client.execute(request).await.expect("request failed");
+    assert!(response.status().is_success(), "{}", response.status());
+    response.bytes().await.unwrap();
+}
+
+/// Times each request, one after another; building them is not timed.
+async fn time(app: &TestApp, requests: Vec<Request>) -> Vec<Duration> {
+    let mut samples = Vec::with_capacity(requests.len());
+    for request in requests {
         let started = Instant::now();
-        let response = call(i).await.expect("request failed");
-        assert!(response.status().is_success(), "{}", response.status());
-        response.bytes().await.unwrap();
+        execute(app, request).await;
         samples.push(started.elapsed());
     }
     samples
+}
+
+/// Sends the requests all at once, so they spread over the pooled connections.
+async fn send_together(app: &TestApp, requests: Vec<Request>) {
+    join_all(requests.into_iter().map(|request| execute(app, request))).await;
+}
+
+/// The spec targets are steady-state: opens every pooled database connection, then sends
+/// each kind of request in waves as wide as the pool, so each connection has prepared the
+/// statements before sampling starts.
+async fn warm_up(app: &TestApp, kinds: &[&dyn Fn(usize) -> RequestBuilder]) {
+    let connections = app.state.config.limits.db_max_connections as usize;
+    let opened = join_all((0..connections).map(|_| app.state.db.pool().acquire())).await;
+    assert!(opened.iter().all(Result::is_ok));
+    drop(opened);
+    for _ in 0..WARM_UP_WAVES {
+        for kind in kinds {
+            send_together(app, build(connections, kind)).await;
+        }
+    }
 }
 
 fn doc_path(i: usize) -> String {
@@ -103,9 +133,9 @@ fn batch_request(paths: Vec<FsPath>) -> WriteBatchRequest {
     WriteBatchRequest { items }
 }
 
-/// `lock_paths` issues one advisory-lock statement per distinct path: every item's path
-/// (exclusive) and every ancestor (shared).
-fn advisory_lock_statements(paths: &[FsPath]) -> usize {
+/// `lock_paths` takes one advisory lock per distinct path, all in one statement: every
+/// item's path (exclusive) and every ancestor (shared).
+fn advisory_locks_taken(paths: &[FsPath]) -> usize {
     let mut locked = BTreeSet::new();
     for path in paths {
         locked.insert(path.as_str().to_owned());
@@ -179,7 +209,7 @@ async fn server_setting(name: &str) -> String {
 
 struct BatchLocks {
     name: &'static str,
-    statements: usize,
+    locks_taken: usize,
     peak: LockPeak,
 }
 
@@ -191,7 +221,7 @@ async fn measure_batch_locks(
     path_of: fn(usize, usize) -> String,
 ) -> BatchLocks {
     let paths = batch_paths(round, path_of);
-    let statements = advisory_lock_statements(&paths);
+    let locks_taken = advisory_locks_taken(&paths);
     let request = app
         .root()
         .request(Method::POST, "/v1/write-batch")
@@ -201,7 +231,7 @@ async fn measure_batch_locks(
     assert!(response.status().is_success(), "{}", response.status());
     BatchLocks {
         name,
-        statements,
+        locks_taken,
         peak,
     }
 }
@@ -216,26 +246,20 @@ async fn server_side_targets() {
     app.owner_sql(&seed_files_sql(TENANT, SEEDED_FILES)).await;
     app.owner_raw("ANALYZE nodes;").await;
 
-    let mut stat = time(POINT_SAMPLES, |i| {
+    let stat_request = |i: usize| {
         app.root()
             .request(Method::GET, "/v1/stat")
             .query(&[("path", doc_path(i))])
-            .send()
-    })
-    .await;
-    let mut read = time(POINT_SAMPLES, |i| {
+    };
+    let read_request = |i: usize| {
         app.root()
             .request(Method::GET, &Actor::file_url(&doc_path(i)))
-            .send()
-    })
-    .await;
-    let mut list = time(LIST_SAMPLES, |_| {
+    };
+    let list_request = |_: usize| {
         app.root()
             .request(Method::GET, "/v1/list")
             .query(&[("path", "/kb/companies"), ("limit", "100")])
-            .send()
-    })
-    .await;
+    };
     let grep = GrepRequest {
         path: p("/kb"),
         pattern: "pricing tiers".into(),
@@ -246,26 +270,41 @@ async fn server_side_targets() {
         context_lines: 0,
         limit: Some(1_000),
     };
-    let mut grep_runs = time(GREP_SAMPLES, |_| {
-        app.root()
-            .request(Method::POST, "/v1/grep")
-            .json(&grep)
-            .send()
-    })
-    .await;
-    let mut shallow_batches = time(BATCH_ROUNDS, |round| {
+    let grep_request = |_: usize| app.root().request(Method::POST, "/v1/grep").json(&grep);
+    let batch = |round: usize, path_of: fn(usize, usize) -> String| {
         app.root()
             .request(Method::POST, "/v1/write-batch")
-            .json(&batch_request(batch_paths(round, shallow_batch_path)))
-            .send()
-    })
+            .json(&batch_request(batch_paths(round, path_of)))
+    };
+
+    // The first request of each kind, on a fresh pool: reported, not held to the targets.
+    let cold = [
+        ("stat", time(&app, build(1, stat_request)).await[0]),
+        ("inline read", time(&app, build(1, read_request)).await[0]),
+        ("list", time(&app, build(1, list_request)).await[0]),
+    ];
+    warm_up(
+        &app,
+        &[&stat_request, &read_request, &list_request, &grep_request],
+    )
     .await;
-    let mut deep_batches = time(BATCH_ROUNDS, |round| {
-        app.root()
-            .request(Method::POST, "/v1/write-batch")
-            .json(&batch_request(batch_paths(round, deep_batch_path)))
-            .send()
-    })
+    for path_of in [shallow_batch_path, deep_batch_path] {
+        time(&app, vec![batch(WARM_UP_ROUND, path_of).build().unwrap()]).await;
+    }
+
+    let mut stat = time(&app, build(POINT_SAMPLES, stat_request)).await;
+    let mut read = time(&app, build(POINT_SAMPLES, read_request)).await;
+    let mut list = time(&app, build(LIST_SAMPLES, list_request)).await;
+    let mut grep_runs = time(&app, build(GREP_SAMPLES, grep_request)).await;
+    let mut shallow_batches = time(
+        &app,
+        build(BATCH_ROUNDS, |round| batch(round, shallow_batch_path)),
+    )
+    .await;
+    let mut deep_batches = time(
+        &app,
+        build(BATCH_ROUNDS, |round| batch(round, deep_batch_path)),
+    )
     .await;
     let lock_rows = [
         measure_batch_locks(&app, "write-batch 1000", BATCH_ROUNDS, shallow_batch_path).await,
@@ -308,6 +347,10 @@ async fn server_side_targets() {
     for (name, p50, p99) in &rows {
         println!("{name:<34} {p50:>10.2?} {p99:>10.2?}");
     }
+    println!("\n{:<34} {:>10}", "cold first request", "time");
+    for (name, elapsed) in &cold {
+        println!("{name:<34} {elapsed:>10.2?}");
+    }
     println!(
         "\ndatabase round trip p50 = {:.2?}, max_locks_per_transaction = {}, max_connections = {}",
         database_round_trip_p50().await,
@@ -316,12 +359,12 @@ async fn server_side_targets() {
     );
     println!(
         "{:<34} {:>16} {:>15} {:>15}",
-        "batch", "lock statements", "peak advisory", "peak pg_locks"
+        "batch", "advisory locks", "peak advisory", "peak pg_locks"
     );
     for locks in &lock_rows {
         println!(
             "{:<34} {:>16} {:>15} {:>15}",
-            locks.name, locks.statements, locks.peak.advisory, locks.peak.all
+            locks.name, locks.locks_taken, locks.peak.advisory, locks.peak.all
         );
     }
 

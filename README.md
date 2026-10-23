@@ -106,14 +106,15 @@ See `agent-fs.example.toml` for a full file.
    ```
 
 2. **Lock table.** Writes take one transaction-scoped advisory lock per path: the written
-   path exclusively and every ancestor folder shared. A single-file write, move, link or ACL
-   change needs only a few dozen. A `write-batch` needs one per distinct path across its
-   items, roughly `items × (ancestor folders not shared with other items + 1)`, plus about
-   100 relation locks. Measured on 1,000-item batches (`tests/bench.rs`):
+   path exclusively and every ancestor folder shared, all in one statement in a global path
+   order. A single-file write, move, link or ACL change needs only a few dozen. A
+   `write-batch` needs one per distinct path across its items, roughly
+   `items × (ancestor folders not shared with other items + 1)`, plus a few hundred relation
+   locks. Measured on 1,000-item batches (`tests/bench.rs`):
 
    | Batch | Advisory locks | Peak `pg_locks` entries |
    |---|---|---|
-   | 1,000 files in 50 shared folders | 1,053 | 1,159 |
+   | 1,000 files in 50 shared folders | 1,053 | 1,376 |
    | 1,000 files, each in its own 4-folder chain | 5,003 | 5,109 |
 
    Postgres sizes its shared lock table as roughly `max_locks_per_transaction ×
@@ -140,20 +141,26 @@ See `agent-fs.example.toml` for a full file.
 
 `cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture` seeds one
 tenant with 110,000 files (22,000 folders) and 20 neighbour tenants in the same partition,
-then times requests over loopback HTTP. Results on an Apple-silicon Mac with Postgres in
-Docker Desktop (database round trip ≈ 0.35 ms), release build:
+then times requests over loopback HTTP. The targets are steady-state: before sampling, the
+benchmark opens every pooled database connection and sends each kind of request across all
+of them, and every request is built before its timer starts. Results on an Apple-silicon Mac
+with Postgres in Docker Desktop (database round trip ≈ 0.36 ms), release build, two runs
+(the slower one shown):
 
-| Operation | Target | p50 | p99 |
-|---|---|---|---|
-| stat | p99 < 10 ms | 1.7 ms | 11.7 ms |
-| inline read | p99 < 10 ms | 1.8 ms | 2.9 ms |
-| list, first page of 22k children | < 5 ms | 4.8 ms | 50.6 ms |
-| literal grep over 110k files | < 500 ms | 276 ms | 1.10 s |
-| `write-batch`, 1,000 files | < 300 ms | 367 ms | 393 ms |
-| `write-batch`, 1,000 files, deep paths | — | 942 ms | 949 ms |
+| Operation | Target | p50 | p99 | Met |
+|---|---|---|---|---|
+| stat | p99 < 10 ms | 1.4 ms | 2.5 ms | yes |
+| inline read | p99 < 10 ms | 1.6 ms | 3.9 ms | yes |
+| list, first page of 22k children | p50 < 5 ms | 4.2 ms | 13.4 ms | yes |
+| literal grep over 110k files | p50 < 500 ms | 263 ms | 265 ms | yes |
+| `write-batch`, 1,000 files | p50 < 300 ms | 193 ms | 197 ms | yes |
+| `write-batch`, 1,000 files, deep paths | — | 229 ms | 230 ms | — |
 
-p99 includes the first, cold request. The `write-batch` time is dominated by its advisory-lock
-statements, one database round trip each (1,053 × ~0.35 ms).
+The first request on a fresh connection pool is slower and is not held to the targets:
+stat 7.7–10.2 ms, inline read 5.8–5.9 ms, list 49–52 ms. The list p50 sits close to its
+target, so it can miss on a slower database link. A batch takes all its advisory locks in one
+statement, so its time no longer grows with one database round trip per lock (it did before:
+1,000-file batch p50 359 ms, deep 927 ms).
 
 ## Development
 
@@ -162,5 +169,5 @@ cargo test                                                     # needs Docker (t
 cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # benchmark
 ```
 
-Without `--release` the benchmark measures a debug server, which is slower (list p50 ≈ 23 ms,
-1,000-file `write-batch` ≈ 460 ms on the machine above).
+Without `--release` the benchmark measures a debug server, which is slower and misses the
+targets.
