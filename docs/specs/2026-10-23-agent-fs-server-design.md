@@ -455,7 +455,7 @@ There is one resolver for every request:
 
 1. One query loads the rows for every ancestor and the path itself:
    `path = ANY(:ancestors_and_self)`.
-2. If the deepest link among the ancestors is readable, the path is rewritten onto the
+2. If a link is found on the way down (the first one from the root), the path is rewritten onto the
    link's target and step 1 repeats. After 8 hops the error is `link_loop`.
 3. If any ancestor is a file, the error is `not_a_directory`, unless the caller cannot
    read that file, in which case it is `not_found` (no existence leaks).
