@@ -28,7 +28,6 @@ impl Authenticate for OpenAuthenticator {
     fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
         let tenant = header(headers, TENANT_HEADER)?
             .unwrap_or(DEFAULT_TENANT)
-            .trim()
             .to_owned();
         if !is_valid_tenant_id(&tenant) {
             return Err(AppError::invalid_request("invalid tenant header"));
@@ -123,7 +122,13 @@ mod tests {
 
     #[test]
     fn oversized_or_blank_tenant_is_rejected() {
-        for tenant in ["", "   ", &"t".repeat(crate::auth::MAX_TENANT_ID_BYTES + 1)] {
+        for tenant in [
+            "",
+            "   ",
+            " acme",
+            "acme ",
+            &"t".repeat(crate::auth::MAX_TENANT_ID_BYTES + 1),
+        ] {
             let mut headers = HeaderMap::new();
             headers.insert(TENANT_HEADER, HeaderValue::from_str(tenant).unwrap());
             assert!(OpenAuthenticator.authenticate(&headers).is_err());

@@ -2,6 +2,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use agent_fs_proto::path::FsPath;
+use anyhow::Context;
 use axum::http::{HeaderMap, header};
 use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
@@ -12,6 +13,8 @@ use crate::config::{AuthConfig, AuthMode, IssuerConfig};
 use crate::error::{AppError, AppResult};
 
 const CLOCK_SKEW_SECS: u64 = 60;
+const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_HS256_SECRET_BYTES: usize = 32;
 const JWKS_REFRESH: Duration = Duration::from_secs(600);
 const ASYMMETRIC_ALGORITHMS: [Algorithm; 3] =
     [Algorithm::EdDSA, Algorithm::ES256, Algorithm::RS256];
@@ -119,8 +122,14 @@ fn jwks_keys(set: &JwkSet) -> Vec<VerifyKey> {
         .collect()
 }
 
-async fn fetch_jwks(url: &str) -> anyhow::Result<Vec<VerifyKey>> {
-    let set: JwkSet = reqwest::get(url).await?.error_for_status()?.json().await?;
+async fn fetch_jwks(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<VerifyKey>> {
+    let set: JwkSet = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
     Ok(jwks_keys(&set))
 }
 
@@ -142,9 +151,12 @@ impl JwtAuthenticator {
             !config.issuers.is_empty(),
             "auth.mode = jwt needs at least one [[auth.issuers]]"
         );
+        let client = reqwest::Client::builder()
+            .timeout(JWKS_FETCH_TIMEOUT)
+            .build()?;
         let mut issuers = Vec::new();
         for issuer in &config.issuers {
-            issuers.push(load_issuer(issuer, config.allow_hs256).await?);
+            issuers.push(load_issuer(&client, issuer, config.allow_hs256).await?);
         }
         Ok(Self::new(issuers, config.allow_hs256))
     }
@@ -181,7 +193,11 @@ impl JwtAuthenticator {
 }
 
 /// Returns an `Arc` because a JWKS issuer is shared with its background refresher.
-async fn load_issuer(config: &IssuerConfig, allow_hs256: bool) -> anyhow::Result<Arc<IssuerKeys>> {
+async fn load_issuer(
+    client: &reqwest::Client,
+    config: &IssuerConfig,
+    allow_hs256: bool,
+) -> anyhow::Result<Arc<IssuerKeys>> {
     if let Some(file) = &config.public_key_file {
         let pem = std::fs::read_to_string(file)?;
         return Ok(Arc::new(IssuerKeys::from_public_pem(
@@ -194,13 +210,24 @@ async fn load_issuer(config: &IssuerConfig, allow_hs256: bool) -> anyhow::Result
         let keys = Arc::new(IssuerKeys {
             issuer: config.issuer.clone(),
             audience: config.audience.clone(),
-            keys: RwLock::new(fetch_jwks(url).await?),
+            keys: RwLock::new(
+                fetch_jwks(client, url)
+                    .await
+                    .with_context(|| format!("fetching JWKS for issuer {}", config.issuer))?,
+            ),
         });
-        spawn_jwks_refresh(Arc::clone(&keys), url.clone());
+        spawn_jwks_refresh(client.clone(), Arc::clone(&keys), url.clone());
         return Ok(keys);
     }
     if let (true, Some(env_name)) = (allow_hs256, &config.hs256_secret_env) {
-        let secret = std::env::var(env_name)?;
+        let secret = std::env::var(env_name).with_context(|| {
+            format!(
+                "issuer {}: reading hs256_secret_env {env_name}",
+                config.issuer
+            )
+        })?;
+        validate_hs256_secret(&secret)
+            .with_context(|| format!("issuer {}: hs256_secret_env {env_name}", config.issuer))?;
         return Ok(Arc::new(IssuerKeys::from_hs256_secret(
             config.issuer.clone(),
             config.audience.clone(),
@@ -213,13 +240,21 @@ async fn load_issuer(config: &IssuerConfig, allow_hs256: bool) -> anyhow::Result
     )
 }
 
-fn spawn_jwks_refresh(keys: Arc<IssuerKeys>, url: String) {
+fn validate_hs256_secret(secret: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        secret.len() >= MIN_HS256_SECRET_BYTES,
+        "HS256 secret must be at least {MIN_HS256_SECRET_BYTES} bytes"
+    );
+    Ok(())
+}
+
+fn spawn_jwks_refresh(client: reqwest::Client, keys: Arc<IssuerKeys>, url: String) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(JWKS_REFRESH);
         interval.tick().await;
         loop {
             interval.tick().await;
-            match fetch_jwks(&url).await {
+            match fetch_jwks(&client, &url).await {
                 Ok(fresh) if !fresh.is_empty() => keys.replace_keys(fresh),
                 Ok(_) => {
                     tracing::warn!(%url, "JWKS returned no usable keys; keeping previous keys")
@@ -404,9 +439,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_blank_or_oversized_tenant_claim() {
+    fn short_or_empty_hs256_secrets_are_rejected() {
+        assert!(validate_hs256_secret("").is_err());
+        assert!(validate_hs256_secret(&"s".repeat(MIN_HS256_SECRET_BYTES - 1)).is_err());
+        assert!(validate_hs256_secret(&"s".repeat(MIN_HS256_SECRET_BYTES)).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_blank_padded_or_oversized_tenant_claim() {
         let keys = generate_keypair();
-        for tenant in [String::new(), "t".repeat(256)] {
+        for tenant in [
+            String::new(),
+            "   ".into(),
+            " acme".into(),
+            "acme ".into(),
+            "t".repeat(256),
+        ] {
             let mut claims = request(now() + 300);
             claims.tenant = tenant;
             let token = mint_token(&keys.private_pem, &claims).unwrap();

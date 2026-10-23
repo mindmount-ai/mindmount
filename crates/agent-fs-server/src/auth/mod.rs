@@ -105,7 +105,7 @@ pub trait Authenticate: Send + Sync {
 }
 
 pub(crate) fn is_valid_tenant_id(tenant: &str) -> bool {
-    !tenant.is_empty() && tenant.len() <= MAX_TENANT_ID_BYTES
+    !tenant.is_empty() && tenant.trim() == tenant && tenant.len() <= MAX_TENANT_ID_BYTES
 }
 
 pub async fn build_authenticator(config: &AuthConfig) -> anyhow::Result<Arc<dyn Authenticate>> {
