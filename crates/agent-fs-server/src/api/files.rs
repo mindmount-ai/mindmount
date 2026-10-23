@@ -118,7 +118,7 @@ pub async fn put_file(
     preflight_write(&state, tenant, &caller, &path).await?;
 
     let ingest_limits = IngestLimits {
-        inline_max: limits.inline_text_max_bytes,
+        inline_max: state.settings(tenant).await?.inline_text_max_bytes,
         max_file_bytes: limits.max_file_bytes,
         part_bytes: limits.upload_part_bytes,
         key_prefix: state.config.blobs.prefix.clone(),

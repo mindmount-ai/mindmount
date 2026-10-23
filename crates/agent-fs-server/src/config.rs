@@ -84,6 +84,11 @@ pub struct Limits {
     pub metadata_header_max_bytes: usize,
     pub context_header_max_bytes: usize,
     pub presign_ttl_secs: u64,
+    pub snapshot_retention_days: u32,
+    pub snapshot_keep_last: u32,
+    pub max_inline_text_setting: usize,
+    pub metadata_max_bytes: usize,
+    pub batch_max_paths: usize,
 }
 
 const KIB: usize = 1024;
@@ -106,6 +111,11 @@ impl Default for Limits {
             metadata_header_max_bytes: 4 * KIB,
             context_header_max_bytes: KIB,
             presign_ttl_secs: 300,
+            snapshot_retention_days: 90,
+            snapshot_keep_last: 20,
+            max_inline_text_setting: MIB,
+            metadata_max_bytes: 64 * KIB,
+            batch_max_paths: 1_000,
         }
     }
 }
@@ -126,6 +136,13 @@ impl Limits {
             ("write_batch_max_bytes", self.write_batch_max_bytes as u64),
             ("read_batch_max_bytes", self.read_batch_max_bytes as u64),
             ("presign_ttl_secs", self.presign_ttl_secs),
+            ("snapshot_keep_last", u64::from(self.snapshot_keep_last)),
+            (
+                "max_inline_text_setting",
+                self.max_inline_text_setting as u64,
+            ),
+            ("metadata_max_bytes", self.metadata_max_bytes as u64),
+            ("batch_max_paths", self.batch_max_paths as u64),
         ];
         match must_be_positive.iter().find(|(_, value)| *value == 0) {
             Some((name, _)) => Err(format!("limits.{name} must be at least 1")),
@@ -225,6 +242,10 @@ mod tests {
             "write_batch_max_bytes",
             "read_batch_max_bytes",
             "presign_ttl_secs",
+            "snapshot_keep_last",
+            "max_inline_text_setting",
+            "metadata_max_bytes",
+            "batch_max_paths",
         ];
         for limit in positive {
             Jail::expect_with(|jail| {

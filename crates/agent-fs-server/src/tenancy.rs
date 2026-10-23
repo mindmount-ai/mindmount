@@ -1,17 +1,54 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
+use agent_fs_proto::api::TenantSettings;
 use uuid::Uuid;
 
+use crate::config::Limits;
 use crate::db::{Db, scope_to_tenant};
 use crate::error::{AppError, AppResult};
 
 pub const SYSTEM_ACTOR: &str = "system";
+const SETTINGS_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveSettings {
+    pub inline_text_max_bytes: usize,
+    pub snapshot_retention_days: u32,
+    pub snapshot_keep_last: u32,
+}
+
+impl EffectiveSettings {
+    pub fn from_stored(stored: &TenantSettings, limits: &Limits) -> Self {
+        Self {
+            inline_text_max_bytes: stored
+                .inline_text_max_bytes
+                .unwrap_or(limits.inline_text_max_bytes),
+            snapshot_retention_days: stored
+                .snapshot_retention_days
+                .unwrap_or(limits.snapshot_retention_days),
+            snapshot_keep_last: stored
+                .snapshot_keep_last
+                .unwrap_or(limits.snapshot_keep_last),
+        }
+    }
+}
+
+pub async fn load_stored_settings(db: &Db, tenant: Uuid) -> AppResult<TenantSettings> {
+    let value: serde_json::Value = sqlx::query_scalar("SELECT settings FROM tenants WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(db.pool())
+        .await?;
+    serde_json::from_value(value)
+        .map_err(|error| AppError::internal(format!("bad stored settings: {error}")))
+}
 
 /// Maps the token's opaque tenant string to its UUID, creating the tenant on first use.
 #[derive(Default)]
 pub struct TenantRegistry {
     cache: RwLock<HashMap<String, Uuid>>,
+    settings: RwLock<HashMap<Uuid, (EffectiveSettings, Instant)>>,
 }
 
 impl TenantRegistry {
@@ -32,6 +69,33 @@ impl TenantRegistry {
             .expect("tenant cache")
             .insert(external_id.to_owned(), id);
         Ok(id)
+    }
+
+    pub async fn settings(
+        &self,
+        db: &Db,
+        tenant: Uuid,
+        limits: &Limits,
+    ) -> AppResult<EffectiveSettings> {
+        if let Some((settings, loaded)) = self.settings.read().expect("settings cache").get(&tenant)
+            && loaded.elapsed() < SETTINGS_TTL
+        {
+            return Ok(*settings);
+        }
+        let stored = load_stored_settings(db, tenant).await?;
+        let effective = EffectiveSettings::from_stored(&stored, limits);
+        self.settings
+            .write()
+            .expect("settings cache")
+            .insert(tenant, (effective, Instant::now()));
+        Ok(effective)
+    }
+
+    pub fn invalidate_settings(&self, tenant: Uuid) {
+        self.settings
+            .write()
+            .expect("settings cache")
+            .remove(&tenant);
     }
 }
 

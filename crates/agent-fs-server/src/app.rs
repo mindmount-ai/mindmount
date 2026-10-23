@@ -18,7 +18,7 @@ use crate::config::{AuthMode, Config};
 use crate::db::Db;
 use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
 use crate::store::access::obstruction_answer;
-use crate::tenancy::TenantRegistry;
+use crate::tenancy::{EffectiveSettings, TenantRegistry};
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const DB_MAX_CONNECTIONS: u32 = 32;
@@ -36,6 +36,12 @@ pub struct AppState {
 impl AppState {
     pub async fn tenant_id(&self, caller: &Caller) -> AppResult<Uuid> {
         self.tenants.resolve(&self.db, &caller.tenant).await
+    }
+
+    pub async fn settings(&self, tenant: Uuid) -> AppResult<EffectiveSettings> {
+        self.tenants
+            .settings(&self.db, tenant, &self.config.limits)
+            .await
     }
 }
 
