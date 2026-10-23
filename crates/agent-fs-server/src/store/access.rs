@@ -71,15 +71,19 @@ pub fn paths_allow(caller: &Caller, paths: &[&FsPath]) -> bool {
     })
 }
 
+/// Whether the route to a path may be used at all: the token's `paths` cover the requested
+/// and the physical path, and every link on the way is readable. Run it before any
+/// "something below is readable" fallback, so that the fallback never makes a hidden link
+/// usable. Errors name the requested path, never the physical one.
+///
 /// The order matters: a hidden link whose target lies outside `paths` must answer
 /// `not_found`, so the physical path is only checked once the links are known readable.
-pub async fn check(
+pub async fn check_route(
     conn: &mut PgConnection,
     tenant: Uuid,
     caller: &Caller,
     resolved: &Resolved,
-    need: Need,
-) -> AppResult<Perm> {
+) -> AppResult<()> {
     if !paths_allow(caller, &[&resolved.requested]) {
         return Err(AppError::forbidden(OUTSIDE_PATHS));
     }
@@ -87,6 +91,17 @@ pub async fn check(
     if !paths_allow(caller, &[&resolved.physical]) {
         return Err(AppError::forbidden(OUTSIDE_PATHS));
     }
+    Ok(())
+}
+
+pub async fn check(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    need: Need,
+) -> AppResult<Perm> {
+    check_route(conn, tenant, caller, resolved).await?;
     let perm = carrier_perm(conn, tenant, caller, resolved.carrier_id).await?;
     if !perm.read {
         return Err(AppError::not_found(&resolved.requested));

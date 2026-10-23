@@ -7,6 +7,7 @@ use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
 use super::blob_rows::claim_blob;
+use super::listing;
 use super::locks::lock_paths;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -80,20 +81,8 @@ pub async fn has_readable_descendant(
     caller: &Caller,
     path: &FsPath,
 ) -> AppResult<bool> {
-    let Some(readable) = readable_carrier_ids(conn, tenant, caller).await? else {
-        return has_descendants(conn, tenant, path).await;
-    };
-    let (lower, upper) = path.descendant_bounds();
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
-                        AND acl_node_id = ANY($4::uuid[]))",
-    )
-    .bind(tenant)
-    .bind(lower)
-    .bind(upper)
-    .bind(readable)
-    .fetch_one(&mut *conn)
-    .await?)
+    let readable = readable_carrier_ids(conn, tenant, caller).await?;
+    listing::has_readable_descendant(conn, tenant, path, readable.as_deref()).await
 }
 
 pub async fn read_inline_content(

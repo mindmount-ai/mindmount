@@ -1,0 +1,193 @@
+use std::collections::BTreeSet;
+
+use agent_fs_proto::path::FsPath;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::files::has_descendants;
+use crate::error::AppResult;
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ListedChild {
+    pub name: String,
+    /// `None` for an implicit folder (only deeper rows exist).
+    pub explicit_kind: Option<String>,
+}
+
+/// Index skip-scan, one probe per child. `$5` is the folder's child prefix ("/" or "/p/").
+/// Only children past the cursor `$7` count towards the `$6` step budget.
+pub const LIST_CHILDREN_SQL: &str = r#"
+WITH RECURSIVE walk (child, explicit_kind, next_lo, n) AS (
+    SELECT s.child, s.explicit_kind, s.next_lo,
+           CASE WHEN $7::text IS NULL OR s.child > $7 THEN 1 ELSE 0 END
+    FROM (SELECT c.path, c.kind FROM nodes c
+          WHERE c.tenant_id = $1 AND c.path > $2 AND c.path < $3
+            AND ($4::uuid[] IS NULL OR c.acl_node_id = ANY($4))
+          ORDER BY c.path LIMIT 1) f
+    CROSS JOIN LATERAL (
+        SELECT split_part(substr(f.path, length($5) + 1), '/', 1) COLLATE "C" AS child,
+               CASE WHEN strpos(substr(f.path, length($5) + 1), '/') > 0 THEN NULL ELSE f.kind END AS explicit_kind,
+               (CASE WHEN strpos(substr(f.path, length($5) + 1), '/') > 0
+                     THEN $5 || split_part(substr(f.path, length($5) + 1), '/', 1) || '0'
+                     ELSE f.path || chr(1) END) COLLATE "C" AS next_lo
+    ) s
+  UNION ALL
+    SELECT s.child, s.explicit_kind, s.next_lo,
+           w.n + CASE WHEN $7::text IS NULL OR s.child > $7 THEN 1 ELSE 0 END
+    FROM walk w
+    CROSS JOIN LATERAL (SELECT c.path, c.kind FROM nodes c
+          WHERE c.tenant_id = $1 AND c.path >= w.next_lo AND c.path < $3
+            AND ($4::uuid[] IS NULL OR c.acl_node_id = ANY($4))
+          ORDER BY c.path LIMIT 1 OFFSET 0) f
+    CROSS JOIN LATERAL (
+        SELECT split_part(substr(f.path, length($5) + 1), '/', 1) COLLATE "C" AS child,
+               CASE WHEN strpos(substr(f.path, length($5) + 1), '/') > 0 THEN NULL ELSE f.kind END AS explicit_kind,
+               (CASE WHEN strpos(substr(f.path, length($5) + 1), '/') > 0
+                     THEN $5 || split_part(substr(f.path, length($5) + 1), '/', 1) || '0'
+                     ELSE f.path || chr(1) END) COLLATE "C" AS next_lo
+    ) s
+    WHERE w.n < $6
+)
+SELECT child AS name, explicit_kind FROM (
+    SELECT DISTINCT ON (child) child, explicit_kind FROM walk
+    WHERE $7::text IS NULL OR child > $7
+    ORDER BY child, explicit_kind NULLS LAST
+) d
+ORDER BY child
+LIMIT $8
+"#;
+
+/// Children of `folder` after the name `after`, sorted by name in byte order. Returns up to
+/// `limit + 1` children so the caller can tell whether there is a next page.
+pub async fn list_children(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    folder: &FsPath,
+    readable: Option<&[Uuid]>,
+    after: Option<&str>,
+    limit: usize,
+) -> AppResult<Vec<ListedChild>> {
+    let prefix = folder.child_prefix();
+    let (lo, hi) = folder.descendant_bounds();
+    let lower_exclusive = match after {
+        Some(name) => format!("{prefix}{name}"),
+        None => lo,
+    };
+    let max_steps = (2 * limit + 2) as i64;
+    let walked: Vec<ListedChild> = sqlx::query_as(LIST_CHILDREN_SQL)
+        .bind(tenant)
+        .bind(lower_exclusive)
+        .bind(hi)
+        .bind(readable)
+        .bind(&prefix)
+        .bind(max_steps)
+        .bind(after)
+        .bind((limit + 1) as i64)
+        .fetch_all(&mut *conn)
+        .await?;
+
+    let candidates = displaced_folder_candidates(&walked, after);
+    let found = existing_folders(conn, tenant, folder, readable, &candidates).await?;
+    let mut children = walked;
+    children.extend(found.into_iter().map(|name| ListedChild {
+        name,
+        explicit_kind: None,
+    }));
+    children.sort_by(|a, b| a.name.cmp(&b.name));
+    children.truncate(limit + 1);
+    Ok(children)
+}
+
+/// The walk follows path order, but children are listed by name. A folder `notes` sorts
+/// first by name, yet its rows (`notes/…`) sort after `notes-old.md` and `notes.md`, because
+/// every byte below `/` (space, `!`, `-`, `.`, …) sorts before `/`. When the walk stops
+/// before reaching `notes/`, the folder would be skipped for good: the next page starts
+/// after a cursor that is already past `notes`.
+///
+/// Only such folders can be missed. Take a folder F that is not a prefix of a walked name N
+/// but sorts before N: they differ at a byte inside F, so `F/…` also sorts before N, and the
+/// walk already passed it. So the candidates are the proper prefixes of walked names that are
+/// followed by a byte below `/`.
+fn displaced_folder_candidates(walked: &[ListedChild], after: Option<&str>) -> Vec<String> {
+    let walked_names: BTreeSet<&str> = walked.iter().map(|child| child.name.as_str()).collect();
+    let mut candidates = BTreeSet::new();
+    for child in walked {
+        for (index, byte) in child.name.bytes().enumerate().skip(1) {
+            if byte >= b'/' {
+                continue;
+            }
+            // `byte` is ASCII, so `index` is a char boundary.
+            let prefix = &child.name[..index];
+            let after_cursor = after.is_none_or(|cursor| prefix > cursor);
+            if after_cursor && !walked_names.contains(prefix) {
+                candidates.insert(prefix.to_owned());
+            }
+        }
+    }
+    candidates.into_iter().collect()
+}
+
+/// One batched probe: which candidate names have at least one readable row below them.
+/// Bounds are passed as arrays, never computed inline (the RLS index rule).
+pub const EXISTING_FOLDERS_SQL: &str = "
+SELECT c.name FROM unnest($2::text[], $3::text[], $4::text[]) AS c (name, lo, hi)
+WHERE EXISTS (SELECT 1 FROM nodes n
+              WHERE n.tenant_id = $1 AND n.path > c.lo AND n.path < c.hi
+                AND ($5::uuid[] IS NULL OR n.acl_node_id = ANY($5)))";
+
+async fn existing_folders(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    folder: &FsPath,
+    readable: Option<&[Uuid]>,
+    candidates: &[String],
+) -> AppResult<Vec<String>> {
+    let mut names = Vec::new();
+    let mut lows = Vec::new();
+    let mut highs = Vec::new();
+    for name in candidates {
+        // A prefix that is not a valid segment (for example ".") cannot be a folder.
+        let Ok(child) = folder.join(name) else {
+            continue;
+        };
+        let (lo, hi) = child.descendant_bounds();
+        names.push(name.clone());
+        lows.push(lo);
+        highs.push(hi);
+    }
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(EXISTING_FOLDERS_SQL)
+        .bind(tenant)
+        .bind(&names)
+        .bind(&lows)
+        .bind(&highs)
+        .bind(readable)
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
+/// Whether any node below `folder` has a carrier in `readable` (`None`: no ACL filter). An
+/// implicit folder is visible to a caller exactly then.
+pub async fn has_readable_descendant(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    folder: &FsPath,
+    readable: Option<&[Uuid]>,
+) -> AppResult<bool> {
+    let Some(readable) = readable else {
+        return has_descendants(conn, tenant, folder).await;
+    };
+    let (lo, hi) = folder.descendant_bounds();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
+                        AND acl_node_id = ANY($4::uuid[]))",
+    )
+    .bind(tenant)
+    .bind(lo)
+    .bind(hi)
+    .bind(readable)
+    .fetch_one(&mut *conn)
+    .await?)
+}

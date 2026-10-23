@@ -311,6 +311,29 @@ impl TestApp {
     }
 }
 
+impl TestApp {
+    /// A link at `path` to the node at `target`, inheriting the carrier of its nearest
+    /// existing ancestor.
+    pub async fn add_link(&self, path: &str, target: &str, traverse: bool) {
+        let ancestors: Vec<String> = FsPath::parse(path)
+            .unwrap()
+            .ancestors_and_self()
+            .iter()
+            .map(|p| format!("'{}'", p.as_str()))
+            .collect();
+        self.owner_sql(&format!(
+            "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
+             SELECT $1, '{path}', 'link', t.id, {traverse},
+                    (SELECT acl_node_id FROM nodes WHERE tenant_id = $1 AND path = ANY(ARRAY[{ancestors}])
+                     ORDER BY length(path) DESC LIMIT 1),
+                    't', 't'
+             FROM nodes t WHERE t.tenant_id = $1 AND t.path = '{target}'",
+            ancestors = ancestors.join(", ")
+        ))
+        .await;
+    }
+}
+
 const JWT_ISSUER: &str = "agent-fs-test-issuer";
 const JWT_AUDIENCE: &str = "agent-fs-test";
 const JWT_TTL_SECS: i64 = 3600;

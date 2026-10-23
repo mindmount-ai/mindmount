@@ -1,3 +1,4 @@
+pub mod browse;
 pub mod files;
 pub mod headers;
 
@@ -7,10 +8,13 @@ use axum::routing::get;
 use crate::app::AppState;
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/v1/files/{*path}",
-        get(files::get_file)
-            .head(files::head_file)
-            .put(files::put_file),
-    )
+    Router::new()
+        .route(
+            "/v1/files/{*path}",
+            get(files::get_file)
+                .head(files::head_file)
+                .put(files::put_file),
+        )
+        .route("/v1/stat", get(browse::stat))
+        .route("/v1/list", get(browse::list))
 }

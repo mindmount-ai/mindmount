@@ -17,7 +17,7 @@ use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore, ByteRange};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
-use crate::store::access::{Need, OUTSIDE_PATHS, check, check_traversed_links, paths_allow};
+use crate::store::access::{Need, check, check_route};
 use crate::store::audit::RequestContext;
 use crate::store::files::{
     WriteRequest, blob_object_key, commit_write, has_readable_descendant, read_inline_content,
@@ -200,13 +200,7 @@ async fn missing_node_error(
     caller: &Caller,
     resolved: &Resolved,
 ) -> AppResult<AppError> {
-    if !paths_allow(caller, &[&resolved.requested]) {
-        return Err(AppError::forbidden(OUTSIDE_PATHS));
-    }
-    check_traversed_links(conn, tenant, caller, resolved).await?;
-    if !paths_allow(caller, &[&resolved.physical]) {
-        return Err(AppError::forbidden(OUTSIDE_PATHS));
-    }
+    check_route(conn, tenant, caller, resolved).await?;
     if has_readable_descendant(conn, tenant, caller, &resolved.physical).await? {
         return Ok(AppError::is_a_directory(&resolved.requested));
     }
