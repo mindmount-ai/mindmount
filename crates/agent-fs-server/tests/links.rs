@@ -90,6 +90,17 @@ async fn folder_link_creates_an_anchor_and_reads_through() {
         .await,
         1
     );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes c JOIN nodes a ON a.id = c.node_id
+             WHERE c.op = 'policy' AND c.path = '/projects/p-1' AND a.kind = 'dir'
+               AND c.context->>'created_for_link' = 'true'"
+        )
+        .await,
+        1,
+        "the materialized anchor is audited"
+    );
 }
 
 #[tokio::test]

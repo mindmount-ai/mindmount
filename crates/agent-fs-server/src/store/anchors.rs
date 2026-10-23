@@ -5,10 +5,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::check_route;
-use super::acl::{parent_carrier, unmake_carrier_locked};
+use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{MAX_RESOLVE_ATTEMPTS, fetch_node, resolve_and_lock, wait_before_attempt};
-use super::node::NodeRow;
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -37,17 +36,52 @@ pub async fn insert_anchor(
     .await?)
 }
 
-async fn audit_policy(
+/// What happened to an anchor, recorded in its `policy` audit row's context.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AnchorChange {
+    /// Created or updated by `PUT /v1/anchors`.
+    Set { snapshots: Option<bool> },
+    /// Created to be the target of a new link.
+    CreatedForLink,
+    /// Removed, by `DELETE /v1/anchors` or as an unused former carrier.
+    Deleted,
+}
+
+impl AnchorChange {
+    fn context(self, caller_context: &Option<serde_json::Value>) -> serde_json::Value {
+        match self {
+            Self::Set { snapshots } => {
+                json!({ "snapshots": snapshots, "caller_context": caller_context })
+            }
+            Self::CreatedForLink => {
+                json!({ "snapshots": null, "created_for_link": true, "caller_context": caller_context })
+            }
+            Self::Deleted => {
+                json!({ "snapshots": null, "deleted": true, "caller_context": caller_context })
+            }
+        }
+    }
+}
+
+/// The anchor at `physical` after the change: its id and carrier, and its carrier before
+/// (`None` when the change kept it).
+pub(crate) struct AnchorRecord<'a> {
+    pub anchor_id: Uuid,
+    pub physical: &'a FsPath,
+    pub acl_node_id: Uuid,
+    pub old_acl_node_id: Option<Uuid>,
+}
+
+/// One `policy` audit row for a created, changed or removed anchor.
+pub(crate) async fn audit_policy(
     conn: &mut PgConnection,
     tenant: Uuid,
     request: &RequestContext,
-    anchor: &NodeRow,
-    physical: &FsPath,
-    snapshots: Option<bool>,
-    old_acl_node_id: Option<Uuid>,
+    anchor: &AnchorRecord<'_>,
+    change: AnchorChange,
 ) -> AppResult<()> {
     let request = RequestContext {
-        context: Some(json!({ "snapshots": snapshots, "caller_context": request.context })),
+        context: Some(change.context(&request.context)),
         ..request.clone()
     };
     record_change(
@@ -55,12 +89,12 @@ async fn audit_policy(
         tenant,
         &request,
         &ChangeRecord {
-            node_id: anchor.id,
+            node_id: anchor.anchor_id,
             op: ChangeOp::Policy,
-            path: physical,
+            path: anchor.physical,
             old_path: None,
             acl_node_id: anchor.acl_node_id,
-            old_acl_node_id,
+            old_acl_node_id: anchor.old_acl_node_id,
             content_sha256: None,
             size_bytes: None,
         },
@@ -124,10 +158,13 @@ pub async fn put_anchor(
             &mut tx,
             tenant,
             request,
-            &anchor,
-            &resolved.physical,
-            snapshots,
-            None,
+            &AnchorRecord {
+                anchor_id,
+                physical: &resolved.physical,
+                acl_node_id: anchor.acl_node_id,
+                old_acl_node_id: None,
+            },
+            AnchorChange::Set { snapshots },
         )
         .await?;
         tx.commit().await?;
@@ -172,27 +209,34 @@ pub async fn delete_anchor(
             );
         }
         let parent = parent_carrier(&mut tx, tenant, &resolved.physical, max_hops).await?;
-        let old_acl_node_id = anchor.acl_node_id;
         if anchor.is_carrier() {
             unmake_carrier_locked(&mut tx, tenant, &anchor, parent).await?;
+            audit_carrier_removed(
+                &mut tx,
+                tenant,
+                request,
+                &anchor,
+                &resolved.physical,
+                parent,
+            )
+            .await?;
         }
         sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
             .bind(tenant)
             .bind(anchor.id)
             .execute(&mut *tx)
             .await?;
-        let removed = NodeRow {
-            acl_node_id: parent,
-            ..anchor
-        };
         audit_policy(
             &mut tx,
             tenant,
             request,
-            &removed,
-            &resolved.physical,
-            None,
-            Some(old_acl_node_id),
+            &AnchorRecord {
+                anchor_id: anchor.id,
+                physical: &resolved.physical,
+                acl_node_id: parent,
+                old_acl_node_id: Some(anchor.acl_node_id),
+            },
+            AnchorChange::Deleted,
         )
         .await?;
         tx.commit().await?;

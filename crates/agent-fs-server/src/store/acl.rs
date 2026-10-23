@@ -7,6 +7,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::check_route;
+use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{MAX_RESOLVE_ATTEMPTS, fetch_node, resolve_and_lock, wait_before_attempt};
 use super::node::NodeRow;
@@ -265,7 +266,7 @@ pub async fn set_acl(
                 path: &resolved.physical,
                 old_path: None,
                 acl_node_id: carrier,
-                old_acl_node_id: None,
+                old_acl_node_id: Some(resolved.carrier_id),
                 content_sha256: None,
                 size_bytes: None,
             },
@@ -316,23 +317,22 @@ pub async fn remove_acl(
             .ok_or_else(|| AppError::invalid_request("path is not an ACL carrier").at(path))?;
         let parent = parent_carrier(&mut tx, tenant, &resolved.physical, max_hops).await?;
         unmake_carrier_locked(&mut tx, tenant, &node, parent).await?;
-        remove_anchor_if_unused(&mut tx, tenant, &node).await?;
-        record_change(
-            &mut tx,
-            tenant,
-            &acl_audit_context(request, &[]),
-            &ChangeRecord {
-                node_id: node.id,
-                op: ChangeOp::Acl,
-                path: &resolved.physical,
-                old_path: None,
-                acl_node_id: parent,
-                old_acl_node_id: Some(node.id),
-                content_sha256: None,
-                size_bytes: None,
-            },
-        )
-        .await?;
+        audit_carrier_removed(&mut tx, tenant, request, &node, &resolved.physical, parent).await?;
+        if remove_anchor_if_unused(&mut tx, tenant, &node).await? {
+            audit_policy(
+                &mut tx,
+                tenant,
+                request,
+                &AnchorRecord {
+                    anchor_id: node.id,
+                    physical: &resolved.physical,
+                    acl_node_id: parent,
+                    old_acl_node_id: Some(node.acl_node_id),
+                },
+                AnchorChange::Deleted,
+            )
+            .await?;
+        }
         tx.commit().await?;
         return Ok(());
     }
@@ -341,16 +341,46 @@ pub async fn remove_acl(
     ))
 }
 
-/// An anchor exists only to carry an ACL, a snapshot policy, or be a link target.
+/// The `acl` audit row for `node` no longer being a carrier: its nodes inherit from
+/// `parent` again.
+pub(crate) async fn audit_carrier_removed(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    request: &RequestContext,
+    node: &NodeRow,
+    physical: &FsPath,
+    parent: Uuid,
+) -> AppResult<()> {
+    record_change(
+        conn,
+        tenant,
+        &acl_audit_context(request, &[]),
+        &ChangeRecord {
+            node_id: node.id,
+            op: ChangeOp::Acl,
+            path: physical,
+            old_path: None,
+            acl_node_id: parent,
+            old_acl_node_id: Some(node.id),
+            content_sha256: None,
+            size_bytes: None,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// An anchor exists only to carry an ACL, a snapshot policy, or be a link target. Returns
+/// whether it was removed.
 async fn remove_anchor_if_unused(
     conn: &mut PgConnection,
     tenant: Uuid,
     node: &NodeRow,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     if node.kind != "dir" || node.snapshots.is_some() {
-        return Ok(());
+        return Ok(false);
     }
-    sqlx::query(
+    let removed = sqlx::query(
         "DELETE FROM nodes WHERE tenant_id = $1 AND id = $2
            AND NOT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND target_id = $2)",
     )
@@ -358,7 +388,7 @@ async fn remove_anchor_if_unused(
     .bind(node.id)
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(removed.rows_affected() > 0)
 }
 
 /// The carriers the caller can read (`None` for every carrier) that matter inside the

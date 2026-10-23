@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::access::{Perm, carrier_perm, check_route, link_target_visible, readable_carrier_ids};
 use super::acl::stored_path;
-use super::anchors::insert_anchor;
+use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{
     MAX_RESOLVE_ATTEMPTS, fetch_node, has_descendants, resolve_and_lock, wait_before_attempt,
@@ -97,7 +97,7 @@ pub async fn create_link(
         let target_id = match &goal.node {
             Some(node) => node.id,
             None if has_descendants(&mut tx, tenant, &goal.physical).await? => {
-                insert_anchor(
+                let anchor_id = insert_anchor(
                     &mut tx,
                     tenant,
                     &goal.physical,
@@ -105,7 +105,21 @@ pub async fn create_link(
                     None,
                     &request.actor,
                 )
-                .await?
+                .await?;
+                audit_policy(
+                    &mut tx,
+                    tenant,
+                    request,
+                    &AnchorRecord {
+                        anchor_id,
+                        physical: &goal.physical,
+                        acl_node_id: goal.carrier_id,
+                        old_acl_node_id: None,
+                    },
+                    AnchorChange::CreatedForLink,
+                )
+                .await?;
+                anchor_id
             }
             None => return Err(AppError::not_found(target)),
         };

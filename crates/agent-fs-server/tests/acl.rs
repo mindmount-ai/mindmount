@@ -113,6 +113,35 @@ async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritanc
         4,
         "one acl audit row per change"
     );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op = 'acl' AND old_acl_node_id IS NULL"
+        )
+        .await,
+        0,
+        "every acl row records the previous carrier"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op = 'acl' AND path = '/team'
+               AND old_acl_node_id = (SELECT id FROM nodes WHERE path = '/')"
+        )
+        .await,
+        1,
+        "the first change on /team replaced the root's carrier"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes
+             WHERE op = 'policy' AND path = '/team' AND context->>'deleted' = 'true'"
+        )
+        .await,
+        1,
+        "the removed unused anchor is audited"
+    );
 }
 
 #[tokio::test]

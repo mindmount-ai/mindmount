@@ -75,6 +75,66 @@ async fn deleting_a_carrier_anchor_restores_inheritance() {
     assert_eq!(delete_anchor(&app, "/team").await.status(), 204);
     assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 200);
     assert_carrier_invariant(&app).await;
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes
+             WHERE op = 'acl' AND path = '/team' AND context->'acl_entries' = '[]'::jsonb
+               AND acl_node_id = (SELECT id FROM nodes WHERE path = '/')
+               AND old_acl_node_id IS NOT NULL
+               AND old_acl_node_id <> (SELECT id FROM nodes WHERE path = '/')"
+        )
+        .await,
+        1,
+        "removing the carrier writes an acl row"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes
+             WHERE op = 'policy' AND path = '/team' AND context->>'deleted' = 'true'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn anchor_changes_write_policy_audit_rows() {
+    let app = TestApp::spawn().await;
+    assert_eq!(put_anchor(&app, "/notes", Some(true)).await.status(), 200);
+    assert_eq!(put_anchor(&app, "/notes", Some(false)).await.status(), 200);
+    assert_eq!(delete_anchor(&app, "/notes").await.status(), 204);
+
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op = 'policy' AND path = '/notes'"
+        )
+        .await,
+        3
+    );
+    for (sql, what) in [
+        (
+            "SELECT count(*) FROM changes WHERE op = 'policy' AND context->>'snapshots' = 'true'",
+            "create",
+        ),
+        (
+            "SELECT count(*) FROM changes WHERE op = 'policy' AND context->>'snapshots' = 'false'",
+            "update",
+        ),
+        (
+            "SELECT count(*) FROM changes WHERE op = 'policy' AND context->>'deleted' = 'true'",
+            "delete",
+        ),
+    ] {
+        assert_eq!(count(&app, sql).await, 1, "{what}");
+    }
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes WHERE op = 'acl'").await,
+        0,
+        "the anchor was never a carrier"
+    );
 }
 
 #[tokio::test]

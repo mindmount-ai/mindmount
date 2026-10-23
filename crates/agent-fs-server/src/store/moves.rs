@@ -7,7 +7,7 @@ use super::access::{
     Need, PermCache, Target, carrier_perm, check_cached, check_route_cached, classify_target,
 };
 use super::acl::{parent_carrier, stored_path};
-use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
+use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
 use super::files::{MAX_RESOLVE_ATTEMPTS, delete_file_locked, wait_before_attempt};
 use super::locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -26,6 +26,11 @@ pub const LINKS_IN_SUBTREE_SQL: &str = "SELECT l.path, t.path, t.acl_node_id FRO
 /// `(link path, target path, target carrier)` for the links whose target sits in a subtree.
 /// Driven by the `(tenant_id, path)` range on the target side, then `nodes_target`. Binds
 /// like `LINKS_IN_SUBTREE_SQL`.
+///
+/// A move no longer runs it: the destination was free, so a link outside the moved subtree
+/// cannot lie inside a target that is inside it, and links inside it are covered by
+/// `LINKS_IN_SUBTREE_SQL`. It is kept for the plan of the index tests (EXPLAIN), which
+/// checks that it uses the indexes.
 pub const LINKS_INTO_SUBTREE_SQL: &str = "SELECT l.path, t.path, t.acl_node_id FROM nodes t
  JOIN nodes l ON l.tenant_id = t.tenant_id AND l.target_id = t.id
  WHERE t.tenant_id = $1 AND (t.path = $2 OR (t.path > $3 AND t.path < $4))";
@@ -228,10 +233,9 @@ async fn apply_rebase(
     Ok(())
 }
 
-/// Rejects the moved subtree if some link touching it now sits at or inside its own
-/// target. Two queries, each driven by one index range: an `OR` across both join sides
-/// could use neither. The destination was free, so every such link is one the caller moved
-/// (and could write); its target may be hidden, so the error is obstructed by the target.
+/// Rejects the moved subtree if some link in it now sits at or inside its own target. The
+/// destination was free, so every such link is one the caller moved (and could write); its
+/// target may be hidden, so the error is obstructed by the target.
 async fn reject_link_inside_its_target(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -239,29 +243,27 @@ async fn reject_link_inside_its_target(
 ) -> AppResult<()> {
     let root = &destination.physical;
     let (lower, upper) = root.descendant_bounds();
-    for sql in [LINKS_IN_SUBTREE_SQL, LINKS_INTO_SUBTREE_SQL] {
-        let pairs: Vec<(String, String, Uuid)> = sqlx::query_as(sql)
-            .bind(tenant)
-            .bind(root.as_str())
-            .bind(&lower)
-            .bind(&upper)
-            .fetch_all(&mut *conn)
-            .await?;
-        for (link, target, target_carrier) in pairs {
-            let target = stored_path(&target)?;
-            if stored_path(&link)?.is_same_or_descendant_of(&target) {
-                return Err(AppError::invalid_request(
-                    "the move would leave a link inside its own target",
-                )
-                .at(&destination.requested)
-                .obstructed_by(destination.obstruction(target_carrier, target)));
-            }
+    let pairs: Vec<(String, String, Uuid)> = sqlx::query_as(LINKS_IN_SUBTREE_SQL)
+        .bind(tenant)
+        .bind(root.as_str())
+        .bind(&lower)
+        .bind(&upper)
+        .fetch_all(&mut *conn)
+        .await?;
+    for (link, target, target_carrier) in pairs {
+        let target = stored_path(&target)?;
+        if stored_path(&link)?.is_same_or_descendant_of(&target) {
+            return Err(AppError::invalid_request(
+                "the move would leave a link inside its own target",
+            )
+            .at(&destination.requested)
+            .obstructed_by(destination.obstruction(target_carrier, target)));
         }
     }
     Ok(())
 }
 
-/// One `move` audit row per moved node.
+/// One `move` audit row per moved node, in a single insert.
 async fn record_moves(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -269,25 +271,29 @@ async fn record_moves(
     rows: &[SubtreeRow],
     rebase: &Rebase<'_>,
 ) -> AppResult<()> {
-    for row in rows {
-        let old_path = stored_path(&row.path)?;
-        record_change(
-            conn,
-            tenant,
-            request,
-            &ChangeRecord {
-                node_id: row.id,
-                op: ChangeOp::Move,
-                path: &old_path.rebase(rebase.source, rebase.destination),
-                old_path: Some(&old_path),
-                acl_node_id: rebase.carrier_after(row.acl_node_id),
-                old_acl_node_id: Some(row.acl_node_id),
-                content_sha256: None,
-                size_bytes: None,
-            },
-        )
-        .await?;
-    }
+    let old_paths = rows
+        .iter()
+        .map(|row| stored_path(&row.path))
+        .collect::<AppResult<Vec<_>>>()?;
+    let new_paths: Vec<FsPath> = old_paths
+        .iter()
+        .map(|old| old.rebase(rebase.source, rebase.destination))
+        .collect();
+    let records: Vec<ChangeRecord<'_>> = rows
+        .iter()
+        .zip(old_paths.iter().zip(&new_paths))
+        .map(|(row, (old_path, path))| ChangeRecord {
+            node_id: row.id,
+            op: ChangeOp::Move,
+            path,
+            old_path: Some(old_path),
+            acl_node_id: rebase.carrier_after(row.acl_node_id),
+            old_acl_node_id: Some(row.acl_node_id),
+            content_sha256: None,
+            size_bytes: None,
+        })
+        .collect();
+    record_changes(conn, tenant, request, &records).await?;
     Ok(())
 }
 
