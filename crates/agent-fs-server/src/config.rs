@@ -1,0 +1,201 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use figment::Figment;
+use figment::providers::{Env, Format, Toml};
+use serde::Deserialize;
+
+const ENV_PREFIX: &str = "AGENT_FS_";
+const AUTH_MODE_ENV: &str = "AGENT_FS_AUTH_MODE";
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    #[serde(default = "default_listen_addr")]
+    pub listen_addr: SocketAddr,
+    pub database_url: String,
+    #[serde(default)]
+    pub auth: AuthConfig,
+    pub blobs: BlobConfig,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    #[default]
+    Jwt,
+    None,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub mode: AuthMode,
+    #[serde(default)]
+    pub issuers: Vec<IssuerConfig>,
+    #[serde(default)]
+    pub allow_hs256: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IssuerConfig {
+    pub issuer: String,
+    pub audience: String,
+    pub jwks_url: Option<String>,
+    pub public_key_file: Option<PathBuf>,
+    /// Name of the env var holding an HS256 secret. Used only when `allow_hs256` is true.
+    pub hs256_secret_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlobBackend {
+    S3,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BlobConfig {
+    pub backend: BlobBackend,
+    pub bucket: String,
+    #[serde(default = "default_region")]
+    pub region: String,
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub force_path_style: bool,
+    #[serde(default = "default_prefix")]
+    pub prefix: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    pub max_file_bytes: u64,
+    pub inline_text_max_bytes: usize,
+    pub edit_blob_max_bytes: u64,
+    pub write_batch_max_items: usize,
+    pub write_batch_max_bytes: usize,
+    pub read_batch_max_bytes: usize,
+    pub list_max: usize,
+    pub large_upload_concurrency: usize,
+    pub upload_part_bytes: usize,
+    pub upload_parts_in_flight: usize,
+    pub max_link_hops: u8,
+    pub metadata_header_max_bytes: usize,
+    pub context_header_max_bytes: usize,
+    pub presign_ttl_secs: u64,
+}
+
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 5 * 1024 * MIB as u64,
+            inline_text_max_bytes: 256 * KIB,
+            edit_blob_max_bytes: 5_000_000,
+            write_batch_max_items: 1_000,
+            write_batch_max_bytes: 50_000_000,
+            read_batch_max_bytes: 32 * MIB,
+            list_max: 1_000,
+            large_upload_concurrency: 32,
+            upload_part_bytes: 8 * MIB,
+            upload_parts_in_flight: 2,
+            max_link_hops: 8,
+            metadata_header_max_bytes: 4 * KIB,
+            context_header_max_bytes: KIB,
+            presign_ttl_secs: 300,
+        }
+    }
+}
+
+fn default_listen_addr() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 7070))
+}
+
+fn default_region() -> String {
+    "us-east-1".to_owned()
+}
+
+fn default_prefix() -> String {
+    "agent-fs".to_owned()
+}
+
+impl Config {
+    /// File first, then `AGENT_FS_*` env vars (`__` separates nested keys).
+    /// `AGENT_FS_AUTH_MODE` is the documented single-underscore alias for `auth.mode`.
+    #[allow(clippy::result_large_err)] // figment::Error is the mandated return type
+    pub fn load(file: Option<&Path>) -> Result<Self, figment::Error> {
+        let mut figment = Figment::new();
+        if let Some(file) = file {
+            figment = figment.merge(Toml::file(file));
+        }
+        figment
+            .merge(Env::prefixed(ENV_PREFIX).split("__").ignore(&["auth_mode"]))
+            .merge(
+                Env::raw()
+                    .only(&[AUTH_MODE_ENV])
+                    .map(|_| "auth.mode".into()),
+            )
+            .extract()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::result_large_err)] // figment::Jail closures must return figment::Error
+mod tests {
+    use std::path::Path;
+
+    use figment::Jail;
+
+    use super::*;
+
+    const MINIMAL: &str = r#"
+        database_url = "postgres://localhost/agent_fs"
+        [blobs]
+        backend = "s3"
+        bucket = "agent-fs"
+    "#;
+
+    #[test]
+    fn loads_file_with_defaults() {
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+            assert_eq!(config.auth.mode, AuthMode::Jwt);
+            assert_eq!(config.limits.inline_text_max_bytes, 262_144);
+            assert_eq!(config.limits.max_file_bytes, 5 * 1024 * 1024 * 1024);
+            assert_eq!(config.blobs.prefix, "agent-fs");
+            assert_eq!(config.listen_addr.port(), 7070);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn env_overrides_file() {
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            jail.set_env("AGENT_FS_AUTH_MODE", "none");
+            jail.set_env("AGENT_FS_BLOBS__BUCKET", "other");
+            jail.set_env("AGENT_FS_LIMITS__LIST_MAX", "50");
+            let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+            assert_eq!(config.auth.mode, AuthMode::None);
+            assert_eq!(config.blobs.bucket, "other");
+            assert_eq!(config.limits.list_max, 50);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn loads_from_env_only() {
+        Jail::expect_with(|jail| {
+            jail.set_env("AGENT_FS_DATABASE_URL", "postgres://x/y");
+            jail.set_env("AGENT_FS_BLOBS__BACKEND", "s3");
+            jail.set_env("AGENT_FS_BLOBS__BUCKET", "b");
+            let config = Config::load(None)?;
+            assert_eq!(config.database_url, "postgres://x/y");
+            Ok(())
+        });
+    }
+}

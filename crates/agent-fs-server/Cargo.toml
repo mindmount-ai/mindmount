@@ -1,0 +1,14 @@
+[package]
+name = "agent-fs-server"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto" }
+figment = { version = "0.10.19", features = ["toml", "env"] }
+serde = { version = "1.0.229", features = ["derive"] }
+
+[dev-dependencies]
+figment = { version = "0.10.19", features = ["toml", "env", "test"] }
