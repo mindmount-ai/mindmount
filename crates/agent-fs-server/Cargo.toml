@@ -7,8 +7,18 @@ publish.workspace = true
 
 [dependencies]
 agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto" }
+axum = "0.8.9"
+chrono = { version = "0.4.45", features = ["serde"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sqlx = { version = "0.9.0", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+tracing = "0.1.44"
+uuid = { version = "1.28.0", features = ["serde", "v4"] }
 
 [dev-dependencies]
 figment = { version = "0.10.19", features = ["toml", "env", "test"] }
+reqwest = { version = "0.13.5", features = ["json", "stream"] }
+testcontainers-modules = { version = "0.15.0", features = ["postgres", "watchdog"] }
