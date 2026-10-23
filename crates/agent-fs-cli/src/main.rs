@@ -1,0 +1,125 @@
+use std::path::PathBuf;
+
+use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
+use agent_fs_server::config::Config;
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "agent-fs", about = "Multi-tenant file service for agents")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the API server.
+    Serve {
+        #[arg(long, env = "AGENT_FS_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Apply database migrations. Use an owner role, not the server's role.
+    Migrate {
+        #[arg(long, env = "AGENT_FS_MIGRATE_DATABASE_URL")]
+        database_url: String,
+    },
+    /// Development key pairs.
+    Keys {
+        #[command(subcommand)]
+        command: KeysCommand,
+    },
+    /// Development tokens.
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysCommand {
+    /// Write issuer.key (private) and issuer.pub (public) Ed25519 PEM files.
+    Generate {
+        #[arg(long, default_value = "./dev-keys")]
+        out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Print a signed JWT.
+    Mint {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long, default_value = "agent-fs-dev")]
+        issuer: String,
+        #[arg(long, default_value = "agent-fs")]
+        audience: String,
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        sub: String,
+        #[arg(long, value_delimiter = ',')]
+        groups: Vec<String>,
+        #[arg(long, default_value = "fs:read fs:write")]
+        scope: String,
+        #[arg(long, value_delimiter = ',')]
+        paths: Option<Vec<String>>,
+        #[arg(long, default_value_t = 3600)]
+        ttl: i64,
+    },
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+    match Cli::parse().command {
+        Command::Serve { config } => {
+            agent_fs_server::app::serve(Config::load(config.as_deref())?).await
+        }
+        Command::Migrate { database_url } => {
+            let pool = sqlx::PgPool::connect(&database_url).await?;
+            agent_fs_server::db::MIGRATOR.run(&pool).await?;
+            println!("migrations applied");
+            Ok(())
+        }
+        Command::Keys {
+            command: KeysCommand::Generate { out },
+        } => {
+            std::fs::create_dir_all(&out)?;
+            let pair = generate_keypair();
+            std::fs::write(out.join("issuer.key"), pair.private_pem)?;
+            std::fs::write(out.join("issuer.pub"), pair.public_pem)?;
+            println!("wrote {0}/issuer.key and {0}/issuer.pub", out.display());
+            Ok(())
+        }
+        Command::Token {
+            command:
+                TokenCommand::Mint {
+                    key,
+                    issuer,
+                    audience,
+                    tenant,
+                    sub,
+                    groups,
+                    scope,
+                    paths,
+                    ttl,
+                },
+        } => {
+            let request = TokenRequest {
+                issuer,
+                audience,
+                tenant,
+                subject: sub,
+                groups,
+                scope,
+                paths,
+                expires_at: chrono::Utc::now().timestamp() + ttl,
+            };
+            println!("{}", mint_token(&std::fs::read_to_string(key)?, &request)?);
+            Ok(())
+        }
+    }
+}

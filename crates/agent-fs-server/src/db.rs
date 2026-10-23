@@ -7,6 +7,27 @@ use crate::error::AppResult;
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
+/// Row-level security is ENABLE, not FORCE: these roles skip it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleIsolation {
+    pub owns_tables: bool,
+    pub superuser: bool,
+    pub bypasses_rls: bool,
+}
+
+impl RoleIsolation {
+    pub fn bypass_reasons(&self) -> Vec<&'static str> {
+        [
+            (self.owns_tables, "owns the tables"),
+            (self.superuser, "is a superuser"),
+            (self.bypasses_rls, "has BYPASSRLS"),
+        ]
+        .into_iter()
+        .filter_map(|(applies, reason)| applies.then_some(reason))
+        .collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
@@ -23,6 +44,22 @@ impl Db {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// How the connected role relates to row-level security on `nodes`.
+    pub async fn role_isolation(&self) -> Result<RoleIsolation, sqlx::Error> {
+        let (owns_tables, superuser, bypasses_rls) = sqlx::query_as(
+            "SELECT pg_has_role(current_user, c.relowner, 'USAGE'), r.rolsuper, r.rolbypassrls
+             FROM pg_class c, pg_roles r
+             WHERE c.oid = 'nodes'::regclass AND r.rolname = current_user",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(RoleIsolation {
+            owns_tables,
+            superuser,
+            bypasses_rls,
+        })
     }
 
     /// A transaction scoped to one tenant: row-level security sees only that tenant's rows.
@@ -54,4 +91,32 @@ pub(crate) async fn scope_to_tenant(
         .execute(&mut **tx)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_role_has_no_bypass_reasons() {
+        let isolation = RoleIsolation {
+            owns_tables: false,
+            superuser: false,
+            bypasses_rls: false,
+        };
+        assert!(isolation.bypass_reasons().is_empty());
+    }
+
+    #[test]
+    fn every_bypass_is_named() {
+        let isolation = RoleIsolation {
+            owns_tables: true,
+            superuser: true,
+            bypasses_rls: true,
+        };
+        assert_eq!(
+            isolation.bypass_reasons(),
+            ["owns the tables", "is a superuser", "has BYPASSRLS"]
+        );
+    }
 }

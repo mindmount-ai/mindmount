@@ -116,3 +116,261 @@ async fn wait_for_http(url: &str) {
 pub async fn app_pool() -> PgPool {
     PgPool::connect(&env().app_db_url).await.expect("app pool")
 }
+
+use agent_fs_proto::path::FsPath;
+use agent_fs_server::app::{AppState, build_state, serve_on};
+use agent_fs_server::config::{AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, Limits};
+use reqwest::Method;
+use uuid::Uuid;
+
+pub struct TestApp {
+    pub base_url: String,
+    pub client: reqwest::Client,
+    pub tenant: String,
+    pub state: AppState,
+}
+
+pub fn test_config() -> Config {
+    let env = env();
+    Config {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        database_url: env.app_db_url.clone(),
+        auth: AuthConfig {
+            mode: AuthMode::None,
+            issuers: vec![],
+            allow_hs256: false,
+        },
+        blobs: BlobConfig {
+            backend: BlobBackend::S3,
+            bucket: env.bucket.clone(),
+            region: "us-east-1".into(),
+            endpoint: Some(env.s3_endpoint.clone()),
+            force_path_style: true,
+            prefix: "agent-fs".into(),
+        },
+        limits: Limits::default(),
+    }
+}
+
+impl TestApp {
+    pub async fn spawn() -> Self {
+        Self::spawn_with(|_| {}).await
+    }
+
+    pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
+        let mut config = test_config();
+        customize(&mut config);
+        let state = build_state(config).await.expect("state");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(serve_on(listener, state.clone()));
+        Self {
+            base_url,
+            client: reqwest::Client::new(),
+            tenant: format!("t-{}", Uuid::new_v4()),
+            state,
+        }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    /// Root in this test's tenant (open mode, no identity headers).
+    pub fn root(&self) -> Actor<'_> {
+        Actor {
+            app: self,
+            principal: None,
+            groups: None,
+            scope: None,
+        }
+    }
+
+    pub fn user(&self, principal: &str) -> Actor<'_> {
+        Actor {
+            app: self,
+            principal: Some(principal.to_owned()),
+            groups: None,
+            scope: None,
+        }
+    }
+
+    pub async fn tenant_uuid(&self) -> Uuid {
+        self.state
+            .tenants
+            .resolve(&self.state.db, &self.tenant)
+            .await
+            .unwrap()
+    }
+
+    /// Runs `sql` as the table owner, which bypasses row-level security. `$1` is this test's
+    /// tenant UUID.
+    pub async fn owner_sql(&self, sql: &str) {
+        let tenant = self.tenant_uuid().await;
+        let pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(tenant)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    /// Makes `path` an ACL carrier with `entries` and repoints inheriting descendants,
+    /// as Plan 2's `PUT /v1/acl` does. Creates a dir anchor if no node exists at `path`.
+    pub async fn make_carrier(&self, path: &str, entries: &[(&str, &str, bool, bool)]) {
+        let tenant = self.tenant_uuid().await;
+        let pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+        let fs_path = FsPath::parse(path).unwrap();
+        let (lower, upper) = fs_path.descendant_bounds();
+        let ancestors: Vec<String> = fs_path
+            .ancestors_and_self()
+            .iter()
+            .map(|p| p.as_str().to_owned())
+            .collect();
+        let mut tx = pool.begin().await.unwrap();
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM nodes WHERE tenant_id = $1 AND path = $2")
+                .bind(tenant)
+                .bind(path)
+                .fetch_optional(&mut *tx)
+                .await
+                .unwrap();
+        let previous_carrier: Uuid = sqlx::query_scalar(
+            "SELECT acl_node_id FROM nodes WHERE tenant_id = $1 AND path = ANY($2)
+             ORDER BY length(path) DESC LIMIT 1",
+        )
+        .bind(tenant)
+        .bind(&ancestors)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let carrier = match existing {
+            Some(id) => {
+                sqlx::query("UPDATE nodes SET acl_node_id = id WHERE tenant_id = $1 AND id = $2")
+                    .bind(tenant)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                id
+            }
+            None => {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+                     VALUES ($1, $2, $3, 'dir', $2, 'test', 'test')",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(path)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                id
+            }
+        };
+        sqlx::query(
+            "UPDATE nodes SET acl_node_id = $2
+             WHERE tenant_id = $1 AND path > $3 AND path < $4 AND acl_node_id = $5",
+        )
+        .bind(tenant)
+        .bind(carrier)
+        .bind(&lower)
+        .bind(&upper)
+        .bind(previous_carrier)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("DELETE FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2")
+            .bind(tenant)
+            .bind(carrier)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (principal_type, principal_id, read, write) in entries {
+            sqlx::query(
+                "INSERT INTO acl_entries (tenant_id, acl_node_id, principal_type, principal_id, can_read, can_write, granted_by)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'test')",
+            )
+            .bind(tenant)
+            .bind(carrier)
+            .bind(principal_type)
+            .bind(principal_id)
+            .bind(read)
+            .bind(write)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        pool.close().await;
+    }
+}
+
+pub struct Actor<'a> {
+    app: &'a TestApp,
+    principal: Option<String>,
+    groups: Option<String>,
+    scope: Option<String>,
+}
+
+impl Actor<'_> {
+    pub fn groups(mut self, groups: &str) -> Self {
+        self.groups = Some(groups.to_owned());
+        self
+    }
+
+    pub fn scope(mut self, scope: &str) -> Self {
+        self.scope = Some(scope.to_owned());
+        self
+    }
+
+    pub fn request(&self, method: Method, url_path: &str) -> reqwest::RequestBuilder {
+        let mut builder = self
+            .app
+            .client
+            .request(method, self.app.url(url_path))
+            .header("x-agent-fs-tenant", &self.app.tenant);
+        if let Some(principal) = &self.principal {
+            builder = builder.header("x-agent-fs-principal", principal);
+        }
+        if let Some(groups) = &self.groups {
+            builder = builder.header("x-agent-fs-groups", groups);
+        }
+        if let Some(scope) = &self.scope {
+            builder = builder.header("x-agent-fs-scope", scope);
+        }
+        builder
+    }
+
+    pub fn file_url(fs_path: &str) -> String {
+        format!(
+            "/v1/files/{}",
+            FsPath::parse(fs_path).unwrap().to_url_tail()
+        )
+    }
+
+    pub async fn put_text(&self, fs_path: &str, body: &str) -> reqwest::Response {
+        self.request(Method::PUT, &Self::file_url(fs_path))
+            .header("content-type", "text/markdown")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn get_file(&self, fs_path: &str) -> reqwest::Response {
+        self.request(Method::GET, &Self::file_url(fs_path))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn delete_file(&self, fs_path: &str) -> reqwest::Response {
+        self.request(Method::DELETE, &Self::file_url(fs_path))
+            .send()
+            .await
+            .unwrap()
+    }
+}

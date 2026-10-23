@@ -1,0 +1,136 @@
+use std::sync::Arc;
+
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, header::HeaderName};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use crate::auth::{Authenticate, Caller, build_authenticator};
+use crate::blobs::{BlobStore, build_blob_store};
+use crate::config::{AuthMode, Config};
+use crate::db::Db;
+use crate::error::{AppError, AppResult, REQUEST_ID};
+use crate::tenancy::TenantRegistry;
+
+const REQUEST_ID_HEADER: &str = "x-request-id";
+const DB_MAX_CONNECTIONS: u32 = 32;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub db: Db,
+    pub auth: Arc<dyn Authenticate>,
+    pub tenants: Arc<TenantRegistry>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub upload_slots: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub async fn tenant_id(&self, caller: &Caller) -> AppResult<Uuid> {
+        self.tenants.resolve(&self.db, &caller.tenant).await
+    }
+}
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        state.auth.authenticate(&parts.headers)
+    }
+}
+
+pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
+    let db = Db::connect(&config.database_url, DB_MAX_CONNECTIONS).await?;
+    let auth = build_authenticator(&config.auth).await?;
+    let blobs = build_blob_store(&config.blobs, &config.limits)?;
+    let upload_slots = Arc::new(Semaphore::new(config.limits.large_upload_concurrency));
+    Ok(AppState {
+        config: Arc::new(config),
+        db,
+        auth,
+        tenants: Arc::new(TenantRegistry::new()),
+        blobs,
+        upload_slots,
+    })
+}
+
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let auth_mode = match state.auth.mode() {
+        AuthMode::Jwt => "jwt",
+        AuthMode::None => "none",
+    };
+    Json(json!({ "status": "ok", "auth_mode": auth_mode }))
+}
+
+/// Reuses an incoming `x-request-id` or makes one; error bodies read it from the task-local.
+async fn request_id(request: Request, next: Next) -> Response {
+    let id = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut response = REQUEST_ID.scope(id.clone(), next.run(request)).await;
+    if let Ok(value) = HeaderValue::from_str(&id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(REQUEST_ID_HEADER), value);
+    }
+    response
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .merge(crate::api::routes())
+        .layer(middleware::from_fn(request_id))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+pub async fn serve_on(listener: TcpListener, state: AppState) -> anyhow::Result<()> {
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+pub async fn serve(config: Config) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(config.listen_addr).await?;
+    tracing::info!(addr = %config.listen_addr, "agent-fs listening");
+    let state = build_state(config).await?;
+    warn_if_isolation_is_bypassed(&state.db).await;
+    serve_on(listener, state).await
+}
+
+async fn warn_if_isolation_is_bypassed(db: &Db) {
+    let isolation = match db.role_isolation().await {
+        Ok(isolation) => isolation,
+        Err(error) => {
+            tracing::warn!(%error, "could not check whether the database role bypasses row-level security");
+            return;
+        }
+    };
+    let reasons = isolation.bypass_reasons();
+    if reasons.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        reasons = %reasons.join(", "),
+        "the database role bypasses row-level security: tenant isolation is not enforced by the database"
+    );
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
