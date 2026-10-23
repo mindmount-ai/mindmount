@@ -1,17 +1,26 @@
 mod common;
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_fs_proto::api::{PutAnchorRequest, TenantSettings};
-use agent_fs_server::blobs::BlobKey;
+use agent_fs_server::blobs::{
+    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
+};
+use agent_fs_server::db::Db;
+use agent_fs_server::error::{AppError, AppResult};
 use agent_fs_server::jobs::{
-    prune_snapshots, release_lead, sweep_orphan_objects, sweep_unreferenced_blobs, try_lead,
+    PassOutcome, lead_pass, prune_snapshots, release_lead, sweep_orphan_objects,
+    sweep_unreferenced_blobs, try_lead,
 };
 use agent_fs_server::store::blob_rows::claim_blob;
 use agent_fs_server::store::history::touch_snapshot_blob;
+use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp, count, p};
 use reqwest::Method;
+use sqlx::Postgres;
+use sqlx::pool::PoolConnection;
 
 const BLOB_SIZE: usize = 300_000;
 
@@ -263,8 +272,130 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     assert!(!object_exists(&app, &key).await);
 }
 
+/// The leader lock key is global to the database, so tests that take it run one at a time.
+static LEADER_LOCK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const LEAD_WAIT_LIMIT: Duration = Duration::from_secs(10);
+const LEAD_POLL: Duration = Duration::from_millis(20);
+
+/// The leader lock, taken through `other_instance`, once it is free. A separate pool stands
+/// for another instance: a pooled connection that still held the session lock would get it
+/// again (session advisory locks are reentrant). A closed connection's lock is released when
+/// its backend exits, which can trail the close by a moment.
+async fn wait_to_lead(other_instance: &Db) -> PoolConnection<Postgres> {
+    let started = Instant::now();
+    loop {
+        if let Some(leader) = try_lead(other_instance).await.unwrap() {
+            return leader;
+        }
+        assert!(
+            started.elapsed() < LEAD_WAIT_LIMIT,
+            "the leader lock was never released"
+        );
+        tokio::time::sleep(LEAD_POLL).await;
+    }
+}
+
+fn panicking_pass() -> AppResult<()> {
+    panic!("a background pass panicked")
+}
+
+/// A pass that panics or fails ends that pass only: `lead_pass` returns, and the leader
+/// connection is closed rather than returned to the pool still holding the session lock.
+#[tokio::test]
+async fn a_failed_or_panicking_pass_gives_up_the_lead() {
+    let _serial = LEADER_LOCK_TESTS.lock().await;
+    let app = TestApp::spawn().await;
+    let other_instance = Db::connect(&common::env().app_db_url, 1).await.unwrap();
+    let panicked = lead_pass(&app.state.db, async { panicking_pass() }).await;
+    assert_eq!(panicked, PassOutcome::Failed);
+    release_lead(wait_to_lead(&other_instance).await)
+        .await
+        .unwrap();
+
+    let failed = lead_pass(&app.state.db, async {
+        Err(AppError::internal("a background pass failed"))
+    })
+    .await;
+    assert_eq!(failed, PassOutcome::Failed);
+    release_lead(wait_to_lead(&other_instance).await)
+        .await
+        .unwrap();
+
+    let completed = lead_pass(&app.state.db, async { Ok(()) }).await;
+    assert_eq!(completed, PassOutcome::Completed);
+    release_lead(wait_to_lead(&other_instance).await)
+        .await
+        .unwrap();
+}
+
+/// Fails `delete` for one key and passes everything else to the real store.
+struct FailingDelete {
+    inner: Arc<dyn BlobStore>,
+    failing: BlobKey,
+}
+
+#[async_trait]
+impl BlobStore for FailingDelete {
+    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError> {
+        self.inner.start_upload(key).await
+    }
+    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
+        self.inner.get(key, range).await
+    }
+    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(key).await
+    }
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+        if *key == self.failing {
+            return Err(BlobError::Storage("injected delete failure".into()));
+        }
+        self.inner.delete(key).await
+    }
+    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
+        self.inner.presign_get(key, ttl).await
+    }
+    async fn list_older_than(
+        &self,
+        prefix: &str,
+        older_than: SystemTime,
+    ) -> Result<Vec<BlobKey>, BlobError> {
+        self.inner.list_older_than(prefix, older_than).await
+    }
+}
+
+async fn upload_orphan(app: &TestApp) -> BlobKey {
+    let tenant = app.tenant_uuid().await;
+    let orphan = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
+    let mut upload = app.state.blobs.start_upload(&orphan).await.unwrap();
+    upload.write(Bytes::from_static(b"orphan")).await.unwrap();
+    upload.finish().await.unwrap();
+    orphan
+}
+
+#[tokio::test]
+async fn a_failed_orphan_delete_does_not_stop_the_sweep() {
+    let app = TestApp::spawn().await;
+    put_blob(&app, "/kept.bin", 4).await;
+    let stuck = upload_orphan(&app).await;
+    let other = upload_orphan(&app).await;
+    let mut state = app.state.clone();
+    state.blobs = Arc::new(FailingDelete {
+        inner: app.state.blobs.clone(),
+        failing: stuck.clone(),
+    });
+
+    let tenant = app.tenant_uuid().await;
+    let deleted = sweep_orphan_objects(&state, tenant, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert!(app.state.blobs.head(&other).await.unwrap().is_none());
+    assert!(app.state.blobs.head(&stuck).await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn only_one_instance_leads() {
+    let _serial = LEADER_LOCK_TESTS.lock().await;
     let app = TestApp::spawn().await;
     let leader = try_lead(&app.state.db)
         .await

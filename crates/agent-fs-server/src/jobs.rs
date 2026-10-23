@@ -135,7 +135,8 @@ async fn delete_unreferenced_batch(
 }
 
 /// Objects under the tenant's blob prefix with no `blobs` row: uploads whose write never
-/// committed, or objects whose delete failed after their row was swept.
+/// committed, or objects whose delete failed after their row was swept. Returns how many
+/// were deleted; an object whose delete fails is logged and left for the next pass.
 pub async fn sweep_orphan_objects(
     state: &AppState,
     tenant: Uuid,
@@ -164,8 +165,12 @@ pub async fn sweep_orphan_objects(
             .map(|key| BlobKey::from_stored(key).canonical())
             .collect();
         for key in chunk.iter().filter(|key| !known.contains(&key.canonical())) {
-            state.blobs.delete(key).await?;
-            deleted += 1;
+            match state.blobs.delete(key).await {
+                Ok(()) => deleted += 1,
+                Err(error) => {
+                    tracing::warn!(%error, key = key.as_str(), "orphan delete failed; the next pass will retry");
+                }
+            }
         }
     }
     Ok(deleted)
@@ -226,24 +231,59 @@ pub fn spawn(state: AppState) {
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            run_if_leader(&state).await;
+            let pass_state = state.clone();
+            lead_pass(&state.db, async move { run_once(&pass_state).await }).await;
         }
     });
 }
 
-async fn run_if_leader(state: &AppState) {
-    let leader = match try_lead(&state.db).await {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassOutcome {
+    /// Another instance leads, or the lock could not be tried.
+    NotLeader,
+    Completed,
+    /// The pass failed or panicked; the leader connection was closed.
+    Failed,
+}
+
+/// Runs `pass` if this instance wins the leader lock. The pass runs in its own task, so a
+/// panic ends the pass, not the periodic loop. After a failure or a panic the leader
+/// connection may be in any state, so it is closed (which ends the session and its lock)
+/// instead of going back to the pool.
+pub async fn lead_pass(
+    db: &Db,
+    pass: impl Future<Output = AppResult<()>> + Send + 'static,
+) -> PassOutcome {
+    let leader = match try_lead(db).await {
         Ok(Some(leader)) => leader,
-        Ok(None) => return,
+        Ok(None) => return PassOutcome::NotLeader,
         Err(error) => {
             tracing::warn!(%error, "could not try the job leader lock");
-            return;
+            return PassOutcome::NotLeader;
         }
     };
-    if let Err(error) = run_once(state).await {
-        tracing::warn!(%error, "background jobs failed");
+    match tokio::spawn(pass).await {
+        Ok(Ok(())) => {
+            if let Err(error) = release_lead(leader).await {
+                tracing::warn!(%error, "failed to release the job leader lock");
+            }
+            PassOutcome::Completed
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "background jobs failed");
+            abandon_lead(leader).await;
+            PassOutcome::Failed
+        }
+        Err(error) => {
+            tracing::error!(%error, "background jobs panicked");
+            abandon_lead(leader).await;
+            PassOutcome::Failed
+        }
     }
-    if let Err(error) = release_lead(leader).await {
-        tracing::warn!(%error, "failed to release the job leader lock");
+}
+
+async fn abandon_lead(leader: PoolConnection<Postgres>) {
+    if let Err(error) = leader.close().await {
+        tracing::warn!(%error, "could not close the job leader connection");
     }
 }
