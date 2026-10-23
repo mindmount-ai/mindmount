@@ -130,7 +130,7 @@ async fn answer_for_caller(
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
-        .merge(crate::api::routes())
+        .merge(crate::api::routes(&state.config.limits))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             conceal_obstructions,

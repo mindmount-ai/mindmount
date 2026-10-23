@@ -2,6 +2,7 @@ pub mod access;
 pub mod acl;
 pub mod anchors;
 pub mod audit;
+pub mod batch;
 pub mod blob_rows;
 pub mod edit;
 pub mod files;

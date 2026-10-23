@@ -95,13 +95,14 @@ pub async fn record_change(
     .await?)
 }
 
-/// Writes many audit rows of one request in a single statement.
+/// Writes many audit rows of one request in a single statement. Returns each row's
+/// `(node_id, change id)`.
 pub async fn record_changes(
     conn: &mut PgConnection,
     tenant: Uuid,
     request: &RequestContext,
     records: &[ChangeRecord<'_>],
-) -> AppResult<()> {
+) -> AppResult<Vec<(Uuid, i64)>> {
     let node_ids: Vec<Uuid> = records.iter().map(|r| r.node_id).collect();
     let ops: Vec<&str> = records.iter().map(|r| r.op.as_str()).collect();
     let paths: Vec<&str> = records.iter().map(|r| r.path.as_str()).collect();
@@ -113,7 +114,7 @@ pub async fn record_changes(
     let old_acl_node_ids: Vec<Option<Uuid>> = records.iter().map(|r| r.old_acl_node_id).collect();
     let content_sha256s: Vec<Option<&[u8]>> = records.iter().map(|r| r.content_sha256).collect();
     let sizes: Vec<Option<i64>> = records.iter().map(|r| r.size_bytes).collect();
-    sqlx::query(
+    Ok(sqlx::query_as(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path, acl_node_id,
                               old_acl_node_id, content_sha256, size_bytes, actor, context)
          SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
@@ -122,7 +123,8 @@ pub async fn record_changes(
                      $11::bytea[], $12::bigint[])
               WITH ORDINALITY AS r(node_id, op, path, old_path, acl_node_id, old_acl_node_id,
                                    content_sha256, size_bytes, position)
-         ORDER BY r.position",
+         ORDER BY r.position
+         RETURNING node_id, id",
     )
     .bind(tenant)
     .bind(request.operation_id)
@@ -136,9 +138,8 @@ pub async fn record_changes(
     .bind(&old_acl_node_ids)
     .bind(&content_sha256s)
     .bind(&sizes)
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 pub struct SnapshotRecord<'a> {

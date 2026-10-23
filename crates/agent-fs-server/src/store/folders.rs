@@ -141,7 +141,8 @@ async fn record_folder_delete(
             size_bytes: None,
         });
     let records: Vec<ChangeRecord<'_>> = inside.chain(outside).collect();
-    record_changes(conn, tenant, request, &records).await
+    record_changes(conn, tenant, request, &records).await?;
+    Ok(())
 }
 
 /// Deletes the folder at `path` and everything under it in one transaction, all or nothing:

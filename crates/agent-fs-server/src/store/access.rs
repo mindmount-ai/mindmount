@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -111,6 +113,86 @@ pub async fn check(
 ) -> AppResult<Perm> {
     check_route(conn, tenant, caller, resolved).await?;
     let perm = carrier_perm(conn, tenant, caller, resolved.carrier_id).await?;
+    if !perm.read {
+        return Err(AppError::not_found(&resolved.requested));
+    }
+    if need == Need::Write && !perm.write {
+        return Err(AppError::forbidden("no write access"));
+    }
+    Ok(perm)
+}
+
+/// Carrier permissions already looked up in one request, so a batch queries each carrier
+/// once.
+#[derive(Debug, Default)]
+pub struct PermCache(HashMap<Uuid, Perm>);
+
+impl PermCache {
+    pub async fn perm(
+        &mut self,
+        conn: &mut PgConnection,
+        tenant: Uuid,
+        caller: &Caller,
+        carrier: Uuid,
+    ) -> AppResult<Perm> {
+        if let Some(perm) = self.0.get(&carrier) {
+            return Ok(*perm);
+        }
+        let perm = carrier_perm(conn, tenant, caller, carrier).await?;
+        self.0.insert(carrier, perm);
+        Ok(perm)
+    }
+}
+
+/// `check_route` with cached link carriers, in the same order.
+pub async fn check_route_cached(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    cache: &mut PermCache,
+) -> AppResult<()> {
+    check_requested_path(caller, &resolved.requested)?;
+    for link in &resolved.traversed_links {
+        if !cache
+            .perm(conn, tenant, caller, link.link_carrier)
+            .await?
+            .read
+        {
+            return Err(AppError::not_found(&resolved.requested));
+        }
+    }
+    if !paths_allow(caller, &[&resolved.physical]) {
+        return Err(AppError::forbidden(OUTSIDE_PATHS));
+    }
+    Ok(())
+}
+
+/// `check` with every carrier queried at most once per cache.
+pub async fn check_cached(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    need: Need,
+    cache: &mut PermCache,
+) -> AppResult<Perm> {
+    check_route_cached(conn, tenant, caller, resolved, cache).await?;
+    check_carrier_cached(conn, tenant, caller, resolved, need, cache).await
+}
+
+/// The carrier part of `check_cached`, for callers that checked the route already.
+pub async fn check_carrier_cached(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+    need: Need,
+    cache: &mut PermCache,
+) -> AppResult<Perm> {
+    let perm = cache
+        .perm(conn, tenant, caller, resolved.carrier_id)
+        .await?;
     if !perm.read {
         return Err(AppError::not_found(&resolved.requested));
     }

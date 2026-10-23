@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
@@ -63,6 +63,25 @@ fn route_obstruction(
     }
 }
 
+/// The rows at `paths`, keyed by path.
+async fn rows_at(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    paths: &[String],
+) -> AppResult<HashMap<String, NodeRow>> {
+    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
+    )))
+    .bind(tenant)
+    .bind(paths)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.path.clone(), row))
+        .collect())
+}
+
 async fn chain_rows(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -73,17 +92,80 @@ async fn chain_rows(
         .iter()
         .map(|p| p.as_str().to_owned())
         .collect();
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
-    )))
-    .bind(tenant)
-    .bind(&chain)
-    .fetch_all(&mut *conn)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.path.clone(), row))
-        .collect())
+    rows_at(conn, tenant, &chain).await
+}
+
+/// The outcome of one hop over the already-loaded rows of a physical path's chain.
+enum ChainOutcome {
+    /// A link on the way (or at the end, when followed): continue at its target.
+    Follow { link: TraversedLink, target: FsPath },
+    /// The path's own row, if any, is the caller's to take from the rows.
+    Done { carrier_id: Uuid, snapshots: bool },
+}
+
+/// One hop of resolution: follow the first link on the way down, reject file ancestors, and
+/// otherwise pick the nearest carrier and snapshot policy. A file ancestor's error is
+/// obstructed by that file, so callers who cannot see it get `not_found`.
+fn evaluate_chain(
+    requested: &FsPath,
+    physical: &FsPath,
+    traversed_links: &[TraversedLink],
+    rows: &HashMap<String, NodeRow>,
+    follow_final: FollowFinal,
+) -> AppResult<ChainOutcome> {
+    let chain = physical.ancestors_and_self();
+    let last = chain.len() - 1;
+    for (depth, step) in chain.iter().enumerate() {
+        let Some(row) = rows.get(step.as_str()) else {
+            continue;
+        };
+        let is_final = depth == last;
+        match row.kind.as_str() {
+            "file" if !is_final => {
+                return Err(
+                    AppError::not_a_directory(requested).obstructed_by(route_obstruction(
+                        requested,
+                        traversed_links,
+                        physical,
+                        row.acl_node_id,
+                        step.clone(),
+                    )),
+                );
+            }
+            "link" if !is_final || follow_final == FollowFinal::Yes => {
+                let target = row
+                    .target_path
+                    .as_deref()
+                    .and_then(|t| FsPath::parse(t).ok())
+                    .ok_or_else(|| AppError::not_found(requested))?;
+                return Ok(ChainOutcome::Follow {
+                    link: TraversedLink {
+                        link_path: step.clone(),
+                        link_carrier: row.acl_node_id,
+                    },
+                    target,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let deepest = chain
+        .iter()
+        .rev()
+        .find_map(|step| rows.get(step.as_str()))
+        .ok_or_else(|| AppError::internal("tenant has no root anchor"))?;
+    let snapshots = chain
+        .iter()
+        .rev()
+        .filter_map(|step| rows.get(step.as_str()))
+        .find(|row| row.kind == "dir" && row.snapshots.is_some())
+        .and_then(|row| row.snapshots)
+        .unwrap_or(false);
+    Ok(ChainOutcome::Done {
+        carrier_id: deepest.acl_node_id,
+        snapshots,
+    })
 }
 
 /// One query per hop: load every ancestor row, follow the first link on the way down,
@@ -98,65 +180,27 @@ pub async fn resolve(
     let mut physical = requested.clone();
     let mut traversed_links: Vec<TraversedLink> = Vec::new();
 
-    'hop: for _ in 0..=max_hops {
-        let rows = chain_rows(conn, tenant, &physical).await?;
-        let chain = physical.ancestors_and_self();
-        let last = chain.len() - 1;
-
-        for (depth, step) in chain.iter().enumerate() {
-            let Some(row) = rows.get(step.as_str()) else {
-                continue;
-            };
-            let is_final = depth == last;
-            match row.kind.as_str() {
-                "file" if !is_final => {
-                    return Err(AppError::not_a_directory(requested).obstructed_by(
-                        route_obstruction(
-                            requested,
-                            &traversed_links,
-                            &physical,
-                            row.acl_node_id,
-                            step.clone(),
-                        ),
-                    ));
-                }
-                "link" if !is_final || follow_final == FollowFinal::Yes => {
-                    let target = row
-                        .target_path
-                        .as_deref()
-                        .and_then(|t| FsPath::parse(t).ok())
-                        .ok_or_else(|| AppError::not_found(requested))?;
-                    traversed_links.push(TraversedLink {
-                        link_path: step.clone(),
-                        link_carrier: row.acl_node_id,
-                    });
-                    physical = physical.rebase(step, &target);
-                    continue 'hop;
-                }
-                _ => {}
+    for _ in 0..=max_hops {
+        let mut rows = chain_rows(conn, tenant, &physical).await?;
+        match evaluate_chain(requested, &physical, &traversed_links, &rows, follow_final)? {
+            ChainOutcome::Follow { link, target } => {
+                physical = physical.rebase(&link.link_path, &target);
+                traversed_links.push(link);
+            }
+            ChainOutcome::Done {
+                carrier_id,
+                snapshots,
+            } => {
+                return Ok(Resolved {
+                    requested: requested.clone(),
+                    node: rows.remove(physical.as_str()),
+                    physical,
+                    carrier_id,
+                    snapshots,
+                    traversed_links,
+                });
             }
         }
-
-        let deepest = chain
-            .iter()
-            .rev()
-            .find_map(|step| rows.get(step.as_str()))
-            .ok_or_else(|| AppError::internal("tenant has no root anchor"))?;
-        let snapshots = chain
-            .iter()
-            .rev()
-            .filter_map(|step| rows.get(step.as_str()))
-            .find(|row| row.kind == "dir" && row.snapshots.is_some())
-            .and_then(|row| row.snapshots)
-            .unwrap_or(false);
-        return Ok(Resolved {
-            requested: requested.clone(),
-            carrier_id: deepest.acl_node_id,
-            snapshots,
-            node: rows.get(physical.as_str()).cloned(),
-            physical,
-            traversed_links,
-        });
     }
     // The loop is reached through the first link, so it is revealed only to callers who
     // can see that link.
@@ -171,4 +215,47 @@ pub async fn resolve(
         )),
         None => loop_error,
     })
+}
+
+/// Resolves many paths, following a final link too, with one query for all their chains.
+/// Only items that cross a link fall back to `resolve`, which costs one query per hop. An
+/// error carries the failing item's index (its obstruction too).
+pub async fn resolve_batch(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    paths: &[FsPath],
+    max_hops: u8,
+) -> AppResult<Vec<Resolved>> {
+    let chains: BTreeSet<String> = paths
+        .iter()
+        .flat_map(FsPath::ancestors_and_self)
+        .map(|step| step.as_str().to_owned())
+        .collect();
+    let chains: Vec<String> = chains.into_iter().collect();
+    let rows = rows_at(conn, tenant, &chains).await?;
+
+    let mut resolved = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let at_item = |error: AppError| error.with_item_index(index);
+        let item = match evaluate_chain(path, path, &[], &rows, FollowFinal::Yes)
+            .map_err(at_item)?
+        {
+            ChainOutcome::Done {
+                carrier_id,
+                snapshots,
+            } => Resolved {
+                requested: path.clone(),
+                physical: path.clone(),
+                node: rows.get(path.as_str()).cloned(),
+                carrier_id,
+                snapshots,
+                traversed_links: Vec::new(),
+            },
+            ChainOutcome::Follow { .. } => resolve(conn, tenant, path, FollowFinal::Yes, max_hops)
+                .await
+                .map_err(at_item)?,
+        };
+        resolved.push(item);
+    }
+    Ok(resolved)
 }

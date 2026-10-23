@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::path::FsPath;
+use crate::types::EntryMeta;
 
 /// Stored per-tenant overrides; `None` means "use the server default".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,4 +132,26 @@ pub struct DeleteFolderRequest {
 pub struct DeleteFolderResponse {
     /// Files deleted (anchors and links are not counted).
     pub deleted: u64,
+}
+
+/// One file of a `write-batch`: inline UTF-8 text, written like a `PUT`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteBatchItem {
+    pub path: FsPath,
+    pub content: String,
+    pub media_type: Option<String>,
+    pub external_key: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+    pub if_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteBatchRequest {
+    pub items: Vec<WriteBatchItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteBatchResponse {
+    /// One entry per item, in request order, shown at the requested path.
+    pub items: Vec<EntryMeta>,
 }

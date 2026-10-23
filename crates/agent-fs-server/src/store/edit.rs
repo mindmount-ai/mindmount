@@ -130,7 +130,7 @@ pub async fn edit_file(
     ))
 }
 
-fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) -> AppResult<()> {
+pub(crate) fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) -> AppResult<()> {
     if !metadata.is_object() {
         return Err(AppError::invalid_request("metadata must be a JSON object"));
     }
