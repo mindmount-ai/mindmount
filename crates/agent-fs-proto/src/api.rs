@@ -335,3 +335,31 @@ pub struct ChangesResponse {
     pub changes: Vec<ChangeEntry>,
     pub next_cursor: Option<i64>,
 }
+
+/// One snapshot of a file, from `GET /v1/versions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionEntry {
+    pub change_id: i64,
+    pub op: String,
+    pub created_at: DateTime<Utc>,
+    pub actor: String,
+    pub size_bytes: i64,
+    pub content_sha256: String,
+}
+
+/// A file's snapshots, newest first. Read one with `GET /v1/files/{path}?at_change={change_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionsResponse {
+    pub node_id: Uuid,
+    pub versions: Vec<VersionEntry>,
+}
+
+/// `POST /v1/restore`: writes snapshot `change_id` to `path`, which defaults to the file's
+/// current path and is required once the file is deleted. With `if_version`, the destination
+/// must exist at exactly that version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    pub change_id: i64,
+    pub path: Option<FsPath>,
+    pub if_version: Option<i64>,
+}

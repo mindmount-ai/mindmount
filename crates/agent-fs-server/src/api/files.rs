@@ -5,6 +5,7 @@ use axum::extract::{OriginalUri, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::headers::{
@@ -23,6 +24,7 @@ use crate::store::files::{
     WriteRequest, blob_object_key, check_existing_file, check_file_write, commit_write,
     delete_file, delete_orphaned_upload, read_inline_content, validate_external_key,
 };
+use crate::store::history::visible_snapshot;
 use crate::store::node::NodeRow;
 use crate::store::resolver::{FollowFinal, resolve};
 
@@ -136,6 +138,8 @@ pub async fn put_file(
 #[derive(Deserialize, Default)]
 pub struct ReadQuery {
     pub redirect: Option<String>,
+    /// Serve the snapshot this change took of the file now at the path.
+    pub at_change: Option<i64>,
 }
 
 enum Payload {
@@ -148,10 +152,53 @@ enum Payload {
 struct FileRead {
     node: NodeRow,
     payload: Payload,
-    /// Bytes in the representation served: the inline text's own length, or the node's size
-    /// for a blob. Headers and ranges use this, never a separately read value.
+    /// Bytes in the representation served: the inline text's own length, or the recorded
+    /// size for a blob. Headers and ranges use this, never a separately read value.
     size: u64,
     range: Option<ByteRange>,
+    /// The live file's `"{node_id}:{version}"`, or a snapshot's `"{node_id}:c{change_id}"`.
+    etag: String,
+}
+
+/// What a read was asked for.
+struct ReadRequest<'a> {
+    path: &'a FsPath,
+    headers: &'a HeaderMap,
+    query: &'a ReadQuery,
+    want_body: bool,
+}
+
+/// `304 Not Modified` when the client already holds `tag`.
+fn not_modified(headers: &HeaderMap, tag: &str) -> Option<Response> {
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        != Some(tag)
+    {
+        return None;
+    }
+    let mut response = StatusCode::NOT_MODIFIED.into_response();
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(tag).expect("etag is ASCII"),
+    );
+    Some(response)
+}
+
+/// The body to serve for blob `sha`: the object, or a presigned URL when asked for one.
+async fn blob_payload(
+    state: &AppState,
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    sha: &[u8],
+    query: &ReadQuery,
+) -> AppResult<Payload> {
+    let key = blob_object_key(conn, tenant, sha).await?;
+    if query.redirect.as_deref() != Some(PRESIGNED_REDIRECT) {
+        return Ok(Payload::Blob(key));
+    }
+    let ttl = std::time::Duration::from_secs(state.config.limits.presign_ttl_secs);
+    Ok(Payload::Redirect(state.blobs.presign_get(&key, ttl).await?))
 }
 
 /// Runs in one read-only snapshot (`tenant_read_tx`), so the version, size and content all
@@ -159,65 +206,105 @@ struct FileRead {
 async fn load_file(
     state: &AppState,
     caller: &Caller,
-    path: &FsPath,
-    headers: &HeaderMap,
-    query: &ReadQuery,
-    want_body: bool,
+    request: &ReadRequest<'_>,
 ) -> AppResult<Result<FileRead, Response>> {
     caller.require_read()?;
-    check_requested_path(caller, path)?;
+    check_requested_path(caller, request.path)?;
     let tenant = state.tenant_id(caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,
         tenant,
-        path,
+        request.path,
         FollowFinal::Yes,
         state.config.limits.max_link_hops,
     )
     .await?;
     let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Read).await?;
+    let read = match request.query.at_change {
+        Some(change_id) => {
+            load_snapshot_read(state, &mut tx, tenant, caller, node, change_id, request).await?
+        }
+        None => load_live_read(state, &mut tx, tenant, node, request).await?,
+    };
+    tx.rollback().await?;
+    Ok(read)
+}
+
+async fn load_live_read(
+    state: &AppState,
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    node: NodeRow,
+    request: &ReadRequest<'_>,
+) -> AppResult<Result<FileRead, Response>> {
     let tag = etag(node.id, node.version);
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        == Some(tag.as_str())
-    {
-        let mut response = StatusCode::NOT_MODIFIED.into_response();
-        response.headers_mut().insert(
-            header::ETAG,
-            HeaderValue::from_str(&tag).expect("etag is ASCII"),
-        );
+    if let Some(response) = not_modified(request.headers, &tag) {
         return Ok(Err(response));
     }
     let recorded_size = node.size_bytes.unwrap_or(0) as u64;
-    let (payload, size) = match (&node.blob_sha256, want_body) {
+    let (payload, size) = match (&node.blob_sha256, request.want_body) {
         (_, false) => (Payload::Headers, recorded_size),
         (None, true) => {
-            let text = read_inline_content(&mut tx, tenant, node.id).await?;
+            let text = read_inline_content(conn, tenant, node.id).await?;
             let size = text.len() as u64;
             (Payload::Inline(text), size)
         }
-        (Some(sha), true) => {
-            let key = blob_object_key(&mut tx, tenant, sha).await?;
-            if query.redirect.as_deref() == Some(PRESIGNED_REDIRECT) {
-                let ttl = std::time::Duration::from_secs(state.config.limits.presign_ttl_secs);
-                (
-                    Payload::Redirect(state.blobs.presign_get(&key, ttl).await?),
-                    recorded_size,
-                )
-            } else {
-                (Payload::Blob(key), recorded_size)
-            }
-        }
+        (Some(sha), true) => (
+            blob_payload(state, conn, tenant, sha, request.query).await?,
+            recorded_size,
+        ),
     };
-    tx.commit().await?;
-    let range = byte_range(headers, size);
+    let range = byte_range(request.headers, size);
     Ok(Ok(FileRead {
         node,
         payload,
         size,
         range,
+        etag: tag,
+    }))
+}
+
+/// The snapshot `change_id` of `node`, the file now at the path. A snapshot of any other
+/// node (an earlier file at the same path) is `not_found`, as is one the caller may not see.
+/// The ETag is known before any content loads, so a conditional request loads none.
+async fn load_snapshot_read(
+    state: &AppState,
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    node: NodeRow,
+    change_id: i64,
+    request: &ReadRequest<'_>,
+) -> AppResult<Result<FileRead, Response>> {
+    let snapshot = visible_snapshot(conn, tenant, caller, change_id)
+        .await?
+        .filter(|snapshot| snapshot.node_id == node.id)
+        .ok_or_else(|| AppError::not_found(request.path))?;
+    let tag = format!("\"{}:c{change_id}\"", node.id);
+    if let Some(response) = not_modified(request.headers, &tag) {
+        return Ok(Err(response));
+    }
+    let recorded_size = snapshot.size_bytes as u64;
+    let (payload, size) = match (request.want_body, snapshot.content, &snapshot.blob_sha256) {
+        (false, _, _) => (Payload::Headers, recorded_size),
+        (true, Some(text), _) => {
+            let size = text.len() as u64;
+            (Payload::Inline(text), size)
+        }
+        (true, None, Some(sha)) => (
+            blob_payload(state, conn, tenant, sha, request.query).await?,
+            recorded_size,
+        ),
+        (true, None, None) => return Err(AppError::internal("snapshot has no content")),
+    };
+    let range = byte_range(request.headers, size);
+    Ok(Ok(FileRead {
+        node,
+        payload,
+        size,
+        range,
+        etag: tag,
     }))
 }
 
@@ -229,7 +316,7 @@ fn file_headers(response: &mut Response, read: &FileRead, range: Option<ByteRang
             headers.insert(name, value);
         }
     };
-    set(headers, header::ETAG, etag(read.node.id, read.node.version));
+    set(headers, header::ETAG, read.etag.clone());
     set(
         headers,
         header::CONTENT_TYPE,
@@ -274,7 +361,13 @@ pub async fn get_file(
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let path = path_from_uri(&uri)?;
-    let read = match load_file(&state, &caller, &path, &headers, &query, true).await? {
+    let request = ReadRequest {
+        path: &path,
+        headers: &headers,
+        query: &query,
+        want_body: true,
+    };
+    let read = match load_file(&state, &caller, &request).await? {
         Ok(read) => read,
         Err(not_modified) => return Ok(not_modified),
     };
@@ -309,19 +402,17 @@ pub async fn head_file(
     State(state): State<AppState>,
     caller: Caller,
     OriginalUri(uri): OriginalUri,
+    Query(query): Query<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let path = path_from_uri(&uri)?;
-    let read = match load_file(
-        &state,
-        &caller,
-        &path,
-        &headers,
-        &ReadQuery::default(),
-        false,
-    )
-    .await?
-    {
+    let request = ReadRequest {
+        path: &path,
+        headers: &headers,
+        query: &query,
+        want_body: false,
+    };
+    let read = match load_file(&state, &caller, &request).await? {
         Ok(read) => read,
         Err(not_modified) => return Ok(not_modified),
     };

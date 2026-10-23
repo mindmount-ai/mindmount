@@ -13,7 +13,7 @@ use crate::auth::Caller;
 use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
 use crate::store::audit::RequestContext;
-use crate::store::files::Precondition;
+use crate::store::files::{Precondition, guess_media_type};
 
 pub const CONTEXT_HEADER: &str = "x-agent-fs-context";
 pub const METADATA_HEADER: &str = "x-agent-fs-metadata";
@@ -181,11 +181,7 @@ pub fn media_type_for(headers: &HeaderMap, path: &FsPath) -> Option<String> {
         .and_then(|value| value.to_str().ok())
         .map(|value| value.split(';').next().unwrap_or(value).trim().to_owned())
         .filter(|value| !value.is_empty() && value != GENERIC_BINARY);
-    declared.or_else(|| {
-        mime_guess::from_path(path.name())
-            .first()
-            .map(|mime| mime.essence_str().to_owned())
-    })
+    declared.or_else(|| guess_media_type(path))
 }
 
 /// One `bytes=` range. Anything else (multiple ranges, malformed, unsatisfiable) gives

@@ -20,7 +20,7 @@ use super::audit::{
 };
 use super::edit::validate_metadata;
 use super::files::{
-    MAX_RESOLVE_ATTEMPTS, check_existing_file_cached, check_file_write_cached,
+    MAX_RESOLVE_ATTEMPTS, check_existing_file_cached, check_file_write_cached, guess_media_type,
     is_external_key_violation, nodes_below, reject_nodes_below, validate_external_key,
     wait_before_attempt,
 };
@@ -180,11 +180,10 @@ impl Prepared<'_> {
     }
 
     fn media_type(&self) -> Option<String> {
-        self.item.media_type.clone().or_else(|| {
-            mime_guess::from_path(self.item.path.name())
-                .first()
-                .map(|mime| mime.essence_str().to_owned())
-        })
+        self.item
+            .media_type
+            .clone()
+            .or_else(|| guess_media_type(&self.item.path))
     }
 }
 

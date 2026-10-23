@@ -35,6 +35,13 @@ const EXTERNAL_KEY_INDEX_MARKER: &str = "external_key";
 /// Longer keys would exceed what the btree index on `external_key` can hold.
 const MAX_EXTERNAL_KEY_BYTES: usize = 512;
 
+/// The media type the file name's extension suggests, for writes that declare none.
+pub fn guess_media_type(path: &FsPath) -> Option<String> {
+    mime_guess::from_path(path.name())
+        .first()
+        .map(|mime| mime.essence_str().to_owned())
+}
+
 pub fn validate_external_key(key: &str) -> AppResult<()> {
     if key.is_empty() {
         return Err(AppError::invalid_request("external key must not be empty"));
@@ -61,8 +68,13 @@ pub(crate) fn is_external_key_violation(error: &sqlx::Error) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Precondition {
     None,
-    IfMatch { node_id: Uuid, version: i64 },
+    IfMatch {
+        node_id: Uuid,
+        version: i64,
+    },
     CreateOnly,
+    /// The target must exist at exactly this version.
+    IfVersion(i64),
 }
 
 pub struct WriteRequest<'a> {
@@ -414,6 +426,12 @@ fn check_precondition(precondition: Precondition, existing: Option<(Uuid, i64)>)
         (Precondition::IfMatch { node_id, version }, Some((id, current)))
             if node_id != id || version != current =>
         {
+            Err(AppError::version_conflict("file changed since it was read"))
+        }
+        (Precondition::IfVersion(_), None) => {
+            Err(AppError::version_conflict("file does not exist"))
+        }
+        (Precondition::IfVersion(expected), Some((_, current))) if expected != current => {
             Err(AppError::version_conflict("file changed since it was read"))
         }
         _ => Ok(()),
