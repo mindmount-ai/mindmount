@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -18,6 +20,8 @@ use crate::ingest::{Ingested, Stored};
 
 /// The spec's limit on resolving again when a link or ancestor moved between resolve and lock.
 const MAX_RESOLVE_ATTEMPTS: usize = 3;
+/// Retries back off exponentially from this delay, capped by `MAX_RESOLVE_ATTEMPTS`.
+const RESOLVE_RETRY_BASE_DELAY: Duration = Duration::from_millis(10);
 const UNIQUE_VIOLATION: &str = "23505";
 /// A violation names the partition's index, whose name Postgres derives from the partition
 /// and its columns (`nodes_p7_tenant_id_external_key_idx`), not the parent's `nodes_external_key`.
@@ -184,6 +188,21 @@ pub async fn resolve_and_lock(
     Ok((locked.physical == first.physical).then_some(locked))
 }
 
+/// The pause before resolve attempt `attempt`: none before the first, then doubling from
+/// `RESOLVE_RETRY_BASE_DELAY`.
+fn resolve_retry_delay(attempt: usize) -> Duration {
+    match attempt.checked_sub(1) {
+        None => Duration::ZERO,
+        Some(retry) => RESOLVE_RETRY_BASE_DELAY * 2u32.pow(retry as u32),
+    }
+}
+
+async fn wait_before_attempt(attempt: usize) {
+    if attempt > 0 {
+        tokio::time::sleep(resolve_retry_delay(attempt)).await;
+    }
+}
+
 pub async fn commit_write(
     state: &AppState,
     tenant: Uuid,
@@ -192,7 +211,8 @@ pub async fn commit_write(
     write: &WriteRequest<'_>,
 ) -> AppResult<WriteOutcome> {
     let max_hops = state.config.limits.max_link_hops;
-    for _ in 0..MAX_RESOLVE_ATTEMPTS {
+    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+        wait_before_attempt(attempt).await;
         let mut tx = state.db.tenant_tx(tenant).await?;
         let Some(resolved) =
             resolve_and_lock(&mut tx, tenant, write.path, FollowFinal::Yes, max_hops).await?
@@ -444,7 +464,8 @@ pub async fn delete_file(
     precondition: Precondition,
 ) -> AppResult<()> {
     let max_hops = state.config.limits.max_link_hops;
-    for _ in 0..MAX_RESOLVE_ATTEMPTS {
+    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+        wait_before_attempt(attempt).await;
         let mut tx = state.db.tenant_tx(tenant).await?;
         let Some(resolved) =
             resolve_and_lock(&mut tx, tenant, path, FollowFinal::No, max_hops).await?
@@ -520,4 +541,17 @@ pub async fn delete_file(
     Err(AppError::unavailable(
         "the path kept changing during the delete; retry",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_retries_back_off_exponentially() {
+        let delays: Vec<u128> = (0..MAX_RESOLVE_ATTEMPTS)
+            .map(|attempt| resolve_retry_delay(attempt).as_millis())
+            .collect();
+        assert_eq!(delays, vec![0, 10, 20]);
+    }
 }

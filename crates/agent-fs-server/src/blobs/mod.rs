@@ -33,6 +33,8 @@ impl BlobKey {
     }
 }
 
+const STORAGE_UNAVAILABLE: &str = "object storage unavailable";
+
 #[derive(Debug, thiserror::Error)]
 pub enum BlobError {
     #[error("object not found")]
@@ -45,7 +47,11 @@ impl From<BlobError> for AppError {
     fn from(error: BlobError) -> Self {
         match error {
             BlobError::NotFound => AppError::internal("blob object missing from storage"),
-            BlobError::Storage(message) => AppError::unavailable(message),
+            BlobError::Storage(message) => {
+                // The message can name the endpoint, the bucket and tenant-bearing keys.
+                tracing::error!(%message, "object storage error");
+                AppError::unavailable(STORAGE_UNAVAILABLE)
+            }
         }
     }
 }
@@ -85,5 +91,21 @@ pub fn build_blob_store(
 ) -> Result<Arc<dyn BlobStore>, BlobError> {
     match config.backend {
         BlobBackend::S3 => Ok(Arc::new(S3BlobStore::new(config, limits)?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_proto::error::ErrorCode;
+
+    use super::*;
+
+    #[test]
+    fn storage_errors_do_not_reach_the_client() {
+        let detail = "dispatch failure: http://s3.internal:9000/bucket/agent-fs/tenants/t1/blobs/k";
+        let error = AppError::from(BlobError::Storage(detail.to_owned()));
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(error.retry_after_secs.is_some());
+        assert_eq!(error.message, "object storage unavailable");
     }
 }

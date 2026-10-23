@@ -199,11 +199,26 @@ impl IntoResponse for AppError {
     }
 }
 
+/// Deadlock, serialization failure, lock not available, query cancelled: the same request
+/// can succeed when retried.
+const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", "57014"];
+
+fn is_retryable(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| RETRYABLE_SQLSTATES.contains(&code.as_ref()))
+}
+
 impl From<sqlx::Error> for AppError {
     fn from(error: sqlx::Error) -> Self {
         match &error {
             sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed => {
                 Self::unavailable("database unavailable")
+            }
+            _ if is_retryable(&error) => {
+                tracing::warn!(%error, "retryable database error");
+                Self::unavailable("database busy; retry")
             }
             _ => Self::internal(error.to_string()),
         }
