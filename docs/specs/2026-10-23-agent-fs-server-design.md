@@ -409,7 +409,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. |
 | `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. |
 | `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
-| `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. |
+| `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. |
 | `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
 | `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Blob files return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
 | `POST /v1/write-batch` | `{items: [{path, content, media_type, external_key, metadata, if_version}]}`: one transaction for up to 1,000 items. `content` is UTF-8 text without NUL characters, within the inline limit; larger or binary files go through `PUT`. |
