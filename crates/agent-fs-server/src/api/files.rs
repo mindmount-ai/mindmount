@@ -14,14 +14,14 @@ use super::headers::{
 };
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::blobs::{BlobKey, BlobStore, ByteRange};
+use crate::blobs::{BlobKey, ByteRange};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
 use crate::store::access::{Need, check_requested_path};
 use crate::store::audit::RequestContext;
 use crate::store::files::{
     WriteRequest, blob_object_key, check_existing_file, check_file_write, commit_write,
-    delete_file, read_inline_content,
+    delete_file, delete_orphaned_upload, read_inline_content,
 };
 use crate::store::node::NodeRow;
 use crate::store::resolver::{FollowFinal, resolve};
@@ -72,19 +72,6 @@ async fn preflight_write(
     check_file_write(&mut tx, tenant, caller, &resolved).await?;
     tx.rollback().await?;
     Ok(())
-}
-
-/// The commit reused an identical blob, so the object this request uploaded is unreferenced.
-fn delete_orphaned_upload(blobs: std::sync::Arc<dyn BlobStore>, orphan: BlobKey) {
-    tokio::spawn(async move {
-        if let Err(error) = blobs.delete(&orphan).await {
-            tracing::warn!(
-                %error,
-                key = orphan.as_str(),
-                "failed to delete duplicate upload; the orphan sweep will remove it"
-            );
-        }
-    });
 }
 
 pub async fn put_file(
@@ -141,6 +128,7 @@ pub async fn put_file(
         metadata,
         external_key,
         precondition,
+        op_override: None,
     };
     let outcome = commit_write(&state, tenant, &caller, &request, &write).await?;
     if let Some(orphan) = outcome.orphaned_upload {

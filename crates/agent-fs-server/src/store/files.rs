@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use agent_fs_proto::path::FsPath;
+use futures::TryStreamExt;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -14,7 +15,7 @@ use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::blobs::BlobKey;
+use crate::blobs::{BlobKey, BlobStore};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{Ingested, Stored};
 
@@ -41,6 +42,8 @@ pub struct WriteRequest<'a> {
     pub metadata: Option<serde_json::Value>,
     pub external_key: Option<String>,
     pub precondition: Precondition,
+    /// Audit op for both create and update; `None` means create/write.
+    pub op_override: Option<ChangeOp>,
 }
 
 pub struct WriteOutcome {
@@ -230,7 +233,11 @@ pub async fn commit_write(
     ))
 }
 
-async fn locked_version(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<i64> {
+pub(crate) async fn locked_version(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    id: Uuid,
+) -> AppResult<i64> {
     Ok(
         sqlx::query_scalar("SELECT version FROM nodes WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
             .bind(tenant)
@@ -323,7 +330,7 @@ fn external_key_violation(error: sqlx::Error, key: Option<&str>) -> AppError {
     }
 }
 
-async fn write_locked(
+pub(crate) async fn write_locked(
     conn: &mut PgConnection,
     tenant: Uuid,
     caller: &Caller,
@@ -408,11 +415,11 @@ async fn write_locked(
         request,
         &ChangeRecord {
             node_id,
-            op: if existing.is_some() {
+            op: write.op_override.unwrap_or(if existing.is_some() {
                 ChangeOp::Write
             } else {
                 ChangeOp::Create
-            },
+            }),
             path: &resolved.physical,
             old_path: None,
             acl_node_id: node.acl_node_id,
@@ -450,6 +457,46 @@ struct LinkToFile {
     id: Uuid,
     path: String,
     acl_node_id: Uuid,
+}
+
+/// The commit reused an identical blob, so the object this request uploaded is unreferenced.
+pub(crate) fn delete_orphaned_upload(blobs: std::sync::Arc<dyn BlobStore>, orphan: BlobKey) {
+    tokio::spawn(async move {
+        if let Err(error) = blobs.delete(&orphan).await {
+            tracing::warn!(
+                %error,
+                key = orphan.as_str(),
+                "failed to delete duplicate upload; the orphan sweep will remove it"
+            );
+        }
+    });
+}
+
+/// Current content as text: inline, or a UTF-8 blob no larger than `max_blob_bytes`.
+pub async fn read_text(
+    state: &AppState,
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    node: &NodeRow,
+    max_blob_bytes: u64,
+) -> AppResult<String> {
+    let Some(sha) = &node.blob_sha256 else {
+        return read_inline_content(conn, tenant, node.id).await;
+    };
+    if node.size_bytes.unwrap_or(0) as u64 > max_blob_bytes {
+        return Err(AppError::too_large(format!(
+            "files above {max_blob_bytes} bytes cannot be edited"
+        )));
+    }
+    let key = blob_object_key(conn, tenant, sha).await?;
+    let bytes: Vec<u8> = state
+        .blobs
+        .get(&key, None)
+        .await?
+        .map_ok(|chunk| chunk.to_vec())
+        .try_concat()
+        .await?;
+    String::from_utf8(bytes).map_err(|_| AppError::invalid_request("file is not UTF-8 text"))
 }
 
 /// Deletes the file at `path` (following links on the way, never a link at the path itself).

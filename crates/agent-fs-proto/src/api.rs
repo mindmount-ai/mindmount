@@ -90,6 +90,16 @@ pub struct ReadableIdsResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditRequest {
+    pub path: FsPath,
+    pub old: String,
+    pub new: String,
+    #[serde(default)]
+    pub replace_all: bool,
+    pub if_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoveRequest {
     pub from: FsPath,
     pub to: FsPath,

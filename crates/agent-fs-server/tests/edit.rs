@@ -1,0 +1,288 @@
+mod common;
+
+use agent_fs_proto::api::{EditRequest, PutAnchorRequest, TenantSettings};
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
+use common::{Actor, JwtIssuer, TestApp, add_anchor, count};
+use reqwest::Method;
+
+const WRITER_SCOPE: &str = "fs:read fs:write";
+
+fn edit(
+    path: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+    if_version: Option<i64>,
+) -> EditRequest {
+    EditRequest {
+        path: FsPath::parse(path).unwrap(),
+        old: old.into(),
+        new: new.into(),
+        replace_all,
+        if_version,
+    }
+}
+
+async fn send(actor: Actor<'_>, body: &EditRequest) -> reqwest::Response {
+    actor
+        .request(Method::POST, "/v1/edit")
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn replaces_exactly_one_occurrence() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/a.md", "alpha beta gamma").await;
+    let response = send(app.root(), &edit("/a.md", "beta", "BETA", false, None)).await;
+    assert_eq!(response.status(), 200);
+    assert!(response.headers().contains_key("etag"));
+    assert_eq!(response.json::<EntryMeta>().await.unwrap().version, Some(2));
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "alpha BETA gamma"
+    );
+}
+
+#[tokio::test]
+async fn ambiguity_absence_and_stale_versions_fail() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/a.md", "x y x").await;
+    assert_eq!(
+        send(app.root(), &edit("/a.md", "x", "z", false, None))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        send(app.root(), &edit("/a.md", "nope", "z", false, None))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        send(app.root(), &edit("/a.md", "", "z", false, None))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        send(app.root(), &edit("/a.md", "y", "z", false, Some(99)))
+            .await
+            .status(),
+        412
+    );
+    assert_eq!(
+        send(app.root(), &edit("/a.md", "x", "z", true, Some(1)))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "z y z"
+    );
+}
+
+#[tokio::test]
+async fn new_text_may_not_contain_nul() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/a.md", "abc").await;
+    let response = send(app.root(), &edit("/a.md", "b", "x\0y", false, None)).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "abc"
+    );
+}
+
+#[tokio::test]
+async fn edits_blob_stored_text_and_audits_with_snapshot() {
+    let app = TestApp::spawn().await;
+    let settings = TenantSettings {
+        inline_text_max_bytes: Some(8),
+        ..Default::default()
+    };
+    app.root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    let anchor = PutAnchorRequest {
+        path: FsPath::parse("/kept").unwrap(),
+        snapshots: Some(true),
+    };
+    app.root()
+        .request(Method::PUT, "/v1/anchors")
+        .json(&anchor)
+        .send()
+        .await
+        .unwrap();
+    app.root()
+        .put_text("/kept/long.md", "a fairly long line of text")
+        .await;
+
+    assert_eq!(
+        send(
+            app.root(),
+            &edit("/kept/long.md", "long", "short", false, None)
+        )
+        .await
+        .status(),
+        200
+    );
+    assert_eq!(
+        app.root()
+            .get_file("/kept/long.md")
+            .await
+            .text()
+            .await
+            .unwrap(),
+        "a fairly short line of text"
+    );
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes WHERE op = 'edit'").await,
+        1
+    );
+    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 2);
+}
+
+#[tokio::test]
+async fn binary_files_cannot_be_edited() {
+    let app = TestApp::spawn().await;
+    app.root()
+        .request(Method::PUT, &Actor::file_url("/b.bin"))
+        .body(vec![0xff_u8, 0xfe, 0x00])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        send(app.root(), &edit("/b.bin", "x", "y", false, None))
+            .await
+            .status(),
+        400
+    );
+}
+
+#[tokio::test]
+async fn folders_answer_like_a_read_does() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/d/x.md", "x").await;
+    app.root().put_text("/vault/s.md", "x").await;
+    add_anchor(&app, "/anchored").await;
+    app.make_carrier("/vault", &[("user", "bob", true, true)])
+        .await;
+
+    for folder in ["/d", "/anchored", "/vault"] {
+        let response = send(app.root(), &edit(folder, "x", "y", false, None)).await;
+        assert_eq!(response.status(), 409, "{folder} is a visible folder");
+    }
+    let hidden = send(app.user("alice"), &edit("/vault", "x", "y", false, None)).await;
+    let missing = send(app.user("alice"), &edit("/nothing", "x", "y", false, None)).await;
+    assert_eq!(hidden.status(), 404);
+    assert_eq!(missing.status(), 404);
+}
+
+#[tokio::test]
+async fn an_edit_that_would_grow_past_the_cap_is_rejected_before_allocating() {
+    let app = TestApp::spawn_with(|config| config.limits.edit_blob_max_bytes = 1_000).await;
+    app.root().put_text("/a.md", &"a".repeat(600)).await;
+    let response = send(app.root(), &edit("/a.md", "a", "bb", true, None)).await;
+    assert_eq!(response.status(), 413);
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "a".repeat(600),
+        "unchanged"
+    );
+    assert_eq!(
+        send(app.root(), &edit("/a.md", "aa", "b", true, None))
+            .await
+            .status(),
+        200,
+        "shrinking is fine"
+    );
+}
+
+#[tokio::test]
+async fn an_edit_follows_a_link_like_a_write() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/real.md", "one two").await;
+    app.add_link("/alias.md", "/real.md", false).await;
+    let response = send(app.root(), &edit("/alias.md", "two", "2", false, None)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        app.root().get_file("/real.md").await.text().await.unwrap(),
+        "one 2"
+    );
+}
+
+#[tokio::test]
+async fn a_hidden_link_neither_edits_nor_reveals_its_target() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/shared/f.md", "keep me").await;
+    app.make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+    app.add_link("/private/alias", "/shared", true).await;
+    app.add_link("/private/file-alias.md", "/shared/f.md", false)
+        .await;
+
+    for path in ["/private/alias/f.md", "/private/file-alias.md"] {
+        let body = edit(path, "keep", "lose", false, None);
+        let response = send(app.user("alice"), &body).await;
+        assert_eq!(response.status(), 404, "{path}");
+    }
+    assert_eq!(
+        app.root()
+            .get_file("/shared/f.md")
+            .await
+            .text()
+            .await
+            .unwrap(),
+        "keep me"
+    );
+}
+
+#[tokio::test]
+async fn tokens_keep_their_paths_restriction_on_edits() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
+    let scoped = issuer.token(&app.tenant, "scoped", WRITER_SCOPE, Some(&["/a"]));
+    for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
+        let written = app
+            .client
+            .put(app.url(&Actor::file_url(file)))
+            .bearer_auth(&unrestricted)
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert!(written.status().is_success(), "{file}");
+    }
+    add_anchor(&app, "/outside").await;
+    app.add_link("/a/out", "/outside", true).await;
+
+    let attempt = |path: &str| {
+        app.client
+            .post(app.url("/v1/edit"))
+            .bearer_auth(&scoped)
+            .json(&edit(path, "x", "y", false, None))
+            .send()
+    };
+    for refused in ["/b.md", "/a/out/t.md", "/b.md/x"] {
+        let response = attempt(refused).await.unwrap();
+        assert_eq!(response.status(), 403, "{refused}");
+    }
+    assert_eq!(attempt("/a/f.md").await.unwrap().status(), 200);
+    let untouched = app
+        .client
+        .get(app.url(&Actor::file_url("/outside/t.md")))
+        .bearer_auth(&unrestricted)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(untouched.text().await.unwrap(), "x");
+}
