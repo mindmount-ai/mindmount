@@ -19,6 +19,7 @@ futures = "0.3.34"
 hex = "0.4.3"
 http = "1.5.0"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
+mime_guess = "2.0.5"
 object_store = { version = "0.14.2", features = ["aws"] }
 rand = "0.10.3"
 reqwest = { version = "0.13.5", features = ["json"] }
@@ -34,5 +35,6 @@ uuid = { version = "1.28.0", features = ["serde", "v4"] }
 
 [dev-dependencies]
 figment = { version = "0.10.19", features = ["toml", "env", "test"] }
+memory-stats = "1.2.0"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 testcontainers-modules = { version = "0.15.0", features = ["postgres", "watchdog"] }

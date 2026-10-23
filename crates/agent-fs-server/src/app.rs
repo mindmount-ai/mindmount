@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, header::HeaderName};
+use axum::http::{HeaderMap, HeaderValue, header::HeaderName};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::json;
@@ -16,7 +16,8 @@ use crate::auth::{Authenticate, Caller, build_authenticator};
 use crate::blobs::{BlobStore, build_blob_store};
 use crate::config::{AuthMode, Config};
 use crate::db::Db;
-use crate::error::{AppError, AppResult, REQUEST_ID};
+use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
+use crate::store::access::{carrier_perm, paths_allow};
 use crate::tenancy::TenantRegistry;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -89,10 +90,52 @@ async fn request_id(request: Request, next: Next) -> Response {
     response
 }
 
+/// A structural error (a file where a folder was expected) names a node the caller may not
+/// be allowed to see. Unless the caller can read every carrier on the way to that node and
+/// the token's paths include it, answer as if the requested path did not exist.
+async fn conceal_obstructions(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers().clone();
+    let response = next.run(request).await;
+    let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
+        return response;
+    };
+    match obstruction_is_visible(&state, &headers, &obstruction).await {
+        Ok(true) => response,
+        _ => obstruction.concealed().into_response(),
+    }
+}
+
+async fn obstruction_is_visible(
+    state: &AppState,
+    headers: &HeaderMap,
+    obstruction: &Obstruction,
+) -> AppResult<bool> {
+    let caller = state.auth.authenticate(headers)?;
+    if !paths_allow(&caller, &[&obstruction.path]) {
+        return Ok(false);
+    }
+    let tenant = state.tenant_id(&caller).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    for carrier in &obstruction.carriers {
+        if !carrier_perm(&mut tx, tenant, &caller, *carrier).await?.read {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(crate::api::routes())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            conceal_obstructions,
+        ))
         .layer(middleware::from_fn(request_id))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)

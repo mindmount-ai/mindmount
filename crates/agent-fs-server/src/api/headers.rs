@@ -1,0 +1,112 @@
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::parse_etag;
+use axum::http::{HeaderMap, header};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
+use crate::error::{AppError, AppResult};
+use crate::store::files::Precondition;
+
+pub const CONTEXT_HEADER: &str = "x-agent-fs-context";
+pub const METADATA_HEADER: &str = "x-agent-fs-metadata";
+pub const EXTERNAL_KEY_HEADER: &str = "x-agent-fs-external-key";
+const CONTENT_DIGEST_HEADER: &str = "content-digest";
+const GENERIC_BINARY: &str = "application/octet-stream";
+const SHA256_DIGEST_PREFIX: &str = "sha-256=:";
+const ANY_ETAG: &str = "*";
+
+pub fn text_header(headers: &HeaderMap, name: &str) -> AppResult<Option<String>> {
+    headers
+        .get(name)
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .map_err(|_| AppError::invalid_request(format!("{name} must be ASCII")))
+        })
+        .transpose()
+}
+
+pub fn precondition(headers: &HeaderMap) -> AppResult<Precondition> {
+    if let Some(value) = text_header(headers, header::IF_NONE_MATCH.as_str())?
+        && value.trim() == ANY_ETAG
+    {
+        return Ok(Precondition::CreateOnly);
+    }
+    match text_header(headers, header::IF_MATCH.as_str())? {
+        None => Ok(Precondition::None),
+        Some(value) => {
+            let (node_id, version) = parse_etag(&value)
+                .ok_or_else(|| AppError::invalid_request("malformed If-Match"))?;
+            Ok(Precondition::IfMatch { node_id, version })
+        }
+    }
+}
+
+/// Header values carry base64 of UTF-8 JSON so that any characters survive proxies.
+pub fn json_header(
+    headers: &HeaderMap,
+    name: &str,
+    max_bytes: usize,
+) -> AppResult<Option<serde_json::Value>> {
+    let Some(raw) = text_header(headers, name)? else {
+        return Ok(None);
+    };
+    let decoded = STANDARD
+        .decode(raw.trim())
+        .map_err(|_| AppError::invalid_request(format!("{name} must be base64")))?;
+    if decoded.len() > max_bytes {
+        return Err(AppError::too_large(format!(
+            "{name} exceeds {max_bytes} bytes"
+        )));
+    }
+    let value = serde_json::from_slice(&decoded)
+        .map_err(|_| AppError::invalid_request(format!("{name} must be JSON")))?;
+    Ok(Some(value))
+}
+
+/// RFC 9530 `Content-Digest: sha-256=:<base64>:`; other algorithms are ignored.
+pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<[u8; 32]>> {
+    let Some(raw) = text_header(headers, CONTENT_DIGEST_HEADER)? else {
+        return Ok(None);
+    };
+    for part in raw.split(',').map(str::trim) {
+        if let Some(encoded) = part
+            .strip_prefix(SHA256_DIGEST_PREFIX)
+            .and_then(|rest| rest.strip_suffix(':'))
+        {
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|_| AppError::invalid_request("malformed Content-Digest"))?;
+            let digest: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| AppError::invalid_request("sha-256 digest must be 32 bytes"))?;
+            return Ok(Some(digest));
+        }
+    }
+    Ok(None)
+}
+
+pub fn content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// Explicit Content-Type wins unless it is the generic binary type; otherwise guess from
+/// the extension.
+pub fn media_type_for(headers: &HeaderMap, path: &FsPath) -> Option<String> {
+    let declared = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or(value).trim().to_owned())
+        .filter(|value| !value.is_empty() && value != GENERIC_BINARY);
+    declared.or_else(|| {
+        mime_guess::from_path(path.name())
+            .first()
+            .map(|mime| mime.essence_str().to_owned())
+    })
+}

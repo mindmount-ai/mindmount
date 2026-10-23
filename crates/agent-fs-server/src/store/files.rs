@@ -1,0 +1,336 @@
+use agent_fs_proto::path::FsPath;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::access::{Need, check, readable_carrier_ids};
+use super::audit::{
+    ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
+};
+use super::blob_rows::claim_blob;
+use super::locks::lock_paths;
+use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use super::resolver::{FollowFinal, Resolved, resolve};
+use crate::app::AppState;
+use crate::auth::Caller;
+use crate::blobs::BlobKey;
+use crate::error::{AppError, AppResult};
+use crate::ingest::{Ingested, Stored};
+
+/// The spec's limit on resolving again when a link or ancestor moved between resolve and lock.
+const MAX_RESOLVE_ATTEMPTS: usize = 3;
+const UNIQUE_VIOLATION: &str = "23505";
+/// A violation names the partition's index, whose name Postgres derives from the partition
+/// and its columns (`nodes_p7_tenant_id_external_key_idx`), not the parent's `nodes_external_key`.
+const EXTERNAL_KEY_INDEX_MARKER: &str = "external_key";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precondition {
+    None,
+    IfMatch { node_id: Uuid, version: i64 },
+    CreateOnly,
+}
+
+pub struct WriteRequest<'a> {
+    pub path: &'a FsPath,
+    pub content: &'a Ingested,
+    pub media_type: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+    pub external_key: Option<String>,
+    pub precondition: Precondition,
+}
+
+pub struct WriteOutcome {
+    pub node: NodeRow,
+    pub created: bool,
+    /// Our uploaded object when an identical blob already existed; delete it after commit.
+    pub orphaned_upload: Option<BlobKey>,
+}
+
+pub async fn fetch_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<NodeRow> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.id = $2"
+    )))
+    .bind(tenant)
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+pub async fn has_descendants(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    path: &FsPath,
+) -> AppResult<bool> {
+    let (lower, upper) = path.descendant_bounds();
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3)",
+    )
+    .bind(tenant)
+    .bind(lower)
+    .bind(upper)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+/// Resolve, lock the physical path (exclusive) and its ancestors (shared), and resolve again.
+/// Returns `None` when the physical path changed in between; the caller retries in a fresh
+/// transaction.
+pub async fn resolve_and_lock(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    path: &FsPath,
+    follow_final: FollowFinal,
+    max_hops: u8,
+) -> AppResult<Option<Resolved>> {
+    let first = resolve(conn, tenant, path, follow_final, max_hops).await?;
+    lock_paths(
+        conn,
+        tenant,
+        std::slice::from_ref(&first.physical),
+        &first.physical.ancestors(),
+    )
+    .await?;
+    let locked = resolve(conn, tenant, path, follow_final, max_hops).await?;
+    Ok((locked.physical == first.physical).then_some(locked))
+}
+
+pub async fn commit_write(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    write: &WriteRequest<'_>,
+) -> AppResult<WriteOutcome> {
+    let max_hops = state.config.limits.max_link_hops;
+    for _ in 0..MAX_RESOLVE_ATTEMPTS {
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(resolved) =
+            resolve_and_lock(&mut tx, tenant, write.path, FollowFinal::Yes, max_hops).await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        check(&mut tx, tenant, caller, &resolved, Need::Write).await?;
+        let outcome = write_locked(&mut tx, tenant, caller, request, write, &resolved).await?;
+        tx.commit().await?;
+        return Ok(outcome);
+    }
+    Err(AppError::unavailable(
+        "the path kept changing during the write; retry",
+    ))
+}
+
+async fn locked_version(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT version FROM nodes WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+            .bind(tenant)
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
+fn check_precondition(precondition: Precondition, existing: Option<(Uuid, i64)>) -> AppResult<()> {
+    match (precondition, existing) {
+        (Precondition::CreateOnly, Some(_)) => {
+            Err(AppError::version_conflict("file already exists"))
+        }
+        (Precondition::IfMatch { .. }, None) => {
+            Err(AppError::version_conflict("file does not exist"))
+        }
+        (Precondition::IfMatch { node_id, version }, Some((id, current)))
+            if node_id != id || version != current =>
+        {
+            Err(AppError::version_conflict("file changed since it was read"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A new file cannot sit where nodes exist below it. The error names a descendant, so it is
+/// revealed only if the caller can read one: prefer a readable descendant, and otherwise let
+/// the concealment middleware answer `not_found`.
+async fn reject_implicit_folder(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    resolved: &Resolved,
+) -> AppResult<()> {
+    let readable = readable_carrier_ids(conn, tenant, caller).await?;
+    let (lower, upper) = resolved.physical.descendant_bounds();
+    let descendant: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT acl_node_id, path FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
+         ORDER BY acl_node_id = ANY($4::uuid[]) DESC LIMIT 1",
+    )
+    .bind(tenant)
+    .bind(lower)
+    .bind(upper)
+    .bind(readable.as_deref().unwrap_or_default())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((carrier, path)) = descendant else {
+        return Ok(());
+    };
+    let error = AppError::is_a_directory(&resolved.requested);
+    if readable.is_none_or(|ids| ids.contains(&carrier)) {
+        return Err(error);
+    }
+    let descendant_path =
+        FsPath::parse(&path).map_err(|_| AppError::internal("invalid stored path"))?;
+    Err(error.obstructed_by(vec![carrier], descendant_path))
+}
+
+async fn ensure_external_key_free(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    key: &str,
+    physical: &FsPath,
+) -> AppResult<()> {
+    let holder: Option<String> =
+        sqlx::query_scalar("SELECT path FROM nodes WHERE tenant_id = $1 AND external_key = $2")
+            .bind(tenant)
+            .bind(key)
+            .fetch_optional(&mut *conn)
+            .await?;
+    match holder {
+        Some(path) if path != physical.as_str() => Err(AppError::external_key_conflict(key)),
+        _ => Ok(()),
+    }
+}
+
+/// `ensure_external_key_free` cannot see a concurrent writer's uncommitted claim; the unique
+/// index then rejects ours.
+fn external_key_violation(error: sqlx::Error, key: Option<&str>) -> AppError {
+    let violates_external_key = error.as_database_error().is_some_and(|db| {
+        db.code().as_deref() == Some(UNIQUE_VIOLATION)
+            && db
+                .constraint()
+                .is_some_and(|name| name.contains(EXTERNAL_KEY_INDEX_MARKER))
+    });
+    match key {
+        Some(key) if violates_external_key => AppError::external_key_conflict(key),
+        _ => error.into(),
+    }
+}
+
+async fn write_locked(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    write: &WriteRequest<'_>,
+    resolved: &Resolved,
+) -> AppResult<WriteOutcome> {
+    let existing = match &resolved.node {
+        Some(node) if node.kind != "file" => {
+            return Err(AppError::is_a_directory(&resolved.requested));
+        }
+        Some(node) => Some((node.id, locked_version(conn, tenant, node.id).await?)),
+        None => None,
+    };
+    check_precondition(write.precondition, existing)?;
+    if existing.is_none() {
+        reject_implicit_folder(conn, tenant, caller, resolved).await?;
+    }
+    if let Some(key) = &write.external_key {
+        ensure_external_key_free(conn, tenant, key, &resolved.physical).await?;
+    }
+
+    let sha = write.content.sha256.as_slice();
+    let size = i64::try_from(write.content.size)
+        .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
+    let (inline_text, blob_sha, orphaned_upload) = match &write.content.stored {
+        Stored::Inline(text) => (Some(text.as_str()), None, None),
+        Stored::Blob(uploaded) => {
+            let used = claim_blob(conn, tenant, sha, uploaded, size).await?;
+            let orphan = (used != *uploaded).then(|| uploaded.clone());
+            (None, Some(sha), orphan)
+        }
+    };
+
+    let node_id: Uuid = match existing {
+        Some((id, _)) => sqlx::query_scalar(
+            "UPDATE nodes SET content = $3, blob_sha256 = $4, content_sha256 = $5, size_bytes = $6,
+                    media_type = coalesce($7, media_type), metadata = coalesce($8, metadata),
+                    external_key = coalesce($9, external_key),
+                    version = version + 1, modified_by = $10, modified_at = now()
+             WHERE tenant_id = $1 AND id = $2 RETURNING id",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(inline_text)
+        .bind(blob_sha)
+        .bind(sha)
+        .bind(size)
+        .bind(&write.media_type)
+        .bind(&write.metadata)
+        .bind(&write.external_key)
+        .bind(&request.actor)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| external_key_violation(error, write.external_key.as_deref()))?,
+        None => sqlx::query_scalar(
+            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, blob_sha256,
+                                content_sha256, size_bytes, media_type, metadata, created_by, modified_by)
+             VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, coalesce($10, '{}'::jsonb), $11, $11)
+             RETURNING id",
+        )
+        .bind(tenant)
+        .bind(resolved.physical.as_str())
+        .bind(resolved.carrier_id)
+        .bind(&write.external_key)
+        .bind(inline_text)
+        .bind(blob_sha)
+        .bind(sha)
+        .bind(size)
+        .bind(&write.media_type)
+        .bind(&write.metadata)
+        .bind(&request.actor)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|error| external_key_violation(error, write.external_key.as_deref()))?,
+    };
+
+    let node = fetch_node(conn, tenant, node_id).await?;
+    let change_id = record_change(
+        conn,
+        tenant,
+        request,
+        &ChangeRecord {
+            node_id,
+            op: if existing.is_some() {
+                ChangeOp::Write
+            } else {
+                ChangeOp::Create
+            },
+            path: &resolved.physical,
+            old_path: None,
+            acl_node_id: node.acl_node_id,
+            old_acl_node_id: None,
+            content_sha256: Some(sha),
+            size_bytes: Some(size),
+        },
+    )
+    .await?;
+    if resolved.snapshots {
+        record_snapshot(
+            conn,
+            tenant,
+            &SnapshotRecord {
+                change_id,
+                node_id,
+                acl_node_id: node.acl_node_id,
+                content: inline_text,
+                blob_sha256: blob_sha,
+                content_sha256: sha,
+                size_bytes: size,
+            },
+        )
+        .await?;
+    }
+    Ok(WriteOutcome {
+        node,
+        created: existing.is_none(),
+        orphaned_upload,
+    })
+}
