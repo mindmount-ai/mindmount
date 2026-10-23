@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
 use sqlx::PgConnection;
@@ -13,6 +11,7 @@ use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{MAX_RESOLVE_ATTEMPTS, delete_file_locked, wait_before_attempt};
 use super::locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
+use super::subtree::{SubtreeRow, check_subtree_writable, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -44,13 +43,6 @@ enum Destination {
     File,
     /// A folder or a link the caller can see.
     Occupied,
-}
-
-#[derive(sqlx::FromRow)]
-struct SubtreeRow {
-    id: Uuid,
-    path: String,
-    acl_node_id: Uuid,
 }
 
 /// Where the moved nodes go, and which carrier each one ends up with.
@@ -175,41 +167,6 @@ async fn check_destination(
     }
     check(conn, tenant, caller, destination, Need::Write).await?;
     Ok(Destination::Free)
-}
-
-/// The nodes that move: the source's own node, if any, and every node under it.
-async fn subtree(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    root: &FsPath,
-) -> AppResult<Vec<SubtreeRow>> {
-    let (lower, upper) = root.descendant_bounds();
-    Ok(sqlx::query_as(
-        "SELECT id, path, acl_node_id FROM nodes
-         WHERE tenant_id = $1 AND (path = $2 OR (path > $3 AND path < $4)) ORDER BY path",
-    )
-    .bind(tenant)
-    .bind(root.as_str())
-    .bind(lower)
-    .bind(upper)
-    .fetch_all(&mut *conn)
-    .await?)
-}
-
-/// All or nothing: the caller must be able to write every carrier the moved nodes use.
-async fn check_subtree_writable(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    rows: &[SubtreeRow],
-) -> AppResult<()> {
-    let carriers: HashSet<Uuid> = rows.iter().map(|row| row.acl_node_id).collect();
-    for carrier in carriers {
-        if !carrier_perm(conn, tenant, caller, carrier).await?.write {
-            return Err(AppError::forbidden("part of the subtree is not writable"));
-        }
-    }
-    Ok(())
 }
 
 /// The caller needs write access on the destination: every moved node that does not keep an

@@ -104,3 +104,14 @@ pub struct MoveResponse {
     /// Nodes that moved: the folder's anchor if it has one, and every node under it.
     pub moved: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteFolderRequest {
+    pub path: FsPath,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteFolderResponse {
+    /// Files deleted (anchors and links are not counted).
+    pub deleted: u64,
+}

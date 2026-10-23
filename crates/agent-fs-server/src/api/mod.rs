@@ -40,4 +40,5 @@ pub fn routes() -> Router<AppState> {
             post(admin::create_link_handler).delete(admin::delete_link_handler),
         )
         .route("/v1/move", post(tree_ops::move_handler))
+        .route("/v1/delete-folder", post(tree_ops::delete_folder_handler))
 }
