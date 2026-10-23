@@ -161,6 +161,8 @@ async fn file_level_acl_survives_overwrites_and_root_cannot_be_removed() {
     assert_eq!(root.status(), 400);
     let not_a_carrier = acl_query(&app.root(), Method::DELETE, "/nothing").await;
     assert_eq!(not_a_carrier.status(), 400);
+    let error: serde_json::Value = not_a_carrier.json().await.unwrap();
+    assert_eq!(error["path"], "/nothing", "errors name the requested path");
 }
 
 #[tokio::test]
@@ -226,6 +228,7 @@ async fn acl_changes_need_admin_and_validate_entries() {
         vec![tenant_not_star],
         vec![user("", false)],
         vec![user(&"p".repeat(513), false)],
+        vec![user("a\0b", false)],
         vec![user("a", true), user("a", false)],
     ];
     for entries in invalid {
@@ -423,13 +426,84 @@ async fn admin_tokens_keep_their_paths_restriction() {
         );
     }
 
-    let readable_ids = app
+    assert_carrier_invariant(&app).await;
+}
+
+async fn readable_ids_with_token(app: &TestApp, token: &str) -> ReadableIdsResponse {
+    let response = app
         .client
         .get(app.url("/v1/acl/readable-ids"))
-        .bearer_auth(issuer.token(&app.tenant, "reader", "fs:read", Some(&["/a"])))
+        .bearer_auth(token)
         .send()
         .await
         .unwrap();
-    assert_eq!(readable_ids.status(), 200);
-    assert_carrier_invariant(&app).await;
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+async fn carrier_id_with_token(app: &TestApp, token: &str, path: &str) -> uuid::Uuid {
+    let response = app
+        .client
+        .get(app.url("/v1/acl"))
+        .query(&[("path", path)])
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    response.json::<AclResponse>().await.unwrap().carrier_id
+}
+
+fn sorted(mut ids: Vec<uuid::Uuid>) -> Vec<uuid::Uuid> {
+    ids.sort();
+    ids
+}
+
+/// A carrier on or above an allowed prefix governs content inside it, and one below it lies
+/// inside it; a carrier elsewhere is left out, and the prefixes are echoed for the rest.
+#[tokio::test]
+async fn readable_ids_respect_the_token_paths() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
+    for (path, entries) in [
+        ("/a", vec![user("reader", false)]),
+        ("/a/sub", vec![user("reader", false)]),
+        ("/b", vec![user("reader", false)]),
+    ] {
+        let response = app
+            .client
+            .put(app.url("/v1/acl"))
+            .json(&set_acl_body(path, entries))
+            .bearer_auth(&unrestricted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+    }
+    let mut ids = std::collections::HashMap::new();
+    for path in ["/", "/a", "/a/sub", "/b"] {
+        ids.insert(path, carrier_id_with_token(&app, &unrestricted, path).await);
+    }
+    let in_scope = sorted(vec![ids["/"], ids["/a"], ids["/a/sub"]]);
+
+    let scoped_admin = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
+    let admin = readable_ids_with_token(&app, &scoped_admin).await;
+    assert!(!admin.all);
+    assert_eq!(sorted(admin.ids), in_scope);
+    assert_eq!(admin.paths, Some(vec![FsPath::parse("/a").unwrap()]));
+
+    let scoped_reader = issuer.token(&app.tenant, "reader", "fs:read", Some(&["/a"]));
+    let reader = readable_ids_with_token(&app, &scoped_reader).await;
+    assert!(!reader.all);
+    assert_eq!(sorted(reader.ids), in_scope, "/b is outside the paths");
+
+    let reader_everywhere = issuer.token(&app.tenant, "reader", "fs:read", None);
+    let everywhere = readable_ids_with_token(&app, &reader_everywhere).await;
+    assert_eq!(
+        sorted(everywhere.ids),
+        sorted(vec![ids["/"], ids["/a"], ids["/a/sub"], ids["/b"]])
+    );
+    assert_eq!(everywhere.paths, None);
+
+    let admin_everywhere = readable_ids_with_token(&app, &unrestricted).await;
+    assert!(admin_everywhere.all);
 }

@@ -30,6 +30,11 @@ pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
                 "principal_id must be at most {MAX_PRINCIPAL_ID_BYTES} bytes"
             )));
         }
+        if entry.principal_id.contains('\0') {
+            return Err(AppError::invalid_request(
+                "principal_id must not contain NUL",
+            ));
+        }
         if entry.can_write && !entry.can_read {
             return Err(AppError::invalid_request("can_write requires can_read"));
         }
@@ -302,13 +307,13 @@ pub async fn remove_acl(
         };
         check_route(&mut tx, tenant, caller, &resolved).await?;
         if resolved.physical.is_root() {
-            return Err(AppError::invalid_request("the root is always a carrier"));
+            return Err(AppError::invalid_request("the root is always a carrier").at(path));
         }
         let node = resolved
             .node
             .clone()
             .filter(NodeRow::is_carrier)
-            .ok_or_else(|| AppError::invalid_request("path is not an ACL carrier"))?;
+            .ok_or_else(|| AppError::invalid_request("path is not an ACL carrier").at(path))?;
         let parent = parent_carrier(&mut tx, tenant, &resolved.physical, max_hops).await?;
         unmake_carrier_locked(&mut tx, tenant, &node, parent).await?;
         remove_anchor_if_unused(&mut tx, tenant, &node).await?;
@@ -354,6 +359,40 @@ async fn remove_anchor_if_unused(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// The carriers the caller can read (`None` for every carrier) that matter inside the
+/// token's `paths`: carriers on an allowed prefix or above it, which govern content under
+/// it, and carriers below it.
+pub async fn readable_carriers_within_paths(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    readable: Option<&[Uuid]>,
+    allowed: &[FsPath],
+) -> AppResult<Vec<Uuid>> {
+    let on_or_above: Vec<String> = allowed
+        .iter()
+        .flat_map(FsPath::ancestors_and_self)
+        .map(|path| path.as_str().to_owned())
+        .collect();
+    let (lower, upper): (Vec<String>, Vec<String>) =
+        allowed.iter().map(FsPath::descendant_bounds).unzip();
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM nodes
+         WHERE tenant_id = $1 AND path = ANY($2) AND id = acl_node_id
+           AND ($5::uuid[] IS NULL OR id = ANY($5))
+         UNION
+         SELECT n.id FROM unnest($3::text[], $4::text[]) AS b(lower_bound, upper_bound)
+         JOIN nodes n ON n.tenant_id = $1 AND n.path > b.lower_bound AND n.path < b.upper_bound
+         WHERE n.id = n.acl_node_id AND ($5::uuid[] IS NULL OR n.id = ANY($5))",
+    )
+    .bind(tenant)
+    .bind(&on_or_above)
+    .bind(&lower)
+    .bind(&upper)
+    .bind(readable)
+    .fetch_all(&mut *conn)
+    .await?)
 }
 
 /// The entries that decide access to `path`: its own when it is a carrier, otherwise its

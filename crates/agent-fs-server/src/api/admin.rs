@@ -8,7 +8,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{check_requested_path, readable_carrier_ids};
-use crate::store::acl::{get_acl, remove_acl, set_acl};
+use crate::store::acl::{get_acl, readable_carriers_within_paths, remove_acl, set_acl};
 use crate::tenancy::load_stored_settings;
 
 const MIN_KEEP_LAST: u32 = 1;
@@ -100,8 +100,7 @@ pub async fn read_acl(
     Ok(Json(get_acl(&state, tenant, &caller, &path).await?))
 }
 
-/// The carriers the caller can read. It describes the ACL only, so it addresses no path and
-/// the token's `paths` do not narrow it.
+/// The carriers the caller can read, narrowed to the token's `paths` when it has them.
 pub async fn readable_ids(
     State(state): State<AppState>,
     caller: Caller,
@@ -110,12 +109,24 @@ pub async fn readable_ids(
     let tenant = state.tenant_id(&caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
-    tx.commit().await?;
-    Ok(Json(match readable {
-        None => ReadableIdsResponse {
+    let response = match (&caller.paths, readable) {
+        (None, None) => ReadableIdsResponse {
             all: true,
             ids: Vec::new(),
+            paths: None,
         },
-        Some(ids) => ReadableIdsResponse { all: false, ids },
-    }))
+        (None, Some(ids)) => ReadableIdsResponse {
+            all: false,
+            ids,
+            paths: None,
+        },
+        (Some(allowed), readable) => ReadableIdsResponse {
+            all: false,
+            ids: readable_carriers_within_paths(&mut tx, tenant, readable.as_deref(), allowed)
+                .await?,
+            paths: Some(allowed.clone()),
+        },
+    };
+    tx.commit().await?;
+    Ok(Json(response))
 }

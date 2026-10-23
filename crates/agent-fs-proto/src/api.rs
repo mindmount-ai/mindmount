@@ -62,10 +62,13 @@ pub struct AclResponse {
     pub entries: Vec<AclEntry>,
 }
 
-/// Describes the ACL only: the token's `paths` restriction still applies on top of it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadableIdsResponse {
-    /// True for admin/root callers: no ACL filter applies.
+    /// True only for admin/root callers without a `paths` restriction: no filter applies.
     pub all: bool,
+    /// Readable carriers; with `paths`, only those on, above or below an allowed prefix.
     pub ids: Vec<Uuid>,
+    /// The token's `paths` restriction. A carrier such as `/` also governs content outside
+    /// it, so integrators filter by these prefixes as well as by `ids`.
+    pub paths: Option<Vec<FsPath>>,
 }

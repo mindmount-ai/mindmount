@@ -85,7 +85,7 @@ impl AppError {
         self
     }
 
-    fn at(mut self, path: impl ToString) -> Self {
+    pub fn at(mut self, path: impl ToString) -> Self {
         self.path = Some(path.to_string());
         self
     }
