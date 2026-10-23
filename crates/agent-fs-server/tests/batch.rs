@@ -1070,4 +1070,58 @@ async fn lookup_rejects_too_many_ids_and_keys() {
         .await
         .unwrap();
     assert_eq!(response.status(), 413);
+
+    for key in [String::new(), "k".repeat(513)] {
+        let request = LookupRequest {
+            node_ids: None,
+            external_keys: Some(vec![key]),
+        };
+        let response = app
+            .root()
+            .request(Method::POST, "/v1/lookup")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let (status, code, _) = error_of(response).await;
+        assert_eq!((status, code.as_str()), (400, "invalid_request"));
+    }
+}
+
+#[tokio::test]
+async fn read_batch_checks_the_token_paths_on_folder_items() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
+    for file in ["/a/d/f.md", "/b/f.md"] {
+        let written = app
+            .client
+            .put(app.url(&Actor::file_url(file)))
+            .bearer_auth(&unrestricted)
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert!(written.status().is_success(), "{file}");
+    }
+    add_anchor(&app, "/c").await;
+    let scoped = issuer.token(&app.tenant, "scoped", "fs:read", Some(&["/a"]));
+    let response = app
+        .client
+        .post(app.url("/v1/read-batch"))
+        .bearer_auth(&scoped)
+        .json(&paths_request(&["/a/d", "/b", "/c", "/missing"]))
+        .send()
+        .await
+        .unwrap();
+    let lines = read_batch_lines(response).await;
+    assert_eq!(
+        item_errors(&lines),
+        [
+            Some(ErrorCode::IsADirectory),
+            Some(ErrorCode::Forbidden),
+            Some(ErrorCode::Forbidden),
+            Some(ErrorCode::Forbidden),
+        ],
+        "folders outside the paths answer like a missing path"
+    );
 }

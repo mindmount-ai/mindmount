@@ -49,6 +49,7 @@ async fn snapshot_policy_is_inherited_and_overridable() {
     app.root().put_text("/notes/raw/b.md", "x").await;
     app.root().put_text("/elsewhere.md", "x").await;
     assert_eq!(snapshot_count(&app).await, 1);
+    assert_carrier_invariant(&app).await;
 }
 
 #[tokio::test]

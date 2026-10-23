@@ -811,14 +811,38 @@ async fn read_paths(
     paths: &[FsPath],
     budget: &mut Budget,
 ) -> AppResult<Vec<ReadBatchLine>> {
+    // The token's paths are checked before anything is resolved, so nothing stored on the
+    // way can change an item's answer; only the allowed items are resolved.
+    let allowed: Vec<Result<(), ErrorCode>> = paths
+        .iter()
+        .map(|path| check_requested_path(caller, path).map_err(|error| error.code))
+        .collect();
+    let to_resolve: Vec<FsPath> = paths
+        .iter()
+        .zip(&allowed)
+        .filter(|(_, allowed)| allowed.is_ok())
+        .map(|(path, _)| path.clone())
+        .collect();
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let resolved = resolve_each(&mut tx, tenant, paths, state.config.limits.max_link_hops).await?;
+    let mut resolved = resolve_each(
+        &mut tx,
+        tenant,
+        &to_resolve,
+        state.config.limits.max_link_hops,
+    )
+    .await?
+    .into_iter();
     let mut cache = PermCache::default();
     let mut outcomes = Vec::with_capacity(paths.len());
-    for (path, resolved) in paths.iter().zip(resolved) {
-        let outcome = match check_requested_path(caller, path) {
-            Err(error) => Err(error.code),
-            Ok(()) => read_item(&mut tx, tenant, caller, resolved, &mut cache).await?,
+    for allowed in allowed {
+        let outcome = match allowed {
+            Err(code) => Err(code),
+            Ok(()) => {
+                let item = resolved
+                    .next()
+                    .ok_or_else(|| AppError::internal("no resolution for an allowed path"))?;
+                read_item(&mut tx, tenant, caller, item, &mut cache).await?
+            }
         };
         outcomes.push(outcome);
     }

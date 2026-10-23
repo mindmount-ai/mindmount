@@ -85,6 +85,18 @@ async fn settings_need_admin_and_valid_values() {
             .unwrap();
         assert_eq!(response.status(), 400, "{invalid:?}");
     }
+
+    let typo = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&serde_json::json!({ "inline_text_max_byte": 10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(typo.status(), 400, "a PUT replaces every setting");
+    let body: serde_json::Value = typo.json().await.unwrap();
+    assert_eq!(body["code"], "invalid_request");
+    assert_eq!(stored_settings(&app).await, TenantSettings::default());
 }
 
 #[tokio::test]

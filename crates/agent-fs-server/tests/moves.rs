@@ -74,6 +74,7 @@ async fn renames_a_file_with_audit() {
         .await,
         1
     );
+    assert_carrier_invariant(&app).await;
 }
 
 #[tokio::test]
@@ -149,6 +150,7 @@ async fn rejects_bad_moves() {
     assert_eq!(mv(&app, "/b.md", "/c.md", true).await.status(), 200);
     assert_eq!(text(&app.root(), "/c.md").await, "x");
     assert_eq!(app.root().get_file("/b.md").await.status(), 404);
+    assert_carrier_invariant(&app).await;
 }
 
 #[tokio::test]
@@ -199,6 +201,7 @@ async fn links_follow_moved_targets_and_cannot_end_inside_them() {
         .await,
         0
     );
+    assert_carrier_invariant(&app).await;
 }
 
 #[tokio::test]
@@ -478,4 +481,5 @@ async fn tokens_keep_their_paths_restriction_on_moves() {
         move_with_token(&app, &scoped, "/a/f.md", "/a/moved.md").await,
         200
     );
+    assert_carrier_invariant(&app).await;
 }

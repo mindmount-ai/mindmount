@@ -5,7 +5,7 @@ use agent_fs_proto::api::{
     PutAnchorRequest, SetAclRequest,
 };
 use agent_fs_proto::path::FsPath;
-use common::{Actor, JwtIssuer, TestApp, add_anchor, count};
+use common::{Actor, JwtIssuer, TestApp, add_anchor, assert_carrier_invariant, count};
 use reqwest::{Method, StatusCode};
 
 const WRITER_SCOPE: &str = "fs:read fs:write";
@@ -87,6 +87,7 @@ async fn deletes_everything_under_the_folder() {
         .await,
         1
     );
+    assert_carrier_invariant(&app).await;
 }
 
 #[tokio::test]
@@ -163,6 +164,7 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/e/a.md'").await,
         1
     );
+    assert_carrier_invariant(&app).await;
 }
 
 #[tokio::test]
@@ -189,6 +191,7 @@ async fn outside_links_into_the_folder_are_unlinked() {
         .await,
         2
     );
+    assert_carrier_invariant(&app).await;
 }
 
 #[tokio::test]

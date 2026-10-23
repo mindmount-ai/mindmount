@@ -19,8 +19,15 @@ use crate::error::{AppError, AppResult};
 const TENANT_PRINCIPAL_ID: &str = "*";
 /// Principal ids are part of the entries' primary key, whose btree rows have a size limit.
 const MAX_PRINCIPAL_ID_BYTES: usize = 512;
+/// Every read of a path under the carrier scans its entries; this keeps that scan small.
+const MAX_ACL_ENTRIES: usize = 1_000;
 
 pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
+    if entries.len() > MAX_ACL_ENTRIES {
+        return Err(AppError::too_large(format!(
+            "at most {MAX_ACL_ENTRIES} entries per carrier"
+        )));
+    }
     let mut principals = HashSet::new();
     for entry in entries {
         if entry.principal_id.is_empty() {
@@ -179,22 +186,32 @@ async fn replace_entries(
         .bind(carrier)
         .execute(&mut *conn)
         .await?;
-    for entry in entries {
-        sqlx::query(
-            "INSERT INTO acl_entries (tenant_id, acl_node_id, principal_type, principal_id,
-                                      can_read, can_write, granted_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(tenant)
-        .bind(carrier)
-        .bind(entry.principal_type.as_str())
-        .bind(&entry.principal_id)
-        .bind(entry.can_read)
-        .bind(entry.can_write)
-        .bind(actor)
-        .execute(&mut *conn)
-        .await?;
-    }
+    let principal_types: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.principal_type.as_str())
+        .collect();
+    let principal_ids: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.principal_id.as_str())
+        .collect();
+    let can_read: Vec<bool> = entries.iter().map(|entry| entry.can_read).collect();
+    let can_write: Vec<bool> = entries.iter().map(|entry| entry.can_write).collect();
+    sqlx::query(
+        "INSERT INTO acl_entries (tenant_id, acl_node_id, principal_type, principal_id,
+                                  can_read, can_write, granted_by)
+         SELECT $1, $2, e.principal_type, e.principal_id, e.can_read, e.can_write, $7
+         FROM unnest($3::text[], $4::text[], $5::bool[], $6::bool[])
+              AS e(principal_type, principal_id, can_read, can_write)",
+    )
+    .bind(tenant)
+    .bind(carrier)
+    .bind(&principal_types)
+    .bind(&principal_ids)
+    .bind(&can_read)
+    .bind(&can_write)
+    .bind(actor)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

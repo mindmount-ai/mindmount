@@ -5,8 +5,11 @@ use crate::error::ErrorCode;
 use crate::path::FsPath;
 use crate::types::EntryMeta;
 
-/// Stored per-tenant overrides; `None` means "use the server default".
+/// Stored per-tenant overrides; `None` means "use the server default". A `PUT` replaces
+/// every setting, so an unknown (misspelled) field is rejected rather than silently
+/// resetting the one it meant.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TenantSettings {
     pub inline_text_max_bytes: Option<usize>,
     pub snapshot_retention_days: Option<u32>,

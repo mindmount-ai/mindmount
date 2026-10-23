@@ -214,6 +214,27 @@ async fn get_acl_reports_explicit_and_inherited() {
 }
 
 #[tokio::test]
+async fn acl_entries_are_capped() {
+    let app = TestApp::spawn().await;
+    let entries = |n: usize| (0..n).map(|i| user(&format!("u{i}"), false)).collect();
+
+    let too_many = set_acl(&app, "/x", entries(1_001)).await;
+    assert_eq!(too_many.status(), 413);
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM nodes WHERE path = '/x'").await,
+        0
+    );
+
+    assert_eq!(set_acl(&app, "/x", entries(1_000)).await.status(), 200);
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM acl_entries").await,
+        1_001,
+        "the root's tenant entry and the 1,000 new ones"
+    );
+    assert_eq!(get_acl(&app, "/x").await.entries.len(), 1_000);
+}
+
+#[tokio::test]
 async fn acl_changes_need_admin_and_validate_entries() {
     let app = TestApp::spawn().await;
     let forbidden = set_acl_as(&app.user("alice"), "/x", vec![user("a", true)]).await;

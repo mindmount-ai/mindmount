@@ -4,6 +4,7 @@ use agent_fs_proto::api::{
 };
 use agent_fs_proto::types::EntryMeta;
 use axum::Json;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 
@@ -31,9 +32,12 @@ pub async fn get_settings(
 pub async fn put_settings(
     State(state): State<AppState>,
     caller: Caller,
-    Json(settings): Json<TenantSettings>,
+    body: Result<Json<TenantSettings>, JsonRejection>,
 ) -> AppResult<Json<TenantSettings>> {
     caller.require_admin()?;
+    let Json(settings) = body.map_err(|rejection| {
+        AppError::invalid_request(format!("invalid settings: {}", rejection.body_text()))
+    })?;
     let limits = &state.config.limits;
     if settings
         .inline_text_max_bytes
