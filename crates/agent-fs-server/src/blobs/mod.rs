@@ -1,7 +1,7 @@
 mod s3;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -83,6 +83,12 @@ pub trait BlobStore: Send + Sync {
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError>;
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError>;
+    /// Keys under `prefix` (no trailing slash) last modified before `older_than`.
+    async fn list_older_than(
+        &self,
+        prefix: &str,
+        older_than: SystemTime,
+    ) -> Result<Vec<BlobKey>, BlobError>;
 }
 
 pub fn build_blob_store(

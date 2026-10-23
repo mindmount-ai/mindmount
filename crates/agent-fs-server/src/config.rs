@@ -18,6 +18,8 @@ pub struct Config {
     pub blobs: BlobConfig,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub jobs: JobsConfig,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -186,6 +188,36 @@ impl Limits {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct JobsConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub unreferenced_grace_secs: u64,
+    pub orphan_grace_secs: u64,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: 300,
+            unreferenced_grace_secs: 3_600,
+            orphan_grace_secs: 86_400,
+        }
+    }
+}
+
+impl JobsConfig {
+    /// `tokio::time::interval` panics on a zero period.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.interval_secs == 0 {
+            return Err("jobs.interval_secs must be at least 1".to_owned());
+        }
+        Ok(())
+    }
+}
+
 fn default_listen_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 7070))
 }
@@ -215,8 +247,13 @@ impl Config {
                     .map(|_| "auth.mode".into()),
             )
             .extract()?;
-        config.limits.validate()?;
+        config.validate()?;
         Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.limits.validate()?;
+        self.jobs.validate()
     }
 }
 
@@ -300,6 +337,19 @@ mod tests {
             });
         }
         assert!(Limits::default().validate().is_ok());
+    }
+
+    #[test]
+    fn a_zero_job_interval_is_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            jail.set_env("AGENT_FS_JOBS__INTERVAL_SECS", "0");
+            let error = Config::load(Some(Path::new("agent-fs.toml")))
+                .expect_err("a zero interval is rejected");
+            assert!(error.to_string().contains("jobs.interval_secs"), "{error}");
+            Ok(())
+        });
+        assert!(JobsConfig::default().validate().is_ok());
     }
 
     #[test]

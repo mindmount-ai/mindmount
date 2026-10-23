@@ -110,6 +110,13 @@ impl BlobStore for RecordingStore {
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
         self.inner.presign_get(key, ttl).await
     }
+    async fn list_older_than(
+        &self,
+        prefix: &str,
+        older_than: std::time::SystemTime,
+    ) -> Result<Vec<BlobKey>, BlobError> {
+        self.inner.list_older_than(prefix, older_than).await
+    }
 }
 
 fn assert_upload_aborted(store: &RecordingStore) {

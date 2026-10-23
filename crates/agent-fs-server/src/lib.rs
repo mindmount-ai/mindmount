@@ -6,5 +6,6 @@ pub mod config;
 pub mod db;
 pub mod error;
 pub mod ingest;
+pub mod jobs;
 pub mod store;
 pub mod tenancy;

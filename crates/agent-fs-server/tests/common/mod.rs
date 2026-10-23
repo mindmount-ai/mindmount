@@ -122,7 +122,7 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_server::app::{AppState, build_state, serve_on};
 use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use agent_fs_server::config::{
-    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, IssuerConfig, Limits,
+    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, IssuerConfig, JobsConfig, Limits,
 };
 use reqwest::Method;
 use uuid::Uuid;
@@ -153,6 +153,10 @@ pub fn test_config() -> Config {
             prefix: "agent-fs".into(),
         },
         limits: Limits::default(),
+        jobs: JobsConfig {
+            enabled: false,
+            ..JobsConfig::default()
+        },
     }
 }
 

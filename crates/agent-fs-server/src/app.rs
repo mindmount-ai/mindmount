@@ -152,6 +152,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     tracing::info!(addr = %config.listen_addr, "agent-fs listening");
     let state = build_state(config).await?;
     warn_if_isolation_is_bypassed(&state.db).await;
+    crate::jobs::spawn(state.clone());
     serve_on(listener, state).await
 }
 

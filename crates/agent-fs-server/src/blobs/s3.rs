@@ -1,13 +1,14 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use object_store::signer::Signer;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, WriteMultipart};
+use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
 
 use super::{BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream};
 use crate::config::{BlobConfig, Limits};
@@ -122,5 +123,24 @@ impl BlobStore for S3BlobStore {
             .await
             .map_err(map_error)?;
         Ok(url.to_string())
+    }
+
+    async fn list_older_than(
+        &self,
+        prefix: &str,
+        older_than: SystemTime,
+    ) -> Result<Vec<BlobKey>, BlobError> {
+        let cutoff: DateTime<Utc> = older_than.into();
+        let objects: Vec<ObjectMeta> = self
+            .store
+            .list(Some(&Path::from(prefix)))
+            .try_collect()
+            .await
+            .map_err(map_error)?;
+        Ok(objects
+            .into_iter()
+            .filter(|meta| meta.last_modified < cutoff)
+            .map(|meta| BlobKey::from_stored(meta.location.to_string()))
+            .collect())
     }
 }
