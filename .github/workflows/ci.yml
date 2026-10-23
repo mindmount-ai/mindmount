@@ -1,0 +1,40 @@
+name: agent-fs
+
+on:
+  push:
+    paths:
+      - "apps/agent-fs/**"
+      - ".github/workflows/agent-fs.yml"
+    branches-ignore:
+      - main
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: apps/agent-fs
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/agent-fs
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      # Integration tests start Postgres and S3 containers through testcontainers, using the
+      # runner's Docker daemon.
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Docker image
+        run: docker build -t agent-fs:ci .

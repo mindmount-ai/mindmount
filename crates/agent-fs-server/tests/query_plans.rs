@@ -18,7 +18,7 @@ use agent_fs_server::store::search::{
     BASENAME_PAGE_SQL, GREP_PAGE_SQL, RANGE_PAGE_SQL, SCOPES_SQL,
 };
 use chrono::{DateTime, Utc};
-use common::TestApp;
+use common::{TestApp, neighbour_roots_sql};
 use serde_json::Value;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
@@ -109,22 +109,6 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
     ]
 }
 
-/// Neighbour tenants in the same hash partition as `$1`, each with a root node.
-fn neighbour_roots_sql() -> String {
-    format!(
-        "WITH remainder AS (
-             SELECT r FROM generate_series(0, 31) r
-             WHERE satisfies_hash_partition('nodes'::regclass, 32, r, $1::uuid)),
-         neighbour AS (
-             SELECT c.u
-             FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, 10000)) c, remainder
-             WHERE satisfies_hash_partition('nodes'::regclass, 32, remainder.r, c.u)
-             LIMIT {NEIGHBOURS})
-         INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT u, u, '/', 'dir', u, 's', 's' FROM neighbour"
-    )
-}
-
 struct Seeded {
     app: TestApp,
     tenant: Uuid,
@@ -135,7 +119,7 @@ struct Seeded {
 
 async fn seeded() -> Seeded {
     let app = TestApp::spawn().await;
-    app.owner_sql(&neighbour_roots_sql()).await;
+    app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
     for sql in seed_sql(NEIGHBOUR_TENANTS, FILES_PER_NEIGHBOUR) {
         app.owner_sql(&sql).await;
     }

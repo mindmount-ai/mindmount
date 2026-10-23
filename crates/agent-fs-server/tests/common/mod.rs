@@ -580,3 +580,20 @@ pub async fn restrict(app: &TestApp, path: &str, user: &str) {
         .unwrap();
     assert_eq!(response.status(), 200);
 }
+
+/// Inserts `count` neighbour tenants in the same hash partition as `$1`, each with a root
+/// node. Hash partitions are shared by many tenants, so a tenant under test needs neighbours.
+pub fn neighbour_roots_sql(count: i64) -> String {
+    format!(
+        "WITH remainder AS (
+             SELECT r FROM generate_series(0, 31) r
+             WHERE satisfies_hash_partition('nodes'::regclass, 32, r, $1::uuid)),
+         neighbour AS (
+             SELECT c.u
+             FROM (SELECT gen_random_uuid() AS u FROM generate_series(1, 10000)) c, remainder
+             WHERE satisfies_hash_partition('nodes'::regclass, 32, remainder.r, c.u)
+             LIMIT {count})
+         INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+         SELECT u, u, '/', 'dir', u, 's', 's' FROM neighbour"
+    )
+}
