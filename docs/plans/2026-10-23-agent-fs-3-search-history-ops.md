@@ -1721,4 +1721,2391 @@ git commit -m "feat(agent-fs): change log with history access rules and move red
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
-<!-- CONTINUE -->
+### Task 5: Versions, snapshot reads (`?at_change=`), and restore
+
+**Files:**
+- Modify: `crates/agent-fs-proto/src/api.rs` (add `VersionEntry`, `VersionsResponse`, `RestoreRequest`)
+- Modify: `crates/agent-fs-server/src/store/files.rs`: add `Precondition::IfVersion(i64)` and handle it in `check_precondition`.
+- Modify: `crates/agent-fs-server/src/store/history.rs` (add `SnapshotRow`, `load_snapshot`, `list_versions`, `restore`)
+- Modify: `src/api/files.rs` (add `at_change` to `ReadQuery`; `FileRead` carries `etag` and `size`)
+- Modify: `src/api/history.rs`, `src/api/mod.rs`
+- Modify: `crates/agent-fs-server/tests/history.rs` (append tests)
+
+**Interfaces:**
+- Produces:
+  - Proto:
+    - `VersionEntry { change_id: i64, op: String, created_at: DateTime<Utc>, actor: String, size_bytes: i64, content_sha256: String }`
+    - `VersionsResponse { node_id: Uuid, versions: Vec<VersionEntry> }` (newest first)
+    - `RestoreRequest { change_id: i64, path: Option<FsPath>, if_version: Option<i64> }`
+  - `Precondition::IfVersion(i64)`: the target must exist at exactly that version.
+  - `store::history::SnapshotRow` fields: `change_id`, `node_id`, `acl_node_id`, `content: Option<String>`, `blob_sha256: Option<Vec<u8>>`, `content_sha256: Vec<u8>`, `size_bytes: i64`, `current_acl: Option<Uuid>`
+  - `store::history::load_snapshot(conn, tenant, caller, change_id) -> AppResult<SnapshotRow>`: `not_found` when missing or not visible under the history access rule.
+  - `store::history::list_versions(state, tenant, caller, path: Option<&FsPath>, node_id: Option<Uuid>) -> AppResult<VersionsResponse>`
+  - `store::history::restore(state, tenant, caller, request, body: &RestoreRequest) -> AppResult<EntryMeta>`
+  - Routes (`fs:read` unless noted):
+    - `GET /v1/versions?path=|node_id=`
+    - `GET /v1/files/{*path}?at_change={id}`. The snapshot ETag is `"{node_id}:c{change_id}"`.
+    - `POST /v1/restore` (`fs:write`), returning `EntryMeta`.
+- Rules (spec "History access"):
+  - Snapshots are bound to the node: `at_change` must be a snapshot of the node now at `path`.
+  - A deleted file's versions are reached by `node_id`.
+  - Restore needs a readable snapshot and write access at the destination. It runs through `commit_write`, with `op_override = Restore`.
+  - A blob snapshot is restored by reusing its blob (`claim_blob` returns the existing key), so nothing is re-uploaded.
+
+- [ ] **Step 1: Append the failing tests to `tests/history.rs`**
+
+```rust
+use agent_fs_proto::api::{PutAnchorRequest, RestoreRequest, VersionsResponse};
+use agent_fs_proto::types::EntryMeta;
+
+async fn kept_anchor(app: &TestApp) {
+    let anchor = PutAnchorRequest { path: p("/kept"), snapshots: Some(true) };
+    app.root().request(Method::PUT, "/v1/anchors").json(&anchor).send().await.unwrap();
+}
+
+async fn versions(actor: Actor<'_>, query: &[(&str, String)]) -> reqwest::Response {
+    actor.request(Method::GET, "/v1/versions").query(query).send().await.unwrap()
+}
+
+async fn restore(actor: Actor<'_>, body: &RestoreRequest) -> reqwest::Response {
+    actor.request(Method::POST, "/v1/restore").json(body).send().await.unwrap()
+}
+
+#[tokio::test]
+async fn lists_versions_and_reads_a_snapshot() {
+    let app = TestApp::spawn().await;
+    kept_anchor(&app).await;
+    app.root().put_text("/kept/a.md", "v1").await;
+    app.root().put_text("/kept/a.md", "v2").await;
+    let listed: VersionsResponse = versions(app.root(), &[("path", "/kept/a.md".into())]).await.json().await.unwrap();
+    assert_eq!(listed.versions.len(), 2);
+    let first = listed.versions.last().unwrap().change_id;
+    let old = app.root()
+        .request(Method::GET, &format!("{}?at_change={first}", Actor::file_url("/kept/a.md")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.text().await.unwrap(), "v1");
+}
+
+#[tokio::test]
+async fn snapshots_of_a_previous_file_at_the_same_path_are_not_served() {
+    let app = TestApp::spawn().await;
+    kept_anchor(&app).await;
+    app.root().put_text("/kept/a.md", "old file").await;
+    let old: VersionsResponse = versions(app.root(), &[("path", "/kept/a.md".into())]).await.json().await.unwrap();
+    let old_change = old.versions[0].change_id;
+    app.root().delete_file("/kept/a.md").await;
+    app.root().put_text("/kept/a.md", "new file").await;
+    let response = app.root()
+        .request(Method::GET, &format!("{}?at_change={old_change}", Actor::file_url("/kept/a.md")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+}
+
+#[tokio::test]
+async fn deleted_files_are_found_by_node_id_and_restored() {
+    let app = TestApp::spawn().await;
+    kept_anchor(&app).await;
+    let created: EntryMeta = app.root().put_text("/kept/gone.md", "precious").await.json().await.unwrap();
+    app.root().delete_file("/kept/gone.md").await;
+    let listed: VersionsResponse = versions(app.root(), &[("node_id", created.node_id.unwrap().to_string())])
+        .await.json().await.unwrap();
+    let change_id = listed.versions[0].change_id;
+
+    let no_path = restore(app.root(), &RestoreRequest { change_id, path: None, if_version: None }).await;
+    assert_eq!(no_path.status(), 400);
+    let restored = restore(app.root(), &RestoreRequest { change_id, path: Some(p("/kept/back.md")), if_version: None }).await;
+    assert_eq!(restored.status(), 200);
+    assert_eq!(app.root().get_file("/kept/back.md").await.text().await.unwrap(), "precious");
+    assert!(ops(&changes(app.root(), "/kept/back.md", false).await).contains(&"restore"));
+}
+
+#[tokio::test]
+async fn restore_checks_versions_write_access_and_snapshot_visibility() {
+    let app = TestApp::spawn().await;
+    kept_anchor(&app).await;
+    app.root().put_text("/kept/a.md", "v1").await;
+    app.root().put_text("/kept/a.md", "v2").await;
+    let listed: VersionsResponse = versions(app.root(), &[("path", "/kept/a.md".into())]).await.json().await.unwrap();
+    let first = listed.versions.last().unwrap().change_id;
+
+    let stale = restore(app.root(), &RestoreRequest { change_id: first, path: None, if_version: Some(1) }).await;
+    assert_eq!(stale.status(), 412);
+    let reader = restore(app.user("alice").scope("fs:read"), &RestoreRequest { change_id: first, path: None, if_version: None }).await;
+    assert_eq!(reader.status(), 403);
+
+    set_acl(&app, "/kept", &["bob"]).await;
+    let hidden = restore(app.user("alice"), &RestoreRequest { change_id: first, path: Some(p("/mine.md")), if_version: None }).await;
+    assert_eq!(hidden.status(), 404);
+    let ok = restore(app.root(), &RestoreRequest { change_id: first, path: None, if_version: Some(2) }).await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(app.root().get_file("/kept/a.md").await.text().await.unwrap(), "v1");
+}
+```
+
+- [ ] **Step 2: Run the tests to verify they fail**
+
+Run: `cargo test -p agent-fs-server --test history`
+Expected: compile errors (`RestoreRequest` missing).
+
+- [ ] **Step 3: Add the proto types**
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionEntry {
+    pub change_id: i64,
+    pub op: String,
+    pub created_at: DateTime<Utc>,
+    pub actor: String,
+    pub size_bytes: i64,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionsResponse {
+    pub node_id: Uuid,
+    pub versions: Vec<VersionEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    pub change_id: i64,
+    pub path: Option<FsPath>,
+    pub if_version: Option<i64>,
+}
+```
+
+- [ ] **Step 4: Add `Precondition::IfVersion`**
+
+In `store/files.rs`, add the variant `IfVersion(i64)` and two arms to `check_precondition`, before the catch-all:
+
+```rust
+        (Precondition::IfVersion(_), None) => Err(AppError::version_conflict("file does not exist")),
+        (Precondition::IfVersion(expected), Some((_, current))) if expected != current => {
+            Err(AppError::version_conflict("file changed since it was read"))
+        }
+```
+
+- [ ] **Step 5: Implement snapshots, versions and restore in `store/history.rs`**
+
+```rust
+use agent_fs_proto::api::{RestoreRequest, VersionEntry, VersionsResponse};
+use agent_fs_proto::types::EntryMeta;
+use sqlx::PgConnection;
+
+use super::access::{Need, carrier_perm, check};
+use super::audit::{ChangeOp, RequestContext};
+use super::files::{Precondition, WriteRequest, blob_object_key, commit_write};
+use crate::ingest::{Ingested, Stored};
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SnapshotRow {
+    pub change_id: i64,
+    pub node_id: Uuid,
+    pub acl_node_id: Uuid,
+    pub content: Option<String>,
+    pub blob_sha256: Option<Vec<u8>>,
+    pub content_sha256: Vec<u8>,
+    pub size_bytes: i64,
+    pub current_acl: Option<Uuid>,
+}
+
+const SNAPSHOT_SQL: &str = "SELECT s.change_id, s.node_id, s.acl_node_id, s.content, s.blob_sha256, s.content_sha256,
+        s.size_bytes, n.acl_node_id AS current_acl
+ FROM snapshots s LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
+ WHERE s.tenant_id = $1 AND s.change_id = $2";
+
+pub async fn load_snapshot(conn: &mut PgConnection, tenant: Uuid, caller: &Caller, change_id: i64) -> AppResult<SnapshotRow> {
+    let snapshot: SnapshotRow = sqlx::query_as(SNAPSHOT_SQL)
+        .bind(tenant)
+        .bind(change_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("change {change_id}")))?;
+    let recorded = carrier_perm(conn, tenant, caller, snapshot.acl_node_id).await?.read;
+    let current = match snapshot.current_acl {
+        Some(carrier) => carrier_perm(conn, tenant, caller, carrier).await?.read,
+        None => true,
+    };
+    if !(recorded && current) {
+        return Err(AppError::not_found(format!("change {change_id}")));
+    }
+    Ok(snapshot)
+}
+
+#[derive(sqlx::FromRow)]
+struct VersionRow {
+    change_id: i64,
+    op: String,
+    created_at: DateTime<Utc>,
+    actor: String,
+    size_bytes: i64,
+    content_sha256: Vec<u8>,
+}
+
+pub async fn list_versions(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    path: Option<&FsPath>,
+    node_id: Option<Uuid>,
+) -> AppResult<VersionsResponse> {
+    caller.require_read()?;
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let node_id = match (path, node_id) {
+        (Some(path), None) => {
+            let resolved = resolve(&mut tx, tenant, path, FollowFinal::Yes, state.config.limits.max_link_hops).await?;
+            check(&mut tx, tenant, caller, &resolved, Need::Read).await?;
+            resolved.node.filter(|n| n.kind == "file").map(|n| n.id).ok_or_else(|| AppError::not_found(path))?
+        }
+        (None, Some(id)) => id,
+        _ => return Err(AppError::invalid_request("set exactly one of path or node_id")),
+    };
+    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
+    let rows: Vec<VersionRow> = sqlx::query_as(
+        "SELECT s.change_id, c.op, s.created_at, c.actor, s.size_bytes, s.content_sha256
+         FROM snapshots s
+         JOIN changes c ON c.tenant_id = s.tenant_id AND c.id = s.change_id
+         LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
+         WHERE s.tenant_id = $1 AND s.node_id = $2
+           AND ($3::uuid[] IS NULL OR (s.acl_node_id = ANY($3) AND (n.id IS NULL OR n.acl_node_id = ANY($3))))
+         ORDER BY s.change_id DESC",
+    )
+    .bind(tenant)
+    .bind(node_id)
+    .bind(readable.as_deref())
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if rows.is_empty() && path.is_none() {
+        return Err(AppError::not_found(format!("node {node_id}")));
+    }
+    Ok(VersionsResponse {
+        node_id,
+        versions: rows
+            .into_iter()
+            .map(|r| VersionEntry {
+                change_id: r.change_id,
+                op: r.op,
+                created_at: r.created_at,
+                actor: r.actor,
+                size_bytes: r.size_bytes,
+                content_sha256: hex::encode(r.content_sha256),
+            })
+            .collect(),
+    })
+}
+
+pub async fn restore(state: &AppState, tenant: Uuid, caller: &Caller, request: &RequestContext, body: &RestoreRequest) -> AppResult<EntryMeta> {
+    caller.require_write()?;
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let snapshot = load_snapshot(&mut tx, tenant, caller, body.change_id).await?;
+    let destination = match &body.path {
+        Some(path) => path.clone(),
+        None => {
+            let current: Option<String> = sqlx::query_scalar("SELECT path FROM nodes WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant)
+                .bind(snapshot.node_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let current = current.ok_or_else(|| AppError::invalid_request("the file was deleted; set path"))?;
+            FsPath::parse(&current).map_err(AppError::invalid_path)?
+        }
+    };
+    let stored = match (&snapshot.content, &snapshot.blob_sha256) {
+        (Some(text), _) => Stored::Inline(text.clone()),
+        (None, Some(sha)) => Stored::Blob(blob_object_key(&mut tx, tenant, sha).await?),
+        (None, None) => return Err(AppError::internal("snapshot has no content")),
+    };
+    tx.commit().await?;
+
+    let sha256: [u8; 32] = snapshot.content_sha256.as_slice().try_into().map_err(|_| AppError::internal("bad snapshot hash"))?;
+    let ingested = Ingested { stored, sha256, size: snapshot.size_bytes as u64 };
+    let write = WriteRequest {
+        path: &destination,
+        content: &ingested,
+        media_type: None,
+        metadata: None,
+        external_key: None,
+        precondition: body.if_version.map_or(Precondition::None, Precondition::IfVersion),
+        op_override: Some(ChangeOp::Restore),
+    };
+    let outcome = commit_write(state, tenant, caller, request, &write).await?;
+    Ok(outcome.node.to_entry(&destination, true))
+}
+```
+
+The snapshot's blob is still referenced by the snapshot row, so the unreferenced-blob sweep can't collect it. `commit_write`'s `claim_blob` returns the same key, so `orphaned_upload` is `None`.
+
+- [ ] **Step 6: Serve `?at_change=` in `api/files.rs`**
+
+1. Add `pub at_change: Option<i64>` to `ReadQuery`.
+
+2. Give `FileRead` two fields, `etag: String` and `size: u64`. Change `file_headers` to take `(response, read: &FileRead)` and use `read.etag`, `read.size` and `read.node.media_type`, instead of the node's version and size. For a normal read, set `etag: etag(node.id, node.version)` and `size: node.size_bytes.unwrap_or(0) as u64`.
+
+3. In `load_file`, right after `node.kind != "file"` is checked, branch on snapshots:
+
+```rust
+    if let Some(change_id) = query.at_change {
+        let snapshot = crate::store::history::load_snapshot(&mut tx, tenant, caller, change_id).await?;
+        if snapshot.node_id != node.id {
+            return Err(AppError::not_found(path));
+        }
+        let size = snapshot.size_bytes as u64;
+        let range = byte_range(headers, size);
+        let payload = match (want_body, snapshot.content, snapshot.blob_sha256) {
+            (false, _, _) => Payload::Headers,
+            (true, Some(text), _) => Payload::Inline(text),
+            (true, None, Some(sha)) => {
+                let key = blob_object_key(&mut tx, tenant, &sha).await?;
+                if query.redirect.as_deref() == Some(PRESIGNED_REDIRECT) {
+                    let ttl = std::time::Duration::from_secs(state.config.limits.presign_ttl_secs);
+                    Payload::Redirect(state.blobs.presign_get(&key, ttl).await?)
+                } else {
+                    Payload::Blob(key)
+                }
+            }
+            (true, None, None) => return Err(AppError::internal("snapshot has no content")),
+        };
+        tx.commit().await?;
+        let etag = format!("\"{}:c{change_id}\"", node.id);
+        return Ok(Ok(FileRead { node, payload, range, etag, size }));
+    }
+```
+
+4. In `get_file` and `head_file`, call `file_headers(&mut response, &read)`.
+
+- [ ] **Step 7: Add the handlers and routes**
+
+Append to `src/api/history.rs`:
+
+```rust
+use agent_fs_proto::api::{RestoreRequest, VersionsResponse};
+use axum::http::HeaderMap;
+use axum::response::Response;
+use uuid::Uuid;
+
+use super::admin::request_context;
+use super::tree_ops::entry_response;
+use crate::store::history::{list_versions, restore};
+
+#[derive(Deserialize)]
+pub struct VersionsQuery {
+    pub path: Option<String>,
+    pub node_id: Option<Uuid>,
+}
+
+pub async fn versions_handler(State(state): State<AppState>, caller: Caller, Query(query): Query<VersionsQuery>) -> AppResult<Json<VersionsResponse>> {
+    let path = query.path.as_deref().map(FsPath::parse).transpose().map_err(AppError::invalid_path)?;
+    let tenant = state.tenant_id(&caller).await?;
+    Ok(Json(list_versions(&state, tenant, &caller, path.as_ref(), query.node_id).await?))
+}
+
+pub async fn restore_handler(State(state): State<AppState>, caller: Caller, headers: HeaderMap, Json(body): Json<RestoreRequest>) -> AppResult<Response> {
+    let tenant = state.tenant_id(&caller).await?;
+    let request = request_context(&state, &caller, &headers)?;
+    Ok(entry_response(restore(&state, tenant, &caller, &request, &body).await?))
+}
+```
+
+Routes:
+
+```rust
+        .route("/v1/versions", get(history::versions_handler))
+        .route("/v1/restore", axum::routing::post(history::restore_handler))
+```
+
+- [ ] **Step 8: Run the tests to verify they pass**
+
+Run: `cargo test -p agent-fs-server --test history --test files_read`
+Expected: 8 history tests pass; the Plan 1 read tests still pass after the `FileRead` change.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add apps/agent-fs
+git commit -m "feat(agent-fs): versions, snapshot reads, and restore through the locked write path
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 6: Background jobs (blob sweeps, snapshot retention)
+
+**Files:**
+- Create: `apps/agent-fs/migrations/0003_blob_reference_indexes.sql`
+- Modify: `crates/agent-fs-server/src/config.rs` (add `JobsConfig` to `Config`)
+- Modify: `crates/agent-fs-server/src/blobs/mod.rs`, `blobs/s3.rs` (add `list_older_than`)
+- Create: `crates/agent-fs-server/src/jobs.rs`; modify `src/lib.rs`, `src/app.rs` (spawn in `serve`)
+- Modify: `crates/agent-fs-server/tests/common/mod.rs` (`test_config` sets `jobs.enabled = false`)
+- Create: `crates/agent-fs-server/tests/jobs.rs`
+
+**Interfaces:**
+- Produces:
+  - `config::JobsConfig { enabled: bool (true), interval_secs: u64 (300), unreferenced_grace_secs: u64 (3600), orphan_grace_secs: u64 (86400) }`, added as `Config.jobs` (`#[serde(default)]`)
+  - `BlobStore::list_older_than(&self, prefix: &str, older_than: SystemTime) -> Result<Vec<BlobKey>, BlobError>`
+  - `jobs::{try_lead, release_lead, sweep_unreferenced_blobs, sweep_orphan_objects, prune_snapshots, run_once, spawn}`:
+    - `try_lead(db: &Db) -> AppResult<Option<PoolConnection<Postgres>>>`: holds a session advisory lock while the connection is held
+    - `release_lead(conn) -> AppResult<()>`
+    - `sweep_unreferenced_blobs(state, tenant, grace: Duration) -> AppResult<usize>`
+    - `sweep_orphan_objects(state, tenant, grace: Duration) -> AppResult<usize>`
+    - `prune_snapshots(state, tenant) -> AppResult<u64>`
+    - `run_once(state) -> AppResult<()>`: all tenants, all jobs
+    - `spawn(state: AppState)`: the periodic loop; only `app::serve` calls it, never `TestApp`
+- Rules (spec "Blob lifecycle" and "Background jobs"):
+  - The unreferenced sweep deletes rows first, using `FOR UPDATE SKIP LOCKED`, commits, and only then deletes the objects.
+  - The orphan sweep deletes objects that have no `blobs` row and are older than 24 h.
+  - Retention keeps the last `snapshot_keep_last` snapshots per file, and deletes older ones past `snapshot_retention_days`.
+  - The leader lock is a session-level advisory lock and must be released before its connection returns to the pool.
+
+- [ ] **Step 1: Add the indexes**
+
+The sweep's `NOT EXISTS` checks, the foreign-key checks when a `blobs` row is deleted, and the orphan check by `object_key` all need indexes that the spec did not list.
+
+`migrations/0003_blob_reference_indexes.sql`:
+
+```sql
+CREATE INDEX nodes_blob ON nodes (tenant_id, blob_sha256) WHERE blob_sha256 IS NOT NULL;
+CREATE INDEX snapshots_blob ON snapshots (tenant_id, blob_sha256) WHERE blob_sha256 IS NOT NULL;
+CREATE INDEX blobs_object_key ON blobs (tenant_id, object_key);
+```
+
+- [ ] **Step 2: Write the failing tests**
+
+`tests/jobs.rs`:
+
+```rust
+mod common;
+
+use std::time::Duration;
+
+use agent_fs_proto::api::{PutAnchorRequest, TenantSettings};
+use agent_fs_server::blobs::BlobKey;
+use agent_fs_server::jobs::{prune_snapshots, release_lead, sweep_orphan_objects, sweep_unreferenced_blobs, try_lead};
+use agent_fs_server::store::blob_rows::claim_blob;
+use bytes::Bytes;
+use common::{Actor, TestApp, p};
+use reqwest::Method;
+
+async fn put_blob(app: &TestApp, path: &str, fill: u8) {
+    app.root().request(Method::PUT, &Actor::file_url(path)).body(vec![fill; 300_000]).send().await.unwrap();
+}
+
+async fn blob_keys(app: &TestApp) -> Vec<String> {
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query_scalar("SELECT object_key FROM blobs").fetch_all(&mut *tx).await.unwrap()
+}
+
+#[tokio::test]
+async fn unreferenced_blobs_are_swept_rows_first_then_objects() {
+    let app = TestApp::spawn().await;
+    put_blob(&app, "/keep.bin", 1).await;
+    put_blob(&app, "/drop.bin", 2).await;
+    let before = blob_keys(&app).await;
+    app.root().delete_file("/drop.bin").await;
+
+    let tenant = app.tenant_uuid().await;
+    assert_eq!(sweep_unreferenced_blobs(&app.state, tenant, Duration::ZERO).await.unwrap(), 1);
+    let after = blob_keys(&app).await;
+    assert_eq!(after.len(), 1);
+    let dropped = before.iter().find(|k| !after.contains(k)).unwrap();
+    assert!(app.state.blobs.head(&BlobKey::from_stored(dropped.clone())).await.unwrap().is_none());
+    assert_eq!(app.root().get_file("/keep.bin").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_blob_being_reclaimed_by_a_writer_is_skipped() {
+    let app = TestApp::spawn().await;
+    put_blob(&app, "/f.bin", 3).await;
+    let tenant = app.tenant_uuid().await;
+    let (sha, key): (Vec<u8>, String) = {
+        let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+        sqlx::query_as("SELECT sha256, object_key FROM blobs").fetch_one(&mut *tx).await.unwrap()
+    };
+    app.root().delete_file("/f.bin").await;
+
+    let mut writer = app.state.db.tenant_tx(tenant).await.unwrap();
+    claim_blob(&mut writer, tenant, &sha, &BlobKey::from_stored("unused".into()), 300_000).await.unwrap();
+    assert_eq!(sweep_unreferenced_blobs(&app.state, tenant, Duration::ZERO).await.unwrap(), 0, "locked row skipped");
+    writer.commit().await.unwrap();
+    assert!(app.state.blobs.head(&BlobKey::from_stored(key)).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn orphan_objects_without_rows_are_deleted() {
+    let app = TestApp::spawn().await;
+    put_blob(&app, "/kept.bin", 4).await;
+    let tenant = app.tenant_uuid().await;
+    let orphan = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
+    let mut upload = app.state.blobs.start_upload(&orphan).await.unwrap();
+    upload.write(Bytes::from_static(b"orphan")).await.unwrap();
+    upload.finish().await.unwrap();
+
+    assert_eq!(sweep_orphan_objects(&app.state, tenant, Duration::ZERO).await.unwrap(), 1);
+    assert!(app.state.blobs.head(&orphan).await.unwrap().is_none());
+    assert_eq!(app.root().get_file("/kept.bin").await.status(), 200);
+}
+
+#[tokio::test]
+async fn retention_keeps_the_last_n_snapshots() {
+    let app = TestApp::spawn().await;
+    let anchor = PutAnchorRequest { path: p("/kept"), snapshots: Some(true) };
+    app.root().request(Method::PUT, "/v1/anchors").json(&anchor).send().await.unwrap();
+    let settings = TenantSettings { inline_text_max_bytes: None, snapshot_retention_days: Some(0), snapshot_keep_last: Some(2) };
+    app.root().request(Method::PUT, "/v1/tenant/settings").json(&settings).send().await.unwrap();
+    for i in 0..5 {
+        app.root().put_text("/kept/a.md", &format!("v{i}")).await;
+    }
+    let tenant = app.tenant_uuid().await;
+    assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn only_one_instance_leads() {
+    let app = TestApp::spawn().await;
+    let leader = try_lead(&app.state.db).await.unwrap().expect("first caller leads");
+    assert!(try_lead(&app.state.db).await.unwrap().is_none());
+    release_lead(leader).await.unwrap();
+    let again = try_lead(&app.state.db).await.unwrap().expect("lock released");
+    release_lead(again).await.unwrap();
+}
+```
+
+`only_one_instance_leads` uses a lock shared by every test in the binary. If another test in `jobs.rs` ever takes the leader lock, mark this test `#[serial]` or give it its own key. Today no other test takes it.
+
+- [ ] **Step 3: Run the tests to verify they fail**
+
+Run: `cargo test -p agent-fs-server --test jobs`
+Expected: compile errors (`jobs` module missing).
+
+- [ ] **Step 4: Add `JobsConfig` and `list_older_than`**
+
+`config.rs`:
+
+```rust
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct JobsConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    pub unreferenced_grace_secs: u64,
+    pub orphan_grace_secs: u64,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self { enabled: true, interval_secs: 300, unreferenced_grace_secs: 3_600, orphan_grace_secs: 86_400 }
+    }
+}
+```
+
+Add `#[serde(default)] pub jobs: JobsConfig` to `Config`. In `tests/common/mod.rs::test_config`, set `jobs: JobsConfig { enabled: false, ..Default::default() }`.
+
+`blobs/mod.rs`, in the trait:
+
+```rust
+    async fn list_older_than(&self, prefix: &str, older_than: std::time::SystemTime) -> Result<Vec<BlobKey>, BlobError>;
+```
+
+`blobs/s3.rs`:
+
+```rust
+    async fn list_older_than(&self, prefix: &str, older_than: std::time::SystemTime) -> Result<Vec<BlobKey>, BlobError> {
+        let cutoff: chrono::DateTime<chrono::Utc> = older_than.into();
+        let objects: Vec<object_store::ObjectMeta> =
+            self.store.list(Some(&Path::from(prefix))).try_collect().await.map_err(map_error)?;
+        Ok(objects
+            .into_iter()
+            .filter(|meta| meta.last_modified < cutoff)
+            .map(|meta| BlobKey::from_stored(meta.location.to_string()))
+            .collect())
+    }
+```
+
+`object_store::path::Path` normalizes away a trailing slash, so pass the prefix without one.
+
+- [ ] **Step 5: Implement `jobs.rs`**
+
+```rust
+use std::time::{Duration, SystemTime};
+
+use sqlx::Postgres;
+use sqlx::pool::PoolConnection;
+use uuid::Uuid;
+
+use crate::app::AppState;
+use crate::blobs::BlobKey;
+use crate::db::Db;
+use crate::error::AppResult;
+
+/// "agentfs1": the session advisory lock that elects the job runner.
+const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
+const SWEEP_BATCH: i64 = 1_000;
+const ORPHAN_CHECK_CHUNK: usize = 1_000;
+
+pub async fn try_lead(db: &Db) -> AppResult<Option<PoolConnection<Postgres>>> {
+    let mut conn = db.pool().acquire().await?;
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(LEADER_LOCK_KEY)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(acquired.then_some(conn))
+}
+
+/// Session locks survive transaction end, so the lock must be released before the
+/// connection goes back to the pool.
+pub async fn release_lead(mut conn: PoolConnection<Postgres>) -> AppResult<()> {
+    sqlx::query("SELECT pg_advisory_unlock($1)").bind(LEADER_LOCK_KEY).execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// Rows first (skipping rows a writer holds), commit, then objects.
+pub async fn sweep_unreferenced_blobs(state: &AppState, tenant: Uuid, grace: Duration) -> AppResult<usize> {
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let keys: Vec<String> = sqlx::query_scalar(
+        "DELETE FROM blobs WHERE tenant_id = $1 AND sha256 IN (
+             SELECT b.sha256 FROM blobs b
+             WHERE b.tenant_id = $1 AND b.last_used_at < now() - make_interval(secs => $2)
+               AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
+               AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.blob_sha256 = b.sha256)
+             LIMIT $3
+             FOR UPDATE SKIP LOCKED)
+         RETURNING object_key",
+    )
+    .bind(tenant)
+    .bind(grace.as_secs_f64())
+    .bind(SWEEP_BATCH)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    for key in &keys {
+        if let Err(error) = state.blobs.delete(&BlobKey::from_stored(key.clone())).await {
+            tracing::warn!(%error, key, "object delete failed; the orphan sweep will retry");
+        }
+    }
+    Ok(keys.len())
+}
+
+pub async fn sweep_orphan_objects(state: &AppState, tenant: Uuid, grace: Duration) -> AppResult<usize> {
+    let prefix = format!("{}/tenants/{tenant}/blobs", state.config.blobs.prefix);
+    let candidates = state.blobs.list_older_than(&prefix, SystemTime::now() - grace).await?;
+    let mut deleted = 0;
+    for chunk in candidates.chunks(ORPHAN_CHECK_CHUNK) {
+        let keys: Vec<&str> = chunk.iter().map(BlobKey::as_str).collect();
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let known: Vec<String> = sqlx::query_scalar("SELECT object_key FROM blobs WHERE tenant_id = $1 AND object_key = ANY($2)")
+            .bind(tenant)
+            .bind(&keys)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        for key in chunk.iter().filter(|k| !known.iter().any(|known| known == k.as_str())) {
+            state.blobs.delete(key).await?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
+    let settings = state.settings(tenant).await?;
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let pruned = sqlx::query(
+        "DELETE FROM snapshots s
+         WHERE s.tenant_id = $1
+           AND s.created_at < now() - make_interval(days => $2)
+           AND s.change_id NOT IN (
+               SELECT change_id FROM (
+                   SELECT change_id, row_number() OVER (PARTITION BY node_id ORDER BY change_id DESC) AS rank
+                   FROM snapshots WHERE tenant_id = $1) ranked
+               WHERE rank <= $3)",
+    )
+    .bind(tenant)
+    .bind(settings.snapshot_retention_days as i32)
+    .bind(settings.snapshot_keep_last as i64)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(pruned)
+}
+
+pub async fn run_once(state: &AppState) -> AppResult<()> {
+    let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tenants").fetch_all(state.db.pool()).await?;
+    let jobs = &state.config.jobs;
+    for tenant in tenants {
+        let pruned = prune_snapshots(state, tenant).await?;
+        let swept = sweep_unreferenced_blobs(state, tenant, Duration::from_secs(jobs.unreferenced_grace_secs)).await?;
+        let orphans = sweep_orphan_objects(state, tenant, Duration::from_secs(jobs.orphan_grace_secs)).await?;
+        if pruned + swept as u64 + orphans as u64 > 0 {
+            tracing::info!(%tenant, pruned, swept, orphans, "background jobs");
+        }
+    }
+    Ok(())
+}
+
+pub fn spawn(state: AppState) {
+    if !state.config.jobs.enabled {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(state.config.jobs.interval_secs));
+        loop {
+            interval.tick().await;
+            match try_lead(&state.db).await {
+                Ok(Some(leader)) => {
+                    if let Err(error) = run_once(&state).await {
+                        tracing::warn!(%error, "background jobs failed");
+                    }
+                    if let Err(error) = release_lead(leader).await {
+                        tracing::warn!(%error, "failed to release the job leader lock");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "could not try the job leader lock"),
+            }
+        }
+    });
+}
+```
+
+Prune runs before the unreferenced sweep, so blobs freed by pruning are collected after their grace period.
+
+Add `pub mod jobs;` to `lib.rs`. In `app::serve`, build the state, call `crate::jobs::spawn(state.clone())`, then `serve_on(listener, state)`.
+
+- [ ] **Step 6: Run the tests to verify they pass**
+
+Run: `cargo test -p agent-fs-server --test jobs`
+Expected: 5 tests pass.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add apps/agent-fs
+git commit -m "feat(agent-fs): leader-elected background jobs for blob sweeps and snapshot retention
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+### Task 7: The `agent-fs-client` crate and the CLI file commands
+
+**Files:**
+- Create: `crates/agent-fs-client/Cargo.toml` (via `cargo new --lib`), `crates/agent-fs-client/src/lib.rs`
+- Create: `crates/agent-fs-server/tests/client.rs` (client integration tests against `TestApp`)
+- Create: `crates/agent-fs-cli/src/commands.rs`, `crates/agent-fs-cli/src/lifecycle.rs`; modify `crates/agent-fs-cli/src/main.rs`
+
+**Interfaces:**
+- Produces (`agent_fs_client`):
+  - `Auth::{Bearer(String), Open { tenant: String, principal: Option<String>, groups: Vec<String>, scope: Option<String> }}`
+  - `ClientError::{Api { status: u16, error: Option<ApiError> }, Http(reqwest::Error)}`, with `ClientError::code(&self) -> Option<ErrorCode>`
+  - `Client::new(base_url, auth)`
+  - Methods: `put`, `read`, `stat`, `list`, `delete`, `move_path`, `edit`, `glob`, `grep`, `changes`, `write_batch`. Each mirrors its endpoint and returns the proto type.
+- CLI: `agent-fs [--server URL] [--token T | --tenant T] <ls|cat|put|mv|rm|grep|glob|log> …`
+  - `--server` reads `AGENT_FS_SERVER` (default `http://localhost:7070`).
+  - `--token` reads `AGENT_FS_TOKEN`; `--tenant` reads `AGENT_FS_TENANT`. Without a token the CLI uses open mode.
+- CLI: `agent-fs migrate --s3-lifecycle --config <file>` also installs the bucket rule "abort incomplete multipart uploads after 1 day" on the blob prefix. It merges with existing rules and replaces any older rule with the same id.
+
+- [ ] **Step 1: Create the crate and add dependencies**
+
+```bash
+cargo new --lib crates/agent-fs-client
+cd crates/agent-fs-client
+cargo add agent-fs-proto --path ../agent-fs-proto
+cargo add reqwest --features json,stream
+cargo add bytes serde serde_json thiserror futures
+cd ../agent-fs-server
+cargo add --dev agent-fs-client --path ../agent-fs-client
+cd ../..
+```
+
+Use the workspace `edition`, `license` and `publish` keys.
+
+- [ ] **Step 2: Write the failing client tests**
+
+`crates/agent-fs-server/tests/client.rs`:
+
+```rust
+mod common;
+
+use agent_fs_client::{Auth, Client};
+use agent_fs_proto::api::{EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest};
+use agent_fs_proto::error::ErrorCode;
+use common::{TestApp, p};
+
+fn client(app: &TestApp) -> Client {
+    Client::new(app.base_url.clone(), Auth::Open { tenant: app.tenant.clone(), principal: None, groups: vec![], scope: None })
+}
+
+#[tokio::test]
+async fn round_trips_every_file_operation() {
+    let app = TestApp::spawn().await;
+    let fs = client(&app);
+    let created = fs.put(&p("/docs/a.md"), "hello world", Some("text/markdown")).await.unwrap();
+    assert_eq!(created.version, Some(1));
+    assert_eq!(fs.read(&p("/docs/a.md")).await.unwrap().as_ref(), b"hello world");
+    assert_eq!(fs.stat(&p("/docs/a.md")).await.unwrap().size_bytes, Some(11));
+    assert_eq!(fs.list(&p("/docs"), None, None).await.unwrap().entries.len(), 1);
+
+    let edit = EditRequest { path: p("/docs/a.md"), old: "world".into(), new: "agents".into(), replace_all: false, if_version: None };
+    assert_eq!(fs.edit(&edit).await.unwrap().version, Some(2));
+    fs.move_path(&p("/docs/a.md"), &p("/docs/b.md"), false).await.unwrap();
+
+    let globbed = fs.glob(&GlobRequest { path: p("/docs"), pattern: "*.md".into(), limit: None }).await.unwrap();
+    assert_eq!(globbed.paths, vec![p("/docs/b.md")]);
+    let grep = GrepRequest {
+        path: p("/docs"),
+        pattern: "agents".into(),
+        fixed: true,
+        case_insensitive: false,
+        include_glob: None,
+        output: GrepOutput::Files,
+        context_lines: 0,
+        limit: None,
+    };
+    let lines = fs.grep(&grep).await.unwrap();
+    assert!(matches!(&lines[0], GrepLine::File { path, .. } if *path == p("/docs/b.md")));
+    assert!(fs.changes(&p("/docs"), true, None).await.unwrap().changes.len() >= 3);
+
+    fs.delete(&p("/docs/b.md")).await.unwrap();
+    let missing = fs.read(&p("/docs/b.md")).await.unwrap_err();
+    assert_eq!(missing.code(), Some(ErrorCode::NotFound));
+}
+```
+
+- [ ] **Step 3: Run the tests to verify they fail**
+
+Run: `cargo test -p agent-fs-server --test client`
+Expected: compile errors (`agent_fs_client` is empty).
+
+- [ ] **Step 4: Implement the client**
+
+`crates/agent-fs-client/src/lib.rs`:
+
+```rust
+use agent_fs_proto::api::{
+    ChangesResponse, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepRequest, MoveRequest, MoveResponse,
+    WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
+};
+use agent_fs_proto::error::{ApiError, ErrorCode};
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::{EntryMeta, ListResponse};
+use bytes::Bytes;
+use reqwest::{Method, RequestBuilder, Response};
+use serde::de::DeserializeOwned;
+
+const TENANT_HEADER: &str = "x-agent-fs-tenant";
+const PRINCIPAL_HEADER: &str = "x-agent-fs-principal";
+const GROUPS_HEADER: &str = "x-agent-fs-groups";
+const SCOPE_HEADER: &str = "x-agent-fs-scope";
+
+#[derive(Debug, Clone)]
+pub enum Auth {
+    Bearer(String),
+    /// Open mode (`AGENT_FS_AUTH_MODE=none`). Without a principal the server treats the caller as root.
+    Open { tenant: String, principal: Option<String>, groups: Vec<String>, scope: Option<String> },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("agent-fs returned {status}: {}", error.as_ref().map_or("", |e| e.message.as_str()))]
+    Api { status: u16, error: Option<ApiError> },
+    #[error(transparent)]
+    Http(#[from] reqwest::Error),
+}
+
+impl ClientError {
+    pub fn code(&self) -> Option<ErrorCode> {
+        match self {
+            Self::Api { error: Some(error), .. } => Some(error.code),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, ClientError>;
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base_url: String,
+    auth: Auth,
+}
+
+impl Client {
+    pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
+        Self { http: reqwest::Client::new(), base_url: base_url.into().trim_end_matches('/').to_owned(), auth }
+    }
+
+    fn request(&self, method: Method, path_and_query: &str) -> RequestBuilder {
+        let builder = self.http.request(method, format!("{}{}", self.base_url, path_and_query));
+        match &self.auth {
+            Auth::Bearer(token) => builder.bearer_auth(token),
+            Auth::Open { tenant, principal, groups, scope } => {
+                let mut builder = builder.header(TENANT_HEADER, tenant);
+                if let Some(principal) = principal {
+                    builder = builder.header(PRINCIPAL_HEADER, principal);
+                }
+                if !groups.is_empty() {
+                    builder = builder.header(GROUPS_HEADER, groups.join(","));
+                }
+                if let Some(scope) = scope {
+                    builder = builder.header(SCOPE_HEADER, scope);
+                }
+                builder
+            }
+        }
+    }
+
+    fn file_url(path: &FsPath) -> String {
+        format!("/v1/files/{}", path.to_url_tail())
+    }
+
+    async fn checked(response: Response) -> Result<Response> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status().as_u16();
+        Err(ClientError::Api { status, error: response.json().await.ok() })
+    }
+
+    async fn json<T: DeserializeOwned>(builder: RequestBuilder) -> Result<T> {
+        Ok(Self::checked(builder.send().await?).await?.json().await?)
+    }
+
+    async fn ndjson<T: DeserializeOwned>(builder: RequestBuilder) -> Result<Vec<T>> {
+        let text = Self::checked(builder.send().await?).await?.text().await?;
+        text.lines()
+            .map(|line| serde_json::from_str(line).map_err(|e| ClientError::Api { status: 200, error: Some(bad_line(e)) }))
+            .collect()
+    }
+
+    pub async fn put(&self, path: &FsPath, body: impl Into<reqwest::Body>, content_type: Option<&str>) -> Result<EntryMeta> {
+        let mut builder = self.request(Method::PUT, &Self::file_url(path)).body(body);
+        if let Some(content_type) = content_type {
+            builder = builder.header(reqwest::header::CONTENT_TYPE, content_type);
+        }
+        Self::json(builder).await
+    }
+
+    pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
+        Ok(Self::checked(self.request(Method::GET, &Self::file_url(path)).send().await?).await?.bytes().await?)
+    }
+
+    /// The raw response, for streaming large files with `bytes_stream()`.
+    pub async fn read_response(&self, path: &FsPath) -> Result<Response> {
+        Self::checked(self.request(Method::GET, &Self::file_url(path)).send().await?).await
+    }
+
+    pub async fn stat(&self, path: &FsPath) -> Result<EntryMeta> {
+        Self::json(self.request(Method::GET, "/v1/stat").query(&[("path", path.as_str())])).await
+    }
+
+    pub async fn list(&self, path: &FsPath, cursor: Option<&str>, limit: Option<usize>) -> Result<ListResponse> {
+        let mut query = vec![("path", path.as_str().to_owned())];
+        if let Some(cursor) = cursor {
+            query.push(("cursor", cursor.to_owned()));
+        }
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
+        }
+        Self::json(self.request(Method::GET, "/v1/list").query(&query)).await
+    }
+
+    pub async fn delete(&self, path: &FsPath) -> Result<()> {
+        Self::checked(self.request(Method::DELETE, &Self::file_url(path)).send().await?).await?;
+        Ok(())
+    }
+
+    pub async fn move_path(&self, from: &FsPath, to: &FsPath, overwrite: bool) -> Result<MoveResponse> {
+        let body = MoveRequest { from: from.clone(), to: to.clone(), overwrite };
+        Self::json(self.request(Method::POST, "/v1/move").json(&body)).await
+    }
+
+    pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
+        Self::json(self.request(Method::POST, "/v1/edit").json(request)).await
+    }
+
+    pub async fn glob(&self, request: &GlobRequest) -> Result<GlobResponse> {
+        Self::json(self.request(Method::POST, "/v1/glob").json(request)).await
+    }
+
+    pub async fn grep(&self, request: &GrepRequest) -> Result<Vec<GrepLine>> {
+        Self::ndjson(self.request(Method::POST, "/v1/grep").json(request)).await
+    }
+
+    pub async fn changes(&self, path: &FsPath, recursive: bool, limit: Option<usize>) -> Result<ChangesResponse> {
+        let mut query = vec![("path", path.as_str().to_owned()), ("recursive", recursive.to_string())];
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
+        }
+        Self::json(self.request(Method::GET, "/v1/changes").query(&query)).await
+    }
+
+    pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse> {
+        Self::json(self.request(Method::POST, "/v1/write-batch").json(&WriteBatchRequest { items })).await
+    }
+}
+
+fn bad_line(error: serde_json::Error) -> ApiError {
+    ApiError {
+        code: ErrorCode::Internal,
+        message: format!("malformed NDJSON line: {error}"),
+        path: None,
+        request_id: String::new(),
+        item_index: None,
+        redacted: None,
+    }
+}
+```
+
+- [ ] **Step 5: Run the client tests to verify they pass**
+
+Run: `cargo test -p agent-fs-server --test client`
+Expected: 1 test passes.
+
+- [ ] **Step 6: Add the CLI file commands**
+
+```bash
+cd crates/agent-fs-cli
+cargo add agent-fs-client --path ../agent-fs-client
+cargo add agent-fs-proto --path ../agent-fs-proto
+cargo add tokio-util --features io
+cargo add futures
+cd ../..
+```
+
+`crates/agent-fs-cli/src/commands.rs`:
+
+```rust
+use std::io::Write;
+use std::path::PathBuf;
+
+use agent_fs_client::{Auth, Client};
+use agent_fs_proto::api::{GlobRequest, GrepLine, GrepOutput, GrepRequest};
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
+use clap::{Args, Subcommand};
+use futures::StreamExt;
+
+const STDIN_MARKER: &str = "-";
+
+#[derive(Args)]
+pub struct Connection {
+    #[arg(long, env = "AGENT_FS_SERVER", default_value = "http://localhost:7070")]
+    pub server: String,
+    #[arg(long, env = "AGENT_FS_TOKEN")]
+    pub token: Option<String>,
+    /// Open mode only (no token): the tenant to act in.
+    #[arg(long, env = "AGENT_FS_TENANT", default_value = "default")]
+    pub tenant: String,
+}
+
+impl Connection {
+    pub fn client(&self) -> Client {
+        let auth = match &self.token {
+            Some(token) => Auth::Bearer(token.clone()),
+            None => Auth::Open { tenant: self.tenant.clone(), principal: None, groups: vec![], scope: None },
+        };
+        Client::new(self.server.clone(), auth)
+    }
+}
+
+#[derive(Subcommand)]
+pub enum FileCommand {
+    /// List a folder.
+    Ls { path: String },
+    /// Print a file to stdout.
+    Cat { path: String },
+    /// Upload a local file ("-" for stdin).
+    Put { local: String, remote: String },
+    /// Move or rename.
+    Mv { from: String, to: String, #[arg(long)] overwrite: bool },
+    /// Delete a file.
+    Rm { path: String },
+    /// Search file contents.
+    Grep {
+        pattern: String,
+        path: String,
+        #[arg(short = 'i')]
+        ignore_case: bool,
+        #[arg(short = 'F')]
+        fixed: bool,
+        #[arg(short = 'l')]
+        files_only: bool,
+        #[arg(short = 'c')]
+        count: bool,
+        #[arg(long)]
+        include: Option<String>,
+    },
+    /// Find paths by glob.
+    Glob { pattern: String, path: String },
+    /// Show the change log.
+    Log { path: String, #[arg(short = 'r')] recursive: bool, #[arg(short = 'n', default_value_t = 50)] limit: usize },
+}
+
+fn fs_path(raw: &str) -> anyhow::Result<FsPath> {
+    FsPath::parse(raw).map_err(|e| anyhow::anyhow!("{raw}: {e}"))
+}
+
+pub async fn run(connection: &Connection, command: FileCommand) -> anyhow::Result<()> {
+    let client = connection.client();
+    let mut out = std::io::stdout().lock();
+    match command {
+        FileCommand::Ls { path } => {
+            let listing = client.list(&fs_path(&path)?, None, None).await?;
+            for entry in listing.entries {
+                let kind = match entry.kind {
+                    NodeKind::File => "file",
+                    NodeKind::Link => "link",
+                    NodeKind::Dir => "dir",
+                };
+                writeln!(out, "{kind}\t{}\t{}", entry.size_bytes.map_or("-".into(), |s| s.to_string()), entry.name)?;
+            }
+        }
+        FileCommand::Cat { path } => {
+            let mut stream = client.read_response(&fs_path(&path)?).await?.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                out.write_all(&chunk?)?;
+            }
+        }
+        FileCommand::Put { local, remote } => {
+            let body = if local == STDIN_MARKER {
+                reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(tokio::io::stdin()))
+            } else {
+                let file = tokio::fs::File::open(PathBuf::from(&local)).await?;
+                reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file))
+            };
+            let entry = client.put(&fs_path(&remote)?, body, None).await?;
+            writeln!(out, "{} (version {})", entry.path, entry.version.unwrap_or(0))?;
+        }
+        FileCommand::Mv { from, to, overwrite } => {
+            let moved = client.move_path(&fs_path(&from)?, &fs_path(&to)?, overwrite).await?;
+            writeln!(out, "moved {} node(s)", moved.moved)?;
+        }
+        FileCommand::Rm { path } => client.delete(&fs_path(&path)?).await?,
+        FileCommand::Grep { pattern, path, ignore_case, fixed, files_only, count, include } => {
+            let output = if count { GrepOutput::Count } else if files_only { GrepOutput::Files } else { GrepOutput::Lines };
+            let request = GrepRequest {
+                path: fs_path(&path)?,
+                pattern,
+                fixed,
+                case_insensitive: ignore_case,
+                include_glob: include,
+                output,
+                context_lines: 0,
+                limit: None,
+            };
+            for line in client.grep(&request).await? {
+                match line {
+                    GrepLine::Match { path, line_number, line, .. } => writeln!(out, "{path}:{line_number}:{line}")?,
+                    GrepLine::File { path, count: Some(n) } => writeln!(out, "{path}:{n}")?,
+                    GrepLine::File { path, count: None } => writeln!(out, "{path}")?,
+                    GrepLine::Summary { complete: false, truncated_reason, .. } => {
+                        eprintln!("results truncated: {truncated_reason:?}");
+                    }
+                    GrepLine::Summary { .. } => {}
+                }
+            }
+        }
+        FileCommand::Glob { pattern, path } => {
+            let found = client.glob(&GlobRequest { path: fs_path(&path)?, pattern, limit: None }).await?;
+            for path in found.paths {
+                writeln!(out, "{path}")?;
+            }
+        }
+        FileCommand::Log { path, recursive, limit } => {
+            for change in client.changes(&fs_path(&path)?, recursive, Some(limit)).await?.changes {
+                let shown = change.path.map_or("<redacted>".into(), |p| p.to_string());
+                writeln!(out, "{}\t{}\t{}\t{shown}", change.created_at.to_rfc3339(), change.actor, change.op)?;
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+`crates/agent-fs-cli/src/lifecycle.rs`:
+
+```bash
+cd crates/agent-fs-cli && cargo add aws-config aws-sdk-s3 && cd ../..
+```
+
+```rust
+use agent_fs_server::config::BlobConfig;
+use aws_sdk_s3::types::{
+    AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, ExpirationStatus, LifecycleRule, LifecycleRuleFilter,
+};
+
+const RULE_ID: &str = "agent-fs-abort-incomplete-uploads";
+const ABORT_AFTER_DAYS: i32 = 1;
+
+/// Installs (or replaces) the "abort incomplete multipart uploads" rule on the blob prefix,
+/// keeping every other rule on the bucket.
+pub async fn ensure_abort_incomplete_rule(blobs: &BlobConfig) -> anyhow::Result<()> {
+    let shared = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+    let mut s3_config = aws_sdk_s3::config::Builder::from(&shared).force_path_style(blobs.force_path_style);
+    if let Some(endpoint) = &blobs.endpoint {
+        s3_config = s3_config.endpoint_url(endpoint);
+    }
+    let client = aws_sdk_s3::Client::from_conf(s3_config.build());
+
+    let existing = match client.get_bucket_lifecycle_configuration().bucket(&blobs.bucket).send().await {
+        Ok(output) => output.rules.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let mut rules: Vec<LifecycleRule> = existing.into_iter().filter(|r| r.id.as_deref() != Some(RULE_ID)).collect();
+    rules.push(
+        LifecycleRule::builder()
+            .id(RULE_ID)
+            .status(ExpirationStatus::Enabled)
+            .filter(LifecycleRuleFilter::builder().prefix(format!("{}/", blobs.prefix)).build())
+            .abort_incomplete_multipart_upload(
+                AbortIncompleteMultipartUpload::builder().days_after_initiation(ABORT_AFTER_DAYS).build(),
+            )
+            .build()?,
+    );
+    client
+        .put_bucket_lifecycle_configuration()
+        .bucket(&blobs.bucket)
+        .lifecycle_configuration(BucketLifecycleConfiguration::builder().set_rules(Some(rules)).build()?)
+        .send()
+        .await?;
+    Ok(())
+}
+```
+
+If the resolved `aws-sdk-s3` exposes `LifecycleRuleFilter` as an enum (older SDKs), use `LifecycleRuleFilter::Prefix(...)` instead. Check with `cargo doc -p aws-sdk-s3 --open`.
+
+Wire both into `main.rs`:
+
+```rust
+mod commands;
+mod lifecycle;
+
+#[derive(Parser)]
+#[command(name = "agent-fs", about = "Multi-tenant file service for agents")]
+struct Cli {
+    #[command(flatten)]
+    connection: commands::Connection,
+    #[command(subcommand)]
+    command: Command,
+}
+```
+
+Add `#[command(flatten)] File(commands::FileCommand)` as a variant of `Command`, and extend `Migrate`:
+
+```rust
+    Migrate {
+        #[arg(long, env = "AGENT_FS_MIGRATE_DATABASE_URL")]
+        database_url: String,
+        /// Also install the abort-incomplete-multipart-uploads lifecycle rule (needs --config).
+        #[arg(long)]
+        s3_lifecycle: bool,
+        #[arg(long, env = "AGENT_FS_CONFIG")]
+        config: Option<PathBuf>,
+    },
+```
+
+Match arms:
+
+```rust
+        Command::File(command) => commands::run(&cli.connection, command).await,
+        Command::Migrate { database_url, s3_lifecycle, config } => {
+            let pool = sqlx::PgPool::connect(&database_url).await?;
+            agent_fs_server::db::MIGRATOR.run(&pool).await?;
+            println!("migrations applied");
+            if s3_lifecycle {
+                let config = Config::load(config.as_deref())?;
+                lifecycle::ensure_abort_incomplete_rule(&config.blobs).await?;
+                println!("lifecycle rule installed on s3://{}/{}/", config.blobs.bucket, config.blobs.prefix);
+            }
+            Ok(())
+        }
+```
+
+Because `main` now binds `let cli = Cli::parse();` and matches on `cli.command`, update the existing arms to match.
+
+Add a CLI definition test at the bottom of `main.rs`:
+
+```rust
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        super::Cli::command().debug_assert();
+    }
+}
+```
+
+- [ ] **Step 7: Verify the CLI**
+
+Run: `cargo test -p agent-fs-cli`
+Expected: `cli_definition_is_valid` passes.
+
+Manual check, from `apps/agent-fs`:
+1. Run `docker compose up -d`.
+2. Run `cargo run -p agent-fs-cli -- put Cargo.toml /docs/cargo.toml`, then `ls /docs`, `cat /docs/cargo.toml`, `grep workspace /docs`, `log /docs -r`.
+3. Expected: each command prints the corresponding results, and `log` shows the `create` row.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add apps/agent-fs
+git commit -m "feat(agent-fs): Rust client, CLI file commands, S3 lifecycle rule installer
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+### Task 8: OpenAPI document, Prometheus metrics, OpenTelemetry tracing
+
+**Files:**
+- Modify: `crates/agent-fs-proto/Cargo.toml` (optional `openapi` feature), and every proto type (`ToSchema`)
+- Create: `crates/agent-fs-server/src/openapi.rs`, `src/telemetry.rs`; modify `src/lib.rs`, `src/app.rs`
+- Modify: every handler in `src/api/*.rs` (add a `#[utoipa::path]` annotation)
+- Modify: `crates/agent-fs-cli/src/main.rs` (`telemetry::init_tracing`)
+- Create: `crates/agent-fs-server/tests/openapi.rs`
+
+**Interfaces:**
+- Produces:
+  - `GET /v1/openapi.json`: the OpenAPI 3.1 document listing all 31 operations below.
+  - `GET /metrics`: Prometheus text format, with `agent_fs_http_requests_total{method,route,status}` and `agent_fs_http_request_duration_seconds{method,route,status}`.
+  - `telemetry::metrics_handle() -> &'static PrometheusHandle`: the recorder is installed once per process.
+  - `telemetry::track_requests`: a middleware used as a `route_layer`, so `MatchedPath` is set.
+  - `telemetry::init_tracing() -> anyhow::Result<Option<SdkTracerProvider>>`: a JSON-capable fmt layer, plus OTLP export when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
+
+The 31 operations (method, path, handler):
+
+| Method | Path | Handler |
+|---|---|---|
+| GET, HEAD, PUT, DELETE | `/v1/files/{path}` | `files::get_file`, `head_file`, `put_file`, `delete_file_handler` |
+| GET | `/v1/stat` | `browse::stat` |
+| GET | `/v1/list` | `browse::list` |
+| GET, PUT | `/v1/tenant/settings` | `admin::get_settings`, `put_settings` |
+| GET, PUT, DELETE | `/v1/acl` | `admin::read_acl`, `put_acl`, `delete_acl` |
+| GET | `/v1/acl/readable-ids` | `admin::readable_ids` |
+| PUT, DELETE | `/v1/anchors` | `admin::put_anchor_handler`, `delete_anchor_handler` |
+| POST, DELETE | `/v1/links` | `admin::create_link_handler`, `delete_link_handler` |
+| POST | `/v1/move` | `tree_ops::move_handler` |
+| POST | `/v1/delete-folder` | `tree_ops::delete_folder_handler` |
+| POST | `/v1/edit` | `tree_ops::edit_handler` |
+| PATCH | `/v1/metadata` | `tree_ops::metadata_handler` |
+| POST | `/v1/write-batch` | `batch::write_batch_handler` |
+| POST | `/v1/read-batch` | `batch::read_batch_handler` |
+| POST | `/v1/lookup` | `batch::lookup_handler` |
+| POST | `/v1/glob` | `search::glob_handler` |
+| POST | `/v1/grep` | `search::grep_handler` |
+| GET | `/v1/tree` | `search::tree_handler` |
+| GET | `/v1/changes` | `history::changes_handler` |
+| GET | `/v1/versions` | `history::versions_handler` |
+| POST | `/v1/restore` | `history::restore_handler` |
+
+- [ ] **Step 1: Add dependencies**
+
+```bash
+cd crates/agent-fs-proto && cargo add utoipa --optional --features chrono,uuid && cd ../..
+cd crates/agent-fs-server
+cargo add utoipa --features axum_extras,chrono,uuid
+cargo add agent-fs-proto --path ../agent-fs-proto --features openapi
+cargo add metrics metrics-exporter-prometheus
+cargo add opentelemetry opentelemetry-otlp tracing-opentelemetry
+cargo add opentelemetry_sdk --features rt-tokio
+cd ../..
+```
+
+In `crates/agent-fs-proto/Cargo.toml`, add:
+
+```toml
+[features]
+openapi = ["dep:utoipa"]
+```
+
+If `opentelemetry-otlp`'s defaults don't include an HTTP exporter, add its HTTP feature: `cargo add opentelemetry-otlp --features http-proto,reqwest-client`. Feature names vary by release, so check `cargo info opentelemetry-otlp`.
+
+- [ ] **Step 2: Write the failing test**
+
+`tests/openapi.rs`:
+
+```rust
+mod common;
+
+const EXPECTED_PATHS: [&str; 21] = [
+    "/v1/files/{path}", "/v1/stat", "/v1/list", "/v1/tenant/settings", "/v1/acl", "/v1/acl/readable-ids",
+    "/v1/anchors", "/v1/links", "/v1/move", "/v1/delete-folder", "/v1/edit", "/v1/metadata", "/v1/write-batch",
+    "/v1/read-batch", "/v1/lookup", "/v1/glob", "/v1/grep", "/v1/tree", "/v1/changes", "/v1/versions",
+    "/v1/restore",
+];
+
+#[tokio::test]
+async fn openapi_lists_every_operation() {
+    let app = common::TestApp::spawn().await;
+    let document: serde_json::Value = app.client.get(app.url("/v1/openapi.json")).send().await.unwrap().json().await.unwrap();
+    let paths = document["paths"].as_object().unwrap();
+    for path in EXPECTED_PATHS {
+        assert!(paths.contains_key(path), "missing {path}");
+    }
+    let operations: usize = paths.values().map(|ops| ops.as_object().unwrap().len()).sum();
+    assert_eq!(operations, 31);
+}
+
+#[tokio::test]
+async fn metrics_count_requests_by_route() {
+    let app = common::TestApp::spawn().await;
+    app.root().put_text("/m.md", "x").await;
+    let body = app.client.get(app.url("/metrics")).send().await.unwrap().text().await.unwrap();
+    assert!(body.contains("agent_fs_http_requests_total"));
+    assert!(body.contains(r#"route="/v1/files/{*path}""#));
+}
+```
+
+- [ ] **Step 3: Run the tests to verify they fail**
+
+Run: `cargo test -p agent-fs-server --test openapi`
+Expected: failures (`/v1/openapi.json` and `/metrics` return 404).
+
+- [ ] **Step 4: Derive schemas on the proto types**
+
+Annotate every public struct and enum in `path.rs`, `types.rs`, `error.rs` and `api.rs`:
+
+```rust
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+```
+
+`FsPath` is serialized as a string, so it also gets `#[cfg_attr(feature = "openapi", schema(value_type = String))]`.
+
+- [ ] **Step 5: Annotate the handlers**
+
+Every handler in the table gets a `#[utoipa::path]` attribute. These three cover each shape; annotate the rest the same way, using the method, path, request body and response type from the table and from each handler's signature:
+
+```rust
+/// Stream a file's content.
+#[utoipa::path(
+    get, path = "/v1/files/{path}",
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"),
+           ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"),
+           ("at_change" = Option<i64>, Query, description = "Read a snapshot")),
+    responses((status = 200, description = "File content"), (status = 206, description = "Range"),
+              (status = 304), (status = 302), (status = 404, body = agent_fs_proto::error::ApiError)),
+    tag = "files"
+)]
+pub async fn get_file(/* unchanged */) -> AppResult<Response> { /* unchanged */ }
+
+#[utoipa::path(
+    post, path = "/v1/move",
+    request_body = agent_fs_proto::api::MoveRequest,
+    responses((status = 200, body = agent_fs_proto::api::MoveResponse), (status = 409, body = agent_fs_proto::error::ApiError)),
+    tag = "tree"
+)]
+pub async fn move_handler(/* unchanged */) -> AppResult<Json<MoveResponse>> { /* unchanged */ }
+
+#[utoipa::path(
+    get, path = "/v1/changes",
+    params(("path" = String, Query), ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query),
+           ("until" = Option<String>, Query), ("actor" = Option<String>, Query), ("op" = Option<String>, Query),
+           ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
+    responses((status = 200, body = agent_fs_proto::api::ChangesResponse)),
+    tag = "history"
+)]
+pub async fn changes_handler(/* unchanged */) -> AppResult<Json<ChangesResponse>> { /* unchanged */ }
+```
+
+Use the tags `files`, `browse`, `admin`, `tree`, `batch`, `search` and `history`, matching the module names. NDJSON endpoints (`read-batch`, `grep`) declare `content_type = "application/x-ndjson"` on their 200 response.
+
+- [ ] **Step 6: Build the document and the telemetry module**
+
+`src/openapi.rs`:
+
+```rust
+use utoipa::OpenApi;
+
+use crate::api::{admin, batch, browse, files, history, search, tree_ops};
+
+#[derive(OpenApi)]
+#[openapi(
+    info(title = "agent-fs", description = "Multi-tenant file service for agents"),
+    paths(
+        files::get_file, files::head_file, files::put_file, files::delete_file_handler,
+        browse::stat, browse::list,
+        admin::get_settings, admin::put_settings, admin::read_acl, admin::put_acl, admin::delete_acl,
+        admin::readable_ids, admin::put_anchor_handler, admin::delete_anchor_handler,
+        admin::create_link_handler, admin::delete_link_handler,
+        tree_ops::move_handler, tree_ops::delete_folder_handler, tree_ops::edit_handler, tree_ops::metadata_handler,
+        batch::write_batch_handler, batch::read_batch_handler, batch::lookup_handler,
+        search::glob_handler, search::grep_handler, search::tree_handler,
+        history::changes_handler, history::versions_handler, history::restore_handler,
+    )
+)]
+pub struct ApiDoc;
+
+pub async fn openapi_json() -> axum::Json<utoipa::openapi::OpenApi> {
+    axum::Json(ApiDoc::openapi())
+}
+```
+
+`src/telemetry.rs`:
+
+```rust
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use axum::extract::{MatchedPath, Request};
+use axum::middleware::Next;
+use axum::response::Response;
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::trace::SdkTracerProvider;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, fmt};
+
+const REQUESTS_TOTAL: &str = "agent_fs_http_requests_total";
+const REQUEST_DURATION: &str = "agent_fs_http_request_duration_seconds";
+const DURATION_BUCKETS: [f64; 11] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
+const OTLP_ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+const SERVICE_NAME: &str = "agent-fs";
+const UNMATCHED_ROUTE: &str = "unmatched";
+
+static METRICS: OnceLock<PrometheusHandle> = OnceLock::new();
+
+/// Installs the global recorder on first use (once per process, so many test servers can share it).
+pub fn metrics_handle() -> &'static PrometheusHandle {
+    METRICS.get_or_init(|| {
+        PrometheusBuilder::new()
+            .set_buckets_for_metric(Matcher::Full(REQUEST_DURATION.into()), &DURATION_BUCKETS)
+            .expect("valid buckets")
+            .install_recorder()
+            .expect("install metrics recorder")
+    })
+}
+
+/// Must run as a `route_layer`, after routing, so `MatchedPath` is available.
+pub async fn track_requests(request: Request, next: Next) -> Response {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| UNMATCHED_ROUTE.to_owned(), |p| p.as_str().to_owned());
+    let method = request.method().to_string();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let labels = [("method", method), ("route", route), ("status", response.status().as_u16().to_string())];
+    metrics::counter!(REQUESTS_TOTAL, &labels).increment(1);
+    metrics::histogram!(REQUEST_DURATION, &labels).record(started.elapsed().as_secs_f64());
+    response
+}
+
+pub async fn render_metrics() -> String {
+    metrics_handle().render()
+}
+
+/// Console logs always; OTLP traces when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. The caller
+/// shuts the returned provider down on exit to flush spans.
+pub fn init_tracing() -> anyhow::Result<Option<SdkTracerProvider>> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let registry = tracing_subscriber::registry().with(filter).with(fmt::layer());
+    if std::env::var_os(OTLP_ENDPOINT_ENV).is_none() {
+        registry.init();
+        return Ok(None);
+    }
+    let exporter = opentelemetry_otlp::SpanExporter::builder().with_http().build()?;
+    let provider = SdkTracerProvider::builder()
+        .with_batch_exporter(exporter)
+        .with_resource(Resource::builder().with_service_name(SERVICE_NAME).build())
+        .build();
+    registry.with(tracing_opentelemetry::layer().with_tracer(provider.tracer(SERVICE_NAME))).init();
+    Ok(Some(provider))
+}
+```
+
+The OpenTelemetry crates rename builder methods between releases. If these names don't resolve, check `cargo doc -p opentelemetry-otlp` and adjust the 4 lines in `init_tracing`. Its behaviour stays the same.
+
+Add `pub mod openapi;` and `pub mod telemetry;` to `lib.rs`, and add `tracing-subscriber` to the server crate (`cargo add tracing-subscriber --features env-filter`).
+
+In `app.rs`:
+- Call `crate::telemetry::metrics_handle();` once in `build_state`.
+- Change `router` to:
+
+```rust
+pub fn router(state: AppState) -> Router {
+    let api = crate::api::routes(&state.config.limits)
+        .route("/v1/openapi.json", get(crate::openapi::openapi_json))
+        .route_layer(middleware::from_fn(crate::telemetry::track_requests));
+    Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(crate::telemetry::render_metrics))
+        .merge(api)
+        .layer(middleware::from_fn(request_id))
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .with_state(state)
+}
+```
+
+In the CLI `main.rs`, replace the `tracing_subscriber::fmt()…init()` line with:
+
+```rust
+    let tracer_provider = agent_fs_server::telemetry::init_tracing()?;
+```
+
+At the end of `main`, before returning, flush spans:
+
+```rust
+    let result = /* the existing match */;
+    if let Some(provider) = tracer_provider {
+        provider.shutdown()?;
+    }
+    result
+```
+
+- [ ] **Step 7: Run the tests to verify they pass**
+
+Run: `cargo test -p agent-fs-server --test openapi && cargo test`
+Expected: 2 openapi/metrics tests pass, and the whole suite passes.
+
+Manual check:
+1. From the repo root, run `docker compose -f docker-compose.infra.yaml up -d otel-collector` (OTLP HTTP on port 4318).
+2. From `apps/agent-fs`, run `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 cargo run -p agent-fs-cli -- serve --config agent-fs.example.toml`.
+3. Expected: request spans appear in `docker compose -f docker-compose.infra.yaml logs otel-collector`.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add apps/agent-fs
+git commit -m "feat(agent-fs): OpenAPI document, Prometheus metrics, OTLP tracing
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+### Task 9: Query-plan tests under row-level security
+
+**Files:**
+- Modify: `crates/agent-fs-server/src/store/resolver.rs` (add `pub fn chain_sql() -> String`, used by `chain_rows` and `resolve_batch`)
+- Modify: `crates/agent-fs-server/src/store/files.rs` (add `pub const HAS_DESCENDANTS_SQL`, `pub const READ_CONTENT_SQL`, used by `has_descendants` and `read_inline_content`)
+- Modify: `crates/agent-fs-server/tests/common/mod.rs` (add `owner_raw`)
+- Create: `crates/agent-fs-server/tests/query_plans.rs`
+
+**Interfaces:**
+- Produces:
+  - SQL exposed for tests: `resolver::chain_sql()`, `files::HAS_DESCENDANTS_SQL`, `files::READ_CONTENT_SQL`. `listing::LIST_CHILDREN_SQL`, `history::CHANGES_SQL` and `search::SCOPES_SQL` are already `pub`.
+  - `TestApp::owner_raw(sql)`: runs SQL as the owner with no parameters, for `ANALYZE`.
+- Rule: running as the RLS role, none of these queries may plan a `Seq Scan` on a `nodes_p*` or `changes_p*` partition. This is the guard for the index rule (spec "Index-usage rules").
+
+- [ ] **Step 1: Expose the SQL**
+
+Replace the inline SQL in `chain_rows` and `resolve_batch` with `chain_sql()`:
+
+```rust
+pub fn chain_sql() -> String {
+    format!("SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)")
+}
+```
+
+In `files.rs`:
+
+```rust
+pub const HAS_DESCENDANTS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3)";
+pub const READ_CONTENT_SQL: &str = "SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2";
+```
+
+Use them in `has_descendants` and `read_inline_content`. Run `cargo test -p agent-fs-server`; behaviour is unchanged.
+
+Add to `TestApp` in `tests/common/mod.rs`:
+
+```rust
+    /// Owner SQL without parameters (`ANALYZE`, DDL).
+    pub async fn owner_raw(&self, sql: &str) {
+        let pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        pool.close().await;
+    }
+```
+
+- [ ] **Step 2: Write the plan tests**
+
+`tests/query_plans.rs`:
+
+```rust
+mod common;
+
+use agent_fs_proto::path::FsPath;
+use agent_fs_server::store::files::{HAS_DESCENDANTS_SQL, READ_CONTENT_SQL};
+use agent_fs_server::store::history::CHANGES_SQL;
+use agent_fs_server::store::listing::LIST_CHILDREN_SQL;
+use agent_fs_server::store::resolver::chain_sql;
+use agent_fs_server::store::search::SCOPES_SQL;
+use common::TestApp;
+use serde_json::Value;
+use sqlx::postgres::PgArguments;
+use sqlx::query::QueryScalar;
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+const SEEDED_FILES: i64 = 20_000;
+const GUARDED_TABLES: [&str; 2] = ["nodes_p", "changes_p"];
+
+async fn seeded() -> (TestApp, Uuid, Uuid) {
+    let app = TestApp::spawn().await;
+    app.owner_sql(&format!(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
+         SELECT $1, '/kb/f' || (i / 200) || '/doc' || i || '.md', 'file',
+                (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/'), 'x', '\\x00'::bytea, 1, 's', 's'
+         FROM generate_series(1, {SEEDED_FILES}) i"
+    ))
+    .await;
+    app.owner_sql(
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+         SELECT $1, gen_random_uuid(), n.id, 'create', n.path, n.acl_node_id, 's' FROM nodes n WHERE n.tenant_id = $1",
+    )
+    .await;
+    app.owner_raw("ANALYZE nodes; ANALYZE changes; ANALYZE acl_entries;").await;
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let (root, doc): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT (SELECT id FROM nodes WHERE path = '/'), (SELECT id FROM nodes WHERE path = '/kb/f7/doc1500.md')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    (app, root, doc)
+}
+
+fn find_seq_scans(plan: &Value, found: &mut Vec<String>) {
+    match plan {
+        Value::Object(node) => {
+            let relation = node.get("Relation Name").and_then(Value::as_str).unwrap_or("");
+            if node.get("Node Type").and_then(Value::as_str) == Some("Seq Scan")
+                && GUARDED_TABLES.iter().any(|t| relation.starts_with(t))
+            {
+                found.push(relation.to_owned());
+            }
+            node.values().for_each(|v| find_seq_scans(v, found));
+        }
+        Value::Array(items) => items.iter().for_each(|v| find_seq_scans(v, found)),
+        _ => {}
+    }
+}
+
+type Explain<'q> = QueryScalar<'q, Postgres, Value, PgArguments>;
+
+async fn assert_indexed(tx: &mut Transaction<'static, Postgres>, label: &str, sql: &str, bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>) {
+    let explain = format!("EXPLAIN (FORMAT JSON) {sql}");
+    let plan: Value = bind(sqlx::query_scalar(&explain)).fetch_one(&mut **tx).await.unwrap();
+    let mut scans = Vec::new();
+    find_seq_scans(&plan, &mut scans);
+    assert!(scans.is_empty(), "{label} plans a Seq Scan on {scans:?}:\n{plan:#}");
+}
+
+#[tokio::test]
+async fn hot_queries_use_indexes_as_the_rls_role() {
+    let (app, root, doc) = seeded().await;
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let folder = FsPath::parse("/kb/f7").unwrap();
+    let (lo, hi) = folder.descendant_bounds();
+    let chain: Vec<String> = ["/", "/kb", "/kb/f7", "/kb/f7/doc1500.md"].map(String::from).to_vec();
+    let readable = Some(vec![root]);
+
+    assert_indexed(&mut tx, "resolve chain", &chain_sql(), |q| q.bind(tenant).bind(chain.clone())).await;
+    assert_indexed(&mut tx, "read content", READ_CONTENT_SQL, |q| q.bind(tenant).bind(doc)).await;
+    assert_indexed(&mut tx, "has descendants", HAS_DESCENDANTS_SQL, |q| q.bind(tenant).bind(lo.clone()).bind(hi.clone())).await;
+    assert_indexed(&mut tx, "list children", LIST_CHILDREN_SQL, |q| {
+        q.bind(tenant).bind(lo.clone()).bind(hi.clone()).bind(readable.clone()).bind(folder.child_prefix())
+            .bind(202_i64).bind(Option::<String>::None).bind(101_i64)
+    })
+    .await;
+    for recursive in [false, true] {
+        let path = if recursive { "/kb/f7" } else { "/kb/f7/doc1500.md" };
+        assert_indexed(&mut tx, "changes", CHANGES_SQL, |q| {
+            q.bind(tenant).bind(path).bind(recursive).bind(lo.clone()).bind(hi.clone())
+                .bind(Option::<chrono::DateTime<chrono::Utc>>::None).bind(Option::<chrono::DateTime<chrono::Utc>>::None)
+                .bind(Option::<String>::None).bind(Option::<String>::None).bind(Option::<i64>::None)
+                .bind(readable.clone()).bind(101_i64)
+        })
+        .await;
+    }
+    let kb = FsPath::parse("/kb").unwrap();
+    let (kb_lo, kb_hi) = kb.descendant_bounds();
+    assert_indexed(&mut tx, "search scopes", SCOPES_SQL, |q| {
+        q.bind(tenant).bind("/kb").bind("/kb").bind(kb_lo.clone()).bind(kb_hi.clone()).bind(readable.clone()).bind(4_i32).bind(51_i64)
+    })
+    .await;
+}
+```
+
+- [ ] **Step 3: Run the test**
+
+Run: `cargo test -p agent-fs-server --test query_plans -- --nocapture`
+Expected: PASS.
+
+If `changes` with `recursive = true` plans a `Seq Scan`, the four-way `OR` in `CHANGES_SQL` defeated the planner. Rewrite `CHANGES_SQL` as a `UNION` of the `path` branch and the `old_path` branch. Each branch keeps all the other filters and its own `ORDER BY c.id DESC LIMIT $12`. Then apply an outer `ORDER BY id DESC LIMIT $12`, and run Task 4's tests again. Fix any other failing query the same way: make every indexed comparison a parameter or column comparison, per the index rule. Never relax the test.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add apps/agent-fs
+git commit -m "test(agent-fs): EXPLAIN guards for hot queries under row-level security
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 10: Benchmark harness, CI workflow, README
+
+**Files:**
+- Create: `crates/agent-fs-server/tests/bench.rs` (`#[ignore]`)
+- Create: `.github/workflows/agent-fs.yml` (repo root)
+- Create: `apps/agent-fs/README.md`
+
+**Interfaces:**
+- Produces:
+  - `cargo test -p agent-fs-server --test bench -- --ignored --nocapture` prints a p50/p99 table and asserts the spec's targets.
+  - CI runs `fmt --check`, `clippy -D warnings`, `test` and `docker build` on pushes that touch `apps/agent-fs/**`.
+  - The README covers quickstart, auth, configuration, production setup, and concepts.
+
+Spec targets (measured over loopback HTTP, which adds well under 1 ms):
+
+| Operation | Target |
+|---|---|
+| stat, inline read | p99 < 10 ms |
+| list, first page | < 5 ms |
+| literal grep over 110k files | < 500 ms |
+| 1,000-file `write-batch` | < 300 ms |
+
+- [ ] **Step 1: Write the benchmark**
+
+`tests/bench.rs`:
+
+```rust
+mod common;
+
+use std::time::{Duration, Instant};
+
+use agent_fs_proto::api::{GrepOutput, GrepRequest, WriteBatchItem, WriteBatchRequest};
+use common::{Actor, TestApp, p};
+use reqwest::Method;
+
+const SEEDED_FILES: i64 = 110_000;
+const POINT_SAMPLES: usize = 200;
+
+fn percentile(samples: &mut [Duration], pct: f64) -> Duration {
+    samples.sort();
+    samples[((samples.len() as f64 - 1.0) * pct).round() as usize]
+}
+
+async fn time<F, Fut>(runs: usize, mut call: F) -> Vec<Duration>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = reqwest::Response>,
+{
+    let mut samples = Vec::with_capacity(runs);
+    for i in 0..runs {
+        let started = Instant::now();
+        let response = call(i).await;
+        assert!(response.status().is_success(), "{}", response.status());
+        response.bytes().await.unwrap();
+        samples.push(started.elapsed());
+    }
+    samples
+}
+
+fn doc_path(i: usize) -> String {
+    let n = (i * 523) % SEEDED_FILES as usize + 1;
+    format!("/kb/companies/c{}/doc{n}.md", n / 5)
+}
+
+#[tokio::test]
+#[ignore = "benchmark: cargo test -p agent-fs-server --test bench -- --ignored --nocapture"]
+async fn server_side_targets() {
+    let app = TestApp::spawn().await;
+    app.owner_sql(&format!(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
+         SELECT $1, '/kb/companies/c' || (i / 5) || '/doc' || i || '.md', 'file',
+                (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/'),
+                repeat(md5(i::text) || ' ', 40) || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END,
+                decode(md5(i::text), 'hex'), 1320, 's', 's'
+         FROM generate_series(1, {SEEDED_FILES}) i"
+    ))
+    .await;
+    app.owner_raw("ANALYZE nodes;").await;
+
+    let mut stat = time(POINT_SAMPLES, |i| app.root().request(Method::GET, "/v1/stat").query(&[("path", doc_path(i))]).send()).await;
+    let mut read = time(POINT_SAMPLES, |i| app.root().request(Method::GET, &Actor::file_url(&doc_path(i))).send()).await;
+    let mut list = time(50, |_| {
+        app.root().request(Method::GET, "/v1/list").query(&[("path", "/kb/companies"), ("limit", "100")]).send()
+    })
+    .await;
+    let grep = GrepRequest {
+        path: p("/kb"),
+        pattern: "pricing tiers".into(),
+        fixed: true,
+        case_insensitive: false,
+        include_glob: None,
+        output: GrepOutput::Files,
+        context_lines: 0,
+        limit: Some(1_000),
+    };
+    let mut grep_runs = time(5, |_| app.root().request(Method::POST, "/v1/grep").json(&grep).send()).await;
+    let mut batches = time(3, |round| {
+        let items = (0..1_000)
+            .map(|i| WriteBatchItem {
+                path: p(&format!("/bench/r{round}/f{}/doc{i}.md", i % 50)),
+                content: format!("batch doc {i}"),
+                media_type: None,
+                external_key: None,
+                metadata: None,
+                if_version: None,
+            })
+            .collect();
+        app.root().request(Method::POST, "/v1/write-batch").json(&WriteBatchRequest { items }).send()
+    })
+    .await;
+
+    let rows = [
+        ("stat", percentile(&mut stat, 0.5), percentile(&mut stat, 0.99)),
+        ("inline read", percentile(&mut read, 0.5), percentile(&mut read, 0.99)),
+        ("list first page (22k children)", percentile(&mut list, 0.5), percentile(&mut list, 0.99)),
+        ("literal grep over 110k", percentile(&mut grep_runs, 0.5), percentile(&mut grep_runs, 0.99)),
+        ("write-batch 1000", percentile(&mut batches, 0.5), percentile(&mut batches, 0.99)),
+    ];
+    println!("{:<34} {:>10} {:>10}", "operation", "p50", "p99");
+    for (name, p50, p99) in &rows {
+        println!("{name:<34} {:>10.2?} {:>10.2?}", p50, p99);
+    }
+    assert!(rows[0].2 < Duration::from_millis(10), "stat p99");
+    assert!(rows[1].2 < Duration::from_millis(10), "read p99");
+    assert!(rows[2].1 < Duration::from_millis(5), "list p50");
+    assert!(rows[3].1 < Duration::from_millis(500), "grep p50");
+    assert!(rows[4].1 < Duration::from_millis(300), "write-batch p50");
+}
+```
+
+Run: `cargo test -p agent-fs-server --test bench -- --ignored --nocapture`
+Expected: the table prints and every assertion passes. If a target fails, `EXPLAIN` the slow query as the RLS role (Task 9's helper) before changing any code.
+
+- [ ] **Step 2: Add the CI workflow**
+
+`.github/workflows/agent-fs.yml` (repo root):
+
+```yaml
+name: agent-fs
+
+on:
+  push:
+    paths:
+      - "apps/agent-fs/**"
+      - ".github/workflows/agent-fs.yml"
+    branches-ignore:
+      - main
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: apps/agent-fs
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/agent-fs
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test
+
+      - name: Docker image
+        run: docker build -t agent-fs:ci .
+```
+
+`cargo test` needs Docker for testcontainers; GitHub's Ubuntu runners have it.
+
+- [ ] **Step 3: Write the README**
+
+`apps/agent-fs/README.md`:
+
+````markdown
+# agent-fs
+
+A multi-tenant file service for AI agents. Files, folders, and links live in Postgres and
+S3-compatible storage behind one HTTP API that enforces per-path permissions, keeps an audit
+log of every change, and snapshots content where you ask it to.
+
+## Quickstart
+
+```bash
+docker compose up -d                       # postgres, s3mock, migrations, agent-fs (open mode)
+curl -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
+curl localhost:7070/v1/files/docs/cargo.toml
+curl 'localhost:7070/v1/list?path=/docs'
+```
+
+Open mode (`AGENT_FS_AUTH_MODE=none`) is for local use only: requests without identity
+headers run as root in the `default` tenant.
+
+## Authentication
+
+agent-fs stores no users. It trusts JWTs from the issuers you configure:
+
+```toml
+[[auth.issuers]]
+issuer = "https://app.example.com"
+audience = "agent-fs"
+jwks_url = "https://app.example.com/.well-known/jwks.json"   # or public_key_file = "issuer.pub"
+```
+
+Tokens carry `tenant`, `sub`, optional `groups`, `scope` (`fs:read fs:write fs:admin`), and
+optional `paths` (prefixes the token is limited to). Allowed algorithms: EdDSA, ES256, RS256.
+
+For development:
+
+```bash
+agent-fs keys generate --out ./dev-keys
+agent-fs token mint --key ./dev-keys/issuer.key --tenant demo --sub alice --scope "fs:read fs:write"
+```
+
+## Concepts
+
+- **Folders are implicit**: they exist while something is under them.
+- **Anchors** are explicit folder rows that carry an ACL, a snapshot policy, or are link targets.
+- **ACL**: the nearest carrier (anchor or file) decides; entries name a `user`, `group`, or the
+  whole `tenant`. A carrier with no entries is admin-only.
+- **Links** (admin-only) point at a file or folder. Access is checked on the target. Search
+  follows a link only when it was created with `traverse: true`.
+- **History**: every change is in the audit log (`/v1/changes`); content snapshots are kept
+  under anchors with `snapshots: true` and pruned by tenant retention settings.
+
+The full API is served at `/v1/openapi.json`.
+
+## Configuration
+
+`agent-fs serve --config agent-fs.toml`; every key can be overridden with `AGENT_FS_*` env
+vars (`__` separates nested keys, e.g. `AGENT_FS_BLOBS__BUCKET`). See `agent-fs.example.toml`.
+
+## Production setup
+
+1. **Database roles.** Run migrations as an owner role:
+   `agent-fs migrate --database-url postgres://owner@…`. The migration creates the
+   `agent_fs_app` group role. Create the server's login role as a member — it must *not* own
+   the tables, or row-level security does not apply:
+
+   ```sql
+   CREATE ROLE agent_fs_server LOGIN PASSWORD '…' IN ROLE agent_fs_app;
+   ```
+
+2. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
+   (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
+   `agent-fs migrate --database-url … --s3-lifecycle --config agent-fs.toml`.
+
+3. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at a
+   time holds the Postgres advisory lock that elects the runner.
+
+4. **Observability.** Prometheus metrics at `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` to
+   export traces.
+
+## Development
+
+```bash
+cargo test                                                     # needs Docker (testcontainers)
+cargo test -p agent-fs-server --test bench -- --ignored --nocapture   # benchmark
+```
+````
+
+- [ ] **Step 4: Verify and commit**
+
+Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test && docker build -t agent-fs:local .`
+Expected: all green, and the image builds.
+
+```bash
+git add apps/agent-fs .github/workflows/agent-fs.yml
+git commit -m "chore(agent-fs): benchmark harness, CI workflow, README
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 11: Tenant-isolation and concurrency suites
+
+**Files:**
+- Create: `crates/agent-fs-server/tests/isolation.rs`, `crates/agent-fs-server/tests/concurrency.rs`
+- Modify: `crates/agent-fs-server/tests/common/mod.rs`: add `TestApp::as_tenant(&self, tenant: &str) -> Actor`, for root in another tenant. `Actor` gets a `tenant: Option<String>` override, used by `request`.
+
+**Interfaces:**
+- Consumes: every endpoint from Plans 1–3, `assert_carrier_invariant`, the dev JWT minting from Plan 1.
+- Produces: the spec's "Tenant isolation" and "Concurrency" suites. No production code changes are expected. If a test fails, the bug is in the code under test.
+
+- [ ] **Step 1: Add the cross-tenant actor**
+
+In `tests/common/mod.rs`, give `Actor` a field `tenant: Option<String>`. In `request`, send `self.tenant.as_deref().unwrap_or(&self.app.tenant)` as the tenant header. Initialize the field to `None` in `root()` and `user()`, and add:
+
+```rust
+    /// Root in another tenant, for isolation tests.
+    pub fn as_tenant(&self, tenant: &str) -> Actor<'_> {
+        Actor { app: self, principal: None, groups: None, scope: None, tenant: Some(tenant.to_owned()) }
+    }
+```
+
+- [ ] **Step 2: Write the isolation suite**
+
+`tests/isolation.rs`:
+
+```rust
+mod common;
+
+use agent_fs_proto::api::{
+    GlobRequest, GlobResponse, LookupRequest, LookupResponse, PutAnchorRequest, ReadableIdsResponse, RestoreRequest,
+    VersionsResponse,
+};
+use agent_fs_proto::types::{EntryMeta, ListResponse};
+use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
+use agent_fs_server::config::{AuthMode, IssuerConfig};
+use common::{Actor, TestApp, link, p};
+use reqwest::Method;
+
+#[tokio::test]
+async fn another_tenant_reaches_nothing_through_any_endpoint() {
+    let app = TestApp::spawn().await;
+    let anchor = PutAnchorRequest { path: p("/kept"), snapshots: Some(true) };
+    app.root().request(Method::PUT, "/v1/anchors").json(&anchor).send().await.unwrap();
+    let file: EntryMeta = app.root().put_text("/kept/secret.md", "tenant A data").await.json().await.unwrap();
+    link(&app, "/me/kept", "/kept", true).await;
+    let versions: VersionsResponse = app.root().request(Method::GET, "/v1/versions")
+        .query(&[("path", "/kept/secret.md")]).send().await.unwrap().json().await.unwrap();
+    let change_id = versions.versions[0].change_id;
+
+    let other = app.as_tenant(&format!("other-{}", uuid::Uuid::new_v4()));
+    assert_eq!(other.get_file("/kept/secret.md").await.status(), 404);
+    assert_eq!(other.get_file("/me/kept/secret.md").await.status(), 404);
+    assert_eq!(other.request(Method::GET, "/v1/stat").query(&[("path", "/kept/secret.md")]).send().await.unwrap().status(), 404);
+    let listing: ListResponse = other.request(Method::GET, "/v1/list").query(&[("path", "/")]).send().await.unwrap().json().await.unwrap();
+    assert!(listing.entries.is_empty());
+    let globbed: GlobResponse = other.request(Method::POST, "/v1/glob")
+        .json(&GlobRequest { path: p("/"), pattern: "**/*".into(), limit: None }).send().await.unwrap().json().await.unwrap();
+    assert!(globbed.paths.is_empty());
+    let looked_up: LookupResponse = other.request(Method::POST, "/v1/lookup")
+        .json(&LookupRequest { node_ids: Some(vec![file.node_id.unwrap()]), external_keys: None })
+        .send().await.unwrap().json().await.unwrap();
+    assert!(looked_up.entries.is_empty());
+    let history: serde_json::Value = other.request(Method::GET, "/v1/changes")
+        .query(&[("path", "/"), ("recursive", "true")]).send().await.unwrap().json().await.unwrap();
+    assert!(history["changes"].as_array().unwrap().is_empty());
+    let by_node = other.request(Method::GET, "/v1/versions")
+        .query(&[("node_id", file.node_id.unwrap().to_string())]).send().await.unwrap();
+    assert_eq!(by_node.status(), 404);
+    let restore = other.request(Method::POST, "/v1/restore")
+        .json(&RestoreRequest { change_id, path: Some(p("/stolen.md")), if_version: None }).send().await.unwrap();
+    assert_eq!(restore.status(), 404);
+    let snapshot = other.request(Method::GET, &format!("{}?at_change={change_id}", Actor::file_url("/kept/secret.md")))
+        .send().await.unwrap();
+    assert_eq!(snapshot.status(), 404);
+    let ids: ReadableIdsResponse = other.request(Method::GET, "/v1/acl/readable-ids").send().await.unwrap().json().await.unwrap();
+    assert!(ids.all, "root of the other tenant: no filter, but scoped to its own tenant by RLS");
+    assert_eq!(app.root().get_file("/kept/secret.md").await.text().await.unwrap(), "tenant A data");
+}
+
+#[tokio::test]
+async fn jwt_tenant_cannot_be_overridden_by_headers() {
+    let keys = generate_keypair();
+    let key_file = std::env::temp_dir().join(format!("agent-fs-{}.pub", uuid::Uuid::new_v4()));
+    std::fs::write(&key_file, &keys.public_pem).unwrap();
+    let app = TestApp::spawn_with(|config| {
+        config.auth.mode = AuthMode::Jwt;
+        config.auth.issuers = vec![IssuerConfig {
+            issuer: "test".into(),
+            audience: "agent-fs".into(),
+            jwks_url: None,
+            public_key_file: Some(key_file.clone()),
+            hs256_secret_env: None,
+        }];
+    })
+    .await;
+    let token = |tenant: &str| {
+        mint_token(&keys.private_pem, &TokenRequest {
+            issuer: "test".into(),
+            audience: "agent-fs".into(),
+            tenant: tenant.into(),
+            subject: "u".into(),
+            groups: vec![],
+            scope: "fs:read fs:write".into(),
+            paths: None,
+            expires_at: chrono::Utc::now().timestamp() + 300,
+        })
+        .unwrap()
+    };
+    let a = token("tenant-a");
+    let b = token("tenant-b");
+    app.client.put(app.url("/v1/files/x.md")).bearer_auth(&a).body("a").send().await.unwrap();
+    let sneaky = app.client.get(app.url("/v1/files/x.md")).bearer_auth(&b).header("x-agent-fs-tenant", "tenant-a")
+        .send().await.unwrap();
+    assert_eq!(sneaky.status(), 404);
+    let unauthenticated = app.client.get(app.url("/v1/files/x.md")).send().await.unwrap();
+    assert_eq!(unauthenticated.status(), 401);
+}
+```
+
+- [ ] **Step 3: Write the concurrency suite**
+
+`tests/concurrency.rs`:
+
+```rust
+mod common;
+
+use agent_fs_proto::api::{AclEntry, MoveRequest, PrincipalType, SetAclRequest};
+use agent_fs_proto::path::FsPath;
+use common::{Actor, TestApp, assert_carrier_invariant, link, p};
+use futures::future::join_all;
+use reqwest::Method;
+
+async fn paths(app: &TestApp) -> Vec<String> {
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query_scalar("SELECT path FROM nodes").fetch_all(&mut *tx).await.unwrap()
+}
+
+/// Invariant 2: no file has another node beneath it.
+async fn assert_no_file_ancestors(app: &TestApp) {
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let files: Vec<String> = sqlx::query_scalar("SELECT path FROM nodes WHERE kind = 'file'").fetch_all(&mut *tx).await.unwrap();
+    for path in paths(app).await {
+        let ancestors = FsPath::parse(&path).unwrap().ancestors();
+        assert!(!ancestors.iter().any(|a| files.iter().any(|f| f == a.as_str())), "{path} sits under a file");
+    }
+}
+
+#[tokio::test]
+async fn file_and_folder_creation_race_keeps_invariant_two() {
+    let app = TestApp::spawn().await;
+    let writes = (0..20).map(|i| {
+        let path = if i % 2 == 0 { "/race".to_owned() } else { format!("/race/child{i}.md") };
+        let actor = app.root();
+        async move { actor.put_text(&path, "x").await.status().as_u16() }
+    });
+    let statuses = join_all(writes).await;
+    assert!(statuses.iter().all(|s| [200, 201, 409].contains(s)), "{statuses:?}");
+    assert_no_file_ancestors(&app).await;
+}
+
+#[tokio::test]
+async fn concurrent_if_match_writes_have_exactly_one_winner() {
+    let app = TestApp::spawn().await;
+    let etag = app.root().put_text("/c.md", "v0").await.headers()["etag"].to_str().unwrap().to_owned();
+    let writes = (0..10).map(|i| {
+        let etag = etag.clone();
+        let actor = app.root();
+        async move {
+            actor.request(Method::PUT, &Actor::file_url("/c.md")).header("if-match", etag).body(format!("v{i}"))
+                .send().await.unwrap().status().as_u16()
+        }
+    });
+    let statuses = join_all(writes).await;
+    assert_eq!(statuses.iter().filter(|s| **s == 200).count(), 1, "{statuses:?}");
+    assert_eq!(statuses.iter().filter(|s| **s == 412).count(), 9);
+}
+
+#[tokio::test]
+async fn writes_during_a_folder_move_end_up_consistent() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/src/seed.md", "x").await;
+    let mv = async {
+        let body = MoveRequest { from: p("/src"), to: p("/dst"), overwrite: false };
+        app.root().request(Method::POST, "/v1/move").json(&body).send().await.unwrap().status().as_u16()
+    };
+    let writes = join_all((0..10).map(|i| {
+        let actor = app.root();
+        async move { actor.put_text(&format!("/src/w{i}.md"), "x").await.status().as_u16() }
+    }));
+    let (moved, written) = tokio::join!(mv, writes);
+    assert_eq!(moved, 200);
+    assert!(written.iter().all(|s| *s == 201));
+    let all = paths(&app).await;
+    let landed = all.iter().filter(|p| p.starts_with("/src/") || p.starts_with("/dst/")).count();
+    assert_eq!(landed, 11, "every file exists exactly once, before or after the move: {all:?}");
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn writes_through_a_link_while_its_target_moves_follow_the_target() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/conv/c/seed.md", "x").await;
+    link(&app, "/me/c", "/conv/c", true).await;
+    let mv = async {
+        let body = MoveRequest { from: p("/conv/c"), to: p("/archive/c"), overwrite: false };
+        app.root().request(Method::POST, "/v1/move").json(&body).send().await.unwrap().status().as_u16()
+    };
+    let writes = join_all((0..10).map(|i| {
+        let actor = app.root();
+        async move { actor.put_text(&format!("/me/c/x{i}.md"), "x").await.status().as_u16() }
+    }));
+    let (moved, written) = tokio::join!(mv, writes);
+    assert_eq!(moved, 200);
+    assert!(written.iter().all(|s| *s == 201));
+    let all = paths(&app).await;
+    assert!(!all.iter().any(|p| p.starts_with("/conv/c/")), "nothing left at the old target: {all:?}");
+    assert_eq!(all.iter().filter(|p| p.starts_with("/archive/c/x")).count(), 10);
+    assert_carrier_invariant(&app).await;
+}
+
+#[tokio::test]
+async fn acl_changes_during_writes_keep_invariant_six() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/team/seed.md", "x").await;
+    let acl = async {
+        let body = SetAclRequest {
+            path: p("/team"),
+            entries: vec![AclEntry { principal_type: PrincipalType::User, principal_id: "bob".into(), can_read: true, can_write: true }],
+        };
+        app.root().request(Method::PUT, "/v1/acl").json(&body).send().await.unwrap().status().as_u16()
+    };
+    let writes = join_all((0..10).map(|i| {
+        let actor = app.root();
+        async move { actor.put_text(&format!("/team/f{i}.md"), "x").await.status().as_u16() }
+    }));
+    let (set, _) = tokio::join!(acl, writes);
+    assert_eq!(set, 200);
+    assert_carrier_invariant(&app).await;
+    assert_eq!(app.user("alice").get_file("/team/f0.md").await.status(), 404);
+}
+```
+
+- [ ] **Step 4: Run the suites**
+
+Run: `cargo test -p agent-fs-server --test isolation --test concurrency`
+Expected: 2 + 5 tests pass. Run the concurrency suite several times (`for i in 1 2 3 4 5; do cargo test -p agent-fs-server --test concurrency || break; done`); it must never flake.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add apps/agent-fs
+git commit -m "test(agent-fs): tenant isolation and concurrency suites
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+## Plan 3 Done When
+
+- `cargo test` is green: Plans 1–3 suites, query-plan guards, and openapi/metrics tests.
+- The benchmark meets every spec target.
+- `/v1/openapi.json` lists all 31 operations.
+- CI passes on the branch.
+- Every row of the spec's API tables is implemented and tested, and every spec testing suite exists: tenant isolation, ACL matrix, ACL changes, links, concurrency, streaming, blob lifecycle, batch writes, audit and snapshots, history access, query plans.
+
