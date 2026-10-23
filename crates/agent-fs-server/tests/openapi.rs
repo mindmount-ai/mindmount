@@ -259,6 +259,36 @@ async fn metrics_and_openapi_carry_the_request_id() {
     }
 }
 
+/// `/metrics` is unauthenticated, so no request may add a label value of its own choosing:
+/// an arbitrary method (answered 405, and counted) is labelled `other`.
+#[tokio::test]
+async fn metrics_label_unknown_methods_as_other() {
+    let app = common::TestApp::spawn().await;
+    let invented = Method::from_bytes(b"ZZZINVENTED").unwrap();
+    let response = app
+        .client
+        .request(invented, app.url("/v1/stat?path=/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 405);
+
+    let body = app
+        .client
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!body.contains("ZZZINVENTED"), "{body}");
+    assert!(
+        body.contains(r#"method="other",route="/v1/stat",status="405""#),
+        "{body}"
+    );
+}
+
 /// The `request_id` field of every request span opened in this test binary.
 fn recorded_request_ids() -> &'static Mutex<Vec<String>> {
     static IDS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
