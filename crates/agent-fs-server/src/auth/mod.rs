@@ -1,0 +1,121 @@
+pub mod dev;
+pub mod jwt;
+pub mod open;
+
+use std::sync::Arc;
+
+use agent_fs_proto::path::FsPath;
+use axum::http::HeaderMap;
+
+use crate::config::{AuthConfig, AuthMode};
+use crate::error::{AppError, AppResult};
+
+pub const ROOT_PRINCIPAL: &str = "root";
+pub const MAX_TENANT_ID_BYTES: usize = 255;
+const SCOPE_READ: &str = "fs:read";
+const SCOPE_WRITE: &str = "fs:write";
+const SCOPE_ADMIN: &str = "fs:admin";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Scopes {
+    pub read: bool,
+    pub write: bool,
+    pub admin: bool,
+}
+
+impl Scopes {
+    pub fn parse(raw: &str) -> Self {
+        let mut scopes = Self::default();
+        for scope in raw.split_whitespace() {
+            match scope {
+                SCOPE_READ => scopes.read = true,
+                SCOPE_WRITE => scopes.write = true,
+                SCOPE_ADMIN => scopes.admin = true,
+                _ => {}
+            }
+        }
+        scopes
+    }
+
+    pub fn all() -> Self {
+        Self {
+            read: true,
+            write: true,
+            admin: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub tenant: String,
+    pub principal: String,
+    pub groups: Vec<String>,
+    pub scopes: Scopes,
+    /// Allowed path prefixes from the token; `None` means unrestricted.
+    pub paths: Option<Vec<FsPath>>,
+    /// Open mode without identity headers: no ACL, no restrictions.
+    pub root: bool,
+}
+
+impl Caller {
+    pub fn root(tenant: String) -> Self {
+        Self {
+            tenant,
+            principal: ROOT_PRINCIPAL.to_owned(),
+            groups: Vec::new(),
+            scopes: Scopes::all(),
+            paths: None,
+            root: true,
+        }
+    }
+
+    pub fn bypasses_acl(&self) -> bool {
+        self.root || self.scopes.admin
+    }
+
+    pub fn require_read(&self) -> AppResult<()> {
+        if self.scopes.read || self.bypasses_acl() {
+            Ok(())
+        } else {
+            Err(AppError::forbidden("token lacks fs:read"))
+        }
+    }
+
+    pub fn require_write(&self) -> AppResult<()> {
+        if self.scopes.write || self.bypasses_acl() {
+            Ok(())
+        } else {
+            Err(AppError::forbidden("token lacks fs:write"))
+        }
+    }
+
+    pub fn require_admin(&self) -> AppResult<()> {
+        if self.bypasses_acl() {
+            Ok(())
+        } else {
+            Err(AppError::forbidden("token lacks fs:admin"))
+        }
+    }
+}
+
+pub trait Authenticate: Send + Sync {
+    fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller>;
+    fn mode(&self) -> AuthMode;
+}
+
+pub(crate) fn is_valid_tenant_id(tenant: &str) -> bool {
+    !tenant.is_empty() && tenant.len() <= MAX_TENANT_ID_BYTES
+}
+
+pub async fn build_authenticator(config: &AuthConfig) -> anyhow::Result<Arc<dyn Authenticate>> {
+    match config.mode {
+        AuthMode::None => {
+            tracing::warn!(
+                "AUTH MODE IS NONE: the API is fully open; every request without identity headers runs as root"
+            );
+            Ok(Arc::new(open::OpenAuthenticator))
+        }
+        AuthMode::Jwt => Ok(Arc::new(jwt::JwtAuthenticator::from_config(config).await?)),
+    }
+}
