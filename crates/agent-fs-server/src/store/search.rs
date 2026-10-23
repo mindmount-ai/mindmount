@@ -139,7 +139,7 @@ fn is_statement_timeout(error: &sqlx::Error) -> bool {
 }
 
 /// A statement timeout already turned into an `AppError` (a 503) by a shared helper.
-fn ran_out_of_time(error: &AppError, deadline: Instant) -> bool {
+pub fn ran_out_of_time(error: &AppError, deadline: Instant) -> bool {
     error.code == ErrorCode::Unavailable && Instant::now() >= deadline
 }
 

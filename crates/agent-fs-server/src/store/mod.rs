@@ -15,3 +15,4 @@ pub mod node;
 pub mod resolver;
 pub mod search;
 pub mod subtree;
+pub mod tree;

@@ -99,6 +99,10 @@ pub struct Limits {
     pub grep_max_scan_bytes: u64,
     pub grep_max_context: u32,
     pub regex_size_limit: usize,
+    pub tree_default_depth: u32,
+    pub tree_max_depth: u32,
+    pub tree_per_dir: usize,
+    pub tree_max_entries: usize,
 }
 
 const KIB: usize = 1024;
@@ -136,6 +140,10 @@ impl Default for Limits {
             grep_max_scan_bytes: 200_000_000,
             grep_max_context: 10,
             regex_size_limit: 10 * MIB,
+            tree_default_depth: 3,
+            tree_max_depth: 10,
+            tree_per_dir: 20,
+            tree_max_entries: 500,
         }
     }
 }
@@ -168,6 +176,8 @@ impl Limits {
             ("grep_max", self.grep_max as u64),
             ("regex_size_limit", self.regex_size_limit as u64),
             ("grep_max_scan_bytes", self.grep_max_scan_bytes),
+            ("tree_max_depth", u64::from(self.tree_max_depth)),
+            ("tree_max_entries", self.tree_max_entries as u64),
         ];
         match must_be_positive.iter().find(|(_, value)| *value == 0) {
             Some((name, _)) => Err(format!("limits.{name} must be at least 1")),
@@ -276,6 +286,8 @@ mod tests {
             "grep_max",
             "regex_size_limit",
             "grep_max_scan_bytes",
+            "tree_max_depth",
+            "tree_max_entries",
         ];
         for limit in positive {
             Jail::expect_with(|jail| {

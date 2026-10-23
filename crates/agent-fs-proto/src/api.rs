@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::error::ErrorCode;
 use crate::path::FsPath;
-use crate::types::EntryMeta;
+use crate::types::{EntryMeta, NodeKind};
 
 /// Stored per-tenant overrides; `None` means "use the server default". A `PUT` replaces
 /// every setting, so an unknown (misspelled) field is rejected rather than silently
@@ -236,6 +236,28 @@ pub enum GrepOutput {
     #[default]
     Lines,
     Count,
+}
+
+/// One entry of a `tree` walk, at the path it was reached by (virtual through a link).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub path: FsPath,
+    pub kind: NodeKind,
+    pub implicit: bool,
+    /// 1 for the children of the walked folder.
+    pub depth: u32,
+    pub link_target: Option<FsPath>,
+    pub size_bytes: Option<i64>,
+}
+
+/// A breadth-first walk, each folder's children in name order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeResponse {
+    pub entries: Vec<TreeEntry>,
+    /// The folders whose listing was cut at `per_dir` children.
+    pub more: Vec<FsPath>,
+    pub complete: bool,
+    pub truncated_reason: Option<TruncatedReason>,
 }
 
 /// Searches the inline files under `path`. Results come in search-scope order (the root

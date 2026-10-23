@@ -1,54 +1,12 @@
 mod common;
 
 use agent_fs_proto::api::{
-    AclEntry, CreateLinkRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
-    PrincipalType, SetAclRequest, TruncatedReason,
+    CreateLinkRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
+    TruncatedReason,
 };
 use agent_fs_proto::path::FsPath;
-use common::{Actor, JwtIssuer, TestApp};
+use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, link, p, restrict};
 use reqwest::Method;
-
-const ADMIN_SCOPES: &str = "fs:read fs:write fs:admin";
-
-pub fn p(raw: &str) -> FsPath {
-    FsPath::parse(raw).unwrap()
-}
-
-pub async fn link(app: &TestApp, path: &str, target: &str, traverse: bool) {
-    let body = CreateLinkRequest {
-        path: p(path),
-        target: p(target),
-        traverse,
-    };
-    let response = app
-        .root()
-        .request(Method::POST, "/v1/links")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 201);
-}
-
-pub async fn restrict(app: &TestApp, path: &str, user: &str) {
-    let body = SetAclRequest {
-        path: p(path),
-        entries: vec![AclEntry {
-            principal_type: PrincipalType::User,
-            principal_id: user.into(),
-            can_read: true,
-            can_write: true,
-        }],
-    };
-    let response = app
-        .root()
-        .request(Method::PUT, "/v1/acl")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
-}
 
 async fn glob_status(actor: Actor<'_>, path: &str, pattern: &str) -> u16 {
     let body = GlobRequest {

@@ -117,6 +117,7 @@ pub async fn app_pool() -> PgPool {
     PgPool::connect(&env().app_db_url).await.expect("app pool")
 }
 
+use agent_fs_proto::api::{AclEntry, CreateLinkRequest, PrincipalType, SetAclRequest};
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::app::{AppState, build_state, serve_on};
 use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
@@ -510,4 +511,58 @@ pub async fn add_anchor(app: &TestApp, path: &str) {
          SELECT $1, '{path}', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'"
     ))
     .await;
+}
+
+pub const ADMIN_SCOPES: &str = "fs:read fs:write fs:admin";
+
+impl TestApp {
+    /// A request authenticated with `token` (JWT mode, see `spawn_jwt`).
+    pub fn bearer(&self, token: &str, method: Method, url_path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, self.url(url_path))
+            .bearer_auth(token)
+    }
+}
+
+pub fn p(raw: &str) -> FsPath {
+    FsPath::parse(raw).unwrap()
+}
+
+/// Creates a link through `POST /v1/links` as root, which also materializes the target's
+/// anchor.
+pub async fn link(app: &TestApp, path: &str, target: &str, traverse: bool) {
+    let body = CreateLinkRequest {
+        path: p(path),
+        target: p(target),
+        traverse,
+    };
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/links")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+}
+
+/// Makes `path` readable and writable by `user` only.
+pub async fn restrict(app: &TestApp, path: &str, user: &str) {
+    let body = SetAclRequest {
+        path: p(path),
+        entries: vec![AclEntry {
+            principal_type: PrincipalType::User,
+            principal_id: user.into(),
+            can_read: true,
+            can_write: true,
+        }],
+    };
+    let response = app
+        .root()
+        .request(Method::PUT, "/v1/acl")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
 }

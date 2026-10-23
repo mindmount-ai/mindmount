@@ -11,13 +11,10 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{
-    Need, PermCache, Target, carrier_perm, check_requested_path, classify_target,
-    folder_visibility, link_target_visible,
+    Need, PermCache, Target, carrier_perm, check_requested_path, classify_target, folder_visibility,
 };
-use crate::store::acl::stored_path;
 use crate::store::links::link_target_perm;
-use crate::store::listing::list_children;
-use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use crate::store::listing::{ChildNode, list_children, visible_children};
 use crate::store::resolver::{FollowFinal, resolve};
 
 const DEFAULT_LIST_LIMIT: usize = 100;
@@ -120,78 +117,33 @@ pub async fn list(
     let has_more = children.len() > limit;
     children.truncate(limit);
 
-    let child_prefix = resolved.physical.child_prefix();
-    let child_paths: Vec<String> = children
-        .iter()
-        .map(|child| format!("{child_prefix}{}", child.name))
-        .collect();
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
-    )))
-    .bind(tenant)
-    .bind(&child_paths)
-    .fetch_all(&mut *tx)
-    .await?;
-    // The rows all sit directly under the listed folder, so their names are unique. A child
-    // listed as implicit can still have a row: an anchor the caller cannot read.
-    let rows: HashMap<String, NodeRow> = rows
-        .into_iter()
-        .map(|row| (row.path.rsplit('/').next().unwrap_or("").to_owned(), row))
-        .collect();
-
-    let target_ids: Vec<Uuid> = rows.values().filter_map(|row| row.target_id).collect();
-    let targets: HashMap<Uuid, (Uuid, String)> = sqlx::query_as::<_, (Uuid, Uuid, String)>(
-        "SELECT id, acl_node_id, kind FROM nodes WHERE tenant_id = $1 AND id = ANY($2)",
+    let visible = visible_children(
+        &mut tx,
+        tenant,
+        &caller,
+        &resolved.physical,
+        &children,
+        readable.as_deref(),
     )
-    .bind(tenant)
-    .bind(&target_ids)
-    .fetch_all(&mut *tx)
-    .await?
-    .into_iter()
-    .map(|(id, carrier, kind)| (id, (carrier, kind)))
-    .collect();
-
+    .await?;
     let mut writable_by_carrier: HashMap<Uuid, bool> = HashMap::new();
-    let mut entries = Vec::with_capacity(children.len());
-    for child in &children {
+    let mut entries = Vec::with_capacity(visible.len());
+    for child in &visible {
         let shown = path.join(&child.name).map_err(AppError::invalid_path)?;
-        let row = rows.get(&child.name);
-        if child.explicit_kind.is_none() {
-            let is_unreadable_anchor = row.is_some();
-            entries.push(EntryMeta::implicit_dir(
-                shown,
-                folder_writable && !is_unreadable_anchor,
-            ));
-            continue;
-        }
-        let Some(row) = row else {
-            continue;
-        };
-        // A link is listed only when the caller may see its target: its `link_target` would
-        // otherwise reveal a path they may not see.
-        let effective_carrier = match row.target_id {
-            Some(target) => {
-                let (Some(target_path), Some((carrier, kind))) =
-                    (row.target_path.as_deref(), targets.get(&target))
-                else {
-                    continue;
-                };
-                let visible = link_target_visible(
-                    &mut tx,
-                    tenant,
-                    &caller,
-                    &stored_path(target_path)?,
-                    *carrier,
-                    kind,
-                    readable.as_deref(),
-                )
-                .await?;
-                if !visible {
-                    continue;
-                }
-                *carrier
+        let (row, effective_carrier) = match &child.node {
+            ChildNode::Implicit { unreadable_anchor } => {
+                entries.push(EntryMeta::implicit_dir(
+                    shown,
+                    folder_writable && !unreadable_anchor,
+                ));
+                continue;
             }
-            None => row.acl_node_id,
+            ChildNode::Node(row) => (row, row.acl_node_id),
+            ChildNode::Link {
+                row,
+                target_carrier,
+                ..
+            } => (row, *target_carrier),
         };
         let can_write = match writable_by_carrier.get(&effective_carrier) {
             Some(&writable) => writable,

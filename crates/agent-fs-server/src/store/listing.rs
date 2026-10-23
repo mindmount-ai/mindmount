@@ -1,10 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::access::link_target_visible;
+use super::acl::stored_path;
 use super::files::has_descendants;
+use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use crate::auth::Caller;
 use crate::error::AppResult;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -166,6 +170,116 @@ async fn existing_folders(
         .bind(readable)
         .fetch_all(&mut *conn)
         .await?)
+}
+
+/// A listed child as the caller may see it.
+pub enum ChildNode {
+    /// A folder shown without its own node: only content below it is readable.
+    /// `unreadable_anchor` is set when a node exists there that the caller cannot read.
+    Implicit { unreadable_anchor: bool },
+    /// A file or folder node the caller can read.
+    Node(NodeRow),
+    /// A link whose target the caller may see (`link_target_visible`).
+    Link {
+        row: NodeRow,
+        target_path: FsPath,
+        target_carrier: Uuid,
+        target_kind: String,
+    },
+}
+
+pub struct VisibleChild {
+    pub name: String,
+    pub node: ChildNode,
+}
+
+/// The nodes behind `children` of the physical `folder`, in the same order. A link whose
+/// `link_target` would name a path the caller may not see is left out. `list` and `tree`
+/// both show a folder's children through this.
+pub async fn visible_children(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    folder: &FsPath,
+    children: &[ListedChild],
+    readable: Option<&[Uuid]>,
+) -> AppResult<Vec<VisibleChild>> {
+    let child_prefix = folder.child_prefix();
+    let child_paths: Vec<String> = children
+        .iter()
+        .map(|child| format!("{child_prefix}{}", child.name))
+        .collect();
+    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
+    )))
+    .bind(tenant)
+    .bind(&child_paths)
+    .fetch_all(&mut *conn)
+    .await?;
+    // The rows all sit directly under the folder, so their names are unique. A child listed
+    // as implicit can still have a row: an anchor the caller cannot read.
+    let mut rows: HashMap<String, NodeRow> = rows
+        .into_iter()
+        .map(|row| (row.path.rsplit('/').next().unwrap_or("").to_owned(), row))
+        .collect();
+
+    let target_ids: Vec<Uuid> = rows.values().filter_map(|row| row.target_id).collect();
+    let targets: HashMap<Uuid, (Uuid, String)> = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+        "SELECT id, acl_node_id, kind FROM nodes WHERE tenant_id = $1 AND id = ANY($2)",
+    )
+    .bind(tenant)
+    .bind(&target_ids)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|(id, carrier, kind)| (id, (carrier, kind)))
+    .collect();
+
+    let mut visible = Vec::with_capacity(children.len());
+    for child in children {
+        let row = rows.remove(&child.name);
+        let node = match (child.explicit_kind.is_some(), row) {
+            (false, row) => ChildNode::Implicit {
+                unreadable_anchor: row.is_some(),
+            },
+            (true, None) => continue,
+            (true, Some(row)) => match row.target_id {
+                None => ChildNode::Node(row),
+                Some(target) => {
+                    let (Some(target_path), Some((carrier, kind))) =
+                        (row.target_path.as_deref(), targets.get(&target))
+                    else {
+                        continue;
+                    };
+                    let target_path = stored_path(target_path)?;
+                    let shown = link_target_visible(
+                        conn,
+                        tenant,
+                        caller,
+                        &target_path,
+                        *carrier,
+                        kind,
+                        readable,
+                    )
+                    .await?;
+                    if !shown {
+                        continue;
+                    }
+                    ChildNode::Link {
+                        row,
+                        target_path,
+                        target_carrier: *carrier,
+                        target_kind: kind.clone(),
+                    }
+                }
+            },
+        };
+        visible.push(VisibleChild {
+            name: child.name.clone(),
+            node,
+        });
+    }
+    Ok(visible)
 }
 
 /// Whether any node below `folder` has a carrier in `readable` (`None`: no ACL filter). An
