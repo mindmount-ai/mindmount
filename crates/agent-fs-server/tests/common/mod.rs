@@ -473,3 +473,32 @@ pub async fn count(app: &TestApp, sql: &'static str) -> i64 {
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap()
 }
+
+/// Invariant 6: every node's `acl_node_id` is itself (a carrier) or its deepest carrier
+/// ancestor.
+pub async fn assert_carrier_invariant(app: &TestApp) {
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as("SELECT id, path, acl_node_id FROM nodes")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    let carriers: std::collections::HashMap<&str, Uuid> = rows
+        .iter()
+        .filter(|(id, _, carrier)| id == carrier)
+        .map(|(id, path, _)| (path.as_str(), *id))
+        .collect();
+    for (id, path, carrier) in &rows {
+        if id == carrier {
+            continue;
+        }
+        let expected = FsPath::parse(path)
+            .unwrap()
+            .ancestors()
+            .iter()
+            .rev()
+            .find_map(|ancestor| carriers.get(ancestor.as_str()).copied())
+            .expect("the root is always a carrier");
+        assert_eq!(*carrier, expected, "{path} points at the wrong carrier");
+    }
+}

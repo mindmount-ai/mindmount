@@ -1,0 +1,387 @@
+use std::collections::HashSet;
+
+use agent_fs_proto::api::{AclEntry, AclResponse, PrincipalType};
+use agent_fs_proto::path::FsPath;
+use serde_json::json;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::access::check_route;
+use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
+use super::files::{MAX_RESOLVE_ATTEMPTS, fetch_node, resolve_and_lock, wait_before_attempt};
+use super::node::NodeRow;
+use super::resolver::{FollowFinal, Resolved, resolve};
+use crate::app::AppState;
+use crate::auth::Caller;
+use crate::error::{AppError, AppResult};
+
+const TENANT_PRINCIPAL_ID: &str = "*";
+/// Principal ids are part of the entries' primary key, whose btree rows have a size limit.
+const MAX_PRINCIPAL_ID_BYTES: usize = 512;
+
+pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
+    let mut principals = HashSet::new();
+    for entry in entries {
+        if entry.principal_id.is_empty() {
+            return Err(AppError::invalid_request("principal_id must not be empty"));
+        }
+        if entry.principal_id.len() > MAX_PRINCIPAL_ID_BYTES {
+            return Err(AppError::invalid_request(format!(
+                "principal_id must be at most {MAX_PRINCIPAL_ID_BYTES} bytes"
+            )));
+        }
+        if entry.can_write && !entry.can_read {
+            return Err(AppError::invalid_request("can_write requires can_read"));
+        }
+        if entry.principal_type == PrincipalType::Tenant
+            && entry.principal_id != TENANT_PRINCIPAL_ID
+        {
+            return Err(AppError::invalid_request(
+                "tenant entries must use principal_id \"*\"",
+            ));
+        }
+        if !principals.insert((entry.principal_type, entry.principal_id.as_str())) {
+            return Err(AppError::invalid_request(format!(
+                "duplicate entry for {} {:?}",
+                entry.principal_type.as_str(),
+                entry.principal_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn stored_path(raw: &str) -> AppResult<FsPath> {
+    FsPath::parse(raw).map_err(|_| AppError::internal("invalid stored path"))
+}
+
+/// Turns `resolved.physical` into a carrier (creating a dir anchor when no node exists there)
+/// and repoints the descendants that inherited from the previous carrier. Nested carriers'
+/// subtrees point at the nested carrier, so the `acl_node_id = previous` condition leaves
+/// them, and their overrides, untouched.
+pub async fn make_carrier_locked(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    resolved: &Resolved,
+    actor: &str,
+) -> AppResult<Uuid> {
+    let (carrier, previous) = match &resolved.node {
+        Some(node) if node.is_carrier() => return Ok(node.id),
+        Some(node) => {
+            sqlx::query("UPDATE nodes SET acl_node_id = id WHERE tenant_id = $1 AND id = $2")
+                .bind(tenant)
+                .bind(node.id)
+                .execute(&mut *conn)
+                .await?;
+            (node.id, node.acl_node_id)
+        }
+        None => {
+            let anchor: Uuid = sqlx::query_scalar(
+                "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
+                 VALUES ($1, $2, $3, 'dir', $2, $4, $4) RETURNING id",
+            )
+            .bind(tenant)
+            .bind(Uuid::new_v4())
+            .bind(resolved.physical.as_str())
+            .bind(actor)
+            .fetch_one(&mut *conn)
+            .await?;
+            (anchor, resolved.carrier_id)
+        }
+    };
+    repoint_descendants(conn, tenant, &resolved.physical, previous, carrier).await?;
+    Ok(carrier)
+}
+
+/// Points the nodes under `root` that reference carrier `from` at carrier `to`.
+async fn repoint_descendants(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    root: &FsPath,
+    from: Uuid,
+    to: Uuid,
+) -> AppResult<()> {
+    let (lower, upper) = root.descendant_bounds();
+    sqlx::query(
+        "UPDATE nodes SET acl_node_id = $4
+         WHERE tenant_id = $1 AND path > $2 AND path < $3 AND acl_node_id = $5",
+    )
+    .bind(tenant)
+    .bind(lower)
+    .bind(upper)
+    .bind(to)
+    .bind(from)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The reverse of `make_carrier_locked`: `node` and the descendants that inherited from it
+/// fall back to `parent_carrier`, and its entries are deleted. The node itself stays.
+pub async fn unmake_carrier_locked(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    node: &NodeRow,
+    parent_carrier: Uuid,
+) -> AppResult<()> {
+    repoint_descendants(
+        conn,
+        tenant,
+        &stored_path(&node.path)?,
+        node.id,
+        parent_carrier,
+    )
+    .await?;
+    sqlx::query("UPDATE nodes SET acl_node_id = $3 WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(node.id)
+        .bind(parent_carrier)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("DELETE FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2")
+        .bind(tenant)
+        .bind(node.id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The carrier `physical` would inherit from if it were not a carrier itself.
+pub async fn parent_carrier(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    physical: &FsPath,
+    max_hops: u8,
+) -> AppResult<Uuid> {
+    let parent = physical
+        .parent()
+        .ok_or_else(|| AppError::invalid_request("the root has no parent"))?;
+    Ok(resolve(conn, tenant, &parent, FollowFinal::Yes, max_hops)
+        .await?
+        .carrier_id)
+}
+
+async fn replace_entries(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    carrier: Uuid,
+    entries: &[AclEntry],
+    actor: &str,
+) -> AppResult<()> {
+    sqlx::query("DELETE FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2")
+        .bind(tenant)
+        .bind(carrier)
+        .execute(&mut *conn)
+        .await?;
+    for entry in entries {
+        sqlx::query(
+            "INSERT INTO acl_entries (tenant_id, acl_node_id, principal_type, principal_id,
+                                      can_read, can_write, granted_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(tenant)
+        .bind(carrier)
+        .bind(entry.principal_type.as_str())
+        .bind(&entry.principal_id)
+        .bind(entry.can_read)
+        .bind(entry.can_write)
+        .bind(actor)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn load_entries(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    carrier: Uuid,
+) -> AppResult<Vec<AclEntry>> {
+    let rows: Vec<(String, String, bool, bool)> = sqlx::query_as(
+        "SELECT principal_type, principal_id, can_read, can_write FROM acl_entries
+         WHERE tenant_id = $1 AND acl_node_id = $2 ORDER BY principal_type, principal_id",
+    )
+    .bind(tenant)
+    .bind(carrier)
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.into_iter()
+        .map(|(principal_type, principal_id, can_read, can_write)| {
+            Ok(AclEntry {
+                principal_type: PrincipalType::from_stored(&principal_type)
+                    .ok_or_else(|| AppError::internal("invalid stored principal type"))?,
+                principal_id,
+                can_read,
+                can_write,
+            })
+        })
+        .collect()
+}
+
+/// The audit row records the new entries next to the caller's own context.
+fn acl_audit_context(request: &RequestContext, entries: &[AclEntry]) -> RequestContext {
+    RequestContext {
+        context: Some(json!({ "acl_entries": entries, "caller_context": request.context })),
+        ..request.clone()
+    }
+}
+
+/// Replaces the explicit entries at `path`, making it a carrier first if it is not one.
+/// The caller must hold `fs:admin` and have passed `check_requested_path`.
+pub async fn set_acl(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    path: &FsPath,
+    entries: &[AclEntry],
+) -> AppResult<AclResponse> {
+    validate_entries(entries)?;
+    let max_hops = state.config.limits.max_link_hops;
+    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+        wait_before_attempt(attempt).await;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(resolved) =
+            resolve_and_lock(&mut tx, tenant, path, FollowFinal::Yes, max_hops).await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        check_route(&mut tx, tenant, caller, &resolved).await?;
+        let carrier = make_carrier_locked(&mut tx, tenant, &resolved, &request.actor).await?;
+        replace_entries(&mut tx, tenant, carrier, entries, &request.actor).await?;
+        record_change(
+            &mut tx,
+            tenant,
+            &acl_audit_context(request, entries),
+            &ChangeRecord {
+                node_id: carrier,
+                op: ChangeOp::Acl,
+                path: &resolved.physical,
+                old_path: None,
+                acl_node_id: carrier,
+                old_acl_node_id: None,
+                content_sha256: None,
+                size_bytes: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(AclResponse {
+            path: path.clone(),
+            carrier_path: resolved.physical,
+            carrier_id: carrier,
+            explicit: true,
+            entries: entries.to_vec(),
+        });
+    }
+    Err(AppError::unavailable(
+        "the path kept changing during the ACL change; retry",
+    ))
+}
+
+/// Stops `path` being a carrier: its nodes inherit from the parent carrier again, and an
+/// anchor that exists only to carry the ACL is removed. The caller must hold `fs:admin` and
+/// have passed `check_requested_path`.
+pub async fn remove_acl(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    path: &FsPath,
+) -> AppResult<()> {
+    let max_hops = state.config.limits.max_link_hops;
+    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+        wait_before_attempt(attempt).await;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(resolved) =
+            resolve_and_lock(&mut tx, tenant, path, FollowFinal::Yes, max_hops).await?
+        else {
+            tx.rollback().await?;
+            continue;
+        };
+        check_route(&mut tx, tenant, caller, &resolved).await?;
+        if resolved.physical.is_root() {
+            return Err(AppError::invalid_request("the root is always a carrier"));
+        }
+        let node = resolved
+            .node
+            .clone()
+            .filter(NodeRow::is_carrier)
+            .ok_or_else(|| AppError::invalid_request("path is not an ACL carrier"))?;
+        let parent = parent_carrier(&mut tx, tenant, &resolved.physical, max_hops).await?;
+        unmake_carrier_locked(&mut tx, tenant, &node, parent).await?;
+        remove_anchor_if_unused(&mut tx, tenant, &node).await?;
+        record_change(
+            &mut tx,
+            tenant,
+            &acl_audit_context(request, &[]),
+            &ChangeRecord {
+                node_id: node.id,
+                op: ChangeOp::Acl,
+                path: &resolved.physical,
+                old_path: None,
+                acl_node_id: parent,
+                old_acl_node_id: Some(node.id),
+                content_sha256: None,
+                size_bytes: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
+    Err(AppError::unavailable(
+        "the path kept changing during the ACL change; retry",
+    ))
+}
+
+/// An anchor exists only to carry an ACL, a snapshot policy, or be a link target.
+async fn remove_anchor_if_unused(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    node: &NodeRow,
+) -> AppResult<()> {
+    if node.kind != "dir" || node.snapshots.is_some() {
+        return Ok(());
+    }
+    sqlx::query(
+        "DELETE FROM nodes WHERE tenant_id = $1 AND id = $2
+           AND NOT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND target_id = $2)",
+    )
+    .bind(tenant)
+    .bind(node.id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The entries that decide access to `path`: its own when it is a carrier, otherwise its
+/// nearest carrier's. The caller must hold `fs:admin` and have passed `check_requested_path`.
+pub async fn get_acl(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    path: &FsPath,
+) -> AppResult<AclResponse> {
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let resolved = resolve(
+        &mut tx,
+        tenant,
+        path,
+        FollowFinal::Yes,
+        state.config.limits.max_link_hops,
+    )
+    .await?;
+    check_route(&mut tx, tenant, caller, &resolved).await?;
+    let carrier = fetch_node(&mut tx, tenant, resolved.carrier_id).await?;
+    let entries = load_entries(&mut tx, tenant, carrier.id).await?;
+    tx.commit().await?;
+    Ok(AclResponse {
+        path: path.clone(),
+        carrier_path: stored_path(&carrier.path)?,
+        carrier_id: carrier.id,
+        explicit: resolved.node.is_some_and(|node| node.id == carrier.id),
+        entries,
+    })
+}

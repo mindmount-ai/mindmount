@@ -7,6 +7,7 @@ use axum::extract::{Query, State};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::headers::parse_query_path;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -32,17 +33,13 @@ pub struct ListQuery {
     pub limit: Option<usize>,
 }
 
-fn parse(raw: &str) -> AppResult<FsPath> {
-    FsPath::parse(raw).map_err(AppError::invalid_path)
-}
-
 pub async fn stat(
     State(state): State<AppState>,
     caller: Caller,
     Query(query): Query<StatQuery>,
 ) -> AppResult<Json<EntryMeta>> {
     caller.require_read()?;
-    let path = parse(&query.path)?;
+    let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
     let tenant = state.tenant_id(&caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
@@ -76,7 +73,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<ListResponse>> {
     caller.require_read()?;
-    let path = parse(&query.path)?;
+    let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
     if let Some(cursor) = &query.cursor {
         path.join(cursor)

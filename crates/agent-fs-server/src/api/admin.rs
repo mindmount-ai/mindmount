@@ -1,10 +1,14 @@
-use agent_fs_proto::api::TenantSettings;
+use agent_fs_proto::api::{AclResponse, ReadableIdsResponse, SetAclRequest, TenantSettings};
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
 
+use super::headers::{PathQuery, parse_query_path, request_context};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
+use crate::store::access::{check_requested_path, readable_carrier_ids};
+use crate::store::acl::{get_acl, remove_acl, set_acl};
 use crate::tenancy::load_stored_settings;
 
 const MIN_KEEP_LAST: u32 = 1;
@@ -52,4 +56,66 @@ pub async fn put_settings(
         .await?;
     state.tenants.invalidate_settings(tenant);
     Ok(Json(settings))
+}
+
+pub async fn put_acl(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Json(body): Json<SetAclRequest>,
+) -> AppResult<Json<AclResponse>> {
+    caller.require_admin()?;
+    check_requested_path(&caller, &body.path)?;
+    let tenant = state.tenant_id(&caller).await?;
+    let request = request_context(&state, &caller, &headers)?;
+    Ok(Json(
+        set_acl(&state, tenant, &caller, &request, &body.path, &body.entries).await?,
+    ))
+}
+
+pub async fn delete_acl(
+    State(state): State<AppState>,
+    caller: Caller,
+    headers: HeaderMap,
+    Query(query): Query<PathQuery>,
+) -> AppResult<StatusCode> {
+    caller.require_admin()?;
+    let path = parse_query_path(&query.path)?;
+    check_requested_path(&caller, &path)?;
+    let tenant = state.tenant_id(&caller).await?;
+    let request = request_context(&state, &caller, &headers)?;
+    remove_acl(&state, tenant, &caller, &request, &path).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn read_acl(
+    State(state): State<AppState>,
+    caller: Caller,
+    Query(query): Query<PathQuery>,
+) -> AppResult<Json<AclResponse>> {
+    caller.require_admin()?;
+    let path = parse_query_path(&query.path)?;
+    check_requested_path(&caller, &path)?;
+    let tenant = state.tenant_id(&caller).await?;
+    Ok(Json(get_acl(&state, tenant, &caller, &path).await?))
+}
+
+/// The carriers the caller can read. It describes the ACL only, so it addresses no path and
+/// the token's `paths` do not narrow it.
+pub async fn readable_ids(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> AppResult<Json<ReadableIdsResponse>> {
+    caller.require_read()?;
+    let tenant = state.tenant_id(&caller).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
+    tx.commit().await?;
+    Ok(Json(match readable {
+        None => ReadableIdsResponse {
+            all: true,
+            ids: Vec::new(),
+        },
+        Some(ids) => ReadableIdsResponse { all: false, ids },
+    }))
 }

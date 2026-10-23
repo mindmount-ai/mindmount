@@ -19,7 +19,7 @@ use crate::error::{AppError, AppResult};
 use crate::ingest::{Ingested, Stored};
 
 /// The spec's limit on resolving again when a link or ancestor moved between resolve and lock.
-const MAX_RESOLVE_ATTEMPTS: usize = 3;
+pub(crate) const MAX_RESOLVE_ATTEMPTS: usize = 3;
 /// Retries back off exponentially from this delay, capped by `MAX_RESOLVE_ATTEMPTS`.
 const RESOLVE_RETRY_BASE_DELAY: Duration = Duration::from_millis(10);
 const UNIQUE_VIOLATION: &str = "23505";
@@ -197,7 +197,7 @@ fn resolve_retry_delay(attempt: usize) -> Duration {
     }
 }
 
-async fn wait_before_attempt(attempt: usize) {
+pub(crate) async fn wait_before_attempt(attempt: usize) {
     if attempt > 0 {
         tokio::time::sleep(resolve_retry_delay(attempt)).await;
     }

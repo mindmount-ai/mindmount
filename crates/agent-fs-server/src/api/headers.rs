@@ -3,9 +3,13 @@ use agent_fs_proto::types::parse_etag;
 use axum::http::{HeaderMap, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
 
+use crate::app::AppState;
+use crate::auth::Caller;
 use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
+use crate::store::audit::RequestContext;
 use crate::store::files::Precondition;
 
 pub const CONTEXT_HEADER: &str = "x-agent-fs-context";
@@ -15,6 +19,30 @@ const CONTENT_DIGEST_HEADER: &str = "content-digest";
 const GENERIC_BINARY: &str = "application/octet-stream";
 const SHA256_DIGEST_PREFIX: &str = "sha-256=:";
 const ANY_ETAG: &str = "*";
+
+/// `?path=` for endpoints that address one path.
+#[derive(Deserialize)]
+pub struct PathQuery {
+    pub path: String,
+}
+
+pub fn parse_query_path(raw: &str) -> AppResult<FsPath> {
+    FsPath::parse(raw).map_err(AppError::invalid_path)
+}
+
+/// The audit context for a mutating request, from the optional context header.
+pub fn request_context(
+    state: &AppState,
+    caller: &Caller,
+    headers: &HeaderMap,
+) -> AppResult<RequestContext> {
+    let context = json_header(
+        headers,
+        CONTEXT_HEADER,
+        state.config.limits.context_header_max_bytes,
+    )?;
+    Ok(RequestContext::new(caller, context))
+}
 
 pub fn text_header(headers: &HeaderMap, name: &str) -> AppResult<Option<String>> {
     headers

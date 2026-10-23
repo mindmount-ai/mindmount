@@ -23,4 +23,11 @@ pub fn routes() -> Router<AppState> {
             "/v1/tenant/settings",
             get(admin::get_settings).put(admin::put_settings),
         )
+        .route(
+            "/v1/acl",
+            get(admin::read_acl)
+                .put(admin::put_acl)
+                .delete(admin::delete_acl),
+        )
+        .route("/v1/acl/readable-ids", get(admin::readable_ids))
 }
