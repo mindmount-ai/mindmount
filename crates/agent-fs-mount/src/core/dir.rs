@@ -53,10 +53,34 @@ impl MountCore {
         Ok(fh)
     }
 
+    /// Every item from `offset` on (tests and small listings; the adapter pages with
+    /// `readdir_each`).
     pub fn readdir(&self, fh: u64, offset: u64) -> Result<Vec<DirItem>, Errno> {
+        let mut items = Vec::new();
+        self.readdir_each(fh, offset, |item| {
+            items.push(item.clone());
+            false
+        })?;
+        Ok(items)
+    }
+
+    /// Hands the items from `offset` on to `add` until it answers `true` (the kernel's
+    /// reply buffer is full), so one call copies only what fits in one reply.
+    pub fn readdir_each(
+        &self,
+        fh: u64,
+        offset: u64,
+        mut add: impl FnMut(&DirItem) -> bool,
+    ) -> Result<(), Errno> {
         let dirs = self.inner.dirs.lock().unwrap();
         let items = dirs.get(&fh).ok_or(Errno::EBADF)?;
-        Ok(items.iter().skip(offset as usize).cloned().collect())
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        for item in items.iter().skip(start) {
+            if add(item) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     pub fn releasedir(&self, fh: u64) {
@@ -301,6 +325,31 @@ mod tests {
         assert_eq!(
             f.core.inner.inodes.lock().unwrap().find(&p("/.agent-fs")),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn readdir_each_stops_when_the_reply_is_full() {
+        let f = fixture().await;
+        for name in ["a", "b", "c"] {
+            f.server
+                .client()
+                .put(&p(&format!("/d/{name}")), "x", None)
+                .await
+                .unwrap();
+        }
+        let fh = f.core.opendir(folder_ino(&f, "/d").await).await.unwrap();
+        let mut seen = Vec::new();
+        f.core
+            .readdir_each(fh, 1, |item| {
+                seen.push(item.name.clone());
+                seen.len() == 2
+            })
+            .unwrap();
+        assert_eq!(seen, ["..", "a"]);
+        assert_eq!(
+            f.core.readdir_each(fh + 1, 0, |_| false).unwrap_err(),
+            Errno::EBADF
         );
     }
 

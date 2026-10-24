@@ -1,6 +1,8 @@
 //! A FUSE mount of an agent-fs subtree. `core` holds all behaviour and has no FUSE types;
 //! `adapter` and `runner` (Linux only) connect it to the kernel through `fuser`.
 
+#[cfg(target_os = "linux")]
+pub mod adapter;
 pub mod attr;
 pub mod buffer;
 pub mod config;
@@ -14,10 +16,10 @@ pub mod names;
 pub mod notify;
 pub mod prefetch;
 pub mod remote;
+#[cfg(target_os = "linux")]
+pub mod runner;
 pub mod status;
 pub mod workdir;
-// #[cfg(target_os = "linux")] pub mod adapter;  // Task 12
-// #[cfg(target_os = "linux")] pub mod runner;   // Task 12
 
 pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr};
 pub use config::{MountConfig, MountSettings};

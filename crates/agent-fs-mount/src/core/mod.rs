@@ -215,6 +215,11 @@ impl MountCore {
         self.path_of(parent)?.join(name).map_err(join_errno)
     }
 
+    /// How long the kernel may keep the attributes this mount reports.
+    pub fn attr_ttl(&self) -> std::time::Duration {
+        self.inner.config.attr_ttl
+    }
+
     pub(crate) fn entry(&self, attr: Attr) -> Entry {
         Entry {
             attr,

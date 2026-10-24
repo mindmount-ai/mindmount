@@ -6,6 +6,8 @@ use clap::{Parser, Subcommand};
 
 mod commands;
 mod lifecycle;
+#[cfg(all(feature = "mount", target_os = "linux"))]
+mod mount;
 
 #[derive(Parser)]
 #[command(name = "agent-fs", about = "Multi-tenant file service for agents")]
@@ -45,6 +47,9 @@ enum Command {
         #[command(subcommand)]
         command: TokenCommand,
     },
+    /// Mount a server folder as a local folder (Linux, FUSE).
+    #[cfg(all(feature = "mount", target_os = "linux"))]
+    Mount(mount::MountArgs),
 }
 
 #[derive(Subcommand)]
@@ -100,6 +105,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             agent_fs_server::app::serve(Config::load(config.as_deref())?).await
         }
         Command::File(command) => commands::run(&cli.connection, command).await,
+        // The runner blocks on its own tokio runtime, so it needs a thread outside this one.
+        #[cfg(all(feature = "mount", target_os = "linux"))]
+        Command::Mount(args) => {
+            let connection = cli.connection;
+            std::thread::spawn(move || mount::run(&connection, args))
+                .join()
+                .map_err(|_| anyhow::anyhow!("the mount thread panicked"))?
+        }
         Command::Migrate {
             database_url,
             s3_lifecycle,
@@ -160,10 +173,55 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory;
+    use clap::{CommandFactory, Parser};
+
+    use super::{Cli, Command, TokenCommand};
 
     #[test]
     fn cli_definition_is_valid() {
         super::Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn connection_options_follow_the_subcommand() {
+        let cli = Cli::try_parse_from(["agent-fs", "ls", "/", "--server", "http://fs:1"]).unwrap();
+        assert_eq!(cli.connection.server, "http://fs:1");
+    }
+
+    /// `token mint --tenant` shares its id with the global `--tenant`: clap keeps the
+    /// subcommand's own argument (and copies the value up to the unused connection).
+    #[test]
+    fn token_mint_keeps_its_own_tenant() {
+        let cli = Cli::try_parse_from([
+            "agent-fs", "token", "mint", "--key", "k", "--tenant", "acme", "--sub", "s",
+        ])
+        .unwrap();
+        let Command::Token {
+            command: TokenCommand::Mint { tenant, .. },
+        } = cli.command
+        else {
+            panic!("parsed as another command");
+        };
+        assert_eq!(tenant, "acme");
+    }
+
+    #[cfg(all(feature = "mount", target_os = "linux"))]
+    #[test]
+    fn mount_takes_the_connection_after_the_mount_point() {
+        let cli = Cli::try_parse_from([
+            "agent-fs",
+            "mount",
+            "/mnt/fs",
+            "--server",
+            "http://fs:1",
+            "--read-only",
+        ])
+        .unwrap();
+        assert_eq!(cli.connection.server, "http://fs:1");
+        let Command::Mount(args) = cli.command else {
+            panic!("parsed as another command");
+        };
+        assert!(args.read_only);
+        assert_eq!(args.root, "/");
     }
 }

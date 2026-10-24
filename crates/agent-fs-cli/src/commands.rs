@@ -13,12 +13,22 @@ const STDIN_MARKER: &str = "-";
 
 #[derive(Args)]
 pub struct Connection {
-    #[arg(long, env = "AGENT_FS_SERVER", default_value = "http://localhost:7070")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_FS_SERVER",
+        default_value = "http://localhost:7070"
+    )]
     pub server: String,
-    #[arg(long, env = "AGENT_FS_TOKEN", hide_env_values = true)]
+    #[arg(long, global = true, env = "AGENT_FS_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// Open mode only (no token): the tenant to act in.
-    #[arg(long, env = "AGENT_FS_TENANT", default_value = "default")]
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_FS_TENANT",
+        default_value = "default"
+    )]
     pub tenant: String,
 }
 
