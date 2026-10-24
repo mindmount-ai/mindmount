@@ -1391,11 +1391,27 @@ async fn a_subtree_read_leaves_out_links_whose_target_is_outside_the_token_paths
         target: FsPath::parse("/other").unwrap(),
         traverse: true,
     };
-    app.bearer(&admin, Method::POST, "/v1/links")
+    let created = app
+        .bearer(&admin, Method::POST, "/v1/links")
         .json(&link)
         .send()
         .await
         .unwrap();
+    assert!(created.status().is_success(), "{}", created.status());
+
+    let unrestricted = issuer.token(&app.tenant, "alice", "fs:read", None);
+    let response = app
+        .bearer(&unrestricted, Method::POST, "/v1/read-batch")
+        .json(&subtree_request("/kb", None, None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        shown_paths(&read_batch_lines(response).await),
+        ["/kb/alias", "/kb/own.md"],
+        "without a paths restriction the link is shown"
+    );
+
     let response = app
         .bearer(&token, Method::POST, "/v1/read-batch")
         .json(&subtree_request("/kb", None, None))
@@ -1448,4 +1464,12 @@ async fn paging_a_subtree_under_concurrent_writes_stays_ordered_without_duplicat
             .all(|pair| pair[0].as_bytes() < pair[1].as_bytes()),
         "pages are in byte order with no path twice: {seen:?}"
     );
+    for i in (0..40).filter(|i| i % 3 != 1) {
+        let kept = format!("/live/{i:03}.md");
+        assert_eq!(
+            seen.iter().filter(|path| **path == kept).count(),
+            1,
+            "{kept} is never deleted, so paging must return it once: {seen:?}"
+        );
+    }
 }

@@ -581,12 +581,18 @@ impl Client {
         serde_json::from_slice(&answer.body).map_err(ClientError::Decode)
     }
 
+    /// One value per line of the whole response; the headers must arrive within
+    /// `header_deadline` when given.
     async fn ndjson<T: DeserializeOwned>(
         &self,
         builder: RequestBuilder,
         retry: Retry,
+        header_deadline: Option<Duration>,
     ) -> Result<Vec<T>> {
-        let answer = self.send_buffered(builder, retry).await?.checked()?;
+        let answer = self
+            .send_buffered_within(builder, retry, header_deadline)
+            .await?
+            .checked()?;
         parse_ndjson(&String::from_utf8_lossy(&answer.body))
     }
 
@@ -829,6 +835,7 @@ impl Client {
         self.ndjson(
             self.request(Method::POST, "/v1/grep").json(request),
             Retry::Yes,
+            None,
         )
         .await
     }
@@ -847,12 +854,9 @@ impl Client {
             include_links_and_anchors: true,
         };
         let builder = self.request(Method::POST, "/v1/read-batch").json(&body);
-        // Buffered: a body cut off mid-way is retried.
-        let answer = self
-            .send_buffered_within(builder, Retry::Yes, Some(self.config.stall_timeout))
-            .await?
-            .checked()?;
-        let lines: Vec<ReadBatchLine> = parse_ndjson(&String::from_utf8_lossy(&answer.body))?;
+        let lines: Vec<ReadBatchLine> = self
+            .ndjson(builder, Retry::Yes, Some(self.config.stall_timeout))
+            .await?;
         let mut page = ReadBatchPage {
             items: Vec::new(),
             next_cursor: None,
