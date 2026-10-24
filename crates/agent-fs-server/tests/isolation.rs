@@ -319,6 +319,9 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         paths: Some(vec![p(SECRET_PATH), p("/me/kept/secret.md")]),
         prefix: None,
         max_bytes: None,
+        cursor: None,
+        inline_max_bytes: None,
+        include_links_and_anchors: false,
     };
     let lines: Vec<ReadBatchLine> = ndjson_of(
         b.request(Method::POST, "/v1/read-batch", "/v1/read-batch")
@@ -337,6 +340,9 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         paths: None,
         prefix: Some(p("/kept")),
         max_bytes: None,
+        cursor: None,
+        inline_max_bytes: None,
+        include_links_and_anchors: false,
     };
     let lines: Vec<ReadBatchLine> = ndjson_of(
         b.request(Method::POST, "/v1/read-batch", "/v1/read-batch")
@@ -348,6 +354,28 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     .await;
     assert!(
         matches!(lines.as_slice(), [ReadBatchLine::Summary(_)]),
+        "{lines:?}"
+    );
+    let subtree = ReadBatchRequest {
+        paths: None,
+        prefix: Some(p("/kept")),
+        max_bytes: None,
+        cursor: Some("/kept/a".into()),
+        inline_max_bytes: Some(0),
+        include_links_and_anchors: true,
+    };
+    let lines: Vec<ReadBatchLine> = ndjson_of(
+        b.request(Method::POST, "/v1/read-batch", "/v1/read-batch")
+            .json(&subtree)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        lines
+            .iter()
+            .all(|line| matches!(line, ReadBatchLine::Summary(_))),
         "{lines:?}"
     );
 

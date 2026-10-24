@@ -598,6 +598,11 @@ pub async fn read_batch(
     caller: &Caller,
     request: &ReadBatchRequest,
 ) -> AppResult<Vec<ReadBatchLine>> {
+    if request.paths.is_some() && pages_subtree(request) {
+        return Err(AppError::invalid_request(
+            "cursor and include_links_and_anchors need prefix mode",
+        ));
+    }
     let limits = &state.config.limits;
     let mut budget = Budget::new(limits, request.max_bytes);
     let mut lines = match (&request.paths, &request.prefix) {
@@ -608,19 +613,61 @@ pub async fn read_batch(
                     limits.batch_max_paths
                 )));
             }
-            read_paths(state, tenant, caller, paths, &mut budget).await?
+            read_paths(
+                state,
+                tenant,
+                caller,
+                paths,
+                request.inline_max_bytes,
+                &mut budget,
+            )
+            .await?
         }
-        (None, Some(prefix)) => read_prefix(state, tenant, caller, prefix, &mut budget).await?,
+        (None, Some(prefix)) => {
+            read_prefix(state, tenant, caller, request, prefix, &mut budget).await?
+        }
         _ => {
             return Err(AppError::invalid_request(
                 "set exactly one of paths or prefix",
             ));
         }
     };
+    let next_cursor = match (&request.prefix, budget.complete) {
+        (Some(_), false) => match last_item_path(&lines) {
+            Some(path) => Some(path),
+            // A page that holds nothing cannot move the walk on. Readers from before paging
+            // keep their empty, incomplete answer.
+            None if pages_subtree(request) => {
+                return Err(AppError::too_large(
+                    "max_bytes is too small for the next entry",
+                ));
+            }
+            None => None,
+        },
+        _ => None,
+    };
     lines.push(ReadBatchLine::Summary(ReadBatchSummary {
         complete: budget.complete,
+        next_cursor,
     }));
     Ok(lines)
+}
+
+/// Whether the request uses the resumable subtree read: a cursor, or links and anchors.
+fn pages_subtree(request: &ReadBatchRequest) -> bool {
+    request.cursor.is_some() || request.include_links_and_anchors
+}
+
+fn last_item_path(lines: &[ReadBatchLine]) -> Option<String> {
+    lines.iter().rev().find_map(|line| match line {
+        ReadBatchLine::Item(item) => Some(item.path.as_str().to_owned()),
+        ReadBatchLine::Summary(_) => None,
+    })
+}
+
+/// Whether inline content of `bytes` goes into the line under the request's cap.
+fn inline_fits(bytes: usize, inline_max: Option<u64>) -> bool {
+    inline_max.is_none_or(|max| bytes as u64 <= max)
 }
 
 fn failed_item(path: &FsPath, code: ErrorCode) -> ReadBatchLine {
@@ -808,6 +855,7 @@ async fn read_paths(
     tenant: Uuid,
     caller: &Caller,
     paths: &[FsPath],
+    inline_max: Option<u64>,
     budget: &mut Budget,
 ) -> AppResult<Vec<ReadBatchLine>> {
     // The token's paths are checked before anything is resolved, so nothing stored on the
@@ -860,7 +908,10 @@ async fn read_paths(
                 shown: path.clone(),
                 node,
                 can_write: perm.write,
-                content_bytes: lengths.get(&node.id).copied(),
+                content_bytes: lengths
+                    .get(&node.id)
+                    .copied()
+                    .filter(|bytes| inline_fits(*bytes, inline_max)),
             },
         })
         .collect();
@@ -873,16 +924,74 @@ async fn read_paths(
 struct PrefixRow {
     #[sqlx(flatten)]
     node: NodeRow,
-    /// Byte length of the inline content; `None` for a blob file.
+    /// Byte length of the inline content; `None` for a blob file and for other nodes.
     content_bytes: Option<i32>,
+    /// Carrier of a link's target; `None` for other nodes.
+    target_carrier: Option<Uuid>,
+    /// Kind of a link's target; `None` for other nodes.
+    target_kind: Option<String>,
 }
 
-/// Readable files under `prefix` in byte order, shown under the requested prefix. Links
-/// below the prefix are not followed; those on the way to it must be readable.
+/// The node kinds a prefix walk returns: files, or with `include_links_and_anchors` also
+/// links and anchors.
+const FILE_KINDS: [&str; 1] = ["file"];
+const ALL_KINDS: [&str; 3] = ["file", "link", "dir"];
+
+/// The physical path a prefix walk continues after: the cursor, which must be a path below
+/// the requested `prefix`, moved onto the prefix's `physical` path.
+fn walk_start(cursor: Option<&str>, prefix: &FsPath, physical: &FsPath) -> AppResult<String> {
+    let Some(raw) = cursor else {
+        return Ok(physical.descendant_bounds().0);
+    };
+    let cursor = FsPath::parse(raw).map_err(AppError::invalid_path)?;
+    if cursor == *prefix || !cursor.is_same_or_descendant_of(prefix) {
+        return Err(AppError::invalid_request(
+            "cursor must be a path under the prefix",
+        ));
+    }
+    Ok(cursor.rebase(prefix, physical).as_str().to_owned())
+}
+
+/// Whether the caller may see `row`: always for a file or an anchor (the walk only returns
+/// readable ones), and for a link only when its target is visible.
+async fn prefix_row_visible(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    row: &PrefixRow,
+    readable: Option<&[Uuid]>,
+) -> AppResult<bool> {
+    if row.node.kind != "link" {
+        return Ok(true);
+    }
+    let (Some(target_path), Some(carrier), Some(kind)) = (
+        row.node.target_path.as_deref(),
+        row.target_carrier,
+        row.target_kind.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    link_target_visible(
+        conn,
+        tenant,
+        caller,
+        &stored_path(target_path)?,
+        carrier,
+        kind,
+        readable,
+    )
+    .await
+}
+
+/// Readable files under `prefix` in byte order, shown under the requested prefix, from after
+/// the request's `cursor`; with `include_links_and_anchors`, also the links whose target is
+/// visible and the readable anchors. Links below the prefix are not followed; those on the
+/// way to it must be readable.
 async fn read_prefix(
     state: &AppState,
     tenant: Uuid,
     caller: &Caller,
+    request: &ReadBatchRequest,
     prefix: &FsPath,
     budget: &mut Budget,
 ) -> AppResult<Vec<ReadBatchLine>> {
@@ -897,15 +1006,22 @@ async fn read_prefix(
     )
     .await?;
     check_route(&mut tx, tenant, caller, &resolved).await?;
+    let mut after = walk_start(request.cursor.as_deref(), prefix, &resolved.physical)?;
+    let (_, upper) = resolved.physical.descendant_bounds();
+    let kinds: &[&str] = if request.include_links_and_anchors {
+        &ALL_KINDS
+    } else {
+        &FILE_KINDS
+    };
     let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
-    let (lower, upper) = resolved.physical.descendant_bounds();
-    let mut after = lower;
     let mut cache = PermCache::default();
     let mut lines = Vec::new();
     loop {
         let page: Vec<PrefixRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes FROM {NODE_FROM}
-             WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = 'file'
+            "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes,
+                    t.acl_node_id AS target_carrier, t.kind AS target_kind
+             FROM {NODE_FROM}
+             WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = ANY($6)
                AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
              ORDER BY n.path LIMIT $5"
         )))
@@ -914,14 +1030,19 @@ async fn read_prefix(
         .bind(&upper)
         .bind(readable.as_deref())
         .bind(PREFIX_PAGE)
+        .bind(kinds)
         .fetch_all(&mut *tx)
         .await?;
         let Some(last) = page.last() else { break };
+        // Rows left out below (hidden links) still advance the walk; only a short page ends it.
         after = last.node.path.clone();
         let full_page = page.len() as i64 == PREFIX_PAGE;
 
         let mut candidates = Vec::with_capacity(page.len());
         for row in &page {
+            if !prefix_row_visible(&mut tx, tenant, caller, row, readable.as_deref()).await? {
+                continue;
+            }
             let can_write = cache
                 .perm(&mut tx, tenant, caller, row.node.acl_node_id)
                 .await?
@@ -930,7 +1051,10 @@ async fn read_prefix(
                 shown: stored_path(&row.node.path)?.rebase(&resolved.physical, prefix),
                 node: &row.node,
                 can_write,
-                content_bytes: row.content_bytes.map(|n| usize::try_from(n).unwrap_or(0)),
+                content_bytes: row
+                    .content_bytes
+                    .map(|bytes| usize::try_from(bytes).unwrap_or(0))
+                    .filter(|bytes| inline_fits(*bytes, request.inline_max_bytes)),
             });
         }
         lines.extend(fill_lines(&mut tx, tenant, candidates, budget).await?);

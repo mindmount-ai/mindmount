@@ -189,6 +189,15 @@ pub struct ReadBatchRequest {
     pub prefix: Option<FsPath>,
     /// Response budget; defaults to, and is capped by, the server's `read_batch_max_bytes`.
     pub max_bytes: Option<usize>,
+    /// Prefix mode: continue after this path, the `next_cursor` of the previous response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Inline content larger than this is left out; `0` returns metadata only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_max_bytes: Option<u64>,
+    /// Prefix mode: also return links and readable anchors, not only files.
+    #[serde(default)]
+    pub include_links_and_anchors: bool,
 }
 
 /// One file's `meta` and, for inline text, its `content`; or the `error` for that path alone.
@@ -206,6 +215,9 @@ pub struct ReadBatchItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatchSummary {
     pub complete: bool,
+    /// Prefix mode, when `complete` is false: pass it as `cursor` to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// One NDJSON line of a `read-batch` response.

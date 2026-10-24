@@ -6,8 +6,8 @@ use agent_fs_proto::api::{
 };
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
-use common::{Actor, JwtIssuer, TestApp, add_anchor, count};
+use agent_fs_proto::types::{EntryMeta, NodeKind};
+use common::{Actor, JwtIssuer, TestApp, add_anchor, count, restrict};
 use reqwest::Method;
 
 const WRITER_SCOPE: &str = "fs:read fs:write";
@@ -526,6 +526,9 @@ fn paths_request(paths: &[&str]) -> ReadBatchRequest {
         paths: Some(paths.iter().map(|p| FsPath::parse(p).unwrap()).collect()),
         prefix: None,
         max_bytes: None,
+        cursor: None,
+        inline_max_bytes: None,
+        include_links_and_anchors: false,
     }
 }
 
@@ -534,6 +537,9 @@ fn prefix_request(prefix: &str, max_bytes: Option<usize>) -> ReadBatchRequest {
         paths: None,
         prefix: Some(FsPath::parse(prefix).unwrap()),
         max_bytes,
+        cursor: None,
+        inline_max_bytes: None,
+        include_links_and_anchors: false,
     }
 }
 
@@ -735,11 +741,17 @@ async fn read_batch_rejects_ambiguous_and_oversized_requests() {
         paths: Some(vec![FsPath::parse("/a").unwrap()]),
         prefix: Some(FsPath::parse("/a").unwrap()),
         max_bytes: None,
+        cursor: None,
+        inline_max_bytes: None,
+        include_links_and_anchors: false,
     };
     let neither = ReadBatchRequest {
         paths: None,
         prefix: None,
         max_bytes: None,
+        cursor: None,
+        inline_max_bytes: None,
+        include_links_and_anchors: false,
     };
     for (request, expected) in [
         (both, 400),
@@ -1123,5 +1135,317 @@ async fn read_batch_checks_the_token_paths_on_folder_items() {
             Some(ErrorCode::Forbidden),
         ],
         "folders outside the paths answer like a missing path"
+    );
+}
+
+fn subtree_request(
+    prefix: &str,
+    cursor: Option<&str>,
+    inline_max: Option<u64>,
+) -> ReadBatchRequest {
+    ReadBatchRequest {
+        paths: None,
+        prefix: Some(FsPath::parse(prefix).unwrap()),
+        max_bytes: None,
+        cursor: cursor.map(str::to_owned),
+        inline_max_bytes: inline_max,
+        include_links_and_anchors: true,
+    }
+}
+
+fn next_cursor(lines: &[ReadBatchLine]) -> Option<String> {
+    lines.iter().find_map(|line| match line {
+        ReadBatchLine::Summary(summary) => summary.next_cursor.clone(),
+        ReadBatchLine::Item(_) => None,
+    })
+}
+
+#[tokio::test]
+async fn a_subtree_read_pages_through_everything_once_in_order() {
+    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 10).await;
+    let mut expected = Vec::new();
+    for i in 0..25 {
+        let path = format!("/t/{:02}/f.md", i);
+        app.root().put_text(&path, "x").await;
+        expected.push(path);
+    }
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let lines = read_batch(
+            app.root(),
+            &subtree_request("/t", cursor.as_deref(), Some(0)),
+        )
+        .await;
+        seen.extend(shown_paths(&lines).iter().map(|path| path.to_string()));
+        cursor = next_cursor(&lines);
+        if cursor.is_none() {
+            assert!(is_complete(&lines));
+            break;
+        }
+    }
+    assert_eq!(seen, expected);
+}
+
+#[tokio::test]
+async fn a_subtree_read_caps_inline_content() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/c/small.md", "abc").await;
+    app.root().put_text("/c/large.md", &"z".repeat(100)).await;
+    let lines = read_batch(app.root(), &subtree_request("/c", None, Some(10))).await;
+    let items: Vec<_> = lines
+        .iter()
+        .filter_map(|line| match line {
+            ReadBatchLine::Item(item) => {
+                Some((item.path.as_str().to_owned(), item.content.clone()))
+            }
+            ReadBatchLine::Summary(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("/c/large.md".to_owned(), None),
+            ("/c/small.md".to_owned(), Some("abc".to_owned()))
+        ]
+    );
+    let metadata_only = read_batch(app.root(), &subtree_request("/c", None, Some(0))).await;
+    assert!(metadata_only.iter().all(|line| match line {
+        ReadBatchLine::Item(item) => item.content.is_none() && item.meta.is_some(),
+        ReadBatchLine::Summary(_) => true,
+    }));
+}
+
+#[tokio::test]
+async fn the_inline_cap_applies_in_paths_mode_too() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/c/small.md", "abc").await;
+    app.root().put_text("/c/large.md", &"z".repeat(100)).await;
+    let mut request = paths_request(&["/c/small.md", "/c/large.md"]);
+    request.inline_max_bytes = Some(10);
+    let contents: Vec<Option<String>> = read_batch(app.root(), &request)
+        .await
+        .iter()
+        .filter_map(|line| match line {
+            ReadBatchLine::Item(item) => Some(item.content.clone()),
+            ReadBatchLine::Summary(_) => None,
+        })
+        .collect();
+    assert_eq!(contents, [Some("abc".to_owned()), None]);
+}
+
+#[tokio::test]
+async fn a_subtree_read_returns_visible_links_and_readable_anchors() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/kb/own.md", "x").await;
+    add_anchor(&app, "/kb/empty").await;
+    app.root().put_text("/other/far.md", "x").await;
+    add_anchor(&app, "/other").await;
+    app.add_link("/kb/alias", "/other", true).await;
+    app.root().put_text("/secret/s.md", "x").await;
+    restrict(&app, "/secret", "bob").await;
+    app.add_link("/kb/hidden-alias", "/secret", true).await;
+
+    let as_alice = read_batch(app.user("alice"), &subtree_request("/kb", None, None)).await;
+    assert_eq!(
+        shown_paths(&as_alice),
+        ["/kb/alias", "/kb/empty", "/kb/own.md"],
+        "the link to a hidden target is left out"
+    );
+    let kinds: Vec<NodeKind> = as_alice
+        .iter()
+        .filter_map(|line| match line {
+            ReadBatchLine::Item(item) => item.meta.as_ref().map(|meta| meta.kind),
+            ReadBatchLine::Summary(_) => None,
+        })
+        .collect();
+    assert_eq!(kinds, [NodeKind::Link, NodeKind::Dir, NodeKind::File]);
+
+    let files_only = read_batch(app.user("alice"), &prefix_request("/kb", None)).await;
+    assert_eq!(shown_paths(&files_only), ["/kb/own.md"]);
+}
+
+#[tokio::test]
+async fn a_subtree_read_skips_unreadable_anchors_but_not_readable_content_below() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/u/hidden/inner/f.md", "x").await;
+    app.make_carrier("/u/hidden", &[("user", "bob", true, false)])
+        .await;
+    app.make_carrier("/u/hidden/inner", &[("user", "alice", true, false)])
+        .await;
+    let lines = read_batch(app.user("alice"), &subtree_request("/u", None, None)).await;
+    assert_eq!(
+        shown_paths(&lines),
+        ["/u/hidden/inner", "/u/hidden/inner/f.md"]
+    );
+}
+
+#[tokio::test]
+async fn a_subtree_read_reports_write_access() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/ro/f.md", "x").await;
+    app.make_carrier("/ro", &[("user", "alice", true, false)])
+        .await;
+    let lines = read_batch(app.user("alice"), &subtree_request("/ro", None, None)).await;
+    match &lines[0] {
+        ReadBatchLine::Item(item) => assert!(!item.meta.as_ref().unwrap().can_write),
+        other => panic!("{other:?}"),
+    }
+    let lines = read_batch(app.root(), &subtree_request("/ro", None, None)).await;
+    match &lines[0] {
+        ReadBatchLine::Item(item) => assert!(item.meta.as_ref().unwrap().can_write),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_subtree_cursor_must_lie_under_the_prefix() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/a/f.md", "x").await;
+    for cursor in ["/b/f.md", "/a", "not a path"] {
+        let response = app
+            .root()
+            .request(Method::POST, "/v1/read-batch")
+            .json(&subtree_request("/a", Some(cursor), None))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "{cursor}");
+    }
+    let mut by_paths = paths_request(&["/a/f.md"]);
+    by_paths.cursor = Some("/a/f.md".into());
+    let mut with_links = paths_request(&["/a/f.md"]);
+    with_links.include_links_and_anchors = true;
+    for request in [by_paths, with_links] {
+        let response = app
+            .root()
+            .request(Method::POST, "/v1/read-batch")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+}
+
+#[tokio::test]
+async fn a_subtree_cursor_resumes_after_a_path_that_is_gone() {
+    let app = TestApp::spawn().await;
+    for name in ["a", "b", "c"] {
+        app.root().put_text(&format!("/r/{name}.md"), "x").await;
+    }
+    app.root().delete_file("/r/b.md").await;
+    let lines = read_batch(app.root(), &subtree_request("/r", Some("/r/b.md"), None)).await;
+    assert_eq!(shown_paths(&lines), ["/r/c.md"]);
+    assert!(is_complete(&lines));
+    assert_eq!(next_cursor(&lines), None);
+}
+
+#[tokio::test]
+async fn a_subtree_read_through_a_link_pages_with_shown_paths() {
+    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 2).await;
+    for name in ["a", "b", "c"] {
+        app.root().put_text(&format!("/real/{name}.md"), "x").await;
+    }
+    add_anchor(&app, "/real").await;
+    app.add_link("/via", "/real", true).await;
+    let first = read_batch(app.root(), &subtree_request("/via", None, None)).await;
+    assert_eq!(shown_paths(&first), ["/via/a.md", "/via/b.md"]);
+    let cursor = next_cursor(&first).expect("a cut page has a cursor");
+    assert_eq!(cursor, "/via/b.md");
+    let rest = read_batch(app.root(), &subtree_request("/via", Some(&cursor), None)).await;
+    assert_eq!(shown_paths(&rest), ["/via/c.md"]);
+    assert_eq!(next_cursor(&rest), None);
+}
+
+#[tokio::test]
+async fn a_subtree_read_too_small_for_one_entry_is_413() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/a/f.md", "x").await;
+    let mut request = subtree_request("/a", None, None);
+    request.max_bytes = Some(5);
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/read-batch")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(error_of(response).await.0, 413);
+}
+
+#[tokio::test]
+async fn a_subtree_read_leaves_out_links_whose_target_is_outside_the_token_paths() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let token = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/kb"]));
+    let admin = issuer.token(&app.tenant, "admin", common::ADMIN_SCOPES, None);
+    for path in ["/kb/own.md", "/other/far.md"] {
+        app.bearer(&admin, Method::PUT, &Actor::file_url(path))
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+    }
+    let link = CreateLinkRequest {
+        path: FsPath::parse("/kb/alias").unwrap(),
+        target: FsPath::parse("/other").unwrap(),
+        traverse: true,
+    };
+    app.bearer(&admin, Method::POST, "/v1/links")
+        .json(&link)
+        .send()
+        .await
+        .unwrap();
+    let response = app
+        .bearer(&token, Method::POST, "/v1/read-batch")
+        .json(&subtree_request("/kb", None, None))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        shown_paths(&read_batch_lines(response).await),
+        ["/kb/own.md"]
+    );
+}
+
+#[tokio::test]
+async fn paging_a_subtree_under_concurrent_writes_stays_ordered_without_duplicates() {
+    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 7).await;
+    for i in 0..40 {
+        app.root().put_text(&format!("/live/{i:03}.md"), "x").await;
+    }
+    let writer = async {
+        for i in 0..40 {
+            let actor = app.root();
+            match i % 3 {
+                0 => actor.put_text(&format!("/live/{i:03}.md"), "changed").await,
+                1 => actor.delete_file(&format!("/live/{i:03}.md")).await,
+                _ => actor.put_text(&format!("/live/{i:03}-new.md"), "y").await,
+            };
+        }
+    };
+    let reader = async {
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let lines = read_batch(
+                app.root(),
+                &subtree_request("/live", cursor.as_deref(), None),
+            )
+            .await;
+            assert!(matches!(lines.last(), Some(ReadBatchLine::Summary(_))));
+            seen.extend(shown_paths(&lines).iter().map(|path| path.to_string()));
+            cursor = next_cursor(&lines);
+            if cursor.is_none() {
+                return seen;
+            }
+        }
+    };
+    let ((), seen) = tokio::join!(writer, reader);
+    assert!(!seen.is_empty());
+    assert!(
+        seen.windows(2)
+            .all(|pair| pair[0].as_bytes() < pair[1].as_bytes()),
+        "pages are in byte order with no path twice: {seen:?}"
     );
 }

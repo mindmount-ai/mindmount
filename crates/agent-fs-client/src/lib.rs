@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime};
 
 use agent_fs_proto::api::{
     ChangesResponse, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepRequest, MoveRequest,
-    MoveResponse, WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
+    MoveResponse, ReadBatchItem, ReadBatchLine, ReadBatchRequest, WriteBatchItem,
+    WriteBatchRequest, WriteBatchResponse,
 };
 use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::path::FsPath;
@@ -192,6 +193,24 @@ pub enum Fetched {
         bytes: Bytes,
         etag: String,
     },
+}
+
+/// One page of a subtree read, in path order.
+#[derive(Debug, Clone)]
+pub struct ReadBatchPrefixRequest {
+    pub prefix: FsPath,
+    /// `next_cursor` of the previous page; `None` starts at the beginning.
+    pub cursor: Option<String>,
+    /// Inline content larger than this is left out; `0` returns metadata only.
+    pub inline_max_bytes: u64,
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadBatchPage {
+    pub items: Vec<ReadBatchItem>,
+    /// `None` once the subtree is complete.
+    pub next_cursor: Option<String>,
 }
 
 /// Whether a request should be sent again after a transient failure.
@@ -812,6 +831,39 @@ impl Client {
             Retry::Yes,
         )
         .await
+    }
+
+    /// One page of files, links and readable anchors under `request.prefix`. A page that
+    /// cannot hold even one entry within `max_bytes` fails with `413`.
+    pub async fn read_batch_page(&self, request: &ReadBatchPrefixRequest) -> Result<ReadBatchPage> {
+        let body = ReadBatchRequest {
+            paths: None,
+            prefix: Some(request.prefix.clone()),
+            max_bytes: request
+                .max_bytes
+                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
+            cursor: request.cursor.clone(),
+            inline_max_bytes: Some(request.inline_max_bytes),
+            include_links_and_anchors: true,
+        };
+        let builder = self.request(Method::POST, "/v1/read-batch").json(&body);
+        // Buffered: a body cut off mid-way is retried.
+        let answer = self
+            .send_buffered_within(builder, Retry::Yes, Some(self.config.stall_timeout))
+            .await?
+            .checked()?;
+        let lines: Vec<ReadBatchLine> = parse_ndjson(&String::from_utf8_lossy(&answer.body))?;
+        let mut page = ReadBatchPage {
+            items: Vec::new(),
+            next_cursor: None,
+        };
+        for line in lines {
+            match line {
+                ReadBatchLine::Item(item) => page.items.push(*item),
+                ReadBatchLine::Summary(summary) => page.next_cursor = summary.next_cursor,
+            }
+        }
+        Ok(page)
     }
 
     /// Every entry of a folder, following `next_cursor` page by page.

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_fs_client::{
-    Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy, Uuid, WriteCondition,
-    WriteOptions,
+    Auth, Client, ClientConfig, ClientError, Fetched, ReadBatchPrefixRequest, RetryPolicy, Uuid,
+    WriteCondition, WriteOptions,
 };
 use agent_fs_proto::api::{
     EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest,
@@ -686,4 +686,45 @@ async fn a_keyed_write_whose_response_body_is_cut_is_answered_by_the_retry() {
     assert_eq!(written.version, Some(2), "the replayed first result");
     assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice, applied once");
     assert_eq!(direct.read(&p("/c.md")).await.unwrap().as_ref(), b"v2");
+}
+
+#[tokio::test]
+async fn subtree_pages_follow_the_cursor() {
+    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 4).await;
+    let fs = client(&app);
+    for i in 0..10 {
+        fs.put(&p(&format!("/s/{i}.md")), "x", None).await.unwrap();
+    }
+    let mut request = ReadBatchPrefixRequest {
+        prefix: p("/s"),
+        cursor: None,
+        inline_max_bytes: 0,
+        max_bytes: None,
+    };
+    let mut paths = Vec::new();
+    loop {
+        let page = fs.read_batch_page(&request).await.unwrap();
+        paths.extend(page.items.iter().map(|item| item.path.as_str().to_owned()));
+        match page.next_cursor {
+            Some(cursor) => request.cursor = Some(cursor),
+            None => break,
+        }
+    }
+    assert_eq!(paths.len(), 10);
+    assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[tokio::test]
+async fn a_subtree_page_too_small_for_one_entry_is_413() {
+    let app = TestApp::spawn().await;
+    let fs = client(&app);
+    fs.put(&p("/s/a.md"), "x", None).await.unwrap();
+    let request = ReadBatchPrefixRequest {
+        prefix: p("/s"),
+        cursor: None,
+        inline_max_bytes: 0,
+        max_bytes: Some(5),
+    };
+    let error = fs.read_batch_page(&request).await.unwrap_err();
+    assert_eq!(error.status(), Some(413), "{error:?}");
 }

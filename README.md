@@ -114,6 +114,9 @@ Conditional and retried requests:
 - `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
+- `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's
+  `next_cursor`), caps inline content with `inline_max_bytes` (`0`: metadata only), and with
+  `include_links_and_anchors` also returns links and readable anchors.
 
 Outside `/v1`: `/health` and `/metrics`.
 
