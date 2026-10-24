@@ -88,8 +88,11 @@ async fn a_cached_file_grown_past_the_whole_file_limit_downloads_no_body_at_open
     let opened = h.core.open(ino, OpenMode::read_only()).await;
     let spent = h.counts().since(&before);
     assert_eq!((spent.stat, spent.get), (1, 0), "a stat, no content GET");
-    // Task 6 replaces the ranged stub's EFBIG with a ranged handle.
-    assert_eq!(opened, Err(Errno::EFBIG), "took the ranged path");
+    let opened = opened.expect("a ranged handle");
+    let head = h.core.read(opened.fh, 0, 4).await.unwrap();
+    assert_eq!(&head[..], b"xxxx");
+    assert_eq!(h.counts().since(&before).range, 1, "read by range");
+    h.core.release(opened.fh).await;
 }
 
 #[tokio::test]

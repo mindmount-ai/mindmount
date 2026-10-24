@@ -1,11 +1,11 @@
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_fs_client::Fetched;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, parse_etag};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use uuid::Uuid;
 
 use crate::attr::{ERRORS_FILE_INO, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO};
@@ -17,12 +17,10 @@ use super::{Handle, MountCore};
 pub(crate) enum ReadSource {
     /// A small file, whole, from the content cache.
     Whole(Arc<std::fs::File>),
-    /// A large file read by version-pinned ranges (Task 6).
-    #[expect(dead_code, reason = "first built by open_ranged (Task 6)")]
+    /// A large file read by version-pinned ranges.
     Ranged(Arc<RangedFile>),
 }
 
-#[expect(dead_code, reason = "first built and read by ranged reads (Task 6)")]
 pub(crate) struct RangedFile {
     pub node_id: Uuid,
     pub version: i64,
@@ -280,18 +278,108 @@ impl MountCore {
         }
     }
 
-    fn open_ranged(&self, _ino: Ino, _meta: &EntryMeta, _size: u64) -> Result<Opened, Errno> {
-        Err(Errno::EFBIG) // Task 6
+    /// Spec "Large files": nothing is fetched on open; the handle is pinned to the version
+    /// in the record, and every range sends `If-Match` with its ETag.
+    fn open_ranged(&self, ino: Ino, meta: &EntryMeta, size: u64) -> Result<Opened, Errno> {
+        let (Some(node_id), Some(version), Some(etag)) =
+            (meta.node_id, meta.version, meta.etag.clone())
+        else {
+            return Err(Errno::EIO);
+        };
+        let keep_cache = self.note_served(ino, ContentKey::whole(node_id, version), &etag);
+        let file = RangedFile {
+            node_id,
+            version,
+            etag,
+            size,
+            next_sequential: AtomicU64::new(0),
+        };
+        let fh = self.new_fh();
+        self.inner.handles.lock().unwrap().insert(
+            fh,
+            Handle::Read {
+                ino,
+                source: ReadSource::Ranged(Arc::new(file)),
+            },
+        );
+        Ok(Opened {
+            fh,
+            keep_cache,
+            direct_io: false,
+        })
     }
 
     async fn read_ranged(
         &self,
-        _ino: Ino,
-        _file: &RangedFile,
-        _offset: u64,
-        _size: u32,
+        ino: Ino,
+        file: &Arc<RangedFile>,
+        offset: u64,
+        size: u32,
     ) -> Result<Bytes, Errno> {
-        Err(Errno::EIO) // Task 6
+        let end = offset.saturating_add(u64::from(size)).min(file.size);
+        if offset >= end {
+            return Ok(Bytes::new());
+        }
+        let chunk_bytes = self.inner.config.range_chunk_bytes;
+        let (first, last) = (offset / chunk_bytes, (end - 1) / chunk_bytes);
+        let mut out = BytesMut::with_capacity((end - offset) as usize);
+        for index in first..=last {
+            let data = self.fetch_chunk(ino, file, index).await?;
+            let chunk_start = index * chunk_bytes;
+            let from = (offset.max(chunk_start) - chunk_start) as usize;
+            let to = (end.min(chunk_start + data.len() as u64) - chunk_start) as usize;
+            if from < to {
+                out.extend_from_slice(&data[from..to]);
+            }
+        }
+        let sequential = offset > 0 && file.next_sequential.load(Ordering::Relaxed) == offset;
+        file.next_sequential.store(end, Ordering::Relaxed);
+        let next = last + 1;
+        if sequential && next * chunk_bytes < file.size {
+            let (core, file) = (self.clone(), file.clone());
+            tokio::spawn(async move {
+                let _ = core.fetch_chunk(ino, &file, next).await;
+            });
+        }
+        Ok(out.freeze())
+    }
+
+    /// One chunk of the pinned version: from the cache, else a ranged `GET` with `If-Match`.
+    /// A `412` means another writer saved a new version since open: `ESTALE`, logged.
+    pub(crate) async fn fetch_chunk(
+        &self,
+        ino: Ino,
+        file: &RangedFile,
+        index: u64,
+    ) -> Result<Bytes, Errno> {
+        let chunk_bytes = self.inner.config.range_chunk_bytes;
+        let key = ContentKey::chunk(file.node_id, file.version, index);
+        if let Some(cached) = self.inner.content.get(&key) {
+            return read_at(&cached, 0, chunk_bytes as u32);
+        }
+        let path = self.path_of(ino)?;
+        let start = index * chunk_bytes;
+        let end = (start + chunk_bytes).min(file.size);
+        match self
+            .inner
+            .remote
+            .read_range(&path, start..end, &file.etag)
+            .await
+        {
+            Ok(bytes) => {
+                let _ = self.inner.content.insert(key, &bytes);
+                Ok(bytes)
+            }
+            Err(error) => {
+                let errno = errno_for(&error, Op::Read);
+                if errno == Errno::ESTALE {
+                    self.inner.meta.lock().unwrap().invalidate(&path);
+                    let detail = format!("changed since open (opened at {})", file.etag);
+                    return Err(self.log_failure("read", &path, errno, &detail));
+                }
+                Err(self.log_failure("read", &path, errno, &error.to_string()))
+            }
+        }
     }
 }
 

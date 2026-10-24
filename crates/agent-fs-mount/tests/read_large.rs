@@ -1,0 +1,121 @@
+mod common;
+
+use std::time::Duration;
+
+use agent_fs_mount::OpenMode;
+use agent_fs_mount::errno::Errno;
+use common::Harness;
+
+const MIB: usize = 1024 * 1024;
+const CHUNK: u64 = 256 * 1024;
+
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
+}
+
+async fn large_harness() -> Harness {
+    Harness::with_config(|c| {
+        c.whole_file_max_bytes = MIB as u64;
+        c.range_chunk_bytes = CHUNK;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn opening_a_large_file_fetches_nothing_and_head_reads_one_chunk() {
+    let h = large_harness().await;
+    let data = pattern(4 * MIB, 0);
+    h.put("/big.bin", data.clone()).await;
+    let ino = h.ino("/big.bin").await;
+    let before = h.counts();
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    assert_eq!(h.counts().since(&before).total(), 0);
+    let head = h.core.read(opened.fh, 0, 4096).await.unwrap();
+    assert_eq!(&head[..], &data[..4096]);
+    assert_eq!(h.counts().since(&before).range, 1);
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn tail_reads_only_the_last_chunk() {
+    let h = large_harness().await;
+    let data = pattern(4 * MIB, 1);
+    h.put("/big.bin", data.clone()).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    let before = h.counts();
+    let offset = data.len() as u64 - 4096;
+    let tail = h.core.read(opened.fh, offset, 4096).await.unwrap();
+    assert_eq!(&tail[..], &data[data.len() - 4096..]);
+    assert_eq!(h.counts().since(&before).range, 1);
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn sequential_reads_fetch_the_next_chunk_ahead() {
+    let h = large_harness().await;
+    let data = pattern(4 * MIB, 2);
+    h.put("/big.bin", data.clone()).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    h.core.read(opened.fh, 0, CHUNK as u32).await.unwrap();
+    h.core.read(opened.fh, CHUNK, CHUNK as u32).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = h.counts();
+    let third = h
+        .core
+        .read(opened.fh, 2 * CHUNK, CHUNK as u32)
+        .await
+        .unwrap();
+    assert_eq!(&third[..], &data[2 * CHUNK as usize..3 * CHUNK as usize]);
+    assert_eq!(h.counts().since(&before).range, 0, "served from read-ahead");
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn a_remote_save_between_chunks_fails_the_read_instead_of_mixing_versions() {
+    let h = large_harness().await;
+    h.put("/big.bin", pattern(4 * MIB, 3)).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    h.core.read(opened.fh, 0, 4096).await.unwrap();
+    h.put("/big.bin", pattern(4 * MIB, 4)).await;
+    assert_eq!(
+        h.core.read(opened.fh, 3 * CHUNK, 4096).await,
+        Err(Errno::ESTALE)
+    );
+    assert!(h.core.error_log_text().contains("ESTALE"));
+    h.core.release(opened.fh).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(h.read_file("/big.bin").await.unwrap(), pattern(4 * MIB, 4));
+}
+
+#[tokio::test]
+async fn a_read_spanning_chunks_and_past_eof_is_clamped() {
+    let h = large_harness().await;
+    let data = pattern(MIB + 1000, 5);
+    h.put("/big.bin", data.clone()).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    let span = h.core.read(opened.fh, CHUNK - 10, 20).await.unwrap();
+    assert_eq!(&span[..], &data[CHUNK as usize - 10..CHUNK as usize + 10]);
+    let before = h.counts();
+    let end = h
+        .core
+        .read(opened.fh, data.len() as u64 - 10, 4096)
+        .await
+        .unwrap();
+    assert_eq!(&end[..], &data[data.len() - 10..]);
+    let at_eof = h
+        .core
+        .read(opened.fh, data.len() as u64, 4096)
+        .await
+        .unwrap();
+    assert!(at_eof.is_empty());
+    assert_eq!(
+        h.counts().since(&before).range,
+        1,
+        "EOF read sends no request"
+    );
+    h.core.release(opened.fh).await;
+}
