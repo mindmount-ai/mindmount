@@ -253,6 +253,27 @@ async fn the_root_answers_at_once_while_the_server_is_known_to_be_down() {
     );
 }
 
+/// Longer than the old five-second window after a failure.
+const LONG_AFTER_FAILURE: Duration = Duration::from_millis(5500);
+
+#[tokio::test]
+async fn the_root_keeps_answering_at_once_long_after_the_failure() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/a", "x").await;
+    h.core.getattr(ROOT_INO).await.unwrap();
+    proxy.set(Mode::Hang);
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    h.core.getattr(ROOT_INO).await.unwrap();
+    tokio::time::sleep(LONG_AFTER_FAILURE).await;
+    let started = Instant::now();
+    h.core.getattr(ROOT_INO).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn the_root_is_a_folder_while_the_server_was_never_reached() {
     let core = common::unreachable_core();

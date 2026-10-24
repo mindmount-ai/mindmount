@@ -1,5 +1,5 @@
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use agent_fs_proto::path::FsPath;
 
@@ -17,8 +17,6 @@ const STATFS_BLOCK_SIZE: u32 = 4096;
 /// 1 TiB: reported as both the size and the free space of the mount.
 const SYNTHETIC_CAPACITY_BYTES: u64 = 1 << 40;
 const SYNTHETIC_FILE_COUNT: u64 = u32::MAX as u64;
-/// While the last request failed this recently, the root answers from its last record.
-const RECENT_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 pub(crate) const STATUS_FILE_NAME: &str = "status";
 
 impl MountCore {
@@ -92,16 +90,14 @@ impl MountCore {
         }
     }
 
-    /// The root's record is stale and the last request failed only moments ago.
+    /// The root's record is stale and the server is known to be unreachable: the background
+    /// refresh, or any request that succeeds, ends that.
     fn root_needs_asking_while_down(&self, root: &FsPath) -> bool {
         if self.inner.meta.lock().unwrap().fresh(root).is_some() {
             return false;
         }
         let health = self.inner.remote.health();
-        !health.reachable
-            && health
-                .failed_at
-                .is_some_and(|at| at.elapsed() < RECENT_FAILURE_WINDOW)
+        !health.reachable && health.failed_at.is_some()
     }
 
     /// At most one in flight: the next walks answer from the last known record meanwhile.
