@@ -94,15 +94,18 @@ apps/agent-fs/crates/
 - **`adapter`** implements `fuser::Filesystem`. Each request is moved onto a tokio task
   that calls `core` and replies from that task (`fuser` reply objects are `Send`), so a
   slow request never blocks another. Mount options: `READDIRPLUS` (always),
-  `ATOMIC_O_TRUNC`, `auto_unmount`, `default_permissions`.
+  `ATOMIC_O_TRUNC`, `auto_unmount`, `default_permissions`, `allow_other`.
 - **`status`** serves the read-only virtual folder `/.agent-fs/` (see "Status folder").
 
 ### Command
 
 ```
 agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
-               [--token-file F] [--config F]
+               [--token-file F] [--uid N --gid N] [--config F]
 ```
+
+- `--uid`/`--gid`: the owner shown for every entry; set to the workload's user (see
+  "Permissions and modes").
 
 - `--root` (default `/`): the server path shown at the mount point. Several subtrees
   mean several mounts.
@@ -158,6 +161,11 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
   1 MiB chunks, cached per chunk under the same version key, with one chunk of
   read-ahead when reads are sequential. `head` and `tail` on a 50 MB file read about
   1 MiB.
+  - **Pinned to a version.** The handle records the ETag it was opened at, and every
+    ranged `GET` sends `If-Match` with it, so chunks from different versions never mix.
+    If another writer saved a new version meanwhile, the server returns `412`: the read
+    returns `ESTALE` and a line goes to `/.agent-fs/errors`. Re-opening reads the new
+    version. Old versions are not kept readable for open handles.
 - Inline text (≤ 256 KB by default) is always under the threshold, so it is fetched
   whole in one request. Blob-stored files serve ranges straight from S3.
 
@@ -198,11 +206,22 @@ calls instead of one per folder and one per file. A plain `ls` never prefetches.
   buffer only the new bytes and send them with the server's append operation. A handle
   that seeks or reads switches to the whole-file path (loading the content first).
 - **When uploads happen:**
-  - `flush` (each `close`) and `fsync` upload if data was written since the last
-    upload, so errors reach `close()` and `fsync()`.
-  - A file created but never written (`touch`) is uploaded when its last handle is
-    released.
+  - A file is **dirty** after a write, a plain create, an open with `O_TRUNC`, or a
+    `truncate`.
+  - `flush` (each `close`) and `fsync` upload a dirty file, so errors reach `close()`
+    and `fsync()`. `release` never commits; errors there cannot reach the program.
+  - Cost: the shell's `>` closes a duplicate descriptor before the command writes, so
+    `cat a > b` uploads twice (the empty or truncated file, then the content). Other
+    mounts may briefly see the empty file, as with truncate-then-write on a local disk.
 - After a successful upload, the new size, ETag and content go into the caches.
+- **Buffers belong to the inode, not the path.**
+  - `rename` of a file with open handles updates the inode's path; the next upload goes
+    to the new path with the same base ETag.
+  - If another mount moved or deleted the file, the conditional upload fails with
+    `ESTALE` instead of recreating it at the old path.
+  - `unlink` of a file with open handles, or a `rename` that replaces it, **orphans** the
+    inode: open handles keep reading and writing the buffer (as on Linux), and its
+    flushes succeed without uploading, so a deleted file is never recreated.
 - `truncate` (`setattr` size) goes into an open buffer, or else becomes load, cut and
   conditional save.
 - Writes beyond the server's max file size (5 GiB) return `EFBIG`.
@@ -211,8 +230,9 @@ Request counts:
 
 | Operation | Write requests |
 |---|---|
-| `cat a > b` (b exists) | 1 `PUT` with `If-Match` |
-| `cat a > new` | 1 `PUT` with `If-None-Match: *` |
+| `cat a > b` (b exists) | 2 `PUT`s with `If-Match` (truncated, then content) |
+| `cat a > new` | 2 `PUT`s (empty with `If-None-Match: *`, then content) |
+| `python: open(p, "w").write(s)` | 1 `PUT` (one close) |
 | `printf 'row\n' >> f` | 1 append carrying only the new bytes |
 | Editor-style save (temp file, fsync, rename) | 1 `PUT` + 1 move (+1 empty `PUT` when the temp file is created exclusively, as `mkstemp` does) |
 | `touch new` | 1 `PUT` (empty) |
@@ -228,6 +248,13 @@ Every save is conditional on a **base ETag**:
 A program that read version 7, while another writer saved version 8, has its save
 rejected. A program that overwrites without reading gets last-writer-wins, which is
 correct when nothing was read.
+
+**Scope of the guarantee:** a save fails if the file changed on the server since *this
+mount* last read its content. The mount does not tell processes apart: one mount is one
+actor, typically one agent in one sandbox. (Per-process tracking is not reliable here:
+the sandbox runs in a separate PID namespace from the sidecar, and saves often come
+from a different descriptor than the read.) If process A read version 7 and process B
+on the same mount later read version 8, A's save succeeds against version 8.
 
 ### Rename
 
@@ -248,14 +275,15 @@ A `412` (or a failed target condition on a move) rejects the save:
   made the other change and when.
 - The buffer is discarded. Nothing is overwritten, and no copy is kept.
 
-`ESTALE` is returned only from write, `fsync`, `close`, `rename`, `unlink` and
-`setattr`, never from lookups. The kernel retries path-based calls (`rename`, `unlink`,
+`ESTALE` is returned only from read (a version-pinned range that changed), write,
+`fsync`, `close`, `rename`, `unlink` and `setattr`, never from lookups. The kernel retries path-based calls (`rename`, `unlink`,
 `truncate`) once on `ESTALE`; the retry fails the same condition, so it costs one extra
 request and changes nothing.
 
-Retries of conditional writes are safe: if a retry gets `412` because the first attempt
-succeeded before its response was lost, the mount compares the server's SHA-256 with
-its buffer and treats a match as success.
+Retries of conditional writes are safe. Every upload, append, delete and move carries
+an `Idempotency-Key` (a random id per operation, reused by its retries). If the first
+attempt succeeded but its response was lost, the retry's precondition fails and the
+server answers with the original operation's result instead of `412`.
 
 ### Folders
 
@@ -288,7 +316,13 @@ its buffer and treats a match as success.
   authority.
 - `chmod`, `chown` and timestamp changes succeed and are not stored, so `cp -p` and
   editors work.
-- Owner and group are the mount process's user.
+- **Ownership and access across containers.** The mount uses `allow_other` (allowed for
+  a root mounter; a non-root mounter needs `user_allow_other` in `/etc/fuse.conf`), so
+  the sandbox's user can reach it. Every entry is shown as owned by `--uid`/`--gid`
+  (default: the mount process's user), set to the sandbox's user so
+  `default_permissions` grants it the shown modes. Any user in the sandbox container
+  can use the mount with the token's permissions; this is intended (the sandbox is the
+  actor).
 
 ### Rejected names
 
@@ -336,7 +370,8 @@ mount root is hidden from the mount and cannot be created through it.
 - **Interrupts:** a request the kernel interrupts (Ctrl-C) is cancelled and returns
   `EINTR`.
 - **Retries:** GET, stat, list and conditional writes retry on connection errors,
-  `5xx` and `503`, up to 3 attempts with backoff. Unconditional writes do not retry.
+  `5xx` and `503`, up to 3 attempts with backoff, each write reusing its
+  `Idempotency-Key`. Unconditional writes do not retry.
 - **Server down or hung:** calls fail after their timeout. A failed upload keeps its
   buffer, so a later `fsync` or `close` retries it. At most 64 requests in flight; one
   slow file never stalls the rest of the mount.
@@ -360,6 +395,13 @@ mount root is hidden from the mount and cannot be created through it.
    the last path, in path order on the existing index) and `inline_max_bytes` (larger
    files return metadata only; `0` gives a pure recursive metadata listing). Links and
    anchors appear as entries under the existing concealment rules.
+5. **`If-Match` on `GET`.** A read (including ranged) with `If-Match` returns `412` when
+   the file's ETag differs. Today only `PUT` and `DELETE` honour it.
+6. **`Idempotency-Key`** on `PUT`, append, `DELETE` and move. The server stores the key
+   on the operation's `changes` row (indexed per tenant). When a request fails its
+   precondition and a change with the same key and the same caller exists within a
+   retention window (default 24 h), the server returns that change's result (status,
+   ETag, metadata) instead of `412`. Keys are only looked up on that failure path.
 
 Each change gets tenant-isolation, concealment and concurrency tests in the existing
 suites, and OpenAPI entries.
@@ -367,8 +409,9 @@ suites, and OpenAPI entries.
 ### Client (`agent-fs-client`)
 
 - `put` with `If-Match` / `If-None-Match: *`; conditional `GET` returning not-modified;
-  `Range` reads; `append`; move with `target_if_match`; `read-batch` prefix stream with
-  cursor.
+  `Range` reads pinned with `If-Match`; `append`; move with `target_if_match`;
+  `read-batch` prefix stream with cursor; an `Idempotency-Key` on every write, reused
+  by its retries.
 - Per-call timeout and transfer stall timeout; retries with backoff for reads and
   conditional writes.
 - `Auth` can read a token file and reload it.
@@ -397,8 +440,10 @@ database, never on a developer's machine.
 1. **Core tests, no kernel.** `MountCore` in-process against a real server
    (testcontainers: Postgres + s3mock): inode bookkeeping, cache freshness and
    invalidation, base-ETag rules, lazy and exclusive create, append handles, the error
-   mapping, rejected names, local empty folders, retries including `412` after a lost
-   response, token reload, the status folder. Run in normal `cargo test`, including on
+   mapping, rejected names, local empty folders, retries after a lost response for each
+   write kind (upload, append, delete, move), commit-on-flush for create and truncate,
+   write-then-rename-then-close, write-then-unlink-then-close, replacing an open file,
+   token reload, the status folder. Run in normal `cargo test`, including on
    macOS.
 2. **Server and client tests** for each server change, following the existing
    isolation, concealment and concurrency suites.
@@ -410,10 +455,12 @@ database, never on a developer's machine.
      entries listed, folder move, `rm -r`, `mkdir -p` then write, `npm install`
      rejected, read-only modes, links as symlinks.
    - Two mounts: changes visible within 1 s with no torn reads; a lost save returns
-     `ESTALE` and is logged.
+     `ESTALE` and is logged; a remote save between two chunk reads of a large file
+     returns `ESTALE` rather than mixed bytes.
    - Failures through toxiproxy: latency, server stopped, server hung, Ctrl-C on a hung
      read; recovery without remount.
-   - Sidecar layout: shared named volume to an unprivileged workload; killing the
+   - Sidecar layout: shared named volume to an unprivileged workload running as a
+     non-root user (`--uid`/`--gid` set to it), which can read and write; killing the
      sidecar makes `/.agent-fs/status` fail; a restart clears the stale mount.
    - `fsx` (random operations against a reference copy) and a `pjdfstest` subset
      excluding unsupported features (modes, owners, hard links, special files).
@@ -448,3 +495,8 @@ Ubuntu runners provide `/dev/fuse` and privileged containers).
 - Change notifications (long-poll on `changes.id`) for sub-second freshness.
 - FUSE passthrough (Linux 6.9+) for cached content.
 - macOS support (FUSE-T or NFS) for local development.
+- Keeping the opened version readable for open handles after a remote save (needs
+  per-reader blob retention).
+- Per-process conflict tracking, if one mount ever serves several independent actors.
+- One upload instead of two for shell redirection (needs a "no more writes" signal
+  FUSE does not provide).
