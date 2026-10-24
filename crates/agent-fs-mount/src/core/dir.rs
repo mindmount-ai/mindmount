@@ -63,23 +63,20 @@ impl MountCore {
     }
 
     async fn folder_entries(&self, ino: Ino) -> Result<Vec<(String, Attr)>, Errno> {
-        let path = self.path_of(ino)?;
-        let local_only = self
-            .inner
-            .inodes
-            .lock()
-            .unwrap()
-            .get(ino)
-            .map(|inode| inode.origin)
-            == Some(Origin::LocalFolder);
+        let (path, kind, origin) = {
+            let inodes = self.inner.inodes.lock().unwrap();
+            let inode = inodes.get(ino).ok_or(Errno::ENOENT)?;
+            (inode.path.clone(), inode.kind, inode.origin)
+        };
+        if kind != Kind::Dir {
+            return Err(Errno::ENOTDIR);
+        }
+        let local_only = origin == Origin::LocalFolder;
         let mut entries = if local_only {
             Vec::new()
         } else {
             self.list_server_folder(&path).await?
         };
-        if ino == ROOT_INO {
-            entries.retain(|(name, _)| name != STATUS_DIR_NAME);
-        }
         self.merge_local_children(&path, &mut entries);
         Ok(entries)
     }
@@ -106,6 +103,10 @@ impl MountCore {
                 }
             };
             for meta in page.entries {
+                let hidden = path == &self.inner.config.root && meta.name == STATUS_DIR_NAME;
+                if hidden {
+                    continue;
+                }
                 let child = path.join(&meta.name).map_err(join_errno)?;
                 entries.push((meta.name.clone(), self.record_meta(&child, meta)));
             }
@@ -141,5 +142,145 @@ impl MountCore {
             .and_then(|inode| inode.path.parent())
             .and_then(|parent| inodes.find(&parent))
             .unwrap_or(ROOT_INO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use agent_fs_testkit::TestServer;
+
+    use crate::config::MountConfig;
+    use crate::notify::RecordingNotifier;
+
+    use super::*;
+
+    struct Fixture {
+        server: TestServer,
+        core: MountCore,
+        _cache: tempfile::TempDir,
+    }
+
+    async fn fixture() -> Fixture {
+        let server = TestServer::spawn().await;
+        let cache = tempfile::tempdir().unwrap();
+        let config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
+        let core = MountCore::new(
+            config,
+            server.client(),
+            Arc::new(RecordingNotifier::default()),
+        )
+        .unwrap();
+        Fixture {
+            server,
+            core,
+            _cache: cache,
+        }
+    }
+
+    fn p(raw: &str) -> FsPath {
+        FsPath::parse(raw).unwrap()
+    }
+
+    fn add_local(core: &MountCore, path: &str, kind: Kind, origin: Origin) -> Ino {
+        core.inner
+            .inodes
+            .lock()
+            .unwrap()
+            .add_local(&p(path), kind, origin)
+    }
+
+    async fn listed(core: &MountCore, ino: Ino) -> Vec<DirItem> {
+        let fh = core.opendir(ino).await.unwrap();
+        core.readdir(fh, 0).unwrap()
+    }
+
+    async fn folder_ino(f: &Fixture, path: &str) -> Ino {
+        let meta = f.core.fetch_meta(&p(path)).await.unwrap().unwrap();
+        f.core.attr_of(&p(path), &meta).ino
+    }
+
+    #[tokio::test]
+    async fn local_names_sort_in_among_server_names() {
+        let f = fixture().await;
+        f.server.client().put(&p("/d/a"), "x", None).await.unwrap();
+        f.server.client().put(&p("/d/c"), "x", None).await.unwrap();
+        let d = folder_ino(&f, "/d").await;
+        add_local(&f.core, "/d/b", Kind::File, Origin::PendingCreate);
+        let names: Vec<String> = listed(&f.core, d)
+            .await
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        assert_eq!(names, [".", "..", "a", "b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn a_server_name_wins_over_a_local_entry_of_the_same_name() {
+        let f = fixture().await;
+        f.server
+            .client()
+            .put(&p("/d/a"), "xyz", None)
+            .await
+            .unwrap();
+        let d = folder_ino(&f, "/d").await;
+        add_local(&f.core, "/d/a", Kind::File, Origin::PendingCreate);
+        let items = listed(&f.core, d).await;
+        let a: Vec<&DirItem> = items.iter().filter(|i| i.name == "a").collect();
+        assert_eq!(a.len(), 1);
+        assert_eq!(
+            a[0].attr.size, 3,
+            "the server's record, not the empty local one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_folder_lists_only_local_children_without_asking_the_server() {
+        let f = fixture().await;
+        let folder = add_local(&f.core, "/new", Kind::Dir, Origin::LocalFolder);
+        add_local(&f.core, "/new/file", Kind::File, Origin::PendingCreate);
+        add_local(&f.core, "/new/sub", Kind::Dir, Origin::LocalFolder);
+        let before = f.core.request_counts();
+        let items = listed(&f.core, folder).await;
+        let seen: Vec<(&str, Kind)> = items
+            .iter()
+            .map(|i| (i.name.as_str(), i.attr.kind))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (".", Kind::Dir),
+                ("..", Kind::Dir),
+                ("file", Kind::File),
+                ("sub", Kind::Dir)
+            ]
+        );
+        assert_eq!(f.core.request_counts().since(&before).total(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_hidden_status_folder_gets_no_inode() {
+        let f = fixture().await;
+        f.server
+            .client()
+            .put(&p("/.agent-fs/real.txt"), "x", None)
+            .await
+            .unwrap();
+        listed(&f.core, ROOT_INO).await;
+        assert_eq!(
+            f.core.inner.inodes.lock().unwrap().find(&p("/.agent-fs")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn opendir_on_a_file_is_not_a_directory() {
+        let f = fixture().await;
+        f.server.client().put(&p("/f"), "x", None).await.unwrap();
+        let file = folder_ino(&f, "/f").await;
+        let before = f.core.request_counts();
+        assert_eq!(f.core.opendir(file).await.unwrap_err(), Errno::ENOTDIR);
+        assert_eq!(f.core.request_counts().since(&before).total(), 0);
     }
 }
