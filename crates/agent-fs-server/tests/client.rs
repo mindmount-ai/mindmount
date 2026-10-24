@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_fs_client::{Auth, Client, ClientConfig, ClientError, RetryPolicy};
+use agent_fs_client::{Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy};
 use agent_fs_proto::api::{EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest};
 use agent_fs_proto::error::ErrorCode;
 use axum::Router;
@@ -425,4 +425,49 @@ async fn an_upload_may_take_longer_than_the_stall_timeout_to_be_answered() {
     let started = std::time::Instant::now();
     fs.put(&p("/a"), "x", None).await.unwrap();
     assert!(started.elapsed() > Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn conditional_and_ranged_reads() {
+    let app = TestApp::spawn().await;
+    let fs = client(&app);
+    let etag = fs
+        .put(&p("/c.txt"), "0123456789", None)
+        .await
+        .unwrap()
+        .etag
+        .unwrap();
+
+    let unchanged = fs.get_if_changed(&p("/c.txt"), Some(&etag)).await.unwrap();
+    assert!(matches!(unchanged, Fetched::NotModified), "{unchanged:?}");
+    match fs.get_if_changed(&p("/c.txt"), None).await.unwrap() {
+        Fetched::Content { bytes, etag: tag } => {
+            assert_eq!(bytes.as_ref(), b"0123456789");
+            assert_eq!(tag, etag);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fs.read_range(&p("/c.txt"), 2..5, &etag)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"234"
+    );
+    assert!(
+        fs.read_range(&p("/c.txt"), 20..30, &etag)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fs.read_range(&p("/c.txt"), 3..3, &etag)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    fs.put(&p("/c.txt"), "changed", None).await.unwrap();
+    let stale = fs.read_range(&p("/c.txt"), 0..2, &etag).await.unwrap_err();
+    assert_eq!(stale.code(), Some(ErrorCode::VersionConflict));
 }

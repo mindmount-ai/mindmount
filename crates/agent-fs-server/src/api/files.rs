@@ -9,9 +9,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::headers::{
-    CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER, byte_range, content_digest,
-    content_length, entry_response, json_header, json_object_header, media_type_for, precondition,
-    text_header,
+    CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER, byte_range, check_read_if_match,
+    content_digest, content_length, entry_response, json_header, json_object_header,
+    media_type_for, precondition, text_header,
 };
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -246,6 +246,7 @@ async fn load_live_read(
     request: &ReadRequest<'_>,
 ) -> AppResult<Result<FileRead, Response>> {
     let tag = etag(node.id, node.version);
+    check_read_if_match(request.headers, &tag)?;
     if let Some(response) = not_modified(request.headers, &tag) {
         return Ok(Err(response));
     }
@@ -289,6 +290,7 @@ async fn load_snapshot_read(
         .filter(|snapshot| snapshot.node_id == node.id)
         .ok_or_else(|| AppError::not_found(request.path))?;
     let tag = format!("\"{}:c{change_id}\"", node.id);
+    check_read_if_match(request.headers, &tag)?;
     if let Some(response) = not_modified(request.headers, &tag) {
         return Ok(Err(response));
     }
@@ -362,8 +364,8 @@ fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
 
 #[utoipa::path(
     get, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file")),
-    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), (status = 404, body = agent_fs_proto::error::ApiError)),
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
+    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), (status = 412, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
     tag = "files"
 )]
 pub async fn get_file(
@@ -413,8 +415,8 @@ pub async fn get_file(
 
 #[utoipa::path(
     head, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file")),
-    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), (status = 404, body = agent_fs_proto::error::ApiError)),
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
+    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), (status = 412, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
     tag = "files"
 )]
 pub async fn head_file(

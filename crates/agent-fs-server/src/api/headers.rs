@@ -77,6 +77,23 @@ pub fn request_context(
     Ok(RequestContext::new(caller, context))
 }
 
+/// RFC 9110 `If-Match` on a read: absent, `*`, or a list naming `tag` passes; anything else
+/// is `412`. Callers run it after access checks, so a hidden file still answers `404`.
+pub fn check_read_if_match(headers: &HeaderMap, tag: &str) -> AppResult<()> {
+    let Some(value) = text_header(headers, header::IF_MATCH.as_str())? else {
+        return Ok(());
+    };
+    let matches = value
+        .split(',')
+        .map(str::trim)
+        .any(|candidate| candidate == ANY_ETAG || candidate == tag);
+    if matches {
+        Ok(())
+    } else {
+        Err(AppError::version_conflict("file changed since it was read"))
+    }
+}
+
 pub fn text_header(headers: &HeaderMap, name: &str) -> AppResult<Option<String>> {
     headers
         .get(name)

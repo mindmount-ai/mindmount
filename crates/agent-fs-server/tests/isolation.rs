@@ -226,6 +226,11 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
             404,
             "HEAD {path}"
         );
+        assert_eq!(
+            status_of(b.file(Method::GET, path).header("if-match", "*")).await,
+            404,
+            "GET {path} with If-Match"
+        );
     }
     let snapshot = b.request(
         Method::GET,

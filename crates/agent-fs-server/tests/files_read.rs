@@ -1,6 +1,7 @@
 mod common;
 
-use common::{Actor, TestApp};
+use agent_fs_proto::error::{ApiError, ErrorCode};
+use common::{Actor, TestApp, restrict};
 use reqwest::Method;
 
 #[tokio::test]
@@ -240,4 +241,73 @@ async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
     assert_eq!(get(narrow, "/hid/l/sub").await.status(), 404);
     let wide = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/pub", "/shared"]));
     assert_eq!(get(wide, "/pub/l/sub").await.status(), 409);
+}
+
+fn etag_header(response: &reqwest::Response) -> String {
+    response.headers()["etag"].to_str().unwrap().to_owned()
+}
+
+async fn read_with(
+    app: &TestApp,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> reqwest::Response {
+    let mut builder = app.root().request(method, &Actor::file_url(path));
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.send().await.unwrap()
+}
+
+#[tokio::test]
+async fn if_match_on_a_read_serves_only_the_version_it_names() {
+    let app = TestApp::spawn().await;
+    let etag = etag_header(&app.root().put_text("/r.md", "0123456789").await);
+
+    let current = read_with(&app, Method::GET, "/r.md", &[("if-match", &etag)]).await;
+    assert_eq!(current.status(), 200);
+    let any = read_with(&app, Method::GET, "/r.md", &[("if-match", "*")]).await;
+    assert_eq!(any.status(), 200);
+    let ranged = read_with(
+        &app,
+        Method::GET,
+        "/r.md",
+        &[("if-match", &etag), ("range", "bytes=2-4")],
+    )
+    .await;
+    assert_eq!(ranged.status(), 206);
+    assert_eq!(ranged.text().await.unwrap(), "234");
+
+    app.root().put_text("/r.md", "changed").await;
+    for headers in [
+        vec![("if-match", etag.as_str())],
+        vec![("if-match", etag.as_str()), ("range", "bytes=0-1")],
+    ] {
+        let stale = read_with(&app, Method::GET, "/r.md", &headers).await;
+        assert_eq!(stale.status(), 412, "{headers:?}");
+        let error: ApiError = stale.json().await.unwrap();
+        assert_eq!(error.code, ErrorCode::VersionConflict);
+    }
+    let stale_head = read_with(&app, Method::HEAD, "/r.md", &[("if-match", &etag)]).await;
+    assert_eq!(stale_head.status(), 412);
+}
+
+#[tokio::test]
+async fn if_match_on_a_missing_or_hidden_file_answers_like_without_it() {
+    let app = TestApp::spawn().await;
+    let stale = "\"00000000-0000-0000-0000-000000000000:1\"";
+    let missing = read_with(&app, Method::GET, "/nope.md", &[("if-match", stale)]).await;
+    assert_eq!(missing.status(), 404);
+
+    app.root().put_text("/private/s.md", "x").await;
+    restrict(&app, "/private", "bob").await;
+    let hidden = app
+        .user("alice")
+        .request(Method::GET, &Actor::file_url("/private/s.md"))
+        .header("if-match", stale)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), 404);
 }

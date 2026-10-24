@@ -179,6 +179,17 @@ impl ClientError {
 
 pub type Result<T> = std::result::Result<T, ClientError>;
 
+/// A conditional read's outcome.
+#[derive(Debug)]
+pub enum Fetched {
+    /// The client's copy (its `If-None-Match` tag) is current.
+    NotModified,
+    Content {
+        bytes: Bytes,
+        etag: String,
+    },
+}
+
 /// Whether a request should be sent again after a transient failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Retry {
@@ -228,10 +239,6 @@ impl TokenFile {
 /// A whole response, read inside the attempt that produced it.
 struct Buffered {
     status: StatusCode,
-    #[expect(
-        dead_code,
-        reason = "read by the ranged and conditional reads of later tasks"
-    )]
     headers: HeaderMap,
     body: Bytes,
 }
@@ -583,6 +590,70 @@ impl Client {
             .await?
             .checked()?
             .body)
+    }
+
+    /// The whole file unless `if_none_match` still names its current version.
+    pub async fn get_if_changed(
+        &self,
+        path: &FsPath,
+        if_none_match: Option<&str>,
+    ) -> Result<Fetched> {
+        let mut builder = self.request(Method::GET, &Self::file_url(path));
+        if let Some(tag) = if_none_match {
+            builder = builder.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+        // Buffered: a body cut off mid-way is retried.
+        let answer = self
+            .send_buffered_within(builder, Retry::Yes, Some(self.config.stall_timeout))
+            .await?;
+        if answer.status == StatusCode::NOT_MODIFIED {
+            return Ok(Fetched::NotModified);
+        }
+        let answer = answer.checked()?;
+        let etag = answer
+            .headers
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .ok_or(ClientError::MissingHeader("ETag"))?;
+        Ok(Fetched::Content {
+            bytes: answer.body,
+            etag,
+        })
+    }
+
+    /// Bytes `range` of the version `if_match` names; `412` (`VersionConflict`) once the file
+    /// changed. A range past the end returns the bytes that exist, possibly none.
+    pub async fn read_range(
+        &self,
+        path: &FsPath,
+        range: std::ops::Range<u64>,
+        if_match: &str,
+    ) -> Result<Bytes> {
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        let builder = self
+            .request(Method::GET, &Self::file_url(path))
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes={}-{}", range.start, range.end - 1),
+            )
+            .header(reqwest::header::IF_MATCH, if_match);
+        let answer = self
+            .send_buffered_within(builder, Retry::Yes, Some(self.config.stall_timeout))
+            .await?
+            .checked()?;
+        let partial = answer.status == StatusCode::PARTIAL_CONTENT;
+        let bytes = answer.body;
+        if partial {
+            return Ok(bytes);
+        }
+        // The server answers a range it cannot satisfy with the whole body.
+        let length = bytes.len() as u64;
+        let start = usize::try_from(range.start.min(length)).unwrap_or(usize::MAX);
+        let end = usize::try_from(range.end.min(length)).unwrap_or(usize::MAX);
+        Ok(bytes.slice(start..end))
     }
 
     pub async fn move_path(

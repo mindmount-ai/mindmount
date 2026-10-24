@@ -696,3 +696,43 @@ async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
         .unwrap();
     assert_eq!(body, "another file");
 }
+
+#[tokio::test]
+async fn if_match_reads_racing_a_write_never_mix_versions() {
+    let app = TestApp::spawn().await;
+    let old_etag = app.root().put_text("/m.md", "old content").await.headers()["etag"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let reads = (0..WRITERS).map(|_| {
+        let etag = old_etag.clone();
+        let actor = app.root();
+        async move {
+            let response = actor
+                .request(Method::GET, &Actor::file_url("/m.md"))
+                .header("if-match", etag)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let served_etag = response
+                .headers()
+                .get("etag")
+                .map(|value| value.to_str().unwrap().to_owned());
+            (status, served_etag, response.text().await.unwrap())
+        }
+    });
+    let writer = app.root();
+    let write = writer.put_text("/m.md", "new content");
+    let (answers, _) = futures::future::join(join_all(reads), write).await;
+    for (status, served_etag, body) in answers {
+        match status {
+            200 => {
+                assert_eq!(served_etag.as_deref(), Some(old_etag.as_str()));
+                assert_eq!(body, "old content");
+            }
+            412 => {}
+            other => panic!("unexpected status {other}: {body}"),
+        }
+    }
+}
