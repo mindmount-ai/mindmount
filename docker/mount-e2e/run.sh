@@ -45,13 +45,14 @@ try:
     print('saved' if get('$held/held.txt') == HELD_CONTENT else 'different')
 except Exception as error:
     print(f'missing ({error})')
-" 2>/dev/null || true)
+" || true)
 echo "unclosed write after SIGTERM: $saved"
 if [ "$saved" != saved ]; then
   "${compose[@]}" logs mount-b 2>&1 | grep -q "$held/held.txt.*not saved before shutdown" \
     || fail "the unclosed write was neither saved nor logged as unsaved"
 fi
-runner sh -c 'pkill -f hold_open.py; pkill -f "sleep 600"; true'
+# The bracket keeps pkill from matching this very shell's command line.
+runner sh -c 'pkill -f "[h]old_open.py"; pkill -f "[s]leep 600"; true'
 
 echo "== sidecar death is visible to the workload"
 "${compose[@]}" kill -s SIGKILL mount-a
