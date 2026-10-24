@@ -822,3 +822,39 @@ async fn a_conditional_replace_and_a_write_to_its_target_have_one_winner_in_eith
         assert_eq!(statuses, [200, 412], "move first: {move_first}");
     }
 }
+
+#[tokio::test]
+async fn concurrent_appends_with_one_version_have_exactly_one_winner() {
+    let app = TestApp::spawn().await;
+    let etag = etag_of(&app.root().put_text("/log.md", "base").await);
+    let appends = (0..WRITERS).map(|i| {
+        let etag = etag.clone();
+        let actor = app.root();
+        async move {
+            actor
+                .request(
+                    Method::POST,
+                    &format!("{}?append", Actor::file_url("/log.md")),
+                )
+                .header("if-match", etag)
+                .body(format!("+{i}"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    });
+    let statuses = join_all(appends).await;
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(statuses.iter().filter(|s| **s == 412).count(), WRITERS - 1);
+    let content = app.root().get_file("/log.md").await.text().await.unwrap();
+    assert!(
+        content.starts_with("base+") && content.len() == "base+0".len(),
+        "{content}"
+    );
+}

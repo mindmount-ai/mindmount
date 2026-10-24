@@ -89,6 +89,8 @@ pub struct WriteRequest<'a> {
     pub precondition: Precondition,
     /// Audit op for both create and update; `None` means create/write.
     pub op_override: Option<ChangeOp>,
+    /// The write is an append, so a key it carries is recorded as the append's.
+    pub is_append: bool,
 }
 
 pub struct WriteOutcome {
@@ -401,12 +403,17 @@ async fn remember_write(
     request: &RequestContext,
     outcome: &WriteOutcome,
     requested: &FsPath,
+    is_append: bool,
 ) -> AppResult<()> {
     if request.idempotency_key.is_none() {
         return Ok(());
     }
     let body = to_json(&outcome.entry(requested))?;
-    let operation = KeyedOperation::Put(requested);
+    let operation = if is_append {
+        KeyedOperation::Append(requested)
+    } else {
+        KeyedOperation::Put(requested)
+    };
     remember(
         conn,
         tenant,
@@ -437,7 +444,15 @@ pub async fn commit_write(
         };
         check_file_write(&mut tx, tenant, caller, &resolved).await?;
         let outcome = write_locked(&mut tx, tenant, caller, request, write, &resolved).await?;
-        remember_write(&mut tx, tenant, request, &outcome, write.path).await?;
+        remember_write(
+            &mut tx,
+            tenant,
+            request,
+            &outcome,
+            write.path,
+            write.is_append,
+        )
+        .await?;
         tx.commit().await?;
         return Ok(outcome);
     }

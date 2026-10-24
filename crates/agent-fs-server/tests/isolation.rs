@@ -247,6 +247,15 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     assert_eq!(presigned.status(), 404, "no presigned URL for A's blob");
     assert!(presigned.headers().get("location").is_none());
     assert_eq!(status_of(b.file(Method::DELETE, SECRET_PATH)).await, 404);
+    let append = b
+        .request(
+            Method::POST,
+            "/v1/files/{*path}",
+            &format!("{}?append", Actor::file_url(SECRET_PATH)),
+        )
+        .header("if-match", a.secret.etag.clone().unwrap())
+        .body("x");
+    assert_eq!(status_of(append).await, 404, "append to A's file");
 
     let stat = b
         .request(Method::GET, "/v1/stat", "/v1/stat")
@@ -728,12 +737,13 @@ async fn the_route_list_is_read_from_the_router() {
     for expected in [
         "GET /v1/files/{*path}",
         "HEAD /v1/files/{*path}",
+        "POST /v1/files/{*path}",
         "PATCH /v1/metadata",
         "DELETE /v1/acl",
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 29, "{operations:?}");
+    assert_eq!(operations.len(), 30, "{operations:?}");
 }
 
 async fn jwt_put(app: &TestApp, token: &str, fs_path: &str, body: &str) -> u16 {

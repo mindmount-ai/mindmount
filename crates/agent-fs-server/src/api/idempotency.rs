@@ -63,7 +63,9 @@ pub async fn or_replay(
 fn replayed(remembered: Remembered, operation: KeyedOperation<'_>) -> AppResult<Response> {
     let Remembered { status, body } = remembered;
     Ok(match operation {
-        KeyedOperation::Put(_) => entry_response(status, stored_body(body)?),
+        KeyedOperation::Put(_) | KeyedOperation::Append(_) => {
+            entry_response(status, stored_body(body)?)
+        }
         KeyedOperation::Move { .. } => {
             (status, Json(stored_body::<MoveResponse>(body)?)).into_response()
         }

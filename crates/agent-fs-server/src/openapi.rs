@@ -13,6 +13,7 @@ use crate::api::{admin, batch, browse, files, history, search, tree_ops};
         files::head_file,
         files::put_file,
         files::delete_file_handler,
+        files::append_file,
         browse::stat,
         browse::list,
         admin::get_settings,

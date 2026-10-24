@@ -484,6 +484,7 @@ pub async fn restore(
         external_key: None,
         precondition,
         op_override: Some(ChangeOp::Restore),
+        is_append: false,
     };
     let outcome = commit_write(state, tenant, caller, request, &write).await?;
     if let Some(orphan) = outcome.orphaned_upload {

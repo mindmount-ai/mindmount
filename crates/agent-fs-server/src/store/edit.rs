@@ -117,6 +117,7 @@ pub async fn edit_file(
                 version,
             },
             op_override: Some(ChangeOp::Edit),
+            is_append: false,
         };
         let outcome = write_locked(&mut tx, tenant, caller, request, &write, &resolved).await?;
         tx.commit().await?;

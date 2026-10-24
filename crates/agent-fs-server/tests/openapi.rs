@@ -35,10 +35,10 @@ const EXPECTED_PATHS: [&str; 21] = [
     "/v1/lookup",
 ];
 
-/// The method routes in `api::routes`: files GET/HEAD/PUT/DELETE (4), settings GET/PUT (2),
+/// The method routes in `api::routes`: files GET/HEAD/PUT/DELETE/POST (5), settings GET/PUT (2),
 /// acl GET/PUT/DELETE (3), anchors PUT/DELETE (2), links POST/DELETE (2), and one each for
 /// the other 16 paths.
-const EXPECTED_OPERATIONS: usize = 29;
+const EXPECTED_OPERATIONS: usize = 30;
 
 const OPENAPI_METHODS: [&str; 5] = ["get", "head", "put", "post", "delete"];
 const OPENAPI_PATCH: &str = "patch";

@@ -1,9 +1,14 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::etag;
 use axum::body::Body;
 use axum::extract::{OriginalUri, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -22,8 +27,8 @@ use crate::ingest::{IngestLimits, ingest};
 use crate::store::access::{Need, check_requested_path};
 use crate::store::audit::RequestContext;
 use crate::store::files::{
-    WriteRequest, blob_object_key, check_existing_file, check_file_write, commit_write,
-    delete_file, delete_orphaned_upload, read_inline_content, validate_external_key,
+    Precondition, WriteRequest, blob_object_key, check_existing_file, check_file_write,
+    commit_write, delete_file, delete_orphaned_upload, read_inline_content, validate_external_key,
 };
 use crate::store::history::visible_snapshot;
 use crate::store::idempotency::KeyedOperation;
@@ -123,6 +128,7 @@ pub async fn put_file(
             external_key,
             precondition,
             op_override: None,
+            is_append: false,
         };
         let outcome = commit_write(&state, tenant, &caller, &request, &write).await?;
         let response = entry_response(outcome.status(), outcome.entry(&path));
@@ -475,4 +481,198 @@ pub async fn delete_file_handler(
         .map(|()| StatusCode::NO_CONTENT.into_response());
     let operation = KeyedOperation::Delete(&path);
     or_replay(&state, tenant, &caller, &request, operation, deleted).await
+}
+
+#[derive(Deserialize, Default)]
+pub struct AppendQuery {
+    /// Present (with any value, or none) on an append.
+    pub append: Option<String>,
+}
+
+/// The file's content as it is now.
+enum CurrentContent {
+    Inline(String),
+    Blob(BlobKey),
+}
+
+/// The version an append was asked to extend.
+#[derive(Clone, Copy)]
+struct AppendBase {
+    node_id: Uuid,
+    version: i64,
+}
+
+struct AppendRequest<'a> {
+    path: &'a FsPath,
+    base: AppendBase,
+    suffix: Body,
+    suffix_length: Option<u64>,
+}
+
+/// Loads the file under the caller's write checks and compares it with their `If-Match`
+/// before any byte is read. The read transaction ends before the caller streams anything.
+async fn load_for_append(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    path: &FsPath,
+    base: AppendBase,
+) -> AppResult<(NodeRow, CurrentContent)> {
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let resolved = resolve(
+        &mut tx,
+        tenant,
+        path,
+        FollowFinal::Yes,
+        state.config.limits.max_link_hops,
+    )
+    .await?;
+    let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Write).await?;
+    if (node.id, node.version) != (base.node_id, base.version) {
+        return Err(AppError::version_conflict("file changed since it was read"));
+    }
+    let content = match &node.blob_sha256 {
+        None => CurrentContent::Inline(read_inline_content(&mut tx, tenant, node.id).await?),
+        Some(sha) => CurrentContent::Blob(blob_object_key(&mut tx, tenant, sha).await?),
+    };
+    tx.rollback().await?;
+    Ok((node, content))
+}
+
+/// Streams the current content, remembering the first failure in `failure`: `ingest` reports
+/// any stream error as a client upload error (400), which a storage fault is not.
+fn current_content_stream(
+    state: &AppState,
+    content: CurrentContent,
+    failure: Arc<Mutex<Option<AppError>>>,
+) -> BoxStream<'static, Result<Bytes, String>> {
+    let remember = move |error: AppError| {
+        let message = error.to_string();
+        *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        message
+    };
+    match content {
+        CurrentContent::Inline(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
+        CurrentContent::Blob(key) => {
+            let blobs = state.blobs.clone();
+            stream::once(async move {
+                let object = blobs.get(&key, None).await.map_err(AppError::from);
+                match object {
+                    Ok(object) => object.map_err(AppError::from).boxed(),
+                    Err(error) => stream::once(async move { Err(error) }).boxed(),
+                }
+            })
+            .flatten()
+            .map_err(remember)
+            .boxed()
+        }
+    }
+}
+
+/// Writes the current content followed by the request's body, as a `PUT` of the whole would.
+async fn append_to(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    append: AppendRequest<'_>,
+) -> AppResult<Response> {
+    let AppendRequest {
+        path,
+        base,
+        suffix,
+        suffix_length,
+    } = append;
+    let (node, current) = load_for_append(state, tenant, caller, path, base).await?;
+    let max_file_bytes = state.config.limits.max_file_bytes;
+    let current_size = u64::try_from(node.size_bytes.unwrap_or(0)).unwrap_or(0);
+    if suffix_length.is_some_and(|length| current_size.saturating_add(length) > max_file_bytes) {
+        return Err(AppError::too_large(format!(
+            "file exceeds {max_file_bytes} bytes"
+        )));
+    }
+    let current_failure = Arc::new(Mutex::new(None));
+    let head = current_content_stream(state, current, current_failure.clone());
+    let tail = suffix.into_data_stream().map_err(|error| error.to_string());
+    let ingested = ingest(
+        Box::pin(head.chain(tail)),
+        state.blobs.as_ref(),
+        tenant,
+        &ingest_limits(state, tenant).await?,
+        None,
+        &state.upload_slots,
+    )
+    .await;
+    let ingested = match ingested {
+        Ok(ingested) => ingested,
+        Err(error) => {
+            let current_error = current_failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            return Err(current_error.unwrap_or(error));
+        }
+    };
+    let write = WriteRequest {
+        path,
+        content: &ingested,
+        media_type: None,
+        metadata: None,
+        external_key: None,
+        precondition: Precondition::IfMatch {
+            node_id: base.node_id,
+            version: base.version,
+        },
+        op_override: None,
+        is_append: true,
+    };
+    let outcome = commit_write(state, tenant, caller, request, &write).await?;
+    let response = entry_response(outcome.status(), outcome.entry(path));
+    if let Some(orphan) = outcome.orphaned_upload {
+        delete_orphaned_upload(state.blobs.clone(), orphan);
+    }
+    Ok(response)
+}
+
+#[utoipa::path(
+    post, path = "/v1/files/{path}",
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    request_body(content = Vec<u8>, description = "Bytes to append", content_type = "application/octet-stream"),
+    responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), (status = 400, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError), (status = 413, body = agent_fs_proto::error::ApiError)),
+    tag = "files"
+)]
+pub async fn append_file(
+    State(state): State<AppState>,
+    caller: Caller,
+    OriginalUri(uri): OriginalUri,
+    Query(query): Query<AppendQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> AppResult<Response> {
+    caller.require_write()?;
+    if query.append.is_none() {
+        return Err(AppError::invalid_request("POST on a file needs ?append"));
+    }
+    let path = path_from_uri(&uri)?;
+    check_requested_path(&caller, &path)?;
+    let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
+        return Err(AppError::invalid_request("append needs If-Match"));
+    };
+    let context = json_header(
+        &headers,
+        CONTEXT_HEADER,
+        state.config.limits.context_header_max_bytes,
+    )?;
+    let request =
+        RequestContext::new(&caller, context).with_idempotency_key(idempotency_key(&headers)?);
+    let tenant = state.tenant_id(&caller).await?;
+    let append = AppendRequest {
+        path: &path,
+        base: AppendBase { node_id, version },
+        suffix: body,
+        suffix_length: content_length(&headers),
+    };
+    let appended = append_to(&state, tenant, &caller, &request, append).await;
+    let operation = KeyedOperation::Append(&path);
+    or_replay(&state, tenant, &caller, &request, operation, appended).await
 }

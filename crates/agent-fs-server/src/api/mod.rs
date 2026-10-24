@@ -45,7 +45,8 @@ pub fn routes(limits: &Limits) -> Router<AppState> {
             get(files::get_file)
                 .head(files::head_file)
                 .put(files::put_file)
-                .delete(files::delete_file_handler),
+                .delete(files::delete_file_handler)
+                .post(files::append_file),
         )
         .route("/v1/stat", get(browse::stat))
         .route("/v1/list", get(browse::list))
