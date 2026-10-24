@@ -59,6 +59,14 @@ pub enum Lookup {
     },
 }
 
+/// One `readdir` entry. `offset` is the cookie of the *next* entry (FUSE convention).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirItem {
+    pub offset: u64,
+    pub name: String,
+    pub attr: Attr,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Owner {
     pub uid: u32,

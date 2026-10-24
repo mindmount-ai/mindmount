@@ -19,7 +19,7 @@ pub mod core;
 // #[cfg(target_os = "linux")] pub mod adapter;  // Task 12
 // #[cfg(target_os = "linux")] pub mod runner;   // Task 12
 
-pub use attr::{Attr, Entry, Ino, Kind, Lookup};
+pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup};
 pub use config::{MountConfig, MountSettings};
 pub use core::MountCore;
 pub use errno::Errno;

@@ -1,3 +1,4 @@
+mod dir;
 mod lookup;
 
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use agent_fs_client::Client;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-use crate::attr::{Attr, Entry, Ino, Kind, Owner, link_text};
+use crate::attr::{Attr, DirItem, Entry, Ino, Kind, Owner, link_text};
 use crate::config::MountConfig;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::inodes::{InodeTable, Origin};
@@ -38,10 +39,11 @@ pub(crate) struct Inner {
     pub inodes: Mutex<InodeTable>,
     pub meta: Mutex<MetaCache>,
     pub errors: ErrorLog,
-    #[expect(dead_code, reason = "first used by opendir (Task 4)")]
     pub next_fh: AtomicU64,
     #[expect(dead_code, reason = "first used by open (Task 5)")]
     pub handles: Mutex<HashMap<u64, Handle>>,
+    /// Open directories: the listing taken at `opendir`, paged by `readdir`.
+    pub dirs: Mutex<HashMap<u64, Vec<DirItem>>>,
     /// Concurrency model rule 1.
     pub locks: InodeLocks,
 }
@@ -72,6 +74,7 @@ impl MountCore {
             errors: ErrorLog::new(config.error_log_capacity),
             next_fh: AtomicU64::new(1),
             handles: Mutex::new(HashMap::new()),
+            dirs: Mutex::new(HashMap::new()),
             locks: InodeLocks::default(),
             config,
         };
@@ -134,14 +137,12 @@ impl MountCore {
         }
     }
 
-    #[expect(dead_code, reason = "first used by opendir (Task 4)")]
     pub(crate) fn new_fh(&self) -> u64 {
         self.inner.next_fh.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Stores a record just received from the server and returns its attributes (assigning
     /// the inode). Never pass a record read from the cache: storing restarts its freshness.
-    #[expect(dead_code, reason = "first used by readdir (Task 4)")]
     pub(crate) fn record_meta(&self, path: &FsPath, meta: EntryMeta) -> Attr {
         let attr = self.attr_of(path, &meta);
         self.inner.meta.lock().unwrap().put(path.clone(), meta);
