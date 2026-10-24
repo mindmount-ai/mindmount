@@ -157,6 +157,18 @@ impl OpenMode {
     }
 }
 
+/// What `statfs` reports. The server has no fixed capacity, so the numbers are synthetic:
+/// large enough that tools which check free space (`df`, installers) go ahead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatFs {
+    pub blocks: u64,
+    pub free_blocks: u64,
+    pub block_size: u32,
+    pub files: u64,
+    pub free_files: u64,
+    pub name_max: u32,
+}
+
 /// `setattr` changes the mount acts on; mode, owner and times are accepted and not stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SetAttr {

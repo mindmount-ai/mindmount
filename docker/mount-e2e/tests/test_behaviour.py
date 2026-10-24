@@ -19,6 +19,10 @@ def sh(command):
     return subprocess.run(["sh", "-c", command], check=True, capture_output=True, text=True).stdout
 
 
+def test_statfs_reports_free_space():
+    assert os.statvfs(MOUNT_A).f_bavail > 0
+
+
 def test_append_and_redirect(folder):
     path = f"{MOUNT_A}{folder}/f"
     os.makedirs(os.path.dirname(path))

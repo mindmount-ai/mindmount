@@ -401,6 +401,10 @@ mount root is hidden from the mount and cannot be created through it.
   buffer count, cache usage. Health checks read it; if the mount process is dead,
   reading it fails, unlike an empty folder.
 
+`statfs` (`df`, free-space checks) is answered from memory with a synthetic capacity:
+1 TiB in 4 KiB blocks, all free, 2^32 − 1 free inodes, names up to 255 bytes. The server
+has no fixed capacity, and tools that check free space before writing then go ahead.
+
 ## Errors and failures
 
 | Server / transport | Error number |
@@ -431,7 +435,6 @@ mount root is hidden from the mount and cannot be created through it.
 
 ## Known limitations
 
-- `df` on the mount shows 0 (`statfs` is not implemented).
 - A new file created inside a folder while that folder is being renamed can be saved
   under the old folder path (misplaced, not lost).
 - A large file saved remotely while open: the mount answers the next chunk read with

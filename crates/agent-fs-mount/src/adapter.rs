@@ -15,7 +15,7 @@ use fuser::{
     BsdFileFlags, Errno as FuseErrno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
     Generation, INodeNo, InitFlags, KernelConfig, LockOwner, Notifier, OpenFlags, RenameFlags,
     ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use tokio::runtime::Handle;
 
@@ -226,6 +226,21 @@ impl Filesystem for AgentFs {
             let result = core.setattr(ino.0, fh.map(|f| f.0), SetAttr { size }).await;
             reply_attr(reply, result);
         });
+    }
+
+    /// Synthetic capacity (`MountCore::statfs`): memory only, answered on the loop thread.
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let stats = self.core.statfs();
+        reply.statfs(
+            stats.blocks,
+            stats.free_blocks,
+            stats.free_blocks,
+            stats.files,
+            stats.free_files,
+            stats.block_size,
+            stats.name_max,
+            stats.block_size,
+        );
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {

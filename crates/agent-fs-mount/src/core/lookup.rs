@@ -5,13 +5,18 @@ use agent_fs_proto::path::FsPath;
 
 use crate::attr::{
     Attr, ERRORS_FILE_INO, Entry, Ino, Kind, Lookup, ROOT_INO, STATUS_DIR_INO, STATUS_FILE_INO,
+    StatFs,
 };
 use crate::errno::Errno;
-use crate::names::STATUS_DIR_NAME;
+use crate::names::{MAX_NAME_BYTES, STATUS_DIR_NAME};
 
 use super::MountCore;
 
 pub(crate) const ERRORS_FILE_NAME: &str = "errors";
+const STATFS_BLOCK_SIZE: u32 = 4096;
+/// 1 TiB: reported as both the size and the free space of the mount.
+const SYNTHETIC_CAPACITY_BYTES: u64 = 1 << 40;
+const SYNTHETIC_FILE_COUNT: u64 = u32::MAX as u64;
 /// While the last request failed this recently, the root answers from its last record.
 const RECENT_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 pub(crate) const STATUS_FILE_NAME: &str = "status";
@@ -144,6 +149,19 @@ impl MountCore {
             &target,
             &self.inner.config.root,
         ))
+    }
+
+    /// Synthetic capacity, answered without a request.
+    pub fn statfs(&self) -> StatFs {
+        let blocks = SYNTHETIC_CAPACITY_BYTES / u64::from(STATFS_BLOCK_SIZE);
+        StatFs {
+            blocks,
+            free_blocks: blocks,
+            block_size: STATFS_BLOCK_SIZE,
+            files: SYNTHETIC_FILE_COUNT,
+            free_files: SYNTHETIC_FILE_COUNT,
+            name_max: MAX_NAME_BYTES as u32,
+        }
     }
 
     fn virtual_entry_by_name(&self, name: &str) -> Option<Entry> {

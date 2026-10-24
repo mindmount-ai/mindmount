@@ -390,7 +390,6 @@ spec:
   uploaded: it is discarded when the mapping goes away and listed in `/.agent-fs/errors`.
 - Hard links, symlink creation, special files, owners and modes are not supported.
 - A mount does not tell its processes apart for conflicts: one mount, one actor.
-- `df` on the mount shows 0 (`statfs` is not implemented).
 - A new file created inside a folder while that folder is being renamed can be saved under
   the old folder path (misplaced, not lost).
 

@@ -21,7 +21,7 @@ pub mod runner;
 pub mod status;
 pub mod workdir;
 
-pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr};
+pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr, StatFs};
 pub use config::{MountConfig, MountSettings};
 pub use core::{MountCore, ShutdownReport};
 pub use errno::Errno;

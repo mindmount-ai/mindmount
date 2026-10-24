@@ -9,6 +9,17 @@ use agent_fs_proto::api::PrincipalType;
 use common::{Harness, p, unreachable_core};
 
 #[tokio::test]
+async fn statfs_reports_free_space_without_asking_the_server() {
+    let h = Harness::new().await;
+    let before = h.counts();
+    let stats = h.core.statfs();
+    assert!(stats.free_blocks > 0 && stats.free_blocks <= stats.blocks);
+    assert!(stats.free_files > 0);
+    assert_eq!((stats.block_size, stats.name_max), (4096, 255));
+    assert_eq!(h.counts().since(&before).total(), 0);
+}
+
+#[tokio::test]
 async fn finds_files_folders_and_links() {
     let h = Harness::new().await;
     h.put("/docs/a.md", "hello").await;
