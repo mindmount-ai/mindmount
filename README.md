@@ -394,6 +394,48 @@ spec:
 - A new file created inside a folder while that folder is being renamed can be saved under
   the old folder path (misplaced, not lost).
 
+## Mount benchmark
+
+`docker/mount-e2e/run.sh --bench` runs the smoothness benchmark (`tests/bench.py`) on
+mount B (direct to the server, no proxy) before the e2e suite, prints the table below, and
+fails when a target is missed; with `BENCH_ASSERT=0` it only reports. Requests are the
+mount's own counters from `/.agent-fs/status`, read through a descriptor held on
+`/.agent-fs` so that reading them never walks (and revalidates) the mount root.
+
+Measured 2026-10-25 on an Apple M4 Pro, Docker Desktop 29.7.2 (14 CPUs, 13.6 GiB for the
+VM), release builds from `docker/mount/Dockerfile` and the server `Dockerfile`. "Last run" is the full
+`BENCH_ASSERT=0 run.sh --bench` on a fresh stack; "range" covers five runs.
+
+| Operation | Spec target | Last run | Range (5 runs) | Met |
+|---|---|---|---|---|
+| `ls -l`, 20,000 entries | ≤ 1 s, ≤ 25 requests | 0.80 s, 23 (list 20, stat 3) | 0.74–1.07 s, 23–26 | mostly; time and count are borderline |
+| `find`, 5,120 files in 585 folders | ≤ 0.5 s | 0.49 s, 9 (read_batch 6, list 2, stat 1) | 0.49–0.66 s, always 9 | borderline (time only) |
+| First `grep -r` | ≤ 2 s | 2.02 s, 24 (read_batch 12) | 2.01–2.49 s, 24–47 (read_batch 12 or 18) | no |
+| Repeat `grep -r` | ≤ 1.5 s, list calls only | 1.65 s, 24 (read_batch 12, stat 9, list 3) | 1.65–1.80 s, 23–31 | no: the subtree is read again |
+| Editor-style save | ≤ 5 requests | 3 (put 1, move 1, stat 1) | 3 | yes |
+| 50 MB read, cold | ≥ 150 MB/s (≤ 0.33 s) | 0.72 s (69 MB/s), 172 ranges | 0.56–0.87 s, 166–182 ranges | no |
+| 50 MB read, repeat | no content `GET`/range, ≤ 1 `stat` | 0 requests, 0.01 s | 0 | yes |
+| `stat` of a cached entry | 0 requests | 0 | 0 | yes |
+| `>>` append to a 15 MB file | 1 request | 1 (append) | 1 | yes |
+
+The misses, diagnosed and not tuned away:
+
+- **50 MB cold read: 166–182 ranged `GET`s for 50 one-MiB chunks.** The kernel reads in
+  128 KiB pieces, several in flight. `fetch_chunk` does not join a fetch of the same chunk
+  that is already running, and every sequential read spawns a read-ahead of the next chunk,
+  so one chunk is fetched about 3.5 times. That is a request-count bug, and the main reason
+  throughput is about half the target.
+- **Repeat `grep -r` is not "list calls only".** After the 1 s freshness has passed, the
+  repeat walk is detected as recursive again and the subtree is read again with
+  `read-batch` (12 pages, inline content included), so its cost matches the first walk.
+  Meeting the target needs the repeat walk to revalidate by listing and reuse cached
+  content.
+- **First `grep -r`** sometimes reads the subtree twice (read_batch 18 instead of 12),
+  and is otherwise a time miss of a few percent on this machine.
+- **`ls -l` and `find`** have the expected request counts; their times straddle the
+  targets on Docker Desktop. `ls -l`'s `stat`s (3–6) revalidate the folders on the path,
+  plus, in slower runs, a few names whose 1 s TTL ran out before `ls` reached them.
+
 ## Development
 
 ```bash

@@ -57,7 +57,13 @@ services:
   mount-b:
     <<: *mount
     command: ["--server", "http://agent-fs:7070", "mount", "/share/b/fs", "--uid", "1000", "--gid", "1000"]
-    healthcheck: { test: ["CMD", "cat", "/share/b/fs/.agent-fs/status"], interval: 2s, retries: 60 }
+    # The benchmark counts mount B's requests. Once healthy, the check runs rarely: each
+    # check walks the mount root, which revalidates it with a `stat` when its 1 s TTL has passed.
+    healthcheck:
+      test: ["CMD", "cat", "/share/b/fs/.agent-fs/status"]
+      start_period: 120s
+      start_interval: 2s
+      interval: 600s
     depends_on: [agent-fs]
   mount-ro:
     <<: *mount

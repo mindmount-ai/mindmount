@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The real-mount suite. Every mount lives in a container; nothing is mounted on the host.
-# Usage (from apps/agent-fs): docker/mount-e2e/run.sh [pytest args]
+# Usage (from apps/agent-fs): docker/mount-e2e/run.sh [--bench] [pytest args]
+# --bench runs the smoothness benchmark first; it fails on a missed target unless BENCH_ASSERT=0.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 export AGENT_FS_SHARE_DIR="${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}"
@@ -19,6 +20,12 @@ runner() { "${compose[@]}" exec -T runner "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 "${compose[@]}" up -d --build --wait
+
+if [[ "${1:-}" == "--bench" ]]; then
+  shift
+  echo "== benchmark"
+  "${compose[@]}" exec -T -e BENCH_ASSERT="${BENCH_ASSERT:-1}" runner python3 /tests/bench.py
+fi
 
 echo "== pytest"
 runner pytest -q -p no:cacheprovider /tests "$@"
