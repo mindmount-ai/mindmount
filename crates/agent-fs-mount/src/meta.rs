@@ -23,6 +23,12 @@ impl MetaCache {
         self.records.insert(path, (meta, Instant::now()));
     }
 
+    /// Stores a record that was received from the server at `received`, so it goes stale
+    /// when the answer it came from does.
+    pub fn put_at(&mut self, path: FsPath, meta: EntryMeta, received: Instant) {
+        self.records.insert(path, (meta, received));
+    }
+
     /// A record younger than the freshness window.
     pub fn fresh(&self, path: &FsPath) -> Option<&EntryMeta> {
         self.records

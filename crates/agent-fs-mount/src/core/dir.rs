@@ -1,6 +1,7 @@
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
 
 use crate::attr::{
     Attr, DirItem, ERRORS_FILE_INO, Ino, Kind, ROOT_INO, STATUS_DIR_INO, STATUS_FILE_INO,
@@ -75,6 +76,7 @@ impl MountCore {
         let mut entries = if local_only {
             Vec::new()
         } else {
+            self.prefetch_for_walk(&path).await;
             self.list_server_folder(&path).await?
         };
         self.merge_local_children(&path, &mut entries);
@@ -86,6 +88,11 @@ impl MountCore {
         &self,
         path: &FsPath,
     ) -> Result<Vec<(String, Attr)>, Errno> {
+        if let Some(snapshot) = self.fresh_snapshot(path)
+            && let Some(children) = snapshot.children(path)
+        {
+            return self.entries_from_snapshot(path, children, snapshot.taken());
+        }
         let mut entries = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -103,8 +110,7 @@ impl MountCore {
                 }
             };
             for meta in page.entries {
-                let hidden = path == &self.inner.config.root && meta.name == STATUS_DIR_NAME;
-                if hidden {
+                if self.is_status_folder(path, &meta.name) {
                     continue;
                 }
                 let child = path.join(&meta.name).map_err(join_errno)?;
@@ -115,6 +121,30 @@ impl MountCore {
                 None => return Ok(entries),
             }
         }
+    }
+
+    fn entries_from_snapshot(
+        &self,
+        path: &FsPath,
+        children: &[EntryMeta],
+        taken: Instant,
+    ) -> Result<Vec<(String, Attr)>, Errno> {
+        let mut entries = Vec::with_capacity(children.len());
+        for meta in children.iter().cloned() {
+            if self.is_status_folder(path, &meta.name) {
+                continue;
+            }
+            let child = path.join(&meta.name).map_err(join_errno)?;
+            entries.push((
+                meta.name.clone(),
+                self.record_meta_received_at(&child, meta, taken),
+            ));
+        }
+        Ok(entries)
+    }
+
+    fn is_status_folder(&self, folder: &FsPath, name: &str) -> bool {
+        folder == &self.inner.config.root && name == STATUS_DIR_NAME
     }
 
     fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<(String, Attr)>) {

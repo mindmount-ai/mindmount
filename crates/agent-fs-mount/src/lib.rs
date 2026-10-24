@@ -5,17 +5,17 @@ pub mod attr;
 pub mod buffer;
 pub mod config;
 pub mod content;
+pub mod core;
 pub mod errno;
 pub mod inodes;
 pub mod locks;
 pub mod meta;
 pub mod names;
 pub mod notify;
+pub mod prefetch;
 pub mod remote;
 pub mod status;
 pub mod workdir;
-// pub mod prefetch;   // Task 11
-pub mod core;
 // #[cfg(target_os = "linux")] pub mod adapter;  // Task 12
 // #[cfg(target_os = "linux")] pub mod runner;   // Task 12
 
