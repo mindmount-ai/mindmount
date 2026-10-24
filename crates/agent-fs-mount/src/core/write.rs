@@ -182,12 +182,8 @@ impl MountCore {
     pub(crate) async fn open_for_write(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
         self.check_writable_mount()?;
         let _inode = self.lock_inode(ino).await;
-        let state = match self.write_state(ino) {
-            Some(state) => {
-                self.join_write_state(&mut *state.lock().await, mode)
-                    .await?;
-                state
-            }
+        let state = match self.joinable_write_state(ino, mode).await? {
+            Some(state) => state,
             None => self.new_write_state(ino, mode).await?,
         };
         let fh = self.insert_write_handle(ino, state, mode);
@@ -196,6 +192,26 @@ impl MountCore {
             keep_cache: false,
             direct_io: false,
         })
+    }
+
+    /// Joins the file's live write state, if any. A handle that holds the state's lock can
+    /// mark it lost without the InodeLock (a failed switch to whole-file), so the state is
+    /// checked again once its lock is ours.
+    async fn joinable_write_state(
+        &self,
+        ino: Ino,
+        mode: OpenMode,
+    ) -> Result<Option<Arc<AsyncMutex<WriteState>>>, Errno> {
+        let Some(state) = self.write_state(ino) else {
+            return Ok(None);
+        };
+        let mut guard = state.lock().await;
+        if guard.is_lost() {
+            return Ok(None);
+        }
+        self.join_write_state(&mut guard, mode).await?;
+        drop(guard);
+        Ok(Some(state))
     }
 
     fn insert_write_handle(
