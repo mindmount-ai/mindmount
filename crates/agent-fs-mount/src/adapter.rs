@@ -65,14 +65,6 @@ impl KernelNotifier for FuseNotifier {
             tracing::debug!(%error, ino, "inval_inode");
         }
     }
-
-    fn inval_entry(&self, parent: Ino, name: &str) {
-        if let Some(notifier) = self.0.get()
-            && let Err(error) = notifier.inval_entry(INodeNo(parent), OsStr::new(name))
-        {
-            tracing::debug!(%error, parent, name, "inval_entry");
-        }
-    }
 }
 
 fn fuse_errno(errno: Errno) -> FuseErrno {
