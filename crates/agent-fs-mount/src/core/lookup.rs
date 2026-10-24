@@ -1,5 +1,7 @@
 use std::time::SystemTime;
 
+use agent_fs_proto::path::FsPath;
+
 use crate::attr::{
     Attr, ERRORS_FILE_INO, Entry, Ino, Kind, Lookup, ROOT_INO, STATUS_DIR_INO, STATUS_FILE_INO,
 };
@@ -44,18 +46,38 @@ impl MountCore {
         if let Some(entry) = self.local_entry(&path) {
             return Ok(entry);
         }
-        match self.fetch_meta(&path).await? {
-            Some(meta) => Ok(self.entry(self.attr_of(&path, &meta))),
+        match self.fetch_meta(&path).await {
+            Ok(Some(meta)) => Ok(self.entry(self.attr_of(&path, &meta))),
             // The mount root may not exist yet: it appears once a file is written below it.
-            None if ino == ROOT_INO => Ok(self.entry(Attr::new(
-                ROOT_INO,
-                Kind::Dir,
-                0,
-                SystemTime::now(),
-                true,
-                self.owner(),
-            ))),
-            None => Err(Errno::ENOENT),
+            Ok(None) if ino == ROOT_INO => Ok(self.entry(self.default_root_attr())),
+            Ok(None) => Err(Errno::ENOENT),
+            // The kernel refreshes the root's attributes on every path walk once they expire;
+            // failing here would make the whole mount, the status folder included,
+            // unreachable while the server is down. The root is always a folder.
+            Err(Errno::EIO | Errno::ETIMEDOUT) if ino == ROOT_INO => {
+                Ok(self.entry(self.last_known_root_attr(&path)))
+            }
+            Err(errno) => Err(errno),
+        }
+    }
+
+    fn default_root_attr(&self) -> Attr {
+        Attr::new(
+            ROOT_INO,
+            Kind::Dir,
+            0,
+            SystemTime::now(),
+            true,
+            self.owner(),
+        )
+    }
+
+    /// The root's last record, however old, without storing anything.
+    fn last_known_root_attr(&self, root: &FsPath) -> Attr {
+        let latest = self.inner.meta.lock().unwrap().latest(root).cloned();
+        match latest {
+            Some(meta) if Kind::of(&meta) == Kind::Dir => self.attr_of(root, &meta),
+            _ => self.default_root_attr(),
         }
     }
 

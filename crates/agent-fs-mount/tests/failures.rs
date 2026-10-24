@@ -2,9 +2,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use agent_fs_mount::OpenMode;
 use agent_fs_mount::attr::ROOT_INO;
 use agent_fs_mount::errno::Errno;
+use agent_fs_mount::names::STATUS_DIR_NAME;
+use agent_fs_mount::{Kind, Lookup, OpenMode};
 use common::Harness;
 use common::proxy::Mode;
 
@@ -157,4 +158,41 @@ async fn the_status_file_shows_the_token_expiry() {
             .await
             .contains("token_expires: 2033-05-18T03:33:20")
     );
+}
+
+/// Past the metadata freshness window (1 s by default), so the next `getattr` asks again.
+const PAST_FRESHNESS: Duration = Duration::from_millis(1100);
+
+#[tokio::test]
+async fn the_root_and_the_status_file_stay_reachable_while_the_server_is_down() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/a", "x").await;
+    let before = h.core.getattr(ROOT_INO).await.unwrap();
+    let a = h.ino("/a").await;
+    proxy.set(Mode::Refuse);
+    tokio::time::sleep(PAST_FRESHNESS).await;
+
+    let root = h.core.getattr(ROOT_INO).await.unwrap();
+    assert_eq!(root.attr.kind, Kind::Dir);
+    assert_eq!(root.attr.ino, before.attr.ino);
+    let Lookup::Found(status_dir) = h.core.lookup(ROOT_INO, STATUS_DIR_NAME).await.unwrap() else {
+        panic!("the status folder is always there");
+    };
+    assert!(matches!(
+        h.core.lookup(status_dir.attr.ino, "status").await,
+        Ok(Lookup::Found(_))
+    ));
+    assert!(h.status_text().await.contains("reachable: no"));
+    assert_eq!(
+        h.core.getattr(a).await.unwrap_err(),
+        Errno::EIO,
+        "other entries still report the failure"
+    );
+}
+
+#[tokio::test]
+async fn the_root_is_a_folder_while_the_server_was_never_reached() {
+    let core = common::unreachable_core();
+    let root = core.getattr(ROOT_INO).await.unwrap();
+    assert_eq!(root.attr.kind, Kind::Dir);
 }
