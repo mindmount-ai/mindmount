@@ -32,6 +32,12 @@ const GENERATION: Generation = Generation(0);
 const ATTRIBUTES_ONLY: i64 = -1;
 /// The inode number of a negative entry (FUSE caches "not found" for its TTL).
 const NEGATIVE_INO: INodeNo = INodeNo(0);
+/// Kernel read-ahead asked for at `init`. The kernel never raises it above the value it
+/// offers (its block-device read-ahead, 128 KiB by default), so the offer is the usual cap.
+const WANTED_MAX_READAHEAD: u32 = 4 * 1024 * 1024;
+/// Kernel requests (read-ahead among them) in flight at once; every request is answered
+/// from its own tokio task, and `Remote` bounds the requests to the server.
+const MAX_BACKGROUND: u16 = 64;
 
 pub struct AgentFs {
     core: MountCore,
@@ -156,6 +162,10 @@ fn reply_attr(reply: ReplyAttr, result: Result<Entry, Errno>) {
 
 impl Filesystem for AgentFs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if let Err(kernel_max) = config.set_max_readahead(WANTED_MAX_READAHEAD) {
+            let _ = config.set_max_readahead(kernel_max);
+        }
+        let _ = config.set_max_background(MAX_BACKGROUND);
         config
             .add_capabilities(
                 InitFlags::FUSE_ATOMIC_O_TRUNC
