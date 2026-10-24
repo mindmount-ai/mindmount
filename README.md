@@ -300,7 +300,8 @@ On `SIGTERM` or `SIGINT` the mount first lazily detaches itself (new opens stop;
 that are open still save when they are closed), then uploads every dirty buffer at once
 within `shutdown_flush_deadline_secs` and logs any it could not save, then waits up to
 5 s for the FUSE session to end. If processes still hold the mount, it saves (or logs as
-not saved) the writes they made since, within 2 s, and exits regardless. If someone
+not saved) the writes they made since, within at most 2 s, and exits regardless. The
+whole shutdown takes at most `shutdown_flush_deadline_secs` plus 5 s. If someone
 unmounts it instead, every file was already closed: a buffer its own close did not save
 was discarded and listed in `/.agent-fs/errors`, so there is nothing left to save and the
 mount exits.
@@ -348,8 +349,8 @@ docker compose -f docker/mount/compose.example.yml down -v
   enables `user_allow_other` so the workload can reach the mount.
 - Health checks read `/.agent-fs/status`. If the sidecar is gone, the mounted folder is
   empty, so check the status file rather than the folder.
-- Give the container a `stop_grace_period` longer than the flush deadline (the example
-  uses 30 s) so a stop saves dirty buffers.
+- Give the container a `stop_grace_period` longer than the flush deadline plus 5 s
+  (the example uses 30 s with the default 20 s deadline) so a stop saves dirty buffers.
 - A sidecar that died without unmounting leaves a dead mount in the share folder, which
   blocks `docker compose down -v`. `docker/mount/cleanup-share.sh <share-dir>` lazily
   unmounts it and removes the folder.

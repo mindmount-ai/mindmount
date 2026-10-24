@@ -22,7 +22,8 @@ const UNMOUNT_HELPER: &str = "fusermount3";
 /// (it ends once no process uses the detached mount any more).
 const FUSE_LOOP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// A mount still in use when it exits saves (or logs as unsaved) the writes made since
-/// the first save pass, within this deadline.
+/// the first save pass, within this deadline, cut short so that the whole shutdown stays
+/// within the flush deadline plus `FUSE_LOOP_EXIT_WAIT`.
 const LATE_SAVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The calling process's user and group (the default owner shown for entries).
@@ -71,6 +72,7 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
             _ = &mut ended => Ending::Unmounted,
         }
     });
+    let signalled_at = std::time::Instant::now();
     for step in shutdown_steps(ending) {
         match step {
             Step::Detach => {
@@ -98,7 +100,8 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
                     );
                     // Descriptors still open may have written since the save pass: save
                     // those writes now, or log each one as not saved.
-                    let report = runtime.block_on(core.shutdown(LATE_SAVE_DEADLINE));
+                    let late_deadline = late_save_deadline(flush_deadline, signalled_at.elapsed());
+                    let report = runtime.block_on(core.shutdown(late_deadline));
                     tracing::info!(
                         saved = report.saved,
                         failed = report.failed.len(),
@@ -114,6 +117,16 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     fuse_loop
         .join()
         .map_err(|_| io::Error::other("the FUSE loop panicked"))?
+}
+
+/// The late save pass gets what is left of the shutdown budget (flush deadline plus the
+/// loop wait), at most `LATE_SAVE_DEADLINE`. It always runs: with no time left it still
+/// logs every file it cannot save.
+fn late_save_deadline(
+    flush_deadline: std::time::Duration,
+    since_signal: std::time::Duration,
+) -> std::time::Duration {
+    LATE_SAVE_DEADLINE.min((flush_deadline + FUSE_LOOP_EXIT_WAIT).saturating_sub(since_signal))
 }
 
 /// Waits at most `wait` for the FUSE loop to report its end. The timer is created inside
@@ -222,6 +235,24 @@ fn detach(mountpoint: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_late_save_pass_fits_in_the_shutdown_budget() {
+        let flush = Duration::from_secs(20);
+        assert_eq!(
+            late_save_deadline(flush, Duration::from_secs(3)),
+            LATE_SAVE_DEADLINE
+        );
+        assert_eq!(
+            late_save_deadline(flush, Duration::from_secs(24)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            late_save_deadline(flush, Duration::from_secs(40)),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn a_read_only_mount_asks_the_kernel_for_ro() {

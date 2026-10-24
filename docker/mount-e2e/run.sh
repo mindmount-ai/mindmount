@@ -9,7 +9,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 export AGENT_FS_SHARE_DIR="${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}"
 compose=(docker compose -f "$here/compose.yml")
 # A signalled mount saves within its flush deadline (20 s), then waits at most 5 s for
-# processes still using it; it must be gone well before the 30 s stop grace period.
+# processes still using it; the late save pass shares that 5 s, so the whole shutdown takes
+# at most 25 s and must be gone before the 30 s stop grace period.
 SHUTDOWN_LIMIT_SECONDS=27
 
 cleanup() {
