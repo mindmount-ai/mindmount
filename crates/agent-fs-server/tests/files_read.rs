@@ -1,7 +1,7 @@
 mod common;
 
 use agent_fs_proto::error::{ApiError, ErrorCode};
-use common::{Actor, TestApp, restrict};
+use common::{Actor, TestApp, etag_of, restrict};
 use reqwest::Method;
 
 #[tokio::test]
@@ -243,10 +243,6 @@ async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
     assert_eq!(get(wide, "/pub/l/sub").await.status(), 409);
 }
 
-fn etag_header(response: &reqwest::Response) -> String {
-    response.headers()["etag"].to_str().unwrap().to_owned()
-}
-
 async fn read_with(
     app: &TestApp,
     method: Method,
@@ -263,7 +259,7 @@ async fn read_with(
 #[tokio::test]
 async fn if_match_on_a_read_serves_only_the_version_it_names() {
     let app = TestApp::spawn().await;
-    let etag = etag_header(&app.root().put_text("/r.md", "0123456789").await);
+    let etag = etag_of(&app.root().put_text("/r.md", "0123456789").await);
 
     let current = read_with(&app, Method::GET, "/r.md", &[("if-match", &etag)]).await;
     assert_eq!(current.status(), 200);

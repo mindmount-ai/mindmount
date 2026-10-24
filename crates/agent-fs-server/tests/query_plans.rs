@@ -1,14 +1,18 @@
 //! Guards the index rule under row-level security: as the app role, no hot query may plan a
-//! `Seq Scan` on the tenant's partition of `nodes`, `changes` or `snapshots`. Each query is
+//! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `snapshots` or
+//! `idempotency_keys`. Each query is
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
 //! a prepared statement settles on after a few executions.
 
 mod common;
 
 use agent_fs_proto::path::FsPath;
-use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_SNAPSHOTS_SQL};
+use agent_fs_server::jobs::{
+    DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL, PRUNE_SNAPSHOTS_SQL,
+};
 use agent_fs_server::store::files::{HAS_DESCENDANTS_SQL, READ_CONTENT_SQL};
 use agent_fs_server::store::history::{CHANGES_SQL, SNAPSHOT_SQL, VERSIONS_SQL};
+use agent_fs_server::store::idempotency::RECALL_SQL;
 use agent_fs_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
 };
@@ -34,7 +38,7 @@ const NEIGHBOURS: i64 = 20;
 const FILES_PER_NEIGHBOUR: i64 = 5_000;
 const BLOB_FILE_EVERY: i64 = 10;
 const UNREFERENCED_BLOBS: i64 = 50;
-const GUARDED_TABLES: [&str; 3] = ["nodes", "changes", "snapshots"];
+const GUARDED_TABLES: [&str; 4] = ["nodes", "changes", "snapshots", "idempotency_keys"];
 const PAGE: i64 = 101;
 /// Partition indexes are named after their columns: `changes_pN_tenant_id_old_path_id_idx`.
 const OLD_PATH_INDEX_COLUMN: &str = "old_path";
@@ -106,6 +110,11 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
              WHERE c.tenant_id {in_set} AND c.op = 'create' AND n.kind = 'file'
                AND c.id % 4 = 0"
         ),
+        format!(
+            "INSERT INTO idempotency_keys (tenant_id, key, actor, status, created_at)
+             SELECT st.t, gen_random_uuid(), 's', 200, now() - (i % 48) * interval '1 hour'
+             FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
+        ),
     ]
 }
 
@@ -126,8 +135,11 @@ async fn seeded() -> Seeded {
     for sql in seed_sql(TENANT, SEEDED_FILES) {
         app.owner_sql(&sql).await;
     }
-    app.owner_raw("ANALYZE nodes; ANALYZE changes; ANALYZE snapshots; ANALYZE blobs;")
-        .await;
+    app.owner_raw(
+        "ANALYZE nodes; ANALYZE changes; ANALYZE snapshots; ANALYZE blobs;
+         ANALYZE idempotency_keys;",
+    )
+    .await;
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let (root, doc, snapshot): (Uuid, Uuid, i64) = sqlx::query_as(
@@ -537,6 +549,16 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     planner
         .check_tenant_wide("prune snapshots", PRUNE_SNAPSHOTS_SQL, |q| {
             q.bind(tenant).bind(long_ago).bind(10_i64)
+        })
+        .await;
+    planner
+        .check("recall idempotency key", RECALL_SQL, |q| {
+            q.bind(tenant).bind(Uuid::new_v4()).bind("s").bind(long_ago)
+        })
+        .await;
+    planner
+        .check("prune idempotency keys", PRUNE_IDEMPOTENCY_SQL, |q| {
+            q.bind(tenant).bind(long_ago)
         })
         .await;
 

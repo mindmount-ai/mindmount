@@ -47,6 +47,9 @@ pub const PRUNE_SNAPSHOTS_SQL: &str = "DELETE FROM snapshots s
      WHERE s.tenant_id = $1 AND s.change_id = ranked.change_id
        AND ranked.newest_first > $3 AND s.created_at < $2";
 
+pub const PRUNE_IDEMPOTENCY_SQL: &str =
+    "DELETE FROM idempotency_keys WHERE tenant_id = $1 AND created_at < $2";
+
 /// The lock is held for as long as the returned connection is.
 pub async fn try_lead(db: &Db) -> AppResult<Option<PoolConnection<Postgres>>> {
     let mut conn = db.pool().acquire().await?;
@@ -75,7 +78,10 @@ pub async fn release_lead(mut conn: PoolConnection<Postgres>) -> AppResult<()> {
 
 /// `now() - grace` on the database clock, which also stamps `last_used_at` and `created_at`.
 /// Bound as a parameter, never computed inline (row-level security index rule).
-async fn database_cutoff(conn: &mut PgConnection, grace: Duration) -> AppResult<DateTime<Utc>> {
+pub(crate) async fn database_cutoff(
+    conn: &mut PgConnection,
+    grace: Duration,
+) -> AppResult<DateTime<Utc>> {
     let cutoff = sqlx::query_scalar("SELECT now() - make_interval(secs => $1)")
         .bind(grace.as_secs_f64())
         .fetch_one(conn)
@@ -193,6 +199,24 @@ pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
     Ok(pruned)
 }
 
+/// Deletes idempotency results older than `retention`; returns how many.
+pub async fn prune_idempotency_keys(
+    state: &AppState,
+    tenant: Uuid,
+    retention: Duration,
+) -> AppResult<u64> {
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let cutoff = database_cutoff(&mut tx, retention).await?;
+    let pruned = sqlx::query(PRUNE_IDEMPOTENCY_SQL)
+        .bind(tenant)
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(pruned)
+}
+
 /// Every tenant, every job. One tenant's failure is logged and does not stop the others.
 pub async fn run_once(state: &AppState) -> AppResult<()> {
     let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tenants")
@@ -214,8 +238,10 @@ async fn run_for_tenant(state: &AppState, tenant: Uuid) -> AppResult<()> {
     let swept = sweep_unreferenced_blobs(state, tenant, unreferenced_grace).await?;
     let orphan_grace = Duration::from_secs(jobs.orphan_grace_secs);
     let orphans = sweep_orphan_objects(state, tenant, orphan_grace).await?;
-    if pruned > 0 || swept > 0 || orphans > 0 {
-        tracing::info!(%tenant, pruned, swept, orphans, "background jobs");
+    let idempotency_retention = Duration::from_secs(jobs.idempotency_retention_secs);
+    let keys = prune_idempotency_keys(state, tenant, idempotency_retention).await?;
+    if pruned > 0 || swept > 0 || orphans > 0 || keys > 0 {
+        tracing::info!(%tenant, pruned, swept, orphans, keys, "background jobs");
     }
     Ok(())
 }

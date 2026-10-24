@@ -4,6 +4,7 @@ pub mod browse;
 pub mod files;
 pub mod headers;
 pub mod history;
+pub mod idempotency;
 pub mod search;
 pub mod tree_ops;
 

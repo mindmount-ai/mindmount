@@ -44,6 +44,8 @@ pub struct RequestContext {
     pub operation_id: Uuid,
     pub actor: String,
     pub context: Option<serde_json::Value>,
+    /// The caller's `Idempotency-Key`: the operation records its result under it.
+    pub idempotency_key: Option<Uuid>,
 }
 
 impl RequestContext {
@@ -52,7 +54,13 @@ impl RequestContext {
             operation_id: Uuid::new_v4(),
             actor: caller.principal.clone(),
             context,
+            idempotency_key: None,
         }
+    }
+
+    pub fn with_idempotency_key(mut self, key: Option<Uuid>) -> Self {
+        self.idempotency_key = key;
+        self
     }
 }
 

@@ -19,10 +19,11 @@ use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
 use agent_fs_server::store::locks::{lock_key, lock_paths};
 use chrono::{DateTime, Utc};
-use common::{Actor, TestApp, assert_carrier_invariant, link, p};
+use common::{Actor, TestApp, assert_carrier_invariant, etag_of, link, p};
 use futures::future::join_all;
 use reqwest::Method;
 use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 const LOCK_WAIT_POLL: Duration = Duration::from_millis(10);
 const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(20);
@@ -735,4 +736,29 @@ async fn if_match_reads_racing_a_write_never_mix_versions() {
             other => panic!("unexpected status {other}: {body}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_retry_racing_its_first_attempt_answers_the_same_result() {
+    let app = TestApp::spawn().await;
+    let etag = etag_of(&app.root().put_text("/c.md", "v0").await);
+    let key = Uuid::new_v4();
+    let attempt = || {
+        let actor = app.root();
+        let etag = etag.clone();
+        async move {
+            let response = actor
+                .request(Method::PUT, &Actor::file_url("/c.md"))
+                .header("if-match", etag)
+                .header("idempotency-key", key.to_string())
+                .body("v1")
+                .send()
+                .await
+                .unwrap();
+            (response.status().as_u16(), etag_of(&response))
+        }
+    };
+    let (first, second) = queued_in_order(&app, "/c.md", (attempt(), 1), (attempt(), 1)).await;
+    assert_eq!(first.0, 200);
+    assert_eq!(first, second);
 }

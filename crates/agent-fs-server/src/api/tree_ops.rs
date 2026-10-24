@@ -5,20 +5,23 @@ use agent_fs_proto::api::{
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 
 use super::headers::{entry_response, request_context};
+use super::idempotency::{idempotency_key, or_replay};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::AppResult;
 use crate::store::access::check_requested_path;
 use crate::store::edit::{edit_file, set_metadata};
 use crate::store::folders::delete_folder;
+use crate::store::idempotency::Revealed;
 use crate::store::moves::move_path;
+use crate::store::resolver::FollowFinal;
 
 #[utoipa::path(
     post, path = "/v1/move",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
     request_body = agent_fs_proto::api::MoveRequest,
     responses((status = 200, body = agent_fs_proto::api::MoveResponse), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
     tag = "tree"
@@ -28,24 +31,29 @@ pub async fn move_handler(
     caller: Caller,
     headers: HeaderMap,
     Json(body): Json<MoveRequest>,
-) -> AppResult<Json<MoveResponse>> {
+) -> AppResult<Response> {
     caller.require_write()?;
     check_requested_path(&caller, &body.from)?;
     check_requested_path(&caller, &body.to)?;
     let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
-    Ok(Json(
-        move_path(
-            &state,
-            tenant,
-            &caller,
-            &request,
-            &body.from,
-            &body.to,
-            body.overwrite,
-        )
-        .await?,
-    ))
+    let request = request_context(&state, &caller, &headers)?
+        .with_idempotency_key(idempotency_key(&headers)?);
+    let moved = move_path(
+        &state,
+        tenant,
+        &caller,
+        &request,
+        &body.from,
+        &body.to,
+        body.overwrite,
+    )
+    .await
+    .map(|response: MoveResponse| Json(response).into_response());
+    let revealed = Revealed {
+        paths: &[&body.from, &body.to],
+        follow: FollowFinal::No,
+    };
+    or_replay(&state, tenant, &caller, &request, &revealed, moved).await
 }
 
 #[utoipa::path(

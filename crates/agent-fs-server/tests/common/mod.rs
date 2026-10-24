@@ -489,6 +489,11 @@ impl Actor<'_> {
     }
 }
 
+/// The response's `ETag` header.
+pub fn etag_of(response: &reqwest::Response) -> String {
+    response.headers()["etag"].to_str().unwrap().to_owned()
+}
+
 /// Runs a `SELECT count(*)` query in the app's tenant, under row-level security.
 pub async fn count(app: &TestApp, sql: &'static str) -> i64 {
     let tenant = app.tenant_uuid().await;

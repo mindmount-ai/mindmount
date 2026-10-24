@@ -13,6 +13,7 @@ use super::headers::{
     content_digest, content_length, entry_response, json_header, json_object_header,
     media_type_for, precondition, text_header,
 };
+use super::idempotency::{idempotency_key, or_replay};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, ByteRange};
@@ -25,6 +26,7 @@ use crate::store::files::{
     delete_file, delete_orphaned_upload, read_inline_content, validate_external_key,
 };
 use crate::store::history::visible_snapshot;
+use crate::store::idempotency::Revealed;
 use crate::store::node::NodeRow;
 use crate::store::resolver::{FollowFinal, resolve};
 
@@ -64,7 +66,7 @@ async fn preflight_write(
 
 #[utoipa::path(
     put, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant")),
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
     request_body(content = Vec<u8>, description = "File content", content_type = "application/octet-stream"),
     responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), (status = 409, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError), (status = 413, body = agent_fs_proto::error::ApiError)),
     tag = "files"
@@ -98,48 +100,53 @@ pub async fn put_file(
     }
     let expected_digest = content_digest(&headers)?;
     let media_type = media_type_for(&headers, &path);
+    let request =
+        RequestContext::new(&caller, context).with_idempotency_key(idempotency_key(&headers)?);
 
     let tenant = state.tenant_id(&caller).await?;
-    preflight_write(&state, tenant, &caller, &path).await?;
+    let written: AppResult<Response> = async {
+        preflight_write(&state, tenant, &caller, &path).await?;
+        let ingested = ingest(
+            Box::pin(body.into_data_stream()),
+            state.blobs.as_ref(),
+            tenant,
+            &ingest_limits(&state, tenant).await?,
+            expected_digest,
+            &state.upload_slots,
+        )
+        .await?;
+        let write = WriteRequest {
+            path: &path,
+            content: &ingested,
+            media_type,
+            metadata,
+            external_key,
+            precondition,
+            op_override: None,
+        };
+        let outcome = commit_write(&state, tenant, &caller, &request, &write).await?;
+        let response = entry_response(outcome.status(), outcome.entry(&path));
+        if let Some(orphan) = outcome.orphaned_upload {
+            delete_orphaned_upload(state.blobs.clone(), orphan);
+        }
+        Ok(response)
+    }
+    .await;
+    let revealed = Revealed {
+        paths: &[&path],
+        follow: FollowFinal::Yes,
+    };
+    or_replay(&state, tenant, &caller, &request, &revealed, written).await
+}
 
-    let ingest_limits = IngestLimits {
+async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits> {
+    let limits = &state.config.limits;
+    Ok(IngestLimits {
         inline_max: state.settings(tenant).await?.inline_text_max_bytes,
         max_file_bytes: limits.max_file_bytes,
         part_bytes: limits.upload_part_bytes,
         key_prefix: state.config.blobs.prefix.clone(),
-    };
-    let ingested = ingest(
-        Box::pin(body.into_data_stream()),
-        state.blobs.as_ref(),
-        tenant,
-        &ingest_limits,
-        expected_digest,
-        &state.upload_slots,
-    )
-    .await?;
-
-    let request = RequestContext::new(&caller, context);
-    let write = WriteRequest {
-        path: &path,
-        content: &ingested,
-        media_type,
-        metadata,
-        external_key,
-        precondition,
-        op_override: None,
-    };
-    let outcome = commit_write(&state, tenant, &caller, &request, &write).await?;
-    if let Some(orphan) = outcome.orphaned_upload {
-        delete_orphaned_upload(state.blobs.clone(), orphan);
-    }
-
-    let entry = outcome.node.to_entry(&path, true);
-    let status = if outcome.created {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    Ok(entry_response(status, entry))
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -444,7 +451,7 @@ pub async fn head_file(
 
 #[utoipa::path(
     delete, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
     responses((status = 204, description = "Deleted"), (status = 404, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError)),
     tag = "files"
 )]
@@ -453,7 +460,7 @@ pub async fn delete_file_handler(
     caller: Caller,
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
-) -> AppResult<StatusCode> {
+) -> AppResult<Response> {
     caller.require_write()?;
     let path = path_from_uri(&uri)?;
     check_requested_path(&caller, &path)?;
@@ -462,16 +469,16 @@ pub async fn delete_file_handler(
         CONTEXT_HEADER,
         state.config.limits.context_header_max_bytes,
     )?;
+    let precondition = precondition(&headers)?;
+    let request =
+        RequestContext::new(&caller, context).with_idempotency_key(idempotency_key(&headers)?);
     let tenant = state.tenant_id(&caller).await?;
-    let request = RequestContext::new(&caller, context);
-    delete_file(
-        &state,
-        tenant,
-        &caller,
-        &request,
-        &path,
-        precondition(&headers)?,
-    )
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
+    let deleted = delete_file(&state, tenant, &caller, &request, &path, precondition)
+        .await
+        .map(|()| StatusCode::NO_CONTENT.into_response());
+    let revealed = Revealed {
+        paths: &[&path],
+        follow: FollowFinal::No,
+    };
+    or_replay(&state, tenant, &caller, &request, &revealed, deleted).await
 }

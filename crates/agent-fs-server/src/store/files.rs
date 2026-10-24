@@ -2,6 +2,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
+use axum::http::StatusCode;
 use futures::TryStreamExt;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -15,6 +17,7 @@ use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
 use super::blob_rows::claim_blob;
+use super::idempotency::{remember, to_json};
 use super::locks::lock_paths;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -93,6 +96,22 @@ pub struct WriteOutcome {
     pub created: bool,
     /// Our uploaded object when an identical blob already existed; delete it after commit.
     pub orphaned_upload: Option<BlobKey>,
+}
+
+impl WriteOutcome {
+    /// The status `PUT` answers: `201` for a new file, `200` for a replaced one.
+    pub fn status(&self) -> StatusCode {
+        if self.created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        }
+    }
+
+    /// The entry `PUT` answers, shown at the requested path.
+    pub fn entry(&self, requested: &FsPath) -> EntryMeta {
+        self.node.to_entry(requested, true)
+    }
 }
 
 pub async fn fetch_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<NodeRow> {
@@ -374,6 +393,22 @@ pub(crate) async fn wait_before_attempt(attempt: usize) {
     }
 }
 
+/// Records, for a keyed request, the answer `PUT` gives (`WriteOutcome::status` and
+/// `WriteOutcome::entry`, as the handler answers it).
+async fn remember_write(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    request: &RequestContext,
+    outcome: &WriteOutcome,
+    requested: &FsPath,
+) -> AppResult<()> {
+    if request.idempotency_key.is_none() {
+        return Ok(());
+    }
+    let body = to_json(&outcome.entry(requested))?;
+    remember(conn, tenant, request, outcome.status(), Some(&body)).await
+}
+
 pub async fn commit_write(
     state: &AppState,
     tenant: Uuid,
@@ -393,6 +428,7 @@ pub async fn commit_write(
         };
         check_file_write(&mut tx, tenant, caller, &resolved).await?;
         let outcome = write_locked(&mut tx, tenant, caller, request, write, &resolved).await?;
+        remember_write(&mut tx, tenant, request, &outcome, write.path).await?;
         tx.commit().await?;
         return Ok(outcome);
     }
@@ -683,6 +719,7 @@ pub async fn delete_file(
         let version = locked_version(&mut tx, tenant, node.id).await?;
         check_precondition(precondition, Some((node.id, version)))?;
         delete_file_locked(&mut tx, tenant, request, &node, &resolved.physical).await?;
+        remember(&mut tx, tenant, request, StatusCode::NO_CONTENT, None).await?;
         tx.commit().await?;
         return Ok(());
     }

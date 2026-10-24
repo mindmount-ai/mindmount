@@ -119,7 +119,7 @@ with `AGENT_FS_*` env vars, `__` separating nested keys:
 | `AGENT_FS_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
 | `AGENT_FS_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
 | `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits. |
-| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods. |
+| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
 | `AGENT_FS_MIGRATE_DATABASE_URL` | — | Owner role for `agent-fs migrate`. |
 | `AGENT_FS_LOG_FORMAT` | — | `json` for JSON logs. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Exports traces over OTLP when set. |

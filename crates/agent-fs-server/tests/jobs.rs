@@ -10,8 +10,8 @@ use agent_fs_server::blobs::{
 use agent_fs_server::db::Db;
 use agent_fs_server::error::{AppError, AppResult};
 use agent_fs_server::jobs::{
-    PassOutcome, lead_pass, prune_snapshots, release_lead, sweep_orphan_objects,
-    sweep_unreferenced_blobs, try_lead,
+    PassOutcome, lead_pass, prune_idempotency_keys, prune_snapshots, release_lead,
+    sweep_orphan_objects, sweep_unreferenced_blobs, try_lead,
 };
 use agent_fs_server::store::blob_rows::claim_blob;
 use agent_fs_server::store::history::touch_snapshot_blob;
@@ -408,4 +408,29 @@ async fn only_one_instance_leads() {
         .unwrap()
         .expect("lock released");
     release_lead(again).await.unwrap();
+}
+
+#[tokio::test]
+async fn old_idempotency_keys_are_pruned() {
+    let app = TestApp::spawn().await;
+    app.root()
+        .request(Method::PUT, &Actor::file_url("/k.md"))
+        .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    app.owner_sql(
+        "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
+    )
+    .await;
+    let tenant = app.tenant_uuid().await;
+    let pruned = prune_idempotency_keys(&app.state, tenant, Duration::from_secs(86_400))
+        .await
+        .unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM idempotency_keys").await,
+        0
+    );
 }

@@ -216,7 +216,11 @@ pub struct JobsConfig {
     pub interval_secs: u64,
     pub unreferenced_grace_secs: u64,
     pub orphan_grace_secs: u64,
+    /// How long a keyed write's result is replayed to a retry.
+    pub idempotency_retention_secs: u64,
 }
+
+const IDEMPOTENCY_RETENTION_SECS: u64 = 86_400;
 
 impl Default for JobsConfig {
     fn default() -> Self {
@@ -225,6 +229,7 @@ impl Default for JobsConfig {
             interval_secs: 300,
             unreferenced_grace_secs: 3_600,
             orphan_grace_secs: 86_400,
+            idempotency_retention_secs: IDEMPOTENCY_RETENTION_SECS,
         }
     }
 }

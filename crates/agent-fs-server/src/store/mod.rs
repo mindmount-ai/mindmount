@@ -8,6 +8,7 @@ pub mod edit;
 pub mod files;
 pub mod folders;
 pub mod history;
+pub mod idempotency;
 pub mod links;
 pub mod listing;
 pub mod locks;

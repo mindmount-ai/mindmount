@@ -1,5 +1,6 @@
 use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
+use axum::http::StatusCode;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -9,6 +10,7 @@ use super::access::{
 use super::acl::{parent_carrier, stored_path};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
 use super::files::{MAX_RESOLVE_ATTEMPTS, delete_file_locked, wait_before_attempt};
+use super::idempotency::{remember, to_json};
 use super::locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, check_subtree_writable, subtree};
@@ -387,12 +389,17 @@ pub async fn move_path(
         apply_rebase(&mut tx, tenant, &rebase, &request.actor).await?;
         reject_link_inside_its_target(&mut tx, tenant, &destination).await?;
         record_moves(&mut tx, tenant, request, &rows, &rebase).await?;
-        tx.commit().await?;
-        return Ok(MoveResponse {
+        let response = MoveResponse {
             from: from.clone(),
             to: to.clone(),
             moved: rows.len() as u64,
-        });
+        };
+        if request.idempotency_key.is_some() {
+            let body = to_json(&response)?;
+            remember(&mut tx, tenant, request, StatusCode::OK, Some(&body)).await?;
+        }
+        tx.commit().await?;
+        return Ok(response);
     }
     Err(AppError::unavailable(
         "the paths kept changing during the move; retry",
