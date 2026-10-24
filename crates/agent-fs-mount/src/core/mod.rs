@@ -1,5 +1,6 @@
 mod dir;
 mod lookup;
+mod read;
 
 use std::collections::HashMap;
 use std::io;
@@ -13,6 +14,7 @@ use agent_fs_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Entry, Ino, Kind, Owner, link_text};
 use crate::config::MountConfig;
+use crate::content::{ContentCache, ContentKey};
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::inodes::{InodeTable, Origin};
 use crate::locks::{InodeGuard, InodeLocks};
@@ -22,6 +24,9 @@ use crate::notify::KernelNotifier;
 use crate::remote::{Remote, RequestCounts};
 use crate::status::ErrorLog;
 use crate::workdir::MountDir;
+
+/// The content cache's folder inside this mount's own work folder.
+const CONTENT_DIR_NAME: &str = "content";
 
 /// All behaviour of the mount, without FUSE types. Cheap to clone.
 #[derive(Clone)]
@@ -34,25 +39,40 @@ pub(crate) struct Inner {
     /// This mount's own, locked folder under `config.cache_dir` (Concurrency model rule 5).
     pub work_dir: MountDir,
     pub remote: Remote,
-    #[expect(dead_code, reason = "first used by open (Task 5)")]
     pub notifier: Arc<dyn KernelNotifier>,
     pub inodes: Mutex<InodeTable>,
     pub meta: Mutex<MetaCache>,
     pub errors: ErrorLog,
     pub next_fh: AtomicU64,
-    #[expect(dead_code, reason = "first used by open (Task 5)")]
     pub handles: Mutex<HashMap<u64, Handle>>,
+    /// Whole versions and range chunks, inside `work_dir` (Concurrency model rule 5).
+    pub content: ContentCache,
+    pub files: Mutex<HashMap<Ino, FileState>>,
     /// Open directories: the listing taken at `opendir`, paged by `readdir`.
     pub dirs: Mutex<HashMap<u64, Vec<DirItem>>>,
     /// Concurrency model rule 1.
     pub locks: InodeLocks,
 }
 
-/// An open file handle. Later tasks add `Read` (Task 5) and `Write` (Task 7).
+/// Per-file facts the mount remembers between opens.
+#[derive(Default)]
+pub(crate) struct FileState {
+    /// ETag of the content this mount last served for the file: the base of a later save.
+    pub served_etag: Option<String>,
+    /// The version whose pages and size the kernel may hold for this inode.
+    pub kernel_version: Option<(uuid::Uuid, i64)>,
+    /// The whole version cached on disk for this inode, with its ETag (for If-None-Match).
+    pub cached: Option<(ContentKey, String)>,
+}
+
+/// An open file handle. Task 7 adds `Write`.
 pub(crate) enum Handle {
     /// `/.agent-fs/errors` or `/.agent-fs/status`: a snapshot rendered at open.
-    #[expect(dead_code, reason = "first used by opening a status file (Task 5)")]
     Virtual(bytes::Bytes),
+    Read {
+        ino: Ino,
+        source: read::ReadSource,
+    },
 }
 
 impl MountCore {
@@ -65,6 +85,10 @@ impl MountCore {
         notifier: Arc<dyn KernelNotifier>,
     ) -> io::Result<Self> {
         let work_dir = MountDir::create(&config.cache_dir)?;
+        let content = ContentCache::new(
+            work_dir.path().join(CONTENT_DIR_NAME),
+            config.cache_capacity_bytes,
+        )?;
         let inner = Inner {
             work_dir,
             remote: Remote::new(client, config.max_in_flight),
@@ -74,6 +98,8 @@ impl MountCore {
             errors: ErrorLog::new(config.error_log_capacity),
             next_fh: AtomicU64::new(1),
             handles: Mutex::new(HashMap::new()),
+            content,
+            files: Mutex::new(HashMap::new()),
             dirs: Mutex::new(HashMap::new()),
             locks: InodeLocks::default(),
             config,

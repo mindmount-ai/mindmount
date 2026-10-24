@@ -9,7 +9,7 @@ use agent_fs_mount::core::MountCore;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::notify::RecordingNotifier;
 use agent_fs_mount::remote::RequestCounts;
-use agent_fs_mount::{Lookup, MountConfig};
+use agent_fs_mount::{Lookup, MountConfig, OpenMode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_testkit::TestServer;
@@ -109,6 +109,45 @@ impl Harness {
             .await
             .unwrap()
             .unwrap_or_else(|| panic!("{path} not found"))
+    }
+
+    /// open(O_RDONLY) + read to EOF in 128 KiB requests (the kernel's usual size) + release.
+    pub async fn read_file(&self, path: &str) -> Result<Vec<u8>, Errno> {
+        let ino = self.ino(path).await;
+        let opened = self.core.open(ino, OpenMode::read_only()).await?;
+        let mut out = Vec::new();
+        loop {
+            let chunk = self
+                .core
+                .read(opened.fh, out.len() as u64, 128 * 1024)
+                .await;
+            match chunk {
+                Ok(bytes) if bytes.is_empty() => break,
+                Ok(bytes) => out.extend_from_slice(&bytes),
+                Err(errno) => {
+                    self.core.release(opened.fh).await;
+                    return Err(errno);
+                }
+            }
+        }
+        self.core.release(opened.fh).await;
+        Ok(out)
+    }
+
+    /// The mount's content cache files as (name, disk inode): a rewrite changes the inode.
+    pub fn cached_content_files(&self) -> Vec<(String, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut files: Vec<(String, u64)> = std::fs::read_dir(self.core.work_dir().join("content"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, entry.metadata().unwrap().ino())
+            })
+            .collect();
+        files.sort();
+        files
     }
 
     pub async fn parent_and_name(&self, path: &str) -> (Ino, String) {

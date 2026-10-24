@@ -1,0 +1,111 @@
+mod common;
+
+use std::time::Duration;
+
+use agent_fs_mount::OpenMode;
+use agent_fs_mount::attr::STATUS_FILE_INO;
+use common::Harness;
+
+#[tokio::test]
+async fn reads_a_small_file() {
+    let h = Harness::new().await;
+    h.put("/a.txt", "hello world").await;
+    assert_eq!(h.read_file("/a.txt").await.unwrap(), b"hello world");
+}
+
+#[tokio::test]
+async fn a_second_open_within_freshness_sends_no_request_and_keeps_the_page_cache() {
+    let h = Harness::new().await;
+    h.put("/a.txt", "hello").await;
+    h.read_file("/a.txt").await.unwrap();
+    let ino = h.ino("/a.txt").await;
+    let before = h.counts();
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    assert_eq!(h.counts().since(&before).total(), 0);
+    assert!(opened.keep_cache);
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn after_freshness_a_lookup_refreshes_the_record_so_open_sends_no_request() {
+    let h = Harness::new().await;
+    h.put("/a.txt", "hello").await;
+    h.read_file("/a.txt").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let ino = h.ino("/a.txt").await; // lookup refreshes the record (1 stat)
+    let before = h.counts();
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    assert_eq!(
+        h.counts().since(&before).total(),
+        0,
+        "fresh record + cached version"
+    );
+    assert!(opened.keep_cache);
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn a_stale_record_at_open_costs_one_conditional_get_and_reuses_the_cached_copy() {
+    let h = Harness::new().await;
+    h.put("/a.txt", "hello").await;
+    let ino = h.ino("/a.txt").await;
+    h.read_file("/a.txt").await.unwrap();
+    let cached = h.cached_content_files();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let before = h.counts();
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    let spent = h.counts().since(&before);
+    assert_eq!(
+        (spent.get, spent.total()),
+        (1, 1),
+        "one conditional GET, no stat"
+    );
+    assert!(opened.keep_cache);
+    assert_eq!(
+        &h.core.read(opened.fh, 0, 4096).await.unwrap()[..],
+        b"hello"
+    );
+    assert_eq!(
+        h.cached_content_files(),
+        cached,
+        "not modified: the cached copy is served, not rewritten"
+    );
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn a_remote_change_drops_the_kernel_copy_and_reads_whole_new_content() {
+    let h = Harness::new().await;
+    h.put("/a.txt", "old").await;
+    let ino = h.ino("/a.txt").await;
+    h.read_file("/a.txt").await.unwrap();
+    h.put("/a.txt", "a much longer new version").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    assert!(!opened.keep_cache);
+    assert!(
+        h.notifier.invalidated_inodes().contains(&ino),
+        "kernel attributes dropped"
+    );
+    let bytes = h.core.read(opened.fh, 0, 4096).await.unwrap();
+    assert_eq!(
+        &bytes[..],
+        b"a much longer new version",
+        "never cut to the old size"
+    );
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn status_files_are_read_with_direct_io() {
+    let h = Harness::new().await;
+    let opened = h
+        .core
+        .open(STATUS_FILE_INO, OpenMode::read_only())
+        .await
+        .unwrap();
+    assert!(opened.direct_io);
+    let text = h.core.read(opened.fh, 0, 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&text).contains("root: /"));
+    h.core.release(opened.fh).await;
+}

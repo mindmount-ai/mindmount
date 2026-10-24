@@ -1,0 +1,325 @@
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use agent_fs_client::Fetched;
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::{EntryMeta, parse_etag};
+use bytes::Bytes;
+use uuid::Uuid;
+
+use crate::attr::{ERRORS_FILE_INO, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO};
+use crate::content::ContentKey;
+use crate::errno::{Errno, Op, errno_for, is_not_found};
+
+use super::{Handle, MountCore};
+
+pub(crate) enum ReadSource {
+    /// A small file, whole, from the content cache.
+    Whole(Arc<std::fs::File>),
+    /// A large file read by version-pinned ranges (Task 6).
+    #[expect(dead_code, reason = "first built by open_ranged (Task 6)")]
+    Ranged(Arc<RangedFile>),
+}
+
+#[expect(dead_code, reason = "first built and read by ranged reads (Task 6)")]
+pub(crate) struct RangedFile {
+    pub node_id: Uuid,
+    pub version: i64,
+    pub etag: String,
+    pub size: u64,
+    /// Where the previous read ended: a read starting here is sequential.
+    pub next_sequential: AtomicU64,
+}
+
+impl MountCore {
+    pub async fn open(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
+        match ino {
+            STATUS_DIR_INO => return Err(Errno::EISDIR),
+            ERRORS_FILE_INO | STATUS_FILE_INO => return self.open_virtual(ino, mode),
+            _ => {}
+        }
+        if mode.write || mode.truncate {
+            return self.open_for_write(ino, mode).await;
+        }
+        let path = self.path_of(ino)?;
+        if let Some(opened) = self.revalidate_cached_whole(ino, &path).await? {
+            return Ok(opened);
+        }
+        let meta = self.meta_for_open(&path).await?;
+        match Kind::of(&meta) {
+            Kind::Dir => return Err(Errno::EISDIR),
+            Kind::Symlink => return Err(Errno::ELOOP),
+            Kind::File => {}
+        }
+        let size = meta.size_bytes.unwrap_or(0).max(0) as u64;
+        if size > self.inner.config.whole_file_max_bytes {
+            return self.open_ranged(ino, &meta, size);
+        }
+        self.open_whole(ino, &path, &meta).await
+    }
+
+    /// Write opens arrive in Task 7; until then the mount is effectively read-only.
+    pub(crate) async fn open_for_write(&self, _ino: Ino, _mode: OpenMode) -> Result<Opened, Errno> {
+        Err(Errno::EROFS)
+    }
+
+    pub async fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Bytes, Errno> {
+        let (ino, source) = {
+            let handles = self.inner.handles.lock().unwrap();
+            match handles.get(&fh).ok_or(Errno::EBADF)? {
+                Handle::Virtual(bytes) => {
+                    let start = (offset as usize).min(bytes.len());
+                    let end = (start + size as usize).min(bytes.len());
+                    return Ok(bytes.slice(start..end));
+                }
+                Handle::Read {
+                    ino,
+                    source: ReadSource::Whole(file),
+                } => (*ino, ReadSource::Whole(file.clone())),
+                Handle::Read {
+                    ino,
+                    source: ReadSource::Ranged(file),
+                } => (*ino, ReadSource::Ranged(file.clone())),
+            }
+        };
+        match source {
+            ReadSource::Whole(file) => read_at(&file, offset, size),
+            ReadSource::Ranged(file) => self.read_ranged(ino, &file, offset, size).await,
+        }
+    }
+
+    pub async fn release(&self, fh: u64) {
+        self.inner.handles.lock().unwrap().remove(&fh);
+    }
+
+    fn open_virtual(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
+        if mode.write || mode.truncate {
+            return Err(Errno::EROFS);
+        }
+        let text = if ino == ERRORS_FILE_INO {
+            self.inner.errors.render()
+        } else {
+            self.render_status()
+        };
+        let fh = self.new_fh();
+        self.inner
+            .handles
+            .lock()
+            .unwrap()
+            .insert(fh, Handle::Virtual(Bytes::from(text)));
+        Ok(Opened {
+            fh,
+            keep_cache: false,
+            direct_io: true,
+        })
+    }
+
+    /// The record that decides small vs large and pins ranged reads: fresh, else `stat`.
+    /// A stale record could pin a large file to a version that is already gone, making the
+    /// first read fail with a false `ESTALE`. (The kernel's own lookup or getattr right
+    /// before `open` usually leaves a fresh record, so this rarely costs a request.)
+    async fn meta_for_open(&self, path: &FsPath) -> Result<EntryMeta, Errno> {
+        self.fetch_meta(path).await?.ok_or(Errno::ENOENT)
+    }
+
+    /// Spec "Content": without a fresh record, a file this mount holds whole is checked
+    /// with one `GET` + `If-None-Match` instead of a `stat`; a `304` serves the cached copy.
+    /// `None` when the record is fresh or nothing is cached (the caller stats as usual).
+    /// A file that grew past `whole_file_max_bytes` since it was cached arrives whole here
+    /// and is served whole this once; the next open's fresh record sends it to ranged reads.
+    async fn revalidate_cached_whole(
+        &self,
+        ino: Ino,
+        path: &FsPath,
+    ) -> Result<Option<Opened>, Errno> {
+        if self.inner.meta.lock().unwrap().fresh(path).is_some() {
+            return Ok(None);
+        }
+        let Some(cached) = self.cached_whole(ino) else {
+            return Ok(None);
+        };
+        self.fetch_whole(ino, path, Some(cached), None)
+            .await
+            .map(Some)
+    }
+
+    /// Spec "Content": a fresh record whose version is cached opens with no request;
+    /// otherwise `GET` with `If-None-Match`.
+    async fn open_whole(&self, ino: Ino, path: &FsPath, meta: &EntryMeta) -> Result<Opened, Errno> {
+        let recorded = meta
+            .node_id
+            .zip(meta.version)
+            .map(|(node, version)| ContentKey::whole(node, version));
+        if let (Some(key), Some(etag)) = (recorded, meta.etag.clone())
+            && let Some(file) = self.inner.content.get(&key)
+        {
+            return Ok(self.install_whole(ino, key, etag, file));
+        }
+        self.fetch_whole(ino, path, self.cached_whole(ino), recorded)
+            .await
+    }
+
+    /// `GET`s the file, conditional on `cached` when given. `recorded` is the version the
+    /// metadata record describes: content of another version invalidates the record.
+    async fn fetch_whole(
+        &self,
+        ino: Ino,
+        path: &FsPath,
+        cached: Option<(ContentKey, String)>,
+        recorded: Option<ContentKey>,
+    ) -> Result<Opened, Errno> {
+        let if_none_match = cached.as_ref().map(|(_, etag)| etag.as_str());
+        let (key, etag, file) = match self.get_whole(path, if_none_match).await? {
+            Fetched::Content { bytes, etag } => self.store_whole(path, recorded, &bytes, etag)?,
+            Fetched::NotModified => {
+                let still_cached = cached.and_then(|(key, etag)| {
+                    self.inner.content.get(&key).map(|file| (key, etag, file))
+                });
+                match still_cached {
+                    Some(found) => found,
+                    // Evicted between the check and the answer: fetch it plainly.
+                    None => match self.get_whole(path, None).await? {
+                        Fetched::Content { bytes, etag } => {
+                            self.store_whole(path, recorded, &bytes, etag)?
+                        }
+                        Fetched::NotModified => return Err(Errno::EIO),
+                    },
+                }
+            }
+        };
+        Ok(self.install_whole(ino, key, etag, file))
+    }
+
+    async fn get_whole(
+        &self,
+        path: &FsPath,
+        if_none_match: Option<&str>,
+    ) -> Result<Fetched, Errno> {
+        self.inner
+            .remote
+            .get_if_changed(path, if_none_match)
+            .await
+            .map_err(|error| {
+                if is_not_found(&error) {
+                    self.inner.meta.lock().unwrap().invalidate(path);
+                }
+                self.log_failure(
+                    "read",
+                    path,
+                    errno_for(&error, Op::Lookup),
+                    &error.to_string(),
+                )
+            })
+    }
+
+    fn store_whole(
+        &self,
+        path: &FsPath,
+        recorded: Option<ContentKey>,
+        bytes: &[u8],
+        etag: String,
+    ) -> Result<(ContentKey, String, std::fs::File), Errno> {
+        let (node, version) = parse_etag(&etag).ok_or(Errno::EIO)?;
+        let key = ContentKey::whole(node, version);
+        if Some(key) != recorded {
+            // The record describes another version: re-stat on next getattr.
+            self.inner.meta.lock().unwrap().invalidate(path);
+        }
+        let file = self
+            .inner
+            .content
+            .insert(key, bytes)
+            .map_err(|error| self.log_failure("read", path, Errno::EIO, &error.to_string()))?;
+        Ok((key, etag, file))
+    }
+
+    fn cached_whole(&self, ino: Ino) -> Option<(ContentKey, String)> {
+        let files = self.inner.files.lock().unwrap();
+        files
+            .get(&ino)?
+            .cached
+            .clone()
+            .filter(|(key, _)| self.inner.content.contains(key))
+    }
+
+    fn install_whole(
+        &self,
+        ino: Ino,
+        key: ContentKey,
+        etag: String,
+        file: std::fs::File,
+    ) -> Opened {
+        let keep_cache = self.note_served(ino, key, &etag);
+        self.inner
+            .files
+            .lock()
+            .unwrap()
+            .entry(ino)
+            .or_default()
+            .cached = Some((key, etag));
+        let fh = self.new_fh();
+        self.inner.handles.lock().unwrap().insert(
+            fh,
+            Handle::Read {
+                ino,
+                source: ReadSource::Whole(Arc::new(file)),
+            },
+        );
+        Opened {
+            fh,
+            keep_cache,
+            direct_io: false,
+        }
+    }
+
+    /// Records the version served to the program (the base of a later save) and decides
+    /// whether the kernel's copy is still that version. A different version drops the
+    /// kernel's attributes (so the size is re-read) and, by not keeping the cache, its pages.
+    pub(crate) fn note_served(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
+        let version = (key.node_id, key.version);
+        let previous = {
+            let mut files = self.inner.files.lock().unwrap();
+            let state = files.entry(ino).or_default();
+            state.served_etag = Some(etag.to_owned());
+            state.kernel_version.replace(version)
+        };
+        match previous {
+            Some(previous) if previous == version => true,
+            Some(_) => {
+                self.inner.notifier.inval_inode(ino);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn open_ranged(&self, _ino: Ino, _meta: &EntryMeta, _size: u64) -> Result<Opened, Errno> {
+        Err(Errno::EFBIG) // Task 6
+    }
+
+    async fn read_ranged(
+        &self,
+        _ino: Ino,
+        _file: &RangedFile,
+        _offset: u64,
+        _size: u32,
+    ) -> Result<Bytes, Errno> {
+        Err(Errno::EIO) // Task 6
+    }
+}
+
+pub(crate) fn read_at(file: &std::fs::File, offset: u64, size: u32) -> Result<Bytes, Errno> {
+    let mut buffer = vec![0u8; size as usize];
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match file.read_at(&mut buffer[filled..], offset + filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(Errno::EIO),
+        }
+    }
+    buffer.truncate(filled);
+    Ok(Bytes::from(buffer))
+}

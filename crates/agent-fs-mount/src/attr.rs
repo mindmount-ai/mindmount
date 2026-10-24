@@ -127,6 +127,45 @@ impl Attr {
     }
 }
 
+/// The parts of `open(2)` flags the mount acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OpenMode {
+    pub read: bool,
+    pub write: bool,
+    pub truncate: bool,
+    pub append: bool,
+    pub exclusive: bool,
+}
+
+impl OpenMode {
+    pub fn from_flags(flags: i32) -> Self {
+        let access = flags & libc::O_ACCMODE;
+        Self {
+            read: access == libc::O_RDONLY || access == libc::O_RDWR,
+            write: access == libc::O_WRONLY || access == libc::O_RDWR,
+            truncate: flags & libc::O_TRUNC != 0,
+            append: flags & libc::O_APPEND != 0,
+            exclusive: flags & libc::O_EXCL != 0,
+        }
+    }
+
+    pub fn read_only() -> Self {
+        Self {
+            read: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Opened {
+    pub fh: u64,
+    /// Keep the kernel page cache: the content is the version the kernel already holds.
+    pub keep_cache: bool,
+    /// Bypass the page cache (virtual files whose size changes between reads).
+    pub direct_io: bool,
+}
+
 /// The `readlink` text for a link at `link` pointing at `target`: relative to the link's
 /// folder when the target is inside the mount root, else the absolute server path (the
 /// symlink then dangles; spec "Links").
@@ -177,6 +216,14 @@ mod tests {
             link_text(&p("/r/l"), &p("/elsewhere/x"), &p("/r")),
             "/elsewhere/x"
         );
+    }
+
+    #[test]
+    fn open_mode_reads_the_flags() {
+        let mode = OpenMode::from_flags(libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND);
+        assert!(mode.write && mode.append && !mode.read && !mode.truncate);
+        let mode = OpenMode::from_flags(libc::O_RDWR | libc::O_TRUNC | libc::O_EXCL);
+        assert!(mode.read && mode.write && mode.truncate && mode.exclusive);
     }
 
     #[test]
