@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -42,6 +42,8 @@ impl ContentKey {
 #[derive(Default)]
 struct Index {
     entries: HashMap<ContentKey, (u64, u64)>, // (size, last use tick)
+    /// The same entries by last use, oldest first: eviction finds its victim at once.
+    by_last_use: BTreeMap<u64, ContentKey>,
     used: u64,
     clock: u64,
     /// Entries removed to make room, ever: unchanged means everything stored is still here.
@@ -90,7 +92,9 @@ impl ContentCache {
         index.clock += 1;
         let tick = index.clock;
         let (_, last_use) = index.entries.get_mut(key)?;
-        *last_use = tick;
+        let previous = std::mem::replace(last_use, tick);
+        index.by_last_use.remove(&previous);
+        index.by_last_use.insert(tick, *key);
         File::open(self.dir.join(key.file_name())).ok()
     }
 
@@ -132,9 +136,11 @@ impl ContentCache {
         let mut index = self.index.lock().unwrap();
         index.clock += 1;
         let tick = index.clock;
-        if let Some((old_size, _)) = index.entries.insert(key, (size, tick)) {
+        if let Some((old_size, old_tick)) = index.entries.insert(key, (size, tick)) {
             index.used -= old_size;
+            index.by_last_use.remove(&old_tick);
         }
+        index.by_last_use.insert(tick, key);
         index.used += size;
         self.evict(&mut index, &key);
         Ok(file)
@@ -142,15 +148,14 @@ impl ContentCache {
 
     fn evict(&self, index: &mut Index, keep: &ContentKey) {
         while index.used > self.capacity {
-            let Some((&victim, &(size, _))) = index
-                .entries
-                .iter()
-                .filter(|(key, _)| *key != keep)
-                .min_by_key(|(_, (_, last_use))| *last_use)
+            let Some((&tick, &victim)) = index.by_last_use.iter().find(|(_, key)| *key != keep)
             else {
                 return;
             };
-            index.entries.remove(&victim);
+            let Some((size, _)) = index.entries.remove(&victim) else {
+                return;
+            };
+            index.by_last_use.remove(&tick);
             index.used -= size;
             index.evictions += 1;
             let _ = std::fs::remove_file(self.dir.join(victim.file_name()));

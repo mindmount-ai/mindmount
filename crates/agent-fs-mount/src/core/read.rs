@@ -453,11 +453,28 @@ impl MountCore {
                 // the chunk cached.
                 match self.cached_chunk(&key) {
                     Some(cached) => cached,
-                    None => self.download_chunk(ino, file, index, key).await,
+                    None => self.download_chunk(ino, file, index, &fetch).await,
                 }
             })
             .await
             .clone()
+    }
+
+    /// Stores a downloaded chunk off the reader's path (a temp file, a 1 MiB write and a
+    /// rename). Its fetch stays joinable until the chunk is cached, so a read in between
+    /// joins it instead of downloading the chunk again.
+    fn cache_chunk_in_background(&self, key: ContentKey, bytes: Bytes, fetch: Arc<ChunkFetch>) {
+        let core = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = core.inner.content.insert(key, &bytes);
+            let mut fetches = core.inner.chunk_fetches.lock().unwrap();
+            if fetches
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, &fetch))
+            {
+                fetches.remove(&key);
+            }
+        });
     }
 
     fn cached_chunk(&self, key: &ContentKey) -> Option<Result<Bytes, Errno>> {
@@ -473,7 +490,7 @@ impl MountCore {
         ino: Ino,
         file: &RangedFile,
         index: u64,
-        key: ContentKey,
+        fetch: &Arc<ChunkFetch>,
     ) -> Result<Bytes, Errno> {
         let chunk_bytes = self.inner.config.range_chunk_bytes;
         let path = self.path_of(ino)?;
@@ -486,7 +503,8 @@ impl MountCore {
             .await
         {
             Ok(bytes) => {
-                let _ = self.inner.content.insert(key, &bytes);
+                let key = ContentKey::chunk(file.node_id, file.version, index);
+                self.cache_chunk_in_background(key, bytes.clone(), fetch.clone());
                 Ok(bytes)
             }
             Err(error) => {
@@ -502,8 +520,9 @@ impl MountCore {
     }
 }
 
-/// Removes a chunk's fetch from `chunk_fetches` once it settled, or once no reader waits
-/// for it any more (every reader cancelled), so the entry never outlives its readers.
+/// Removes a chunk's fetch from `chunk_fetches` once it failed or its chunk is cached (a
+/// downloaded chunk is removed by its background insert), or once no reader waits for it
+/// any more (every reader cancelled), so the entry never outlives its readers.
 struct ForgetChunkFetch<'a> {
     core: &'a MountCore,
     key: ContentKey,
@@ -512,14 +531,19 @@ struct ForgetChunkFetch<'a> {
 
 impl Drop for ForgetChunkFetch<'_> {
     fn drop(&mut self) {
+        let done = match self.fetch.get() {
+            Some(Ok(_)) => self.core.inner.content.contains(&self.key),
+            Some(Err(_)) => true,
+            None => false,
+        };
         let mut fetches = self.core.inner.chunk_fetches.lock().unwrap();
         let Some(current) = fetches.get(&self.key) else {
             return;
         };
         // Joiners clone the entry under this lock: the map's reference plus ours means
         // nobody else waits.
-        let nobody_else_waits = Arc::strong_count(self.fetch) <= 2;
-        if Arc::ptr_eq(current, self.fetch) && (self.fetch.initialized() || nobody_else_waits) {
+        let abandoned = !self.fetch.initialized() && Arc::strong_count(self.fetch) <= 2;
+        if Arc::ptr_eq(current, self.fetch) && (done || abandoned) {
             fetches.remove(&self.key);
         }
     }
