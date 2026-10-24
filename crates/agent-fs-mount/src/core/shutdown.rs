@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use agent_fs_proto::path::FsPath;
@@ -29,23 +30,25 @@ impl MountCore {
     pub async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
         let until = tokio::time::Instant::now() + deadline;
         let mut saves = JoinSet::new();
+        let mut file_of_task = HashMap::new();
         for (ino, write) in self.live_writes() {
             let core = self.clone();
-            saves.spawn(async move {
-                let saved =
-                    tokio::time::timeout_at(until, core.save_for_shutdown(ino, &write)).await;
-                (ino, saved)
+            let task = saves.spawn(async move {
+                tokio::time::timeout_at(until, core.save_for_shutdown(ino, &write)).await
             });
+            file_of_task.insert(task.id(), ino);
         }
         let mut report = ShutdownReport::default();
-        while let Some(joined) = saves.join_next().await {
-            let Ok((ino, saved)) = joined else {
-                continue;
-            };
-            match saved {
-                Ok(Ok(Saved::Uploaded)) => report.saved += 1,
-                Ok(Ok(Saved::NothingToSave)) => {}
-                Ok(Err(_)) | Err(_) => self.record_unsaved(ino, &mut report),
+        while let Some(joined) = saves.join_next_with_id().await {
+            match joined {
+                Ok((_, Ok(Ok(Saved::Uploaded)))) => report.saved += 1,
+                Ok((_, Ok(Ok(Saved::NothingToSave)))) => {}
+                Ok((task, Ok(Err(_)) | Err(_))) => {
+                    self.record_unsaved(file_of_task[&task], &mut report);
+                }
+                Err(panicked) => {
+                    self.record_unsaved(file_of_task[&panicked.id()], &mut report);
+                }
             }
         }
         report
