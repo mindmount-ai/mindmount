@@ -74,6 +74,57 @@ async fn sequential_reads_fetch_the_next_chunk_ahead() {
 }
 
 #[tokio::test]
+async fn sequential_reads_keep_a_window_of_chunks_ahead() {
+    let h = large_harness().await;
+    let data = pattern(4 * MIB, 8);
+    h.put("/big.bin", data.clone()).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    let before = h.counts();
+    h.core.read(opened.fh, 0, CHUNK as u32).await.unwrap();
+    h.core.read(opened.fh, CHUNK, CHUNK as u32).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        h.counts().since(&before).range,
+        2 + 4,
+        "the two chunks read, then the default window of four ahead"
+    );
+    let mut offset = 2 * CHUNK;
+    while offset < data.len() as u64 {
+        let piece = h.core.read(opened.fh, offset, CHUNK as u32).await.unwrap();
+        assert_eq!(
+            &piece[..],
+            &data[offset as usize..(offset + CHUNK) as usize]
+        );
+        offset += CHUNK;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        h.counts().since(&before).range,
+        data.len() as u64 / CHUNK,
+        "each chunk once, nothing past the end"
+    );
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn a_chunk_fetch_whose_readers_all_gave_up_is_forgotten() {
+    let h = large_harness().await;
+    h.put("/big.bin", pattern(4 * MIB, 9)).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    let hold = h.core.hold_requests(RequestKind::Range);
+    let (core, fh) = (h.core.clone(), opened.fh);
+    let read = tokio::spawn(async move { core.read(fh, 0, 4096).await });
+    hold.entered().await;
+    read.abort();
+    let _ = read.await;
+    assert_eq!(h.core.chunk_fetches_in_flight(), 0);
+    hold.release();
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
 async fn a_remote_save_between_chunks_fails_the_read_instead_of_mixing_versions() {
     let h = large_harness().await;
     h.put("/big.bin", pattern(4 * MIB, 3)).await;

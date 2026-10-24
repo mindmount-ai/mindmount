@@ -220,6 +220,11 @@ impl MountCore {
         self.inner.remote.counts()
     }
 
+    /// Test seam: range chunks whose fetch is still tracked.
+    pub fn chunk_fetches_in_flight(&self) -> usize {
+        self.inner.chunk_fetches.lock().unwrap().len()
+    }
+
     /// Test seam: subtree pages read without inline content (repeat walks).
     pub fn subtree_pages_without_content(&self) -> u64 {
         self.inner.pages_without_content.load(Ordering::Relaxed)

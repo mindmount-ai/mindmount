@@ -12,6 +12,8 @@ pub const DEFAULT_METADATA_FRESHNESS: Duration = Duration::from_secs(1);
 pub const DEFAULT_CACHE_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_WHOLE_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Range chunks fetched ahead of a sequential reader.
+pub const DEFAULT_READ_AHEAD_CHUNKS: usize = 4;
 pub const DEFAULT_PREFETCH_INLINE_MAX_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_MAX_IN_FLIGHT: usize = 64;
 pub const DEFAULT_SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(20);
@@ -43,6 +45,8 @@ pub struct MountConfig {
     pub cache_capacity_bytes: u64,
     pub whole_file_max_bytes: u64,
     pub range_chunk_bytes: u64,
+    /// Chunks fetched ahead of a sequential reader of a large file (0: none).
+    pub read_ahead_chunks: usize,
     pub prefetch_inline_max_bytes: u64,
     pub max_in_flight: usize,
     pub shutdown_flush_deadline: Duration,
@@ -71,6 +75,7 @@ impl MountConfig {
             cache_capacity_bytes: DEFAULT_CACHE_CAPACITY_BYTES,
             whole_file_max_bytes: DEFAULT_WHOLE_FILE_MAX_BYTES,
             range_chunk_bytes: DEFAULT_RANGE_CHUNK_BYTES,
+            read_ahead_chunks: DEFAULT_READ_AHEAD_CHUNKS,
             prefetch_inline_max_bytes: DEFAULT_PREFETCH_INLINE_MAX_BYTES,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             shutdown_flush_deadline: DEFAULT_SHUTDOWN_FLUSH_DEADLINE,
@@ -114,6 +119,9 @@ impl MountConfig {
             }
             self.range_chunk_bytes = bytes;
         }
+        if let Some(chunks) = settings.read_ahead_chunks {
+            self.read_ahead_chunks = chunks;
+        }
         if let Some(n) = settings.max_in_flight {
             self.max_in_flight = n.max(1);
         }
@@ -137,6 +145,7 @@ pub struct MountSettings {
     pub cache_capacity_bytes: Option<u64>,
     pub whole_file_max_bytes: Option<u64>,
     pub range_chunk_bytes: Option<u64>,
+    pub read_ahead_chunks: Option<usize>,
     pub max_in_flight: Option<usize>,
     pub shutdown_flush_deadline_secs: Option<u64>,
     pub rejected_names: Option<Vec<String>>,
@@ -158,6 +167,7 @@ mod tests {
         assert_eq!(c.cache_capacity_bytes, 1 << 30);
         assert_eq!(c.whole_file_max_bytes, 8 << 20);
         assert_eq!(c.range_chunk_bytes, 1 << 20);
+        assert_eq!(c.read_ahead_chunks, 4);
         assert_eq!(c.max_in_flight, 64);
         assert_eq!(c.shutdown_flush_deadline, Duration::from_secs(20));
         assert_eq!(c.error_log_capacity, 100);

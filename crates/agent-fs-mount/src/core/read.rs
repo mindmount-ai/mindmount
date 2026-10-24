@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use agent_fs_client::Fetched;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, parse_etag};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::attr::{ERRORS_FILE_INO, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO};
@@ -13,7 +13,7 @@ use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 
-use super::{Handle, MountCore};
+use super::{ChunkFetch, Handle, MountCore};
 
 pub(crate) enum ReadSource {
     /// A small file, whole, from the content cache.
@@ -31,8 +31,8 @@ pub(crate) struct RangedFile {
     pub size: u64,
     /// Where the previous read ended: a read starting here is sequential.
     pub next_sequential: AtomicU64,
-    /// Chunks below this index already had a read-ahead started: one per chunk, not one per
-    /// kernel read (the kernel reads a chunk in several smaller pieces).
+    /// Chunks below this index already had a read-ahead started: at most one per chunk, not
+    /// one per kernel read (the kernel reads a chunk in several smaller pieces).
     pub read_ahead_below: AtomicU64,
 }
 
@@ -360,28 +360,68 @@ impl MountCore {
         }
         let chunk_bytes = self.inner.config.range_chunk_bytes;
         let (first, last) = (offset / chunk_bytes, (end - 1) / chunk_bytes);
-        let mut out = BytesMut::with_capacity((end - offset) as usize);
+        let mut pieces = Vec::with_capacity((last - first + 1) as usize);
         for index in first..=last {
-            let data = self.fetch_chunk(ino, file, index).await?;
             let chunk_start = index * chunk_bytes;
-            let from = (offset.max(chunk_start) - chunk_start) as usize;
-            let to = (end.min(chunk_start + data.len() as u64) - chunk_start) as usize;
-            if from < to {
-                out.extend_from_slice(&data[from..to]);
-            }
+            let from = offset.max(chunk_start) - chunk_start;
+            let to = end.min(chunk_start + chunk_bytes) - chunk_start;
+            pieces.push(self.chunk_piece(ino, file, index, from, to).await?);
         }
+        let out = match <[Bytes; 1]>::try_from(pieces) {
+            // The usual kernel read lies inside one chunk: no copy.
+            Ok([piece]) => piece,
+            Err(pieces) => pieces.concat().into(),
+        };
         let sequential = offset > 0 && file.next_sequential.load(Ordering::Relaxed) == offset;
         file.next_sequential.store(end, Ordering::Relaxed);
-        let next = last + 1;
-        let first_read_ahead_of_next =
-            || file.read_ahead_below.fetch_max(next + 1, Ordering::Relaxed) <= next;
-        if sequential && next * chunk_bytes < file.size && first_read_ahead_of_next() {
+        if sequential {
+            self.start_read_ahead(ino, file, last + 1);
+        }
+        Ok(out)
+    }
+
+    /// Bytes `from..to` of one chunk: only those bytes from a cached chunk, else a slice of
+    /// the fetched chunk (no copy).
+    async fn chunk_piece(
+        &self,
+        ino: Ino,
+        file: &RangedFile,
+        index: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<Bytes, Errno> {
+        let key = ContentKey::chunk(file.node_id, file.version, index);
+        if let Some(cached) = self.inner.content.get(&key) {
+            return read_at(&cached, from, (to - from) as u32);
+        }
+        let chunk = self.fetch_chunk(ino, file, index).await?;
+        let len = chunk.len();
+        Ok(chunk.slice((from as usize).min(len)..(to as usize).min(len)))
+    }
+
+    /// Keeps `read_ahead_chunks` chunks from `next` on fetched or being fetched, starting only
+    /// those that never had a read-ahead (at most one per chunk).
+    fn start_read_ahead(&self, ino: Ino, file: &Arc<RangedFile>, next: u64) {
+        let chunk_bytes = self.inner.config.range_chunk_bytes;
+        let window = self.inner.config.read_ahead_chunks as u64;
+        let window_end = (next + window).min(file.size.div_ceil(chunk_bytes));
+        let started_below = file
+            .read_ahead_below
+            .fetch_max(window_end, Ordering::Relaxed);
+        for index in started_below.max(next)..window_end {
             let (core, file) = (self.clone(), file.clone());
             tokio::spawn(async move {
-                let _ = core.fetch_chunk(ino, &file, next).await;
+                core.read_ahead(ino, &file, index).await;
             });
         }
-        Ok(out.freeze())
+    }
+
+    /// Fetches a chunk the reader will probably want next, unless it is cached already.
+    async fn read_ahead(&self, ino: Ino, file: &RangedFile, index: u64) {
+        let key = ContentKey::chunk(file.node_id, file.version, index);
+        if !self.inner.content.contains(&key) {
+            let _ = self.fetch_chunk(ino, file, index).await;
+        }
     }
 
     /// One chunk of the pinned version: from the cache, else a ranged `GET` with `If-Match`.
@@ -394,9 +434,6 @@ impl MountCore {
         index: u64,
     ) -> Result<Bytes, Errno> {
         let key = ContentKey::chunk(file.node_id, file.version, index);
-        if let Some(cached) = self.cached_chunk(&key) {
-            return cached;
-        }
         let fetch = self
             .inner
             .chunk_fetches
@@ -405,24 +442,22 @@ impl MountCore {
             .entry(key)
             .or_default()
             .clone();
-        let result = fetch
+        let _forget = ForgetChunkFetch {
+            core: self,
+            key,
+            fetch: &fetch,
+        };
+        fetch
             .get_or_init(|| async {
-                // A fetch that settled between the check above and joining left it cached.
+                // A fetch that settled between the caller's cache check and joining left
+                // the chunk cached.
                 match self.cached_chunk(&key) {
                     Some(cached) => cached,
                     None => self.download_chunk(ino, file, index, key).await,
                 }
             })
             .await
-            .clone();
-        let mut fetches = self.inner.chunk_fetches.lock().unwrap();
-        if fetches
-            .get(&key)
-            .is_some_and(|current| Arc::ptr_eq(current, &fetch))
-        {
-            fetches.remove(&key);
-        }
-        result
+            .clone()
     }
 
     fn cached_chunk(&self, key: &ContentKey) -> Option<Result<Bytes, Errno>> {
@@ -463,6 +498,29 @@ impl MountCore {
                 }
                 Err(self.log_failure("read", &path, errno, &error.to_string()))
             }
+        }
+    }
+}
+
+/// Removes a chunk's fetch from `chunk_fetches` once it settled, or once no reader waits
+/// for it any more (every reader cancelled), so the entry never outlives its readers.
+struct ForgetChunkFetch<'a> {
+    core: &'a MountCore,
+    key: ContentKey,
+    fetch: &'a Arc<ChunkFetch>,
+}
+
+impl Drop for ForgetChunkFetch<'_> {
+    fn drop(&mut self) {
+        let mut fetches = self.core.inner.chunk_fetches.lock().unwrap();
+        let Some(current) = fetches.get(&self.key) else {
+            return;
+        };
+        // Joiners clone the entry under this lock: the map's reference plus ours means
+        // nobody else waits.
+        let nobody_else_waits = Arc::strong_count(self.fetch) <= 2;
+        if Arc::ptr_eq(current, self.fetch) && (self.fetch.initialized() || nobody_else_waits) {
+            fetches.remove(&self.key);
         }
     }
 }
