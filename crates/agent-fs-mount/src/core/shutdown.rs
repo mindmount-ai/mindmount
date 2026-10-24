@@ -1,6 +1,7 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_fs_proto::path::FsPath;
+use tokio::task::JoinSet;
 
 use crate::attr::Ino;
 use crate::errno::Errno;
@@ -21,14 +22,27 @@ enum Saved {
 }
 
 impl MountCore {
-    /// Uploads every dirty buffer within `deadline` (spec: SIGTERM or unmount). Files it
-    /// cannot save are logged and listed in the report; their buffers stay in place.
+    /// Uploads every dirty buffer within `deadline` (spec: SIGTERM or unmount). The saves
+    /// run at once, so one slow file does not use up the deadline of the others (the
+    /// `Remote` in-flight limit still bounds them). Files it cannot save are logged and
+    /// listed in the report; their buffers stay in place.
     pub async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
-        let until = Instant::now() + deadline;
-        let mut report = ShutdownReport::default();
+        let until = tokio::time::Instant::now() + deadline;
+        let mut saves = JoinSet::new();
         for (ino, write) in self.live_writes() {
-            let remaining = until.saturating_duration_since(Instant::now());
-            match tokio::time::timeout(remaining, self.save_for_shutdown(ino, &write)).await {
+            let core = self.clone();
+            saves.spawn(async move {
+                let saved =
+                    tokio::time::timeout_at(until, core.save_for_shutdown(ino, &write)).await;
+                (ino, saved)
+            });
+        }
+        let mut report = ShutdownReport::default();
+        while let Some(joined) = saves.join_next().await {
+            let Ok((ino, saved)) = joined else {
+                continue;
+            };
+            match saved {
                 Ok(Ok(Saved::Uploaded)) => report.saved += 1,
                 Ok(Ok(Saved::NothingToSave)) => {}
                 Ok(Err(_)) | Err(_) => self.record_unsaved(ino, &mut report),
@@ -50,9 +64,13 @@ impl MountCore {
     }
 
     /// Takes the InodeLock first, like `flush` (Concurrency model rule 1), so it waits for an
-    /// in-flight flush of the same file instead of racing it.
+    /// in-flight flush of the same file instead of racing it. An unlinked or replaced file
+    /// is never uploaded (spec "Writing"), so its buffer is not a save.
     async fn save_for_shutdown(&self, ino: Ino, write: &InstalledWrite) -> Result<Saved, Errno> {
         let _inode = self.lock_inode(ino).await;
+        if self.is_orphaned(ino) {
+            return Ok(Saved::NothingToSave);
+        }
         let mut state = write.state.lock().await;
         let was_dirty = state.dirty;
         self.commit(&mut state).await?;

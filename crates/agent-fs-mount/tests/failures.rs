@@ -146,6 +146,46 @@ async fn shutdown_gives_up_at_the_deadline_while_a_flush_hangs() {
 }
 
 #[tokio::test]
+async fn shutdown_does_not_count_an_unlinked_files_buffer_as_saved() {
+    let h = Harness::new().await;
+    h.put("/gone.txt", "x").await;
+    let ino = h.ino("/gone.txt").await;
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, bytes::Bytes::from_static(b"y"))
+        .await
+        .unwrap();
+    h.core.unlink(ROOT_INO, "gone.txt").await.unwrap();
+    let report = h.core.shutdown(Duration::from_secs(5)).await;
+    assert_eq!((report.saved, report.failed.len()), (0, 0));
+    assert!(h.api().stat(&common::p("/gone.txt")).await.is_err());
+}
+
+#[tokio::test]
+async fn shutdown_saves_every_dirty_buffer_at_once() {
+    let h = Harness::new().await;
+    dirty_file(&h, "one.txt", b"1").await;
+    dirty_file(&h, "two.txt", b"2").await;
+    let hold = h
+        .core
+        .hold_requests(agent_fs_mount::remote::RequestKind::Put);
+    let core = h.core.clone();
+    let shutdown = tokio::spawn(async move { core.shutdown(Duration::from_secs(10)).await });
+    let both_sent = async {
+        while h.counts().put < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let concurrent = tokio::time::timeout(Duration::from_secs(2), both_sent)
+        .await
+        .is_ok();
+    hold.release();
+    let report = shutdown.await.unwrap();
+    assert!(concurrent, "one slow save must not hold up the others");
+    assert_eq!((report.saved, report.failed.len()), (2, 0));
+}
+
+#[tokio::test]
 async fn the_status_file_shows_the_token_expiry() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();

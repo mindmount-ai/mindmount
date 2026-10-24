@@ -21,6 +21,9 @@ const UNMOUNT_HELPER: &str = "fusermount3";
 /// After saving buffers, how long a signalled mount waits for its FUSE loop to end
 /// (it ends once no process uses the detached mount any more).
 const FUSE_LOOP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// A mount still in use when it exits saves (or logs as unsaved) the writes made since
+/// the first save pass, within this deadline.
+const LATE_SAVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The calling process's user and group (the default owner shown for entries).
 pub fn process_owner() -> (u32, u32) {
@@ -92,6 +95,14 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
                     tracing::warn!(
                         wait = ?FUSE_LOOP_EXIT_WAIT,
                         "the mount is still in use; exiting without waiting for it"
+                    );
+                    // Descriptors still open may have written since the save pass: save
+                    // those writes now, or log each one as not saved.
+                    let report = runtime.block_on(core.shutdown(LATE_SAVE_DEADLINE));
+                    tracing::info!(
+                        saved = report.saved,
+                        failed = report.failed.len(),
+                        "saved writes made after the first save pass"
                     );
                     runtime.shutdown_background();
                     return Ok(());
