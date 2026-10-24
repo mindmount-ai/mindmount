@@ -272,15 +272,19 @@ fn token_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("agent-fs-token-{}", uuid::Uuid::new_v4()))
 }
 
+fn at_second(seconds_after_epoch: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(seconds_after_epoch)
+}
+
 /// Writes `content` and sets the modification time explicitly, so a change is visible
 /// whatever the clock granularity.
-fn write_with_mtime(file: &std::path::Path, content: &str, seconds_after_epoch: u64) {
+fn write_with_mtime(file: &std::path::Path, content: &str, modified: std::time::SystemTime) {
     std::fs::write(file, content).unwrap();
     std::fs::File::options()
         .write(true)
         .open(file)
         .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds_after_epoch))
+        .set_modified(modified)
         .unwrap();
 }
 
@@ -293,10 +297,10 @@ async fn a_changed_token_file_is_read_again() {
     let fs = Client::new(app.base_url.clone(), Auth::TokenFile(file.clone()));
     fs.stat(&p("/")).await.unwrap();
 
-    write_with_mtime(&file, "not-a-token", 1);
+    write_with_mtime(&file, "not-a-token", at_second(1));
     assert_eq!(fs.stat(&p("/")).await.unwrap_err().status(), Some(401));
 
-    write_with_mtime(&file, &format!("{valid}\n"), 2);
+    write_with_mtime(&file, &format!("{valid}\n"), at_second(2));
     fs.stat(&p("/")).await.unwrap();
     std::fs::remove_file(&file).unwrap();
 }
@@ -320,13 +324,7 @@ async fn a_401_reads_the_token_file_again_and_retries_once() {
     assert_eq!(*seen.lock().unwrap(), ["Bearer old", "Bearer old"]);
 
     // Same modification time: only the 401 can make the client read the file again.
-    std::fs::write(&file, "new").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(&file)
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
+    write_with_mtime(&file, "new", modified);
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"ok");
     assert_eq!(
         *seen.lock().unwrap(),
@@ -402,6 +400,29 @@ async fn a_body_that_stalls_after_the_headers_is_retried() {
 async fn an_unconditional_write_is_not_retried_after_a_cut_body() {
     let (url, served) = breaks_after_headers(1, Break::Cut).await;
     let fs = Client::with_config(url, open_auth(), fast_config(3));
-    assert!(fs.put(&p("/a"), "x", None).await.is_err());
+    let error = fs.put(&p("/a"), "x", None).await.unwrap_err();
+    assert!(matches!(error, ClientError::Http(_)), "{error:?}");
     assert_eq!(served.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_upload_may_take_longer_than_the_stall_timeout_to_be_answered() {
+    let app = Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        axum::Json(agent_fs_proto::types::EntryMeta::implicit_dir(
+            p("/a"),
+            true,
+        ))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config);
+    let started = std::time::Instant::now();
+    fs.put(&p("/a"), "x", None).await.unwrap();
+    assert!(started.elapsed() > Duration::from_millis(500));
 }

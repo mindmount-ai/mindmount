@@ -265,18 +265,16 @@ impl Answer for Buffered {
     }
 }
 
-fn is_transient<T: Answer>(outcome: &std::result::Result<T, reqwest::Error>) -> bool {
+fn is_transient<T: Answer>(outcome: &Result<T>) -> bool {
     match outcome {
         Ok(answer) => answer.status().is_server_error(),
-        // Refused or reset, timed out (including a body that stalled past `read_timeout`), or
-        // a body cut off after the headers.
-        Err(error) => {
-            error.is_connect()
-                || error.is_timeout()
-                || error.is_request()
-                || error.is_body()
-                || error.is_decode()
+        // Refused or reset, timed out (headers late or a body that stalled), or a body cut
+        // off after the headers.
+        Err(ClientError::Timeout) => true,
+        Err(ClientError::Http(error)) => {
+            error.is_connect() || error.is_request() || error.is_body() || error.is_decode()
         }
+        Err(_) => false,
     }
 }
 
@@ -297,7 +295,6 @@ impl Client {
     pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
-            .read_timeout(config.stall_timeout)
             .build()
             .expect("the HTTP client builds with default TLS settings");
         let token_file = match &auth {
@@ -361,25 +358,47 @@ impl Client {
     /// drops or stalls after the headers is retried like one that failed before them. A
     /// retried write is the same request, with the same `Idempotency-Key`.
     async fn send_buffered(&self, builder: RequestBuilder, retry: Retry) -> Result<Buffered> {
-        self.attempts(builder, retry, |response: Response| async move {
-            let status = response.status();
-            let headers = response.headers().clone();
-            let body = response.bytes().await?;
-            Ok(Buffered {
-                status,
-                headers,
-                body,
-            })
-        })
+        self.send_buffered_within(builder, retry, None).await
+    }
+
+    /// Like `send_buffered`, and the headers must also arrive within `header_deadline`.
+    async fn send_buffered_within(
+        &self,
+        builder: RequestBuilder,
+        retry: Retry,
+        header_deadline: Option<Duration>,
+    ) -> Result<Buffered> {
+        let stall_timeout = self.config.stall_timeout;
+        self.attempts(
+            builder,
+            retry,
+            header_deadline,
+            |response: Response| async move {
+                let status = response.status();
+                let headers = response.headers().clone();
+                let body = read_body(response, stall_timeout).await?;
+                Ok(Buffered {
+                    status,
+                    headers,
+                    body,
+                })
+            },
+        )
         .await
     }
 
     /// Returns once the headers arrive; the body stream is the caller's and is not retried.
     /// Only for `read_response`.
-    async fn send(&self, builder: RequestBuilder, retry: Retry) -> Result<Response> {
+    async fn send(
+        &self,
+        builder: RequestBuilder,
+        retry: Retry,
+        header_deadline: Option<Duration>,
+    ) -> Result<Response> {
         self.attempts(
             builder,
             retry,
+            header_deadline,
             |response: Response| async move { Ok(response) },
         )
         .await
@@ -393,12 +412,13 @@ impl Client {
         &self,
         builder: RequestBuilder,
         retry: Retry,
+        header_deadline: Option<Duration>,
         finish: F,
     ) -> Result<T>
     where
         T: Answer,
         F: Fn(Response) -> Fut,
-        Fut: Future<Output = std::result::Result<T, reqwest::Error>>,
+        Fut: Future<Output = Result<T>>,
     {
         let mut pending = Some(builder.build()?);
         let replayable = pending
@@ -424,7 +444,7 @@ impl Client {
                 request.headers_mut().insert(AUTHORIZATION, value);
             }
             force_reload = false;
-            let outcome = match self.http.execute(request).await {
+            let outcome = match self.execute(request, header_deadline).await {
                 Ok(response)
                     if response.status() == StatusCode::UNAUTHORIZED
                         && self.token_file.is_some()
@@ -443,8 +463,25 @@ impl Client {
                 attempt += 1;
                 continue;
             }
-            return outcome.map_err(ClientError::from);
+            return outcome;
         }
+    }
+
+    /// Sends one request and returns at the response headers, which must arrive within
+    /// `header_deadline` when given.
+    async fn execute(
+        &self,
+        request: reqwest::Request,
+        header_deadline: Option<Duration>,
+    ) -> Result<Response> {
+        let sent = self.http.execute(request);
+        match header_deadline {
+            Some(deadline) => tokio::time::timeout(deadline, sent)
+                .await
+                .map_err(|_| ClientError::Timeout)?,
+            None => sent.await,
+        }
+        .map_err(ClientError::from)
     }
 
     async fn checked(response: Response) -> Result<Response> {
@@ -498,8 +535,12 @@ impl Client {
     /// The checked response, for streaming a file with `bytes_stream()`.
     pub async fn read_response(&self, path: &FsPath) -> Result<Response> {
         Self::checked(
-            self.send(self.request(Method::GET, &Self::file_url(path)), Retry::Yes)
-                .await?,
+            self.send(
+                self.request(Method::GET, &Self::file_url(path)),
+                Retry::Yes,
+                Some(self.config.stall_timeout),
+            )
+            .await?,
         )
         .await
     }
@@ -538,7 +579,7 @@ impl Client {
     pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
         let builder = self.request(Method::GET, &Self::file_url(path));
         Ok(self
-            .send_buffered(builder, Retry::Yes)
+            .send_buffered_within(builder, Retry::Yes, Some(self.config.stall_timeout))
             .await?
             .checked()?
             .body)
@@ -620,6 +661,18 @@ impl Client {
             .json(&WriteBatchRequest { items });
         self.json(builder, Retry::No).await
     }
+}
+
+/// The whole body, where every chunk must arrive within `stall_timeout`.
+async fn read_body(mut response: Response, stall_timeout: Duration) -> Result<Bytes> {
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(stall_timeout, response.chunk())
+        .await
+        .map_err(|_| ClientError::Timeout)??
+    {
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
 }
 
 /// One value per non-blank line.
