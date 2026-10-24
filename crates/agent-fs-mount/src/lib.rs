@@ -2,9 +2,9 @@
 //! `adapter` and `runner` (Linux only) connect it to the kernel through `fuser`.
 
 pub mod config;
+pub mod errno;
 pub mod names;
-// pub mod errno;      // Task 2
-// pub mod remote;     // Task 2
+pub mod remote;
 // pub mod notify;     // Task 3
 // pub mod attr;       // Task 3
 // pub mod inodes;     // Task 3

@@ -50,4 +50,3 @@ agent-fs-testkit = { path = "../agent-fs-testkit" }
 figment = { version = "0.10.19", features = ["toml", "env", "test"] }
 memory-stats = "1.2.0"
 reqwest = { version = "0.13.5", features = ["json", "query", "stream"] }
-testcontainers-modules = { version = "0.15.0", features = ["postgres", "watchdog"] }

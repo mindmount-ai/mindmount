@@ -99,6 +99,16 @@ pub fn check_new_name(
     NameCheck::Allowed
 }
 
+/// `FsPath::join` errors as error numbers: a too-long path is `ENAMETOOLONG`, anything
+/// else (`.`/`..`, NUL, empty) is `EINVAL`.
+pub fn join_errno(error: agent_fs_proto::path::PathError) -> crate::errno::Errno {
+    use agent_fs_proto::path::PathError;
+    match error {
+        PathError::TooLong | PathError::SegmentTooLong => crate::errno::Errno::ENAMETOOLONG,
+        _ => crate::errno::Errno::EINVAL,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +167,13 @@ mod tests {
     fn rejects_names_longer_than_name_max() {
         assert_eq!(check("/", "/a", &"x".repeat(256)), NameCheck::TooLong);
         assert_eq!(check("/", "/a", &"x".repeat(255)), NameCheck::Allowed);
+    }
+
+    #[test]
+    fn long_and_invalid_joins_map_to_errnos() {
+        let error = FsPath::root().join(&"x".repeat(256)).unwrap_err();
+        assert_eq!(join_errno(error), crate::errno::Errno::ENAMETOOLONG);
+        let error = FsPath::root().join("..").unwrap_err();
+        assert_eq!(join_errno(error), crate::errno::Errno::EINVAL);
     }
 }
