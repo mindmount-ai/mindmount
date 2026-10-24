@@ -24,14 +24,18 @@ impl ErrorLog {
 
     /// One line: time, operation, path, error, detail. The same line goes to stderr.
     pub fn record(&self, op: &str, path: &FsPath, errno: Errno, detail: &str) {
+        let detail = detail.replace(['\r', '\n'], " ");
         let line = format!(
             "{} {op} {path} {} {detail}",
             Utc::now().to_rfc3339(),
             errno.name()
         );
         tracing::warn!(target: "agent_fs_mount", "{line}");
+        if self.capacity == 0 {
+            return;
+        }
         let mut lines = self.lines.lock().unwrap();
-        if lines.len() == self.capacity {
+        while lines.len() >= self.capacity {
             lines.pop_front();
         }
         lines.push_back(line);
@@ -77,6 +81,22 @@ mod tests {
         assert!(!text.contains(" /a "));
         assert!(text.contains(" /b ESTALE x"));
         assert!(text.contains(" /c ESTALE x"));
+    }
+
+    #[test]
+    fn a_zero_capacity_log_keeps_nothing() {
+        let log = ErrorLog::new(0);
+        log.record("save", &FsPath::parse("/a").unwrap(), Errno::EIO, "x");
+        assert_eq!(log.render(), "");
+    }
+
+    #[test]
+    fn each_entry_stays_on_one_line() {
+        let log = ErrorLog::new(4);
+        let path = FsPath::parse("/a").unwrap();
+        log.record("save", &path, Errno::EIO, "first\nsecond\r\nthird");
+        assert_eq!(log.render().lines().count(), 1);
+        assert!(log.render().contains("first second  third"));
     }
 
     #[test]

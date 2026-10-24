@@ -29,7 +29,7 @@ impl MountCore {
             return Ok(Lookup::Found(entry));
         }
         match self.fetch_meta(&path).await? {
-            Some(meta) => Ok(Lookup::Found(self.entry(self.record_meta(&path, meta)))),
+            Some(meta) => Ok(Lookup::Found(self.entry(self.attr_of(&path, &meta)))),
             None => Ok(Lookup::NotFound {
                 cache_for: self.inner.config.negative_ttl,
             }),
@@ -45,7 +45,7 @@ impl MountCore {
             return Ok(entry);
         }
         match self.fetch_meta(&path).await? {
-            Some(meta) => Ok(self.entry(self.record_meta(&path, meta))),
+            Some(meta) => Ok(self.entry(self.attr_of(&path, &meta))),
             // The mount root may not exist yet: it appears once a file is written below it.
             None if ino == ROOT_INO => Ok(self.entry(Attr::new(
                 ROOT_INO,

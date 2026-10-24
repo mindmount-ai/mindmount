@@ -139,33 +139,48 @@ impl MountCore {
         self.inner.next_fh.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Stores a server record and returns its attributes (assigning the inode).
+    /// Stores a record just received from the server and returns its attributes (assigning
+    /// the inode). Never pass a record read from the cache: storing restarts its freshness.
+    #[expect(dead_code, reason = "first used by readdir (Task 4)")]
     pub(crate) fn record_meta(&self, path: &FsPath, meta: EntryMeta) -> Attr {
+        let attr = self.attr_of(path, &meta);
+        self.inner.meta.lock().unwrap().put(path.clone(), meta);
+        attr
+    }
+
+    /// The attributes of a record (assigning the inode), without storing it.
+    pub(crate) fn attr_of(&self, path: &FsPath, meta: &EntryMeta) -> Attr {
         let ino = self
             .inner
             .inodes
             .lock()
             .unwrap()
-            .ino_for(path, Kind::of(&meta));
+            .ino_for(path, Kind::of(meta));
         let text = meta
             .link_target
             .as_ref()
             .map(|target| link_text(path, target, &self.inner.config.root));
-        let mut attr = Attr::from_meta(ino, &meta, text.as_deref(), self.owner());
+        let mut attr = Attr::from_meta(ino, meta, text.as_deref(), self.owner());
         if let Some(size) = self.size_override(ino) {
             attr.size = size;
         }
-        self.inner.meta.lock().unwrap().put(path.clone(), meta);
         attr
     }
 
-    /// A fresh record, or `stat`. `Ok(None)` only for a real `404`.
+    /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
         if let Some(meta) = self.inner.meta.lock().unwrap().fresh(path).cloned() {
             return Ok(Some(meta));
         }
         match self.inner.remote.stat(path).await {
-            Ok(meta) => Ok(Some(meta)),
+            Ok(meta) => {
+                self.inner
+                    .meta
+                    .lock()
+                    .unwrap()
+                    .put(path.clone(), meta.clone());
+                Ok(Some(meta))
+            }
             Err(error) if is_not_found(&error) => {
                 self.inner.meta.lock().unwrap().invalidate(path);
                 Ok(None)

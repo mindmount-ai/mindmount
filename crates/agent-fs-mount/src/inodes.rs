@@ -124,9 +124,13 @@ impl InodeTable {
     }
 
     /// Moves `from` and everything below it to `to`. Returns the inode that was at `to`,
-    /// now orphaned (a replaced open file keeps its handles, spec "Writing").
+    /// now orphaned (a replaced open file keeps its handles, spec "Writing"); everything
+    /// that was below a replaced folder is orphaned too.
     pub fn rename(&mut self, from: &FsPath, to: &FsPath) -> Option<Ino> {
-        let replaced = self.detach(to);
+        if from == to {
+            return None;
+        }
+        let replaced = self.detach_replaced(to, from);
         let moved: Vec<(FsPath, Ino)> = self
             .by_path
             .iter()
@@ -145,6 +149,27 @@ impl InodeTable {
             }
         }
         replaced
+    }
+
+    /// Detaches `target` and every path below it, except `moving` and what lies below it.
+    /// Returns the inode that was at `target`.
+    fn detach_replaced(&mut self, target: &FsPath, moving: &FsPath) -> Option<Ino> {
+        let replaced: Vec<FsPath> = self
+            .by_path
+            .keys()
+            .filter(|path| {
+                path.is_same_or_descendant_of(target) && !path.is_same_or_descendant_of(moving)
+            })
+            .cloned()
+            .collect();
+        let mut target_ino = None;
+        for path in replaced {
+            let ino = self.detach(&path);
+            if &path == target {
+                target_ino = ino;
+            }
+        }
+        target_ino
     }
 
     /// Unmaps `path`; the inode is kept as an orphan for its open handles.
@@ -194,6 +219,32 @@ mod tests {
         assert_eq!(table.find(&p("/e/x")), Some(child));
         assert_eq!(table.get(child).unwrap().path, p("/e/x"));
         assert!(table.get(target).unwrap().orphaned);
+    }
+
+    #[test]
+    fn rename_over_a_folder_orphans_everything_below_it() {
+        let mut table = InodeTable::new(FsPath::root());
+        let moved = table.ino_for(&p("/d"), Kind::Dir);
+        let target = table.ino_for(&p("/e"), Kind::Dir);
+        let stale_child = table.ino_for(&p("/e/old.txt"), Kind::File);
+        table.add_local(&p("/e/local"), Kind::Dir, Origin::LocalFolder);
+        assert_eq!(table.rename(&p("/d"), &p("/e")), Some(target));
+        assert_eq!(table.find(&p("/e")), Some(moved));
+        assert_eq!(table.find(&p("/e/old.txt")), None);
+        assert_eq!(table.find(&p("/e/local")), None);
+        assert!(table.get(stale_child).unwrap().orphaned);
+        assert!(table.local_children(&p("/e")).is_empty());
+    }
+
+    #[test]
+    fn rename_onto_itself_changes_nothing() {
+        let mut table = InodeTable::new(FsPath::root());
+        let dir = table.ino_for(&p("/d"), Kind::Dir);
+        let child = table.ino_for(&p("/d/x"), Kind::File);
+        assert_eq!(table.rename(&p("/d"), &p("/d")), None);
+        assert_eq!(table.find(&p("/d")), Some(dir));
+        assert_eq!(table.find(&p("/d/x")), Some(child));
+        assert!(!table.get(dir).unwrap().orphaned);
     }
 
     #[test]

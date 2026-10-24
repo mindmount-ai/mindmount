@@ -46,7 +46,23 @@ async fn metadata_records_are_fresh_for_one_second() {
 }
 
 #[tokio::test]
-async fn only_a_real_404_is_cached_as_absence() {
+async fn a_record_read_often_still_expires() {
+    let h = Harness::new().await;
+    h.put("/a.md", "x").await;
+    let ino = h.ino("/a.md").await;
+    let before = h.counts();
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        h.core.getattr(ino).await.unwrap();
+    }
+    assert!(
+        h.counts().since(&before).stat >= 1,
+        "reading a record must not refresh its age"
+    );
+}
+
+#[tokio::test]
+async fn only_a_real_404_reports_absence() {
     let h = Harness::new().await;
     assert_eq!(
         h.core.lookup(ROOT_INO, "missing").await.unwrap(),
