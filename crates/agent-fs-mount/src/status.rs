@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 
 use crate::errno::Errno;
 
-/// A line repeating the previous one's operation, path and error within this window is
+/// A line repeating the previous one's operation, path, error and detail within this window is
 /// dropped (several readers joined to one failed request each report it).
 const REPEAT_WINDOW: Duration = Duration::from_secs(1);
 
@@ -17,7 +17,7 @@ const REPEAT_WINDOW: Duration = Duration::from_secs(1);
 pub struct ErrorLog {
     lines: Mutex<VecDeque<String>>,
     capacity: usize,
-    /// The previous line's `op path errno`, and when it was recorded.
+    /// The previous line's `op path errno detail`, and when it was recorded.
     previous: Mutex<Option<(String, Instant)>>,
 }
 
@@ -32,7 +32,7 @@ impl ErrorLog {
 
     /// One line: time, operation, path, error, detail. The same line goes to the mount's log.
     pub fn record(&self, op: &str, path: &FsPath, errno: Errno, detail: &str) {
-        if self.repeats_previous(format!("{op} {path} {}", errno.name())) {
+        if self.repeats_previous(format!("{op} {path} {} {detail}", errno.name())) {
             return;
         }
         let detail = detail.replace(['\r', '\n'], " ");
@@ -110,11 +110,24 @@ mod tests {
         let log = ErrorLog::new(4);
         let path = FsPath::parse("/a").unwrap();
         log.record("read", &path, Errno::ESTALE, "first");
-        log.record("read", &path, Errno::ESTALE, "second");
+        log.record("read", &path, Errno::ESTALE, "first");
         log.record("read", &path, Errno::EIO, "third");
         let text = log.render();
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains("ESTALE first") && text.contains("EIO third"));
+    }
+
+    #[test]
+    fn two_failures_with_different_details_are_both_kept() {
+        let log = ErrorLog::new(4);
+        let path = FsPath::parse("/a").unwrap();
+        log.record("save", &path, Errno::EIO, "disk full");
+        log.record("save", &path, Errno::EIO, "connection reset");
+        let text = log.render();
+        assert!(
+            text.contains("disk full") && text.contains("connection reset"),
+            "{text}"
+        );
     }
 
     #[test]
