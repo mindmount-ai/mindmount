@@ -86,9 +86,7 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
             Step::AwaitLoop => {
                 // A finished oneshot must not be polled again.
                 let finished = ending == Ending::Unmounted
-                    || runtime
-                        .block_on(tokio::time::timeout(FUSE_LOOP_EXIT_WAIT, &mut ended))
-                        .is_ok();
+                    || loop_ended_within(&runtime, &mut ended, FUSE_LOOP_EXIT_WAIT);
                 if !finished {
                     // Process exit closes /dev/fuse; the next start clears a stale mount.
                     tracing::warn!(
@@ -105,6 +103,16 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     fuse_loop
         .join()
         .map_err(|_| io::Error::other("the FUSE loop panicked"))?
+}
+
+/// Waits at most `wait` for the FUSE loop to report its end. The timer is created inside
+/// the runtime: a tokio timer built outside one panics ("no reactor running").
+fn loop_ended_within(
+    runtime: &tokio::runtime::Runtime,
+    ended: &mut tokio::sync::oneshot::Receiver<()>,
+    wait: std::time::Duration,
+) -> bool {
+    runtime.block_on(async { tokio::time::timeout(wait, ended).await.is_ok() })
 }
 
 /// What ended the mount's normal life.
@@ -239,6 +247,35 @@ mod tests {
             shutdown_steps(Ending::Unmounted),
             [Step::SaveBuffers, Step::AwaitLoop]
         );
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn waiting_for_a_busy_loop_outside_a_runtime_times_out_without_panicking() {
+        let runtime = test_runtime();
+        let (_still_running, mut ended) = tokio::sync::oneshot::channel::<()>();
+        let wait = std::time::Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        assert!(!loop_ended_within(&runtime, &mut ended, wait));
+        assert!(started.elapsed() >= wait);
+    }
+
+    #[test]
+    fn waiting_for_a_finished_loop_returns_at_once() {
+        let runtime = test_runtime();
+        let (loop_ended, mut ended) = tokio::sync::oneshot::channel::<()>();
+        loop_ended.send(()).unwrap();
+        assert!(loop_ended_within(
+            &runtime,
+            &mut ended,
+            std::time::Duration::from_secs(5)
+        ));
     }
 
     #[test]
