@@ -45,6 +45,7 @@ jobs:
   mount-e2e:
     runs-on: ubuntu-24.04
     needs: check
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: apps/agent-fs
