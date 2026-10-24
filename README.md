@@ -211,6 +211,183 @@ one statement, so its time no longer grows with one database round trip per lock
 planned for its actual parameters on every call: a cached generic plan made the list p50
 flip between runs from about 3 ms to about 12.5 ms.
 
+## Mount
+
+`agent-fs mount` shows a tenant's files (or one subtree of them) as a folder, so programs
+that only know how to read and write files can work on agent-fs. It is Linux only (FUSE)
+and is built with `--features mount` (the `docker/mount/Dockerfile` image does this). It
+needs `/dev/fuse` and `fusermount3` (the `fuse3` package: `fuser` always mounts through
+`fusermount3`, even as root). Never run it on a macOS or Windows host; use a Linux
+container.
+
+```
+agent-fs mount <mountpoint> [--server URL] [--root /path] [--read-only]
+               [--token-file F | --token JWT] [--tenant T]
+               [--uid N --gid N] [--cache-dir D] [--config F]
+```
+
+- `<mountpoint>`: where to mount; created if missing. A stale mount left there by a dead
+  process is lazily unmounted on start.
+- `--server` (`AGENT_FS_SERVER`, default `http://localhost:7070`): the agent-fs server.
+- `--root` (default `/`): the server path shown at the mount point. Several subtrees mean
+  several mounts.
+- `--read-only`: every write returns `EROFS` locally, with no request.
+- `--token-file` (`AGENT_FS_TOKEN_FILE`): a JWT file, re-read when it changes and after a
+  `401` (the request is then retried once). It wins over `--token`.
+- `--token` (`AGENT_FS_TOKEN`): a fixed JWT. With neither, the mount uses open mode (no
+  token) in `--tenant` (`AGENT_FS_TENANT`, default `default`), which works only when the
+  server runs with `auth.mode = "none"`.
+- `--uid` / `--gid`: the owner shown for every entry; give both or neither. Set them to
+  the workload's user. They default to the mount process's own user and group. The mount
+  is opened to other users (`allow_other`); the kernel checks the shown modes and the
+  server checks the token.
+- `--cache-dir` (default `/var/cache/agent-fs`): a parent folder for the mount's content
+  cache and write buffers. Several mounts may share it: each works only inside its own
+  locked `mount-<random>/` folder and removes only the marked folders that crashed mounts
+  left behind, never anything else.
+- `--config`: a TOML file with tuning settings (see [Mount settings](#mount-settings)).
+
+The mount runs in the foreground.
+
+How it behaves:
+
+- Names and attributes are cached for 1 s, folder listings are fetched on every
+  `opendir`, and file content is cached on disk, validated by the file's ETag. Files
+  larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
+  fetched whole. If another writer saves a new version of a large file while it is open,
+  reads return `ESTALE`; opening it again reads the new version.
+- Writes are saved on `close` and `fsync` only, conditional on the version the file had
+  when it was opened. If someone else changed the file meanwhile, the save fails with
+  `ESTALE` and the problem is listed in `/.agent-fs/errors`. There are no conflict
+  copies.
+- Within one mount, a reader sees writes that are not saved yet.
+- `cat a > b` uploads twice (an empty file, then the content). `>>` sends only the new
+  bytes.
+- A save whose response was lost is retried with the same idempotency key on the next
+  `close` or `fsync`, so it is never applied twice.
+- Empty folders exist only in the mount until a file is written inside them.
+- Links appear as symlinks. They cannot be created through the mount.
+- There are no executable bits: run scripts with their interpreter.
+- Some names are rejected when creating a path below the mount root and return `EPERM`:
+  `node_modules`, `.venv`, `venv`, `__pycache__`, `.git`, `target`, `.tox`, `.mypy_cache`,
+  `.pytest_cache`, `.cache`, `*.swp`, `*.swo`, `*~`, `.#*` and `4913`. Install
+  dependencies outside the mount. Replace the list with `rejected_names`.
+
+### The status folder
+
+`/.agent-fs/` at the mount root is virtual and read-only. It is not shown in listings or
+`grep -r`, and a server entry with that name at the mount root is hidden.
+
+- `status`: `key: value` lines: server, root, read-only, `reachable`, last success, last
+  error, token expiry, dirty buffers, cache usage and request counts. `reachable` is
+  `unknown` before the first request, then `yes` or `no`. Reading the file fails if the
+  mount process is gone, so it works as a health check (an empty folder does not).
+- `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
+  such as saves lost to `ESTALE`. The same lines go to standard error.
+
+### Shutdown
+
+On `SIGTERM` or `SIGINT` the mount first lazily detaches itself (new opens stop; files
+that are open still save when they are closed), then uploads dirty buffers within
+`shutdown_flush_deadline_secs` and logs any it could not save, then waits up to 5 s for
+the FUSE session to end and exits regardless. If someone unmounts it instead, it saves
+and exits the same way.
+
+## Mount settings
+
+The `--config` TOML file may set any of these keys; leave out the ones you do not need.
+Unknown keys are an error.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `attr_ttl_ms` | `1000` | How long the kernel caches attributes and names (must be above 0) |
+| `negative_ttl_ms` | `1000` | How long the kernel caches "not found", only after a real `404` |
+| `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted (must be above 0) |
+| `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
+| `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
+| `range_chunk_bytes` | `1048576` | Size of a ranged read (must be above 0) |
+| `max_in_flight` | `64` | Requests to the server at the same time |
+| `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |
+| `rejected_names` | the list above | Name patterns (globs) refused with `EPERM` |
+
+A TTL of 0 is refused: it turned `ls -l` on 20,000 entries into 100,000 requests.
+
+## Running the mount as a sidecar
+
+[`docker/mount/compose.example.yml`](docker/mount/compose.example.yml) runs the server, a
+mount container and an unprivileged workload that sees the mounted files:
+
+```bash
+docker compose -f docker/mount/compose.example.yml up -d --build
+docker compose -f docker/mount/compose.example.yml exec workload ls -l /workspace/fs
+docker compose -f docker/mount/compose.example.yml down -v
+```
+
+- The mount container gets `/dev/fuse`, `SYS_ADMIN` and, on hosts with AppArmor,
+  `apparmor:unconfined`. The workload gets nothing.
+- A FUSE mount made in one container reaches another container only through a bind mount
+  whose source is on a shared mount: `rshared` on the sidecar and `rslave` on the
+  workload. On Docker Desktop the source must be inside the Linux VM under
+  `/var/lib/docker/...` (other VM paths are not shared); on Linux any path works.
+  `AGENT_FS_SHARE_DIR` sets the parent folder and defaults to
+  `/var/lib/docker/agent-fs-share`.
+- Set `--uid` and `--gid` to the workload's user (the example uses `1000:1000`). The image
+  enables `user_allow_other` so the workload can reach the mount.
+- Health checks read `/.agent-fs/status`. If the sidecar is gone, the mounted folder is
+  empty, so check the status file rather than the folder.
+- Give the container a `stop_grace_period` longer than the flush deadline (the example
+  uses 30 s) so a stop saves dirty buffers.
+- A sidecar that died without unmounting leaves a dead mount in the share folder, which
+  blocks `docker compose down -v`. `docker/mount/cleanup-share.sh <share-dir>` lazily
+  unmounts it and removes the folder.
+
+## Kubernetes
+
+```yaml
+spec:
+  initContainers:
+    - name: agent-fs-mount            # native sidecar (Kubernetes 1.29+)
+      image: agent-fs-mount:latest
+      restartPolicy: Always
+      args: ["mount", "/shared/fs", "--uid", "1000", "--gid", "1000",
+             "--token-file", "/var/run/agent-fs/token"]
+      env: [{ name: AGENT_FS_SERVER, value: "http://agent-fs:7070" }]
+      securityContext: { privileged: true }   # required by Bidirectional propagation
+      volumeMounts:
+        - { name: fs, mountPath: /shared, mountPropagation: Bidirectional }
+        - { name: token, mountPath: /var/run/agent-fs, readOnly: true }
+      startupProbe:
+        exec: { command: ["cat", "/shared/fs/.agent-fs/status"] }
+        periodSeconds: 1
+        failureThreshold: 30
+  containers:
+    - name: sandbox
+      securityContext: { runAsUser: 1000, runAsGroup: 1000 }
+      volumeMounts:
+        - { name: fs, mountPath: /workspace, mountPropagation: HostToContainer }
+  volumes:
+    - { name: fs, emptyDir: {} }
+    - { name: token, secret: { secretName: agent-fs-token } }
+```
+
+- The sandbox has no token and no privileges.
+- Whoever writes the token file is the integration's job.
+- After a sidecar restart the mount lazily unmounts the stale mount and mounts again.
+- gVisor and Kata runtimes may not propagate mounts; verify per runtime.
+- A node-level driver could hand the sidecar an open `/dev/fuse` descriptor (`fuser`'s
+  `Session::from_fd`) so that `privileged` is not needed. That is feasible and not built.
+
+## Mount limitations
+
+- Ctrl-C does not interrupt a hung request: `fuser` 0.18 does not handle `FUSE_INTERRUPT`,
+  so the request ends at its timeout. `SIGKILL` works at once.
+- Writable shared `mmap` is not yet verified here.
+- Hard links, symlink creation, special files, owners and modes are not supported.
+- A mount does not tell its processes apart for conflicts: one mount, one actor.
+- `df` on the mount shows 0 (`statfs` is not implemented).
+- A new file created inside a folder while that folder is being renamed can be saved under
+  the old folder path (misplaced, not lost).
+
 ## Development
 
 ```bash

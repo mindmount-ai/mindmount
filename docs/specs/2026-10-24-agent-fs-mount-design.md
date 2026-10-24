@@ -112,9 +112,11 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 - `--read-only`: every write returns `EROFS` locally, with no request.
 - `--token-file`: re-read when the file changes, and after a `401` (then the request is
   retried once). `AGENT_FS_TOKEN` is accepted for tests; auth mode `none` works for dev.
-- Runs in the foreground. On SIGTERM or unmount it uploads dirty buffers within a
-  deadline (default 20 s), logs any it could not save, then unmounts. On start it lazily
-  unmounts a stale mount at the same mount point.
+- Runs in the foreground. On a signal it first lazily detaches the mount (new opens
+  stop; open files still save on close), then uploads dirty buffers within a deadline
+  (default 20 s) and logs any it could not save, then waits a bounded time for the FUSE
+  session to end and exits regardless. On start it lazily unmounts a stale mount at the
+  same mount point.
 
 ### Configuration (defaults)
 
@@ -162,9 +164,13 @@ removes its own folder.
 - **Small files** (≤ 8 MiB) are fetched whole on open:
   - If a fresh metadata record's ETag matches the cached copy, open sends **no request**
     and sets `FOPEN_KEEP_CACHE`, so the kernel page cache is reused.
-  - Otherwise `GET` with `If-None-Match`. A `304` reuses the cached copy. A `200` stores
-    the new copy and invalidates the kernel's cached pages and size for that inode
-    (`notify_inval_inode`), so a reader never sees new bytes cut to an old size.
+  - Otherwise open first refreshes the metadata (`stat`). An unchanged ETag serves the
+    cached copy with no content request. A file now larger than 8 MiB switches to ranged
+    reads. A changed, small file is fetched whole, which stores the new copy and
+    invalidates the kernel's cached pages and size for that inode
+    (`notify_inval_inode`), so a reader never sees new bytes cut to an old size. (A
+    conditional `GET` before the size check could download a grown file whole into
+    memory.)
 - **Large files** (> 8 MiB) fetch nothing on open. Reads become `Range` requests in
   1 MiB chunks, cached per chunk under the same version key, with one chunk of
   read-ahead when reads are sequential. `head` and `tail` on a 50 MB file read about
@@ -410,12 +416,18 @@ mount root is hidden from the mount and cannot be created through it.
 - **Interrupts:** `fuser` does not handle `FUSE_INTERRUPT` (it answers `ENOSYS`, and the
   kernel stops sending interrupts). Ctrl-C on a hung request ends at its timeout (up to
   about 30 s with retries); `SIGKILL` ends the process at once.
-- **Retries:** GET, stat, list and conditional writes retry on connection errors,
-  `5xx` and `503`, up to 3 attempts with backoff, each write reusing its
-  `Idempotency-Key`. Unconditional writes do not retry.
+- **Retries:** GET, stat and list retry on connection errors, `5xx` and `503`, up to 3
+  attempts with backoff. Writes retry only when they carry an `Idempotency-Key` (the
+  mount always sends one), each retry reusing it.
 - **Server down or hung:** calls fail after their timeout. A failed upload keeps its
   buffer, so a later `fsync` or `close` retries it. At most 64 requests in flight; one
   slow file never stalls the rest of the mount.
+
+## Known limitations
+
+- `df` on the mount shows 0 (`statfs` is not implemented).
+- A new file created inside a folder while that folder is being renamed can be saved
+  under the old folder path (misplaced, not lost).
 
 ## Server and client changes
 
@@ -471,8 +483,8 @@ suites, and OpenAPI entries.
   `Range` reads pinned with `If-Match`; `append`; move with `target_if_match`;
   `read-batch` prefix stream with cursor; an `Idempotency-Key` on every write, reused
   by its retries.
-- Per-call timeout and transfer stall timeout; retries with backoff for reads and
-  conditional writes. Deadlines are set per call, not as one global read timeout:
+- Per-call timeout and transfer stall timeout; retries with backoff for reads, and for
+  writes only when they carry an idempotency key (the mount always sends one). Deadlines are set per call, not as one global read timeout:
   metadata calls have a total deadline, content reads must receive their headers within
   the stall timeout and then each body chunk within it, and an upload of known length
   gets a deadline from its size and a minimum rate.
