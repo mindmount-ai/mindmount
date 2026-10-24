@@ -1,0 +1,30 @@
+[package]
+name = "agent-fs-mount"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-fs-client = { version = "0.1.0", path = "../agent-fs-client" }
+agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto" }
+base64 = "0.23.1"
+bytes = "1.12.1"
+chrono = "0.4.45"
+globset = "0.4.20"
+libc = "0.2.191"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "fs", "macros", "signal", "io-util"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+tracing = "0.1.44"
+uuid = { version = "1.29.0", features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = "=0.18.0"
+
+[dev-dependencies]
+agent-fs-testkit = { path = "../agent-fs-testkit" }
+tokio = { version = "1.54.1", features = ["full"] }
+toml = "1.1.8"

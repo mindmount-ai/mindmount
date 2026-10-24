@@ -46,6 +46,7 @@ uuid = { version = "1.28.0", features = ["serde", "v4"] }
 
 [dev-dependencies]
 agent-fs-client = { path = "../agent-fs-client" }
+agent-fs-testkit = { path = "../agent-fs-testkit" }
 figment = { version = "0.10.19", features = ["toml", "env", "test"] }
 memory-stats = "1.2.0"
 reqwest = { version = "0.13.5", features = ["json", "query", "stream"] }
