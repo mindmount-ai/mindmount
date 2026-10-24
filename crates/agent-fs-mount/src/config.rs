@@ -20,6 +20,8 @@ pub const DEFAULT_RECURSIVE_WINDOW: Duration = Duration::from_secs(2);
 pub const DEFAULT_RECURSIVE_MIN_OPENDIRS: usize = 3;
 /// Uploads up to this size are sent from memory, so the client can retry them.
 pub const IN_MEMORY_UPLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// The server's largest file (spec "Writing": 5 GiB); larger writes fail locally with `EFBIG`.
+pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 /// Everything `MountCore` needs to know. Built by the CLI from flags and an optional TOML file.
 #[derive(Debug, Clone)]

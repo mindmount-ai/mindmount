@@ -2,6 +2,8 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use agent_fs_client::reqwest;
 use bytes::Bytes;
@@ -166,7 +168,27 @@ pub enum BufferMode {
     Append { base_size: u64 },
 }
 
-/// One file's pending changes, shared by every write handle on it in this mount.
+/// What `getattr`, `lookup` and `open` need to know about a write state without waiting for
+/// its lock, which uploads and loads hold for as long as the network takes.
+#[derive(Debug, Default)]
+pub struct WriteFacts {
+    size: AtomicU64,
+    lost: AtomicBool,
+}
+
+impl WriteFacts {
+    pub fn size(&self) -> u64 {
+        self.size.load(Ordering::Acquire)
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+}
+
+/// One file's pending changes, shared by every write handle on it in this mount. Changes
+/// to the content go through its methods, which keep `facts` current; code that replaces
+/// `buffer` or `mode` directly calls `publish_size`.
 pub struct WriteState {
     pub ino: Ino,
     pub buffer: WriteBuffer,
@@ -178,18 +200,19 @@ pub struct WriteState {
     /// The condition of the next save (spec "The base ETag").
     pub base_etag: Option<String>,
     pub handles: u32,
-    /// A save was rejected (`ESTALE`): the buffer was discarded and every later write or
-    /// save on these handles fails until they are closed.
-    pub lost: bool,
+    /// A save was rejected (`ESTALE`): the buffer is discarded and every later read, write
+    /// or save on these handles fails until they are closed.
+    lost: bool,
     /// An upload whose response never arrived; the next commit reuses its key.
     pub pending: Option<PendingUpload>,
+    facts: Arc<WriteFacts>,
 }
 
 impl WriteState {
     /// A clean whole-file state of a file on the server, with one handle; callers adjust
     /// the fields that differ (a plain create is dirty and not on the server yet).
     pub fn new(ino: Ino, buffer: WriteBuffer, base_etag: Option<String>) -> Self {
-        Self {
+        let state = Self {
             ino,
             buffer,
             mode: BufferMode::Whole,
@@ -199,7 +222,10 @@ impl WriteState {
             handles: 1,
             lost: false,
             pending: None,
-        }
+            facts: Arc::default(),
+        };
+        state.publish_size();
+        state
     }
 
     pub fn size(&self) -> u64 {
@@ -207,6 +233,47 @@ impl WriteState {
             BufferMode::Whole => self.buffer.len(),
             BufferMode::Append { base_size } => base_size + self.buffer.len(),
         }
+    }
+
+    pub fn facts(&self) -> Arc<WriteFacts> {
+        self.facts.clone()
+    }
+
+    pub fn publish_size(&self) {
+        self.facts.size.store(self.size(), Ordering::Release);
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    /// A save was rejected: the buffer is discarded (spec "Lost saves").
+    pub fn mark_lost(&mut self) {
+        self.lost = true;
+        self.dirty = false;
+        self.facts.lost.store(true, Ordering::Release);
+    }
+
+    /// Writes at a file offset. An append buffer takes only bytes at its end; the caller
+    /// switches it to whole-file first for any other offset.
+    pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let at = match self.mode {
+            BufferMode::Whole => offset,
+            BufferMode::Append { base_size } => offset - base_size,
+        };
+        self.buffer.write_at(at, data)?;
+        self.dirty = true;
+        self.publish_size();
+        Ok(())
+    }
+
+    /// Cuts or extends a whole-file buffer to `len`.
+    pub fn truncate(&mut self, len: u64) -> io::Result<()> {
+        debug_assert_eq!(self.mode, BufferMode::Whole);
+        self.buffer.set_len(len)?;
+        self.dirty = true;
+        self.publish_size();
+        Ok(())
     }
 }
 

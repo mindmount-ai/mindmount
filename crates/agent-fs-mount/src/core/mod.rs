@@ -14,7 +14,7 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Entry, Ino, Kind, Owner, link_text};
-use crate::buffer::WriteState;
+use crate::buffer::{WriteFacts, WriteState};
 use crate::config::MountConfig;
 use crate::content::{ContentCache, ContentKey};
 use crate::errno::{Errno, Op, errno_for, is_not_found};
@@ -69,7 +69,14 @@ pub(crate) struct FileState {
     pub cached: Option<(ContentKey, String)>,
     /// This mount's pending changes to the file, shared by every write handle on it
     /// (Concurrency model rules 1 and 3).
-    pub write: Option<Arc<tokio::sync::Mutex<WriteState>>>,
+    pub write: Option<InstalledWrite>,
+}
+
+/// A file's write state, with the facts that are read without its lock.
+#[derive(Clone)]
+pub(crate) struct InstalledWrite {
+    pub state: Arc<tokio::sync::Mutex<WriteState>>,
+    pub facts: Arc<WriteFacts>,
 }
 
 /// An open file handle.
@@ -260,16 +267,41 @@ impl MountCore {
         )))
     }
 
-    /// The size of a file this mount is writing. While an upload holds the state's lock the
-    /// server's size is reported; the next `getattr` after the upload is exact again.
+    /// The size of a file this mount is writing, read without waiting for an upload or load
+    /// that holds the state's lock.
     pub(crate) fn size_override(&self, ino: Ino) -> Option<u64> {
-        let state = self.write_state(ino)?;
-        let state = state.try_lock().ok()?;
-        Some(state.size())
+        self.live_write(ino).map(|write| write.facts.size())
     }
 
+    /// The file's write state, unless its last save was rejected: a lost state is kept only
+    /// by the handles that hold it, and everything else treats the file as not being
+    /// written (spec "Lost saves": the buffer is discarded).
     pub(crate) fn write_state(&self, ino: Ino) -> Option<Arc<tokio::sync::Mutex<WriteState>>> {
-        self.inner.files.lock().unwrap().get(&ino)?.write.clone()
+        self.live_write(ino).map(|write| write.state)
+    }
+
+    fn live_write(&self, ino: Ino) -> Option<InstalledWrite> {
+        let files = self.inner.files.lock().unwrap();
+        let write = files.get(&ino)?.write.as_ref()?;
+        (!write.facts.is_lost()).then(|| write.clone())
+    }
+
+    /// Makes `state` the file's write state (replacing a lost one) and returns it shared.
+    pub(crate) fn install_write(&self, state: WriteState) -> Arc<tokio::sync::Mutex<WriteState>> {
+        let ino = state.ino;
+        let facts = state.facts();
+        let state = Arc::new(tokio::sync::Mutex::new(state));
+        self.inner
+            .files
+            .lock()
+            .unwrap()
+            .entry(ino)
+            .or_default()
+            .write = Some(InstalledWrite {
+            state: state.clone(),
+            facts,
+        });
+        state
     }
 
     fn buffers_dir(&self) -> std::path::PathBuf {

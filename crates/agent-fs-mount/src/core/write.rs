@@ -1,3 +1,4 @@
+use std::io;
 use std::sync::Arc;
 
 use agent_fs_client::{ClientError, WriteCondition, reqwest};
@@ -9,6 +10,7 @@ use uuid::Uuid;
 
 use crate::attr::{Attr, Entry, Ino, Kind, OpenMode, Opened, SetAttr};
 use crate::buffer::{BufferMode, PendingUpload, WriteBuffer, WriteState};
+use crate::config::{IN_MEMORY_UPLOAD_MAX_BYTES, MAX_FILE_BYTES};
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
@@ -19,6 +21,7 @@ use super::{Handle, MountCore};
 const DISCARDED_AT_RELEASE: &str =
     "unsaved changes discarded: the last upload failed and the file was closed";
 const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
+const APPEND_WITHOUT_BASE: &str = "append buffer has no base version";
 
 /// A commit sends at most this many requests: a replay of a lost upload plus the current
 /// content (Concurrency model rule 4).
@@ -36,6 +39,14 @@ fn outcome_unknown(error: &ClientError) -> bool {
 
 fn file_size(meta: &EntryMeta) -> u64 {
     meta.size_bytes.unwrap_or(0).max(0) as u64
+}
+
+fn check_file_size(size: u64) -> Result<(), Errno> {
+    if size > MAX_FILE_BYTES {
+        Err(Errno::EFBIG)
+    } else {
+        Ok(())
+    }
 }
 
 impl MountCore {
@@ -68,8 +79,25 @@ impl MountCore {
         served.or_else(|| current.map(str::to_owned))
     }
 
-    fn new_buffer(&self) -> Result<WriteBuffer, Errno> {
-        WriteBuffer::new(&self.buffers_dir()).map_err(|_| Errno::EIO)
+    /// A failure of this mount's own disk (a write buffer), such as `ENOSPC`: always worth a
+    /// line, and reported with the system's own error number.
+    fn buffer_failure(&self, path: &FsPath, error: &io::Error) -> Errno {
+        let errno = error.raw_os_error().map_or(Errno::EIO, Errno);
+        self.inner
+            .errors
+            .record("buffer", path, errno, &error.to_string());
+        errno
+    }
+
+    fn buffer_failure_of(&self, ino: Ino, error: &io::Error) -> Errno {
+        let path = self
+            .path_of(ino)
+            .unwrap_or_else(|_| self.inner.config.root.clone());
+        self.buffer_failure(&path, error)
+    }
+
+    fn new_buffer(&self, path: &FsPath) -> Result<WriteBuffer, Errno> {
+        WriteBuffer::new(&self.buffers_dir()).map_err(|error| self.buffer_failure(path, &error))
     }
 
     /// Spec "Creating": a plain create lives in this mount until its first upload; an
@@ -86,7 +114,7 @@ impl MountCore {
         self.check_create_name(&parent_path, name)?;
         let path = parent_path.join(name).map_err(join_errno)?;
 
-        let mut state = WriteState::new(0, self.new_buffer()?, None);
+        let mut state = WriteState::new(0, self.new_buffer(&path)?, None);
         let ino = if mode.exclusive {
             let meta = self
                 .inner
@@ -120,13 +148,14 @@ impl MountCore {
         // rule 1), even though a new name rarely has one yet.
         let _inode = self.lock_inode(ino).await;
         let served_etag = state.base_etag.clone();
-        let state = Arc::new(AsyncMutex::new(state));
-        {
-            let mut files = self.inner.files.lock().unwrap();
-            let file = files.entry(ino).or_default();
-            file.served_etag = served_etag;
-            file.write = Some(state.clone());
-        }
+        self.inner
+            .files
+            .lock()
+            .unwrap()
+            .entry(ino)
+            .or_default()
+            .served_etag = served_etag;
+        let state = self.install_write(state);
         let fh = self.insert_write_handle(ino, state, mode);
         let attr = Attr::new(
             ino,
@@ -148,7 +177,8 @@ impl MountCore {
 
     /// Spec "Writing": every write handle on a file in this mount shares one buffer. The
     /// InodeLock makes "is there a buffer? if not, load one and install it" one step, so two
-    /// opens can never build two buffers (Concurrency model rule 1).
+    /// opens can never build two buffers (Concurrency model rule 1). A lost state counts as
+    /// none: the new handle starts from the server.
     pub(crate) async fn open_for_write(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
         self.check_writable_mount()?;
         let _inode = self.lock_inode(ino).await;
@@ -186,8 +216,9 @@ impl MountCore {
         fh
     }
 
-    /// Another handle on a file this mount already writes. The handle is counted only once
-    /// the open succeeded, so a failed open never keeps the state alive.
+    /// Another handle on a file this mount already writes; the caller holds the InodeLock.
+    /// The handle is counted only once the open succeeded, so a failed open never keeps the
+    /// state alive.
     async fn join_write_state(&self, state: &mut WriteState, mode: OpenMode) -> Result<(), Errno> {
         if mode.truncate {
             self.truncate_buffer(state, 0).await?;
@@ -211,7 +242,7 @@ impl MountCore {
             Kind::File => {}
         }
         let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
-        let mut state = WriteState::new(ino, self.new_buffer()?, base_etag);
+        let mut state = WriteState::new(ino, self.new_buffer(&path)?, base_etag);
         if mode.truncate {
             state.dirty = true;
         } else if mode.append && !mode.read {
@@ -223,16 +254,21 @@ impl MountCore {
             let etag = meta.etag.clone().ok_or(Errno::EIO)?;
             self.load_into(&path, &etag, file_size(&meta), &mut state.buffer)
                 .await?;
+            if mode.read {
+                // A readable handle shows the program this version: the mount (one actor)
+                // has read it, so it is the base of the next save.
+                state.base_etag = Some(etag.clone());
+                self.inner
+                    .files
+                    .lock()
+                    .unwrap()
+                    .entry(ino)
+                    .or_default()
+                    .served_etag = Some(etag);
+            }
         }
-        let state = Arc::new(AsyncMutex::new(state));
-        self.inner
-            .files
-            .lock()
-            .unwrap()
-            .entry(ino)
-            .or_default()
-            .write = Some(state.clone());
-        Ok(state)
+        state.publish_size();
+        Ok(self.install_write(state))
     }
 
     /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when
@@ -246,14 +282,15 @@ impl MountCore {
         len: u64,
         buffer: &mut WriteBuffer,
     ) -> Result<(), Errno> {
-        buffer.set_len(0).map_err(|_| Errno::EIO)?;
+        let local = |error: io::Error| self.buffer_failure(path, &error);
+        buffer.set_len(0).map_err(local)?;
         if len == 0 {
             return Ok(());
         }
         if let Some((node, version)) = parse_etag(etag)
             && let Some(mut file) = self.inner.content.get(&ContentKey::whole(node, version))
         {
-            return buffer.copy_from(&mut file, len).map_err(|_| Errno::EIO);
+            return buffer.copy_from(&mut file, len).map_err(local);
         }
         let step = self.inner.config.range_chunk_bytes;
         let mut start = 0;
@@ -272,16 +309,17 @@ impl MountCore {
                     }
                     self.log_failure("load", path, errno, &error.to_string())
                 })?;
-            buffer.write_at(start, &chunk).map_err(|_| Errno::EIO)?;
+            buffer.write_at(start, &chunk).map_err(local)?;
             start = end;
         }
         Ok(())
     }
 
     pub async fn write(&self, fh: u64, offset: u64, data: Bytes) -> Result<u32, Errno> {
-        let (_, state) = self.write_handle_state(fh)?;
+        check_file_size(offset.saturating_add(data.len() as u64))?;
+        let (ino, state) = self.write_handle_state(fh)?;
         let mut state = state.lock().await;
-        if state.lost {
+        if state.is_lost() {
             return Err(Errno::ESTALE);
         }
         if let BufferMode::Append { base_size } = state.mode {
@@ -290,12 +328,9 @@ impl MountCore {
                 self.switch_to_whole(&mut state).await?;
             }
         }
-        let at = match state.mode {
-            BufferMode::Whole => offset,
-            BufferMode::Append { base_size } => offset - base_size,
-        };
-        state.buffer.write_at(at, &data).map_err(|_| Errno::EIO)?;
-        state.dirty = true;
+        state
+            .write_at(offset, &data)
+            .map_err(|error| self.buffer_failure_of(ino, &error))?;
         Ok(data.len() as u32)
     }
 
@@ -324,6 +359,7 @@ impl MountCore {
     ) -> Result<Entry, Errno> {
         if let Some(size) = change.size {
             self.check_writable_mount()?;
+            check_file_size(size)?;
             let _inode = self.lock_inode(ino).await;
             match self.write_state(ino) {
                 Some(state) => self.truncate_buffer(&mut *state.lock().await, size).await?,
@@ -333,24 +369,28 @@ impl MountCore {
         self.getattr(ino).await
     }
 
-    /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount.
+    /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount. The caller holds
+    /// the InodeLock, so an append whose outcome is unknown is settled by committing it.
     async fn truncate_buffer(&self, state: &mut WriteState, size: u64) -> Result<(), Errno> {
-        if state.lost {
+        if state.is_lost() {
             return Err(Errno::ESTALE);
         }
         if matches!(state.mode, BufferMode::Append { .. }) {
+            if state.pending.is_some() {
+                self.commit(state).await?;
+            }
             if size == 0 {
                 // Nothing of the old content survives: no need to load it, only to know
                 // which version the next save replaces.
-                self.check_append_settled(state)?;
                 state.mode = BufferMode::Whole;
             } else {
                 self.switch_to_whole(state).await?;
             }
         }
-        state.buffer.set_len(size).map_err(|_| Errno::EIO)?;
-        state.dirty = true;
-        Ok(())
+        let ino = state.ino;
+        state
+            .truncate(size)
+            .map_err(|error| self.buffer_failure_of(ino, &error))
     }
 
     /// `truncate(2)` on a file nobody here has open: load (only the bytes that survive),
@@ -364,18 +404,19 @@ impl MountCore {
             Kind::File => {}
         }
         let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
-        let mut state = WriteState::new(ino, self.new_buffer()?, base_etag);
-        state.dirty = true;
+        let mut state = WriteState::new(ino, self.new_buffer(&path)?, base_etag);
         let etag = meta.etag.clone().ok_or(Errno::EIO)?;
         self.load_into(&path, &etag, size.min(file_size(&meta)), &mut state.buffer)
             .await?;
-        state.buffer.set_len(size).map_err(|_| Errno::EIO)?;
+        state
+            .truncate(size)
+            .map_err(|error| self.buffer_failure(&path, &error))?;
         self.commit(&mut state).await
     }
 
     /// An append whose response was lost may or may not be on the server, so the version
-    /// the buffer is based on is uncertain. Only a commit (flush/fsync, under the
-    /// InodeLock) settles it.
+    /// the buffer is based on is uncertain. Only a commit (under the InodeLock) settles it;
+    /// paths without that lock refuse.
     fn check_append_settled(&self, state: &WriteState) -> Result<(), Errno> {
         if state.pending.is_none() {
             return Ok(());
@@ -393,18 +434,22 @@ impl MountCore {
         };
         self.check_append_settled(state)?;
         let path = self.path_of(state.ino)?;
-        let base = state.base_etag.clone().ok_or(Errno::EIO)?;
-        let mut whole = self.new_buffer()?;
+        let Some(base) = state.base_etag.clone() else {
+            return Err(self.log_failure("append", &path, Errno::EIO, APPEND_WITHOUT_BASE));
+        };
+        let mut whole = self.new_buffer(&path)?;
         if let Err(errno) = self.load_into(&path, &base, base_size, &mut whole).await {
             if errno == Errno::ESTALE {
-                state.lost = true;
-                state.dirty = false;
+                state.mark_lost();
             }
             return Err(errno);
         }
-        whole.append_from(&state.buffer).map_err(|_| Errno::EIO)?;
+        whole
+            .append_from(&state.buffer)
+            .map_err(|error| self.buffer_failure(&path, &error))?;
         state.buffer = whole;
         state.mode = BufferMode::Whole;
+        state.publish_size();
         Ok(())
     }
 
@@ -413,7 +458,7 @@ impl MountCore {
     /// response was lost keeps its key in `state.pending`, and the next commit reuses it
     /// (rule 4).
     pub(crate) async fn commit(&self, state: &mut WriteState) -> Result<(), Errno> {
-        if state.lost {
+        if state.is_lost() {
             return Err(Errno::ESTALE);
         }
         for _ in 0..MAX_UPLOADS_PER_COMMIT {
@@ -439,13 +484,22 @@ impl MountCore {
     /// One upload of the buffer (or, for a lost append, of exactly the bytes that append sent).
     async fn upload_once(&self, state: &mut WriteState, path: &FsPath) -> Result<(), Errno> {
         let retrying = state.pending;
+        let too_big_for_an_append = state.buffer.len() > IN_MEMORY_UPLOAD_MAX_BYTES;
+        if retrying.is_none() && too_big_for_an_append {
+            // An append body is sent from memory; more bytes than that go as a streamed
+            // whole-file upload instead.
+            self.switch_to_whole(state).await?;
+        }
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
+        let local = |error: io::Error| self.buffer_failure(path, &error);
         let (result, sent_len, sent_sha) = match state.mode {
             BufferMode::Append { base_size } => {
-                let base = state.base_etag.clone().ok_or(Errno::EIO)?;
+                let Some(base) = state.base_etag.clone() else {
+                    return Err(self.log_failure("save", path, Errno::EIO, APPEND_WITHOUT_BASE));
+                };
                 // Appended bytes never change: a retry re-sends exactly what was sent before.
                 let sent_len = retrying.map_or(state.buffer.len(), |pending| pending.sent_len);
-                let bytes = state.buffer.read_prefix(sent_len).map_err(|_| Errno::EIO)?;
+                let bytes = state.buffer.read_prefix(sent_len).map_err(local)?;
                 state.pending = Some(PendingUpload { key, sent_len });
                 let result = self
                     .inner
@@ -460,7 +514,7 @@ impl MountCore {
                     (Some(base), true) => WriteCondition::IfMatch(base.clone()),
                     (None, true) => WriteCondition::None,
                 };
-                let (body, sha) = state.buffer.upload_body().map_err(|_| Errno::EIO)?;
+                let (body, sha) = state.buffer.upload_body().map_err(local)?;
                 let sent_len = state.size();
                 state.pending = Some(PendingUpload { key, sent_len });
                 let result = self
@@ -479,8 +533,6 @@ impl MountCore {
                 let replayed_older = retrying.is_some()
                     && sent_sha.is_some()
                     && meta.content_sha256.as_deref() != sent_sha.as_deref();
-                // The buffer is not the replayed version's content: never cache it under
-                // that version's key.
                 self.after_upload(state, path, meta, sent_len, !replayed_older);
                 if replayed_older {
                     state.dirty = true;
@@ -493,8 +545,7 @@ impl MountCore {
                 }
                 let errno = errno_for(&error, Op::Save);
                 if errno == Errno::ESTALE {
-                    state.lost = true;
-                    state.dirty = false;
+                    state.mark_lost();
                     let detail = self.conflict_detail(path, state.base_etag.as_deref()).await;
                     return Err(self.log_failure("save", path, errno, &detail));
                 }
@@ -507,8 +558,8 @@ impl MountCore {
 
     /// `sent_len`: an append's byte count (those bytes leave the buffer; any written since
     /// stay dirty), or the whole size that was uploaded. `buffer_is_this_version`: false when
-    /// the server replayed an older attempt, so the buffer must not be cached as `meta`'s
-    /// version.
+    /// the server replayed an older attempt, so neither the content cache nor the kernel's
+    /// pages hold `meta`'s version.
     fn after_upload(
         &self,
         state: &mut WriteState,
@@ -529,43 +580,56 @@ impl MountCore {
                 if let Err(error) = state.buffer.drop_front(sent_len) {
                     // The saved bytes cannot leave the buffer, so a later append would send
                     // them twice: refuse further changes on these handles instead.
-                    state.lost = true;
-                    self.log_failure("append", path, Errno::EIO, &error.to_string());
+                    state.mark_lost();
+                    self.buffer_failure(path, &error);
                 }
-                state.dirty = !state.lost && !state.buffer.is_empty();
+                state.dirty = !state.is_lost() && !state.buffer.is_empty();
+                state.publish_size();
             }
-            BufferMode::Whole => {
-                if buffer_is_this_version
-                    && let (Some((node, version)), Some(etag)) = (version, meta.etag.clone())
-                {
-                    let key = ContentKey::whole(node, version);
-                    let len = state.buffer.len();
-                    if self
-                        .inner
-                        .content
-                        .insert_from(key, state.buffer.file(), len)
-                        .is_ok()
-                    {
-                        self.inner
-                            .files
-                            .lock()
-                            .unwrap()
-                            .entry(state.ino)
-                            .or_default()
-                            .cached = Some((key, etag));
-                    }
-                }
-            }
+            BufferMode::Whole if buffer_is_this_version => self.cache_saved(state, &meta),
+            BufferMode::Whole => {}
         }
         {
             let mut files = self.inner.files.lock().unwrap();
             let file = files.entry(state.ino).or_default();
             file.served_etag = meta.etag.clone();
-            // The kernel's pages already hold what was just written.
-            file.kernel_version = version;
+            if buffer_is_this_version {
+                // The kernel's pages already hold what was just written.
+                file.kernel_version = version;
+            }
         }
         self.inner.inodes.lock().unwrap().mark_on_server(path);
         self.record_meta(path, meta);
+    }
+
+    /// Keeps a just-saved small file in the content cache, so the next open needs no `GET`.
+    /// A file above `whole_file_max_bytes` is read by ranges, never as a cached whole copy.
+    fn cache_saved(&self, state: &WriteState, meta: &EntryMeta) {
+        let len = state.buffer.len();
+        let fits =
+            len <= self.inner.config.whole_file_max_bytes && len <= self.inner.content.capacity();
+        let (Some((node, version)), Some(etag)) = (meta.node_id.zip(meta.version), &meta.etag)
+        else {
+            return;
+        };
+        if !fits {
+            return;
+        }
+        let key = ContentKey::whole(node, version);
+        if self
+            .inner
+            .content
+            .insert_from(key, state.buffer.file(), len)
+            .is_ok()
+        {
+            self.inner
+                .files
+                .lock()
+                .unwrap()
+                .entry(state.ino)
+                .or_default()
+                .cached = Some((key, etag.clone()));
+        }
     }
 
     /// For the error log: base and current versions, and who changed the file when.
@@ -585,6 +649,8 @@ impl MountCore {
         }
     }
 
+    /// Reads a file this mount is writing from its buffer (Concurrency model rule 3). A
+    /// rejected save discarded the buffer: its handles read `ESTALE`.
     pub(crate) async fn read_from_buffer(
         &self,
         state: Arc<AsyncMutex<WriteState>>,
@@ -596,8 +662,14 @@ impl MountCore {
             return Err(Errno::EBADF);
         }
         let mut state = state.lock().await;
+        if state.is_lost() {
+            return Err(Errno::ESTALE);
+        }
         self.switch_to_whole(&mut state).await?;
-        state.buffer.read_at(offset, size).map_err(|_| Errno::EIO)
+        state
+            .buffer
+            .read_at(offset, size)
+            .map_err(|error| self.buffer_failure_of(state.ino, &error))
     }
 
     /// Under the InodeLock, so an open for write cannot pick up a state that is being dropped
@@ -625,12 +697,17 @@ impl MountCore {
                 .record("release", path, Errno::EIO, DISCARDED_AT_RELEASE);
         }
         drop(guard);
-        // Only the state this handle shared: a newer one (a create over a name whose file
-        // was deleted elsewhere while open here) belongs to other handles.
+        // Only the state this handle shared: a newer one (after a rejected save, or a create
+        // over a name whose file was deleted elsewhere) belongs to other handles.
         let installed = {
             let mut files = self.inner.files.lock().unwrap();
             match files.get_mut(&ino) {
-                Some(file) if file.write.as_ref().is_some_and(|w| Arc::ptr_eq(w, &state)) => {
+                Some(file)
+                    if file
+                        .write
+                        .as_ref()
+                        .is_some_and(|write| Arc::ptr_eq(&write.state, &state)) =>
+                {
                     file.write = None;
                     true
                 }
