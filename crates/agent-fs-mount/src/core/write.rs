@@ -18,8 +18,7 @@ use crate::names::{NameCheck, check_new_name, join_errno};
 
 use super::{Handle, MountCore};
 
-const DISCARDED_AT_RELEASE: &str =
-    "unsaved changes discarded: the last upload failed and the file was closed";
+const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
 const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
 const APPEND_WITHOUT_BASE: &str = "append buffer has no base version";
 

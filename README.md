@@ -255,7 +255,10 @@ How it behaves:
   `opendir`, and file content is cached on disk, validated by the file's ETag. Files
   larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
   fetched whole. If another writer saves a new version of a large file while it is open,
-  reads return `ESTALE`; opening it again reads the new version.
+  reads fail rather than mix versions: `EIO` for ordinary (page-cached) reads, since the
+  kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT` reads. The
+  conflict is listed in `/.agent-fs/errors`; opening the file again reads the new
+  version.
 - Writes are saved on `close` and `fsync` only, conditional on the version the file had
   when it was opened. If someone else changed the file meanwhile, the save fails with
   `ESTALE` and the problem is listed in `/.agent-fs/errors`. There are no conflict

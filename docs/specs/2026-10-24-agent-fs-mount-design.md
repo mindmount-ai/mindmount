@@ -178,7 +178,8 @@ removes its own folder.
   - **Pinned to a version.** The handle records the ETag it was opened at, and every
     ranged `GET` sends `If-Match` with it, so chunks from different versions never mix.
     If another writer saved a new version meanwhile, the server returns `412`: the read
-    returns `ESTALE` and a line goes to `/.agent-fs/errors`. Re-opening reads the new
+    returns `ESTALE` (seen as `EIO` through the page cache, see "Known limitations") and
+    a line goes to `/.agent-fs/errors`. Re-opening reads the new
     version. Old versions are not kept readable for open handles.
 - Inline text (≤ 256 KB by default) is always under the threshold, so it is fetched
   whole in one request. Blob-stored files serve ranges straight from S3.
@@ -428,6 +429,10 @@ mount root is hidden from the mount and cannot be created through it.
 - `df` on the mount shows 0 (`statfs` is not implemented).
 - A new file created inside a folder while that folder is being renamed can be saved
   under the old folder path (misplaced, not lost).
+- A large file saved remotely while open: the mount answers the next chunk read with
+  `ESTALE`, but ordinary (page-cached) reads surface it as `EIO`, because the kernel
+  reports any failed page read as `EIO`. `O_DIRECT` reads surface `ESTALE`. Either way no
+  mixed bytes are returned and `/.agent-fs/errors` records the conflict.
 
 ## Server and client changes
 
