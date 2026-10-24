@@ -9,7 +9,7 @@ use super::access::{
 };
 use super::acl::{parent_carrier, stored_path};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
-use super::files::{MAX_RESOLVE_ATTEMPTS, delete_file_locked, wait_before_attempt};
+use super::files::{MAX_RESOLVE_ATTEMPTS, delete_file_locked, locked_version, wait_before_attempt};
 use super::idempotency::{KeyedOperation, remember, to_json};
 use super::locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -299,9 +299,17 @@ async fn record_moves(
     Ok(())
 }
 
-/// Moves the file, link or folder at `from` to `to` in one transaction. With `overwrite`, a
-/// file replaces a destination file like a Unix rename. The caller must hold `fs:write` and
-/// have passed `check_requested_path` on both paths.
+/// How a move treats an existing destination.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MoveOptions {
+    /// A file replaces a destination file like a Unix rename.
+    pub overwrite: bool,
+    /// With `overwrite`, the destination file must still be this node at this version.
+    pub target_if_match: Option<(Uuid, i64)>,
+}
+
+/// Moves the file, link or folder at `from` to `to` in one transaction. The caller must hold
+/// `fs:write` and have passed `check_requested_path` on both paths.
 pub async fn move_path(
     state: &AppState,
     tenant: Uuid,
@@ -309,7 +317,7 @@ pub async fn move_path(
     request: &RequestContext,
     from: &FsPath,
     to: &FsPath,
-    overwrite: bool,
+    options: MoveOptions,
 ) -> AppResult<MoveResponse> {
     if from.is_root() || to.is_root() {
         return Err(AppError::invalid_request(
@@ -342,8 +350,11 @@ pub async fn move_path(
         }
         let source_is_file = source.node.as_ref().is_some_and(|node| node.kind == "file");
         let replaced = match found {
+            Destination::Free if options.target_if_match.is_some() => {
+                return Err(AppError::version_conflict("destination does not exist").at(to));
+            }
             Destination::Free => None,
-            Destination::File if overwrite && source_is_file => {
+            Destination::File if options.overwrite && source_is_file => {
                 check_cached(
                     &mut tx,
                     tenant,
@@ -353,7 +364,20 @@ pub async fn move_path(
                     &mut cache,
                 )
                 .await?;
-                destination.node.clone()
+                let file = destination
+                    .node
+                    .clone()
+                    .ok_or_else(|| AppError::internal("a file destination without its node"))?;
+                if let Some((node_id, version)) = options.target_if_match {
+                    let current = locked_version(&mut tx, tenant, file.id).await?;
+                    if file.id != node_id || current != version {
+                        return Err(AppError::version_conflict(
+                            "destination changed since it was read",
+                        )
+                        .at(to));
+                    }
+                }
+                Some(file)
             }
             Destination::File | Destination::Occupied => {
                 return Err(AppError::already_exists(to));

@@ -151,6 +151,7 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) -> u16 {
         from: p(from),
         to: p(to),
         overwrite: false,
+        target_if_match: None,
     };
     app.root()
         .request(Method::POST, "/v1/move")
@@ -761,4 +762,63 @@ async fn a_retry_racing_its_first_attempt_answers_the_same_result() {
     let (first, second) = queued_in_order(&app, "/c.md", (attempt(), 1), (attempt(), 1)).await;
     assert_eq!(first.0, 200);
     assert_eq!(first, second);
+}
+
+async fn conditional_replace(app: &TestApp, target_etag: String) -> u16 {
+    let body = MoveRequest {
+        from: p("/tmp.md"),
+        to: p("/t.md"),
+        overwrite: true,
+        target_if_match: Some(target_etag),
+    };
+    app.root()
+        .request(Method::POST, "/v1/move")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+async fn write_if_match(app: &TestApp, etag: String) -> u16 {
+    app.root()
+        .request(Method::PUT, &Actor::file_url("/t.md"))
+        .header("if-match", etag)
+        .body("written")
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+#[tokio::test]
+async fn a_conditional_replace_and_a_write_to_its_target_have_one_winner_in_either_order() {
+    for move_first in [false, true] {
+        let app = TestApp::spawn().await;
+        app.root().put_text("/tmp.md", "moved").await;
+        let etag = etag_of(&app.root().put_text("/t.md", "v0").await);
+        let (moved, written) = if move_first {
+            queued_in_order(
+                &app,
+                "/t.md",
+                (conditional_replace(&app, etag.clone()), 1),
+                (write_if_match(&app, etag.clone()), 1),
+            )
+            .await
+        } else {
+            let (written, moved) = queued_in_order(
+                &app,
+                "/t.md",
+                (write_if_match(&app, etag.clone()), 1),
+                (conditional_replace(&app, etag.clone()), 1),
+            )
+            .await;
+            (moved, written)
+        };
+        let mut statuses = [moved, written];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 412], "move first: {move_first}");
+    }
 }

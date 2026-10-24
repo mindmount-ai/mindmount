@@ -666,6 +666,7 @@ impl Client {
             from: from.clone(),
             to: to.clone(),
             overwrite,
+            target_if_match: None,
         };
         let builder = self.metadata_request(Method::POST, "/v1/move").json(&body);
         self.json(builder, Retry::No).await

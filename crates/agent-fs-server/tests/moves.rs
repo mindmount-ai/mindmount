@@ -2,7 +2,9 @@ mod common;
 
 use agent_fs_proto::api::{CreateLinkRequest, MoveRequest, MoveResponse};
 use agent_fs_proto::path::FsPath;
-use common::{Actor, JwtIssuer, TestApp, add_anchor, assert_carrier_invariant, count};
+use common::{
+    Actor, JwtIssuer, TestApp, add_anchor, assert_carrier_invariant, count, etag_of, restrict,
+};
 use reqwest::Method;
 
 const WRITER_SCOPE: &str = "fs:read fs:write";
@@ -16,6 +18,7 @@ fn move_body(from: &str, to: &str, overwrite: bool) -> MoveRequest {
         from: p(from),
         to: p(to),
         overwrite,
+        target_if_match: None,
     }
 }
 
@@ -482,4 +485,94 @@ async fn tokens_keep_their_paths_restriction_on_moves() {
         200
     );
     assert_carrier_invariant(&app).await;
+}
+
+async fn conditional_move(
+    actor: Actor<'_>,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    target_if_match: Option<&str>,
+) -> reqwest::Response {
+    let body = MoveRequest {
+        from: p(from),
+        to: p(to),
+        overwrite,
+        target_if_match: target_if_match.map(str::to_owned),
+    };
+    actor
+        .request(Method::POST, "/v1/move")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_matching_target_condition_replaces_the_target() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/tmp.md", "new").await;
+    let target = etag_of(&app.root().put_text("/doc.md", "old").await);
+    let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(&target)).await;
+    assert_eq!(moved.status(), 200);
+    assert_eq!(text(&app.root(), "/doc.md").await, "new");
+}
+
+#[tokio::test]
+async fn a_stale_target_condition_is_412_and_moves_nothing() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/tmp.md", "new").await;
+    let target = etag_of(&app.root().put_text("/doc.md", "old").await);
+    app.root().put_text("/doc.md", "someone else").await;
+    let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(&target)).await;
+    assert_eq!(moved.status(), 412);
+    assert_eq!(text(&app.root(), "/doc.md").await, "someone else");
+    assert_eq!(app.root().get_file("/tmp.md").await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_target_condition_on_a_free_destination_is_412() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/tmp.md", "new").await;
+    let tag = "\"00000000-0000-0000-0000-000000000000:1\"";
+    let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(tag)).await;
+    assert_eq!(moved.status(), 412);
+}
+
+#[tokio::test]
+async fn a_target_condition_needs_overwrite_and_a_valid_tag() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/tmp.md", "new").await;
+    let target = etag_of(&app.root().put_text("/doc.md", "old").await);
+    let without_overwrite =
+        conditional_move(app.root(), "/tmp.md", "/doc.md", false, Some(&target)).await;
+    assert_eq!(without_overwrite.status(), 400);
+    let malformed = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some("x")).await;
+    assert_eq!(malformed.status(), 400);
+}
+
+#[tokio::test]
+async fn a_target_condition_on_a_hidden_destination_answers_like_without_it() {
+    let app = TestApp::spawn().await;
+    app.user("alice").put_text("/mine/tmp.md", "new").await;
+    let hidden = etag_of(&app.root().put_text("/private/doc.md", "old").await);
+    restrict(&app, "/private", "bob").await;
+    let plain = conditional_move(
+        app.user("alice"),
+        "/mine/tmp.md",
+        "/private/doc.md",
+        true,
+        None,
+    )
+    .await;
+    let conditional = conditional_move(
+        app.user("alice"),
+        "/mine/tmp.md",
+        "/private/doc.md",
+        true,
+        Some(&hidden),
+    )
+    .await;
+    assert_eq!(plain.status(), 404);
+    assert_eq!(conditional.status(), 404);
 }

@@ -61,6 +61,7 @@ async fn move_with(
         from: p(from),
         to: p(to),
         overwrite,
+        target_if_match: None,
     };
     keyed(actor.request(Method::POST, "/v1/move").json(&body), key)
         .send()

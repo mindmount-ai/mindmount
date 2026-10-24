@@ -129,6 +129,9 @@ pub struct MoveRequest {
     pub to: FsPath,
     #[serde(default)]
     pub overwrite: bool,
+    /// With `overwrite`, replace the destination only while its ETag is this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_if_match: Option<String>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

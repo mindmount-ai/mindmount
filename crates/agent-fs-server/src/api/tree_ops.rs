@@ -2,27 +2,43 @@ use agent_fs_proto::api::{
     DeleteFolderRequest, DeleteFolderResponse, EditRequest, MoveRequest, MoveResponse,
     SetMetadataRequest,
 };
+use agent_fs_proto::types::parse_etag;
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use uuid::Uuid;
 
 use super::headers::{entry_response, request_context};
 use super::idempotency::{idempotency_key, or_replay};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;
 use crate::store::edit::{edit_file, set_metadata};
 use crate::store::folders::delete_folder;
 use crate::store::idempotency::KeyedOperation;
-use crate::store::moves::move_path;
+use crate::store::moves::{MoveOptions, move_path};
+
+fn target_condition(body: &MoveRequest) -> AppResult<Option<(Uuid, i64)>> {
+    let Some(tag) = body.target_if_match.as_deref() else {
+        return Ok(None);
+    };
+    if !body.overwrite {
+        return Err(AppError::invalid_request(
+            "target_if_match needs overwrite: true",
+        ));
+    }
+    parse_etag(tag)
+        .map(Some)
+        .ok_or_else(|| AppError::invalid_request("malformed target_if_match"))
+}
 
 #[utoipa::path(
     post, path = "/v1/move",
     params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
     request_body = agent_fs_proto::api::MoveRequest,
-    responses((status = 200, body = agent_fs_proto::api::MoveResponse), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, body = agent_fs_proto::api::MoveResponse), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError)),
     tag = "tree"
 )]
 pub async fn move_handler(
@@ -37,14 +53,12 @@ pub async fn move_handler(
     let tenant = state.tenant_id(&caller).await?;
     let request = request_context(&state, &caller, &headers)?
         .with_idempotency_key(idempotency_key(&headers)?);
+    let options = MoveOptions {
+        overwrite: body.overwrite,
+        target_if_match: target_condition(&body)?,
+    };
     let moved = move_path(
-        &state,
-        tenant,
-        &caller,
-        &request,
-        &body.from,
-        &body.to,
-        body.overwrite,
+        &state, tenant, &caller, &request, &body.from, &body.to, options,
     )
     .await
     .map(|response: MoveResponse| Json(response).into_response());

@@ -34,6 +34,7 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) {
         from: p(from),
         to: p(to),
         overwrite: false,
+        target_if_match: None,
     };
     let response = app
         .root()
@@ -180,6 +181,7 @@ async fn a_hidden_destination_does_not_select_the_move() {
         from: p("/pub/y.md"),
         to: p("/team/y.md"),
         overwrite: false,
+        target_if_match: None,
     };
     let moved = app
         .root()
@@ -377,6 +379,7 @@ async fn moves_from_outside_the_token_paths_redact_or_hide_the_outside_side() {
         from: p("/out/a.md"),
         to: p("/work/a.md"),
         overwrite: false,
+        target_if_match: None,
     };
     let moved = app
         .bearer(&admin, Method::POST, "/v1/move")
@@ -410,6 +413,7 @@ async fn a_page_filtered_entirely_still_carries_a_cursor() {
             from: p(&from),
             to: p(&format!("/work/sub/f{i}.md")),
             overwrite: false,
+            target_if_match: None,
         };
         let moved = app
             .bearer(&admin, Method::POST, "/v1/move")
@@ -891,6 +895,7 @@ async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
         from: p("/kept/allowed/moved.md"),
         to: p("/kept/outside/moved.md"),
         overwrite: false,
+        target_if_match: None,
     };
     let response = app
         .bearer(&full, Method::POST, "/v1/move")

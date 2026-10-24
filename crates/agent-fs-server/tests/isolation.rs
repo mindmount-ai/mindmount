@@ -403,10 +403,26 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         from: p("/kept"),
         to: p("/taken"),
         overwrite: false,
+        target_if_match: None,
     };
     assert_eq!(
         status_of(b.request(Method::POST, "/v1/move", "/v1/move").json(&moved)).await,
         404
+    );
+    let conditional = MoveRequest {
+        from: p("/kept/secret.md"),
+        to: p(SECRET_PATH),
+        overwrite: true,
+        target_if_match: a.secret.etag.clone(),
+    };
+    assert_eq!(
+        status_of(
+            b.request(Method::POST, "/v1/move", "/v1/move")
+                .json(&conditional)
+        )
+        .await,
+        404,
+        "a conditional replace of A's file"
     );
     let folder = DeleteFolderRequest { path: p("/kept") };
     let deleted = b
