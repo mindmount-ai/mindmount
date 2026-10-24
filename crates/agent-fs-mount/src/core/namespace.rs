@@ -18,6 +18,9 @@ enum Target {
         etag: Option<String>,
     },
     Folder,
+    /// A new file that exists only in this mount (not uploaded yet). The server has nothing
+    /// at that name as far as this mount knows, so the move must not overwrite one.
+    LocalFile,
     /// A folder that exists only in this mount; `rename` may replace it while it is empty.
     LocalFolder {
         empty: bool,
@@ -222,7 +225,12 @@ impl MountCore {
             Target::LocalFolder { empty: true } => (false, None),
             Target::Folder if source_is_dir => return Err(Errno::ENOTEMPTY),
             Target::Folder => return Err(Errno::EISDIR),
-            Target::File { .. } if source_is_dir => return Err(Errno::ENOTDIR),
+            Target::File { .. } | Target::LocalFile if source_is_dir => {
+                return Err(Errno::ENOTDIR);
+            }
+            // The local file is orphaned by the inode rename below; if another mount created
+            // the name meanwhile, the move fails and the rename is `ESTALE`.
+            Target::LocalFile => (false, None),
             Target::File { ino, etag } => {
                 let base = match ino {
                     Some(ino) => self.base_etag_for(ino, etag.as_deref()),
@@ -330,10 +338,7 @@ impl MountCore {
                 Kind::Dir => Target::LocalFolder {
                     empty: !self.inner.inodes.lock().unwrap().has_local_descendants(to),
                 },
-                _ => Target::File {
-                    ino: Some(entry.attr.ino),
-                    etag: None,
-                },
+                _ => Target::LocalFile,
             });
         }
         Ok(match self.fetch_meta(to).await? {

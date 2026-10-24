@@ -470,3 +470,126 @@ async fn a_folder_rename_onto_a_local_folder_with_entries_is_enotempty() {
         Lookup::NotFound { .. }
     ));
 }
+
+#[tokio::test]
+async fn renaming_onto_a_local_new_file_that_another_mount_created_is_estale() {
+    let h = Harness::new().await;
+    h.write_file("/a", b"mine").await.unwrap();
+    let (_, pending) = h.core.create(ROOT_INO, "b", write_mode()).await.unwrap();
+    h.put("/b", "theirs").await;
+    assert_eq!(
+        h.core.rename(ROOT_INO, "a", ROOT_INO, "b", false).await,
+        Err(Errno::ESTALE)
+    );
+    assert_eq!(h.server_bytes("/b").await, b"theirs");
+    assert_eq!(h.server_bytes("/a").await, b"mine");
+    h.core.release(pending.fh).await;
+}
+
+#[tokio::test]
+async fn renaming_onto_a_local_new_file_replaces_it() {
+    let h = Harness::new().await;
+    h.write_file("/a", b"mine").await.unwrap();
+    let (entry, pending) = h.core.create(ROOT_INO, "b", write_mode()).await.unwrap();
+    h.core
+        .write(pending.fh, 0, Bytes::from_static(b"replaced"))
+        .await
+        .unwrap();
+    h.core
+        .rename(ROOT_INO, "a", ROOT_INO, "b", false)
+        .await
+        .unwrap();
+    h.core.flush(pending.fh).await.unwrap();
+    h.core.release(pending.fh).await;
+    assert_eq!(h.server_bytes("/b").await, b"mine");
+    assert!(!h.core.tracks_file_state(entry.attr.ino));
+}
+
+#[tokio::test]
+async fn renaming_a_new_file_still_open_uploads_it_then_moves_it() {
+    let h = Harness::new().await;
+    let (_, opened) = h
+        .core
+        .create(ROOT_INO, "new.tmp", write_mode())
+        .await
+        .unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"unflushed"))
+        .await
+        .unwrap();
+    let before = h.counts();
+    h.core
+        .rename(ROOT_INO, "new.tmp", ROOT_INO, "new.txt", false)
+        .await
+        .unwrap();
+    let used = h.counts().since(&before);
+    assert_eq!((used.put, used.moves), (1, 1));
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/new.txt").await, b"unflushed");
+    assert!(h.api().stat(&p("/new.tmp")).await.is_err());
+}
+
+#[tokio::test]
+async fn a_move_to_a_name_that_appeared_since_the_mount_looked_is_estale() {
+    let h = Harness::new().await;
+    h.put("/a", "mine").await;
+    h.ino("/a").await;
+    assert!(matches!(
+        h.core.lookup(ROOT_INO, "b").await.unwrap(),
+        Lookup::NotFound { .. }
+    ));
+    let hold = h.core.hold_requests(RequestKind::Move);
+    let rename = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.rename(ROOT_INO, "a", ROOT_INO, "b", false).await }
+    });
+    hold.entered().await; // the mount believed `b` free and the move is on the wire
+    h.put("/b", "theirs").await;
+    hold.release();
+    assert_eq!(rename.await.unwrap(), Err(Errno::ESTALE));
+    assert_eq!(h.server_bytes("/b").await, b"theirs");
+    assert!(h.core.error_log_text().contains("rename /b ESTALE"));
+}
+
+#[tokio::test]
+async fn a_folder_cannot_move_into_its_own_subtree() {
+    let h = Harness::new().await;
+    h.put("/d/x", "x").await;
+    let d = h.ino("/d").await;
+    assert_eq!(
+        h.core.rename(ROOT_INO, "d", d, "inside", false).await,
+        Err(Errno::EINVAL)
+    );
+}
+
+#[tokio::test]
+async fn unlinking_a_local_folder_is_eisdir() {
+    let h = Harness::new().await;
+    h.core.mkdir(ROOT_INO, "local").await.unwrap();
+    assert_eq!(h.core.unlink(ROOT_INO, "local").await, Err(Errno::EISDIR));
+}
+
+#[tokio::test]
+async fn a_local_folder_renamed_to_a_free_name_stays_local() {
+    let h = Harness::new().await;
+    let folder = h.core.mkdir(ROOT_INO, "before").await.unwrap();
+    let before = h.counts();
+    h.core
+        .rename(ROOT_INO, "before", ROOT_INO, "after", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.counts().since(&before).moves,
+        0,
+        "nothing on the server to move"
+    );
+    let Lookup::Found(found) = h.core.lookup(ROOT_INO, "after").await.unwrap() else {
+        panic!("the renamed folder is missing");
+    };
+    assert_eq!(found.attr.ino, folder.attr.ino);
+    assert!(matches!(
+        h.core.lookup(ROOT_INO, "before").await.unwrap(),
+        Lookup::NotFound { .. }
+    ));
+}
