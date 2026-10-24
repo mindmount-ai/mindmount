@@ -254,20 +254,23 @@ How it behaves:
 - Names and attributes are cached for 1 s, folder listings are fetched on every
   `opendir`, and file content is cached on disk, validated by the file's ETag. Files
   larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
-  fetched whole. If another writer saves a new version of a large file while it is open,
-  reads fail rather than mix versions: `EIO` for ordinary (page-cached) reads, since the
-  kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT` reads. The
-  conflict is listed in `/.agent-fs/errors`; opening the file again reads the new
-  version.
-- Writes are saved on `close` and `fsync` only, conditional on the version the file had
-  when it was opened. If someone else changed the file meanwhile, the save fails with
-  `ESTALE` and the problem is listed in `/.agent-fs/errors`. There are no conflict
-  copies.
+  fetched whole; a sequential reader keeps four chunks fetched ahead
+  (`read_ahead_chunks`). If another writer saves a new version of a large file while it
+  is open, reads fail rather than mix versions: `EIO` for ordinary (page-cached) reads,
+  since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
+  reads. The conflict is listed in `/.agent-fs/errors`; opening the file again reads the
+  new version.
+- Writes are saved on `close` and `fsync` only, conditional on the version this mount
+  last read or saved for the file (else the version current when it was opened for
+  writing). If someone else changed the file since, the save fails with `ESTALE` and the
+  problem is listed in `/.agent-fs/errors`. There are no conflict copies.
 - Within one mount, a reader sees writes that are not saved yet.
 - `cat a > b` uploads twice (an empty file, then the content). `>>` sends only the new
   bytes.
 - A save whose response was lost is retried with the same idempotency key on the next
-  `close` or `fsync`, so it is never applied twice.
+  `close` or `fsync` while another descriptor keeps the file open, so it is never applied
+  twice. A `rename` or `unlink` of the file settles it first. After the last close an
+  unsaved buffer is discarded and listed in `/.agent-fs/errors`.
 - Empty folders exist only in the mount until a file is written inside them.
 - Links appear as symlinks. They cannot be created through the mount.
 - There are no executable bits: run scripts with their interpreter.
@@ -286,15 +289,21 @@ How it behaves:
   `unknown` before the first request, then `yes` or `no`. Reading the file fails if the
   mount process is gone, so it works as a health check (an empty folder does not).
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
-  such as saves lost to `ESTALE`. The same lines go to standard error.
+  such as saves lost to `ESTALE`. The same lines go to the mount's log (standard
+  output). A line repeating the previous one's operation, path and error within 1 s is
+  dropped.
+- `df` and other free-space checks see a synthetic 1 TiB, all free.
 
 ### Shutdown
 
 On `SIGTERM` or `SIGINT` the mount first lazily detaches itself (new opens stop; files
-that are open still save when they are closed), then uploads dirty buffers within
-`shutdown_flush_deadline_secs` and logs any it could not save, then waits up to 5 s for
-the FUSE session to end and exits regardless. If someone unmounts it instead, it saves
-and exits the same way.
+that are open still save when they are closed), then uploads every dirty buffer at once
+within `shutdown_flush_deadline_secs` and logs any it could not save, then waits up to
+5 s for the FUSE session to end. If processes still hold the mount, it saves (or logs as
+not saved) the writes they made since, within 2 s, and exits regardless. If someone
+unmounts it instead, every file was already closed: a buffer its own close did not save
+was discarded and listed in `/.agent-fs/errors`, so there is nothing left to save and the
+mount exits.
 
 ## Mount settings
 
@@ -309,6 +318,7 @@ Unknown keys are an error.
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
 | `range_chunk_bytes` | `1048576` | Size of a ranged read (must be above 0) |
+| `read_ahead_chunks` | `4` | Chunks fetched ahead of a sequential reader of a large file (0: none) |
 | `max_in_flight` | `64` | Requests to the server at the same time |
 | `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |
 | `rejected_names` | the list above | Name patterns (globs) refused with `EPERM` |
@@ -407,20 +417,23 @@ Two assert modes:
 - **Time** (`BENCH_ASSERT_TIME=1`): a missed time target fails the run too. Times depend
   on the machine; without this flag a time miss is reported as `slow` and does not fail.
 
-Measured 2026-10-25 on an Apple M4 Pro, Docker Desktop 29.7.2 (14 CPUs, 13.6 GiB for the
-VM), release builds from `docker/mount/Dockerfile` and the server `Dockerfile`. Two full
-runs on fresh stacks: `run.sh --bench` (exit 0) and `BENCH_ASSERT_TIME=1 run.sh --bench`
-(exit 1 on the cold 50 MB read's time).
+Measured 2026-10-25 (after the final-review fixes) on an Apple M4 Pro, Docker Desktop
+29.7.2 (14 CPUs, 13.6 GiB for the VM), release builds from `docker/mount/Dockerfile` and
+the server `Dockerfile`. Two full runs on fresh stacks: `run.sh --bench` (exit 0, e2e all
+green) and `BENCH_ASSERT_TIME=1 run.sh --bench` (exit 1 on the `find` and cold 50 MB
+read times). The same machine was slower that day than in earlier runs: the tree before
+the fixes, benchmarked the same day, measured `find` 0.57 s, first `grep -r` 1.59 s and
+the cold read 0.75 s.
 
 | Operation | Spec target | Run 1 | Run 2 (time asserted) | Met |
 |---|---|---|---|---|
-| `ls -l`, 20,000 entries | ≤ 1 s, ≤ 25 requests | 0.67 s, 23 (list 20, stat 3) | 0.54 s, 23 | yes |
-| `find`, 5,120 files in 585 folders | ≤ 0.5 s | 0.42 s, 9 (read_batch 6, list 2, stat 1) | 0.36 s, 9 | yes |
-| First `grep -r` | ≤ 2 s | 0.96 s, 12 (read_batch 6, list 3, stat 3) | 0.99 s, 12 | yes |
-| Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer | 0.66 s, 12 (read_batch 6, get 0) | 0.73 s, 12 | yes |
+| `ls -l`, 20,000 entries | ≤ 1 s, ≤ 25 requests | 0.85 s, 23 (list 20, stat 3) | 0.81 s, 23 | yes |
+| `find`, 5,120 files in 585 folders | ≤ 0.5 s | 0.56 s, 9 (read_batch 6, list 2, stat 1) | 0.53 s, 9 | requests yes, time no (0.57 s before the fixes) |
+| First `grep -r` | ≤ 2 s | 1.58 s, 22 (read_batch 12, list 3, stat 7) | 1.56 s, 26 | yes |
+| Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer | 1.16 s, 20 (read_batch 12, get 0) | 1.14 s, 26 | yes |
 | Editor-style save | ≤ 5 requests | 3 (put 1, move 1, stat 1) | 3 | yes |
-| 50 MB read, cold | ≥ 150 MB/s (≤ 0.33 s) | 0.70 s (72 MB/s), 50 ranges + 3 stat | 0.56 s (90 MB/s), 50 ranges | requests yes, time no |
-| 50 MB read, repeat | no content `GET`/range, ≤ 1 `stat` | 1 stat, 0.006 s | 1 stat | yes |
+| 50 MB read, cold | ≥ 150 MB/s (≤ 0.33 s) | 0.43 s (117 MB/s), 50 ranges + 3 stat | 0.40 s (124 MB/s), 50 ranges | requests yes, time no |
+| 50 MB read, repeat | no content `GET`/range, ≤ 1 `stat` | 0 requests, 0.008 s | 0 | yes |
 | `stat` of a cached entry | 0 requests | 0 | 0 | yes |
 | `>>` append to a 15 MB file | 1 request | 1 (append) | 1 | yes |
 
@@ -432,12 +445,25 @@ What the request counts rest on:
 - A repeat recursive walk leaves content out of its subtree pages while the content cache
   has evicted nothing since the walk that brought the content; unchanged files open from
   the cache. In the benchmark, `find` brings the content and both `grep -r` runs reuse it.
+- A `grep -r` that runs longer than the 1 s freshness window reads its subtree a second
+  time (12 `read_batch` pages instead of 6) and re-stats the entries whose records
+  expired; that is the walk's length, not a failed read.
 
-The cold 50 MB read still misses its time target. The server alone serves 50 sequential
-1 MiB ranges at 160–330 MB/s from the runner container, so the mount adds the gap. Likely
-causes, not tuned: only one chunk is read ahead, so at most two ranges are in flight; and
-every 128 KiB kernel read of a cached chunk reads the whole 1 MiB chunk file and slices it
-(8× disk reads).
+The cold 50 MB read still misses its time target. Each change was measured on its own
+(cold read, seconds): before the fixes 0.75; reading only the requested bytes of a
+cached chunk 0.60 (measured while other tests ran); four chunks of read-ahead instead of
+one 0.36; asking the kernel for 4 MiB of read-ahead and 64 background requests 0.40;
+caching downloaded chunks off the read path, with O(log n) eviction, 0.41. Diagnosis:
+the range requests are no longer what the reader waits for (the time stopped moving once
+four chunks were read ahead), and the server alone serves 50 sequential 1 MiB ranges at
+160–330 MB/s from the runner container. What is left is the kernel's read path. FUSE
+cannot raise read-ahead above what the kernel offers at `init` (its block-device
+read-ahead, 128 KiB by default), so `cat` arrives as about 400 reads of 128 KiB, one or
+two at a time, and each read is a round trip through the kernel, the FUSE loop thread and
+a tokio task: about 1 ms each in this VM, about 0.4 s in all. (The per-read cost is an
+estimate from those numbers, not a profile.) Going faster needs the kernel side: a larger
+`read_ahead_kb` for the mount's backing device (a host setting) or larger FUSE reads
+(`max_pages`). Neither is done in v1.
 
 ## Development
 

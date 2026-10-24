@@ -114,10 +114,13 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 - `--token-file`: re-read when the file changes, and after a `401` (then the request is
   retried once). `AGENT_FS_TOKEN` is accepted for tests; auth mode `none` works for dev.
 - Runs in the foreground. On a signal it first lazily detaches the mount (new opens
-  stop; open files still save on close), then uploads dirty buffers within a deadline
-  (default 20 s) and logs any it could not save, then waits a bounded time for the FUSE
-  session to end and exits regardless. On start it lazily unmounts a stale mount at the
-  same mount point.
+  stop; open files still save on close), then uploads every dirty buffer at once within
+  a deadline (default 20 s) and logs any it could not save (an unlinked file's buffer is
+  not a save), then waits a bounded time (5 s) for the FUSE session to end. If processes
+  still hold the mount, it saves (or logs as not saved) the writes they made since, within
+  2 s, and exits regardless. An external unmount has already closed every file, so
+  nothing is left to save: a buffer its own close did not save was discarded and logged
+  at release. On start it lazily unmounts a stale mount at the same mount point.
 
 ### Configuration (defaults)
 
@@ -128,7 +131,8 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 | Metadata record freshness | 1 s |
 | Content cache | disk LRU, 1 GiB, in the mount's own folder (see below) |
 | Whole-file fetch threshold | 8 MiB (larger files use ranges) |
-| Range chunk | 1 MiB, plus one chunk read-ahead on sequential reads |
+| Range chunk | 1 MiB |
+| Read-ahead (`read_ahead_chunks`) | 4 chunks ahead of a sequential reader |
 | Metadata request timeout | 10 s |
 | Transfer timeouts | downloads: 10 s without progress; uploads: deadline from size and a minimum rate |
 | Retries | 3 attempts, 100 ms / 400 ms / 1.6 s |
@@ -154,7 +158,14 @@ removes its own folder.
   transport errors return an error and are never cached as absence.
 - Every stat, list and subtree-read result fills a per-inode **metadata record**: kind,
   size, mtime, ETag, version, `can_write`, node id, link target. Records are fresh for
-  1 s.
+  1 s, counted from when their request was sent.
+- **Newest answer wins.** An answer is dropped when the record already held was asked for
+  later, or when this mount changed the path (a save, create, unlink or rename, or a
+  rename of a folder above it) after the request was sent. Otherwise a listing generated
+  before this mount's own save could roll the record back, serve the old version and
+  make the next save a false `ESTALE`. A `stat` outdated this way is sent once more.
+- An unlinked or replaced file that is still open answers `getattr` from its inode (the
+  last attributes reported, with its buffer's size), never by its old path.
 - A listing never answers "not found" for a name that was not looked up.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
@@ -173,10 +184,12 @@ removes its own folder.
     conditional `GET` before the size check could download a grown file whole into
     memory.)
 - **Large files** (> 8 MiB) fetch nothing on open. Reads become `Range` requests in
-  1 MiB chunks, cached per chunk under the same version key, with one chunk of
-  read-ahead when reads are sequential. Each chunk is fetched once: concurrent reads of
-  it join one request, and it gets at most one read-ahead. `head` and `tail` on a 50 MB
-  file read about 1 MiB.
+  1 MiB chunks, cached per chunk under the same version key. A sequential reader keeps
+  `read_ahead_chunks` (4) chunks fetched ahead of it. Each chunk is fetched once:
+  concurrent reads of it join one request, and it gets at most one read-ahead. A kernel
+  read of a cached chunk reads only the bytes it asks for, and a downloaded chunk is
+  written to the cache off the reader's path. A failed read-ahead is not logged; a read
+  that fails is. `head` and `tail` on a 50 MB file read about 1 MiB.
   - **Pinned to a version.** The handle records the ETag it was opened at, and every
     ranged `GET` sends `If-Match` with it, so chunks from different versions never mix.
     If another writer saved a new version meanwhile, the server returns `412`: the read
@@ -196,6 +209,8 @@ calls instead of one per folder and one per file. A plain `ls` never prefetches.
 A later read of the same subtree (or a folder inside it) leaves content out
 (metadata-only pages) while the content cache has evicted nothing since the read with
 content: unchanged files open from the cache, changed ones are fetched at open.
+Changes this mount makes while a subtree read is in flight are applied to it before it
+is used: the folders they touch are listed again, the rest of the read stays usable.
 
 ### Freshness across mounts
 
@@ -256,7 +271,12 @@ content: unchanged files open from the cache, changed ones are fetched at open.
     `ESTALE` instead of recreating it at the old path.
   - `unlink` of a file with open handles, or a `rename` that replaces it, **orphans** the
     inode: open handles keep reading and writing the buffer (as on Linux), and its
-    flushes succeed without uploading, so a deleted file is never recreated.
+    flushes succeed without uploading, so a deleted file is never recreated. `fstat` and
+    `ftruncate` on such a handle answer from the inode and its buffer.
+  - A file or folder moved into a folder made by `mkdir` makes that folder a server
+    folder: it is listed from the server, and `rmdir` of it is `ENOTEMPTY`.
+  - A write through a handle after its `release` (a memory mapping written back after
+    the last close) is discarded and logged once.
 - `truncate` (`setattr` size) goes into an open buffer, or else becomes load, cut and
   conditional save.
 - Writes beyond the server's max file size (5 GiB) return `EFBIG`.
@@ -310,8 +330,10 @@ A `412` (or a failed target condition on a move) rejects the save:
   made the other change and when.
 - The buffer is discarded. Nothing is overwritten, and no copy is kept.
 
-`ESTALE` is returned only from read (a version-pinned range that changed), write,
-`fsync`, `close`, `rename`, `unlink` and `setattr`, never from lookups. The kernel retries path-based calls (`rename`, `unlink`,
+`ESTALE` is returned only from `open` (the file changed between its `stat` and the
+version-pinned load of its content; the kernel retries the open once), read (a
+version-pinned range that changed), write, `fsync`, `close`, `rename`, `unlink` and
+`setattr`, never from lookups. The kernel retries path-based calls (`rename`, `unlink`,
 `truncate`) once on `ESTALE`; the retry fails the same condition, so it costs one extra
 request and changes nothing.
 
@@ -331,8 +353,12 @@ its key, and the next `flush` or `fsync` sends under that same key:
   the new base and uploads the current buffer once more, with a new key;
 - an append buffer re-sends exactly the bytes the lost append sent (appended bytes never
   change), then any bytes written since, with a new key.
+A `rename` or `unlink` of the file first settles such an upload (a commit under the
+locks it already holds), because the server replays a key only for the same paths.
 A false `ESTALE` from a lost response is therefore impossible, and later writes are never
-silently dropped by a replay.
+silently dropped by a replay. The retry needs the file to stay open: after the last
+close an unsaved buffer is discarded and listed in `/.agent-fs/errors` (see "When
+uploads happen").
 
 ### Folders
 
@@ -396,7 +422,8 @@ memory, hidden from listings and `grep -r`. A server entry named `.agent-fs` at 
 mount root is hidden from the mount and cannot be created through it.
 
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
-  e.g. lost saves with both versions. The same lines go to standard error.
+  e.g. lost saves with both versions. The same lines go to the mount's log. A line that
+  repeats the previous one's operation, path and error within 1 s is dropped.
 - `status`: server reachable, time of last successful request, token expiry, dirty
   buffer count, cache usage. Health checks read it; if the mount process is dead,
   reading it fails, unlike an empty folder.
@@ -430,10 +457,21 @@ has no fixed capacity, and tools that check free space before writing then go ah
   attempts with backoff. Writes retry only when they carry an `Idempotency-Key` (the
   mount always sends one), each retry reusing it.
 - **Server down or hung:** calls fail after their timeout. A failed upload keeps its
-  buffer, so a later `fsync` or `close` retries it. At most 64 requests in flight; one
-  slow file never stalls the rest of the mount.
+  buffer while the file stays open, so a later `fsync` or `close` retries it; after the
+  last close the buffer is discarded and listed in `/.agent-fs/errors`. At most 64
+  requests in flight; one slow file never stalls the rest of the mount. While the last
+  request failed within 5 s, a `getattr` of the mount root answers from its last record
+  at once (one refresh runs in the background), so the status files stay quick to
+  reach.
 
 ## Known limitations
+
+- The cold 50 MB read measures 0.36–0.43 s (116–141 MB/s), short of the ≥ 150 MB/s
+  target (README "Mount benchmark" has the runs). Range requests no longer gate the
+  reader (four chunks are read ahead); what remains is the kernel's read path: FUSE
+  cannot raise read-ahead above the kernel's offer (128 KiB by default), so a sequential
+  read is about 400 FUSE round trips of 128 KiB. A larger backing-device `read_ahead_kb`
+  or larger FUSE reads (`max_pages`) would be needed; not done in v1.
 
 - A new file created inside a folder while that folder is being renamed can be saved
   under the old folder path (misplaced, not lost).
