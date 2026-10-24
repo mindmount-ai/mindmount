@@ -419,6 +419,57 @@ async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() 
     );
 }
 
+/// A save whose response is lost while the file stays open (`Mode::DropResponse`).
+async fn lose_a_save_response(h: &Harness, proxy: &common::proxy::Proxy, path: &str) -> u64 {
+    h.put(path, "v1").await;
+    let ino = h.ino(path).await;
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"first"))
+        .await
+        .unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    opened.fh
+}
+
+#[tokio::test]
+async fn a_rename_after_a_lost_save_response_settles_it_first() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let fh = lose_a_save_response(&h, &proxy, "/notes.txt").await;
+    let root = agent_fs_mount::attr::ROOT_INO;
+    h.core
+        .rename(root, "notes.txt", root, "moved.txt", false)
+        .await
+        .unwrap();
+    h.core
+        .write(fh, 5, Bytes::from_static(b"+more"))
+        .await
+        .unwrap();
+    h.core.fsync(fh).await.unwrap();
+    h.core.release(fh).await;
+    assert_eq!(h.server_bytes("/moved.txt").await, b"first+more");
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "no false conflict"
+    );
+}
+
+#[tokio::test]
+async fn an_unlink_after_a_lost_save_response_settles_it_first() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let fh = lose_a_save_response(&h, &proxy, "/notes.txt").await;
+    let root = agent_fs_mount::attr::ROOT_INO;
+    h.core.unlink(root, "notes.txt").await.unwrap();
+    h.core.release(fh).await;
+    assert!(h.api().stat(&p("/notes.txt")).await.is_err());
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "no false conflict"
+    );
+}
+
 #[tokio::test]
 async fn truncating_settles_a_lost_append_first() {
     let (h, proxy) = Harness::behind_proxy().await;

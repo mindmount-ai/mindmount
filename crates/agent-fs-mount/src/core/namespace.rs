@@ -138,6 +138,9 @@ impl MountCore {
             }
             Some(Origin::Server) | None => {}
         }
+        if let Some(ino) = ino {
+            self.settle_pending_upload(ino).await?;
+        }
         let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
         if Kind::of(&meta) == Kind::Dir {
             return Err(Errno::EISDIR);
@@ -205,6 +208,9 @@ impl MountCore {
             Some(ino) => Some(self.attached_origin(ino, &from)?),
             None => None,
         };
+        for ino in &locked {
+            self.settle_pending_upload(*ino).await?;
+        }
         let target = self.rename_target(&to).await?;
         if no_replace && !matches!(target, Target::Free) {
             return Err(Errno::EEXIST);
@@ -272,6 +278,21 @@ impl MountCore {
         self.invalidate_ancestors(&from);
         self.invalidate_ancestors(&to);
         Ok(())
+    }
+
+    /// An upload whose response was lost (Concurrency model rule 4) is settled before the
+    /// file's name changes: its retry is matched to the request's path, so after a move or
+    /// delete it would no longer replay and would fail as a false `ESTALE`. The caller holds
+    /// the file's InodeLock, as `commit` requires.
+    async fn settle_pending_upload(&self, ino: Ino) -> Result<(), Errno> {
+        let Some(state) = self.write_state(ino) else {
+            return Ok(());
+        };
+        let mut state = state.lock().await;
+        if state.pending.is_none() {
+            return Ok(());
+        }
+        self.commit(&mut state).await
     }
 
     /// A file not uploaded yet (an editor's temp file) is uploaded before it is moved. The
