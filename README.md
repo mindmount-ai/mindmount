@@ -105,6 +105,16 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 - search: `/v1/glob`, `/v1/grep`, `/v1/tree`;
 - history: `/v1/changes`, `/v1/versions`, `/v1/restore`.
 
+Conditional and retried requests:
+
+- `If-Match` on `GET`/`HEAD` (also with `Range`) serves only that version; `412` otherwise.
+- `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
+  with the same key after a lost response gets the first attempt's result (kept 24 h,
+  `jobs.idempotency_retention_secs`).
+- `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
+- `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
+  while it is still that version.
+
 Outside `/v1`: `/health` and `/metrics`.
 
 ## Configuration

@@ -20,11 +20,15 @@ use serde::de::DeserializeOwned;
 
 /// Re-exported so callers can build streaming request bodies without their own reqwest dependency.
 pub use reqwest;
+pub use uuid::Uuid;
 
 const TENANT_HEADER: &str = "x-agent-fs-tenant";
 const PRINCIPAL_HEADER: &str = "x-agent-fs-principal";
 const GROUPS_HEADER: &str = "x-agent-fs-groups";
 const SCOPE_HEADER: &str = "x-agent-fs-scope";
+
+const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+const ANY_ETAG: &str = "*";
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -195,6 +199,57 @@ pub enum Fetched {
 enum Retry {
     Yes,
     No,
+}
+
+/// The precondition a write carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WriteCondition {
+    #[default]
+    None,
+    /// The file must still be at this ETag.
+    IfMatch(String),
+    /// The file must not exist yet.
+    IfAbsent,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WriteOptions {
+    pub condition: WriteCondition,
+    /// Names the operation, so that a retry after a lost response gets its result.
+    pub idempotency_key: Option<Uuid>,
+    pub media_type: Option<String>,
+    /// The body's length, when the body is a stream: sent as `Content-Length`, and it sets the
+    /// upload deadline.
+    pub content_length: Option<u64>,
+}
+
+impl WriteOptions {
+    /// A write is safe to send again when its condition or key stops a second effect.
+    fn retry(&self) -> Retry {
+        if self.condition != WriteCondition::None || self.idempotency_key.is_some() {
+            Retry::Yes
+        } else {
+            Retry::No
+        }
+    }
+
+    fn apply(&self, mut builder: RequestBuilder) -> RequestBuilder {
+        builder = match &self.condition {
+            WriteCondition::None => builder,
+            WriteCondition::IfMatch(tag) => builder.header(reqwest::header::IF_MATCH, tag),
+            WriteCondition::IfAbsent => builder.header(reqwest::header::IF_NONE_MATCH, ANY_ETAG),
+        };
+        if let Some(key) = self.idempotency_key {
+            builder = builder.header(IDEMPOTENCY_KEY_HEADER, key.to_string());
+        }
+        if let Some(media_type) = &self.media_type {
+            builder = builder.header(reqwest::header::CONTENT_TYPE, media_type);
+        }
+        if let Some(length) = self.content_length {
+            builder = builder.header(reqwest::header::CONTENT_LENGTH, length);
+        }
+        builder
+    }
 }
 
 /// The token last read from an `Auth::TokenFile`, and the file time it was read at.
@@ -537,6 +592,69 @@ impl Client {
             builder = builder.timeout(timeout);
         }
         self.json(builder, Retry::No).await
+    }
+
+    /// Uploads `body` under `opts`. A streamed body (`Body::wrap_stream`) is sent once; a
+    /// `Bytes` body is retried when the write is conditional or keyed.
+    pub async fn put_with(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        opts: &WriteOptions,
+    ) -> Result<EntryMeta> {
+        let length = opts
+            .content_length
+            .or_else(|| body.as_bytes().map(|bytes| bytes.len() as u64));
+        let mut builder = opts.apply(self.request(Method::PUT, &Self::file_url(path)).body(body));
+        if let Some(timeout) = self.upload_timeout(length) {
+            builder = builder.timeout(timeout);
+        }
+        self.json(builder, opts.retry()).await
+    }
+
+    /// Adds `bytes` to the end of the version `if_match` names.
+    pub async fn append(
+        &self,
+        path: &FsPath,
+        bytes: Bytes,
+        if_match: &str,
+        idempotency_key: Uuid,
+    ) -> Result<EntryMeta> {
+        let length = bytes.len() as u64;
+        let mut builder = self
+            .request(Method::POST, &format!("{}?append", Self::file_url(path)))
+            .header(reqwest::header::IF_MATCH, if_match)
+            .header(IDEMPOTENCY_KEY_HEADER, idempotency_key.to_string())
+            .body(bytes);
+        if let Some(timeout) = self.upload_timeout(Some(length)) {
+            builder = builder.timeout(timeout);
+        }
+        self.json(builder, Retry::Yes).await
+    }
+
+    pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()> {
+        let builder = opts.apply(self.metadata_request(Method::DELETE, &Self::file_url(path)));
+        self.send_buffered(builder, opts.retry()).await?.checked()?;
+        Ok(())
+    }
+
+    pub async fn move_with(
+        &self,
+        request: &MoveRequest,
+        idempotency_key: Option<Uuid>,
+    ) -> Result<MoveResponse> {
+        let mut builder = self
+            .metadata_request(Method::POST, "/v1/move")
+            .json(request);
+        if let Some(key) = idempotency_key {
+            builder = builder.header(IDEMPOTENCY_KEY_HEADER, key.to_string());
+        }
+        let retry = if idempotency_key.is_some() || request.target_if_match.is_some() {
+            Retry::Yes
+        } else {
+            Retry::No
+        };
+        self.json(builder, retry).await
     }
 
     /// The checked response, for streaming a file with `bytes_stream()`.

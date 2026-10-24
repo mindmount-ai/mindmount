@@ -4,11 +4,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_fs_client::{Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy};
-use agent_fs_proto::api::{EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest};
+use agent_fs_client::{
+    Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy, Uuid, WriteCondition,
+    WriteOptions,
+};
+use agent_fs_proto::api::{
+    EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest,
+};
 use agent_fs_proto::error::ErrorCode;
 use axum::Router;
-use axum::http::{HeaderMap, StatusCode};
+use axum::body::Body as AxumBody;
+use axum::extract::Request;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::response::IntoResponse;
 use common::{ADMIN_SCOPES, TestApp, p};
 
 fn client(app: &TestApp) -> Client {
@@ -470,4 +478,212 @@ async fn conditional_and_ranged_reads() {
     fs.put(&p("/c.txt"), "changed", None).await.unwrap();
     let stale = fs.read_range(&p("/c.txt"), 0..2, &etag).await.unwrap_err();
     assert_eq!(stale.code(), Some(ErrorCode::VersionConflict));
+}
+
+fn if_match(tag: &str) -> WriteOptions {
+    WriteOptions {
+        condition: WriteCondition::IfMatch(tag.to_owned()),
+        ..WriteOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn conditional_writes_report_conflicts() {
+    let app = TestApp::spawn().await;
+    let fs = client(&app);
+    let first = fs.put(&p("/w.md"), "v1", None).await.unwrap();
+    let etag = first.etag.unwrap();
+
+    let second = fs
+        .put_with(&p("/w.md"), "v2".into(), &if_match(&etag))
+        .await
+        .unwrap();
+    assert_eq!(second.version, Some(2));
+    let stale = fs
+        .put_with(&p("/w.md"), "v3".into(), &if_match(&etag))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), Some(ErrorCode::VersionConflict));
+    let exists = fs
+        .put_with(
+            &p("/w.md"),
+            "v3".into(),
+            &WriteOptions {
+                condition: WriteCondition::IfAbsent,
+                ..WriteOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(exists.code(), Some(ErrorCode::VersionConflict));
+
+    let current = second.etag.unwrap();
+    let appended = fs
+        .append(&p("/w.md"), "+".into(), &current, Uuid::new_v4())
+        .await
+        .unwrap();
+    assert_eq!(fs.read(&p("/w.md")).await.unwrap().as_ref(), b"v2+");
+
+    let stale_delete = fs
+        .delete_with(&p("/w.md"), &if_match(&current))
+        .await
+        .unwrap_err();
+    assert_eq!(stale_delete.code(), Some(ErrorCode::VersionConflict));
+    fs.put(&p("/tmp.md"), "new", None).await.unwrap();
+    let replace = MoveRequest {
+        from: p("/tmp.md"),
+        to: p("/w.md"),
+        overwrite: true,
+        target_if_match: appended.etag.clone(),
+    };
+    fs.move_with(&replace, None).await.unwrap();
+    assert_eq!(fs.read(&p("/w.md")).await.unwrap().as_ref(), b"new");
+}
+
+/// How the first response to a `method` request is lost.
+#[derive(Debug, Clone, Copy)]
+enum Loss {
+    /// Answered with `502` instead.
+    Status,
+    /// The real status and headers arrive, then the connection is cut before the body.
+    CutBody,
+}
+
+/// Forwards every request to `upstream`, except that the first request with `method` is
+/// forwarded (so the server applies it) and its response is then lost as `loss` says.
+/// Returns the URL and the number of `method` requests seen.
+async fn lossy_proxy(upstream: String, method: Method, loss: Loss) -> (String, Arc<AtomicUsize>) {
+    let lost = Arc::new(AtomicUsize::new(0));
+    let counter = lost.clone();
+    let http = reqwest::Client::new();
+    let app = Router::new().fallback(move |request: Request| {
+        let (upstream, http, counter, method) = (
+            upstream.clone(),
+            http.clone(),
+            counter.clone(),
+            method.clone(),
+        );
+        async move {
+            let (parts, body) = request.into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let mut forward =
+                http.request(parts.method.clone(), format!("{upstream}{}", parts.uri));
+            for (name, value) in &parts.headers {
+                if name != "host" {
+                    forward = forward.header(name, value);
+                }
+            }
+            let response = forward.body(body).send().await.unwrap();
+            let first = parts.method == method && counter.fetch_add(1, Ordering::SeqCst) == 0;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = response.bytes().await.unwrap();
+            let body = match (first, loss) {
+                (true, Loss::Status) => return StatusCode::BAD_GATEWAY.into_response(),
+                // The headers (with the real content-length) go out, then the body fails,
+                // so the server-side connection is aborted mid-response.
+                (true, Loss::CutBody) => AxumBody::from_stream(futures::stream::once(async {
+                    Err::<axum::body::Bytes, std::io::Error>(std::io::Error::other("response cut"))
+                })),
+                (false, _) => AxumBody::from(bytes),
+            };
+            let mut answer = (status, body).into_response();
+            *answer.headers_mut() = headers;
+            answer
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, lost)
+}
+
+fn through(proxy: &str, app: &TestApp) -> Client {
+    Client::with_config(
+        proxy.to_owned(),
+        Auth::Open {
+            tenant: app.tenant.clone(),
+            principal: None,
+            groups: vec![],
+            scope: None,
+        },
+        fast_config(3),
+    )
+}
+
+#[tokio::test]
+async fn a_lost_write_response_is_answered_by_the_retry() {
+    let app = TestApp::spawn().await;
+    let direct = client(&app);
+    let etag = direct
+        .put(&p("/l.md"), "v1", None)
+        .await
+        .unwrap()
+        .etag
+        .unwrap();
+
+    let (proxy, lost) = lossy_proxy(app.base_url.clone(), Method::PUT, Loss::Status).await;
+    let fs = through(&proxy, &app);
+    let options = WriteOptions {
+        condition: WriteCondition::IfMatch(etag),
+        idempotency_key: Some(Uuid::new_v4()),
+        ..WriteOptions::default()
+    };
+    let written = fs
+        .put_with(&p("/l.md"), "v2".into(), &options)
+        .await
+        .unwrap();
+    assert_eq!(written.version, Some(2));
+    assert_eq!(lost.load(Ordering::SeqCst), 2);
+
+    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::POST, Loss::Status).await;
+    let fs = through(&proxy, &app);
+    let appended = fs
+        .append(
+            &p("/l.md"),
+            "+".into(),
+            written.etag.as_deref().unwrap(),
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(appended.version, Some(3));
+    assert_eq!(direct.read(&p("/l.md")).await.unwrap().as_ref(), b"v2+");
+
+    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::DELETE, Loss::Status).await;
+    let fs = through(&proxy, &app);
+    let delete = WriteOptions {
+        condition: WriteCondition::IfMatch(appended.etag.unwrap()),
+        idempotency_key: Some(Uuid::new_v4()),
+        ..WriteOptions::default()
+    };
+    fs.delete_with(&p("/l.md"), &delete).await.unwrap();
+}
+
+/// Task 1's retry boundary includes the body: the headers of a committed write arrive, the
+/// body does not, and the retry (same key) gets the first result instead of a conflict.
+#[tokio::test]
+async fn a_keyed_write_whose_response_body_is_cut_is_answered_by_the_retry() {
+    let app = TestApp::spawn().await;
+    let direct = client(&app);
+    let etag = direct
+        .put(&p("/c.md"), "v1", None)
+        .await
+        .unwrap()
+        .etag
+        .unwrap();
+    let (proxy, seen) = lossy_proxy(app.base_url.clone(), Method::PUT, Loss::CutBody).await;
+    let fs = through(&proxy, &app);
+    let options = WriteOptions {
+        condition: WriteCondition::IfMatch(etag),
+        idempotency_key: Some(Uuid::new_v4()),
+        ..WriteOptions::default()
+    };
+    let written = fs
+        .put_with(&p("/c.md"), "v2".into(), &options)
+        .await
+        .unwrap();
+    assert_eq!(written.version, Some(2), "the replayed first result");
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice, applied once");
+    assert_eq!(direct.read(&p("/c.md")).await.unwrap().as_ref(), b"v2");
 }
