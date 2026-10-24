@@ -8,7 +8,10 @@ use bytes::Bytes;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
-use crate::attr::{Attr, Entry, Ino, Kind, OpenMode, Opened, SetAttr};
+use crate::attr::{
+    Attr, ERRORS_FILE_INO, Entry, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO,
+    SetAttr,
+};
 use crate::buffer::{BufferMode, PendingUpload, WriteBuffer, WriteState};
 use crate::config::{IN_MEMORY_UPLOAD_MAX_BYTES, MAX_FILE_BYTES};
 use crate::content::ContentKey;
@@ -19,6 +22,7 @@ use crate::names::{NameCheck, check_new_name, join_errno};
 use super::{Handle, MountCore};
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
+const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
 const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
 const APPEND_WITHOUT_BASE: &str = "append buffer has no base version";
 
@@ -133,7 +137,10 @@ impl MountCore {
                 })?;
             state.base_etag = meta.etag.clone();
             self.inner.inodes.lock().unwrap().mark_on_server(&path);
-            self.record_own_meta(&path, meta).ino
+            let ino = self.record_own_meta(&path, meta).ino;
+            // The file is on the server now, not local: a subtree read must not hide it.
+            self.invalidate_ancestors(&path);
+            ino
         } else {
             state.dirty = true;
             state.on_server = false;
@@ -333,7 +340,16 @@ impl MountCore {
 
     pub async fn write(&self, fh: u64, offset: u64, data: Bytes) -> Result<u32, Errno> {
         check_file_size(offset.saturating_add(data.len() as u64))?;
-        let (ino, state) = self.write_handle_state(fh)?;
+        let (ino, state) = self.write_handle_state(fh).inspect_err(|_| {
+            if let Some(ino) = self.take_released_write(fh) {
+                let path = self
+                    .path_of(ino)
+                    .unwrap_or_else(|_| self.inner.config.root.clone());
+                self.inner
+                    .errors
+                    .record("write", &path, Errno::EBADF, WRITE_AFTER_RELEASE);
+            }
+        })?;
         let mut state = state.lock().await;
         if state.is_lost() {
             return Err(Errno::ESTALE);
@@ -374,6 +390,9 @@ impl MountCore {
         change: SetAttr,
     ) -> Result<Entry, Errno> {
         if let Some(size) = change.size {
+            if matches!(ino, STATUS_DIR_INO | ERRORS_FILE_INO | STATUS_FILE_INO) {
+                return Err(Errno::EROFS);
+            }
             self.check_writable_mount()?;
             check_file_size(size)?;
             let _inode = self.lock_inode(ino).await;

@@ -7,9 +7,9 @@ mod write;
 
 pub use shutdown::ShutdownReport;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
@@ -37,6 +37,8 @@ use crate::workdir::MountDir;
 const CONTENT_DIR_NAME: &str = "content";
 /// Write buffers' folder inside this mount's own work folder (Concurrency model rule 5).
 const BUFFERS_DIR_NAME: &str = "buffers";
+/// Released write handles remembered for `remember_released_write`.
+const RECENTLY_RELEASED_WRITES: usize = 64;
 /// A `stat` whose answer was outdated by this mount's own change while in flight is sent
 /// once more.
 const STAT_ATTEMPTS: usize = 2;
@@ -79,6 +81,10 @@ pub(crate) struct Inner {
     pub subtrees_with_content: Mutex<Vec<(FsPath, u64)>>,
     /// Subtree pages requested without content (a test seam for repeat walks).
     pub pages_without_content: AtomicU64,
+    /// A background refresh of the root's record is in flight (see `getattr`).
+    pub refreshing_root: AtomicBool,
+    /// Write handles released lately, oldest first (see `remember_released_write`).
+    pub released_writes: Mutex<VecDeque<(u64, Ino)>>,
 }
 
 /// Published subtree reads, and this mount's recent changes: a subtree read still in flight
@@ -92,7 +98,15 @@ pub(crate) struct Snapshots {
 }
 
 /// One chunk's fetch, shared by the reads that wait for it.
-pub(crate) type ChunkFetch = tokio::sync::OnceCell<Result<bytes::Bytes, Errno>>;
+pub(crate) type ChunkFetch = tokio::sync::OnceCell<Result<bytes::Bytes, ChunkFailure>>;
+
+/// A chunk fetch that failed, with the detail a foreground read logs (a read-ahead nobody
+/// reads is not an error worth a line).
+#[derive(Debug, Clone)]
+pub(crate) struct ChunkFailure {
+    pub errno: Errno,
+    pub detail: String,
+}
 
 /// Per-file facts the mount remembers between opens.
 #[derive(Default)]
@@ -185,6 +199,8 @@ impl MountCore {
             chunk_fetches: Mutex::new(HashMap::new()),
             subtrees_with_content: Mutex::new(Vec::new()),
             pages_without_content: AtomicU64::new(0),
+            refreshing_root: AtomicBool::new(false),
+            released_writes: Mutex::new(VecDeque::new()),
             config,
         };
         Ok(Self {
@@ -456,6 +472,23 @@ impl MountCore {
         if files.get(&ino).is_some_and(|file| file.write.is_none()) {
             files.remove(&ino);
         }
+    }
+
+    /// A write handle was released. A write through it can still arrive (a memory mapping's
+    /// pages written back after the last close): it is discarded, and logged once.
+    pub(crate) fn remember_released_write(&self, fh: u64, ino: Ino) {
+        let mut released = self.inner.released_writes.lock().unwrap();
+        if released.len() >= RECENTLY_RELEASED_WRITES {
+            released.pop_front();
+        }
+        released.push_back((fh, ino));
+    }
+
+    /// The file of a recently released write handle, forgotten once asked for.
+    pub(crate) fn take_released_write(&self, fh: u64) -> Option<Ino> {
+        let mut released = self.inner.released_writes.lock().unwrap();
+        let position = released.iter().position(|(released, _)| *released == fh)?;
+        released.remove(position).map(|(_, ino)| ino)
     }
 
     /// Test seam: whether this mount still keeps per-file facts for `ino`.

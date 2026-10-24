@@ -113,6 +113,22 @@ async fn a_404_at_open_invalidates_the_record() {
 }
 
 #[tokio::test]
+async fn a_first_open_that_fetches_a_newer_version_drops_the_kernels_size() {
+    let h = Harness::new().await;
+    h.put("/a.txt", "old").await;
+    let ino = h.ino("/a.txt").await; // the kernel now holds the old size
+    h.put("/a.txt", "a much longer new version").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    assert!(
+        h.notifier.invalidated_inodes().contains(&ino),
+        "a reader must not see the new bytes cut to the old size"
+    );
+    let bytes = h.core.read(opened.fh, 0, 4096).await.unwrap();
+    assert_eq!(&bytes[..], b"a much longer new version");
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
 async fn a_remote_change_drops_the_kernel_copy_and_reads_whole_new_content() {
     let h = Harness::new().await;
     h.put("/a.txt", "old").await;

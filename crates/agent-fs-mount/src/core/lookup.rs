@@ -1,4 +1,5 @@
-use std::time::SystemTime;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime};
 
 use agent_fs_proto::path::FsPath;
 
@@ -11,6 +12,8 @@ use crate::names::STATUS_DIR_NAME;
 use super::MountCore;
 
 pub(crate) const ERRORS_FILE_NAME: &str = "errors";
+/// While the last request failed this recently, the root answers from its last record.
+const RECENT_FAILURE_WINDOW: Duration = Duration::from_secs(5);
 pub(crate) const STATUS_FILE_NAME: &str = "status";
 
 impl MountCore {
@@ -48,6 +51,13 @@ impl MountCore {
             return Ok(self.entry(self.orphan_attr(ino)?));
         }
         let path = self.path_of(ino)?;
+        if ino == ROOT_INO && self.root_needs_asking_while_down(&path) {
+            // Every path walk refreshes the root once its attributes expire: while the
+            // server is known to be down, waiting for each refresh to time out would make
+            // the status files slow to reach. One refresh runs in the background instead.
+            self.refresh_root_in_background(&path);
+            return Ok(self.entry(self.last_known_root_attr(&path)));
+        }
         if let Some(entry) = self.local_entry(&path) {
             return Ok(self.entry(self.own_attr(ino, entry.attr)?));
         }
@@ -75,6 +85,30 @@ impl MountCore {
         } else {
             self.orphan_attr(ino)
         }
+    }
+
+    /// The root's record is stale and the last request failed only moments ago.
+    fn root_needs_asking_while_down(&self, root: &FsPath) -> bool {
+        if self.inner.meta.lock().unwrap().fresh(root).is_some() {
+            return false;
+        }
+        let health = self.inner.remote.health();
+        !health.reachable
+            && health
+                .failed_at
+                .is_some_and(|at| at.elapsed() < RECENT_FAILURE_WINDOW)
+    }
+
+    /// At most one in flight: the next walks answer from the last known record meanwhile.
+    fn refresh_root_in_background(&self, root: &FsPath) {
+        if self.inner.refreshing_root.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (core, root) = (self.clone(), root.clone());
+        tokio::spawn(async move {
+            let _ = core.fetch_meta(&root).await;
+            core.inner.refreshing_root.store(false, Ordering::SeqCst);
+        });
     }
 
     fn default_root_attr(&self) -> Attr {

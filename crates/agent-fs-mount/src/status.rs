@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use agent_fs_proto::path::FsPath;
 use base64::Engine;
@@ -8,10 +9,16 @@ use chrono::{DateTime, Utc};
 
 use crate::errno::Errno;
 
+/// A line repeating the previous one's operation, path and error within this window is
+/// dropped (several readers joined to one failed request each report it).
+const REPEAT_WINDOW: Duration = Duration::from_secs(1);
+
 /// The last `capacity` problems, newest last (spec "Status folder").
 pub struct ErrorLog {
     lines: Mutex<VecDeque<String>>,
     capacity: usize,
+    /// The previous line's `op path errno`, and when it was recorded.
+    previous: Mutex<Option<(String, Instant)>>,
 }
 
 impl ErrorLog {
@@ -19,11 +26,15 @@ impl ErrorLog {
         Self {
             lines: Mutex::new(VecDeque::with_capacity(capacity)),
             capacity,
+            previous: Mutex::new(None),
         }
     }
 
-    /// One line: time, operation, path, error, detail. The same line goes to stderr.
+    /// One line: time, operation, path, error, detail. The same line goes to the mount's log.
     pub fn record(&self, op: &str, path: &FsPath, errno: Errno, detail: &str) {
+        if self.repeats_previous(format!("{op} {path} {}", errno.name())) {
+            return;
+        }
         let detail = detail.replace(['\r', '\n'], " ");
         let line = format!(
             "{} {op} {path} {} {detail}",
@@ -39,6 +50,17 @@ impl ErrorLog {
             lines.pop_front();
         }
         lines.push_back(line);
+    }
+
+    fn repeats_previous(&self, what: String) -> bool {
+        let mut previous = self.previous.lock().unwrap();
+        let repeat = previous
+            .as_ref()
+            .is_some_and(|(last, at)| *last == what && at.elapsed() < REPEAT_WINDOW);
+        if !repeat {
+            *previous = Some((what, Instant::now()));
+        }
+        repeat
     }
 
     pub fn render(&self) -> String {
@@ -81,6 +103,18 @@ mod tests {
         assert!(!text.contains(" /a "));
         assert!(text.contains(" /b ESTALE x"));
         assert!(text.contains(" /c ESTALE x"));
+    }
+
+    #[test]
+    fn a_line_repeating_the_previous_one_within_a_second_is_dropped() {
+        let log = ErrorLog::new(4);
+        let path = FsPath::parse("/a").unwrap();
+        log.record("read", &path, Errno::ESTALE, "first");
+        log.record("read", &path, Errno::ESTALE, "second");
+        log.record("read", &path, Errno::EIO, "third");
+        let text = log.render();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("ESTALE first") && text.contains("EIO third"));
     }
 
     #[test]

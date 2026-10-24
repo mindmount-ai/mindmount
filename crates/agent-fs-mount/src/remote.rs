@@ -93,6 +93,8 @@ pub struct Health {
     pub reachable: bool,
     pub last_success: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
+    /// When the last failure happened (monotonic, for "failed just now" checks).
+    pub failed_at: Option<std::time::Instant>,
 }
 
 /// Holds requests of one kind until released — lets tests pause a request mid-operation to
@@ -223,6 +225,7 @@ impl Remote {
             Err(error) => {
                 health.reachable = false;
                 health.last_error = Some(format!("{} {error}", Utc::now().to_rfc3339()));
+                health.failed_at = Some(std::time::Instant::now());
             }
         }
     }

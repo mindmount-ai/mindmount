@@ -228,6 +228,25 @@ async fn an_unlink_during_a_subtree_read_stays_unlisted() {
 }
 
 #[tokio::test]
+async fn an_exclusive_create_inside_a_walk_shows_in_the_next_listing() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    start_walk(&h).await;
+    let folder = h.ino(DEEP_FOLDER).await;
+    let exclusive = OpenMode {
+        write: true,
+        exclusive: true,
+        ..OpenMode::default()
+    };
+    let (_, created) = h.core.create(folder, "tmp1234", exclusive).await.unwrap();
+    assert_eq!(
+        list_names(&h, DEEP_FOLDER).await,
+        [".", "..", "f0.txt", "f1.txt", "tmp1234"]
+    );
+    h.core.release(created.fh).await;
+}
+
+#[tokio::test]
 async fn this_mounts_own_changes_show_up_inside_a_walk() {
     let h = Harness::new().await;
     seed_tree(&h).await;

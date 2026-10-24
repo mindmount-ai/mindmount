@@ -125,6 +125,27 @@ async fn a_chunk_fetch_whose_readers_all_gave_up_is_forgotten() {
 }
 
 #[tokio::test]
+async fn a_failed_read_ahead_nobody_reads_is_not_an_error() {
+    let h = large_harness().await;
+    h.put("/big.bin", pattern(4 * MIB, 10)).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    h.core.read(opened.fh, 0, CHUNK as u32).await.unwrap();
+    h.core.read(opened.fh, CHUNK, CHUNK as u32).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await; // chunks 2..=5 are read ahead
+    h.put("/big.bin", pattern(4 * MIB, 11)).await;
+    // Served from the read-ahead; its own read-ahead (chunk 6) now fails with a 412.
+    h.core
+        .read(opened.fh, 2 * CHUNK, CHUNK as u32)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log = h.core.error_log_text();
+    assert!(log.is_empty(), "no read failed: {log}");
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
 async fn a_remote_save_between_chunks_fails_the_read_instead_of_mixing_versions() {
     let h = large_harness().await;
     h.put("/big.bin", pattern(4 * MIB, 3)).await;

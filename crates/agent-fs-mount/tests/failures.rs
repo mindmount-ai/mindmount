@@ -231,6 +231,25 @@ async fn the_root_and_the_status_file_stay_reachable_while_the_server_is_down() 
 }
 
 #[tokio::test]
+async fn the_root_answers_at_once_while_the_server_is_known_to_be_down() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/a", "x").await;
+    h.core.getattr(ROOT_INO).await.unwrap();
+    proxy.set(Mode::Hang);
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    // The first walk finds out (one request timeout); the next ones must not wait for it.
+    h.core.getattr(ROOT_INO).await.unwrap();
+    let started = Instant::now();
+    let root = h.core.getattr(ROOT_INO).await.unwrap();
+    assert_eq!(root.attr.kind, Kind::Dir);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn the_root_is_a_folder_while_the_server_was_never_reached() {
     let core = common::unreachable_core();
     let root = core.getattr(ROOT_INO).await.unwrap();

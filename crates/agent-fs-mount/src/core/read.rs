@@ -13,7 +13,7 @@ use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 
-use super::{ChunkFetch, Handle, MountCore};
+use super::{ChunkFailure, ChunkFetch, Handle, MountCore};
 
 pub(crate) enum ReadSource {
     /// A small file, whole, from the content cache.
@@ -121,6 +121,7 @@ impl MountCore {
     pub async fn release(&self, fh: u64) {
         let handle = self.inner.handles.lock().unwrap().remove(&fh);
         if let Some(Handle::Write { ino, state, .. }) = handle {
+            self.remember_released_write(fh, ino);
             self.release_write(ino, state).await;
         }
     }
@@ -183,7 +184,9 @@ impl MountCore {
     ) -> Result<Opened, Errno> {
         let if_none_match = cached.as_ref().map(|(_, etag)| etag.as_str());
         let (key, etag, file) = match self.get_whole(path, if_none_match).await? {
-            Fetched::Content { bytes, etag } => self.store_whole(path, recorded, &bytes, etag)?,
+            Fetched::Content { bytes, etag } => {
+                self.store_whole(ino, path, recorded, &bytes, etag)?
+            }
             Fetched::NotModified => {
                 let still_cached = cached.and_then(|(key, etag)| {
                     self.inner.content.get(&key).map(|file| (key, etag, file))
@@ -193,7 +196,7 @@ impl MountCore {
                     // Evicted between the check and the answer: fetch it plainly.
                     None => match self.get_whole(path, None).await? {
                         Fetched::Content { bytes, etag } => {
-                            self.store_whole(path, recorded, &bytes, etag)?
+                            self.store_whole(ino, path, recorded, &bytes, etag)?
                         }
                         Fetched::NotModified => {
                             return Err(self.log_failure(
@@ -234,6 +237,7 @@ impl MountCore {
 
     fn store_whole(
         &self,
+        ino: Ino,
         path: &FsPath,
         recorded: Option<ContentKey>,
         bytes: &[u8],
@@ -244,8 +248,10 @@ impl MountCore {
         })?;
         let key = ContentKey::whole(node, version);
         if Some(key) != recorded {
-            // The record describes another version: re-stat on next getattr.
+            // The record, and the size the kernel got from it, describe another version:
+            // re-stat on the next getattr, so the new bytes are never cut to the old size.
             self.inner.meta.lock().unwrap().invalidate(path);
+            self.inner.notifier.inval_inode(ino);
         }
         let file = self
             .inner
@@ -365,7 +371,8 @@ impl MountCore {
             let chunk_start = index * chunk_bytes;
             let from = offset.max(chunk_start) - chunk_start;
             let to = end.min(chunk_start + chunk_bytes) - chunk_start;
-            pieces.push(self.chunk_piece(ino, file, index, from, to).await?);
+            let piece = self.chunk_piece(ino, file, index, from, to).await;
+            pieces.push(piece.map_err(|failure| self.log_read_failure(ino, failure))?);
         }
         let out = match <[Bytes; 1]>::try_from(pieces) {
             // The usual kernel read lies inside one chunk: no copy.
@@ -380,6 +387,15 @@ impl MountCore {
         Ok(out)
     }
 
+    /// Only reads the program made are logged; joined readers of one failed fetch repeat
+    /// the same line, which the error log drops.
+    fn log_read_failure(&self, ino: Ino, failure: ChunkFailure) -> Errno {
+        let path = self
+            .path_of(ino)
+            .unwrap_or_else(|_| self.inner.config.root.clone());
+        self.log_failure("read", &path, failure.errno, &failure.detail)
+    }
+
     /// Bytes `from..to` of one chunk: only those bytes from a cached chunk, else a slice of
     /// the fetched chunk (no copy).
     async fn chunk_piece(
@@ -389,10 +405,10 @@ impl MountCore {
         index: u64,
         from: u64,
         to: u64,
-    ) -> Result<Bytes, Errno> {
+    ) -> Result<Bytes, ChunkFailure> {
         let key = ContentKey::chunk(file.node_id, file.version, index);
         if let Some(cached) = self.inner.content.get(&key) {
-            return read_at(&cached, from, (to - from) as u32);
+            return read_at(&cached, from, (to - from) as u32).map_err(unreadable_cached_chunk);
         }
         let chunk = self.fetch_chunk(ino, file, index).await?;
         let len = chunk.len();
@@ -426,13 +442,14 @@ impl MountCore {
 
     /// One chunk of the pinned version: from the cache, else a ranged `GET` with `If-Match`.
     /// Concurrent reads of the same chunk (the kernel's pieces in flight, a read-ahead) join
-    /// one request: the first caller sends it, the rest wait for its result.
+    /// one request: the first caller sends it, the rest wait for its result. A foreground
+    /// read joined to a read-ahead that fails fails too.
     pub(crate) async fn fetch_chunk(
         &self,
         ino: Ino,
         file: &RangedFile,
         index: u64,
-    ) -> Result<Bytes, Errno> {
+    ) -> Result<Bytes, ChunkFailure> {
         let key = ContentKey::chunk(file.node_id, file.version, index);
         let fetch = self
             .inner
@@ -477,23 +494,26 @@ impl MountCore {
         });
     }
 
-    fn cached_chunk(&self, key: &ContentKey) -> Option<Result<Bytes, Errno>> {
+    fn cached_chunk(&self, key: &ContentKey) -> Option<Result<Bytes, ChunkFailure>> {
         let chunk_bytes = self.inner.config.range_chunk_bytes;
         let cached = self.inner.content.get(key)?;
-        Some(read_at(&cached, 0, chunk_bytes as u32))
+        Some(read_at(&cached, 0, chunk_bytes as u32).map_err(unreadable_cached_chunk))
     }
 
     /// A ranged `GET` with `If-Match`. A `412` means another writer saved a new version since
-    /// open: `ESTALE`, logged.
+    /// open: `ESTALE`. Not logged here: only the foreground read that fails logs it.
     async fn download_chunk(
         &self,
         ino: Ino,
         file: &RangedFile,
         index: u64,
         fetch: &Arc<ChunkFetch>,
-    ) -> Result<Bytes, Errno> {
+    ) -> Result<Bytes, ChunkFailure> {
         let chunk_bytes = self.inner.config.range_chunk_bytes;
-        let path = self.path_of(ino)?;
+        let path = self.path_of(ino).map_err(|errno| ChunkFailure {
+            errno,
+            detail: "the file is gone".to_owned(),
+        })?;
         let start = index * chunk_bytes;
         let end = (start + chunk_bytes).min(file.size);
         match self
@@ -509,12 +529,13 @@ impl MountCore {
             }
             Err(error) => {
                 let errno = errno_for(&error, Op::Read);
-                if errno == Errno::ESTALE {
+                let detail = if errno == Errno::ESTALE {
                     self.inner.meta.lock().unwrap().invalidate(&path);
-                    let detail = format!("changed since open (opened at {})", file.etag);
-                    return Err(self.log_failure("read", &path, errno, &detail));
-                }
-                Err(self.log_failure("read", &path, errno, &error.to_string()))
+                    format!("changed since open (opened at {})", file.etag)
+                } else {
+                    error.to_string()
+                };
+                Err(ChunkFailure { errno, detail })
             }
         }
     }
@@ -546,6 +567,13 @@ impl Drop for ForgetChunkFetch<'_> {
         if Arc::ptr_eq(current, self.fetch) && (done || abandoned) {
             fetches.remove(&self.key);
         }
+    }
+}
+
+fn unreadable_cached_chunk(errno: Errno) -> ChunkFailure {
+    ChunkFailure {
+        errno,
+        detail: "the cached chunk could not be read".to_owned(),
     }
 }
 
