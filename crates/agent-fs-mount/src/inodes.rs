@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use agent_fs_proto::path::FsPath;
 
-use crate::attr::{FIRST_DYNAMIC_INO, Ino, Kind, ROOT_INO};
+use crate::attr::{Attr, FIRST_DYNAMIC_INO, Ino, Kind, ROOT_INO};
 
 /// Where an inode's truth lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,9 @@ pub struct Inode {
     pub origin: Origin,
     /// Unlinked or replaced while open: handles keep working, nothing is uploaded.
     pub orphaned: bool,
+    /// The attributes last reported for this inode: an orphan answers `getattr` with them,
+    /// since its path names another file or nothing.
+    pub last_attr: Option<Attr>,
 }
 
 /// Inode numbers ↔ server paths. Inodes live for the mount's lifetime (`forget` is
@@ -49,6 +52,7 @@ impl InodeTable {
                 kind: Kind::Dir,
                 origin: Origin::Server,
                 orphaned: false,
+                last_attr: None,
             },
         );
         table
@@ -73,6 +77,7 @@ impl InodeTable {
                 kind,
                 origin: Origin::Server,
                 orphaned: false,
+                last_attr: None,
             },
         );
         ino
@@ -94,6 +99,12 @@ impl InodeTable {
 
     pub fn find(&self, path: &FsPath) -> Option<Ino> {
         self.by_path.get(path).copied()
+    }
+
+    pub fn remember_attr(&mut self, attr: Attr) {
+        if let Some(inode) = self.by_ino.get_mut(&attr.ino) {
+            inode.last_attr = Some(attr);
+        }
     }
 
     /// The path now exists on the server, and so do its local ancestor folders (implicitly).

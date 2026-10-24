@@ -5,7 +5,7 @@ use std::time::Duration;
 use agent_fs_mount::attr::ROOT_INO;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
-use agent_fs_mount::{Lookup, OpenMode};
+use agent_fs_mount::{Lookup, OpenMode, SetAttr};
 use bytes::Bytes;
 use common::{Harness, p};
 
@@ -658,4 +658,59 @@ async fn a_folder_moved_into_a_new_folder_is_listed_there() {
         .unwrap();
     assert_eq!(listed_names(&h, out).await, [".", "..", "src"]);
     assert_eq!(h.core.rmdir(ROOT_INO, "out").await, Err(Errno::ENOTEMPTY));
+}
+
+// Spec "Buffers belong to the inode": an unlinked or replaced file's open handles keep
+// working, `fstat` and `ftruncate` included.
+
+#[tokio::test]
+async fn getattr_of_an_unlinked_open_file_answers_from_its_buffer() {
+    let h = Harness::new().await;
+    h.put("/f.txt", "abc").await;
+    let ino = h.ino("/f.txt").await;
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 3, Bytes::from_static(b"defg"))
+        .await
+        .unwrap();
+    h.core.unlink(ROOT_INO, "f.txt").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let before = h.counts();
+    let attr = h.core.getattr(ino).await.unwrap().attr;
+    assert_eq!((attr.ino, attr.size), (ino, 7));
+    assert_eq!(h.counts().since(&before).total(), 0, "never asks by path");
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn getattr_of_a_replaced_open_file_keeps_its_own_inode() {
+    let h = Harness::new().await;
+    h.put("/target.txt", "old").await;
+    let old = h.ino("/target.txt").await;
+    let reader = h.core.open(old, OpenMode::read_only()).await.unwrap();
+    editor_save(&h, "/target.txt", b"replacement")
+        .await
+        .unwrap();
+    let attr = h.core.getattr(old).await.unwrap().attr;
+    assert_eq!((attr.ino, attr.size), (old, 3));
+    assert_ne!(h.ino("/target.txt").await, old);
+    h.core.release(reader.fh).await;
+}
+
+#[tokio::test]
+async fn truncating_an_unlinked_open_file_cuts_its_buffer() {
+    let h = Harness::new().await;
+    h.put("/f.txt", "abcdef").await;
+    let ino = h.ino("/f.txt").await;
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    h.core.unlink(ROOT_INO, "f.txt").await.unwrap();
+    let attr = h
+        .core
+        .setattr(ino, Some(opened.fh), SetAttr { size: Some(2) })
+        .await
+        .unwrap()
+        .attr;
+    assert_eq!((attr.ino, attr.size), (ino, 2));
+    h.core.release(opened.fh).await;
+    assert!(h.api().stat(&p("/f.txt")).await.is_err());
 }

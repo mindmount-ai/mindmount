@@ -42,12 +42,17 @@ impl MountCore {
         if matches!(ino, STATUS_DIR_INO | ERRORS_FILE_INO | STATUS_FILE_INO) {
             return Ok(self.virtual_entry(ino));
         }
+        // Spec "Buffers belong to the inode": an unlinked or replaced file still answers for
+        // its open handles, never by its old path.
+        if self.is_orphaned(ino) {
+            return Ok(self.entry(self.orphan_attr(ino)?));
+        }
         let path = self.path_of(ino)?;
         if let Some(entry) = self.local_entry(&path) {
-            return Ok(entry);
+            return Ok(self.entry(self.own_attr(ino, entry.attr)?));
         }
         match self.fetch_meta(&path).await {
-            Ok(Some(meta)) => Ok(self.entry(self.attr_of(&path, &meta))),
+            Ok(Some(meta)) => Ok(self.entry(self.own_attr(ino, self.attr_of(&path, &meta))?)),
             // The mount root may not exist yet: it appears once a file is written below it.
             Ok(None) if ino == ROOT_INO => Ok(self.entry(self.default_root_attr())),
             Ok(None) => Err(Errno::ENOENT),
@@ -58,6 +63,17 @@ impl MountCore {
                 Ok(self.entry(self.last_known_root_attr(&path)))
             }
             Err(errno) => Err(errno),
+        }
+    }
+
+    /// `attr` describes whatever the path names now: if `ino` lost that path meanwhile (an
+    /// unlink or rename raced this `getattr`), it answers as the orphan it became. The
+    /// kernel copies the answer's inode number, so it must always be `ino`.
+    fn own_attr(&self, ino: Ino, attr: Attr) -> Result<Attr, Errno> {
+        if attr.ino == ino {
+            Ok(attr)
+        } else {
+            self.orphan_attr(ino)
         }
     }
 

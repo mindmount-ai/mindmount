@@ -290,7 +290,35 @@ impl MountCore {
         if let Some(size) = self.size_override(ino) {
             attr.size = size;
         }
+        self.inner.inodes.lock().unwrap().remember_attr(attr);
         attr
+    }
+
+    /// An unlinked or replaced inode's attributes, from the inode itself (its path names
+    /// another file or nothing): the last ones reported, with the size of its buffer.
+    pub(crate) fn orphan_attr(&self, ino: Ino) -> Result<Attr, Errno> {
+        let (kind, last) = {
+            let inodes = self.inner.inodes.lock().unwrap();
+            let inode = inodes.get(ino).ok_or(Errno::ENOENT)?;
+            (inode.kind, inode.last_attr)
+        };
+        let mut attr =
+            last.unwrap_or_else(|| Attr::new(ino, kind, 0, SystemTime::now(), true, self.owner()));
+        attr.ino = ino;
+        if let Some(size) = self.size_override(ino) {
+            attr.size = size;
+        }
+        Ok(attr)
+    }
+
+    /// Whether `ino` was unlinked or replaced (its handles keep working).
+    pub(crate) fn is_orphaned(&self, ino: Ino) -> bool {
+        self.inner
+            .inodes
+            .lock()
+            .unwrap()
+            .get(ino)
+            .is_some_and(|inode| inode.orphaned)
     }
 
     /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.

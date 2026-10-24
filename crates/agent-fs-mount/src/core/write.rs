@@ -379,6 +379,9 @@ impl MountCore {
             let _inode = self.lock_inode(ino).await;
             match self.write_state(ino) {
                 Some(state) => self.truncate_buffer(&mut *state.lock().await, size).await?,
+                // An orphan's path names another file or nothing; only a handle whose save
+                // was rejected (its buffer discarded) gets here.
+                None if self.is_orphaned(ino) => return Err(Errno::ESTALE),
                 None => self.truncate_closed_file(ino, size).await?,
             }
         }
