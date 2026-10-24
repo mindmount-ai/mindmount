@@ -1,9 +1,15 @@
 mod common;
 
-use agent_fs_client::{Auth, Client, ClientError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_fs_client::{Auth, Client, ClientConfig, ClientError, RetryPolicy};
 use agent_fs_proto::api::{EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest};
 use agent_fs_proto::error::ErrorCode;
-use common::{TestApp, p};
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode};
+use common::{ADMIN_SCOPES, TestApp, p};
 
 fn client(app: &TestApp) -> Client {
     Client::new(
@@ -141,4 +147,261 @@ async fn api_errors_carry_the_server_error_body() {
         }
         other => panic!("unexpected error {other:?}"),
     }
+}
+
+type Responder = Arc<dyn Fn(usize, &HeaderMap) -> (StatusCode, String) + Send + Sync>;
+
+/// A local server that records each request's `authorization` header and answers the
+/// n-th request (0-based) with `respond(n, headers)`. Returns its URL and the recorded headers.
+async fn stub(
+    respond: impl Fn(usize, &HeaderMap) -> (StatusCode, String) + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let respond: Responder = Arc::new(respond);
+    let recorded = seen.clone();
+    let app = Router::new().fallback(move |headers: HeaderMap| {
+        let respond = respond.clone();
+        let recorded = recorded.clone();
+        async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let index = {
+                let mut seen = recorded.lock().unwrap();
+                seen.push(auth);
+                seen.len() - 1
+            };
+            respond(index, &headers)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, seen)
+}
+
+fn open_auth() -> Auth {
+    Auth::Open {
+        tenant: "t".into(),
+        principal: None,
+        groups: vec![],
+        scope: None,
+    }
+}
+
+fn fast_config(attempts: u32) -> ClientConfig {
+    ClientConfig {
+        retry: RetryPolicy {
+            attempts,
+            delays: vec![Duration::from_millis(1)],
+        },
+        ..ClientConfig::default()
+    }
+}
+
+fn unavailable() -> (StatusCode, String) {
+    (StatusCode::SERVICE_UNAVAILABLE, String::new())
+}
+
+#[tokio::test]
+async fn reads_retry_transient_failures() {
+    let (url, seen) = stub(|n, _| {
+        if n < 2 {
+            unavailable()
+        } else {
+            (StatusCode::OK, "ok".into())
+        }
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"ok");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn reads_give_up_after_the_attempt_limit() {
+    let (url, seen) = stub(|_, _| unavailable()).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let error = fs.read(&p("/a")).await.unwrap_err();
+    assert_eq!(error.status(), Some(503));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn client_errors_are_not_retried() {
+    let (url, seen) = stub(|_, _| (StatusCode::NOT_FOUND, String::new())).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    assert_eq!(fs.read(&p("/a")).await.unwrap_err().status(), Some(404));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unconditional_writes_are_not_retried() {
+    let (url, seen) = stub(|_, _| unavailable()).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    assert_eq!(
+        fs.put(&p("/a"), "x", None).await.unwrap_err().status(),
+        Some(503)
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_slow_metadata_call_times_out() {
+    let app = Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        "late"
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(100),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config);
+    let started = std::time::Instant::now();
+    let error = fs.stat(&p("/a")).await.unwrap_err();
+    assert!(matches!(error, ClientError::Timeout), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+fn token_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("agent-fs-token-{}", uuid::Uuid::new_v4()))
+}
+
+/// Writes `content` and sets the modification time explicitly, so a change is visible
+/// whatever the clock granularity.
+fn write_with_mtime(file: &std::path::Path, content: &str, seconds_after_epoch: u64) {
+    std::fs::write(file, content).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds_after_epoch))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_changed_token_file_is_read_again() {
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    let file = token_path();
+    let valid = issuer.token(&app.tenant, "agent", ADMIN_SCOPES, None);
+    std::fs::write(&file, &valid).unwrap();
+    let fs = Client::new(app.base_url.clone(), Auth::TokenFile(file.clone()));
+    fs.stat(&p("/")).await.unwrap();
+
+    write_with_mtime(&file, "not-a-token", 1);
+    assert_eq!(fs.stat(&p("/")).await.unwrap_err().status(), Some(401));
+
+    write_with_mtime(&file, &format!("{valid}\n"), 2);
+    fs.stat(&p("/")).await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
+async fn a_401_reads_the_token_file_again_and_retries_once() {
+    let (url, seen) =
+        stub(
+            |_, headers| match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                Some("Bearer new") => (StatusCode::OK, "ok".into()),
+                _ => (StatusCode::UNAUTHORIZED, String::new()),
+            },
+        )
+        .await;
+    let file = token_path();
+    std::fs::write(&file, "old").unwrap();
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    let fs = Client::with_config(url, Auth::TokenFile(file.clone()), fast_config(1));
+
+    assert_eq!(fs.read(&p("/a")).await.unwrap_err().status(), Some(401));
+    assert_eq!(*seen.lock().unwrap(), ["Bearer old", "Bearer old"]);
+
+    // Same modification time: only the 401 can make the client read the file again.
+    std::fs::write(&file, "new").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"ok");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["Bearer old", "Bearer old", "Bearer old", "Bearer new"]
+    );
+    std::fs::remove_file(&file).unwrap();
+}
+
+/// How a broken connection fails after sending the response headers.
+#[derive(Debug, Clone, Copy)]
+enum Break {
+    /// Close the connection: the body never arrives.
+    Cut,
+    /// Send nothing more: the body stalls.
+    Stall,
+}
+
+/// A raw HTTP server. Each connection gets the headers of a `200` with a 5-byte body; the
+/// first `broken` connections then break as `how` says, later ones send `hello`. Returns
+/// the URL and the number of connections served.
+async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = served.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let index = counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut request = vec![0u8; 64 * 1024];
+                let _ = socket.read(&mut request).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+                            content-length: 5\r\nconnection: close\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                if index < broken {
+                    if let Break::Stall = how {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    return;
+                }
+                let _ = socket.write_all(b"hello").await;
+            });
+        }
+    });
+    (url, served)
+}
+
+#[tokio::test]
+async fn a_body_cut_off_after_the_headers_is_retried() {
+    let (url, served) = breaks_after_headers(2, Break::Cut).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_body_that_stalls_after_the_headers_is_retried() {
+    let (url, served) = breaks_after_headers(1, Break::Stall).await;
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(2)
+    };
+    let fs = Client::with_config(url, open_auth(), config);
+    assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_unconditional_write_is_not_retried_after_a_cut_body() {
+    let (url, served) = breaks_after_headers(1, Break::Cut).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    assert!(fs.put(&p("/a"), "x", None).await.is_err());
+    assert_eq!(served.load(Ordering::SeqCst), 1);
 }

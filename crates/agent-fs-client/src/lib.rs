@@ -1,6 +1,11 @@
 //! HTTP client for agent-fs. Paths are percent-encoded once, per segment, from the
 //! unencoded `FsPath`; errors are the server's JSON `ApiError` body.
 
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
 use agent_fs_proto::api::{
     ChangesResponse, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepRequest, MoveRequest,
     MoveResponse, WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
@@ -9,7 +14,8 @@ use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use bytes::Bytes;
-use reqwest::{Method, RequestBuilder, Response};
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 
 /// Re-exported so callers can build streaming request bodies without their own reqwest dependency.
@@ -20,9 +26,76 @@ const PRINCIPAL_HEADER: &str = "x-agent-fs-principal";
 const GROUPS_HEADER: &str = "x-agent-fs-groups";
 const SCOPE_HEADER: &str = "x-agent-fs-scope";
 
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// An upload of known length may take `request_timeout` plus its length at this rate.
+const DEFAULT_MIN_UPLOAD_BYTES_PER_SEC: u64 = 1024 * 1024;
+const DEFAULT_RETRY_ATTEMPTS: u32 = 3;
+const DEFAULT_RETRY_DELAYS_MS: [u64; 3] = [100, 400, 1_600];
+
+/// How often, and after which pauses, a retryable request is sent again.
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    /// Total attempts, the first one included.
+    pub attempts: u32,
+    /// The pause before each retry; the last one repeats.
+    pub delays: Vec<Duration>,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: DEFAULT_RETRY_ATTEMPTS,
+            delays: DEFAULT_RETRY_DELAYS_MS
+                .iter()
+                .map(|ms| Duration::from_millis(*ms))
+                .collect(),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// The pause before retry number `retry` (1 for the first retry).
+    fn delay_before(&self, retry: u32) -> Duration {
+        let index = usize::try_from(retry.saturating_sub(1)).unwrap_or(usize::MAX);
+        self.delays
+            .get(index)
+            .or(self.delays.last())
+            .copied()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ClientConfig {
+    /// Total deadline of a metadata call (stat, list, delete, move).
+    pub request_timeout: Duration,
+    pub connect_timeout: Duration,
+    /// A response that delivers no bytes for this long fails.
+    pub stall_timeout: Duration,
+    /// Sets an upload's deadline: `request_timeout` plus its length at this rate.
+    pub min_upload_bytes_per_sec: u64,
+    pub retry: RetryPolicy,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
+            min_upload_bytes_per_sec: DEFAULT_MIN_UPLOAD_BYTES_PER_SEC,
+            retry: RetryPolicy::default(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Auth {
     Bearer(String),
+    /// A JWT read from this file: again when the file changes, and after a `401`.
+    TokenFile(PathBuf),
     /// Open mode (`AGENT_FS_AUTH_MODE=none`). Without a principal the server treats the caller as root.
     Open {
         tenant: String,
@@ -36,6 +109,7 @@ impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
+            Self::TokenFile(path) => f.debug_tuple("TokenFile").field(path).finish(),
             Self::Open {
                 tenant,
                 principal,
@@ -59,11 +133,29 @@ pub enum ClientError {
         status: u16,
         error: Option<ApiError>,
     },
+    #[error("request timed out")]
+    Timeout,
     #[error(transparent)]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
     /// A line of a streamed (NDJSON) response that is not the expected JSON.
     #[error("malformed NDJSON line: {0}")]
     Decode(#[source] serde_json::Error),
+    #[error("cannot read the token file: {0}")]
+    TokenFile(#[source] std::io::Error),
+    #[error("the token file does not hold a valid header value")]
+    InvalidToken,
+    #[error("the response has no {0} header")]
+    MissingHeader(&'static str),
+}
+
+impl From<reqwest::Error> for ClientError {
+    fn from(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Http(error)
+        }
+    }
 }
 
 impl ClientError {
@@ -75,23 +167,152 @@ impl ClientError {
             _ => None,
         }
     }
+
+    /// The HTTP status of a server error response.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Api { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ClientError>;
+
+/// Whether a request should be sent again after a transient failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    Yes,
+    No,
+}
+
+/// The token last read from an `Auth::TokenFile`, and the file time it was read at.
+#[derive(Default)]
+struct CachedToken {
+    token: String,
+    modified: Option<SystemTime>,
+}
+
+struct TokenFile {
+    path: PathBuf,
+    cached: Mutex<CachedToken>,
+}
+
+impl std::fmt::Debug for TokenFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenFile")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl TokenFile {
+    /// The current token: read again when the file changed, or always when `force`. The file
+    /// is a few hundred bytes, so the blocking read stays short.
+    fn current(&self, force: bool) -> Result<String> {
+        let modified = std::fs::metadata(&self.path)
+            .and_then(|metadata| metadata.modified())
+            .map_err(ClientError::TokenFile)?;
+        let mut cached = self.cached.lock().expect("token cache lock");
+        if force || cached.modified != Some(modified) {
+            let token = std::fs::read_to_string(&self.path).map_err(ClientError::TokenFile)?;
+            *cached = CachedToken {
+                token: token.trim().to_owned(),
+                modified: Some(modified),
+            };
+        }
+        Ok(cached.token.clone())
+    }
+}
+
+/// A whole response, read inside the attempt that produced it.
+struct Buffered {
+    status: StatusCode,
+    #[expect(
+        dead_code,
+        reason = "read by the ranged and conditional reads of later tasks"
+    )]
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Buffered {
+    fn checked(self) -> Result<Self> {
+        if self.status.is_success() {
+            return Ok(self);
+        }
+        Err(ClientError::Api {
+            status: self.status.as_u16(),
+            error: serde_json::from_slice(&self.body).ok(),
+        })
+    }
+}
+
+/// What one attempt produced, as far as retrying is concerned.
+trait Answer {
+    fn status(&self) -> StatusCode;
+}
+
+impl Answer for Response {
+    fn status(&self) -> StatusCode {
+        Response::status(self)
+    }
+}
+
+impl Answer for Buffered {
+    fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+fn is_transient<T: Answer>(outcome: &std::result::Result<T, reqwest::Error>) -> bool {
+    match outcome {
+        Ok(answer) => answer.status().is_server_error(),
+        // Refused or reset, timed out (including a body that stalled past `read_timeout`), or
+        // a body cut off after the headers.
+        Err(error) => {
+            error.is_connect()
+                || error.is_timeout()
+                || error.is_request()
+                || error.is_body()
+                || error.is_decode()
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
     base_url: String,
     auth: Auth,
+    token_file: Option<Arc<TokenFile>>,
+    config: ClientConfig,
 }
 
 impl Client {
     pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
+        Self::with_config(base_url, auth, ClientConfig::default())
+    }
+
+    pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .read_timeout(config.stall_timeout)
+            .build()
+            .expect("the HTTP client builds with default TLS settings");
+        let token_file = match &auth {
+            Auth::TokenFile(path) => Some(Arc::new(TokenFile {
+                path: path.clone(),
+                cached: Mutex::new(CachedToken::default()),
+            })),
+            _ => None,
+        };
         Self {
-            http: reqwest::Client::new(),
+            http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             auth,
+            token_file,
+            config,
         }
     }
 
@@ -101,6 +322,8 @@ impl Client {
             .request(method, format!("{}{}", self.base_url, path_and_query));
         match &self.auth {
             Auth::Bearer(token) => builder.bearer_auth(token),
+            // `send` sets the header, so that every attempt carries the current token.
+            Auth::TokenFile(_) => builder,
             Auth::Open {
                 tenant,
                 principal,
@@ -122,8 +345,106 @@ impl Client {
         }
     }
 
-    fn file_url(path: &FsPath) -> String {
-        format!("/v1/files/{}", path.to_url_tail())
+    /// A request for a metadata call, bounded by `request_timeout`.
+    fn metadata_request(&self, method: Method, path_and_query: &str) -> RequestBuilder {
+        self.request(method, path_and_query)
+            .timeout(self.config.request_timeout)
+    }
+
+    /// The deadline for an upload of `length` bytes; none when the length is unknown.
+    fn upload_timeout(&self, length: Option<u64>) -> Option<Duration> {
+        let rate = self.config.min_upload_bytes_per_sec.max(1);
+        length.map(|length| self.config.request_timeout + Duration::from_secs(length / rate))
+    }
+
+    /// Sends `builder` and reads the whole response inside each attempt: a connection that
+    /// drops or stalls after the headers is retried like one that failed before them. A
+    /// retried write is the same request, with the same `Idempotency-Key`.
+    async fn send_buffered(&self, builder: RequestBuilder, retry: Retry) -> Result<Buffered> {
+        self.attempts(builder, retry, |response: Response| async move {
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = response.bytes().await?;
+            Ok(Buffered {
+                status,
+                headers,
+                body,
+            })
+        })
+        .await
+    }
+
+    /// Returns once the headers arrive; the body stream is the caller's and is not retried.
+    /// Only for `read_response`.
+    async fn send(&self, builder: RequestBuilder, retry: Retry) -> Result<Response> {
+        self.attempts(
+            builder,
+            retry,
+            |response: Response| async move { Ok(response) },
+        )
+        .await
+    }
+
+    /// The attempt loop: `finish` turns a response into the caller's answer within the
+    /// attempt, so its failures are retried too. Retries transient failures when `retry`
+    /// allows and the body can be sent again, and reads the token file again once after a
+    /// `401`.
+    async fn attempts<T, F, Fut>(
+        &self,
+        builder: RequestBuilder,
+        retry: Retry,
+        finish: F,
+    ) -> Result<T>
+    where
+        T: Answer,
+        F: Fn(Response) -> Fut,
+        Fut: Future<Output = std::result::Result<T, reqwest::Error>>,
+    {
+        let mut pending = Some(builder.build()?);
+        let replayable = pending
+            .as_ref()
+            .is_some_and(|request| request.try_clone().is_some());
+        let attempts = match (retry, replayable) {
+            (Retry::Yes, true) => self.config.retry.attempts.max(1),
+            _ => 1,
+        };
+        let mut attempt = 1;
+        let mut reloaded_token = false;
+        let mut force_reload = false;
+        loop {
+            let mut request = match (replayable, pending.as_ref()) {
+                (true, Some(original)) => original.try_clone().expect("checked as replayable"),
+                // A body that cannot be cloned is sent exactly once.
+                _ => pending.take().expect("a one-shot request is sent once"),
+            };
+            if let Some(file) = &self.token_file {
+                let token = file.current(force_reload)?;
+                let value = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| ClientError::InvalidToken)?;
+                request.headers_mut().insert(AUTHORIZATION, value);
+            }
+            force_reload = false;
+            let outcome = match self.http.execute(request).await {
+                Ok(response)
+                    if response.status() == StatusCode::UNAUTHORIZED
+                        && self.token_file.is_some()
+                        && replayable
+                        && !reloaded_token =>
+                {
+                    reloaded_token = true;
+                    force_reload = true;
+                    continue;
+                }
+                Ok(response) => finish(response).await,
+                Err(error) => Err(error),
+            };
+            if attempt < attempts && is_transient(&outcome) {
+                tokio::time::sleep(self.config.retry.delay_before(attempt)).await;
+                attempt += 1;
+                continue;
+            }
+            return outcome.map_err(ClientError::from);
+        }
     }
 
     async fn checked(response: Response) -> Result<Response> {
@@ -137,13 +458,22 @@ impl Client {
         })
     }
 
-    async fn json<T: DeserializeOwned>(builder: RequestBuilder) -> Result<T> {
-        Ok(Self::checked(builder.send().await?).await?.json().await?)
+    async fn json<T: DeserializeOwned>(&self, builder: RequestBuilder, retry: Retry) -> Result<T> {
+        let answer = self.send_buffered(builder, retry).await?.checked()?;
+        serde_json::from_slice(&answer.body).map_err(ClientError::Decode)
     }
 
-    async fn ndjson<T: DeserializeOwned>(builder: RequestBuilder) -> Result<Vec<T>> {
-        let text = Self::checked(builder.send().await?).await?.text().await?;
-        parse_ndjson(&text)
+    async fn ndjson<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+        retry: Retry,
+    ) -> Result<Vec<T>> {
+        let answer = self.send_buffered(builder, retry).await?.checked()?;
+        parse_ndjson(&String::from_utf8_lossy(&answer.body))
+    }
+
+    fn file_url(path: &FsPath) -> String {
+        format!("/v1/files/{}", path.to_url_tail())
     }
 
     /// Uploads `body`; pass `Body::wrap_stream` to upload without buffering the file.
@@ -153,34 +483,32 @@ impl Client {
         body: impl Into<reqwest::Body>,
         content_type: Option<&str>,
     ) -> Result<EntryMeta> {
+        let body: reqwest::Body = body.into();
+        let length = body.as_bytes().map(|bytes| bytes.len() as u64);
         let mut builder = self.request(Method::PUT, &Self::file_url(path)).body(body);
         if let Some(content_type) = content_type {
             builder = builder.header(reqwest::header::CONTENT_TYPE, content_type);
         }
-        Self::json(builder).await
-    }
-
-    /// Reads the whole file into memory; use `read_response` for large files.
-    pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
-        Ok(self.read_response(path).await?.bytes().await?)
+        if let Some(timeout) = self.upload_timeout(length) {
+            builder = builder.timeout(timeout);
+        }
+        self.json(builder, Retry::No).await
     }
 
     /// The checked response, for streaming a file with `bytes_stream()`.
     pub async fn read_response(&self, path: &FsPath) -> Result<Response> {
         Self::checked(
-            self.request(Method::GET, &Self::file_url(path))
-                .send()
+            self.send(self.request(Method::GET, &Self::file_url(path)), Retry::Yes)
                 .await?,
         )
         .await
     }
 
     pub async fn stat(&self, path: &FsPath) -> Result<EntryMeta> {
-        Self::json(
-            self.request(Method::GET, "/v1/stat")
-                .query(&[("path", path.as_str())]),
-        )
-        .await
+        let builder = self
+            .metadata_request(Method::GET, "/v1/stat")
+            .query(&[("path", path.as_str())]);
+        self.json(builder, Retry::Yes).await
     }
 
     pub async fn list(
@@ -196,7 +524,63 @@ impl Client {
         if let Some(limit) = limit {
             query.push(("limit", limit.to_string()));
         }
-        Self::json(self.request(Method::GET, "/v1/list").query(&query)).await
+        let builder = self.metadata_request(Method::GET, "/v1/list").query(&query);
+        self.json(builder, Retry::Yes).await
+    }
+
+    pub async fn delete(&self, path: &FsPath) -> Result<()> {
+        let builder = self.metadata_request(Method::DELETE, &Self::file_url(path));
+        self.send_buffered(builder, Retry::No).await?.checked()?;
+        Ok(())
+    }
+
+    /// The whole file. Read inside the retry boundary: a body cut off mid-way is retried.
+    pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
+        let builder = self.request(Method::GET, &Self::file_url(path));
+        Ok(self
+            .send_buffered(builder, Retry::Yes)
+            .await?
+            .checked()?
+            .body)
+    }
+
+    pub async fn move_path(
+        &self,
+        from: &FsPath,
+        to: &FsPath,
+        overwrite: bool,
+    ) -> Result<MoveResponse> {
+        let body = MoveRequest {
+            from: from.clone(),
+            to: to.clone(),
+            overwrite,
+        };
+        let builder = self.metadata_request(Method::POST, "/v1/move").json(&body);
+        self.json(builder, Retry::No).await
+    }
+
+    pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
+        self.json(
+            self.request(Method::POST, "/v1/edit").json(request),
+            Retry::No,
+        )
+        .await
+    }
+
+    pub async fn glob(&self, request: &GlobRequest) -> Result<GlobResponse> {
+        self.json(
+            self.request(Method::POST, "/v1/glob").json(request),
+            Retry::Yes,
+        )
+        .await
+    }
+
+    pub async fn grep(&self, request: &GrepRequest) -> Result<Vec<GrepLine>> {
+        self.ndjson(
+            self.request(Method::POST, "/v1/grep").json(request),
+            Retry::Yes,
+        )
+        .await
     }
 
     /// Every entry of a folder, following `next_cursor` page by page.
@@ -213,42 +597,6 @@ impl Client {
         }
     }
 
-    pub async fn delete(&self, path: &FsPath) -> Result<()> {
-        Self::checked(
-            self.request(Method::DELETE, &Self::file_url(path))
-                .send()
-                .await?,
-        )
-        .await?;
-        Ok(())
-    }
-
-    pub async fn move_path(
-        &self,
-        from: &FsPath,
-        to: &FsPath,
-        overwrite: bool,
-    ) -> Result<MoveResponse> {
-        let body = MoveRequest {
-            from: from.clone(),
-            to: to.clone(),
-            overwrite,
-        };
-        Self::json(self.request(Method::POST, "/v1/move").json(&body)).await
-    }
-
-    pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
-        Self::json(self.request(Method::POST, "/v1/edit").json(request)).await
-    }
-
-    pub async fn glob(&self, request: &GlobRequest) -> Result<GlobResponse> {
-        Self::json(self.request(Method::POST, "/v1/glob").json(request)).await
-    }
-
-    pub async fn grep(&self, request: &GrepRequest) -> Result<Vec<GrepLine>> {
-        Self::ndjson(self.request(Method::POST, "/v1/grep").json(request)).await
-    }
-
     pub async fn changes(
         &self,
         path: &FsPath,
@@ -262,15 +610,15 @@ impl Client {
         if let Some(limit) = limit {
             query.push(("limit", limit.to_string()));
         }
-        Self::json(self.request(Method::GET, "/v1/changes").query(&query)).await
+        let builder = self.request(Method::GET, "/v1/changes").query(&query);
+        self.json(builder, Retry::Yes).await
     }
 
     pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse> {
-        Self::json(
-            self.request(Method::POST, "/v1/write-batch")
-                .json(&WriteBatchRequest { items }),
-        )
-        .await
+        let builder = self
+            .request(Method::POST, "/v1/write-batch")
+            .json(&WriteBatchRequest { items });
+        self.json(builder, Retry::No).await
     }
 }
 
