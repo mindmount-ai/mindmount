@@ -37,6 +37,9 @@ use crate::workdir::MountDir;
 const CONTENT_DIR_NAME: &str = "content";
 /// Write buffers' folder inside this mount's own work folder (Concurrency model rule 5).
 const BUFFERS_DIR_NAME: &str = "buffers";
+/// A `stat` whose answer was outdated by this mount's own change while in flight is sent
+/// once more.
+const STAT_ATTEMPTS: usize = 2;
 
 /// All behaviour of the mount, without FUSE types. Cheap to clone.
 #[derive(Clone)]
@@ -64,7 +67,7 @@ pub(crate) struct Inner {
     pub locks: InodeLocks,
     pub detector: Mutex<RecursiveDetector>,
     /// Subtree reads still fresh enough to answer `opendir` (spec "Recursive reads").
-    pub snapshots: Mutex<Vec<Arc<SubtreeSnapshot>>>,
+    pub snapshots: Mutex<Snapshots>,
     /// The last subtree read that failed or was too large.
     pub abandoned_subtree: Mutex<Option<(FsPath, Instant)>>,
     /// Roots being read right now: a second walk does not start a duplicate read.
@@ -76,6 +79,16 @@ pub(crate) struct Inner {
     pub subtrees_with_content: Mutex<Vec<(FsPath, u64)>>,
     /// Subtree pages requested without content (a test seam for repeat walks).
     pub pages_without_content: AtomicU64,
+}
+
+/// Published subtree reads, and this mount's recent changes: a subtree read still in flight
+/// when one happened must not show what was there before (spec "Recursive reads").
+#[derive(Default)]
+pub(crate) struct Snapshots {
+    pub published: Vec<Arc<SubtreeSnapshot>>,
+    /// `(when, path)` of each own change, kept for one freshness window: an older subtree
+    /// read is never published.
+    pub own_changes: Vec<(Instant, FsPath)>,
 }
 
 /// One chunk's fetch, shared by the reads that wait for it.
@@ -166,7 +179,7 @@ impl MountCore {
                 config.recursive_window,
                 config.recursive_min_opendirs,
             )),
-            snapshots: Mutex::new(Vec::new()),
+            snapshots: Mutex::new(Snapshots::default()),
             abandoned_subtree: Mutex::new(None),
             reading_subtrees: Mutex::new(HashSet::new()),
             chunk_fetches: Mutex::new(HashMap::new()),
@@ -195,6 +208,12 @@ impl MountCore {
     /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.
     pub fn hold_requests(&self, kind: RequestKind) -> Arc<Hold> {
         self.inner.remote.hold(kind)
+    }
+
+    /// Test seam (see `remote::Hold`): answers to requests of `kind` wait until the hold is
+    /// released.
+    pub fn hold_answers(&self, kind: RequestKind) -> Arc<Hold> {
+        self.inner.remote.hold_answers(kind)
     }
 
     pub fn request_counts(&self) -> RequestCounts {
@@ -249,28 +268,25 @@ impl MountCore {
         self.inner.next_fh.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Stores a record just received from the server and returns its attributes (assigning
-    /// the inode). Never pass a record read from the cache: storing restarts its freshness.
-    pub(crate) fn record_meta(&self, path: &FsPath, meta: EntryMeta) -> Attr {
-        let attr = self.attr_of(path, &meta);
-        self.inner.meta.lock().unwrap().put(path.clone(), meta);
-        attr
-    }
-
-    /// Like `record_meta`, for a record the server sent at `received` (a subtree snapshot's
-    /// entry): it expires with the answer, not a second later.
-    pub(crate) fn record_meta_received_at(
-        &self,
-        path: &FsPath,
-        meta: EntryMeta,
-        received: Instant,
-    ) -> Attr {
-        let attr = self.attr_of(path, &meta);
-        self.inner
+    /// Stores the server's answer to a request sent at `sent_at` (spec "Metadata": newest
+    /// answer wins) and returns the attributes of the record that wins, assigning the inode.
+    /// Never pass a record read from the cache: storing restarts its freshness. An answer
+    /// older than this mount's own change, with no newer record, is shown but not stored.
+    pub(crate) fn record_meta(&self, path: &FsPath, meta: EntryMeta, sent_at: Instant) -> Attr {
+        let winner = self
+            .inner
             .meta
             .lock()
             .unwrap()
-            .put_at(path.clone(), meta, received);
+            .put_at(path.clone(), meta.clone(), sent_at);
+        self.attr_of(path, winner.as_ref().unwrap_or(&meta))
+    }
+
+    /// Stores the server's answer to this mount's own change of `path` (an upload, an
+    /// exclusive create): answers to requests sent before it are older from now on.
+    pub(crate) fn record_own_meta(&self, path: &FsPath, meta: EntryMeta) -> Attr {
+        let attr = self.attr_of(path, &meta);
+        self.inner.meta.lock().unwrap().put_own(path.clone(), meta);
         attr
     }
 
@@ -322,30 +338,40 @@ impl MountCore {
     }
 
     /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
+    /// An answer older than this mount's own change of the path is asked for again once.
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
         if let Some(meta) = self.inner.meta.lock().unwrap().fresh(path).cloned() {
             return Ok(Some(meta));
         }
-        match self.inner.remote.stat(path).await {
-            Ok(meta) => {
-                self.inner
-                    .meta
-                    .lock()
-                    .unwrap()
-                    .put(path.clone(), meta.clone());
-                Ok(Some(meta))
+        for attempt in 1..=STAT_ATTEMPTS {
+            let sent_at = Instant::now();
+            let answer = match self.inner.remote.stat(path).await {
+                Ok(meta) => Some(meta),
+                Err(error) if is_not_found(&error) => None,
+                Err(error) => {
+                    return Err(self.log_failure(
+                        "stat",
+                        path,
+                        errno_for(&error, Op::Lookup),
+                        &error.to_string(),
+                    ));
+                }
+            };
+            let settled = {
+                let mut cache = self.inner.meta.lock().unwrap();
+                match answer.clone() {
+                    Some(meta) => cache.put_at(path.clone(), meta, sent_at).map(Some),
+                    None if cache.absent_at(path, sent_at) => Some(None),
+                    None => cache.latest(path).cloned().map(Some),
+                }
+            };
+            match settled {
+                Some(result) => return Ok(result),
+                None if attempt == STAT_ATTEMPTS => return Ok(answer),
+                None => {}
             }
-            Err(error) if is_not_found(&error) => {
-                self.inner.meta.lock().unwrap().invalidate(path);
-                Ok(None)
-            }
-            Err(error) => Err(self.log_failure(
-                "stat",
-                path,
-                errno_for(&error, Op::Lookup),
-                &error.to_string(),
-            )),
         }
+        unreachable!("the last attempt returns")
     }
 
     /// Entries that exist only in this mount (local folders, pending creates).
@@ -432,12 +458,13 @@ impl MountCore {
         self.inner.files.lock().unwrap().contains_key(&ino)
     }
 
-    /// Implicit folders above `path` may vanish or appear with it: drop their records.
+    /// Implicit folders above `path` may vanish or appear with it: drop their records (an
+    /// answer about them sent before now is older than this change).
     pub(crate) fn invalidate_ancestors(&self, path: &FsPath) {
         self.invalidate_snapshots(path);
         let mut meta = self.inner.meta.lock().unwrap();
         for ancestor in path.ancestors() {
-            meta.invalidate(&ancestor);
+            meta.own_change(&ancestor, false);
         }
     }
 
@@ -445,19 +472,33 @@ impl MountCore {
     /// A snapshot rooted at or below `path` is dropped; one that covers `path` keeps
     /// answering for every folder the change did not touch.
     pub(crate) fn invalidate_snapshots(&self, path: &FsPath) {
+        let freshness = self.inner.config.metadata_freshness;
         let mut snapshots = self.inner.snapshots.lock().unwrap();
-        snapshots.retain(|snapshot| !snapshot.root.is_same_or_descendant_of(path));
-        for snapshot in snapshots.iter().filter(|snapshot| snapshot.covers(path)) {
+        snapshots
+            .published
+            .retain(|snapshot| !snapshot.root.is_same_or_descendant_of(path));
+        for snapshot in snapshots
+            .published
+            .iter()
+            .filter(|snapshot| snapshot.covers(path))
+        {
             snapshot.invalidate(path);
         }
+        snapshots
+            .own_changes
+            .retain(|(at, _)| at.elapsed() < freshness);
+        snapshots.own_changes.push((Instant::now(), path.clone()));
     }
 
     /// The fresh subtree read that covers `path`, if any. Expired reads are dropped here.
     pub(crate) fn fresh_snapshot(&self, path: &FsPath) -> Option<Arc<SubtreeSnapshot>> {
         let freshness = self.inner.config.metadata_freshness;
         let mut snapshots = self.inner.snapshots.lock().unwrap();
-        snapshots.retain(|snapshot| snapshot.is_fresh(freshness));
         snapshots
+            .published
+            .retain(|snapshot| snapshot.is_fresh(freshness));
+        snapshots
+            .published
             .iter()
             .find(|snapshot| snapshot.covers(path))
             .cloned()
@@ -579,13 +620,31 @@ impl MountCore {
         read.push((root.clone(), evictions_before));
     }
 
+    /// Publishes a subtree read. Every change this mount made since the read was sent is
+    /// applied to it first (per path, so the rest stays usable); one at or above its root
+    /// makes it useless.
     fn install_snapshot(&self, snapshot: SubtreeSnapshot) {
         let freshness = self.inner.config.metadata_freshness;
         let mut snapshots = self.inner.snapshots.lock().unwrap();
-        snapshots.retain(|old| {
+        let changes_since: Vec<FsPath> = snapshots
+            .own_changes
+            .iter()
+            .filter(|(at, _)| *at >= snapshot.taken())
+            .map(|(_, path)| path.clone())
+            .collect();
+        if changes_since
+            .iter()
+            .any(|path| snapshot.root.is_same_or_descendant_of(path))
+        {
+            return;
+        }
+        for path in changes_since.iter().filter(|path| snapshot.covers(path)) {
+            snapshot.invalidate(path);
+        }
+        snapshots.published.retain(|old| {
             old.is_fresh(freshness) && !old.root.is_same_or_descendant_of(&snapshot.root)
         });
-        snapshots.push(Arc::new(snapshot));
+        snapshots.published.push(Arc::new(snapshot));
     }
 
     /// Moves a file's inline content into the version-keyed content cache (a failed insert

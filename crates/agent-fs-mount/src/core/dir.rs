@@ -120,6 +120,7 @@ impl MountCore {
         let mut entries = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
+            let sent_at = Instant::now();
             let page = match self.inner.remote.list_page(path, cursor.as_deref()).await {
                 Ok(page) => page,
                 // A folder removed remotely lists as empty instead of failing `ls`.
@@ -138,7 +139,7 @@ impl MountCore {
                     continue;
                 }
                 let child = path.join(&meta.name).map_err(join_errno)?;
-                entries.push((meta.name.clone(), self.record_meta(&child, meta)));
+                entries.push((meta.name.clone(), self.record_meta(&child, meta, sent_at)));
             }
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
@@ -159,10 +160,7 @@ impl MountCore {
                 continue;
             }
             let child = path.join(&meta.name).map_err(join_errno)?;
-            entries.push((
-                meta.name.clone(),
-                self.record_meta_received_at(&child, meta, taken),
-            ));
+            entries.push((meta.name.clone(), self.record_meta(&child, meta, taken)));
         }
         Ok(entries)
     }

@@ -1,6 +1,7 @@
 mod common;
 
 use agent_fs_mount::attr::{Kind, ROOT_INO, STATUS_DIR_INO};
+use agent_fs_mount::remote::RequestKind;
 use agent_fs_proto::api::WriteBatchItem;
 use common::{Harness, p};
 
@@ -99,4 +100,24 @@ async fn each_opendir_re_lists_so_new_names_appear_at_once() {
     assert_eq!(names(&h, d).await.len(), 3);
     h.put("/d/b", "x").await;
     assert_eq!(names(&h, d).await.len(), 4);
+}
+
+#[tokio::test]
+async fn a_listing_answered_before_this_mounts_save_never_rolls_the_file_back() {
+    let h = Harness::new().await;
+    h.put("/d/f.txt", "one").await;
+    assert_eq!(h.read_file("/d/f.txt").await.unwrap(), b"one");
+    let d = h.ino("/d").await;
+    let hold = h.core.hold_answers(RequestKind::List);
+    let listing = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.opendir(d).await }
+    });
+    hold.entered().await; // the answer, naming the old version, is on its way
+    h.write_file("/d/f.txt", b"two").await.unwrap();
+    hold.release();
+    h.core.releasedir(listing.await.unwrap().unwrap());
+    assert_eq!(h.read_file("/d/f.txt").await.unwrap(), b"two");
+    h.write_file("/d/f.txt", b"three").await.unwrap();
+    assert_eq!(h.server_bytes("/d/f.txt").await, b"three");
 }

@@ -133,7 +133,7 @@ impl MountCore {
                 })?;
             state.base_etag = meta.etag.clone();
             self.inner.inodes.lock().unwrap().mark_on_server(&path);
-            self.record_meta(&path, meta).ino
+            self.record_own_meta(&path, meta).ino
         } else {
             state.dirty = true;
             state.on_server = false;
@@ -619,7 +619,7 @@ impl MountCore {
         }
         self.inner.inodes.lock().unwrap().mark_on_server(path);
         self.invalidate_snapshots(path);
-        self.record_meta(path, meta);
+        self.record_own_meta(path, meta);
     }
 
     /// Keeps a just-saved small file in the content cache, so the next open needs no `GET`.

@@ -158,7 +158,7 @@ impl MountCore {
         if let Some(removed) = removed {
             self.forget_orphaned_file(removed);
         }
-        self.inner.meta.lock().unwrap().invalidate(&path);
+        self.inner.meta.lock().unwrap().own_change(&path, false);
         self.invalidate_ancestors(&path);
         Ok(())
     }
@@ -266,8 +266,8 @@ impl MountCore {
         }
         {
             let mut meta = self.inner.meta.lock().unwrap();
-            meta.invalidate_subtree(&from);
-            meta.invalidate_subtree(&to);
+            meta.own_change(&from, true);
+            meta.own_change(&to, true);
         }
         self.invalidate_ancestors(&from);
         self.invalidate_ancestors(&to);

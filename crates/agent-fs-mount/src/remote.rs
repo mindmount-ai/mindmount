@@ -99,6 +99,8 @@ pub struct Health {
 /// check the Concurrency model's interleavings. Production mounts never create one.
 pub struct Hold {
     kind: RequestKind,
+    /// Hold the answer once it arrived, instead of the request before it is sent.
+    answers: bool,
     open: tokio::sync::watch::Sender<bool>,
     entered: tokio::sync::Notify,
 }
@@ -143,9 +145,20 @@ impl Remote {
     /// Test seam: requests of `kind` wait (holding their in-flight permit, like requests to
     /// a slow server) until the returned hold is released.
     pub fn hold(&self, kind: RequestKind) -> Arc<Hold> {
+        self.install_hold(kind, false)
+    }
+
+    /// Test seam: requests of `kind` are sent, and their answers wait until the returned
+    /// hold is released (an answer delayed in transit).
+    pub fn hold_answers(&self, kind: RequestKind) -> Arc<Hold> {
+        self.install_hold(kind, true)
+    }
+
+    fn install_hold(&self, kind: RequestKind, answers: bool) -> Arc<Hold> {
         let (open, _) = tokio::sync::watch::channel(false);
         let hold = Arc::new(Hold {
             kind,
+            answers,
             open,
             entered: tokio::sync::Notify::new(),
         });
@@ -170,10 +183,13 @@ impl Remote {
             .unwrap()
             .clone()
             .filter(|hold| hold.kind == kind && !*hold.open.borrow());
-        if let Some(hold) = hold {
+        if let Some(hold) = hold.as_ref().filter(|hold| !hold.answers) {
             hold.pass().await;
         }
         let result = request.await;
+        if let Some(hold) = hold.as_ref().filter(|hold| hold.answers) {
+            hold.pass().await;
+        }
         self.record(&result);
         result
     }

@@ -2,11 +2,14 @@ mod common;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use agent_fs_mount::OpenMode;
 use agent_fs_mount::attr::{Ino, Kind};
+use agent_fs_mount::remote::{Hold, RequestKind};
 use agent_fs_proto::api::WriteBatchItem;
 use common::{Harness, p};
+use tokio::task::JoinHandle;
 
 /// 4 × 4 × 4 folders with 2 small text files each (128 files, 84 folders).
 async fn seed_tree(h: &Harness) {
@@ -172,6 +175,56 @@ async fn a_file_this_mount_is_writing_is_read_from_its_buffer_not_the_snapshot()
             .size,
         4
     );
+}
+
+/// The opendirs of `start_walk`, with the third (the one that reads the subtree) left
+/// running in the background; `hold` keeps the subtree read's answer in transit.
+async fn start_walk_with_answer_held(h: &Harness) -> (Arc<Hold>, JoinHandle<()>) {
+    let mut inos = Vec::new();
+    for folder in ["/tree", "/tree/d0", "/tree/d0/d0"] {
+        inos.push(h.ino(folder).await);
+    }
+    let hold = h.core.hold_answers(RequestKind::ReadBatch);
+    for ino in &inos[..2] {
+        let fh = h.core.opendir(*ino).await.unwrap();
+        h.core.releasedir(fh);
+    }
+    let core = h.core.clone();
+    let third = inos[2];
+    let walk = tokio::spawn(async move {
+        let fh = core.opendir(third).await.unwrap();
+        core.releasedir(fh);
+    });
+    hold.entered().await;
+    (hold, walk)
+}
+
+#[tokio::test]
+async fn a_subtree_read_answered_before_this_mounts_save_never_rolls_the_file_back() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    let file = format!("{DEEP_FOLDER}/f0.txt");
+    assert_eq!(h.read_file(&file).await.unwrap(), b"line 0000\nNEEDLE\n");
+    let (hold, walk) = start_walk_with_answer_held(&h).await;
+    h.write_file(&file, b"mine").await.unwrap();
+    hold.release();
+    walk.await.unwrap();
+    list_names(&h, DEEP_FOLDER).await;
+    assert_eq!(h.read_file(&file).await.unwrap(), b"mine");
+    h.write_file(&file, b"mine again").await.unwrap();
+    assert_eq!(h.server_bytes(&file).await, b"mine again");
+}
+
+#[tokio::test]
+async fn an_unlink_during_a_subtree_read_stays_unlisted() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    let folder = h.ino(DEEP_FOLDER).await;
+    let (hold, walk) = start_walk_with_answer_held(&h).await;
+    h.core.unlink(folder, "f1.txt").await.unwrap();
+    hold.release();
+    walk.await.unwrap();
+    assert_eq!(list_names(&h, DEEP_FOLDER).await, [".", "..", "f0.txt"]);
 }
 
 #[tokio::test]
