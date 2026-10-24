@@ -31,6 +31,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Clippy (mount feature)
+        run: cargo clippy --all-targets --features agent-fs-cli/mount -- -D warnings
+
       # Integration tests start Postgres and S3 containers through testcontainers, using the
       # runner's Docker daemon.
       - name: Test
@@ -38,3 +41,16 @@ jobs:
 
       - name: Docker image
         run: docker build -t agent-fs:ci .
+
+  mount-e2e:
+    runs-on: ubuntu-24.04
+    needs: check
+    defaults:
+      run:
+        working-directory: apps/agent-fs
+    steps:
+      - uses: actions/checkout@v6
+      - name: Real-mount e2e and benchmark (Docker)
+        env:
+          AGENT_FS_SHARE_DIR: /tmp/agent-fs-share
+        run: docker/mount-e2e/run.sh --bench
