@@ -1,0 +1,190 @@
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::{EntryMeta, NodeKind};
+
+pub type Ino = u64;
+pub const ROOT_INO: Ino = 1;
+pub const STATUS_DIR_INO: Ino = 2;
+pub const ERRORS_FILE_INO: Ino = 3;
+pub const STATUS_FILE_INO: Ino = 4;
+pub const FIRST_DYNAMIC_INO: Ino = 16;
+
+pub const FILE_WRITABLE_MODE: u16 = 0o644;
+pub const FILE_READ_ONLY_MODE: u16 = 0o444;
+pub const DIR_WRITABLE_MODE: u16 = 0o755;
+pub const DIR_READ_ONLY_MODE: u16 = 0o555;
+pub const SYMLINK_MODE: u16 = 0o777;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+}
+
+impl Kind {
+    pub fn of(meta: &EntryMeta) -> Kind {
+        match meta.kind {
+            NodeKind::File => Kind::File,
+            NodeKind::Dir => Kind::Dir,
+            NodeKind::Link => Kind::Symlink,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Attr {
+    pub ino: Ino,
+    pub kind: Kind,
+    pub size: u64,
+    pub mtime: SystemTime,
+    pub perm: u16,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Entry {
+    pub attr: Attr,
+    pub ttl: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lookup {
+    Found(Entry),
+    /// `cache_for` is the negative TTL; only a real `404` produces this.
+    NotFound {
+        cache_for: Duration,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+    /// `--read-only`: every entry shows without write bits.
+    pub read_only: bool,
+}
+
+pub fn mode_for(kind: Kind, can_write: bool, owner: Owner) -> u16 {
+    let writable = can_write && !owner.read_only;
+    match (kind, writable) {
+        (Kind::File, true) => FILE_WRITABLE_MODE,
+        (Kind::File, false) => FILE_READ_ONLY_MODE,
+        (Kind::Dir, true) => DIR_WRITABLE_MODE,
+        (Kind::Dir, false) => DIR_READ_ONLY_MODE,
+        (Kind::Symlink, _) => SYMLINK_MODE,
+    }
+}
+
+pub fn mtime_of(meta: &EntryMeta) -> SystemTime {
+    meta.modified_at
+        .and_then(|t| u64::try_from(t.timestamp_millis()).ok())
+        .map_or(UNIX_EPOCH, |ms| UNIX_EPOCH + Duration::from_millis(ms))
+}
+
+impl Attr {
+    pub fn new(
+        ino: Ino,
+        kind: Kind,
+        size: u64,
+        mtime: SystemTime,
+        can_write: bool,
+        owner: Owner,
+    ) -> Attr {
+        Attr {
+            ino,
+            kind,
+            size,
+            mtime,
+            perm: mode_for(kind, can_write, owner),
+            uid: owner.uid,
+            gid: owner.gid,
+        }
+    }
+
+    /// `link_text` is the symlink's `readlink` text; its length is the symlink's size.
+    pub fn from_meta(ino: Ino, meta: &EntryMeta, link_text: Option<&str>, owner: Owner) -> Attr {
+        let kind = Kind::of(meta);
+        let size = match kind {
+            Kind::File => meta
+                .size_bytes
+                .and_then(|s| u64::try_from(s).ok())
+                .unwrap_or(0),
+            Kind::Symlink => link_text.map_or(0, |t| t.len() as u64),
+            Kind::Dir => 0,
+        };
+        Attr::new(ino, kind, size, mtime_of(meta), meta.can_write, owner)
+    }
+}
+
+/// The `readlink` text for a link at `link` pointing at `target`: relative to the link's
+/// folder when the target is inside the mount root, else the absolute server path (the
+/// symlink then dangles; spec "Links").
+pub fn link_text(link: &FsPath, target: &FsPath, root: &FsPath) -> String {
+    if !target.is_same_or_descendant_of(root) {
+        return target.as_str().to_owned();
+    }
+    let from: Vec<String> = link
+        .parent()
+        .map(|parent| parent.segments().map(str::to_owned).collect())
+        .unwrap_or_default();
+    let to: Vec<&str> = target.segments().collect();
+    let common = from
+        .iter()
+        .zip(&to)
+        .take_while(|(a, b)| a.as_str() == **b)
+        .count();
+    let mut parts: Vec<&str> = vec![".."; from.len() - common];
+    parts.extend(&to[common..]);
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(raw: &str) -> FsPath {
+        FsPath::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn link_text_is_relative_inside_the_root() {
+        assert_eq!(link_text(&p("/l"), &p("/docs"), &FsPath::root()), "docs");
+        assert_eq!(
+            link_text(&p("/a/b/l"), &p("/a/x/y.md"), &FsPath::root()),
+            "../x/y.md"
+        );
+        assert_eq!(link_text(&p("/r/a/l"), &p("/r/a/b"), &p("/r")), "b");
+    }
+
+    #[test]
+    fn link_text_outside_the_root_is_absolute() {
+        assert_eq!(
+            link_text(&p("/r/l"), &p("/elsewhere/x"), &p("/r")),
+            "/elsewhere/x"
+        );
+    }
+
+    #[test]
+    fn modes_follow_can_write_and_read_only() {
+        let owner = Owner {
+            uid: 1,
+            gid: 1,
+            read_only: false,
+        };
+        assert_eq!(mode_for(Kind::File, true, owner), 0o644);
+        assert_eq!(mode_for(Kind::File, false, owner), 0o444);
+        assert_eq!(mode_for(Kind::Dir, false, owner), 0o555);
+        let read_only = Owner {
+            read_only: true,
+            ..owner
+        };
+        assert_eq!(mode_for(Kind::Dir, true, read_only), 0o555);
+    }
+}
