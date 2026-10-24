@@ -25,7 +25,7 @@ measured five caching modes. Key numbers (single runs, M4 Pro, Docker Desktop):
 | Operation | No caching (TTL 0) | 1 s TTLs + ETag content cache |
 |---|---|---|
 | `ls -l`, 20,000 files | 93 s, 100k requests | 0.6 s, 21 requests (= raw API) |
-| `grep -r`, 5,120 files | 28 s | 7 s cold, 1.5 s warm (list calls only) |
+| `grep -r`, 5,120 files | 28 s | 7 s cold, 1.5 s warm (no content re-transfer; the spike sent list calls only) |
 | `find`, 585 folders | 5.1 s | 1.5 s (one list call per folder) |
 | Editor-style save | — | 5 requests |
 | 50 MB read | — | ~200 MB/s cold; warm from page cache, 0 requests |
@@ -36,7 +36,8 @@ Server-side `grep` over the same tree: 0.09 s, 1 request.
 Findings that shaped this design:
 
 - TTL 0 is unusable; 1 s TTLs with `READDIRPLUS` make `ls -l` as fast as the API.
-- Listing ETags validate cached content, so a repeat `grep -r` sends only list calls.
+- ETags validate cached content, so a repeat `grep -r` re-transfers no content. With
+  subtree reads (below), it sends metadata-only subtree pages.
 - Fetching new content while the kernel kept the old size produced a **torn read**;
   invalidating the inode when the ETag changes prevents it.
 - Answering "not found" from a cached listing hid a file created by another mount.
@@ -173,8 +174,9 @@ removes its own folder.
     memory.)
 - **Large files** (> 8 MiB) fetch nothing on open. Reads become `Range` requests in
   1 MiB chunks, cached per chunk under the same version key, with one chunk of
-  read-ahead when reads are sequential. `head` and `tail` on a 50 MB file read about
-  1 MiB.
+  read-ahead when reads are sequential. Each chunk is fetched once: concurrent reads of
+  it join one request, and it gets at most one read-ahead. `head` and `tail` on a 50 MB
+  file read about 1 MiB.
   - **Pinned to a version.** The handle records the ETag it was opened at, and every
     ranged `GET` sends `If-Match` with it, so chunks from different versions never mix.
     If another writer saved a new version meanwhile, the server returns `412`: the read
@@ -191,6 +193,9 @@ within a short window), the mount reads that subtree with the resumable `read-ba
 prefix mode (see "Server and client changes"): metadata for everything below, plus
 inline content for small text files. `find` and the first `grep -r` then cost a few
 calls instead of one per folder and one per file. A plain `ls` never prefetches.
+A later read of the same subtree (or a folder inside it) leaves content out
+(metadata-only pages) while the content cache has evicted nothing since the read with
+content: unchanged files open from the cache, changed ones are fetched at open.
 
 ### Freshness across mounts
 
@@ -553,9 +558,9 @@ database, never on a developer's machine.
    | `ls -l`, 20,000 entries | ≤ 1 s, ≤ 25 requests |
    | `find`, 5,120 files in 585 folders | ≤ 0.5 s (estimate; 1.5 s without subtree reads) |
    | First `grep -r`, 5,120 files | ≤ 2 s |
-   | Repeat `grep -r` | ≤ 1.5 s, list calls only |
+   | Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer |
    | Editor-style save | ≤ 5 requests |
-   | 50 MB read | ≥ 150 MB/s cold; repeat from cache, 0 requests |
+   | 50 MB read | ≥ 150 MB/s cold; repeat from cache: no content `GET` or range, at most 1 `stat` |
    | `stat` of a cached entry | 0 requests |
    | `>>` append to a 15 MB file | 1 request, body = new bytes only |
 

@@ -44,6 +44,8 @@ struct Index {
     entries: HashMap<ContentKey, (u64, u64)>, // (size, last use tick)
     used: u64,
     clock: u64,
+    /// Entries removed to make room, ever: unchanged means everything stored is still here.
+    evictions: u64,
 }
 
 /// A bounded on-disk LRU of file content keyed by (node id, version[, chunk]). Content for
@@ -71,6 +73,12 @@ impl ContentCache {
 
     pub fn used_bytes(&self) -> u64 {
         self.index.lock().unwrap().used
+    }
+
+    /// How many entries were ever evicted. If this has not changed since some content was
+    /// stored, that content is still cached.
+    pub fn evictions(&self) -> u64 {
+        self.index.lock().unwrap().evictions
     }
 
     pub fn contains(&self, key: &ContentKey) -> bool {
@@ -144,6 +152,7 @@ impl ContentCache {
             };
             index.entries.remove(&victim);
             index.used -= size;
+            index.evictions += 1;
             let _ = std::fs::remove_file(self.dir.join(victim.file_name()));
         }
     }
@@ -190,6 +199,7 @@ mod tests {
         assert!(cache.contains(&ContentKey::chunk(node, 1, 0)));
         assert!(!cache.contains(&ContentKey::chunk(node, 1, 1)));
         assert!(cache.used_bytes() <= 10);
+        assert_eq!(cache.evictions(), 1);
     }
 
     #[test]

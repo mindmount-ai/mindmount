@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use agent_fs_mount::OpenMode;
 use agent_fs_mount::errno::Errno;
+use agent_fs_mount::remote::RequestKind;
 use common::Harness;
 
 const MIB: usize = 1024 * 1024;
@@ -116,6 +117,70 @@ async fn a_read_spanning_chunks_and_past_eof_is_clamped() {
         h.counts().since(&before).range,
         1,
         "EOF read sends no request"
+    );
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn concurrent_reads_of_one_chunk_send_one_request() {
+    let h = large_harness().await;
+    let data = pattern(4 * MIB, 6);
+    h.put("/big.bin", data.clone()).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    let hold = h.core.hold_requests(RequestKind::Range);
+    let before = h.counts();
+    let mut reads = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (core, fh) = (h.core.clone(), opened.fh);
+        reads.spawn(async move { core.read(fh, 0, 4096).await });
+    }
+    hold.entered().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hold.release();
+    while let Some(joined) = reads.join_next().await {
+        assert_eq!(&joined.unwrap().unwrap()[..], &data[..4096]);
+    }
+    assert_eq!(
+        h.counts().since(&before).range,
+        1,
+        "one fetch, joined by every read"
+    );
+    h.core.release(opened.fh).await;
+}
+
+/// The kernel reads in pieces smaller than a chunk, several in flight at once.
+#[tokio::test]
+async fn a_sequential_read_with_reads_in_flight_fetches_each_chunk_once() {
+    let h = large_harness().await;
+    let data = pattern(4 * MIB, 7);
+    h.put("/big.bin", data.clone()).await;
+    let ino = h.ino("/big.bin").await;
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    let before = h.counts();
+    let piece = 64 * 1024u64;
+    let in_flight = 4u64;
+    let mut out = vec![0u8; data.len()];
+    let mut offset = 0u64;
+    while offset < data.len() as u64 {
+        let mut reads = tokio::task::JoinSet::new();
+        for n in 0..in_flight {
+            let (core, fh, at) = (h.core.clone(), opened.fh, offset + n * piece);
+            reads.spawn(async move { (at, core.read(fh, at, piece as u32).await.unwrap()) });
+        }
+        while let Some(joined) = reads.join_next().await {
+            let (at, bytes) = joined.unwrap();
+            out[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
+        }
+        offset += in_flight * piece;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(out, data);
+    let chunks = data.len() as u64 / CHUNK;
+    assert_eq!(
+        h.counts().since(&before).range,
+        chunks,
+        "one request per chunk"
     );
     h.core.release(opened.fh).await;
 }

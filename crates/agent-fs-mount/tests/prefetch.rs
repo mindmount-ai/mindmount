@@ -78,6 +78,32 @@ async fn a_recursive_walk_reads_the_subtree_instead_of_every_folder_and_file() {
 }
 
 #[tokio::test]
+async fn a_repeat_walk_reads_metadata_only_and_fetches_only_changed_files() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    let tree = h.ino("/tree").await;
+    assert_eq!(walk(&h, tree).await, 128);
+    assert_eq!(
+        h.core.subtree_pages_without_content(),
+        0,
+        "first walk: inline"
+    );
+    h.put("/tree/d1/d2/d3/f0.txt", "changed\nNEEDLE\n").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    let before = h.counts();
+    assert_eq!(walk(&h, tree).await, 128);
+    let used = h.counts().since(&before);
+    assert!(used.read_batch >= 1, "{used:?}");
+    assert_eq!(
+        h.core.subtree_pages_without_content(),
+        used.read_batch,
+        "every page of the repeat read is metadata-only: {used:?}"
+    );
+    assert_eq!(used.get, 1, "only the changed file is fetched: {used:?}");
+}
+
+#[tokio::test]
 async fn a_single_listing_never_prefetches() {
     let h = Harness::new().await;
     seed_tree(&h).await;

@@ -31,6 +31,9 @@ pub(crate) struct RangedFile {
     pub size: u64,
     /// Where the previous read ended: a read starting here is sequential.
     pub next_sequential: AtomicU64,
+    /// Chunks below this index already had a read-ahead started: one per chunk, not one per
+    /// kernel read (the kernel reads a chunk in several smaller pieces).
+    pub read_ahead_below: AtomicU64,
 }
 
 impl MountCore {
@@ -327,6 +330,7 @@ impl MountCore {
             etag,
             size,
             next_sequential: AtomicU64::new(0),
+            read_ahead_below: AtomicU64::new(0),
         };
         let fh = self.new_fh();
         self.inner.handles.lock().unwrap().insert(
@@ -369,7 +373,9 @@ impl MountCore {
         let sequential = offset > 0 && file.next_sequential.load(Ordering::Relaxed) == offset;
         file.next_sequential.store(end, Ordering::Relaxed);
         let next = last + 1;
-        if sequential && next * chunk_bytes < file.size {
+        let first_read_ahead_of_next =
+            || file.read_ahead_below.fetch_max(next + 1, Ordering::Relaxed) <= next;
+        if sequential && next * chunk_bytes < file.size && first_read_ahead_of_next() {
             let (core, file) = (self.clone(), file.clone());
             tokio::spawn(async move {
                 let _ = core.fetch_chunk(ino, &file, next).await;
@@ -379,18 +385,62 @@ impl MountCore {
     }
 
     /// One chunk of the pinned version: from the cache, else a ranged `GET` with `If-Match`.
-    /// A `412` means another writer saved a new version since open: `ESTALE`, logged.
+    /// Concurrent reads of the same chunk (the kernel's pieces in flight, a read-ahead) join
+    /// one request: the first caller sends it, the rest wait for its result.
     pub(crate) async fn fetch_chunk(
         &self,
         ino: Ino,
         file: &RangedFile,
         index: u64,
     ) -> Result<Bytes, Errno> {
-        let chunk_bytes = self.inner.config.range_chunk_bytes;
         let key = ContentKey::chunk(file.node_id, file.version, index);
-        if let Some(cached) = self.inner.content.get(&key) {
-            return read_at(&cached, 0, chunk_bytes as u32);
+        if let Some(cached) = self.cached_chunk(&key) {
+            return cached;
         }
+        let fetch = self
+            .inner
+            .chunk_fetches
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .clone();
+        let result = fetch
+            .get_or_init(|| async {
+                // A fetch that settled between the check above and joining left it cached.
+                match self.cached_chunk(&key) {
+                    Some(cached) => cached,
+                    None => self.download_chunk(ino, file, index, key).await,
+                }
+            })
+            .await
+            .clone();
+        let mut fetches = self.inner.chunk_fetches.lock().unwrap();
+        if fetches
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &fetch))
+        {
+            fetches.remove(&key);
+        }
+        result
+    }
+
+    fn cached_chunk(&self, key: &ContentKey) -> Option<Result<Bytes, Errno>> {
+        let chunk_bytes = self.inner.config.range_chunk_bytes;
+        let cached = self.inner.content.get(key)?;
+        Some(read_at(&cached, 0, chunk_bytes as u32))
+    }
+
+    /// A ranged `GET` with `If-Match`. A `412` means another writer saved a new version since
+    /// open: `ESTALE`, logged.
+    async fn download_chunk(
+        &self,
+        ino: Ino,
+        file: &RangedFile,
+        index: u64,
+        key: ContentKey,
+    ) -> Result<Bytes, Errno> {
+        let chunk_bytes = self.inner.config.range_chunk_bytes;
         let path = self.path_of(ino)?;
         let start = index * chunk_bytes;
         let end = (start + chunk_bytes).min(file.size);

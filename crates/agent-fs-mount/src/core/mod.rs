@@ -69,7 +69,17 @@ pub(crate) struct Inner {
     pub abandoned_subtree: Mutex<Option<(FsPath, Instant)>>,
     /// Roots being read right now: a second walk does not start a duplicate read.
     pub reading_subtrees: Mutex<HashSet<FsPath>>,
+    /// Range chunks being fetched right now, joined by every read of the same chunk.
+    pub chunk_fetches: Mutex<HashMap<ContentKey, Arc<ChunkFetch>>>,
+    /// Roots whose subtree was read with inline content, with the content cache's eviction
+    /// count before that read (see `subtree_content_is_cached`).
+    pub subtrees_with_content: Mutex<Vec<(FsPath, u64)>>,
+    /// Subtree pages requested without content (a test seam for repeat walks).
+    pub pages_without_content: AtomicU64,
 }
+
+/// One chunk's fetch, shared by the reads that wait for it.
+pub(crate) type ChunkFetch = tokio::sync::OnceCell<Result<bytes::Bytes, Errno>>;
 
 /// Per-file facts the mount remembers between opens.
 #[derive(Default)]
@@ -159,6 +169,9 @@ impl MountCore {
             snapshots: Mutex::new(Vec::new()),
             abandoned_subtree: Mutex::new(None),
             reading_subtrees: Mutex::new(HashSet::new()),
+            chunk_fetches: Mutex::new(HashMap::new()),
+            subtrees_with_content: Mutex::new(Vec::new()),
+            pages_without_content: AtomicU64::new(0),
             config,
         };
         Ok(Self {
@@ -186,6 +199,11 @@ impl MountCore {
 
     pub fn request_counts(&self) -> RequestCounts {
         self.inner.remote.counts()
+    }
+
+    /// Test seam: subtree pages read without inline content (repeat walks).
+    pub fn subtree_pages_without_content(&self) -> u64 {
+        self.inner.pages_without_content.load(Ordering::Relaxed)
     }
 
     pub fn error_log_text(&self) -> String {
@@ -463,6 +481,13 @@ impl MountCore {
     /// from before the first request, so its names are never younger than they claim.
     pub(crate) async fn read_subtree(&self, root: &FsPath) {
         let taken = Instant::now();
+        let evictions_before = self.inner.content.evictions();
+        let with_content = !self.subtree_content_is_cached(root);
+        let inline_max_bytes = if with_content {
+            self.inner.config.prefetch_inline_max_bytes
+        } else {
+            0
+        };
         let root_can_write = self
             .inner
             .meta
@@ -473,14 +498,15 @@ impl MountCore {
         let mut items = Vec::new();
         let mut cursor = None;
         for _ in 0..self.inner.config.subtree_max_pages {
+            if !with_content {
+                self.inner
+                    .pages_without_content
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             let page = match self
                 .inner
                 .remote
-                .read_batch_page(
-                    root,
-                    cursor.take(),
-                    self.inner.config.prefetch_inline_max_bytes,
-                )
+                .read_batch_page(root, cursor.take(), inline_max_bytes)
                 .await
             {
                 Ok(page) => page,
@@ -491,6 +517,9 @@ impl MountCore {
                 items.push(item);
             }
             let Some(next) = page.next_cursor else {
+                if with_content {
+                    self.remember_subtree_content(root, evictions_before);
+                }
                 self.install_snapshot(SubtreeSnapshot::build(
                     root.clone(),
                     root_can_write,
@@ -502,6 +531,24 @@ impl MountCore {
             cursor = Some(next);
         }
         *self.inner.abandoned_subtree.lock().unwrap() = Some((root.clone(), Instant::now()));
+    }
+
+    /// Whether a subtree read may leave content out. Rule: `root` lies inside a subtree read
+    /// with inline content, and the content cache has evicted nothing since that read began,
+    /// so every file it delivered is still cached. Files whose version changed since are
+    /// fetched at open, as usual; unchanged ones open from the cache.
+    fn subtree_content_is_cached(&self, root: &FsPath) -> bool {
+        let evictions = self.inner.content.evictions();
+        let mut read = self.inner.subtrees_with_content.lock().unwrap();
+        read.retain(|(_, evictions_before)| *evictions_before == evictions);
+        read.iter()
+            .any(|(prefix, _)| root.is_same_or_descendant_of(prefix))
+    }
+
+    fn remember_subtree_content(&self, root: &FsPath, evictions_before: u64) {
+        let mut read = self.inner.subtrees_with_content.lock().unwrap();
+        read.retain(|(prefix, _)| !prefix.is_same_or_descendant_of(root));
+        read.push((root.clone(), evictions_before));
     }
 
     fn install_snapshot(&self, snapshot: SubtreeSnapshot) {
