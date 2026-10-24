@@ -47,15 +47,91 @@ async fn delete_if_match(actor: &Actor<'_>, path: &str, etag: &str, key: Uuid) -
 }
 
 async fn move_keyed(actor: &Actor<'_>, from: &str, to: &str, key: Uuid) -> Response {
+    move_with(actor, from, to, false, key).await
+}
+
+async fn move_with(
+    actor: &Actor<'_>,
+    from: &str,
+    to: &str,
+    overwrite: bool,
+    key: Uuid,
+) -> Response {
     let body = MoveRequest {
         from: p(from),
         to: p(to),
-        overwrite: false,
+        overwrite,
     };
     keyed(actor.request(Method::POST, "/v1/move").json(&body), key)
         .send()
         .await
         .unwrap()
+}
+
+async fn put_keyed(actor: &Actor<'_>, path: &str, body: &str, key: Uuid) -> Response {
+    keyed(
+        actor
+            .request(Method::PUT, &Actor::file_url(path))
+            .body(body.to_owned()),
+        key,
+    )
+    .send()
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_retried_unconditional_put_replays_the_first_result() {
+    let app = TestApp::spawn().await;
+    let key = Uuid::new_v4();
+    let first = put_keyed(&app.root(), "/u.md", "x", key).await;
+    assert_eq!(first.status(), 201);
+    let retry = put_keyed(&app.root(), "/u.md", "x", key).await;
+    assert_eq!(retry.status(), 201);
+    assert_eq!(etag_of(&retry), etag_of(&first));
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes WHERE path = '/u.md'").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_retried_overwriting_move_replays_the_move() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/src.md", "new").await;
+    app.root().put_text("/dst.md", "old").await;
+    let key = Uuid::new_v4();
+    let first = move_with(&app.root(), "/src.md", "/dst.md", true, key).await;
+    assert_eq!(first.status(), 200);
+    let first: MoveResponse = first.json().await.unwrap();
+    let retry = move_with(&app.root(), "/src.md", "/dst.md", true, key).await;
+    assert_eq!(retry.status(), 200);
+    let replayed: MoveResponse = retry.json().await.unwrap();
+    assert_eq!((replayed.to, replayed.moved), (first.to, first.moved));
+    let content = app.root().get_file("/dst.md").await.text().await.unwrap();
+    assert_eq!(content, "new");
+}
+
+#[tokio::test]
+async fn a_delete_key_reused_for_another_path_or_operation_is_refused() {
+    let app = TestApp::spawn().await;
+    let a = etag_of(&app.root().put_text("/a.md", "x").await);
+    let b = etag_of(&app.root().put_text("/b.md", "x").await);
+    let key = Uuid::new_v4();
+    assert_eq!(
+        delete_if_match(&app.root(), "/a.md", &a, key)
+            .await
+            .status(),
+        204
+    );
+
+    let other_delete = delete_if_match(&app.root(), "/b.md", &b, key).await;
+    assert_eq!(other_delete.status(), 412);
+    assert_eq!(app.root().get_file("/b.md").await.status(), 200);
+
+    let put = put_keyed(&app.root(), "/a.md", "y", key).await;
+    assert_eq!(put.status(), 412);
+    assert_eq!(app.root().get_file("/a.md").await.status(), 404);
 }
 
 #[tokio::test]

@@ -2,11 +2,10 @@
 
 use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::error::ErrorCode;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
 use axum::Json;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::headers::{entry_response, text_header};
@@ -14,7 +13,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::audit::RequestContext;
-use crate::store::idempotency::{Remembered, Revealed, recall};
+use crate::store::idempotency::{KeyedOperation, Remembered, recall};
 
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
@@ -35,15 +34,15 @@ pub fn idempotency_key(headers: &HeaderMap) -> AppResult<Option<Uuid>> {
         .transpose()
 }
 
-/// `outcome`, or the result recorded under the request's key when the operation failed the
-/// way a retry of a completed operation fails. Keys are looked up only on that path, and only
-/// once the caller's access to every path in `revealed` is settled.
+/// `outcome`, or the result recorded under the request's key for this same `operation` when
+/// the operation failed the way a retry of a completed operation fails. Keys are looked up
+/// only on that path, and only once the caller's access to every path it names is settled.
 pub async fn or_replay(
     state: &AppState,
     tenant: Uuid,
     caller: &Caller,
     request: &RequestContext,
-    revealed: &Revealed<'_>,
+    operation: KeyedOperation<'_>,
     outcome: AppResult<Response>,
 ) -> AppResult<Response> {
     let error = match outcome {
@@ -53,24 +52,26 @@ pub async fn or_replay(
     if request.idempotency_key.is_none() || !REPLAYABLE.contains(&error.code) {
         return Err(error);
     }
-    let replay = recall(state, tenant, caller, request, revealed)
-        .await?
-        .and_then(|remembered| replayed(remembered, revealed));
-    replay.ok_or(error)
+    match recall(state, tenant, caller, request, operation).await? {
+        Some(remembered) => replayed(remembered, operation),
+        None => Err(error),
+    }
 }
 
-/// The recorded answer as the operation first gave it: an entry with its `ETag` header, a
-/// move's result, or the bare status. `None` when the answer names a path outside
-/// `revealed` (a key reused for another path), whose access was not checked.
-fn replayed(remembered: Remembered, revealed: &Revealed<'_>) -> Option<Response> {
-    let status = remembered.status;
-    let Some(body) = remembered.body else {
-        return Some(status.into_response());
-    };
-    let named = |path: &FsPath| revealed.paths.contains(&path);
-    if let Ok(entry) = serde_json::from_value::<EntryMeta>(body.clone()) {
-        return named(&entry.path).then(|| entry_response(status, entry));
-    }
-    let moved = serde_json::from_value::<MoveResponse>(body).ok()?;
-    (named(&moved.from) && named(&moved.to)).then(|| (status, Json(moved)).into_response())
+/// The recorded answer as the operation first gave it: a `PUT`'s entry with its `ETag`
+/// header, a move's result, or a delete's bare status.
+fn replayed(remembered: Remembered, operation: KeyedOperation<'_>) -> AppResult<Response> {
+    let Remembered { status, body } = remembered;
+    Ok(match operation {
+        KeyedOperation::Put(_) => entry_response(status, stored_body(body)?),
+        KeyedOperation::Move { .. } => {
+            (status, Json(stored_body::<MoveResponse>(body)?)).into_response()
+        }
+        KeyedOperation::Delete(_) => status.into_response(),
+    })
+}
+
+fn stored_body<T: DeserializeOwned>(body: Option<serde_json::Value>) -> AppResult<T> {
+    let body = body.ok_or_else(|| AppError::internal("recorded result has no body"))?;
+    serde_json::from_value(body).map_err(|error| AppError::internal(error.to_string()))
 }

@@ -4,6 +4,10 @@ CREATE TABLE idempotency_keys (
     tenant_id   UUID NOT NULL,
     key         UUID NOT NULL,
     actor       TEXT NOT NULL,
+    -- The operation and the paths it named: a result answers only a retry of the same
+    -- operation on the same paths.
+    operation   TEXT NOT NULL,
+    paths       TEXT[] NOT NULL,
     status      SMALLINT NOT NULL,
     body        JSONB,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),

@@ -17,7 +17,7 @@ use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
 use super::blob_rows::claim_blob;
-use super::idempotency::{remember, to_json};
+use super::idempotency::{KeyedOperation, remember, to_json};
 use super::locks::lock_paths;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -406,7 +406,16 @@ async fn remember_write(
         return Ok(());
     }
     let body = to_json(&outcome.entry(requested))?;
-    remember(conn, tenant, request, outcome.status(), Some(&body)).await
+    let operation = KeyedOperation::Put(requested);
+    remember(
+        conn,
+        tenant,
+        request,
+        operation,
+        outcome.status(),
+        Some(&body),
+    )
+    .await
 }
 
 pub async fn commit_write(
@@ -719,7 +728,16 @@ pub async fn delete_file(
         let version = locked_version(&mut tx, tenant, node.id).await?;
         check_precondition(precondition, Some((node.id, version)))?;
         delete_file_locked(&mut tx, tenant, request, &node, &resolved.physical).await?;
-        remember(&mut tx, tenant, request, StatusCode::NO_CONTENT, None).await?;
+        let operation = KeyedOperation::Delete(path);
+        remember(
+            &mut tx,
+            tenant,
+            request,
+            operation,
+            StatusCode::NO_CONTENT,
+            None,
+        )
+        .await?;
         tx.commit().await?;
         return Ok(());
     }

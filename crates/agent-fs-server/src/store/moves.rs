@@ -10,7 +10,7 @@ use super::access::{
 use super::acl::{parent_carrier, stored_path};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
 use super::files::{MAX_RESOLVE_ATTEMPTS, delete_file_locked, wait_before_attempt};
-use super::idempotency::{remember, to_json};
+use super::idempotency::{KeyedOperation, remember, to_json};
 use super::locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, check_subtree_writable, subtree};
@@ -396,7 +396,16 @@ pub async fn move_path(
         };
         if request.idempotency_key.is_some() {
             let body = to_json(&response)?;
-            remember(&mut tx, tenant, request, StatusCode::OK, Some(&body)).await?;
+            let operation = KeyedOperation::Move { from, to };
+            remember(
+                &mut tx,
+                tenant,
+                request,
+                operation,
+                StatusCode::OK,
+                Some(&body),
+            )
+            .await?;
         }
         tx.commit().await?;
         return Ok(response);

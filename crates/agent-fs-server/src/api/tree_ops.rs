@@ -15,9 +15,8 @@ use crate::error::AppResult;
 use crate::store::access::check_requested_path;
 use crate::store::edit::{edit_file, set_metadata};
 use crate::store::folders::delete_folder;
-use crate::store::idempotency::Revealed;
+use crate::store::idempotency::KeyedOperation;
 use crate::store::moves::move_path;
-use crate::store::resolver::FollowFinal;
 
 #[utoipa::path(
     post, path = "/v1/move",
@@ -49,11 +48,11 @@ pub async fn move_handler(
     )
     .await
     .map(|response: MoveResponse| Json(response).into_response());
-    let revealed = Revealed {
-        paths: &[&body.from, &body.to],
-        follow: FollowFinal::No,
+    let operation = KeyedOperation::Move {
+        from: &body.from,
+        to: &body.to,
     };
-    or_replay(&state, tenant, &caller, &request, &revealed, moved).await
+    or_replay(&state, tenant, &caller, &request, operation, moved).await
 }
 
 #[utoipa::path(

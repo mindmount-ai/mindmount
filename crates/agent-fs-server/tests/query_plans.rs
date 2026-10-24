@@ -111,8 +111,10 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
                AND c.id % 4 = 0"
         ),
         format!(
-            "INSERT INTO idempotency_keys (tenant_id, key, actor, status, created_at)
-             SELECT st.t, gen_random_uuid(), 's', 200, now() - (i % 48) * interval '1 hour'
+            "INSERT INTO idempotency_keys (tenant_id, key, actor, operation, paths, status,
+                                           created_at)
+             SELECT st.t, gen_random_uuid(), 's', 'put', ARRAY['/kb/doc' || i || '.md'], 200,
+                    now() - (i % 48) * interval '1 hour'
              FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
         ),
     ]
@@ -553,7 +555,12 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         .await;
     planner
         .check("recall idempotency key", RECALL_SQL, |q| {
-            q.bind(tenant).bind(Uuid::new_v4()).bind("s").bind(long_ago)
+            q.bind(tenant)
+                .bind(Uuid::new_v4())
+                .bind("s")
+                .bind("put")
+                .bind(vec!["/kb/doc1.md".to_owned()])
+                .bind(long_ago)
         })
         .await;
     planner

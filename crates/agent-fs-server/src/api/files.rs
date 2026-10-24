@@ -26,7 +26,7 @@ use crate::store::files::{
     delete_file, delete_orphaned_upload, read_inline_content, validate_external_key,
 };
 use crate::store::history::visible_snapshot;
-use crate::store::idempotency::Revealed;
+use crate::store::idempotency::KeyedOperation;
 use crate::store::node::NodeRow;
 use crate::store::resolver::{FollowFinal, resolve};
 
@@ -132,11 +132,8 @@ pub async fn put_file(
         Ok(response)
     }
     .await;
-    let revealed = Revealed {
-        paths: &[&path],
-        follow: FollowFinal::Yes,
-    };
-    or_replay(&state, tenant, &caller, &request, &revealed, written).await
+    let operation = KeyedOperation::Put(&path);
+    or_replay(&state, tenant, &caller, &request, operation, written).await
 }
 
 async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits> {
@@ -476,9 +473,6 @@ pub async fn delete_file_handler(
     let deleted = delete_file(&state, tenant, &caller, &request, &path, precondition)
         .await
         .map(|()| StatusCode::NO_CONTENT.into_response());
-    let revealed = Revealed {
-        paths: &[&path],
-        follow: FollowFinal::No,
-    };
-    or_replay(&state, tenant, &caller, &request, &revealed, deleted).await
+    let operation = KeyedOperation::Delete(&path);
+    or_replay(&state, tenant, &caller, &request, operation, deleted).await
 }
