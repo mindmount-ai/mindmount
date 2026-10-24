@@ -1,6 +1,7 @@
 mod dir;
 mod lookup;
 mod read;
+mod write;
 
 use std::collections::HashMap;
 use std::io;
@@ -13,6 +14,7 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Entry, Ino, Kind, Owner, link_text};
+use crate::buffer::WriteState;
 use crate::config::MountConfig;
 use crate::content::{ContentCache, ContentKey};
 use crate::errno::{Errno, Op, errno_for, is_not_found};
@@ -21,12 +23,14 @@ use crate::locks::{InodeGuard, InodeLocks};
 use crate::meta::MetaCache;
 use crate::names::join_errno;
 use crate::notify::KernelNotifier;
-use crate::remote::{Remote, RequestCounts};
+use crate::remote::{Hold, Remote, RequestCounts, RequestKind};
 use crate::status::ErrorLog;
 use crate::workdir::MountDir;
 
 /// The content cache's folder inside this mount's own work folder.
 const CONTENT_DIR_NAME: &str = "content";
+/// Write buffers' folder inside this mount's own work folder (Concurrency model rule 5).
+const BUFFERS_DIR_NAME: &str = "buffers";
 
 /// All behaviour of the mount, without FUSE types. Cheap to clone.
 #[derive(Clone)]
@@ -63,15 +67,24 @@ pub(crate) struct FileState {
     pub kernel_version: Option<(uuid::Uuid, i64)>,
     /// The whole version cached on disk for this inode, with its ETag (for If-None-Match).
     pub cached: Option<(ContentKey, String)>,
+    /// This mount's pending changes to the file, shared by every write handle on it
+    /// (Concurrency model rules 1 and 3).
+    pub write: Option<Arc<tokio::sync::Mutex<WriteState>>>,
 }
 
-/// An open file handle. Task 7 adds `Write`.
+/// An open file handle.
 pub(crate) enum Handle {
     /// `/.agent-fs/errors` or `/.agent-fs/status`: a snapshot rendered at open.
     Virtual(bytes::Bytes),
     Read {
         ino: Ino,
         source: read::ReadSource,
+    },
+    Write {
+        ino: Ino,
+        state: Arc<tokio::sync::Mutex<WriteState>>,
+        /// Opened with read access too (`O_RDWR`).
+        readable: bool,
     },
 }
 
@@ -114,15 +127,19 @@ impl MountCore {
         self.inner.work_dir.path()
     }
 
-    // The first callers delete these `expect` attributes: Task 7 the first, Task 9 the second.
-    #[expect(dead_code, reason = "first used by the write path (Task 7)")]
     pub(crate) async fn lock_inode(&self, ino: Ino) -> InodeGuard {
         self.inner.locks.lock(ino).await
     }
 
+    // The first caller deletes this `expect` attribute (Task 9).
     #[expect(dead_code, reason = "first used by rename (Task 9)")]
     pub(crate) async fn lock_inodes(&self, inos: &[Ino]) -> Vec<InodeGuard> {
         self.inner.locks.lock_all(inos).await
+    }
+
+    /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.
+    pub fn hold_requests(&self, kind: RequestKind) -> Arc<Hold> {
+        self.inner.remote.hold(kind)
     }
 
     pub fn request_counts(&self) -> RequestCounts {
@@ -243,9 +260,20 @@ impl MountCore {
         )))
     }
 
-    /// The size of a file this mount is writing. Task 7 replaces this body.
-    pub(crate) fn size_override(&self, _ino: Ino) -> Option<u64> {
-        None
+    /// The size of a file this mount is writing. While an upload holds the state's lock the
+    /// server's size is reported; the next `getattr` after the upload is exact again.
+    pub(crate) fn size_override(&self, ino: Ino) -> Option<u64> {
+        let state = self.write_state(ino)?;
+        let state = state.try_lock().ok()?;
+        Some(state.size())
+    }
+
+    pub(crate) fn write_state(&self, ino: Ino) -> Option<Arc<tokio::sync::Mutex<WriteState>>> {
+        self.inner.files.lock().unwrap().get(&ino)?.write.clone()
+    }
+
+    fn buffers_dir(&self) -> std::path::PathBuf {
+        self.inner.work_dir.path().join(BUFFERS_DIR_NAME)
     }
 
     /// Records failures worth reading later (spec: errors file and log); returns the errno.

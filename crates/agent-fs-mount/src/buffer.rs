@@ -1,0 +1,265 @@
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+
+use agent_fs_client::reqwest;
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::attr::Ino;
+use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
+
+/// Copies between files move at most this much at a time (Concurrency model rule 6).
+const COPY_CHUNK_BYTES: usize = 1 << 20;
+
+/// A file being written, held in an unnamed temp file in the mount's storage.
+pub struct WriteBuffer {
+    file: File,
+    len: u64,
+}
+
+impl WriteBuffer {
+    pub fn new(dir: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        Ok(Self {
+            file: tempfile::tempfile_in(dir)?,
+            len: 0,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        self.file.write_all_at(data, offset)?;
+        self.len = self.len.max(offset + data.len() as u64);
+        Ok(())
+    }
+
+    pub fn read_at(&self, offset: u64, size: u32) -> io::Result<Bytes> {
+        let end = (offset + u64::from(size)).min(self.len);
+        if offset >= end {
+            return Ok(Bytes::new());
+        }
+        let mut out = vec![0u8; (end - offset) as usize];
+        self.file.read_exact_at(&mut out, offset)?;
+        Ok(Bytes::from(out))
+    }
+
+    pub fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)?;
+        self.len = len;
+        Ok(())
+    }
+
+    pub fn read_all(&self) -> io::Result<Bytes> {
+        self.read_prefix(self.len)
+    }
+
+    /// The first `len` bytes (an append buffer's already-sent part, Concurrency model rule 4).
+    pub fn read_prefix(&self, len: u64) -> io::Result<Bytes> {
+        let len = u32::try_from(len.min(self.len))
+            .map_err(|_| io::Error::other("buffer too large to read whole"))?;
+        self.read_at(0, len)
+    }
+
+    /// Appends `len` bytes from `reader`, 1 MiB at a time.
+    pub fn copy_from(&mut self, reader: &mut impl Read, len: u64) -> io::Result<()> {
+        let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
+        let mut copied = 0;
+        while copied < len {
+            let want = (len - copied).min(COPY_CHUNK_BYTES as u64) as usize;
+            let read = reader.read(&mut chunk[..want])?;
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            let at = self.len;
+            self.write_at(at, &chunk[..read])?;
+            copied += read as u64;
+        }
+        Ok(())
+    }
+
+    /// Appends another buffer's content, 1 MiB at a time (turning an append-only buffer into
+    /// a whole-file buffer without holding either in memory).
+    pub fn append_from(&mut self, other: &WriteBuffer) -> io::Result<()> {
+        let mut offset = 0;
+        while offset < other.len {
+            let chunk = other.read_at(offset, COPY_CHUNK_BYTES as u32)?;
+            let at = self.len;
+            self.write_at(at, &chunk)?;
+            offset += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Removes the first `count` bytes (an append buffer after its first `count` bytes were
+    /// saved), shifting the rest down 1 MiB at a time.
+    pub fn drop_front(&mut self, count: u64) -> io::Result<()> {
+        let count = count.min(self.len);
+        let remaining = self.len - count;
+        let mut moved = 0;
+        while moved < remaining {
+            let chunk = self.read_at(count + moved, COPY_CHUNK_BYTES as u32)?;
+            self.file.write_all_at(&chunk, moved)?;
+            moved += chunk.len() as u64;
+        }
+        self.set_len(remaining)
+    }
+
+    /// The upload body and the SHA-256 (lowercase hex) of exactly what it sends. In memory
+    /// (so the client can retry it) up to 64 MiB, else streamed from the temp file (sent
+    /// once; a failed upload keeps its buffer for the next `flush`/`fsync`).
+    pub fn upload_body(&self) -> io::Result<(reqwest::Body, String)> {
+        if self.len <= IN_MEMORY_UPLOAD_MAX_BYTES {
+            let bytes = self.read_all()?;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            return Ok((reqwest::Body::from(bytes), sha));
+        }
+        let sha = self.sha256()?;
+        let mut reader = self.file.try_clone()?;
+        reader.seek(SeekFrom::Start(0))?;
+        let file = tokio::fs::File::from_std(reader);
+        let limited = tokio::io::AsyncReadExt::take(file, self.len);
+        Ok((
+            reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(limited)),
+            sha,
+        ))
+    }
+
+    fn sha256(&self) -> io::Result<String> {
+        let mut hasher = Sha256::new();
+        let mut offset = 0;
+        while offset < self.len {
+            let chunk = self.read_at(offset, COPY_CHUNK_BYTES as u32)?;
+            hasher.update(&chunk);
+            offset += chunk.len() as u64;
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
+}
+
+/// An upload whose outcome is unknown: the next commit reuses its key (Concurrency model
+/// rule 4). `sent_len` is the length that upload sent (an append's bytes, or the whole file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingUpload {
+    pub key: Uuid,
+    pub sent_len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferMode {
+    /// The buffer holds the whole file.
+    Whole,
+    /// `O_APPEND` without reading: the buffer holds only bytes after `base_size`.
+    Append { base_size: u64 },
+}
+
+/// One file's pending changes, shared by every write handle on it in this mount.
+pub struct WriteState {
+    pub ino: Ino,
+    pub buffer: WriteBuffer,
+    pub mode: BufferMode,
+    /// Changed since the last upload (a write, a plain create, `O_TRUNC`, a truncate).
+    pub dirty: bool,
+    /// False for a plain create not uploaded yet (its upload uses `If-None-Match: *`).
+    pub on_server: bool,
+    /// The condition of the next save (spec "The base ETag").
+    pub base_etag: Option<String>,
+    pub handles: u32,
+    /// A save was rejected (`ESTALE`): the buffer was discarded and every later write or
+    /// save on these handles fails until they are closed.
+    pub lost: bool,
+    /// An upload whose response never arrived; the next commit reuses its key.
+    pub pending: Option<PendingUpload>,
+}
+
+impl WriteState {
+    /// A clean whole-file state of a file on the server, with one handle; callers adjust
+    /// the fields that differ (a plain create is dirty and not on the server yet).
+    pub fn new(ino: Ino, buffer: WriteBuffer, base_etag: Option<String>) -> Self {
+        Self {
+            ino,
+            buffer,
+            mode: BufferMode::Whole,
+            dirty: false,
+            on_server: true,
+            base_etag,
+            handles: 1,
+            lost: false,
+            pending: None,
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        match self.mode {
+            BufferMode::Whole => self.buffer.len(),
+            BufferMode::Append { base_size } => base_size + self.buffer.len(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_past_the_end_grow_the_buffer_and_truncate_shrinks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, b"abcd").unwrap();
+        buffer.write_at(1, b"XY").unwrap();
+        assert_eq!(&buffer.read_all().unwrap()[..], b"aXYd");
+        buffer.set_len(2).unwrap();
+        assert_eq!(&buffer.read_all().unwrap()[..], b"aX");
+    }
+
+    #[test]
+    fn append_from_turns_a_suffix_into_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut suffix = WriteBuffer::new(dir.path()).unwrap();
+        suffix.write_at(0, b"row\n").unwrap();
+        let mut whole = WriteBuffer::new(dir.path()).unwrap();
+        whole.copy_from(&mut &b"old\n"[..], 4).unwrap();
+        whole.append_from(&suffix).unwrap();
+        assert_eq!(&whole.read_all().unwrap()[..], b"old\nrow\n");
+    }
+
+    #[test]
+    fn drop_front_keeps_the_unsent_tail_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        let data: Vec<u8> = (0..(3 * COPY_CHUNK_BYTES + 17))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        buffer.write_at(0, &data).unwrap();
+        buffer.drop_front(COPY_CHUNK_BYTES as u64 + 5).unwrap();
+        assert_eq!(
+            &buffer.read_all().unwrap()[..],
+            &data[COPY_CHUNK_BYTES + 5..]
+        );
+    }
+
+    #[test]
+    fn the_upload_hash_matches_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, b"hello").unwrap();
+        let (_, sha) = buffer.upload_body().unwrap();
+        assert_eq!(
+            sha,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+    }
+}

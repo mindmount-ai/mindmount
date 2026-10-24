@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::ops::Range;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use agent_fs_client::{
     Client, ClientError, Fetched, ReadBatchPage, ReadBatchPrefixRequest, WriteCondition,
@@ -20,7 +20,7 @@ pub type RemoteResult<T> = Result<T, ClientError>;
 /// The server's list page size (spec: list pages of 1,000).
 pub const LIST_PAGE_SIZE: usize = 1000;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
     Stat,
     List,
@@ -95,11 +95,38 @@ pub struct Health {
     pub last_error: Option<String>,
 }
 
+/// Holds requests of one kind until released — lets tests pause a request mid-operation to
+/// check the Concurrency model's interleavings. Production mounts never create one.
+pub struct Hold {
+    kind: RequestKind,
+    open: tokio::sync::watch::Sender<bool>,
+    entered: tokio::sync::Notify,
+}
+
+impl Hold {
+    /// Returns once a request is waiting at the hold.
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Lets every held request (and every later one) through.
+    pub fn release(&self) {
+        let _ = self.open.send(true);
+    }
+
+    async fn pass(&self) {
+        let mut open = self.open.subscribe();
+        self.entered.notify_one();
+        let _ = open.wait_for(|open| *open).await;
+    }
+}
+
 pub struct Remote {
     client: Client,
     permits: Semaphore,
     counters: Counters,
     health: Mutex<Health>,
+    hold: Mutex<Option<Arc<Hold>>>,
 }
 
 impl Remote {
@@ -109,7 +136,21 @@ impl Remote {
             permits: Semaphore::new(max_in_flight),
             counters: Counters::default(),
             health: Mutex::new(Health::default()),
+            hold: Mutex::new(None),
         }
+    }
+
+    /// Test seam: requests of `kind` wait (holding their in-flight permit, like requests to
+    /// a slow server) until the returned hold is released.
+    pub fn hold(&self, kind: RequestKind) -> Arc<Hold> {
+        let (open, _) = tokio::sync::watch::channel(false);
+        let hold = Arc::new(Hold {
+            kind,
+            open,
+            entered: tokio::sync::Notify::new(),
+        });
+        *self.hold.lock().unwrap() = Some(hold.clone());
+        hold
     }
 
     async fn call<T>(
@@ -123,6 +164,15 @@ impl Remote {
             .await
             .expect("the semaphore is never closed");
         self.counter(kind).fetch_add(1, Ordering::Relaxed);
+        let hold = self
+            .hold
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|hold| hold.kind == kind && !*hold.open.borrow());
+        if let Some(hold) = hold {
+            hold.pass().await;
+        }
         let result = request.await;
         self.record(&result);
         result

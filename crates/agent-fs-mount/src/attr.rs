@@ -157,6 +157,12 @@ impl OpenMode {
     }
 }
 
+/// `setattr` changes the mount acts on; mode, owner and times are accepted and not stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SetAttr {
+    pub size: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opened {
     pub fh: u64,

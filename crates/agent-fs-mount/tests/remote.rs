@@ -1,14 +1,13 @@
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_fs_client::{Auth, Client, ClientConfig, RetryPolicy};
-use agent_fs_mount::remote::Remote;
-use agent_fs_proto::path::FsPath;
+use agent_fs_client::{Auth, Client};
+use agent_fs_mount::attr::ROOT_INO;
+use agent_fs_mount::remote::{Remote, RequestKind};
 use agent_fs_testkit::TestServer;
-
-fn p(raw: &str) -> FsPath {
-    FsPath::parse(raw).unwrap()
-}
+use common::{Harness, no_retry_config, p};
 
 #[tokio::test]
 async fn counts_requests_and_records_health() {
@@ -31,16 +30,6 @@ async fn counts_requests_and_records_health() {
 #[tokio::test]
 async fn an_unreachable_server_is_reported_and_fails_fast() {
     // Nothing listens on this port: connection refused.
-    let config = ClientConfig {
-        request_timeout: Duration::from_secs(2),
-        connect_timeout: Duration::from_secs(1),
-        stall_timeout: Duration::from_secs(2),
-        min_upload_bytes_per_sec: 1 << 20,
-        retry: RetryPolicy {
-            attempts: 1,
-            delays: vec![],
-        },
-    };
     let client = Client::with_config(
         "http://127.0.0.1:9",
         Auth::Open {
@@ -49,7 +38,7 @@ async fn an_unreachable_server_is_reported_and_fails_fast() {
             groups: vec![],
             scope: None,
         },
-        config,
+        no_retry_config(),
     );
     let remote = Remote::new(client, 8);
     let started = Instant::now();
@@ -61,8 +50,7 @@ async fn an_unreachable_server_is_reported_and_fails_fast() {
 #[tokio::test]
 async fn releases_its_permit_after_every_request() {
     // One permit, ten concurrent requests (some failing): they only all finish if each request,
-    // successful or not, gives its permit back. The in-flight cap itself is tested with
-    // `Remote::hold` (Task 7).
+    // successful or not, gives its permit back.
     let server = TestServer::spawn().await;
     server.client().put(&p("/a.txt"), "hi", None).await.unwrap();
     let remote = Arc::new(Remote::new(server.client(), 1));
@@ -83,4 +71,32 @@ async fn releases_its_permit_after_every_request() {
         task.await.unwrap();
     }
     assert_eq!(remote.counts().stat, 10);
+}
+
+#[tokio::test]
+async fn the_mount_never_has_more_than_max_in_flight_requests_outstanding() {
+    const MAX_IN_FLIGHT: usize = 2;
+    const LOOKUPS: usize = 5;
+    let h = Harness::with_config(|c| c.max_in_flight = MAX_IN_FLIGHT).await;
+    // Held requests keep their permit, like requests to a slow server.
+    let hold = h.core.hold_requests(RequestKind::Stat);
+    let before = h.counts();
+    let lookups: Vec<_> = (0..LOOKUPS)
+        .map(|i| {
+            let core = h.core.clone();
+            tokio::spawn(async move { core.lookup(ROOT_INO, &format!("f{i}")).await })
+        })
+        .collect();
+    hold.entered().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        h.counts().since(&before).stat,
+        MAX_IN_FLIGHT as u64,
+        "the other lookups wait for a permit"
+    );
+    hold.release();
+    for lookup in lookups {
+        lookup.await.unwrap().unwrap();
+    }
+    assert_eq!(h.counts().since(&before).stat, LOOKUPS as u64);
 }

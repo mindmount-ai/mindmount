@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod proxy;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +43,12 @@ impl Harness {
     }
 
     pub async fn build(principal: Option<&str>, customize: impl FnOnce(&mut MountConfig)) -> Self {
-        Self::over(TestServer::spawn().await, principal, customize)
+        let server = TestServer::spawn().await;
+        let client = match principal {
+            Some(principal) => server.client_as(principal, &[]),
+            None => server.client(),
+        };
+        Self::over(server, client, customize)
     }
 
     /// A second mount over the same server and tenant (two-mount tests).
@@ -50,21 +57,27 @@ impl Harness {
             base_url: self.server.base_url.clone(),
             tenant: self.server.tenant.clone(),
         };
-        Self::over(server, None, |_| {})
+        let client = server.client();
+        Self::over(server, client, |_| {})
     }
 
-    fn over(
-        server: TestServer,
-        principal: Option<&str>,
-        customize: impl FnOnce(&mut MountConfig),
-    ) -> Self {
+    /// A mount whose requests go through a breakable proxy, with 1 s timeouts and no client
+    /// retries (so the mount's own retry rules are what the test sees).
+    pub async fn behind_proxy() -> (Harness, proxy::Proxy) {
+        let server = TestServer::spawn().await;
+        let proxy = proxy::Proxy::start(&server.base_url).await;
+        let client = Client::with_config(
+            proxy.url.clone(),
+            server.open_auth(None, &[]),
+            no_retry_config(),
+        );
+        (Self::over(server, client, |_| {}), proxy)
+    }
+
+    fn over(server: TestServer, client: Client, customize: impl FnOnce(&mut MountConfig)) -> Self {
         let cache = tempfile::tempdir().unwrap();
         let mut config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
         customize(&mut config);
-        let client = match principal {
-            Some(principal) => server.client_as(principal, &[]),
-            None => server.client(),
-        };
         let notifier = Arc::new(RecordingNotifier::default());
         let core = MountCore::new(config, client, notifier.clone()).unwrap();
         Self {
@@ -155,11 +168,42 @@ impl Harness {
         let parent = self.ino(path.parent().unwrap().as_str()).await;
         (parent, path.name().to_owned())
     }
+
+    /// Python `open(path, "w").write(data)`: create (or truncate), one write, close.
+    pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<(), Errno> {
+        let fh = match self.try_ino(path).await? {
+            Some(ino) => {
+                let mode = OpenMode {
+                    write: true,
+                    truncate: true,
+                    ..OpenMode::default()
+                };
+                self.core.open(ino, mode).await?.fh
+            }
+            None => {
+                let (parent, name) = self.parent_and_name(path).await;
+                let mode = OpenMode {
+                    write: true,
+                    ..OpenMode::default()
+                };
+                self.core.create(parent, &name, mode).await?.1.fh
+            }
+        };
+        let result = async {
+            self.core
+                .write(fh, 0, bytes::Bytes::copy_from_slice(data))
+                .await?;
+            self.core.flush(fh).await
+        }
+        .await;
+        self.core.release(fh).await;
+        result
+    }
 }
 
-/// A core whose server port refuses connections, with a short timeout and no retries.
-pub fn unreachable_core() -> MountCore {
-    let config = ClientConfig {
+/// 1 s timeouts and a single attempt: failures reach the test at once.
+pub fn no_retry_config() -> ClientConfig {
+    ClientConfig {
         request_timeout: Duration::from_secs(1),
         connect_timeout: Duration::from_millis(500),
         stall_timeout: Duration::from_secs(1),
@@ -168,7 +212,11 @@ pub fn unreachable_core() -> MountCore {
             attempts: 1,
             delays: vec![],
         },
-    };
+    }
+}
+
+/// A core whose server port refuses connections, with a short timeout and no retries.
+pub fn unreachable_core() -> MountCore {
     let client = Client::with_config(
         "http://127.0.0.1:9",
         Auth::Open {
@@ -177,7 +225,7 @@ pub fn unreachable_core() -> MountCore {
             groups: vec![],
             scope: None,
         },
-        config,
+        no_retry_config(),
     );
     let cache = std::env::temp_dir().join(format!("agent-fs-mount-{}", uuid::Uuid::new_v4()));
     MountCore::new(

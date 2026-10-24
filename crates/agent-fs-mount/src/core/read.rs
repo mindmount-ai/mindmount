@@ -9,6 +9,7 @@ use bytes::{Bytes, BytesMut};
 use uuid::Uuid;
 
 use crate::attr::{ERRORS_FILE_INO, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO};
+use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 
@@ -19,6 +20,8 @@ pub(crate) enum ReadSource {
     Whole(Arc<std::fs::File>),
     /// A large file read by version-pinned ranges.
     Ranged(Arc<RangedFile>),
+    /// A read-only handle on a file this mount is writing (Concurrency model rule 3).
+    Buffer(Arc<tokio::sync::Mutex<WriteState>>),
 }
 
 pub(crate) struct RangedFile {
@@ -40,6 +43,23 @@ impl MountCore {
         if mode.write || mode.truncate {
             return self.open_for_write(ino, mode).await;
         }
+        // Read your own writes: a pending create or a file open for writing in this mount
+        // is read from its buffer, never from the (older or absent) server copy.
+        if let Some(state) = self.write_state(ino) {
+            let fh = self.new_fh();
+            self.inner.handles.lock().unwrap().insert(
+                fh,
+                Handle::Read {
+                    ino,
+                    source: ReadSource::Buffer(state),
+                },
+            );
+            return Ok(Opened {
+                fh,
+                keep_cache: false,
+                direct_io: false,
+            });
+        }
         let path = self.path_of(ino)?;
         let meta = self.meta_for_open(&path).await?;
         match Kind::of(&meta) {
@@ -54,13 +74,14 @@ impl MountCore {
         self.open_whole(ino, &path, &meta).await
     }
 
-    /// Write opens arrive in Task 7; until then the mount is effectively read-only.
-    pub(crate) async fn open_for_write(&self, _ino: Ino, _mode: OpenMode) -> Result<Opened, Errno> {
-        Err(Errno::EROFS)
-    }
-
     pub async fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Bytes, Errno> {
-        let (ino, source) = {
+        // Clone the handle's source out of the table: no std mutex is held across an await.
+        enum Source {
+            Whole(Arc<std::fs::File>),
+            Ranged(Ino, Arc<RangedFile>),
+            Buffer(Arc<tokio::sync::Mutex<WriteState>>, bool),
+        }
+        let source = {
             let handles = self.inner.handles.lock().unwrap();
             match handles.get(&fh).ok_or(Errno::EBADF)? {
                 Handle::Virtual(bytes) => {
@@ -69,23 +90,36 @@ impl MountCore {
                     return Ok(bytes.slice(start..end));
                 }
                 Handle::Read {
-                    ino,
                     source: ReadSource::Whole(file),
-                } => (*ino, ReadSource::Whole(file.clone())),
+                    ..
+                } => Source::Whole(file.clone()),
                 Handle::Read {
                     ino,
                     source: ReadSource::Ranged(file),
-                } => (*ino, ReadSource::Ranged(file.clone())),
+                } => Source::Ranged(*ino, file.clone()),
+                Handle::Read {
+                    source: ReadSource::Buffer(state),
+                    ..
+                } => Source::Buffer(state.clone(), true),
+                Handle::Write {
+                    state, readable, ..
+                } => Source::Buffer(state.clone(), *readable),
             }
         };
         match source {
-            ReadSource::Whole(file) => read_at(&file, offset, size),
-            ReadSource::Ranged(file) => self.read_ranged(ino, &file, offset, size).await,
+            Source::Whole(file) => read_at(&file, offset, size),
+            Source::Ranged(ino, file) => self.read_ranged(ino, &file, offset, size).await,
+            Source::Buffer(state, readable) => {
+                self.read_from_buffer(state, readable, offset, size).await
+            }
         }
     }
 
     pub async fn release(&self, fh: u64) {
-        self.inner.handles.lock().unwrap().remove(&fh);
+        let handle = self.inner.handles.lock().unwrap().remove(&fh);
+        if let Some(Handle::Write { ino, state, .. }) = handle {
+            self.release_write(ino, state).await;
+        }
     }
 
     fn open_virtual(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
