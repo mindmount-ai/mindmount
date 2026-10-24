@@ -43,9 +43,6 @@ impl MountCore {
             return self.open_for_write(ino, mode).await;
         }
         let path = self.path_of(ino)?;
-        if let Some(opened) = self.revalidate_cached_whole(ino, &path).await? {
-            return Ok(opened);
-        }
         let meta = self.meta_for_open(&path).await?;
         match Kind::of(&meta) {
             Kind::Dir => return Err(Errno::EISDIR),
@@ -123,29 +120,9 @@ impl MountCore {
         self.fetch_meta(path).await?.ok_or(Errno::ENOENT)
     }
 
-    /// Spec "Content": without a fresh record, a file this mount holds whole is checked
-    /// with one `GET` + `If-None-Match` instead of a `stat`; a `304` serves the cached copy.
-    /// `None` when the record is fresh or nothing is cached (the caller stats as usual).
-    /// A file that grew past `whole_file_max_bytes` since it was cached arrives whole here
-    /// and is served whole this once; the next open's fresh record sends it to ranged reads.
-    async fn revalidate_cached_whole(
-        &self,
-        ino: Ino,
-        path: &FsPath,
-    ) -> Result<Option<Opened>, Errno> {
-        if self.inner.meta.lock().unwrap().fresh(path).is_some() {
-            return Ok(None);
-        }
-        let Some(cached) = self.cached_whole(ino) else {
-            return Ok(None);
-        };
-        self.fetch_whole(ino, path, Some(cached), None)
-            .await
-            .map(Some)
-    }
-
     /// Spec "Content": a fresh record whose version is cached opens with no request;
-    /// otherwise `GET` with `If-None-Match`.
+    /// otherwise `GET` with `If-None-Match`. `meta` is always fresh here (`meta_for_open`),
+    /// so a file that grew past `whole_file_max_bytes` never reaches this whole-body `GET`.
     async fn open_whole(&self, ino: Ino, path: &FsPath, meta: &EntryMeta) -> Result<Opened, Errno> {
         let recorded = meta
             .node_id
@@ -183,7 +160,14 @@ impl MountCore {
                         Fetched::Content { bytes, etag } => {
                             self.store_whole(path, recorded, &bytes, etag)?
                         }
-                        Fetched::NotModified => return Err(Errno::EIO),
+                        Fetched::NotModified => {
+                            return Err(self.log_failure(
+                                "read",
+                                path,
+                                Errno::EIO,
+                                "not modified answer to an unconditional GET",
+                            ));
+                        }
                     },
                 }
             }
@@ -220,7 +204,9 @@ impl MountCore {
         bytes: &[u8],
         etag: String,
     ) -> Result<(ContentKey, String, std::fs::File), Errno> {
-        let (node, version) = parse_etag(&etag).ok_or(Errno::EIO)?;
+        let (node, version) = parse_etag(&etag).ok_or_else(|| {
+            self.log_failure("read", path, Errno::EIO, &format!("unreadable ETag {etag}"))
+        })?;
         let key = ContentKey::whole(node, version);
         if Some(key) != recorded {
             // The record describes another version: re-stat on next getattr.

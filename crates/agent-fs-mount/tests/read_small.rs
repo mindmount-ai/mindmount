@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use agent_fs_mount::OpenMode;
 use agent_fs_mount::attr::STATUS_FILE_INO;
-use common::Harness;
+use agent_fs_mount::errno::Errno;
+use common::{Harness, p};
 
 #[tokio::test]
 async fn reads_a_small_file() {
@@ -45,7 +46,7 @@ async fn after_freshness_a_lookup_refreshes_the_record_so_open_sends_no_request(
 }
 
 #[tokio::test]
-async fn a_stale_record_at_open_costs_one_conditional_get_and_reuses_the_cached_copy() {
+async fn a_stale_record_at_open_costs_one_stat_and_reuses_the_cached_copy() {
     let h = Harness::new().await;
     h.put("/a.txt", "hello").await;
     let ino = h.ino("/a.txt").await;
@@ -56,9 +57,9 @@ async fn a_stale_record_at_open_costs_one_conditional_get_and_reuses_the_cached_
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let spent = h.counts().since(&before);
     assert_eq!(
-        (spent.get, spent.total()),
-        (1, 1),
-        "one conditional GET, no stat"
+        (spent.stat, spent.get, spent.total()),
+        (1, 0, 1),
+        "one stat, no content GET"
     );
     assert!(opened.keep_cache);
     assert_eq!(
@@ -68,9 +69,44 @@ async fn a_stale_record_at_open_costs_one_conditional_get_and_reuses_the_cached_
     assert_eq!(
         h.cached_content_files(),
         cached,
-        "not modified: the cached copy is served, not rewritten"
+        "unchanged: the cached copy is served, not rewritten"
     );
     h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn a_cached_file_grown_past_the_whole_file_limit_downloads_no_body_at_open() {
+    const WHOLE_FILE_MAX_BYTES: u64 = 16;
+    let h = Harness::with_config(|config| config.whole_file_max_bytes = WHOLE_FILE_MAX_BYTES).await;
+    h.put("/a.txt", "small").await;
+    let ino = h.ino("/a.txt").await;
+    h.read_file("/a.txt").await.unwrap();
+    h.put("/a.txt", "x".repeat(4 * WHOLE_FILE_MAX_BYTES as usize))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let before = h.counts();
+    let opened = h.core.open(ino, OpenMode::read_only()).await;
+    let spent = h.counts().since(&before);
+    assert_eq!((spent.stat, spent.get), (1, 0), "a stat, no content GET");
+    // Task 6 replaces the ranged stub's EFBIG with a ranged handle.
+    assert_eq!(opened, Err(Errno::EFBIG), "took the ranged path");
+}
+
+#[tokio::test]
+async fn a_404_at_open_invalidates_the_record() {
+    let h = Harness::new().await;
+    h.put("/a.txt", "hello").await;
+    let ino = h.ino("/a.txt").await; // fresh record, content not cached
+    h.api().delete(&p("/a.txt")).await.unwrap();
+    let opened = h.core.open(ino, OpenMode::read_only()).await;
+    assert_eq!(opened, Err(Errno::ENOENT));
+    let before = h.counts();
+    assert_eq!(h.core.getattr(ino).await, Err(Errno::ENOENT));
+    assert_eq!(
+        h.counts().since(&before).stat,
+        1,
+        "the record was dropped, so getattr asks the server"
+    );
 }
 
 #[tokio::test]
