@@ -23,10 +23,10 @@ pub struct MountArgs {
     #[arg(long, env = "AGENT_FS_TOKEN_FILE")]
     pub token_file: Option<PathBuf>,
     /// Owner shown for every entry (the workload's user); defaults to this process's user.
-    #[arg(long)]
+    #[arg(long, requires = "gid")]
     pub uid: Option<u32>,
-    /// Group shown for every entry; defaults to this process's group.
-    #[arg(long)]
+    /// Group shown for every entry (with --uid); defaults to this process's group.
+    #[arg(long, requires = "uid")]
     pub gid: Option<u32>,
     /// Parent of this mount's own work folder (content cache, write buffers). Several mounts
     /// may share it; only folders created by agent-fs mounts are ever removed.
@@ -99,7 +99,7 @@ mod tests {
             read_only: true,
             token_file: None,
             uid: Some(1000),
-            gid: None,
+            gid: Some(2000),
             cache_dir: DEFAULT_CACHE_DIR.into(),
             config: None,
         }
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(config.root.as_str(), "/team");
         assert!(config.read_only);
         assert_eq!(config.uid, 1000);
-        assert_eq!(config.gid, agent_fs_mount::runner::process_owner().1);
+        assert_eq!(config.gid, 2000);
         assert_eq!(config.server_label, "http://fs:1");
     }
 

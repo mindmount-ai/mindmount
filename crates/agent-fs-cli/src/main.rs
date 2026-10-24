@@ -105,7 +105,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             agent_fs_server::app::serve(Config::load(config.as_deref())?).await
         }
         Command::File(command) => commands::run(&cli.connection, command).await,
-        // The runner blocks on its own tokio runtime, so it needs a thread outside this one.
+        // The runner builds and blocks on its own tokio runtime. `spawn_blocking` threads
+        // carry this runtime's context, where that panics, so use a plain thread.
         #[cfg(all(feature = "mount", target_os = "linux"))]
         Command::Mount(args) => {
             let connection = cli.connection;
@@ -223,5 +224,16 @@ mod tests {
         };
         assert!(args.read_only);
         assert_eq!(args.root, "/");
+    }
+
+    #[cfg(all(feature = "mount", target_os = "linux"))]
+    #[test]
+    fn mount_owner_needs_both_uid_and_gid() {
+        assert!(Cli::try_parse_from(["agent-fs", "mount", "/mnt/fs", "--uid", "1000"]).is_err());
+        assert!(Cli::try_parse_from(["agent-fs", "mount", "/mnt/fs", "--gid", "1000"]).is_err());
+        assert!(
+            Cli::try_parse_from(["agent-fs", "mount", "/mnt/fs", "--uid", "1", "--gid", "2"])
+                .is_ok()
+        );
     }
 }

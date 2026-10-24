@@ -17,7 +17,10 @@ use crate::core::MountCore;
 const FSNAME: &str = "agent-fs";
 /// Requests are dispatched to tokio at once, so one kernel-reading thread is enough.
 const FUSE_LOOP_THREADS: usize = 1;
-const STALE_MOUNT_HELPER: &str = "fusermount3";
+const UNMOUNT_HELPER: &str = "fusermount3";
+/// After saving buffers, how long a signalled mount waits for its FUSE loop to end
+/// (it ends once no process uses the detached mount any more).
+const FUSE_LOOP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The calling process's user and group (the default owner shown for entries).
 pub fn process_owner() -> (u32, u32) {
@@ -47,10 +50,9 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     };
 
     let filesystem = AgentFs::new(core.clone(), runtime.handle().clone());
-    let mut session = fuser::Session::new(filesystem, mountpoint, &options)?;
+    let session = fuser::Session::new(filesystem, mountpoint, &options)?;
     let _ = notifier_slot.set(session.notifier());
-    let mut unmounter = session.unmount_callable();
-    let (loop_ended, ended) = tokio::sync::oneshot::channel::<()>();
+    let (loop_ended, mut ended) = tokio::sync::oneshot::channel::<()>();
     let fuse_loop = std::thread::Builder::new()
         .name("agent-fs-fuse".into())
         .spawn(move || {
@@ -60,24 +62,76 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
         })?;
     tracing::info!(mountpoint = %mountpoint.display(), "mounted");
 
-    let signalled = runtime.block_on(async {
+    let ending = runtime.block_on(async {
         tokio::select! {
-            () = termination() => true,
-            _ = ended => false,
+            () = termination() => Ending::Signalled,
+            _ = &mut ended => Ending::Unmounted,
         }
     });
-    let report = runtime.block_on(core.shutdown(flush_deadline));
-    tracing::info!(
-        saved = report.saved,
-        failed = report.failed.len(),
-        "flushed dirty buffers"
-    );
-    if signalled {
-        unmounter.unmount()?;
+    for step in shutdown_steps(ending) {
+        match step {
+            Step::Detach => {
+                if let Err(error) = detach(mountpoint) {
+                    tracing::error!(%error, mountpoint = %mountpoint.display(), "could not detach the mount");
+                }
+            }
+            Step::SaveBuffers => {
+                let report = runtime.block_on(core.shutdown(flush_deadline));
+                tracing::info!(
+                    saved = report.saved,
+                    failed = report.failed.len(),
+                    "flushed dirty buffers"
+                );
+            }
+            Step::AwaitLoop => {
+                // A finished oneshot must not be polled again.
+                let finished = ending == Ending::Unmounted
+                    || runtime
+                        .block_on(tokio::time::timeout(FUSE_LOOP_EXIT_WAIT, &mut ended))
+                        .is_ok();
+                if !finished {
+                    // Process exit closes /dev/fuse; the next start clears a stale mount.
+                    tracing::warn!(
+                        wait = ?FUSE_LOOP_EXIT_WAIT,
+                        "the mount is still in use; exiting without waiting for it"
+                    );
+                    runtime.shutdown_background();
+                    return Ok(());
+                }
+                tracing::info!("the FUSE loop ended");
+            }
+        }
     }
     fuse_loop
         .join()
         .map_err(|_| io::Error::other("the FUSE loop panicked"))?
+}
+
+/// What ended the mount's normal life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    /// SIGTERM or SIGINT.
+    Signalled,
+    /// Someone unmounted it; the FUSE loop has already ended.
+    Unmounted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Lazy unmount: new lookups stop, open descriptors keep working and their
+    /// close-time flush still saves.
+    Detach,
+    /// Upload every dirty buffer within the configured deadline.
+    SaveBuffers,
+    /// Wait a bounded time for the FUSE loop; a mount still in use does not block exit.
+    AwaitLoop,
+}
+
+fn shutdown_steps(ending: Ending) -> &'static [Step] {
+    match ending {
+        Ending::Signalled => &[Step::Detach, Step::SaveBuffers, Step::AwaitLoop],
+        Ending::Unmounted => &[Step::SaveBuffers, Step::AwaitLoop],
+    }
 }
 
 fn session_config(read_only: bool) -> fuser::Config {
@@ -113,8 +167,7 @@ async fn termination() {
     }
 }
 
-/// A previous mount process died: its mount point answers ENOTCONN. Detach it lazily
-/// (root), or ask `fusermount3 -u -z` (non-root).
+/// A previous mount process died: its mount point answers ENOTCONN.
 fn clear_stale_mount(mountpoint: &Path) -> io::Result<()> {
     let Err(error) = std::fs::metadata(mountpoint) else {
         return Ok(());
@@ -123,12 +176,17 @@ fn clear_stale_mount(mountpoint: &Path) -> io::Result<()> {
         return Ok(());
     }
     tracing::warn!(mountpoint = %mountpoint.display(), "clearing a stale mount");
+    detach(mountpoint)
+}
+
+/// Unmounts lazily: directly (root), or through `fusermount3 -u -z` (non-root).
+fn detach(mountpoint: &Path) -> io::Result<()> {
     let path = CString::new(mountpoint.as_os_str().as_bytes())?;
     // SAFETY: `path` is a valid NUL-terminated string for the duration of the call.
     if unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH) } == 0 {
         return Ok(());
     }
-    let status = std::process::Command::new(STALE_MOUNT_HELPER)
+    let status = std::process::Command::new(UNMOUNT_HELPER)
         .args(["-u", "-z"])
         .arg(mountpoint)
         .status()?;
@@ -136,7 +194,7 @@ fn clear_stale_mount(mountpoint: &Path) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "could not clear the stale mount at {}",
+            "could not detach the mount at {}",
             mountpoint.display()
         )))
     }
@@ -165,6 +223,22 @@ mod tests {
         let options = session_config(false);
         assert_eq!(options.acl, SessionACL::All);
         assert!(options.mount_options.contains(&MountOption::AutoUnmount));
+    }
+
+    #[test]
+    fn a_signal_detaches_before_saving_and_waits_last() {
+        assert_eq!(
+            shutdown_steps(Ending::Signalled),
+            [Step::Detach, Step::SaveBuffers, Step::AwaitLoop]
+        );
+    }
+
+    #[test]
+    fn an_external_unmount_only_saves() {
+        assert_eq!(
+            shutdown_steps(Ending::Unmounted),
+            [Step::SaveBuffers, Step::AwaitLoop]
+        );
     }
 
     #[test]
