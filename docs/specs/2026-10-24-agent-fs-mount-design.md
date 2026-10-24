@@ -123,7 +123,7 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 | Attribute / entry TTL given to the kernel | 1 s (never 0) |
 | Negative (not found) TTL | 1 s, only after a real `404` |
 | Metadata record freshness | 1 s |
-| Content cache | disk LRU, 1 GiB, in the sidecar's storage |
+| Content cache | disk LRU, 1 GiB, in the mount's own folder (see below) |
 | Whole-file fetch threshold | 8 MiB (larger files use ranges) |
 | Range chunk | 1 MiB, plus one chunk read-ahead on sequential reads |
 | Metadata request timeout | 10 s |
@@ -132,6 +132,14 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 | Requests in flight | 64 |
 | Shutdown flush deadline | 20 s |
 | Rejected names | see "Rejected names" |
+
+**The mount's own folder.** `--cache-dir` (default `/var/cache/agent-fs`) is a parent
+folder that several mounts may share. Each mount creates its own `mount-<random>/`
+folder there, with a marker file it holds an exclusive lock on for its lifetime, and
+keeps its content cache and write buffers only inside it. At start it removes sibling
+folders only when they carry the marker and their lock is free (left by a crashed
+mount); it never removes anything else, and never the parent itself. On a clean exit it
+removes its own folder.
 
 ## Read path and caching
 
@@ -183,6 +191,10 @@ calls instead of one per folder and one per file. A plain `ls` never prefetches.
   being read recursively, where the snapshot's names may be up to 1 s old.
 - Changed content and attributes: within 1 s. A reader sees either the old or the new
   version, never a mix.
+- **Within one mount, a reader sees unsaved writes.** While a file has a write buffer in
+  this mount (a new file not uploaded yet, or a file open for writing), every open of it
+  — including a read-only open from another descriptor — reads that buffer, not the
+  server's older copy (or a `404` for a new file).
 
 ## Write path and conflicts
 
@@ -203,6 +215,16 @@ calls instead of one per folder and one per file. A plain `ls` never prefetches.
 - Open for write without `O_TRUNC` loads the current content into the buffer (from the
   content cache when current), so partial overwrites are correct. With `O_TRUNC` the
   buffer starts empty.
+- **Loading streams to disk.** Content loaded into a buffer (a partial write, an append
+  handle switching to whole-file, a truncate) arrives as version-pinned 1 MiB ranges
+  written straight into the temp file, so a small edit to a multi-gigabyte file uses
+  bounded memory.
+- **One file, one sequence of changes.** Each file has a per-mount lock held while its
+  buffer is set up or dropped, while it uploads, and during a `rename`, `unlink` or
+  `truncate` of it (a folder rename also waits for the files being written below it).
+  So two concurrent opens share one buffer, an upload never goes to a name that a rename
+  is changing, and an `unlink` racing a new file's first upload deletes the uploaded file
+  rather than leaving it behind. Reads and writes into the buffer do not take this lock.
 - **Append-only handles** (`O_APPEND`, as `>>` uses) do not load the content. They
   buffer only the new bytes and send them with the server's append operation. A handle
   that seeks or reads switches to the whole-file path (loading the content first).
@@ -284,7 +306,20 @@ request and changes nothing.
 Retries of conditional writes are safe. Every upload, append, delete and move carries
 an `Idempotency-Key` (a random id per operation, reused by its retries). If the first
 attempt succeeded but its response was lost, the retry's precondition fails and the
-server answers with the original operation's result instead of `412`.
+server answers with the original operation's result instead of `412`. The client's
+retries include reading the response body: a connection cut after the headers is
+retried the same way.
+
+**A pending upload keeps its key across flushes.** When an upload's outcome stays
+unknown after the client's retries (timeout, dropped connection, `5xx`), the mount keeps
+its key, and the next `flush` or `fsync` sends under that same key:
+- a whole-file buffer is sent as it is *now*; if the response's SHA-256 differs from what
+  was sent, the server replayed the earlier attempt, so the mount takes that result as
+  the new base and uploads the current buffer once more, with a new key;
+- an append buffer re-sends exactly the bytes the lost append sent (appended bytes never
+  change), then any bytes written since, with a new key.
+A false `ESTALE` from a lost response is therefore impossible, and later writes are never
+silently dropped by a replay.
 
 ### Folders
 
@@ -451,6 +486,9 @@ database, never on a developer's machine.
    mapping, rejected names, local empty folders, retries after a lost response for each
    write kind (upload, append, delete, move), commit-on-flush for create and truncate,
    write-then-rename-then-close, write-then-unlink-then-close, replacing an open file,
+   a reader seeing unsaved writes (new and existing file), concurrent opens sharing one
+   buffer, a rename or unlink racing a paused upload, a lost response followed by more
+   writes, two mounts sharing a cache folder, bounded memory for a partial write,
    token reload, the status folder. Run in normal `cargo test`, including on
    macOS.
 2. **Server and client tests** for each server change, following the existing

@@ -118,9 +118,10 @@ apps/agent-fs/README.md                               # API notes
   - `Auth::TokenFile(PathBuf)` (new variant; `Bearer` and `Open` stay)
   - `Client::with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Client`; `Client::new` = `with_config(…, ClientConfig::default())`
   - `ClientError::{Timeout, TokenFile(std::io::Error), InvalidToken, MissingHeader(&'static str)}` (new variants; `Api`, `Http`, `Decode` stay); `ClientError::status(&self) -> Option<u16>`
-  - Private, used by later tasks: `enum Retry { Yes, No }`, `Client::send(&self, builder: RequestBuilder, retry: Retry) -> Result<Response>`, `Client::metadata_request(&self, method, path_and_query) -> RequestBuilder`, `Client::upload_timeout(&self, length: Option<u64>) -> Option<Duration>`.
+  - Private, used by later tasks: `enum Retry { Yes, No }`; `struct Buffered { status: StatusCode, headers: HeaderMap, body: Bytes }` with `Buffered::checked(self) -> Result<Buffered>`; `Client::send_buffered(&self, builder: RequestBuilder, retry: Retry) -> Result<Buffered>` (every call that reads its whole response: JSON, NDJSON, `read`, ranged and conditional reads, deletes); `Client::send(&self, builder: RequestBuilder, retry: Retry) -> Result<Response>` (only for `read_response`, which hands the body stream to the caller); `Client::metadata_request(&self, method, path_and_query) -> RequestBuilder`, `Client::upload_timeout(&self, length: Option<u64>) -> Option<Duration>`.
 - Rules:
   - Retries happen on connection errors, timeouts and `5xx`, never on `4xx`. The delays come from `RetryPolicy` (the last delay repeats).
+  - **The retry boundary includes the response body** for every buffered call: a connection that drops or stalls after the headers, while the body is read, is retried exactly like one that failed before them. A retried write is the same request, so it carries the same `Idempotency-Key` (Task 6) and the server replays its first result. Only `read_response` (a stream handed to the caller) is not retried once its headers arrived.
   - A request body that cannot be cloned (a stream) is sent once.
   - `Auth::TokenFile`: the token is the trimmed file content. It is read on first use, read again whenever the file's modification time changes, and read again (forced) after a `401`, followed by one retry. The forced retry does not count as an attempt.
   - Metadata calls (`stat`, `list`, `delete`, `move_path`) get `request_timeout`. Transfers have no total deadline; `stall_timeout` is the client's `read_timeout`. An upload of known length gets `upload_timeout(length)`.
@@ -137,6 +138,7 @@ cd crates/agent-fs-client && cargo add tokio --features time && cargo add uuid -
 Append to `crates/agent-fs-server/tests/client.rs` (keep the existing tests; extend the `use` lines as shown):
 
 ```rust
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -316,6 +318,75 @@ async fn a_401_reads_the_token_file_again_and_retries_once() {
         ["Bearer old", "Bearer old", "Bearer old", "Bearer new"]
     );
     std::fs::remove_file(&file).unwrap();
+}
+
+/// How a broken connection fails after sending the response headers.
+#[derive(Debug, Clone, Copy)]
+enum Break {
+    /// Close the connection: the body never arrives.
+    Cut,
+    /// Send nothing more: the body stalls.
+    Stall,
+}
+
+/// A raw HTTP server. Each connection gets the headers of a `200` with a 5-byte body; the
+/// first `broken` connections then break as `how` says, later ones send `hello`. Returns
+/// the URL and the number of connections served.
+async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = served.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let index = counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut request = vec![0u8; 64 * 1024];
+                let _ = socket.read(&mut request).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+                            content-length: 5\r\nconnection: close\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                if index < broken {
+                    if let Break::Stall = how {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    return;
+                }
+                let _ = socket.write_all(b"hello").await;
+            });
+        }
+    });
+    (url, served)
+}
+
+#[tokio::test]
+async fn a_body_cut_off_after_the_headers_is_retried() {
+    let (url, served) = breaks_after_headers(2, Break::Cut).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
+    assert_eq!(served.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_body_that_stalls_after_the_headers_is_retried() {
+    let (url, served) = breaks_after_headers(1, Break::Stall).await;
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(2)
+    };
+    let fs = Client::with_config(url, open_auth(), config);
+    assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_unconditional_write_is_not_retried_after_a_cut_body() {
+    let (url, served) = breaks_after_headers(1, Break::Cut).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    assert!(fs.put(&p("/a"), "x", None).await.is_err());
+    assert_eq!(served.load(Ordering::SeqCst), 1);
 }
 ```
 
@@ -553,13 +624,59 @@ impl TokenFile {
     }
 }
 
-fn is_transient(outcome: &std::result::Result<Response, reqwest::Error>) -> bool {
+/// A whole response, read inside the attempt that produced it.
+struct Buffered {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Buffered {
+    fn checked(self) -> Result<Self> {
+        if self.status.is_success() {
+            return Ok(self);
+        }
+        Err(ClientError::Api {
+            status: self.status.as_u16(),
+            error: serde_json::from_slice(&self.body).ok(),
+        })
+    }
+}
+
+/// What one attempt produced, as far as retrying is concerned.
+trait Answer {
+    fn status(&self) -> StatusCode;
+}
+
+impl Answer for Response {
+    fn status(&self) -> StatusCode {
+        Response::status(self)
+    }
+}
+
+impl Answer for Buffered {
+    fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+fn is_transient<T: Answer>(outcome: &std::result::Result<T, reqwest::Error>) -> bool {
     match outcome {
-        Ok(response) => response.status().is_server_error(),
-        Err(error) => error.is_connect() || error.is_timeout() || error.is_request(),
+        Ok(answer) => answer.status().is_server_error(),
+        // Refused or reset, timed out (including a body that stalled past `read_timeout`), or
+        // a body cut off after the headers.
+        Err(error) => {
+            error.is_connect()
+                || error.is_timeout()
+                || error.is_request()
+                || error.is_body()
+                || error.is_decode()
+        }
     }
 }
 ```
+
+Also add `use std::future::Future;` and `use reqwest::header::HeaderMap;` (next to `AUTHORIZATION, HeaderValue`) to the imports above.
 
 Replace the `Client` struct, `Client::new`, `Client::request` and the private helpers `checked`, `json`, `ndjson` with:
 
@@ -641,9 +758,36 @@ impl Client {
         length.map(|length| self.config.request_timeout + Duration::from_secs(length / rate))
     }
 
-    /// Sends `builder`, retrying transient failures when `retry` allows and the body can be
-    /// sent again, and reading the token file again once after a `401`.
+    /// Sends `builder` and reads the whole response inside each attempt: a connection that
+    /// drops or stalls after the headers is retried like one that failed before them. A
+    /// retried write is the same request, with the same `Idempotency-Key`.
+    async fn send_buffered(&self, builder: RequestBuilder, retry: Retry) -> Result<Buffered> {
+        self.attempts(builder, retry, |response: Response| async move {
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = response.bytes().await?;
+            Ok(Buffered { status, headers, body })
+        })
+        .await
+    }
+
+    /// Returns once the headers arrive; the body stream is the caller's and is not retried.
+    /// Only for `read_response`.
     async fn send(&self, builder: RequestBuilder, retry: Retry) -> Result<Response> {
+        self.attempts(builder, retry, |response: Response| async move { Ok(response) })
+            .await
+    }
+
+    /// The attempt loop: `finish` turns a response into the caller's answer within the
+    /// attempt, so its failures are retried too. Retries transient failures when `retry`
+    /// allows and the body can be sent again, and reads the token file again once after a
+    /// `401`.
+    async fn attempts<T, F, Fut>(&self, builder: RequestBuilder, retry: Retry, finish: F) -> Result<T>
+    where
+        T: Answer,
+        F: Fn(Response) -> Fut,
+        Fut: Future<Output = std::result::Result<T, reqwest::Error>>,
+    {
         let mut pending = Some(builder.build()?);
         let replayable = pending
             .as_ref()
@@ -668,17 +812,20 @@ impl Client {
                 request.headers_mut().insert(AUTHORIZATION, value);
             }
             force_reload = false;
-            let outcome = self.http.execute(request).await;
-            if let Ok(response) = &outcome
-                && response.status() == StatusCode::UNAUTHORIZED
-                && self.token_file.is_some()
-                && replayable
-                && !reloaded_token
-            {
-                reloaded_token = true;
-                force_reload = true;
-                continue;
-            }
+            let outcome = match self.http.execute(request).await {
+                Ok(response)
+                    if response.status() == StatusCode::UNAUTHORIZED
+                        && self.token_file.is_some()
+                        && replayable
+                        && !reloaded_token =>
+                {
+                    reloaded_token = true;
+                    force_reload = true;
+                    continue;
+                }
+                Ok(response) => finish(response).await,
+                Err(error) => Err(error),
+            };
             if attempt < attempts && is_transient(&outcome) {
                 tokio::time::sleep(self.config.retry.delay_before(attempt)).await;
                 attempt += 1;
@@ -700,10 +847,8 @@ impl Client {
     }
 
     async fn json<T: DeserializeOwned>(&self, builder: RequestBuilder, retry: Retry) -> Result<T> {
-        Ok(Self::checked(self.send(builder, retry).await?)
-            .await?
-            .json()
-            .await?)
+        let answer = self.send_buffered(builder, retry).await?.checked()?;
+        serde_json::from_slice(&answer.body).map_err(ClientError::Decode)
     }
 
     async fn ndjson<T: DeserializeOwned>(
@@ -711,13 +856,12 @@ impl Client {
         builder: RequestBuilder,
         retry: Retry,
     ) -> Result<Vec<T>> {
-        let text = Self::checked(self.send(builder, retry).await?)
-            .await?
-            .text()
-            .await?;
-        parse_ndjson(&text)
+        let answer = self.send_buffered(builder, retry).await?.checked()?;
+        parse_ndjson(&String::from_utf8_lossy(&answer.body))
     }
 ```
+
+(`checked(response)` stays for `read_response`, the one streaming call.)
 
 Then route the existing public methods through `send`, keeping their signatures:
 
@@ -776,8 +920,14 @@ Then route the existing public methods through `send`, keeping their signatures:
 
     pub async fn delete(&self, path: &FsPath) -> Result<()> {
         let builder = self.metadata_request(Method::DELETE, &Self::file_url(path));
-        Self::checked(self.send(builder, Retry::No).await?).await?;
+        self.send_buffered(builder, Retry::No).await?.checked()?;
         Ok(())
+    }
+
+    /// The whole file. Read inside the retry boundary: a body cut off mid-way is retried.
+    pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
+        let builder = self.request(Method::GET, &Self::file_url(path));
+        Ok(self.send_buffered(builder, Retry::Yes).await?.checked()?.body)
     }
 
     pub async fn move_path(
@@ -811,12 +961,12 @@ Then route the existing public methods through `send`, keeping their signatures:
     }
 ```
 
-`changes` and `write_batch` keep their bodies but end with `self.json(builder, Retry::Yes)` and `self.json(builder, Retry::No)` respectively; `read` and `list_all` are unchanged. The `MoveRequest` literal in `move_path` gains `target_if_match: None` in Task 4.
+`changes` and `write_batch` keep their bodies but end with `self.json(builder, Retry::Yes)` and `self.json(builder, Retry::No)` respectively; `list_all` is unchanged; `read` is replaced as above (it no longer goes through `read_response`). The `MoveRequest` literal in `move_path` gains `target_if_match: None` in Task 4.
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
 Run: `cargo test -p agent-fs-server --test client && cargo test -p agent-fs-client`
-Expected: PASS (the existing client tests and the seven new ones).
+Expected: PASS (the existing client tests and the ten new ones).
 
 - [ ] **Step 6: Lint and commit**
 
@@ -1043,19 +1193,20 @@ In `impl Client`:
         if let Some(tag) = if_none_match {
             builder = builder.header(reqwest::header::IF_NONE_MATCH, tag);
         }
-        let response = self.send(builder, Retry::Yes).await?;
-        if response.status() == StatusCode::NOT_MODIFIED {
+        // Buffered: a body cut off mid-way is retried (Task 1's retry boundary).
+        let answer = self.send_buffered(builder, Retry::Yes).await?;
+        if answer.status == StatusCode::NOT_MODIFIED {
             return Ok(Fetched::NotModified);
         }
-        let response = Self::checked(response).await?;
-        let etag = response
-            .headers()
+        let answer = answer.checked()?;
+        let etag = answer
+            .headers
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned)
             .ok_or(ClientError::MissingHeader("ETag"))?;
         Ok(Fetched::Content {
-            bytes: response.bytes().await?,
+            bytes: answer.body,
             etag,
         })
     }
@@ -1078,9 +1229,9 @@ In `impl Client`:
                 format!("bytes={}-{}", range.start, range.end - 1),
             )
             .header(reqwest::header::IF_MATCH, if_match);
-        let response = Self::checked(self.send(builder, Retry::Yes).await?).await?;
-        let partial = response.status() == StatusCode::PARTIAL_CONTENT;
-        let bytes = response.bytes().await?;
+        let answer = self.send_buffered(builder, Retry::Yes).await?.checked()?;
+        let partial = answer.status == StatusCode::PARTIAL_CONTENT;
+        let bytes = answer.body;
         if partial {
             return Ok(bytes);
         }
@@ -2581,7 +2732,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Test: `crates/agent-fs-server/tests/client.rs`
 
 **Interfaces:**
-- Consumes: Task 1's `send`, `metadata_request`, `upload_timeout`; the server features of Tasks 3–5.
+- Consumes: Task 1's `send_buffered` (the retry boundary includes the response body, so a write whose response body is lost is retried with the same key), `metadata_request`, `upload_timeout`; the server features of Tasks 3–5.
 - Produces:
   - `pub enum WriteCondition { None, IfMatch(String), IfAbsent }` (`Default` = `None`)
   - `pub struct WriteOptions { pub condition: WriteCondition, pub idempotency_key: Option<Uuid>, pub media_type: Option<String>, pub content_length: Option<u64> }` (`Default`)
@@ -2600,7 +2751,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `tests/client.rs` (add `use agent_fs_client::{Uuid, WriteCondition, WriteOptions};`, `use agent_fs_proto::api::MoveRequest;`, `use axum::body::Body as AxumBody;`, `use axum::extract::Request;`, `use axum::response::IntoResponse;`, `use std::sync::atomic::{AtomicUsize, Ordering};`):
+Append to `tests/client.rs` (add `use agent_fs_client::{Uuid, WriteCondition, WriteOptions};`, `use agent_fs_proto::api::MoveRequest;`, `use axum::body::Body as AxumBody;`, `use axum::extract::Request;`, `use axum::response::IntoResponse;`; `AtomicUsize` and `Ordering` are already imported by Task 1):
 
 ```rust
 fn if_match(tag: &str) -> WriteOptions {
@@ -2660,9 +2811,19 @@ async fn conditional_writes_report_conflicts() {
     assert_eq!(fs.read(&p("/w.md")).await.unwrap().as_ref(), b"new");
 }
 
+/// How the first response to a `method` request is lost.
+#[derive(Debug, Clone, Copy)]
+enum Loss {
+    /// Answered with `502` instead.
+    Status,
+    /// The real status and headers arrive, then the connection is cut before the body.
+    CutBody,
+}
+
 /// Forwards every request to `upstream`, except that the first request with `method` is
-/// forwarded and then answered with `502`, as if its response were lost.
-async fn lossy_proxy(upstream: String, method: Method) -> (String, Arc<AtomicUsize>) {
+/// forwarded (so the server applies it) and its response is then lost as `loss` says.
+/// Returns the URL and the number of `method` requests seen.
+async fn lossy_proxy(upstream: String, method: Method, loss: Loss) -> (String, Arc<AtomicUsize>) {
     let lost = Arc::new(AtomicUsize::new(0));
     let counter = lost.clone();
     let http = reqwest::Client::new();
@@ -2682,13 +2843,20 @@ async fn lossy_proxy(upstream: String, method: Method) -> (String, Arc<AtomicUsi
                 }
             }
             let response = forward.body(body).send().await.unwrap();
-            if parts.method == method && counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                return StatusCode::BAD_GATEWAY.into_response();
-            }
+            let first = parts.method == method && counter.fetch_add(1, Ordering::SeqCst) == 0;
             let status = response.status();
             let headers = response.headers().clone();
             let bytes = response.bytes().await.unwrap();
-            let mut answer = (status, AxumBody::from(bytes)).into_response();
+            let body = match (first, loss) {
+                (true, Loss::Status) => return StatusCode::BAD_GATEWAY.into_response(),
+                // The headers (with the real content-length) go out, then the body fails,
+                // so the server-side connection is aborted mid-response.
+                (true, Loss::CutBody) => AxumBody::from_stream(futures::stream::once(async {
+                    Err::<axum::body::Bytes, std::io::Error>(std::io::Error::other("response cut"))
+                })),
+                (false, _) => AxumBody::from(bytes),
+            };
+            let mut answer = (status, body).into_response();
             *answer.headers_mut() = headers;
             answer
         }
@@ -2718,7 +2886,7 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
     let direct = client(&app);
     let etag = direct.put(&p("/l.md"), "v1", None).await.unwrap().etag.unwrap();
 
-    let (proxy, lost) = lossy_proxy(app.base_url.clone(), Method::PUT).await;
+    let (proxy, lost) = lossy_proxy(app.base_url.clone(), Method::PUT, Loss::Status).await;
     let fs = through(&proxy, &app);
     let options = WriteOptions {
         condition: WriteCondition::IfMatch(etag),
@@ -2729,7 +2897,7 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
     assert_eq!(written.version, Some(2));
     assert_eq!(lost.load(Ordering::SeqCst), 2);
 
-    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::POST).await;
+    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::POST, Loss::Status).await;
     let fs = through(&proxy, &app);
     let appended = fs
         .append(&p("/l.md"), "+".into(), written.etag.as_deref().unwrap(), Uuid::new_v4())
@@ -2738,7 +2906,7 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
     assert_eq!(appended.version, Some(3));
     assert_eq!(direct.read(&p("/l.md")).await.unwrap().as_ref(), b"v2+");
 
-    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::DELETE).await;
+    let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::DELETE, Loss::Status).await;
     let fs = through(&proxy, &app);
     let delete = WriteOptions {
         condition: WriteCondition::IfMatch(appended.etag.unwrap()),
@@ -2747,11 +2915,33 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
     };
     fs.delete_with(&p("/l.md"), &delete).await.unwrap();
 }
+
+/// Task 1's retry boundary includes the body: the headers of a committed write arrive, the
+/// body does not, and the retry (same key) gets the first result instead of a conflict.
+#[tokio::test]
+async fn a_keyed_write_whose_response_body_is_cut_is_answered_by_the_retry() {
+    let app = TestApp::spawn().await;
+    let direct = client(&app);
+    let etag = direct.put(&p("/c.md"), "v1", None).await.unwrap().etag.unwrap();
+    let (proxy, seen) = lossy_proxy(app.base_url.clone(), Method::PUT, Loss::CutBody).await;
+    let fs = through(&proxy, &app);
+    let options = WriteOptions {
+        condition: WriteCondition::IfMatch(etag),
+        idempotency_key: Some(Uuid::new_v4()),
+        ..WriteOptions::default()
+    };
+    let written = fs.put_with(&p("/c.md"), "v2".into(), &options).await.unwrap();
+    assert_eq!(written.version, Some(2), "the replayed first result");
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice, applied once");
+    assert_eq!(direct.read(&p("/c.md")).await.unwrap().as_ref(), b"v2");
+}
 ```
+
+(`futures` is already a dependency of `agent-fs-server`, so its tests can use it.)
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test client conditional_writes lost_write`
+Run: `cargo test -p agent-fs-server --test client conditional_writes lost_write keyed_write`
 Expected: compile errors: `WriteOptions`, `put_with`, `append`, `delete_with`, `move_with` do not exist.
 
 - [ ] **Step 3: Implement**
@@ -2857,7 +3047,7 @@ In `impl Client`:
 
     pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()> {
         let builder = opts.apply(self.metadata_request(Method::DELETE, &Self::file_url(path)));
-        Self::checked(self.send(builder, opts.retry()).await?).await?;
+        self.send_buffered(builder, opts.retry()).await?.checked()?;
         Ok(())
     }
 
@@ -3529,6 +3719,7 @@ pub enum ClientError {
 
 Retry behaviour Plan 5 relies on:
 - Reads (`get_if_changed`, `read_range`, `read_batch_page`, `stat`, `list`, `read`) retry on connection errors, timeouts and `5xx`.
+- The retry boundary includes reading the response body for every call except `read_response`: a connection cut or stalled after the headers is retried like one that failed before them, and a retried write reuses its idempotency key. When retries are exhausted (or not allowed), such a failure surfaces as `ClientError::Http` or `ClientError::Timeout` — an *unknown outcome* for a write, which Plan 5 keeps as a pending key.
 - `put_with` and `delete_with` retry only with a condition or a key; `append` always retries; `move_with` retries with a key or `target_if_match`.
 - A streamed `reqwest::Body` is sent once, whatever the options. To get retries for a large upload, pass a `Bytes` body, or handle the error and resend.
 - After a successful first attempt whose response was lost, a retry with the same key gets the original status and body.

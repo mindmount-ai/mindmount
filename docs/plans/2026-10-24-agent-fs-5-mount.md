@@ -63,8 +63,10 @@ pub enum ClientError { Api { status, error }, Timeout, Http(reqwest::Error), Dec
 // agent_fs_proto::types::parse_etag(&str) -> Option<(Uuid, i64)> recovers node id and version.
 ```
 
-Retry facts this plan relies on (Plan 4): reads retry on connection errors, timeouts and
-`5xx`; `put_with`/`delete_with` retry only with a condition or key (this plan always sends a
+Retry facts this plan relies on (Plan 4): the client's retry boundary includes reading the
+response body (a connection cut after the headers is retried; an exhausted one surfaces as
+`ClientError::Http`/`Timeout`, which this plan treats as an unknown outcome — Concurrency
+model rule 4); reads retry on connection errors, timeouts and `5xx`; `put_with`/`delete_with` retry only with a condition or key (this plan always sends a
 key); `append` always retries; `move_with` retries with a key; **a streamed `reqwest::Body` is
 sent once** — so uploads up to `IN_MEMORY_UPLOAD_MAX_BYTES` (64 MiB) are sent as `Bytes`;
 a replay with the same key after a lost response returns the original result; with
@@ -98,6 +100,8 @@ Plans 1–4's constraints apply unchanged. The ones this plan leans on:
 - **Saves are conditional** on the base ETag (spec "The base ETag"); a failed condition is
   `ESTALE` + an error-log line; no conflict copies.
 - **Uploads happen on `flush`/`fsync` only; `release` never commits.**
+- **The "Concurrency model" section below binds every task**: per-file `InodeLock`s, lock
+  order, read-your-writes, pending upload keys, the owned cache folder, bounded loads.
 - **Errno values come from `libc`** through `crate::errno::Errno`; never hard-code numbers.
 - **Every task** ends with `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`
   (macOS or Linux), the task's tests, and a commit whose message ends with
@@ -124,6 +128,8 @@ apps/agent-fs/
 │   │   │   ├── errno.rs                        # Errno, Op, errno_for, is_not_found             (T2)
 │   │   │   ├── remote.rs                       # Remote: client wrapper, counters, health, limit(T2)
 │   │   │   ├── notify.rs                       # KernelNotifier trait, Noop/Recording           (T3)
+│   │   │   ├── locks.rs                        # InodeLocks, InodeGuard (Concurrency model)      (T3)
+│   │   │   ├── workdir.rs                      # MountDir: owned, locked per-mount folder        (T3)
 │   │   │   ├── attr.rs                         # Attr, Kind, Entry, attr_from_meta, link_text    (T3)
 │   │   │   ├── inodes.rs                       # InodeTable, Origin                              (T3)
 │   │   │   ├── meta.rs                         # MetaCache (records + freshness)                 (T3)
@@ -144,8 +150,9 @@ apps/agent-fs/
 │   │   │   └── runner.rs                       # linux: mount(), signals, stale unmount           (T12)
 │   │   └── tests/
 │   │       ├── common/mod.rs                   # Harness: server + MountCore + helpers            (T3)
-│   │       ├── lookup.rs, dirs.rs, read_small.rs, read_large.rs, write.rs,
-│   │       │   append.rs, namespace.rs, failures.rs, prefetch.rs
+│   │       ├── common/proxy.rs                 # breakable TCP proxy                              (T7, T10)
+│   │       ├── workdir.rs, lookup.rs, dirs.rs, read_small.rs, read_large.rs, write.rs,
+│   │       │   write_memory.rs, append.rs, namespace.rs, failures.rs, prefetch.rs
 │   └── agent-fs-cli/
 │       ├── Cargo.toml                          # `mount` feature                                   (T12)
 │       └── src/{main.rs, commands.rs, mount.rs}                                                      (T12)
@@ -208,8 +215,64 @@ impl MountCore {   // all async methods return Result<_, Errno>
 ```
 
 `MountCore` is `Clone` (an `Arc<Inner>`), so background work (read-ahead) can hold a copy.
-Locks are `std::sync::Mutex` held only for short, non-`await` sections; per-file write state
-is an `Arc<tokio::sync::Mutex<WriteState>>` so uploads of one file are serialized.
+
+## Concurrency model
+
+The kernel sends requests for the same file from different processes at the same time,
+and every request runs on its own task. These rules bind every task; a reviewer rejects
+code that breaks them.
+
+**1. One `InodeLock` per inode.** `InodeLocks` (Task 3, `src/locks.rs`) hands out an async
+lock per inode number; `MountCore::lock_inode(ino) -> InodeGuard` and
+`MountCore::lock_inodes(&[ino]) -> Vec<InodeGuard>` take them. The `InodeLock` is held for
+the whole of:
+
+| Operation | Inodes locked |
+|---|---|
+| Opening for write: checking for a write state, creating it (including the network calls that load content), counting the handle | the file |
+| `release` of a write handle (count down, drop the state, detach a pending create) | the file |
+| `flush`, `fsync`, and every `commit` (the upload and its bookkeeping) | the file |
+| `setattr` with a size (truncate) | the file |
+| `rename` | source and target, when known, and every file with a write state below a renamed folder — locked together, in ascending inode order |
+| `unlink` | the file, when known |
+| `shutdown`'s flush of each dirty file | each file in turn |
+
+`commit` never takes the `InodeLock` itself: its caller holds it. Nothing else takes it:
+`lookup`, `getattr`, `read`, `write` and `readdir` do not.
+
+**2. Lock order.** `InodeLock` → the file's `WriteState` mutex (`tokio::sync::Mutex`) →
+`std::sync::Mutex`es. The `std` mutexes are held only for short sections with no `await`.
+Never wait for an `InodeLock` while holding a `WriteState` mutex.
+
+**3. Read your own writes.** A file with a write state in this mount (a pending create, or a
+file open for writing) is read from that write state's buffer, by every handle — including a
+read-only `open` from another descriptor — until the state is dropped at the last write
+handle's `release`. Lookups and `getattr` already report the buffer's size
+(`size_override`).
+
+**4. A pending upload keeps its key.** `WriteState::pending` holds the idempotency key of an
+upload whose outcome is unknown (the request timed out, the connection dropped, or the server
+answered `5xx`). The next `commit` reuses that key; the key is cleared when an outcome is
+known (success, `412`, any other `4xx`).
+- **Whole-file buffer:** the next commit sends the *current* buffer under the pending key and
+  compares the response's `content_sha256` with the SHA-256 of what it sent. A mismatch (or a
+  missing hash) means the server replayed the earlier attempt: the mount records that result
+  as the new base and uploads the current buffer once more, with a new key, conditional on
+  the replayed ETag.
+- **Append buffer:** appended bytes never change once written, so the next commit re-sends
+  exactly the first `pending.sent_len` bytes under the pending key, then the rest (if any)
+  with a new key conditional on the resulting ETag.
+
+**5. The mount owns only its own folder.** `MountConfig::cache_dir` is a parent folder that
+several mounts may share. At start a mount creates `cache_dir/mount-<random>/` holding a
+marker file `.agent-fs-mount` and takes an exclusive `flock` on it for its lifetime; content
+and write buffers live only inside that folder. At start it removes sibling `mount-*`
+folders only when they carry the marker *and* their lock can be taken (a crashed mount's
+leftovers). It never removes anything else, and never `cache_dir` itself.
+
+**6. Memory stays bounded.** Loading existing content into a write buffer (a partial write,
+an append handle switching to whole-file, a truncate) copies version-pinned 1 MiB ranges
+straight into the temp file — never the whole file in memory.
 
 ---
 
@@ -431,6 +494,8 @@ pub mod names;
 // pub mod inodes;     // Task 3
 // pub mod meta;       // Task 3
 // pub mod status;     // Task 3
+// pub mod locks;      // Task 3
+// pub mod workdir;    // Task 3
 // pub mod content;    // Task 5
 // pub mod buffer;     // Task 7
 // pub mod prefetch;   // Task 11
@@ -482,7 +547,8 @@ pub struct MountConfig {
     pub attr_ttl: Duration,
     pub negative_ttl: Duration,
     pub metadata_freshness: Duration,
-    /// Content cache and write buffers live here; wiped at start.
+    /// Parent folder for this mount's own `mount-<random>/` work folder (content cache and
+    /// write buffers). Shared safely by several mounts; never wiped (see "Concurrency model").
     pub cache_dir: PathBuf,
     pub cache_capacity_bytes: u64,
     pub whole_file_max_bytes: u64,
@@ -1267,9 +1333,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Files:**
 - Create: `src/notify.rs`, `src/attr.rs`, `src/inodes.rs`, `src/meta.rs`, `src/status.rs`,
-  `src/core/mod.rs`, `src/core/lookup.rs`
-- Create: `tests/common/mod.rs`, `tests/lookup.rs`
-- Modify: `src/lib.rs` (uncomment `notify`, `attr`, `inodes`, `meta`, `status`, `core`; add re-exports)
+  `src/locks.rs`, `src/workdir.rs`, `src/core/mod.rs`, `src/core/lookup.rs`
+- Create: `tests/common/mod.rs`, `tests/lookup.rs`, `tests/workdir.rs`
+- Modify: `src/lib.rs` (uncomment `notify`, `attr`, `inodes`, `meta`, `status`, `core`; add
+  `pub mod locks; pub mod workdir;`; add re-exports)
 
 **Interfaces:**
 - Consumes: `Remote`, `Errno`, `errno_for`, `is_not_found`, `join_errno`, `MountConfig`,
@@ -1279,10 +1346,16 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   `KernelNotifier` (`inval_inode(&self, ino: Ino)`, `inval_entry(&self, parent: Ino, name: &str)`),
   `NoopNotifier`, `RecordingNotifier` (`invalidated_inodes() -> Vec<Ino>`);
   `InodeTable`, `Inode`, `Origin`; `MetaCache`; `ErrorLog`, `token_expiry`;
-  `MountCore::{new, lookup, getattr, readlink, request_counts, error_log_text}`;
+  `MountCore::{new, lookup, getattr, readlink, request_counts, error_log_text, work_dir}`;
+  `InodeLocks` (`lock(ino) -> InodeGuard`, `lock_all(&[Ino]) -> Vec<InodeGuard>`),
+  `type InodeGuard = tokio::sync::OwnedMutexGuard<()>`;
+  `MountDir::{create(parent: &Path) -> io::Result<MountDir>, path(&self) -> &Path}` and
+  `MOUNT_DIR_PREFIX`, `MOUNT_DIR_MARKER`;
   crate-private helpers on `MountCore` used by later tasks: `owner`, `path_of`, `child_path`,
   `entry`, `new_fh`, `record_meta`, `fetch_meta`, `local_entry`, `size_override`,
-  `log_failure`, `virtual_entry`, `render_status`.
+  `log_failure`, `virtual_entry`, `render_status`,
+  `lock_inode(&self, ino: Ino) -> InodeGuard`, `lock_inodes(&self, inos: &[Ino]) -> Vec<InodeGuard>`
+  (plan "Concurrency model" rules 1–2).
 
 - [ ] **Step 1: Notifier, attributes, inode table, metadata records**
 
@@ -1734,6 +1807,237 @@ impl MetaCache {
 }
 ```
 
+- [ ] **Step 1b: Inode locks and the mount's own folder (plan "Concurrency model" rules 1, 5)**
+
+`src/locks.rs`:
+
+```rust
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+
+use crate::attr::Ino;
+
+/// Held while one file's write state, uploads or name are being changed.
+pub type InodeGuard = OwnedMutexGuard<()>;
+
+/// Forget released locks once the table grows past this many entries.
+const PRUNE_ABOVE: usize = 4096;
+
+/// One async lock per inode number (plan "Concurrency model" rule 1). Entries are weak, so
+/// a lock nobody holds or waits for costs nothing.
+#[derive(Default)]
+pub struct InodeLocks {
+    locks: Mutex<HashMap<Ino, Weak<AsyncMutex<()>>>>,
+}
+
+impl InodeLocks {
+    pub async fn lock(&self, ino: Ino) -> InodeGuard {
+        self.slot(ino).lock_owned().await
+    }
+
+    /// Locks several inodes in ascending inode order, so two renames never deadlock.
+    pub async fn lock_all(&self, inos: &[Ino]) -> Vec<InodeGuard> {
+        let mut ordered = inos.to_vec();
+        ordered.sort_unstable();
+        ordered.dedup();
+        let mut guards = Vec::with_capacity(ordered.len());
+        for ino in ordered {
+            guards.push(self.lock(ino).await);
+        }
+        guards
+    }
+
+    fn slot(&self, ino: Ino) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.locks.lock().unwrap();
+        if let Some(lock) = locks.get(&ino).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if locks.len() > PRUNE_ABOVE {
+            locks.retain(|_, lock| lock.strong_count() > 0);
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(ino, Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_second_locker_waits_until_the_first_guard_drops() {
+        let locks = Arc::new(InodeLocks::default());
+        let first = locks.lock(7).await;
+        let waiter = tokio::spawn({
+            let locks = locks.clone();
+            async move { locks.lock(7).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        drop(first);
+        waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lock_all_dedups_and_does_not_deadlock_against_reverse_order() {
+        let locks = Arc::new(InodeLocks::default());
+        let a = tokio::spawn({
+            let locks = locks.clone();
+            async move {
+                for _ in 0..200 {
+                    drop(locks.lock_all(&[3, 9, 3]).await);
+                }
+            }
+        });
+        let b = tokio::spawn({
+            let locks = locks.clone();
+            async move {
+                for _ in 0..200 {
+                    drop(locks.lock_all(&[9, 3]).await);
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            a.await.unwrap();
+            b.await.unwrap();
+        })
+        .await
+        .expect("no deadlock");
+    }
+}
+```
+
+`src/workdir.rs`:
+
+```rust
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Every mount's own folder is `<cache_dir>/mount-<random>`.
+pub const MOUNT_DIR_PREFIX: &str = "mount-";
+/// Present in every folder a mount created; also the file the mount keeps locked.
+pub const MOUNT_DIR_MARKER: &str = ".agent-fs-mount";
+
+/// This mount's own folder under the shared cache folder (plan "Concurrency model" rule 5).
+/// Holds an exclusive lock on its marker for the mount's lifetime; removes itself on drop.
+pub struct MountDir {
+    path: PathBuf,
+    _lock: File,
+}
+
+impl MountDir {
+    /// Creates `parent` if needed, removes leftovers of crashed mounts (marked and
+    /// unlocked), then creates and locks this mount's folder. Never touches anything else.
+    pub fn create(parent: &Path) -> io::Result<Self> {
+        std::fs::create_dir_all(parent)?;
+        remove_abandoned(parent)?;
+        // Build under a name without the prefix, then rename: a sibling's cleanup can never
+        // see a marked folder before its marker is locked. The lock survives the rename.
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let staging = parent.join(format!(".creating-{id}"));
+        std::fs::create_dir(&staging)?;
+        let lock = OpenOptions::new().create_new(true).write(true).open(staging.join(MOUNT_DIR_MARKER))?;
+        lock.try_lock().map_err(io::Error::other)?;
+        let path = parent.join(format!("{MOUNT_DIR_PREFIX}{id}"));
+        std::fs::rename(&staging, &path)?;
+        Ok(Self { path, _lock: lock })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for MountDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A sibling is removed only if its name has our prefix, it is a real folder (not a
+/// symlink), it carries the marker, and no live mount holds the marker's lock.
+fn remove_abandoned(parent: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(MOUNT_DIR_PREFIX) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(marker) = OpenOptions::new().write(true).open(entry.path().join(MOUNT_DIR_MARKER)) else {
+            continue; // no marker: not ours
+        };
+        if marker.try_lock().is_ok() {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+```
+
+(`File::try_lock` is in the standard library since Rust 1.89; the workspace toolchain is newer.
+It is an `flock`-style lock on Linux and macOS, released when the file closes — including when
+a mount process crashes.)
+
+`tests/workdir.rs`:
+
+```rust
+use std::fs;
+
+use agent_fs_mount::workdir::{MOUNT_DIR_MARKER, MountDir};
+
+#[test]
+fn two_mounts_share_a_cache_folder_without_touching_each_other() {
+    let parent = tempfile::tempdir().unwrap();
+    let first = MountDir::create(parent.path()).unwrap();
+    fs::write(first.path().join("buffer"), b"unsaved").unwrap();
+    let second = MountDir::create(parent.path()).unwrap();
+    assert_ne!(first.path(), second.path());
+    assert_eq!(fs::read(first.path().join("buffer")).unwrap(), b"unsaved", "the live mount's files survive");
+}
+
+#[test]
+fn unrelated_files_and_unmarked_folders_survive() {
+    let parent = tempfile::tempdir().unwrap();
+    fs::write(parent.path().join("notes.txt"), b"keep").unwrap();
+    fs::create_dir(parent.path().join("mount-not-ours")).unwrap();
+    fs::write(parent.path().join("mount-not-ours/data"), b"keep").unwrap();
+    fs::create_dir(parent.path().join("other")).unwrap();
+    let _mount = MountDir::create(parent.path()).unwrap();
+    assert!(parent.path().join("notes.txt").exists());
+    assert!(parent.path().join("mount-not-ours/data").exists());
+    assert!(parent.path().join("other").exists());
+}
+
+#[test]
+fn a_crashed_mounts_marked_unlocked_folder_is_removed() {
+    let parent = tempfile::tempdir().unwrap();
+    let stale = parent.path().join("mount-crashed");
+    fs::create_dir(&stale).unwrap();
+    fs::write(stale.join(MOUNT_DIR_MARKER), b"").unwrap(); // marker, but nobody holds its lock
+    let _mount = MountDir::create(parent.path()).unwrap();
+    assert!(!stale.exists());
+}
+
+#[test]
+fn a_mount_removes_its_own_folder_when_dropped() {
+    let parent = tempfile::tempdir().unwrap();
+    let mount = MountDir::create(parent.path()).unwrap();
+    let path = mount.path().to_owned();
+    drop(mount);
+    assert!(!path.exists());
+    assert!(parent.path().exists(), "the shared parent is never removed");
+}
+```
+
+Run: `cargo test -p agent-fs-mount --lib locks` and `cargo test -p agent-fs-mount --test workdir`
+→ PASS (2 + 4 tests).
+
 - [ ] **Step 2: The error log and token expiry**
 
 `src/status.rs` (the status *file* body is completed in Task 10):
@@ -2051,11 +2355,13 @@ use crate::attr::{Attr, Entry, Ino, Kind, Owner, link_text};
 use crate::config::MountConfig;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::inodes::{InodeTable, Origin};
+use crate::locks::{InodeGuard, InodeLocks};
 use crate::meta::MetaCache;
 use crate::names::join_errno;
 use crate::notify::KernelNotifier;
 use crate::remote::{Remote, RequestCounts};
 use crate::status::ErrorLog;
+use crate::workdir::MountDir;
 
 /// All behaviour of the mount, without FUSE types. Cheap to clone.
 #[derive(Clone)]
@@ -2065,6 +2371,8 @@ pub struct MountCore {
 
 pub(crate) struct Inner {
     pub config: MountConfig,
+    /// This mount's own, locked folder under `config.cache_dir` (Concurrency model rule 5).
+    pub work_dir: MountDir,
     pub remote: Remote,
     pub notifier: Arc<dyn KernelNotifier>,
     pub inodes: Mutex<InodeTable>,
@@ -2072,6 +2380,8 @@ pub(crate) struct Inner {
     pub errors: ErrorLog,
     pub next_fh: AtomicU64,
     pub handles: Mutex<HashMap<u64, Handle>>,
+    /// Concurrency model rule 1.
+    pub locks: InodeLocks,
 }
 
 /// An open file handle. Later tasks add `Read` (Task 5) and `Write` (Task 7).
@@ -2081,14 +2391,13 @@ pub(crate) enum Handle {
 }
 
 impl MountCore {
-    /// `config.cache_dir` is wiped: cached content and write buffers do not survive restarts.
+    /// Content and write buffers live in this mount's own folder under `config.cache_dir`
+    /// (created and locked here, removed when the core is dropped). Nothing else under
+    /// `cache_dir` is touched: other mounts may share it (Concurrency model rule 5).
     pub fn new(config: MountConfig, client: Client, notifier: Arc<dyn KernelNotifier>) -> io::Result<Self> {
-        match std::fs::remove_dir_all(&config.cache_dir) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        std::fs::create_dir_all(&config.cache_dir)?;
+        let work_dir = MountDir::create(&config.cache_dir)?;
         let inner = Inner {
+            work_dir,
             remote: Remote::new(client, config.max_in_flight),
             notifier,
             inodes: Mutex::new(InodeTable::new(config.root.clone())),
@@ -2096,9 +2405,26 @@ impl MountCore {
             errors: ErrorLog::new(config.error_log_capacity),
             next_fh: AtomicU64::new(1),
             handles: Mutex::new(HashMap::new()),
+            locks: InodeLocks::default(),
             config,
         };
         Ok(Self { inner: Arc::new(inner) })
+    }
+
+    /// This mount's own folder (tests check it is the only thing the mount writes to).
+    pub fn work_dir(&self) -> &std::path::Path {
+        self.inner.work_dir.path()
+    }
+
+    // The first callers delete these `expect` attributes: Task 7 the first, Task 9 the second.
+    #[expect(dead_code, reason = "first used by the write path (Task 7)")]
+    pub(crate) async fn lock_inode(&self, ino: Ino) -> InodeGuard {
+        self.inner.locks.lock(ino).await
+    }
+
+    #[expect(dead_code, reason = "first used by rename (Task 9)")]
+    pub(crate) async fn lock_inodes(&self, inos: &[Ino]) -> Vec<InodeGuard> {
+        self.inner.locks.lock_all(inos).await
     }
 
     pub fn request_counts(&self) -> RequestCounts {
@@ -2287,7 +2613,8 @@ pub use errno::Errno;
 - [ ] **Step 5: Run the tests**
 
 Run: `cargo test -p agent-fs-mount`
-Expected: PASS (unit tests incl. attr, inodes, status; 6 `lookup` tests; 3 `remote` tests).
+Expected: PASS (unit tests incl. attr, inodes, status, locks; 6 `lookup` tests; 4 `workdir`
+tests; 3 `remote` tests).
 
 - [ ] **Step 6: Lint and commit**
 
@@ -2931,8 +3258,9 @@ pub(crate) struct FileState {
 }
 ```
 
-New `Inner` fields: `pub content: ContentCache` (created in `new` as
-`ContentCache::new(config.cache_dir.join("content"), config.cache_capacity_bytes)?`) and
+New `Inner` fields: `pub content: ContentCache` (created in `new`, after the `MountDir`, as
+`ContentCache::new(work_dir.path().join("content"), config.cache_capacity_bytes)?` — inside
+this mount's own folder, never directly under `config.cache_dir`) and
 `pub files: Mutex<HashMap<Ino, FileState>>`. New `Handle` variant:
 
 ```rust
@@ -3392,29 +3720,49 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 7: Writes — buffers, create, commit on flush, the base ETag, lost saves, truncate
 
 **Files:**
-- Create: `src/buffer.rs`, `src/core/write.rs`, `tests/write.rs`
+- Create: `src/buffer.rs`, `src/core/write.rs`, `tests/write.rs`, `tests/write_memory.rs`,
+  `tests/common/proxy.rs`
 - Modify: `src/core/mod.rs` (`mod write;`, `FileState::write`, `Handle::Write`, the real
-  `size_override`), `src/core/read.rs` (remove the `open_for_write` stub; `read` serves
-  `Handle::Write`; `release` delegates write handles), `src/lib.rs` (uncomment `buffer`)
+  `size_override`, `hold_requests`; delete the `#[expect(dead_code)]` on `lock_inode`),
+  `src/core/read.rs` (remove the `open_for_write` stub; `open` reads a file's write buffer
+  when one exists — `ReadSource::Buffer`; `read` serves `Handle::Write` and
+  `ReadSource::Buffer`; `release` delegates write handles), `src/remote.rs` (`Hold`,
+  `Remote::hold`; `RequestKind` derives `PartialEq, Eq`), `src/lib.rs` (uncomment `buffer`),
+  `tests/common/mod.rs` (`write_file`, `pub mod proxy;`, `Harness::behind_proxy`)
 
 **Interfaces:**
-- Consumes: `Remote::{put, stat, get_if_changed, read_range}`, `ContentCache::insert_from`,
-  `check_new_name`, `join_errno`, `note_served`, `InodeTable::{add_local, mark_on_server}`.
+- Consumes: `Remote::{put, stat, get_if_changed, read_range}`, `ContentCache::{get, insert_from}`,
+  `check_new_name`, `join_errno`, `note_served`, `InodeTable::{add_local, mark_on_server}`,
+  `lock_inode` (Task 3), `parse_etag`.
 - Produces:
-  - `WriteBuffer::{new, len, write_at, read_at, set_len, load, read_all, upload_body}`,
-    `BufferMode::{Whole, Append { base_size }}`, `WriteState` (fields below).
+  - `WriteBuffer::{new, len, write_at, read_at, set_len, read_all, read_prefix, copy_from,
+    append_from, drop_front, upload_body}` (`upload_body` returns the body and the SHA-256 of
+    what it sends), `BufferMode::{Whole, Append { base_size }}`,
+    `PendingUpload { key: Uuid, sent_len: u64 }`, `WriteState` (fields below, including
+    `pending: Option<PendingUpload>`).
   - `MountCore::{create, write, flush, fsync, setattr}`; `open_for_write`, `release` for
-    write handles.
-  - crate-private, used by Tasks 8–10: `commit(&self, state: &mut WriteState) -> Result<(), Errno>`,
+    write handles; `MountCore::hold_requests(&self, kind: RequestKind) -> Arc<Hold>` (a test
+    seam: requests of that kind wait until `Hold::release`; `Hold::entered().await` returns
+    once one is waiting). Production code never calls it.
+  - `ReadSource::Buffer(Arc<tokio::sync::Mutex<WriteState>>)` (read-your-writes, Concurrency
+    model rule 3).
+  - crate-private, used by Tasks 8–10 — **the caller holds the file's `InodeLock`**:
+    `commit(&self, state: &mut WriteState) -> Result<(), Errno>`; and (any caller)
     `switch_to_whole(&self, state: &mut WriteState) -> Result<(), Errno>`,
+    `load_into(&self, path: &FsPath, etag: &str, len: u64, buffer: &mut WriteBuffer) -> Result<(), Errno>`,
     `base_etag_for(&self, ino, current: Option<&str>) -> Option<String>`,
     `check_writable_mount(&self) -> Result<(), Errno>`,
     `check_create_name(&self, parent: &FsPath, name: &str) -> Result<(), Errno>`,
-    `write_state(&self, ino) -> Option<Arc<tokio::sync::Mutex<WriteState>>>`.
+    `write_state(&self, ino) -> Option<Arc<tokio::sync::Mutex<WriteState>>>`,
+    `write_handle_state(&self, fh) -> Result<(Ino, Arc<tokio::sync::Mutex<WriteState>>), Errno>`.
+  - Test helpers: `Harness::behind_proxy() -> (Harness, Proxy)`; `Proxy` modes `Pass`,
+    `Refuse`, `Hang`, `DropResponse` (Task 10 uses the first three).
 
 - [ ] **Step 1: The write buffer**
 
 `src/buffer.rs`:
+
+Add the dependencies: `cargo add -p agent-fs-mount sha2 hex`.
 
 ```rust
 use std::fs::File;
@@ -3424,9 +3772,14 @@ use std::path::Path;
 
 use agent_fs_client::reqwest;
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::attr::Ino;
 use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
+
+/// Copies between files move at most this much at a time (Concurrency model rule 6).
+const COPY_CHUNK_BYTES: usize = 1 << 20;
 
 /// A file being written, held in an unnamed temp file in the mount's storage.
 pub struct WriteBuffer {
@@ -3474,37 +3827,94 @@ impl WriteBuffer {
         Ok(())
     }
 
-    /// Replaces the content with `bytes` followed by the current content (used to turn an
-    /// append-only buffer into a whole-file buffer).
-    pub fn prepend(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let suffix = self.read_all()?;
-        self.set_len(0)?;
-        self.write_at(0, bytes)?;
-        self.write_at(bytes.len() as u64, &suffix)
-    }
-
-    pub fn load(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.set_len(0)?;
-        self.write_at(0, bytes)
-    }
-
     pub fn read_all(&self) -> io::Result<Bytes> {
-        self.read_at(0, u32::try_from(self.len).map_err(|_| io::Error::other("buffer too large to read whole"))?)
+        self.read_prefix(self.len)
     }
 
-    /// The upload body: in memory (so the client can retry it) up to 64 MiB, else streamed
-    /// from the temp file (sent once; spec: a failed upload keeps its buffer for the next
-    /// `flush`/`fsync`).
-    pub fn upload_body(&self) -> io::Result<reqwest::Body> {
-        if self.len <= IN_MEMORY_UPLOAD_MAX_BYTES {
-            return Ok(reqwest::Body::from(self.read_all()?));
+    /// The first `len` bytes (an append buffer's already-sent part, Concurrency model rule 4).
+    pub fn read_prefix(&self, len: u64) -> io::Result<Bytes> {
+        self.read_at(0, u32::try_from(len.min(self.len)).map_err(|_| io::Error::other("buffer too large to read whole"))?)
+    }
+
+    /// Appends `len` bytes from `reader`, 1 MiB at a time.
+    pub fn copy_from(&mut self, reader: &mut impl Read, len: u64) -> io::Result<()> {
+        let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
+        let mut copied = 0;
+        while copied < len {
+            let want = (len - copied).min(COPY_CHUNK_BYTES as u64) as usize;
+            let read = reader.read(&mut chunk[..want])?;
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            let at = self.len;
+            self.write_at(at, &chunk[..read])?;
+            copied += read as u64;
         }
+        Ok(())
+    }
+
+    /// Appends another buffer's content, 1 MiB at a time (turning an append-only buffer into
+    /// a whole-file buffer without holding either in memory).
+    pub fn append_from(&mut self, other: &WriteBuffer) -> io::Result<()> {
+        let mut offset = 0;
+        while offset < other.len {
+            let chunk = other.read_at(offset, COPY_CHUNK_BYTES as u32)?;
+            let at = self.len;
+            self.write_at(at, &chunk)?;
+            offset += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Removes the first `count` bytes (an append buffer after its first `count` bytes were
+    /// saved), shifting the rest down 1 MiB at a time.
+    pub fn drop_front(&mut self, count: u64) -> io::Result<()> {
+        let count = count.min(self.len);
+        let remaining = self.len - count;
+        let mut moved = 0;
+        while moved < remaining {
+            let chunk = self.read_at(count + moved, COPY_CHUNK_BYTES as u32)?;
+            self.file.write_all_at(&chunk, moved)?;
+            moved += chunk.len() as u64;
+        }
+        self.set_len(remaining)
+    }
+
+    /// The upload body and the SHA-256 (lowercase hex) of exactly what it sends. In memory
+    /// (so the client can retry it) up to 64 MiB, else streamed from the temp file (sent
+    /// once; a failed upload keeps its buffer for the next `flush`/`fsync`).
+    pub fn upload_body(&self) -> io::Result<(reqwest::Body, String)> {
+        if self.len <= IN_MEMORY_UPLOAD_MAX_BYTES {
+            let bytes = self.read_all()?;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            return Ok((reqwest::Body::from(bytes), sha));
+        }
+        let sha = self.sha256()?;
         let mut reader = self.file.try_clone()?;
         reader.seek(SeekFrom::Start(0))?;
         let file = tokio::fs::File::from_std(reader);
         let limited = tokio::io::AsyncReadExt::take(file, self.len);
-        Ok(reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(limited)))
+        Ok((reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(limited)), sha))
     }
+
+    fn sha256(&self) -> io::Result<String> {
+        let mut hasher = Sha256::new();
+        let mut offset = 0;
+        while offset < self.len {
+            let chunk = self.read_at(offset, COPY_CHUNK_BYTES as u32)?;
+            hasher.update(&chunk);
+            offset += chunk.len() as u64;
+        }
+        Ok(hex::encode(hasher.finalize()))
+    }
+}
+
+/// An upload whose outcome is unknown: the next commit reuses its key (Concurrency model
+/// rule 4). `sent_len` is the length that upload sent (an append's bytes, or the whole file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingUpload {
+    pub key: Uuid,
+    pub sent_len: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3530,6 +3940,8 @@ pub struct WriteState {
     /// A save was rejected (`ESTALE`): the buffer was discarded and every later write or
     /// save on these handles fails until they are closed.
     pub lost: bool,
+    /// An upload whose response never arrived; the next commit reuses its key.
+    pub pending: Option<PendingUpload>,
 }
 
 impl WriteState {
@@ -3557,17 +3969,38 @@ mod tests {
     }
 
     #[test]
-    fn prepend_turns_a_suffix_into_the_whole_file() {
+    fn append_from_turns_a_suffix_into_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut suffix = WriteBuffer::new(dir.path()).unwrap();
+        suffix.write_at(0, b"row\n").unwrap();
+        let mut whole = WriteBuffer::new(dir.path()).unwrap();
+        whole.copy_from(&mut &b"old\n"[..], 4).unwrap();
+        whole.append_from(&suffix).unwrap();
+        assert_eq!(&whole.read_all().unwrap()[..], b"old\nrow\n");
+    }
+
+    #[test]
+    fn drop_front_keeps_the_unsent_tail_across_chunk_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let mut buffer = WriteBuffer::new(dir.path()).unwrap();
-        buffer.write_at(0, b"row\n").unwrap();
-        buffer.prepend(b"old\n").unwrap();
-        assert_eq!(&buffer.read_all().unwrap()[..], b"old\nrow\n");
+        let data: Vec<u8> = (0..(3 * COPY_CHUNK_BYTES + 17)).map(|i| (i % 251) as u8).collect();
+        buffer.write_at(0, &data).unwrap();
+        buffer.drop_front(COPY_CHUNK_BYTES as u64 + 5).unwrap();
+        assert_eq!(&buffer.read_all().unwrap()[..], &data[COPY_CHUNK_BYTES + 5..]);
+    }
+
+    #[test]
+    fn the_upload_hash_matches_the_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, b"hello").unwrap();
+        let (_, sha) = buffer.upload_body().unwrap();
+        assert_eq!(sha, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
     }
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --lib buffer` → PASS (2 tests).
+Run: `cargo test -p agent-fs-mount --lib buffer` → PASS (4 tests).
 
 - [ ] **Step 2: Write the failing write tests**
 
@@ -3596,6 +4029,124 @@ impl Harness {
         self.core.release(fh).await;
         result
     }
+
+    /// A mount whose requests go through a breakable proxy, with 1 s timeouts and no client
+    /// retries (so the mount's own retry rules are what the test sees).
+    pub async fn behind_proxy() -> (Harness, proxy::Proxy) {
+        let server = TestServer::spawn().await;
+        let proxy = proxy::Proxy::start(&server.base_url).await;
+        let config = ClientConfig {
+            request_timeout: Duration::from_secs(1),
+            connect_timeout: Duration::from_millis(500),
+            stall_timeout: Duration::from_secs(1),
+            min_upload_bytes_per_sec: 1 << 20,
+            retry: RetryPolicy { attempts: 1, delays: vec![] },
+        };
+        let client = Client::with_config(proxy.url.clone(), server.open_auth(None, &[]), config);
+        let cache = tempfile::tempdir().unwrap();
+        let mount_config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
+        let notifier = Arc::new(RecordingNotifier::default());
+        let core = MountCore::new(mount_config, client, notifier.clone()).unwrap();
+        (Harness { server, core, notifier, _cache: cache }, proxy)
+    }
+}
+```
+
+Also add `pub mod proxy;` at the top of `tests/common/mod.rs`, and create
+`tests/common/proxy.rs` — a TCP forwarder the test can break. The mode is checked on **every
+chunk a client sends**, not only when a connection opens, so a pooled keep-alive connection
+obeys a mode set after it was opened (a mode checked only at accept time would let a reused
+connection slip past `Refuse` or `DropResponse`):
+
+```rust
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Forward to the server.
+    Pass,
+    /// Close the connection instead of forwarding a request (server down).
+    Refuse,
+    /// Hold the request forever without forwarding it (server hung).
+    Hang,
+    /// Forward the request, let the server finish it, then close the connection before any
+    /// of the response reaches the client (a lost response).
+    DropResponse,
+}
+
+pub struct Proxy {
+    pub url: String,
+    mode: Arc<Mutex<Mode>>,
+}
+
+impl Proxy {
+    pub async fn start(upstream: &str) -> Proxy {
+        let upstream = upstream.trim_start_matches("http://").to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mode = Arc::new(Mutex::new(Mode::Pass));
+        let shared = mode.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((inbound, _)) = listener.accept().await else { return };
+                tokio::spawn(serve(inbound, upstream.clone(), shared.clone()));
+            }
+        });
+        Proxy { url, mode }
+    }
+
+    pub fn set(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+}
+
+async fn serve(inbound: TcpStream, upstream: String, mode: Arc<Mutex<Mode>>) {
+    let Ok(outbound) = TcpStream::connect(&upstream).await else { return };
+    let (mut client_rx, mut client_tx) = inbound.into_split();
+    let (mut server_rx, mut server_tx) = outbound.into_split();
+    let lose_response = Arc::new(AtomicBool::new(false));
+    let lose = lose_response.clone();
+    let requests = async move {
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let read = client_rx.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                return;
+            }
+            let current = *mode.lock().unwrap();
+            match current {
+                Mode::Pass => {}
+                Mode::Refuse => return,
+                Mode::Hang => std::future::pending::<()>().await,
+                Mode::DropResponse => lose.store(true, Ordering::SeqCst),
+            }
+            if server_tx.write_all(&chunk[..read]).await.is_err() {
+                return;
+            }
+        }
+    };
+    let responses = async move {
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let read = server_rx.read(&mut chunk).await.unwrap_or(0);
+            // The server answered, so it finished the request; the client never hears it.
+            if read == 0 || lose_response.load(Ordering::SeqCst) {
+                return;
+            }
+            if client_tx.write_all(&chunk[..read]).await.is_err() {
+                return;
+            }
+        }
+    };
+    // Either direction ending drops both halves of both connections.
+    tokio::select! {
+        () = requests => {}
+        () = responses => {}
+    }
 }
 ```
 
@@ -3608,8 +4159,10 @@ use std::time::Duration;
 
 use agent_fs_mount::attr::Kind;
 use agent_fs_mount::errno::Errno;
+use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{OpenMode, SetAttr};
 use bytes::Bytes;
+use common::proxy::Mode;
 use common::{Harness, p};
 
 fn write_mode() -> OpenMode {
@@ -3769,10 +4322,190 @@ async fn rejected_names_are_eperm_without_a_request() {
     }
     assert_eq!(h.counts().since(&before).total(), 0);
 }
+
+// Concurrency model rule 3: read your own writes.
+
+#[tokio::test]
+async fn a_reader_sees_a_new_files_content_before_it_is_saved() {
+    let h = Harness::new().await;
+    let (root, name) = h.parent_and_name("/fresh.txt").await;
+    let (entry, writer) = h.core.create(root, &name, write_mode()).await.unwrap();
+    h.core.write(writer.fh, 0, Bytes::from_static(b"draft")).await.unwrap();
+    let before = h.counts();
+    let reader = h.core.open(entry.attr.ino, OpenMode::read_only()).await.unwrap();
+    assert_eq!(&h.core.read(reader.fh, 0, 100).await.unwrap()[..], b"draft");
+    assert_eq!(h.counts().since(&before).total(), 0, "served from this mount's buffer");
+    h.core.release(reader.fh).await;
+    h.core.flush(writer.fh).await.unwrap();
+    h.core.release(writer.fh).await;
+}
+
+#[tokio::test]
+async fn a_reader_sees_unsaved_changes_to_an_existing_file() {
+    let h = Harness::new().await;
+    h.put("/f.txt", "server version").await;
+    let ino = h.ino("/f.txt").await;
+    let writer = h.core.open(ino, write_mode()).await.unwrap();
+    h.core.write(writer.fh, 0, Bytes::from_static(b"SERVER")).await.unwrap();
+    let reader = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    assert_eq!(&h.core.read(reader.fh, 0, 100).await.unwrap()[..], b"SERVER version");
+    h.core.release(reader.fh).await;
+    h.core.flush(writer.fh).await.unwrap();
+    h.core.release(writer.fh).await;
+}
+
+// Concurrency model rule 1: one write state per file, set up under the file's InodeLock.
+
+#[tokio::test]
+async fn concurrent_opens_for_write_share_one_buffer() {
+    let h = Harness::new().await;
+    h.put("/shared.txt", "....").await;
+    let ino = h.ino("/shared.txt").await;
+    // Hold the first open inside its content load, so the second open arrives meanwhile.
+    let hold = h.core.hold_requests(RequestKind::Range);
+    let first = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.open(ino, write_mode()).await }
+    });
+    hold.entered().await;
+    let second = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.open(ino, write_mode()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!second.is_finished(), "the second open waits for the first to set up the buffer");
+    hold.release();
+    let first = first.await.unwrap().unwrap();
+    let second = second.await.unwrap().unwrap();
+    h.core.write(first.fh, 0, Bytes::from_static(b"ab")).await.unwrap();
+    h.core.write(second.fh, 2, Bytes::from_static(b"cd")).await.unwrap();
+    h.core.flush(first.fh).await.unwrap();
+    h.core.flush(second.fh).await.unwrap();
+    h.core.release(first.fh).await;
+    h.core.release(second.fh).await;
+    assert_eq!(h.server_bytes("/shared.txt").await, b"abcd");
+    assert!(!h.core.error_log_text().contains("ESTALE"));
+}
+
+// Concurrency model rule 4: a pending upload keeps its key.
+
+#[tokio::test]
+async fn a_lost_save_response_retried_without_changes_is_one_replay() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/notes.txt", "v1").await;
+    let ino = h.ino("/notes.txt").await;
+    let opened = h.core.open(ino, OpenMode { write: true, truncate: true, ..OpenMode::default() }).await.unwrap();
+    h.core.write(opened.fh, 0, Bytes::from_static(b"first")).await.unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO), "the response never arrived");
+    proxy.set(Mode::Pass);
+    let before = h.counts();
+    h.core.fsync(opened.fh).await.unwrap();
+    assert_eq!(h.counts().since(&before).put, 1, "the server replays the saved result");
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/notes.txt").await, b"first");
+    assert!(!h.core.error_log_text().contains("ESTALE"), "no false conflict");
+}
+
+#[tokio::test]
+async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/notes.txt", "v1").await;
+    let ino = h.ino("/notes.txt").await;
+    let opened = h.core.open(ino, OpenMode { write: true, truncate: true, ..OpenMode::default() }).await.unwrap();
+    h.core.write(opened.fh, 0, Bytes::from_static(b"first")).await.unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    assert_eq!(h.server_bytes("/notes.txt").await, b"first", "the lost save was applied");
+    h.core.write(opened.fh, 5, Bytes::from_static(b"+more")).await.unwrap();
+    let before = h.counts();
+    h.core.fsync(opened.fh).await.unwrap();
+    assert_eq!(h.counts().since(&before).put, 2, "the replayed result, then the newer content");
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/notes.txt").await, b"first+more");
+    assert!(!h.core.error_log_text().contains("ESTALE"), "no false conflict");
+}
+
+// Concurrency model rule 6: loading content for a partial write is chunked.
+
+#[tokio::test]
+async fn a_partial_write_to_a_large_file_loads_it_in_one_mib_ranges() {
+    let h = Harness::new().await;
+    let size = 12 * 1024 * 1024 + 5;
+    h.put("/big.bin", vec![7u8; size]).await;
+    let ino = h.ino("/big.bin").await;
+    let before = h.counts();
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    let used = h.counts().since(&before);
+    assert_eq!((used.range, used.get), (13, 0), "13 version-pinned 1 MiB ranges, no whole GET");
+    h.core.write(opened.fh, 3, Bytes::from_static(b"XY")).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    let saved = h.server_bytes("/big.bin").await;
+    assert_eq!(saved.len(), size);
+    assert_eq!(&saved[..6], &[7, 7, 7, b'X', b'Y', 7]);
+}
 ```
 
-Run: `cargo test -p agent-fs-mount --test write`
-Expected: FAIL to compile (`create`, `write`, `flush`, `SetAttr` missing).
+`tests/write_memory.rs` (its own test binary, because it measures the whole process's heap
+with a counting allocator; one test only):
+
+```rust
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use agent_fs_mount::OpenMode;
+use bytes::Bytes;
+use common::Harness;
+
+struct Counting;
+
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            let now = CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+            PEAK.fetch_max(now, Ordering::Relaxed);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+        CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const FILE_BYTES: usize = 48 * 1024 * 1024;
+/// One 1 MiB range at a time plus HTTP and server overhead; loading the whole file would be 48 MiB.
+const ALLOWED_GROWTH: usize = 16 * 1024 * 1024;
+
+#[tokio::test]
+async fn a_partial_write_to_a_large_file_keeps_memory_bounded() {
+    let h = Harness::new().await;
+    h.put("/huge.bin", vec![1u8; FILE_BYTES]).await; // freed before measuring
+    let ino = h.ino("/huge.bin").await;
+    let baseline = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let opened = h.core.open(ino, OpenMode { write: true, ..OpenMode::default() }).await.unwrap();
+    h.core.write(opened.fh, 10, Bytes::from_static(b"patch")).await.unwrap();
+    let grew = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+    assert!(grew < ALLOWED_GROWTH, "loading grew the heap by {grew} bytes");
+    h.core.release(opened.fh).await;
+}
+```
+
+Run: `cargo test -p agent-fs-mount --test write --test write_memory`
+Expected: FAIL to compile (`create`, `write`, `flush`, `SetAttr`, `hold_requests` missing).
 
 - [ ] **Step 3: Implement**
 
@@ -3788,9 +4521,69 @@ pub struct SetAttr {
 
 and re-export it from `lib.rs` (`pub use attr::SetAttr;`).
 
+In `src/remote.rs` (the test seam behind `hold_requests`; `RequestKind` gains
+`PartialEq, Eq` in its derive):
+
+```rust
+/// Holds requests of one kind until released — lets tests pause a request mid-operation to
+/// check the Concurrency model's interleavings. Production mounts never create one.
+pub struct Hold {
+    kind: RequestKind,
+    open: tokio::sync::watch::Sender<bool>,
+    entered: tokio::sync::Notify,
+}
+
+impl Hold {
+    /// Returns once a request is waiting at the hold.
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Lets every held request (and every later one) through.
+    pub fn release(&self) {
+        let _ = self.open.send(true);
+    }
+}
+```
+
+`Remote` gains a field `hold: Mutex<Option<Arc<Hold>>>` (initialised to `None`), the method
+
+```rust
+    pub fn hold(&self, kind: RequestKind) -> Arc<Hold> {
+        let (open, _) = tokio::sync::watch::channel(false);
+        let hold = Arc::new(Hold { kind, open, entered: tokio::sync::Notify::new() });
+        *self.hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+```
+
+and, at the start of `call` (before taking a permit, so a held request does not starve the
+in-flight limit):
+
+```rust
+        let hold = self.hold.lock().unwrap().clone().filter(|hold| hold.kind == kind && !*hold.open.borrow());
+        if let Some(hold) = hold {
+            let mut open = hold.open.subscribe();
+            hold.entered.notify_one();
+            let _ = open.wait_for(|open| *open).await;
+        }
+```
+
+(`use std::sync::Arc;` joins the imports.)
+
 In `src/core/mod.rs`:
+- Delete the `#[expect(dead_code, …)]` line above `lock_inode`.
 - `FileState` gains `pub write: Option<Arc<tokio::sync::Mutex<crate::buffer::WriteState>>>,`.
 - `Handle` gains `Write { ino: Ino, state: Arc<tokio::sync::Mutex<WriteState>>, readable: bool },`.
+- Add the test seam:
+
+```rust
+    /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.
+    pub fn hold_requests(&self, kind: crate::remote::RequestKind) -> Arc<crate::remote::Hold> {
+        self.inner.remote.hold(kind)
+    }
+```
+
 - Replace `size_override`:
 
 ```rust
@@ -3807,15 +4600,59 @@ In `src/core/mod.rs`:
     }
 
     fn buffers_dir(&self) -> std::path::PathBuf {
-        self.inner.config.cache_dir.join("buffers")
+        self.inner.work_dir.path().join("buffers")
     }
 ```
 
 In `src/core/read.rs`:
 - delete the `open_for_write` stub;
-- in `read`, add the arm
-  `Handle::Write { state, readable, .. } => return self.read_from_buffer(state.clone(), *readable, offset, size).await,`
-  (clone the `Arc` out of the lock before awaiting: capture it in the match like the other arms);
+- `ReadSource` gains the variant
+  `Buffer(Arc<tokio::sync::Mutex<crate::buffer::WriteState>>)` — a read-only handle on a file
+  this mount is writing (Concurrency model rule 3);
+- in `open`, right after the `open_for_write` branch and before `path_of`/`meta_for_open`:
+
+```rust
+        // Read your own writes: a pending create or a file open for writing in this mount
+        // is read from its buffer, never from the (older or absent) server copy.
+        if let Some(state) = self.write_state(ino) {
+            let fh = self.new_fh();
+            self.inner.handles.lock().unwrap().insert(fh, Handle::Read { ino, source: ReadSource::Buffer(state) });
+            return Ok(Opened { fh, keep_cache: false, direct_io: false });
+        }
+```
+
+- replace `read` (it now serves write handles and buffer readers too, cloning the `Arc`s
+  out of the handle table before awaiting):
+
+```rust
+    pub async fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Bytes, Errno> {
+        enum Source {
+            Read(Ino, ReadSource),
+            Buffer(Arc<tokio::sync::Mutex<crate::buffer::WriteState>>, bool),
+        }
+        let source = {
+            let handles = self.inner.handles.lock().unwrap();
+            match handles.get(&fh).ok_or(Errno::EBADF)? {
+                Handle::Virtual(bytes) => {
+                    let start = (offset as usize).min(bytes.len());
+                    let end = (start + size as usize).min(bytes.len());
+                    return Ok(bytes.slice(start..end));
+                }
+                Handle::Read { source: ReadSource::Buffer(state), .. } => Source::Buffer(state.clone(), true),
+                Handle::Read { ino, source: ReadSource::Whole(file) } => Source::Read(*ino, ReadSource::Whole(file.clone())),
+                Handle::Read { ino, source: ReadSource::Ranged(file) } => Source::Read(*ino, ReadSource::Ranged(file.clone())),
+                Handle::Write { state, readable, .. } => Source::Buffer(state.clone(), *readable),
+            }
+        };
+        match source {
+            Source::Buffer(state, readable) => self.read_from_buffer(state, readable, offset, size).await,
+            Source::Read(_, ReadSource::Whole(file)) => read_at(&file, offset, size),
+            Source::Read(ino, ReadSource::Ranged(file)) => self.read_ranged(ino, &file, offset, size).await,
+            Source::Read(_, ReadSource::Buffer(_)) => unreachable!("captured as Source::Buffer above"),
+        }
+    }
+```
+
 - replace `release` with:
 
 ```rust
@@ -3832,16 +4669,16 @@ In `src/core/read.rs`:
 ```rust
 use std::sync::Arc;
 
-use agent_fs_client::WriteCondition;
+use agent_fs_client::{ClientError, WriteCondition};
 use agent_fs_client::reqwest;
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::types::{EntryMeta, parse_etag};
 use bytes::Bytes;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::attr::{Attr, Entry, Ino, Kind, OpenMode, Opened, SetAttr};
-use crate::buffer::{BufferMode, WriteBuffer, WriteState};
+use crate::buffer::{BufferMode, PendingUpload, WriteBuffer, WriteState};
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
@@ -3850,6 +4687,20 @@ use crate::names::{NameCheck, check_new_name, join_errno};
 use super::{Handle, MountCore};
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded: the last upload failed and the file was closed";
+
+/// A commit sends at most this many requests: a replay of a lost upload plus the current
+/// content (Concurrency model rule 4).
+const MAX_UPLOADS_PER_COMMIT: usize = 2;
+
+/// The response never arrived, so the server may or may not have applied the upload: keep
+/// its key for the next commit (Concurrency model rule 4).
+fn outcome_unknown(error: &ClientError) -> bool {
+    match error {
+        ClientError::Api { status, .. } => *status >= 500,
+        ClientError::Timeout | ClientError::Http(_) => true,
+        _ => false,
+    }
+}
 
 impl MountCore {
     pub(crate) fn check_writable_mount(&self) -> Result<(), Errno> {
@@ -3879,6 +4730,8 @@ impl MountCore {
         self.check_create_name(&parent_path, name)?;
         let path = parent_path.join(name).map_err(join_errno)?;
 
+        // A new inode: nobody else can hold its InodeLock yet, and the kernel serializes
+        // creates of one name in one folder.
         let mut state = WriteState {
             ino: 0,
             buffer: WriteBuffer::new(&self.buffers_dir()).map_err(|_| Errno::EIO)?,
@@ -3888,6 +4741,7 @@ impl MountCore {
             base_etag: None,
             handles: 1,
             lost: false,
+            pending: None,
         };
         let ino = if mode.exclusive {
             let meta = self
@@ -3918,9 +4772,12 @@ impl MountCore {
         Ok((self.entry(attr), Opened { fh, keep_cache: false, direct_io: false }))
     }
 
-    /// Spec "Writing": every write handle on a file in this mount shares one buffer.
+    /// Spec "Writing": every write handle on a file in this mount shares one buffer. The
+    /// InodeLock makes "is there a buffer? if not, load one and install it" one step, so two
+    /// opens can never build two buffers (Concurrency model rule 1).
     pub(crate) async fn open_for_write(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
         self.check_writable_mount()?;
+        let _inode = self.lock_inode(ino).await;
         let state = match self.write_state(ino) {
             Some(state) => {
                 let mut guard = state.lock().await;
@@ -3958,6 +4815,7 @@ impl MountCore {
             base_etag,
             handles: 1,
             lost: false,
+            pending: None,
         };
         if mode.truncate {
             state.dirty = true;
@@ -3965,49 +4823,48 @@ impl MountCore {
             let base_size = meta.size_bytes.unwrap_or(0).max(0) as u64;
             state.mode = BufferMode::Append { base_size };
         } else {
-            let content = self.load_current(&path, &meta).await?;
-            state.buffer.load(&content).map_err(|_| Errno::EIO)?;
+            // Pinned to the version this open saw (`meta`), never the whole file in memory.
+            let etag = meta.etag.clone().ok_or(Errno::EIO)?;
+            let size = meta.size_bytes.unwrap_or(0).max(0) as u64;
+            self.load_into(&path, &etag, size, &mut state.buffer).await?;
         }
         let state = Arc::new(AsyncMutex::new(state));
         self.inner.files.lock().unwrap().entry(ino).or_default().write = Some(state.clone());
         Ok(state)
     }
 
-    /// The whole current content of a file, pinned to the version in `meta`.
-    async fn load_current(&self, path: &FsPath, meta: &EntryMeta) -> Result<Bytes, Errno> {
-        let (node, version, etag) = match (meta.node_id, meta.version, meta.etag.clone()) {
-            (Some(node), Some(version), Some(etag)) => (node, version, etag),
-            _ => return Err(Errno::EIO),
-        };
-        if let Some(mut file) = self.inner.content.get(&ContentKey::whole(node, version)) {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| Errno::EIO)?;
-            return Ok(Bytes::from(bytes));
+    /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when
+    /// that version is cached, else as version-pinned ranges of `range_chunk_bytes` (1 MiB)
+    /// written straight to the temp file — memory stays bounded whatever the file size
+    /// (Concurrency model rule 6). A version that changed meanwhile fails with `ESTALE`.
+    pub(crate) async fn load_into(&self, path: &FsPath, etag: &str, len: u64, buffer: &mut WriteBuffer) -> Result<(), Errno> {
+        buffer.set_len(0).map_err(|_| Errno::EIO)?;
+        if len == 0 {
+            return Ok(());
         }
-        let size = meta.size_bytes.unwrap_or(0).max(0) as u64;
-        if size == 0 {
-            return Ok(Bytes::new());
+        if let Some((node, version)) = parse_etag(etag)
+            && let Some(mut file) = self.inner.content.get(&ContentKey::whole(node, version))
+        {
+            return buffer.copy_from(&mut file, len).map_err(|_| Errno::EIO);
         }
-        // Ranged and pinned, so a concurrent remote save cannot mix versions.
-        let step = self.inner.config.range_chunk_bytes.max(8 * 1024 * 1024);
-        let mut out = bytes::BytesMut::with_capacity(size as usize);
+        let step = self.inner.config.range_chunk_bytes;
         let mut start = 0;
-        while start < size {
-            let end = (start + step).min(size);
+        while start < len {
+            let end = (start + step).min(len);
             let chunk = self
                 .inner
                 .remote
-                .read_range(path, start..end, &etag)
+                .read_range(path, start..end, etag)
                 .await
                 .map_err(|error| self.log_failure("load", path, errno_for(&error, Op::Read), &error.to_string()))?;
-            out.extend_from_slice(&chunk);
+            buffer.write_at(start, &chunk).map_err(|_| Errno::EIO)?;
             start = end;
         }
-        Ok(out.freeze())
+        Ok(())
     }
 
     pub async fn write(&self, fh: u64, offset: u64, data: Bytes) -> Result<u32, Errno> {
-        let state = self.write_handle_state(fh)?;
+        let (_, state) = self.write_handle_state(fh)?;
         let mut state = state.lock().await;
         if state.lost {
             return Err(Errno::ESTALE);
@@ -4029,7 +4886,10 @@ impl MountCore {
 
     pub async fn flush(&self, fh: u64) -> Result<(), Errno> {
         match self.write_handle_state(fh) {
-            Ok(state) => self.commit(&mut *state.lock().await).await,
+            Ok((ino, state)) => {
+                let _inode = self.lock_inode(ino).await;
+                self.commit(&mut *state.lock().await).await
+            }
             Err(_) if self.inner.handles.lock().unwrap().contains_key(&fh) => Ok(()),
             Err(errno) => Err(errno),
         }
@@ -4042,6 +4902,7 @@ impl MountCore {
     pub async fn setattr(&self, ino: Ino, _fh: Option<u64>, change: SetAttr) -> Result<Entry, Errno> {
         if let Some(size) = change.size {
             self.check_writable_mount()?;
+            let _inode = self.lock_inode(ino).await;
             match self.write_state(ino) {
                 Some(state) => {
                     let mut state = state.lock().await;
@@ -4057,8 +4918,8 @@ impl MountCore {
         self.getattr(ino).await
     }
 
-    /// `truncate(2)` on a file nobody here has open: load, cut, conditional save; errors
-    /// reach the caller.
+    /// `truncate(2)` on a file nobody here has open: load (only the bytes that survive),
+    /// cut, conditional save; errors reach the caller. The caller holds the InodeLock.
     async fn truncate_closed_file(&self, ino: Ino, size: u64) -> Result<(), Errno> {
         let path = self.path_of(ino)?;
         let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
@@ -4071,61 +4932,79 @@ impl MountCore {
             base_etag: self.base_etag_for(ino, meta.etag.as_deref()),
             handles: 0,
             lost: false,
+            pending: None,
         };
-        if size > 0 {
-            let content = self.load_current(&path, &meta).await?;
-            state.buffer.load(&content).map_err(|_| Errno::EIO)?;
-        }
+        let current = meta.size_bytes.unwrap_or(0).max(0) as u64;
+        let etag = meta.etag.clone().ok_or(Errno::EIO)?;
+        self.load_into(&path, &etag, size.min(current), &mut state.buffer).await?;
         state.buffer.set_len(size).map_err(|_| Errno::EIO)?;
         self.commit(&mut state).await
     }
 
     /// An append-only buffer becomes a whole-file buffer: old content (pinned to the base
-    /// ETag) followed by the appended bytes. A changed file means the appended bytes were
-    /// based on content that no longer exists: `ESTALE`.
+    /// ETag, loaded in 1 MiB ranges) followed by the appended bytes. A changed file means the
+    /// appended bytes were based on content that no longer exists: `ESTALE`.
     pub(crate) async fn switch_to_whole(&self, state: &mut WriteState) -> Result<(), Errno> {
         let BufferMode::Append { base_size } = state.mode else { return Ok(()) };
         let path = self.path_of(state.ino)?;
+        if state.pending.is_some() {
+            // An append whose response was lost may or may not be on the server, so the base
+            // version is uncertain. Only a commit (flush/fsync, under the InodeLock) settles it.
+            return Err(self.log_failure("append", &path, Errno::EIO, "an earlier append's outcome is unknown; fsync first"));
+        }
         let base = state.base_etag.clone().ok_or(Errno::EIO)?;
-        let old = if base_size == 0 {
-            Bytes::new()
-        } else {
-            self.inner.remote.read_range(&path, 0..base_size, &base).await.map_err(|error| {
-                let errno = errno_for(&error, Op::Read);
-                if errno == Errno::ESTALE {
-                    state.lost = true;
-                }
-                self.log_failure("append", &path, errno, &error.to_string())
-            })?
-        };
-        state.buffer.prepend(&old).map_err(|_| Errno::EIO)?;
+        let mut whole = WriteBuffer::new(&self.buffers_dir()).map_err(|_| Errno::EIO)?;
+        if let Err(errno) = self.load_into(&path, &base, base_size, &mut whole).await {
+            if errno == Errno::ESTALE {
+                state.lost = true;
+            }
+            return Err(errno);
+        }
+        whole.append_from(&state.buffer).map_err(|_| Errno::EIO)?;
+        state.buffer = whole;
         state.mode = BufferMode::Whole;
         Ok(())
     }
 
     /// Uploads a dirty buffer, conditional on the base ETag (spec "When uploads happen").
+    /// The caller holds the file's InodeLock (Concurrency model rule 1). An upload whose
+    /// response was lost keeps its key in `state.pending`, and the next commit reuses it
+    /// (rule 4).
     pub(crate) async fn commit(&self, state: &mut WriteState) -> Result<(), Errno> {
         if state.lost {
             return Err(Errno::ESTALE);
         }
-        if !state.dirty {
-            return Ok(());
+        for _ in 0..MAX_UPLOADS_PER_COMMIT {
+            if !state.dirty {
+                return Ok(());
+            }
+            let (path, orphaned) = {
+                let inodes = self.inner.inodes.lock().unwrap();
+                let inode = inodes.get(state.ino).ok_or(Errno::ENOENT)?;
+                (inode.path.clone(), inode.orphaned)
+            };
+            if orphaned {
+                // Unlinked or replaced while open: never recreate it (spec "Writing").
+                state.dirty = false;
+                state.pending = None;
+                return Ok(());
+            }
+            self.upload_once(state, &path).await?;
         }
-        let (path, orphaned) = {
-            let inodes = self.inner.inodes.lock().unwrap();
-            let inode = inodes.get(state.ino).ok_or(Errno::ENOENT)?;
-            (inode.path.clone(), inode.orphaned)
-        };
-        if orphaned {
-            // Unlinked or replaced while open: never recreate it (spec "Writing").
-            state.dirty = false;
-            return Ok(());
-        }
-        let key = Uuid::new_v4();
-        let result = match (state.mode, &state.base_etag) {
+        Ok(())
+    }
+
+    /// One upload of the buffer (or, for a lost append, of exactly the bytes that append sent).
+    async fn upload_once(&self, state: &mut WriteState, path: &FsPath) -> Result<(), Errno> {
+        let retrying = state.pending;
+        let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
+        let (result, sent_len, sent_sha) = match (state.mode, &state.base_etag) {
             (BufferMode::Append { .. }, Some(base)) if state.on_server => {
-                let bytes = state.buffer.read_all().map_err(|_| Errno::EIO)?;
-                self.inner.remote.append(&path, bytes, base, key).await
+                // Appended bytes never change: a retry re-sends exactly what was sent before.
+                let sent_len = retrying.map_or(state.buffer.len(), |pending| pending.sent_len);
+                let bytes = state.buffer.read_prefix(sent_len).map_err(|_| Errno::EIO)?;
+                state.pending = Some(PendingUpload { key, sent_len });
+                (self.inner.remote.append(path, bytes, base, key).await, sent_len, None)
             }
             _ => {
                 let condition = match (&state.base_etag, state.on_server) {
@@ -4133,30 +5012,51 @@ impl MountCore {
                     (Some(base), true) => WriteCondition::IfMatch(base.clone()),
                     (None, true) => WriteCondition::None,
                 };
-                let body = state.buffer.upload_body().map_err(|_| Errno::EIO)?;
-                self.inner.remote.put(&path, body, Some(state.size()), condition, key).await
+                let (body, sha) = state.buffer.upload_body().map_err(|_| Errno::EIO)?;
+                let sent_len = state.size();
+                state.pending = Some(PendingUpload { key, sent_len });
+                (self.inner.remote.put(path, body, Some(sent_len), condition, key).await, sent_len, Some(sha))
             }
         };
         match result {
             Ok(meta) => {
-                self.after_upload(state, &path, meta);
+                state.pending = None;
+                // A retried whole-file upload may have been answered with the *earlier*
+                // attempt's recorded result: then the buffer still needs saving, on top of it.
+                let replayed_older = retrying.is_some()
+                    && sent_sha.is_some()
+                    && meta.content_sha256.as_deref() != sent_sha.as_deref();
+                // The buffer is not the replayed version's content: never cache it under
+                // that version's key.
+                self.after_upload(state, path, meta, sent_len, !replayed_older);
+                if replayed_older {
+                    state.dirty = true;
+                }
                 Ok(())
             }
             Err(error) => {
+                if !outcome_unknown(&error) {
+                    state.pending = None;
+                }
                 let errno = errno_for(&error, Op::Save);
                 if errno == Errno::ESTALE {
                     state.lost = true;
                     state.dirty = false;
-                    let detail = self.conflict_detail(&path, state.base_etag.as_deref()).await;
-                    return Err(self.log_failure("save", &path, errno, &detail));
+                    let detail = self.conflict_detail(path, state.base_etag.as_deref()).await;
+                    return Err(self.log_failure("save", path, errno, &detail));
                 }
-                // Kept dirty: the next flush or fsync tries again.
-                Err(self.log_failure("save", &path, errno, &error.to_string()))
+                // Kept dirty: the next flush or fsync tries again (with the same key if the
+                // outcome is unknown).
+                Err(self.log_failure("save", path, errno, &error.to_string()))
             }
         }
     }
 
-    fn after_upload(&self, state: &mut WriteState, path: &FsPath, meta: EntryMeta) {
+    /// `sent_len`: an append's byte count (those bytes leave the buffer; any written since
+    /// stay dirty), or the whole size that was uploaded. `buffer_is_this_version`: false when
+    /// the server replayed an older attempt, so the buffer must not be cached as `meta`'s
+    /// version.
+    fn after_upload(&self, state: &mut WriteState, path: &FsPath, meta: EntryMeta, sent_len: u64, buffer_is_this_version: bool) {
         state.dirty = false;
         state.on_server = true;
         state.base_etag = meta.etag.clone();
@@ -4165,10 +5065,13 @@ impl MountCore {
             BufferMode::Append { .. } => {
                 let base_size = meta.size_bytes.unwrap_or(0).max(0) as u64;
                 state.mode = BufferMode::Append { base_size };
-                let _ = state.buffer.set_len(0);
+                let _ = state.buffer.drop_front(sent_len);
+                state.dirty = !state.buffer.is_empty();
             }
             BufferMode::Whole => {
-                if let (Some((node, version)), Some(etag)) = (version, meta.etag.clone()) {
+                if buffer_is_this_version
+                    && let (Some((node, version)), Some(etag)) = (version, meta.etag.clone())
+                {
                     let key = ContentKey::whole(node, version);
                     if self.inner.content.insert_from(key, state.buffer.file(), state.buffer.len()).is_ok() {
                         self.inner.files.lock().unwrap().entry(state.ino).or_default().cached = Some((key, etag));
@@ -4212,7 +5115,10 @@ impl MountCore {
         state.buffer.read_at(offset, size).map_err(|_| Errno::EIO)
     }
 
+    /// Under the InodeLock, so an open for write cannot pick up a state that is being dropped
+    /// (Concurrency model rule 1).
     async fn release_write(&self, ino: Ino, state: Arc<AsyncMutex<WriteState>>) {
+        let _inode = self.lock_inode(ino).await;
         let mut guard = state.lock().await;
         guard.handles = guard.handles.saturating_sub(1);
         if guard.handles > 0 {
@@ -4235,9 +5141,9 @@ impl MountCore {
         }
     }
 
-    fn write_handle_state(&self, fh: u64) -> Result<Arc<AsyncMutex<WriteState>>, Errno> {
+    pub(crate) fn write_handle_state(&self, fh: u64) -> Result<(Ino, Arc<AsyncMutex<WriteState>>), Errno> {
         match self.inner.handles.lock().unwrap().get(&fh) {
-            Some(Handle::Write { state, .. }) => Ok(state.clone()),
+            Some(Handle::Write { ino, state, .. }) => Ok((*ino, state.clone())),
             Some(_) => Err(Errno::EBADF),
             None => Err(Errno::EBADF),
         }
@@ -4248,10 +5154,15 @@ impl MountCore {
 Note `ErrorLog::record` always records (unlike `log_failure`, which filters): a discarded
 buffer is always worth a line.
 
+Check against the Concurrency model before running: every `commit` call in this file is
+reached with the file's `InodeLock` held (`flush`, `setattr` → `truncate_closed_file`);
+`open_for_write` and `release_write` take it first; nothing waits for an `InodeLock` while
+holding a `WriteState` mutex.
+
 - [ ] **Step 4: Run**
 
 Run: `cargo test -p agent-fs-mount`
-Expected: PASS (14 `write` tests plus everything earlier).
+Expected: PASS (20 `write` tests, 1 `write_memory` test, plus everything earlier).
 
 - [ ] **Step 5: Lint and commit**
 
@@ -4273,7 +5184,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   Task 7: `BufferMode::Append`, `switch_to_whole`, the append branch of `commit`)
 
 **Interfaces:**
-- Consumes: Task 7's write path; `Remote::append`.
+- Consumes: Task 7's write path (including `WriteState::pending`, Concurrency model rule 4);
+  `Remote::append`; `Harness::behind_proxy` and `proxy::Mode` (Task 7).
 - Produces: tests that pin the spec's request counts for `>>`.
 
 This task exists so the append behaviour gets its own review surface: the code paths are
@@ -4292,6 +5204,7 @@ use agent_fs_mount::OpenMode;
 use agent_fs_mount::errno::Errno;
 use bytes::Bytes;
 use common::Harness;
+use common::proxy::Mode;
 
 fn append_mode() -> OpenMode {
     OpenMode { write: true, append: true, ..OpenMode::default() }
@@ -4395,12 +5308,33 @@ async fn reading_through_an_append_handle_switches_to_the_whole_file() {
     assert_eq!(h.counts().since(&before).put, 1, "a whole-file save after switching");
     assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
 }
+
+/// Concurrency model rule 4: the lost append is re-sent with its key and exactly its bytes
+/// (the server replays it), then the bytes written since go up with a new key.
+#[tokio::test]
+async fn a_lost_append_response_is_replayed_once_and_later_bytes_follow() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/log.txt", "a\n").await;
+    let ino = h.ino("/log.txt").await;
+    let opened = h.core.open(ino, append_mode()).await.unwrap();
+    h.core.write(opened.fh, 2, Bytes::from_static(b"b\n")).await.unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    h.core.write(opened.fh, 4, Bytes::from_static(b"c\n")).await.unwrap();
+    let before = h.counts();
+    h.core.fsync(opened.fh).await.unwrap();
+    assert_eq!(h.counts().since(&before).append, 2, "the replay, then the new bytes");
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\nc\n", "b\\n is on the server exactly once");
+    assert!(!h.core.error_log_text().contains("ESTALE"));
+}
 ```
 
 - [ ] **Step 2: Run, and fix what fails**
 
 Run: `cargo test -p agent-fs-mount --test append`
-Expected: PASS (6 tests). Note: `RDWR|APPEND` opens load the whole content in
+Expected: PASS (7 tests). Note: `RDWR|APPEND` opens load the whole content in
 `new_write_state` (`mode.read` is set), so the last test's read needs no switch; the write
 at offset 2 is then a whole-buffer write.
 
@@ -4420,12 +5354,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Files:**
 - Create: `src/core/namespace.rs`, `tests/namespace.rs`
-- Modify: `src/core/mod.rs` (`mod namespace;`, `invalidate_ancestors` helper)
+- Modify: `src/core/mod.rs` (`mod namespace;`, `invalidate_ancestors` helper; delete the
+  `#[expect(dead_code, …)]` line above `lock_inodes`)
 
 **Interfaces:**
 - Consumes: `Remote::{move_path, delete, list_page}`, `commit`, `base_etag_for`,
   `check_create_name`, `check_writable_mount`, `InodeTable::{rename, detach, add_local,
-  remove_local, has_local_descendants}`.
+  remove_local, has_local_descendants}`, `lock_inode`, `lock_inodes`, `hold_requests`
+  (Concurrency model rules 1–2: `rename` locks source and target, `unlink` its file, before
+  reading their state).
 - Produces: `MountCore::{rename, unlink, mkdir, rmdir}`; crate-private
   `invalidate_ancestors(&self, path: &FsPath)`.
 
@@ -4440,6 +5377,7 @@ use std::time::Duration;
 
 use agent_fs_mount::attr::ROOT_INO;
 use agent_fs_mount::errno::Errno;
+use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Lookup, OpenMode};
 use bytes::Bytes;
 use common::{Harness, p};
@@ -4598,6 +5536,91 @@ async fn a_read_only_mount_refuses_namespace_changes() {
     assert_eq!(h.core.rename(ROOT_INO, "a", ROOT_INO, "b", false).await, Err(Errno::EROFS));
     assert_eq!(h.core.mkdir(ROOT_INO, "d").await.unwrap_err(), Errno::EROFS);
 }
+
+// Concurrency model rule 1: name changes wait for an upload of the same file.
+
+#[tokio::test]
+async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_name() {
+    let h = Harness::new().await;
+    h.put("/draft.txt", "v1").await;
+    let ino = h.ino("/draft.txt").await;
+    let opened = h.core.open(ino, OpenMode { write: true, truncate: true, ..OpenMode::default() }).await.unwrap();
+    h.core.write(opened.fh, 0, Bytes::from_static(b"v2")).await.unwrap();
+    let hold = h.core.hold_requests(RequestKind::Put);
+    let flush = tokio::spawn({
+        let core = h.core.clone();
+        let fh = opened.fh;
+        async move { core.flush(fh).await }
+    });
+    hold.entered().await; // the upload has read the old path and is on the wire
+    let rename = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.rename(ROOT_INO, "draft.txt", ROOT_INO, "final.txt", false).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!rename.is_finished(), "the rename waits for the upload's InodeLock");
+    hold.release();
+    flush.await.unwrap().unwrap();
+    rename.await.unwrap().unwrap();
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/final.txt").await, b"v2");
+    assert!(h.api().stat(&p("/draft.txt")).await.is_err(), "nothing left at the old name");
+}
+
+#[tokio::test]
+async fn a_folder_rename_waits_for_an_upload_inside_it() {
+    let h = Harness::new().await;
+    h.put("/d/a.txt", "old").await;
+    let ino = h.ino("/d/a.txt").await;
+    let opened = h.core.open(ino, OpenMode { write: true, truncate: true, ..OpenMode::default() }).await.unwrap();
+    h.core.write(opened.fh, 0, Bytes::from_static(b"new")).await.unwrap();
+    let hold = h.core.hold_requests(RequestKind::Put);
+    let flush = tokio::spawn({
+        let core = h.core.clone();
+        let fh = opened.fh;
+        async move { core.flush(fh).await }
+    });
+    hold.entered().await;
+    let rename = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.rename(ROOT_INO, "d", ROOT_INO, "e", false).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!rename.is_finished(), "the folder rename waits for the upload below it");
+    hold.release();
+    flush.await.unwrap().unwrap();
+    rename.await.unwrap().unwrap();
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/e/a.txt").await, b"new");
+    assert!(h.api().stat(&p("/d/a.txt")).await.is_err());
+}
+
+#[tokio::test]
+async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server() {
+    let h = Harness::new().await;
+    let (root, _) = h.parent_and_name("/x").await;
+    let (_, opened) = h.core.create(root, "temp.txt", write_mode()).await.unwrap();
+    h.core.write(opened.fh, 0, Bytes::from_static(b"scratch")).await.unwrap();
+    let hold = h.core.hold_requests(RequestKind::Put);
+    let flush = tokio::spawn({
+        let core = h.core.clone();
+        let fh = opened.fh;
+        async move { core.flush(fh).await }
+    });
+    hold.entered().await; // the first upload (If-None-Match: *) is on the wire
+    let unlink = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.unlink(ROOT_INO, "temp.txt").await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!unlink.is_finished(), "the unlink waits for the upload's InodeLock");
+    hold.release();
+    flush.await.unwrap().unwrap();
+    unlink.await.unwrap().unwrap();
+    h.core.release(opened.fh).await;
+    assert!(h.api().stat(&p("/temp.txt")).await.is_err(), "the uploaded file was deleted after all");
+    assert!(matches!(h.core.lookup(ROOT_INO, "temp.txt").await.unwrap(), Lookup::NotFound { .. }));
+}
 ```
 
 Run: `cargo test -p agent-fs-mount --test namespace`
@@ -4696,6 +5719,12 @@ impl MountCore {
         self.refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
         let ino = self.inner.inodes.lock().unwrap().find(&path);
+        // Concurrency model rule 1: an upload of this file finishes first, so a pending
+        // create is either still local (forget it) or on the server (delete it there).
+        let _inode = match ino {
+            Some(ino) => Some(self.lock_inode(ino).await),
+            None => None,
+        };
         let origin = ino.and_then(|ino| self.inner.inodes.lock().unwrap().get(ino).map(|i| i.origin));
         if origin == Some(Origin::PendingCreate) {
             // Never reached the server: forget it locally.
@@ -4730,7 +5759,37 @@ impl MountCore {
             return Ok(());
         }
 
-        let source_ino = self.inner.inodes.lock().unwrap().find(&from);
+        let (source_ino, target_ino) = {
+            let inodes = self.inner.inodes.lock().unwrap();
+            (inodes.find(&from), inodes.find(&to))
+        };
+        // Concurrency model rule 1: both files' uploads finish first, and none starts until
+        // the move and the inode table agree again. A folder rename also moves the files
+        // being written below it, so their InodeLocks are taken too. All in ascending inode
+        // order (rule 2).
+        let writers: Vec<Ino> = self
+            .inner
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, file)| file.write.is_some())
+            .map(|(ino, _)| *ino)
+            .collect();
+        let writers_below: Vec<Ino> = {
+            let inodes = self.inner.inodes.lock().unwrap();
+            writers
+                .into_iter()
+                .filter(|ino| inodes.get(*ino).is_some_and(|inode| inode.path != from && inode.path.is_same_or_descendant_of(&from)))
+                .collect()
+        };
+        let known: Vec<Ino> = source_ino.into_iter().chain(target_ino).chain(writers_below).collect();
+        let _inodes = self.lock_inodes(&known).await;
+        if let Some(ino) = source_ino
+            && self.path_of(ino).ok().as_ref() != Some(&from)
+        {
+            return Err(Errno::ENOENT); // renamed or removed while this rename waited
+        }
         let source_origin = source_ino.and_then(|ino| self.inner.inodes.lock().unwrap().get(ino).map(|i| i.origin));
         let target = self.rename_target(&to).await?;
         if no_replace && !matches!(target, Target::Free) {
@@ -4749,7 +5808,8 @@ impl MountCore {
         if source_origin == Some(Origin::PendingCreate)
             && let Some(state) = source_ino.and_then(|ino| self.write_state(ino))
         {
-            // A temp file not uploaded yet: upload it first, then move it.
+            // A temp file not uploaded yet: upload it first, then move it. This rename holds
+            // the source's InodeLock, as `commit` requires.
             self.commit(&mut *state.lock().await).await?;
         }
         let source = self.fetch_meta(&from).await?.ok_or(Errno::ENOENT)?;
@@ -4822,7 +5882,7 @@ Also call `self.refuse_virtual(parent, name)?` at the top of `create` in `write.
 - [ ] **Step 3: Run**
 
 Run: `cargo test -p agent-fs-mount --test namespace`
-Expected: PASS (11 tests). Then the full crate: `cargo test -p agent-fs-mount` → PASS.
+Expected: PASS (14 tests). Then the full crate: `cargo test -p agent-fs-mount` → PASS.
 
 - [ ] **Step 4: Lint and commit**
 
@@ -4839,16 +5899,17 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 10: Status file, failure behaviour and shutdown flush
 
 **Files:**
-- Create: `src/core/shutdown.rs`, `tests/common/proxy.rs`, `tests/failures.rs`
+- Create: `src/core/shutdown.rs`, `tests/failures.rs`
 - Modify: `src/core/lookup.rs` (real `render_status`), `src/core/mod.rs` (`mod shutdown;`,
-  `ShutdownReport`), `src/lib.rs` (re-export `ShutdownReport`)
+  `ShutdownReport`), `src/lib.rs` (re-export `ShutdownReport`), `tests/common/mod.rs`
+  (`status_text`)
 
 **Interfaces:**
 - Consumes: `Remote::{counts, health}`, `ContentCache::{used_bytes, capacity}`,
-  `token_expiry`, `commit`.
+  `token_expiry`, `commit` (under `lock_inode`, Concurrency model rule 1); the test proxy
+  and `Harness::behind_proxy` from Task 7 (modes `Pass`, `Refuse`, `Hang`).
 - Produces: `MountCore::shutdown(&self, deadline: Duration) -> ShutdownReport`
-  (`ShutdownReport { saved: usize, failed: Vec<FsPath> }`); the status file body; test
-  helper `Proxy` (modes `Pass`, `Refuse`, `Hang`).
+  (`ShutdownReport { saved: usize, failed: Vec<FsPath> }`); the status file body.
 
 **Recorded deviation (interrupts):** fuser 0.18 answers `FUSE_INTERRUPT` with `ENOSYS`
 (`src/request.rs`: "TODO: handle FUSE_INTERRUPT"), after which the kernel stops sending
@@ -4859,90 +5920,11 @@ patch; it is listed under follow-ups in the README (Task 13), not built here.
 
 - [ ] **Step 1: The status body and shutdown — tests first**
 
-`tests/common/proxy.rs` (a TCP forwarder the test can break):
-
-```rust
-use std::sync::{Arc, Mutex};
-
-use tokio::io::copy_bidirectional;
-use tokio::net::{TcpListener, TcpStream};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Forward to the server.
-    Pass,
-    /// Close new connections at once (server down).
-    Refuse,
-    /// Accept new connections and never answer (server hung).
-    Hang,
-}
-
-/// Applies to connections opened after the mode changes; open connections keep their mode.
-pub struct Proxy {
-    pub url: String,
-    mode: Arc<Mutex<Mode>>,
-}
-
-impl Proxy {
-    pub async fn start(upstream: &str) -> Proxy {
-        let upstream = upstream.trim_start_matches("http://").to_owned();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let mode = Arc::new(Mutex::new(Mode::Pass));
-        let current = mode.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut inbound, _)) = listener.accept().await else { return };
-                let mode = *current.lock().unwrap();
-                let upstream = upstream.clone();
-                tokio::spawn(async move {
-                    match mode {
-                        Mode::Pass => {
-                            if let Ok(mut outbound) = TcpStream::connect(&upstream).await {
-                                let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
-                            }
-                        }
-                        Mode::Refuse => drop(inbound),
-                        Mode::Hang => {
-                            let _keep = inbound;
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                });
-            }
-        });
-        Proxy { url, mode }
-    }
-
-    pub fn set(&self, mode: Mode) {
-        *self.mode.lock().unwrap() = mode;
-    }
-}
-```
-
-In `tests/common/mod.rs` add `pub mod proxy;` and:
+The breakable proxy and `Harness::behind_proxy` already exist (Task 7). In
+`tests/common/mod.rs` add:
 
 ```rust
 impl Harness {
-    /// A mount whose requests go through a breakable proxy, with 1 s timeouts and no retries.
-    pub async fn behind_proxy() -> (Harness, proxy::Proxy) {
-        let server = TestServer::spawn().await;
-        let proxy = proxy::Proxy::start(&server.base_url).await;
-        let config = ClientConfig {
-            request_timeout: Duration::from_secs(1),
-            connect_timeout: Duration::from_millis(500),
-            stall_timeout: Duration::from_secs(1),
-            min_upload_bytes_per_sec: 1 << 20,
-            retry: RetryPolicy { attempts: 1, delays: vec![] },
-        };
-        let client = Client::with_config(proxy.url.clone(), server.open_auth(None, &[]), config);
-        let cache = tempfile::tempdir().unwrap();
-        let mount_config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
-        let notifier = Arc::new(RecordingNotifier::default());
-        let core = MountCore::new(mount_config, client, notifier.clone()).unwrap();
-        (Harness { server, core, notifier, _cache: cache }, proxy)
-    }
-
     pub async fn status_text(&self) -> String {
         use agent_fs_mount::attr::STATUS_FILE_INO;
         let opened = self.core.open(STATUS_FILE_INO, OpenMode::read_only()).await.unwrap();
@@ -5121,11 +6103,20 @@ impl MountCore {
     /// files it could not save.
     pub async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
         let until = Instant::now() + deadline;
-        let states: Vec<_> = self.inner.files.lock().unwrap().values().filter_map(|f| f.write.clone()).collect();
+        let states: Vec<_> = self
+            .inner
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(ino, file)| file.write.clone().map(|state| (*ino, state)))
+            .collect();
         let mut report = ShutdownReport::default();
-        for state in states {
+        for (ino, state) in states {
             let remaining = until.saturating_duration_since(Instant::now());
             let outcome = tokio::time::timeout(remaining, async {
+                // `commit` runs under the file's InodeLock (Concurrency model rule 1).
+                let _inode = self.lock_inode(ino).await;
                 let mut state = state.lock().await;
                 let was_dirty = state.dirty;
                 let path = self.path_of(state.ino).ok();
@@ -6204,7 +7195,8 @@ pub struct MountArgs {
     pub uid: Option<u32>,
     #[arg(long)]
     pub gid: Option<u32>,
-    /// Content cache and write buffers; wiped at start.
+    /// Parent of this mount's own work folder (content cache, write buffers). Several mounts
+    /// may share it; only folders created by agent-fs mounts are ever removed.
     #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     pub cache_dir: PathBuf,
     /// TOML tuning file (README "Mount settings").
@@ -6500,7 +7492,11 @@ Add these sections to `apps/agent-fs/README.md` (after the CLI section), with th
   empty folders exist only in the mount until a file is written inside; links are
   symlinks and cannot be created through the mount; no executable bits (run scripts with
   their interpreter); rejected names (the default list) return `EPERM` — install
-  dependencies outside the mount.
+  dependencies outside the mount; within one mount a reader sees unsaved writes; a save
+  whose response was lost is retried with the same idempotency key on the next
+  `close`/`fsync`; `--cache-dir` is a parent folder several mounts may share — each mount
+  works only inside its own locked `mount-<random>/` folder and removes only crashed mounts'
+  marked folders, never anything else.
 - **Mount settings** — the `--config` TOML keys (`attr_ttl_ms`, `negative_ttl_ms`,
   `metadata_freshness_ms`, `cache_capacity_bytes`, `whole_file_max_bytes`,
   `range_chunk_bytes`, `max_in_flight`, `shutdown_flush_deadline_secs`, `rejected_names`)
@@ -7389,3 +8385,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 | Delivery (Dockerfile, compose example, README, Kubernetes, fd passing) | 12, 13 |
 | Testing (core, server/client = Plan 4, e2e, benchmark, CI) | 3–11, 14, 15 |
 | Open questions (mmap, heuristic, fd passing) | 14, 11, 12 |
+| Concurrency model 1–2: per-inode serialization (`InodeLock`) — concurrent opens share one buffer; rename/unlink/folder rename wait for uploads (paused-request tests) | 3 (`locks.rs`), 7 (`concurrent_opens_for_write_share_one_buffer`), 9 (`a_rename_waits_…`, `a_folder_rename_waits_…`, `an_unlink_during_…`), 10 (shutdown) |
+| Concurrency model 3: read-your-writes within a mount (new and existing file, separate descriptors) | 7 (`a_reader_sees_a_new_files_content_…`, `a_reader_sees_unsaved_changes_…`) |
+| Concurrency model 4: pending-upload key, SHA-256 replay check, follow-up upload; append prefix replay | 7 (`a_lost_save_response_…` ×2), 8 (`a_lost_append_response_…`), 10 (`a_failed_upload_keeps_the_buffer_…`) |
+| Concurrency model 5: owned, locked per-mount cache folder; unrelated files survive; two mounts share a parent | 3 (`tests/workdir.rs`, 4 tests) |
+| Concurrency model 6: streaming load for partial writes (1 MiB ranges, bounded memory) | 7 (`a_partial_write_to_a_large_file_loads_it_in_one_mib_ranges`, `tests/write_memory.rs`) |
