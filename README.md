@@ -381,7 +381,10 @@ spec:
 
 - Ctrl-C does not interrupt a hung request: `fuser` 0.18 does not handle `FUSE_INTERRUPT`,
   so the request ends at its timeout. `SIGKILL` works at once.
-- Writable shared `mmap` is not yet verified here.
+- Shared writable `mmap` works when the program writes through the mapping and then
+  closes the file or calls `msync` (`fsx` with mmap operations passes). A write through
+  a mapping after the file's last descriptor was closed, with no `msync`, is not
+  uploaded: it is discarded when the mapping goes away and listed in `/.agent-fs/errors`.
 - Hard links, symlink creation, special files, owners and modes are not supported.
 - A mount does not tell its processes apart for conflicts: one mount, one actor.
 - `df` on the mount shows 0 (`statfs` is not implemented).
