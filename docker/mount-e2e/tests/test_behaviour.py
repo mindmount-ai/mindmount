@@ -284,5 +284,5 @@ def test_a_mapping_written_after_close_without_msync_is_logged_when_discarded(fo
     # mapping after the last close is followed by no flush, only by release.
     put(f"{folder}/mapped", b"a" * MAPPED_SIZE)
     edit_through_a_shared_mapping(f"{MOUNT_A}{folder}/mapped", close_first=True, msync=False)
-    if not mapped_edit_saved(folder, "mapped"):
-        wait_until(lambda: f"{folder}/mapped" in errors_of(MOUNT_A))
+    wait_until(lambda: f"{folder}/mapped" in errors_of(MOUNT_A))
+    assert not mapped_edit_saved(folder, "mapped")

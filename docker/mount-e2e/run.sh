@@ -57,10 +57,8 @@ except Exception as error:
     print(f'missing ({error})')
 " || true)
 echo "unclosed write after SIGTERM: $saved"
-if [ "$saved" != saved ]; then
-  "${compose[@]}" logs mount-b 2>&1 | grep -q "$held/held.txt.*not saved before shutdown" \
-    || fail "the unclosed write was neither saved nor logged as unsaved"
-fi
+# The server is healthy here, so the shutdown save must succeed, not merely be logged.
+[ "$saved" = saved ] || fail "the unclosed write was not saved at shutdown ($saved)"
 # The bracket keeps pkill from matching this very shell's command line.
 runner sh -c 'pkill -f "[h]old_open.py"; pkill -f "[s]leep 600"; true'
 

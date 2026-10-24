@@ -215,6 +215,10 @@ async fn the_root_and_the_status_file_stay_reachable_while_the_server_is_down() 
     let root = h.core.getattr(ROOT_INO).await.unwrap();
     assert_eq!(root.attr.kind, Kind::Dir);
     assert_eq!(root.attr.ino, before.attr.ino);
+    assert_eq!(
+        root.attr.mtime, before.attr.mtime,
+        "the root's last record, not a made-up folder"
+    );
     let Lookup::Found(status_dir) = h.core.lookup(ROOT_INO, STATUS_DIR_NAME).await.unwrap() else {
         panic!("the status folder is always there");
     };

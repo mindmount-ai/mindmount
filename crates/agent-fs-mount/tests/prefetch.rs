@@ -104,6 +104,11 @@ async fn a_repeat_walk_reads_metadata_only_and_fetches_only_changed_files() {
         "every page of the repeat read is metadata-only: {used:?}"
     );
     assert_eq!(used.get, 1, "only the changed file is fetched: {used:?}");
+    assert_eq!(
+        h.read_file("/tree/d1/d2/d3/f0.txt").await.unwrap(),
+        b"changed\nNEEDLE\n",
+        "the changed file reads its new bytes"
+    );
 }
 
 #[tokio::test]
