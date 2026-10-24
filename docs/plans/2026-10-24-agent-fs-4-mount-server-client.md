@@ -65,10 +65,10 @@ Spec rules for this plan, verbatim:
 
 ## Recorded deviations from the spec text
 
-These are decided here; the spec should be amended to match when this plan lands.
-1. **Where idempotency results live.** The spec says the key is stored "on the operation's `changes` row". `changes` has no result version, so a replay could not rebuild the ETag a `PUT` answered. Results go to a new table, `idempotency_keys`, with the original status and JSON body, written in the operation's transaction. The behaviour the spec describes is unchanged.
-2. **Links and anchors in prefix mode are opt-in.** The flag is `include_links_and_anchors`, default `false`, so existing prefix readers keep getting files only. The client's `read_batch_page` always sets it.
-3. **Stall timeout for uploads.** reqwest has no write-progress timeout. Downloads use `read_timeout` (the stall timeout); an upload whose length is known gets a deadline of the metadata timeout plus its length at 1 MiB/s. A streamed upload of unknown length has no total deadline.
+These are decided here. All three, and the idempotency and move details decided during execution (replay keyed on caller, operation kind and paths; replay on `version_conflict`, `not_found` and `already_exists`; the access re-check before a replay; `target_if_match` without `overwrite` is `400`), are now reflected in the spec's "Server and client changes" (amended in Task 7).
+1. **Where idempotency results live.** *(Now in the spec.)* The spec says the key is stored "on the operation's `changes` row". `changes` has no result version, so a replay could not rebuild the ETag a `PUT` answered. Results go to a new table, `idempotency_keys`, with the original status and JSON body, written in the operation's transaction. The behaviour the spec describes is unchanged.
+2. **Links and anchors in prefix mode are opt-in.** *(Now in the spec.)* The flag is `include_links_and_anchors`, default `false`, so existing prefix readers keep getting files only. The client's `read_batch_page` always sets it.
+3. **Stall timeout for uploads.** *(Now in the spec.)* reqwest has no write-progress timeout. As implemented, there is no global `read_timeout`: deadlines are per call. Content reads must get their headers within the stall timeout, and every buffered body chunk must arrive within it; an upload whose length is known gets a deadline of the metadata timeout plus its length at 1 MiB/s. A streamed upload of unknown length has no total deadline.
 
 ## File Structure
 
@@ -3662,22 +3662,34 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ## Produces for Plan 5
 
-Final client surface (`agent-fs-client`), exact:
+Final client surface (`agent-fs-client`), exact, as implemented (checked against `crates/agent-fs-client/src/lib.rs` at the end of Task 7):
 
 ```rust
 pub use reqwest;
 pub use uuid::Uuid;
+pub type Result<T> = std::result::Result<T, ClientError>;
 
-pub struct RetryPolicy { pub attempts: u32, pub delays: Vec<Duration> }            // Default: 3; 100/400/1600 ms
+#[derive(Debug, Clone)]
+pub struct RetryPolicy { pub attempts: u32, pub delays: Vec<Duration> }            // Default: 3; 100/400/1600 ms; the last delay repeats
+#[derive(Debug, Clone)]
 pub struct ClientConfig {
-    pub request_timeout: Duration,          // 10 s: stat, list, delete(_with), move_path, move_with
+    pub request_timeout: Duration,          // 10 s: total deadline of stat, list, delete(_with), move_path, move_with
     pub connect_timeout: Duration,          // 2 s
-    pub stall_timeout: Duration,            // 10 s: reqwest read_timeout (no bytes received)
+    pub stall_timeout: Duration,            // 10 s: headers of a content read (read, read_response, get_if_changed,
+                                            // read_range, read_batch_page) must arrive within it, and every
+                                            // buffered body chunk of any call; no global read_timeout
     pub min_upload_bytes_per_sec: u64,      // 1 MiB/s: upload deadline = request_timeout + len / rate
     pub retry: RetryPolicy,
+}                                                                                // Default
+#[derive(Clone)]                                                                 // Debug redacts the bearer token
+pub enum Auth {
+    Bearer(String),
+    TokenFile(PathBuf),
+    Open { tenant: String, principal: Option<String>, groups: Vec<String>, scope: Option<String> },
 }
-pub enum Auth { Bearer(String), TokenFile(PathBuf), Open { tenant, principal, groups, scope } }
 
+#[derive(Debug, Clone)]
+pub struct Client { /* private */ }
 impl Client {
     pub fn new(base_url: impl Into<String>, auth: Auth) -> Self;
     pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self;
@@ -3689,28 +3701,47 @@ impl Client {
     pub async fn get_if_changed(&self, path: &FsPath, if_none_match: Option<&str>) -> Result<Fetched>;
     pub async fn read_range(&self, path: &FsPath, range: std::ops::Range<u64>, if_match: &str) -> Result<Bytes>;
     pub async fn read_batch_page(&self, request: &ReadBatchPrefixRequest) -> Result<ReadBatchPage>;
-    // unchanged: put, read, read_response, stat, list, list_all, delete, move_path, edit, glob, grep, changes, write_batch
+    // unchanged signatures (they gain the per-call deadlines and, for reads, retries):
+    pub async fn put(&self, path: &FsPath, body: impl Into<reqwest::Body>, content_type: Option<&str>) -> Result<EntryMeta>;
+    pub async fn read(&self, path: &FsPath) -> Result<Bytes>;
+    pub async fn read_response(&self, path: &FsPath) -> Result<reqwest::Response>;
+    pub async fn stat(&self, path: &FsPath) -> Result<EntryMeta>;
+    pub async fn list(&self, path: &FsPath, cursor: Option<&str>, limit: Option<usize>) -> Result<ListResponse>;
+    pub async fn list_all(&self, path: &FsPath) -> Result<Vec<EntryMeta>>;
+    pub async fn delete(&self, path: &FsPath) -> Result<()>;
+    pub async fn move_path(&self, from: &FsPath, to: &FsPath, overwrite: bool) -> Result<MoveResponse>;
+    pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta>;
+    pub async fn glob(&self, request: &GlobRequest) -> Result<GlobResponse>;
+    pub async fn grep(&self, request: &GrepRequest) -> Result<Vec<GrepLine>>;
+    pub async fn changes(&self, path: &FsPath, recursive: bool, limit: Option<usize>) -> Result<ChangesResponse>;
+    pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse>;
 }
 
-pub enum WriteCondition { None, IfMatch(String), IfAbsent }                       // Default: None
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WriteCondition { #[default] None, IfMatch(String), IfAbsent }
+#[derive(Debug, Clone, Default)]
 pub struct WriteOptions {
     pub condition: WriteCondition,
     pub idempotency_key: Option<Uuid>,
     pub media_type: Option<String>,
     pub content_length: Option<u64>,
-}                                                                                // Default
+}
+#[derive(Debug)]
 pub enum Fetched { NotModified, Content { bytes: Bytes, etag: String } }
+#[derive(Debug, Clone)]
 pub struct ReadBatchPrefixRequest { pub prefix: FsPath, pub cursor: Option<String>, pub inline_max_bytes: u64, pub max_bytes: Option<u64> }
+#[derive(Debug, Clone)]
 pub struct ReadBatchPage { pub items: Vec<ReadBatchItem>, pub next_cursor: Option<String> }
 // ReadBatchItem (proto): path, meta: Option<EntryMeta> (kind File/Link/Dir, can_write, etag, size_bytes,
-// link_target, version, node_id), content: Option<String>, error: Option<ErrorCode>.
+// link_target, version, node_id, ...), content: Option<String>, error: Option<ErrorCode>.
 // MoveRequest (proto): from, to, overwrite, target_if_match: Option<String>.
 
+#[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     Api { status: u16, error: Option<ApiError> },   // .status() -> Option<u16>, .code() -> Option<ErrorCode>
-    Timeout,                                        // any request or body-read timeout
+    Timeout,                                        // a total deadline, a header deadline or a stalled body chunk
     Http(reqwest::Error),                           // connection and other transport errors
-    Decode(serde_json::Error),
+    Decode(serde_json::Error),                      // a response body (JSON or an NDJSON line) that does not parse
     TokenFile(std::io::Error),
     InvalidToken,
     MissingHeader(&'static str),
@@ -3727,7 +3758,7 @@ Retry behaviour Plan 5 relies on:
 
 Server behaviour Plan 5 relies on:
 - `GET`/`HEAD /v1/files/{path}` with `If-Match` (and with `Range`) answers `412` when stale; `404` for missing or hidden.
-- `PUT`, `DELETE`, `POST /v1/move` and `POST /v1/files/{path}?append` accept `Idempotency-Key`. A replay answers the recorded status and body (with `ETag`) when the retry fails with `412`, `404` or `409 already_exists`.
+- `PUT`, `DELETE`, `POST /v1/move` and `POST /v1/files/{path}?append` accept `Idempotency-Key`. A replay answers the recorded status and body (with `ETag`) when the retry fails with `412`, `404` or `409 already_exists`, and only to the same caller, for the same operation kind (append is its own kind) on the same paths, while the caller can still write those paths. A key reused for a different operation gets that operation's own error.
 - `POST /v1/move` with `overwrite: true, target_if_match`:
   - `412` if the destination changed or no longer exists;
   - `400` if `target_if_match` comes without `overwrite`.
@@ -3736,12 +3767,16 @@ Server behaviour Plan 5 relies on:
   - `cursor`, `inline_max_bytes` and `include_links_and_anchors` (the client always sets the last one);
   - entries are in byte order of path;
   - a link entry has `meta.kind = Link` and `meta.link_target`, an anchor has `meta.kind = Dir`;
-  - implicit folders are not entries, so the mount derives them from paths;
-  - `next_cursor` is absent when complete.
+  - implicit folders are not entries, so the mount derives them from paths; an unreadable anchor is not an entry either, while readable content below it is;
+  - a link is an entry only while its target is visible to the caller (readable and inside the token's paths);
+  - a cut page's `next_cursor` is its last entry's path, and `next_cursor` is absent when complete;
+  - the cursor must lie under the prefix (`400` otherwise); a cursor whose path no longer exists still resumes after it;
+  - `read_batch_page` with a `max_bytes` too small for the next entry fails with `ClientError::Api { status: 413, .. }` (`too_large`), so the walk never stalls on an empty page.
 
 Deviations from the contract file (`scratchpad/mount-plan-contract.md`), for the Plan 5 author:
 1. `Auth::None` does not exist. Open mode is `Auth::Open { tenant, principal: None, groups: vec![], scope: None }`.
 2. `Fetched::Content` carries `{ bytes, etag }`, not `{ bytes, meta }`: a file `GET` returns headers, not an `EntryMeta`. Use the size from `bytes.len()` and the version from the ETag (`agent_fs_proto::types::parse_etag`).
 3. `WriteOptions` has an extra field, `content_length: Option<u64>`, for streamed bodies.
-4. `ClientConfig` has an extra field, `min_upload_bytes_per_sec`. `stall_timeout` applies to receiving bytes. An upload's deadline comes from its length; a streamed upload without `content_length` has no total deadline.
-5. Idempotency results are stored in their own table, not on `changes` rows (see "Recorded deviations"). The behaviour is unchanged.
+4. `ClientConfig` has an extra field, `min_upload_bytes_per_sec`. `stall_timeout` applies to receiving bytes: it is a per-call header deadline for content reads and a per-chunk deadline for every buffered body, not a global reqwest `read_timeout`. An upload's deadline comes from its length; a streamed upload without `content_length` has no total deadline.
+5. Idempotency results are stored in their own table, not on `changes` rows (see "Recorded deviations"; now in the spec). A replay additionally requires the same operation kind and paths and a still-writable caller.
+6. `read_batch_page` returns one page at a time; the caller loops on `next_cursor`. It fails with `413` rather than returning an empty incomplete page. (Plain prefix requests without a cursor or `include_links_and_anchors` keep the old answer: `200`, no items, `complete: false`.)

@@ -305,8 +305,9 @@ request and changes nothing.
 
 Retries of conditional writes are safe. Every upload, append, delete and move carries
 an `Idempotency-Key` (a random id per operation, reused by its retries). If the first
-attempt succeeded but its response was lost, the retry's precondition fails and the
-server answers with the original operation's result instead of `412`. The client's
+attempt succeeded but its response was lost, the retry fails (its precondition no longer
+holds, or the file it deletes or creates is already gone or there) and the server answers
+with the original operation's result instead of that error. The client's
 retries include reading the response body: a connection cut after the headers is
 retried the same way.
 
@@ -425,6 +426,7 @@ mount root is hidden from the mount and cannot be created through it.
    `overwrite: true` the target is replaced only if its ETag matches; with
    `overwrite: false` an existing target fails as today. A failed condition returns
    `412 version_conflict`. Checked inside the move's transaction, under its locks.
+   `target_if_match` without `overwrite: true` is `400`: it would never be checked.
 3. **Append.** `POST /v1/files/{*path}?append` with `If-Match` (required) and the new
    bytes as the body. Inline text is extended in the database while within the inline
    limit; otherwise the server writes a new blob (old content streamed from S3, then the
@@ -433,18 +435,31 @@ mount root is hidden from the mount and cannot be created through it.
    (inline or blob, text or binary detection).
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after
    the last path, in path order on the existing index) and `inline_max_bytes` (larger
-   files return metadata only; `0` gives a pure recursive metadata listing). Links and
-   anchors appear as entries under the existing concealment rules, behind an opt-in flag
-   so existing callers still get files only.
+   files return metadata only; `0` gives a pure recursive metadata listing; it also
+   applies in paths mode). With `include_links_and_anchors` (default `false`, so existing
+   callers still get files only), links whose target the caller may see and readable
+   anchors appear as entries under the existing concealment rules; an unreadable anchor
+   is left out, and readable content below it still appears. A cut response's summary
+   carries `next_cursor`, the last entry's path; it is absent once the walk is complete.
+   The cursor must lie under the prefix (`400` otherwise). A paging request (one with a
+   cursor or `include_links_and_anchors`) whose `max_bytes` cannot hold the next entry is
+   `413`, since an empty page could not move the walk on. `cursor` and
+   `include_links_and_anchors` are `400` in paths mode.
 5. **`If-Match` on `GET`.** A read (including ranged) with `If-Match` returns `412` when
    the file's ETag differs. Today only `PUT` and `DELETE` honour it.
 6. **`Idempotency-Key`** on `PUT`, append, `DELETE` and move. The server records the key
-   with the operation's result (status and response body) in its own table, in the same
-   transaction as the change; `changes` rows cannot rebuild an ETag. When a request
-   fails its precondition and a recorded result with the same key and the same caller
-   exists within a retention window (default 24 h, pruned by the background jobs), the
-   server returns that result instead of `412`. Keys are only looked up on that failure
-   path.
+   with the operation's result (status and response body) in its own table
+   (`idempotency_keys`), in the same transaction as the change; `changes` rows cannot
+   rebuild an ETag. Each record also names the operation's kind (`PUT`, append, delete,
+   move; an append is its own kind) and the paths it names. When a keyed request fails
+   the way a retry of a completed operation fails — `412 version_conflict`, `404
+   not_found` (a retried `DELETE` or move) or `409 already_exists` (a retried
+   `If-None-Match: *` create) — and a result recorded within a retention window
+   (default 24 h, pruned by the background jobs) has the same key, the same caller, the
+   same operation kind and the same paths, the server returns that result instead.
+   Before replaying it checks again that the caller can still write every path the
+   operation names; if access was lost, there is no replay and the request's own error
+   stands. Keys are only looked up on that failure path.
 
 Each change gets tenant-isolation, concealment and concurrency tests in the existing
 suites, and OpenAPI entries.
@@ -456,7 +471,10 @@ suites, and OpenAPI entries.
   `read-batch` prefix stream with cursor; an `Idempotency-Key` on every write, reused
   by its retries.
 - Per-call timeout and transfer stall timeout; retries with backoff for reads and
-  conditional writes.
+  conditional writes. Deadlines are set per call, not as one global read timeout:
+  metadata calls have a total deadline, content reads must receive their headers within
+  the stall timeout and then each body chunk within it, and an upload of known length
+  gets a deadline from its size and a minimum rate.
 - `Auth` can read a token file and reload it.
 
 The existing CLI commands keep working and gain the timeouts.
