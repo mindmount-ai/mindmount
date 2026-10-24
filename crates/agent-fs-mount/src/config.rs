@@ -18,6 +18,8 @@ pub const DEFAULT_SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(20);
 pub const DEFAULT_ERROR_LOG_CAPACITY: usize = 100;
 pub const DEFAULT_RECURSIVE_WINDOW: Duration = Duration::from_secs(2);
 pub const DEFAULT_RECURSIVE_MIN_OPENDIRS: usize = 3;
+/// Subtree reads longer than this many pages are abandoned.
+pub const DEFAULT_SUBTREE_MAX_PAGES: usize = 50;
 /// Uploads up to this size are sent from memory, so the client can retry them.
 pub const IN_MEMORY_UPLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The server's largest file (spec "Writing": 5 GiB); larger writes fail locally with `EFBIG`.
@@ -47,6 +49,7 @@ pub struct MountConfig {
     pub error_log_capacity: usize,
     pub recursive_window: Duration,
     pub recursive_min_opendirs: usize,
+    pub subtree_max_pages: usize,
     pub rejected_names: RejectedNames,
     /// Shown in the status file (server URL); informational.
     pub server_label: String,
@@ -74,6 +77,7 @@ impl MountConfig {
             error_log_capacity: DEFAULT_ERROR_LOG_CAPACITY,
             recursive_window: DEFAULT_RECURSIVE_WINDOW,
             recursive_min_opendirs: DEFAULT_RECURSIVE_MIN_OPENDIRS,
+            subtree_max_pages: DEFAULT_SUBTREE_MAX_PAGES,
             rejected_names: RejectedNames::default(),
             server_label: String::new(),
             token_file: None,

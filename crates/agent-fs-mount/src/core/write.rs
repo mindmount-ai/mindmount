@@ -616,7 +616,7 @@ impl MountCore {
             }
         }
         self.inner.inodes.lock().unwrap().mark_on_server(path);
-        self.drop_snapshots_covering(path);
+        self.invalidate_snapshots(path);
         self.record_meta(path, meta);
     }
 

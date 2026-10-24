@@ -7,7 +7,7 @@ mod write;
 
 pub use shutdown::ShutdownReport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,9 +28,7 @@ use crate::locks::{InodeGuard, InodeLocks};
 use crate::meta::MetaCache;
 use crate::names::join_errno;
 use crate::notify::KernelNotifier;
-use crate::prefetch::{
-    MAX_SUBTREE_PAGES, RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot,
-};
+use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
 use crate::remote::{Hold, Remote, RequestCounts, RequestKind};
 use crate::status::ErrorLog;
 use crate::workdir::MountDir;
@@ -69,6 +67,8 @@ pub(crate) struct Inner {
     pub snapshots: Mutex<Vec<Arc<SubtreeSnapshot>>>,
     /// The last subtree read that failed or was too large.
     pub abandoned_subtree: Mutex<Option<(FsPath, Instant)>>,
+    /// Roots being read right now: a second walk does not start a duplicate read.
+    pub reading_subtrees: Mutex<HashSet<FsPath>>,
 }
 
 /// Per-file facts the mount remembers between opens.
@@ -90,6 +90,23 @@ pub(crate) struct FileState {
 pub(crate) struct InstalledWrite {
     pub state: Arc<tokio::sync::Mutex<WriteState>>,
     pub facts: Arc<WriteFacts>,
+}
+
+/// Marks a root as being read until dropped, also when the `opendir` is cancelled.
+struct ReadingSubtree<'a> {
+    core: &'a MountCore,
+    root: &'a FsPath,
+}
+
+impl Drop for ReadingSubtree<'_> {
+    fn drop(&mut self) {
+        self.core
+            .inner
+            .reading_subtrees
+            .lock()
+            .unwrap()
+            .remove(self.root);
+    }
 }
 
 /// An open file handle.
@@ -141,6 +158,7 @@ impl MountCore {
             )),
             snapshots: Mutex::new(Vec::new()),
             abandoned_subtree: Mutex::new(None),
+            reading_subtrees: Mutex::new(HashSet::new()),
             config,
         };
         Ok(Self {
@@ -365,7 +383,7 @@ impl MountCore {
 
     /// Implicit folders above `path` may vanish or appear with it: drop their records.
     pub(crate) fn invalidate_ancestors(&self, path: &FsPath) {
-        self.drop_snapshots_covering(path);
+        self.invalidate_snapshots(path);
         let mut meta = self.inner.meta.lock().unwrap();
         for ancestor in path.ancestors() {
             meta.invalidate(&ancestor);
@@ -373,23 +391,24 @@ impl MountCore {
     }
 
     /// This mount changed `path`: a subtree read taken before the change would hide it.
-    pub(crate) fn drop_snapshots_covering(&self, path: &FsPath) {
-        self.inner
-            .snapshots
-            .lock()
-            .unwrap()
-            .retain(|snapshot| !snapshot.covers(path));
+    /// A snapshot rooted at or below `path` is dropped; one that covers `path` keeps
+    /// answering for every folder the change did not touch.
+    pub(crate) fn invalidate_snapshots(&self, path: &FsPath) {
+        let mut snapshots = self.inner.snapshots.lock().unwrap();
+        snapshots.retain(|snapshot| !snapshot.root.is_same_or_descendant_of(path));
+        for snapshot in snapshots.iter().filter(|snapshot| snapshot.covers(path)) {
+            snapshot.invalidate(path);
+        }
     }
 
-    /// The fresh subtree read that covers `path`, if any.
+    /// The fresh subtree read that covers `path`, if any. Expired reads are dropped here.
     pub(crate) fn fresh_snapshot(&self, path: &FsPath) -> Option<Arc<SubtreeSnapshot>> {
         let freshness = self.inner.config.metadata_freshness;
-        self.inner
-            .snapshots
-            .lock()
-            .unwrap()
+        let mut snapshots = self.inner.snapshots.lock().unwrap();
+        snapshots.retain(|snapshot| snapshot.is_fresh(freshness));
+        snapshots
             .iter()
-            .find(|snapshot| snapshot.covers(path) && snapshot.is_fresh(freshness))
+            .find(|snapshot| snapshot.covers(path))
             .cloned()
     }
 
@@ -406,6 +425,19 @@ impl MountCore {
         if self.fresh_snapshot(path).is_some() || self.subtree_recently_abandoned(&root) {
             return;
         }
+        if !self
+            .inner
+            .reading_subtrees
+            .lock()
+            .unwrap()
+            .insert(root.clone())
+        {
+            return;
+        }
+        let _reading = ReadingSubtree {
+            core: self,
+            root: &root,
+        };
         self.read_subtree(&root).await;
     }
 
@@ -422,8 +454,10 @@ impl MountCore {
 
     /// Reads everything below `root` (spec "Recursive reads"). Failing is not an error: the
     /// walk goes on listing folder by folder. Each page's inline content goes straight to the
-    /// content cache, so only metadata is held while the pages arrive.
+    /// content cache, so only metadata is held while the pages arrive. The snapshot is dated
+    /// from before the first request, so its names are never younger than they claim.
     pub(crate) async fn read_subtree(&self, root: &FsPath) {
+        let taken = Instant::now();
         let root_can_write = self
             .inner
             .meta
@@ -433,7 +467,7 @@ impl MountCore {
             .is_none_or(|meta| meta.can_write);
         let mut items = Vec::new();
         let mut cursor = None;
-        for _ in 0..MAX_SUBTREE_PAGES {
+        for _ in 0..self.inner.config.subtree_max_pages {
             let page = match self
                 .inner
                 .remote
@@ -452,7 +486,12 @@ impl MountCore {
                 items.push(item);
             }
             let Some(next) = page.next_cursor else {
-                self.install_snapshot(SubtreeSnapshot::build(root.clone(), root_can_write, items));
+                self.install_snapshot(SubtreeSnapshot::build(
+                    root.clone(),
+                    root_can_write,
+                    items,
+                    taken,
+                ));
                 return;
             };
             cursor = Some(next);

@@ -1,12 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use agent_fs_proto::api::ReadBatchItem;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-
-/// Abandon subtree reads longer than this many pages (fall back to per-folder listing).
-pub const MAX_SUBTREE_PAGES: usize = 50;
 
 /// After a subtree read is abandoned or fails, walks under that root list folder by folder
 /// for this long instead of asking again at every `opendir`.
@@ -49,13 +47,27 @@ pub struct SubtreeSnapshot {
     pub root: FsPath,
     taken: Instant,
     folders: HashMap<FsPath, Vec<EntryMeta>>,
+    /// Folders this mount changed since the read: they are listed again, the rest of the
+    /// snapshot stays usable.
+    stale: Mutex<StaleFolders>,
+}
+
+#[derive(Default)]
+struct StaleFolders {
+    folders: HashSet<FsPath>,
+    subtrees: Vec<FsPath>,
 }
 
 impl SubtreeSnapshot {
-    /// `items` are `read-batch` prefix entries (files, links, anchors). Implicit folders
-    /// are derived from paths and inherit `root_can_write`; the next plain listing of a
-    /// folder corrects its permissions.
-    pub fn build(root: FsPath, root_can_write: bool, items: Vec<ReadBatchItem>) -> Self {
+    /// `items` are `read-batch` prefix entries (files, links, anchors) answered at `taken`
+    /// (the time the first request was sent). Implicit folders are derived from paths and
+    /// inherit `root_can_write`; the next plain listing of a folder corrects its permissions.
+    pub fn build(
+        root: FsPath,
+        root_can_write: bool,
+        items: Vec<ReadBatchItem>,
+        taken: Instant,
+    ) -> Self {
         let mut folders: HashMap<FsPath, BTreeMap<String, EntryMeta>> = HashMap::new();
         folders.entry(root.clone()).or_default();
         for item in items {
@@ -74,8 +86,9 @@ impl SubtreeSnapshot {
             .collect();
         Self {
             root,
-            taken: Instant::now(),
+            taken,
             folders,
+            stale: Mutex::default(),
         }
     }
 
@@ -92,9 +105,34 @@ impl SubtreeSnapshot {
         path.is_same_or_descendant_of(&self.root)
     }
 
-    /// The entries of `folder`, or `None` when `folder` is not a folder in the snapshot.
+    /// The entries of `folder`, or `None` when `folder` is not a folder in the snapshot or
+    /// was changed since.
     pub fn children(&self, folder: &FsPath) -> Option<&[EntryMeta]> {
+        if self.is_stale(folder) {
+            return None;
+        }
         self.folders.get(folder).map(Vec::as_slice)
+    }
+
+    /// This mount changed `changed`: its parent, every folder above it (an implicit folder
+    /// can vanish from its own parent) and everything below it are listed again.
+    pub fn invalidate(&self, changed: &FsPath) {
+        let mut stale = self.stale.lock().unwrap();
+        stale
+            .folders
+            .extend(changed.ancestors().into_iter().filter(|a| self.covers(a)));
+        if self.folders.contains_key(changed) {
+            stale.subtrees.push(changed.clone());
+        }
+    }
+
+    fn is_stale(&self, folder: &FsPath) -> bool {
+        let stale = self.stale.lock().unwrap();
+        stale.folders.contains(folder)
+            || stale
+                .subtrees
+                .iter()
+                .any(|subtree| folder.is_same_or_descendant_of(subtree))
     }
 }
 
@@ -184,6 +222,7 @@ mod tests {
                 file("/tree/a/y/z.txt"),
                 file("/tree/top.txt"),
             ],
+            Instant::now(),
         );
         let names = |folder: &str| -> Vec<String> {
             snapshot

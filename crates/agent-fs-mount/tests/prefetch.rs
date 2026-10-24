@@ -172,3 +172,88 @@ async fn a_walk_longer_than_the_freshness_window_reads_the_subtree_again() {
     let used = h.counts().since(&before);
     assert_eq!((used.read_batch, used.list), (1, 0), "{used:?}");
 }
+
+#[tokio::test]
+async fn a_change_inside_a_walk_relists_only_the_changed_folders() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    start_walk(&h).await;
+    let folder = h.ino(DEEP_FOLDER).await;
+    h.core.unlink(folder, "f1.txt").await.unwrap();
+
+    let before = h.counts();
+    let sibling = list_names(&h, "/tree/d0/d0/d1").await;
+    assert_eq!(sibling, [".", "..", "f0.txt", "f1.txt"]);
+    let used = h.counts().since(&before);
+    assert_eq!((used.read_batch, used.list), (0, 0), "{used:?}");
+
+    let changed = list_names(&h, DEEP_FOLDER).await;
+    assert_eq!(changed, [".", "..", "f0.txt"]);
+    let used = h.counts().since(&before);
+    assert_eq!((used.read_batch, used.list), (0, 1), "{used:?}");
+}
+
+#[tokio::test]
+async fn a_flush_inside_a_walk_shows_in_the_next_listing() {
+    let h = Harness::new().await;
+    seed_tree(&h).await;
+    start_walk(&h).await;
+    let folder = h.ino(DEEP_FOLDER).await;
+    let existing = h.ino(&format!("{DEEP_FOLDER}/f0.txt")).await;
+    let truncate = OpenMode {
+        write: true,
+        truncate: true,
+        ..OpenMode::default()
+    };
+    let rewrite = h.core.open(existing, truncate).await.unwrap();
+    h.core.write(rewrite.fh, 0, "six!!!".into()).await.unwrap();
+    h.core.flush(rewrite.fh).await.unwrap();
+    h.core.release(rewrite.fh).await;
+    let write_only = OpenMode {
+        write: true,
+        ..OpenMode::default()
+    };
+    let (_, created) = h.core.create(folder, "new.txt", write_only).await.unwrap();
+    h.core.write(created.fh, 0, "abc".into()).await.unwrap();
+    h.core.flush(created.fh).await.unwrap();
+    h.core.release(created.fh).await;
+
+    let fh = h.core.opendir(folder).await.unwrap();
+    let listed = h.core.readdir(fh, 0).unwrap();
+    let size_of = |name: &str| listed.iter().find(|i| i.name == name).unwrap().attr.size;
+    assert_eq!((size_of("f0.txt"), size_of("new.txt")), (6, 3));
+    assert_eq!(h.counts().read_batch, 1);
+}
+
+#[tokio::test]
+async fn a_subtree_over_the_page_cap_is_abandoned_and_not_retried_during_the_backoff() {
+    let h = Harness::with_config(|config| config.subtree_max_pages = 2).await;
+    // The server pages a subtree read at 1000 entries: 2100 files take three pages.
+    for chunk in (0..2100).collect::<Vec<_>>().chunks(700) {
+        let items = chunk
+            .iter()
+            .map(|n| WriteBatchItem {
+                path: p(&format!("/big/a/b/f{n:04}.txt")),
+                content: "x".into(),
+                media_type: None,
+                external_key: None,
+                metadata: None,
+                if_version: None,
+            })
+            .collect();
+        h.api().write_batch(items).await.unwrap();
+    }
+    for _ in 0..2 {
+        for folder in ["/big", "/big/a"] {
+            let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
+            h.core.releasedir(fh);
+        }
+        let names = list_names(&h, "/big/a/b").await;
+        assert_eq!(names.len(), 2100 + 2, "listing still correct");
+    }
+    assert_eq!(
+        h.counts().read_batch,
+        2,
+        "two pages, then abandoned, then no retry"
+    );
+}
