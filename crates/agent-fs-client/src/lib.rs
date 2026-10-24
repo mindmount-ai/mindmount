@@ -243,9 +243,10 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
-    /// A write is safe to send again when its condition or key stops a second effect.
+    /// A write is sent again only with a key: a condition alone would turn a lost success into
+    /// a false `412` or `404` on the retry.
     fn retry(&self) -> Retry {
-        if self.condition != WriteCondition::None || self.idempotency_key.is_some() {
+        if self.idempotency_key.is_some() {
             Retry::Yes
         } else {
             Retry::No
@@ -637,21 +638,24 @@ impl Client {
         self.json(builder, opts.retry()).await
     }
 
-    /// Adds `bytes` to the end of the version `if_match` names.
+    /// Adds `bytes` to the end of the version `if_match` names, a file of `base_size` bytes.
+    /// The server rewrites the whole file, so the deadline covers `base_size + bytes.len()`,
+    /// not just the new bytes.
     pub async fn append(
         &self,
         path: &FsPath,
         bytes: Bytes,
+        base_size: u64,
         if_match: &str,
         idempotency_key: Uuid,
     ) -> Result<EntryMeta> {
-        let length = bytes.len() as u64;
+        let resulting_size = base_size.saturating_add(bytes.len() as u64);
         let mut builder = self
             .request(Method::POST, &format!("{}?append", Self::file_url(path)))
             .header(reqwest::header::IF_MATCH, if_match)
             .header(IDEMPOTENCY_KEY_HEADER, idempotency_key.to_string())
             .body(bytes);
-        if let Some(timeout) = self.upload_timeout(Some(length)) {
+        if let Some(timeout) = self.upload_timeout(Some(resulting_size)) {
             builder = builder.timeout(timeout);
         }
         self.json(builder, Retry::Yes).await
@@ -663,6 +667,8 @@ impl Client {
         Ok(())
     }
 
+    /// Retried only with a key: a keyless retry of a move that succeeded would answer `404` or
+    /// `409`.
     pub async fn move_with(
         &self,
         request: &MoveRequest,
@@ -674,7 +680,7 @@ impl Client {
         if let Some(key) = idempotency_key {
             builder = builder.header(IDEMPOTENCY_KEY_HEADER, key.to_string());
         }
-        let retry = if idempotency_key.is_some() || request.target_if_match.is_some() {
+        let retry = if idempotency_key.is_some() {
             Retry::Yes
         } else {
             Retry::No
@@ -766,7 +772,9 @@ impl Client {
     }
 
     /// Bytes `range` of the version `if_match` names; `412` (`VersionConflict`) once the file
-    /// changed. A range past the end returns the bytes that exist, possibly none.
+    /// changed. A range past the end returns the bytes that exist, possibly none; one starting at
+    /// or past the end downloads the whole body to return an empty slice, so callers clamp to the
+    /// size they know.
     pub async fn read_range(
         &self,
         path: &FsPath,

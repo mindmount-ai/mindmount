@@ -3695,7 +3695,7 @@ impl Client {
     pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self;
 
     pub async fn put_with(&self, path: &FsPath, body: reqwest::Body, opts: &WriteOptions) -> Result<EntryMeta>;
-    pub async fn append(&self, path: &FsPath, bytes: Bytes, if_match: &str, idempotency_key: Uuid) -> Result<EntryMeta>;
+    pub async fn append(&self, path: &FsPath, bytes: Bytes, base_size: u64, if_match: &str, idempotency_key: Uuid) -> Result<EntryMeta>;
     pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()>;
     pub async fn move_with(&self, request: &MoveRequest, idempotency_key: Option<Uuid>) -> Result<MoveResponse>;
     pub async fn get_if_changed(&self, path: &FsPath, if_none_match: Option<&str>) -> Result<Fetched>;
@@ -3751,7 +3751,7 @@ pub enum ClientError {
 Retry behaviour Plan 5 relies on:
 - Reads (`get_if_changed`, `read_range`, `read_batch_page`, `stat`, `list`, `read`) retry on connection errors, timeouts and `5xx`.
 - The retry boundary includes reading the response body for every call except `read_response`: a connection cut or stalled after the headers is retried like one that failed before them, and a retried write reuses its idempotency key. When retries are exhausted (or not allowed), such a failure surfaces as `ClientError::Http` or `ClientError::Timeout` — an *unknown outcome* for a write, which Plan 5 keeps as a pending key.
-- `put_with` and `delete_with` retry only with a condition or a key; `append` always retries; `move_with` retries with a key or `target_if_match`.
+- `put_with`, `delete_with` and `move_with` retry only with a key (a condition alone would turn a lost success into a false `412`, `404` or `409` on the retry); `append` always has a key, so it always retries. `append` takes the size of the version it is conditioned on (`base_size`): the server rewrites the whole file, so its deadline covers `base_size + bytes.len()`.
 - A streamed `reqwest::Body` is sent once, whatever the options. To get retries for a large upload, pass a `Bytes` body, or handle the error and resend.
 - After a successful first attempt whose response was lost, a retry with the same key gets the original status and body.
 - With `Auth::TokenFile`, a `401` makes the client read the token file again and retry once.

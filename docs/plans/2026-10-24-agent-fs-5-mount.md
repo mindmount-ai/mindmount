@@ -43,7 +43,7 @@ pub enum Auth { Bearer(String), TokenFile(PathBuf), Open { tenant, principal, gr
 impl Client {
     pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self;
     pub async fn put_with(&self, path: &FsPath, body: reqwest::Body, opts: &WriteOptions) -> Result<EntryMeta>;
-    pub async fn append(&self, path: &FsPath, bytes: Bytes, if_match: &str, idempotency_key: Uuid) -> Result<EntryMeta>;
+    pub async fn append(&self, path: &FsPath, bytes: Bytes, base_size: u64, if_match: &str, idempotency_key: Uuid) -> Result<EntryMeta>;
     pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()>;
     pub async fn move_with(&self, request: &MoveRequest, idempotency_key: Option<Uuid>) -> Result<MoveResponse>;
     pub async fn get_if_changed(&self, path: &FsPath, if_none_match: Option<&str>) -> Result<Fetched>;
@@ -66,8 +66,8 @@ pub enum ClientError { Api { status, error }, Timeout, Http(reqwest::Error), Dec
 Retry facts this plan relies on (Plan 4): the client's retry boundary includes reading the
 response body (a connection cut after the headers is retried; an exhausted one surfaces as
 `ClientError::Http`/`Timeout`, which this plan treats as an unknown outcome — Concurrency
-model rule 4); reads retry on connection errors, timeouts and `5xx`; `put_with`/`delete_with` retry only with a condition or key (this plan always sends a
-key); `append` always retries; `move_with` retries with a key; **a streamed `reqwest::Body` is
+model rule 4); reads retry on connection errors, timeouts and `5xx`; `put_with`/`delete_with` retry only with a key (this plan always sends a
+key); `append` always retries; `move_with` retries only with a key; **a streamed `reqwest::Body` is
 sent once** — so uploads up to `IN_MEMORY_UPLOAD_MAX_BYTES` (64 MiB) are sent as `Bytes`;
 a replay with the same key after a lost response returns the original result; with
 `Auth::TokenFile` a `401` re-reads the token and retries once. `read-batch` prefix entries are
@@ -1216,8 +1216,8 @@ impl Remote {
         self.call(RequestKind::Put, self.client.put_with(path, body, &options)).await
     }
 
-    pub async fn append(&self, path: &FsPath, bytes: Bytes, if_match: &str, key: Uuid) -> RemoteResult<EntryMeta> {
-        self.call(RequestKind::Append, self.client.append(path, bytes, if_match, key)).await
+    pub async fn append(&self, path: &FsPath, bytes: Bytes, base_size: u64, if_match: &str, key: Uuid) -> RemoteResult<EntryMeta> {
+        self.call(RequestKind::Append, self.client.append(path, bytes, base_size, if_match, key)).await
     }
 
     pub async fn delete(&self, path: &FsPath, if_match: Option<String>, key: Uuid) -> RemoteResult<()> {
@@ -4999,12 +4999,12 @@ impl MountCore {
         let retrying = state.pending;
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
         let (result, sent_len, sent_sha) = match (state.mode, &state.base_etag) {
-            (BufferMode::Append { .. }, Some(base)) if state.on_server => {
+            (BufferMode::Append { base_size }, Some(base)) if state.on_server => {
                 // Appended bytes never change: a retry re-sends exactly what was sent before.
                 let sent_len = retrying.map_or(state.buffer.len(), |pending| pending.sent_len);
                 let bytes = state.buffer.read_prefix(sent_len).map_err(|_| Errno::EIO)?;
                 state.pending = Some(PendingUpload { key, sent_len });
-                (self.inner.remote.append(path, bytes, base, key).await, sent_len, None)
+                (self.inner.remote.append(path, bytes, base_size, base, key).await, sent_len, None)
             }
             _ => {
                 let condition = match (&state.base_etag, state.on_server) {

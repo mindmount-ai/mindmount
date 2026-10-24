@@ -519,7 +519,7 @@ async fn conditional_writes_report_conflicts() {
 
     let current = second.etag.unwrap();
     let appended = fs
-        .append(&p("/w.md"), "+".into(), &current, Uuid::new_v4())
+        .append(&p("/w.md"), "+".into(), 2, &current, Uuid::new_v4())
         .await
         .unwrap();
     assert_eq!(fs.read(&p("/w.md")).await.unwrap().as_ref(), b"v2+");
@@ -642,6 +642,7 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
         .append(
             &p("/l.md"),
             "+".into(),
+            2,
             written.etag.as_deref().unwrap(),
             Uuid::new_v4(),
         )
@@ -686,6 +687,26 @@ async fn a_keyed_write_whose_response_body_is_cut_is_answered_by_the_retry() {
     assert_eq!(written.version, Some(2), "the replayed first result");
     assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice, applied once");
     assert_eq!(direct.read(&p("/c.md")).await.unwrap().as_ref(), b"v2");
+}
+
+#[tokio::test]
+async fn a_keyed_move_whose_response_is_lost_is_answered_by_the_retry() {
+    let app = TestApp::spawn().await;
+    let direct = client(&app);
+    direct.put(&p("/m-src.md"), "new", None).await.unwrap();
+    direct.put(&p("/m-dst.md"), "old", None).await.unwrap();
+    let (proxy, seen) = lossy_proxy(app.base_url.clone(), Method::POST, Loss::Status).await;
+    let fs = through(&proxy, &app);
+    let request = MoveRequest {
+        from: p("/m-src.md"),
+        to: p("/m-dst.md"),
+        overwrite: true,
+        target_if_match: None,
+    };
+    let moved = fs.move_with(&request, Some(Uuid::new_v4())).await.unwrap();
+    assert_eq!(moved.to, p("/m-dst.md"));
+    assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice, applied once");
+    assert_eq!(direct.read(&p("/m-dst.md")).await.unwrap().as_ref(), b"new");
 }
 
 #[tokio::test]

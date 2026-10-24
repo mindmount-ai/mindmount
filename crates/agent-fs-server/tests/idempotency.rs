@@ -206,6 +206,37 @@ async fn a_retried_delete_replays_204() {
 }
 
 #[tokio::test]
+async fn a_retried_conditional_overwriting_move_replays_the_move() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/src.md", "new").await;
+    app.root().put_text("/dst.md", "old").await;
+    let target_etag = etag_of(&app.root().get_file("/dst.md").await);
+    let body = MoveRequest {
+        from: p("/src.md"),
+        to: p("/dst.md"),
+        overwrite: true,
+        target_if_match: Some(target_etag),
+    };
+    let key = Uuid::new_v4();
+    let send = || {
+        keyed(
+            app.root().request(Method::POST, "/v1/move").json(&body),
+            key,
+        )
+        .send()
+    };
+    let first = send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    let first: MoveResponse = first.json().await.unwrap();
+    let retry = send().await.unwrap();
+    assert_eq!(retry.status(), 200);
+    let replayed: MoveResponse = retry.json().await.unwrap();
+    assert_eq!((replayed.to, replayed.moved), (first.to, first.moved));
+    let content = app.root().get_file("/dst.md").await.text().await.unwrap();
+    assert_eq!(content, "new");
+}
+
+#[tokio::test]
 async fn a_retried_move_replays_the_move() {
     let app = TestApp::spawn().await;
     app.root().put_text("/from.md", "x").await;

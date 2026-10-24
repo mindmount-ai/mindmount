@@ -432,7 +432,8 @@ mount root is hidden from the mount and cannot be created through it.
    limit; otherwise the server writes a new blob (old content streamed from S3, then the
    new bytes), as for any write. Same audit row, version bump, snapshot and size rules
    as `PUT`: the result is stored exactly as a `PUT` of the full content would be
-   (inline or blob, text or binary detection).
+   (inline or blob, text or binary detection). Append costs a full rewrite of the file on
+   the server, so the client sizes its deadline on the resulting size.
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after
    the last path, in path order on the existing index) and `inline_max_bytes` (larger
    files return metadata only; `0` gives a pure recursive metadata listing; it also

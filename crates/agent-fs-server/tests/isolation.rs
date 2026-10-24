@@ -450,7 +450,12 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         from: p("/kept/secret.md"),
         to: p(SECRET_PATH),
         overwrite: true,
-        target_if_match: a.secret.etag.clone(),
+        target_if_match: Some(
+            a.secret
+                .etag
+                .clone()
+                .expect("the seeded secret has an ETag"),
+        ),
     };
     assert_eq!(
         status_of(
