@@ -593,3 +593,69 @@ async fn a_local_folder_renamed_to_a_free_name_stays_local() {
         Lookup::NotFound { .. }
     ));
 }
+
+async fn listed_names(h: &Harness, folder: u64) -> Vec<String> {
+    let fh = h.core.opendir(folder).await.unwrap();
+    let names = h
+        .core
+        .readdir(fh, 0)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.name)
+        .collect();
+    h.core.releasedir(fh);
+    names
+}
+
+#[tokio::test]
+async fn a_file_moved_into_a_new_folder_is_listed_there_and_keeps_it_non_empty() {
+    let h = Harness::new().await;
+    h.put("/data.csv", "a,b").await;
+    h.ino("/data.csv").await;
+    let out = h.core.mkdir(ROOT_INO, "out").await.unwrap().attr.ino;
+    h.core
+        .rename(ROOT_INO, "data.csv", out, "data.csv", false)
+        .await
+        .unwrap();
+    assert_eq!(listed_names(&h, out).await, [".", "..", "data.csv"]);
+    assert_eq!(h.core.rmdir(ROOT_INO, "out").await, Err(Errno::ENOTEMPTY));
+    assert_eq!(h.server_bytes("/out/data.csv").await, b"a,b");
+}
+
+#[tokio::test]
+async fn a_new_file_moved_into_a_new_folder_is_listed_there_and_keeps_it_non_empty() {
+    let h = Harness::new().await;
+    let (_, opened) = h
+        .core
+        .create(ROOT_INO, "new.txt", write_mode())
+        .await
+        .unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"unflushed"))
+        .await
+        .unwrap();
+    let out = h.core.mkdir(ROOT_INO, "out").await.unwrap().attr.ino;
+    h.core
+        .rename(ROOT_INO, "new.txt", out, "new.txt", false)
+        .await
+        .unwrap();
+    assert_eq!(listed_names(&h, out).await, [".", "..", "new.txt"]);
+    assert_eq!(h.core.rmdir(ROOT_INO, "out").await, Err(Errno::ENOTEMPTY));
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/out/new.txt").await, b"unflushed");
+}
+
+#[tokio::test]
+async fn a_folder_moved_into_a_new_folder_is_listed_there() {
+    let h = Harness::new().await;
+    h.put("/src/a.txt", "x").await;
+    h.ino("/src").await;
+    let out = h.core.mkdir(ROOT_INO, "out").await.unwrap().attr.ino;
+    h.core
+        .rename(ROOT_INO, "src", out, "src", false)
+        .await
+        .unwrap();
+    assert_eq!(listed_names(&h, out).await, [".", "..", "src"]);
+    assert_eq!(h.core.rmdir(ROOT_INO, "out").await, Err(Errno::ENOTEMPTY));
+}

@@ -252,7 +252,15 @@ impl MountCore {
                     .await?;
             }
         }
-        let replaced = self.inner.inodes.lock().unwrap().rename(&from, &to);
+        let replaced = {
+            let mut inodes = self.inner.inodes.lock().unwrap();
+            if source_origin != Some(Origin::LocalFolder) {
+                // The server now has `to`, so a folder made by `mkdir` above it exists there
+                // too and must be listed from the server (else the moved entry is hidden).
+                inodes.mark_on_server(&to);
+            }
+            inodes.rename(&from, &to)
+        };
         if let Some(replaced) = replaced {
             self.forget_orphaned_file(replaced);
         }
