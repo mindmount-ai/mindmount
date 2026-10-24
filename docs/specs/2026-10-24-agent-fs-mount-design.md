@@ -127,7 +127,7 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 | Whole-file fetch threshold | 8 MiB (larger files use ranges) |
 | Range chunk | 1 MiB, plus one chunk read-ahead on sequential reads |
 | Metadata request timeout | 10 s |
-| Transfer stall timeout | 10 s without progress |
+| Transfer timeouts | downloads: 10 s without progress; uploads: deadline from size and a minimum rate |
 | Retries | 3 attempts, 100 ms / 400 ms / 1.6 s |
 | Requests in flight | 64 |
 | Shutdown flush deadline | 20 s |
@@ -179,7 +179,8 @@ calls instead of one per folder and one per file. A plain `ls` never prefetches.
 
 ### Freshness across mounts
 
-- New and deleted names: immediate (each `opendir` re-lists).
+- New and deleted names: immediate (each `opendir` re-lists), except inside a subtree
+  being read recursively, where the snapshot's names may be up to 1 s old.
 - Changed content and attributes: within 1 s. A reader sees either the old or the new
   version, never a mix.
 
@@ -290,7 +291,8 @@ server answers with the original operation's result instead of `412`.
 - Folders are implicit on the server: a folder exists while a path under it exists.
   Explicit folder rows (anchors) carry ACLs and need `fs:admin`, so the mount never
   creates them.
-- `mkdir` creates a **local empty folder** in the mount's memory. Every process on this
+- `mkdir` checks the name is free (one `stat`), then creates a **local empty folder** in
+  the mount's memory. Every process on this
   mount sees it. When a file is created inside, the folder exists on the server and the
   local note is dropped. An empty folder is invisible to other mounts and gone after a
   restart.
@@ -366,9 +368,12 @@ mount root is hidden from the mount and cannot be created through it.
 | `5xx`, connection error | `EIO` (+ error line) |
 | timeout | `ETIMEDOUT` (+ error line) |
 
-- **Timeouts:** metadata calls 10 s; transfers fail after 10 s without progress.
-- **Interrupts:** a request the kernel interrupts (Ctrl-C) is cancelled and returns
-  `EINTR`.
+- **Timeouts:** metadata calls 10 s; downloads fail after 10 s without progress; an
+  upload's deadline is computed from its size and a minimum rate (the HTTP client
+  cannot detect a stalled upload).
+- **Interrupts:** `fuser` does not handle `FUSE_INTERRUPT` (it answers `ENOSYS`, and the
+  kernel stops sending interrupts). Ctrl-C on a hung request ends at its timeout (up to
+  about 30 s with retries); `SIGKILL` ends the process at once.
 - **Retries:** GET, stat, list and conditional writes retry on connection errors,
   `5xx` and `503`, up to 3 attempts with backoff, each write reusing its
   `Idempotency-Key`. Unconditional writes do not retry.
@@ -394,14 +399,17 @@ mount root is hidden from the mount and cannot be created through it.
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after
    the last path, in path order on the existing index) and `inline_max_bytes` (larger
    files return metadata only; `0` gives a pure recursive metadata listing). Links and
-   anchors appear as entries under the existing concealment rules.
+   anchors appear as entries under the existing concealment rules, behind an opt-in flag
+   so existing callers still get files only.
 5. **`If-Match` on `GET`.** A read (including ranged) with `If-Match` returns `412` when
    the file's ETag differs. Today only `PUT` and `DELETE` honour it.
-6. **`Idempotency-Key`** on `PUT`, append, `DELETE` and move. The server stores the key
-   on the operation's `changes` row (indexed per tenant). When a request fails its
-   precondition and a change with the same key and the same caller exists within a
-   retention window (default 24 h), the server returns that change's result (status,
-   ETag, metadata) instead of `412`. Keys are only looked up on that failure path.
+6. **`Idempotency-Key`** on `PUT`, append, `DELETE` and move. The server records the key
+   with the operation's result (status and response body) in its own table, in the same
+   transaction as the change; `changes` rows cannot rebuild an ETag. When a request
+   fails its precondition and a recorded result with the same key and the same caller
+   exists within a retention window (default 24 h, pruned by the background jobs), the
+   server returns that result instead of `412`. Keys are only looked up on that failure
+   path.
 
 Each change gets tenant-isolation, concealment and concurrency tests in the existing
 suites, and OpenAPI entries.
@@ -458,7 +466,7 @@ database, never on a developer's machine.
      `ESTALE` and is logged; a remote save between two chunk reads of a large file
      returns `ESTALE` rather than mixed bytes.
    - Failures through toxiproxy: latency, server stopped, server hung, Ctrl-C on a hung
-     read; recovery without remount.
+     read (ends at its timeout); recovery without remount.
    - Sidecar layout: shared named volume to an unprivileged workload running as a
      non-root user (`--uid`/`--gid` set to it), which can read and write; killing the
      sidecar makes `/.agent-fs/status` fail; a restart clears the stale mount.
