@@ -1,5 +1,6 @@
 mod dir;
 mod lookup;
+mod namespace;
 mod read;
 mod write;
 
@@ -138,8 +139,6 @@ impl MountCore {
         self.inner.locks.lock(ino).await
     }
 
-    // The first caller deletes this `expect` attribute (Task 9).
-    #[expect(dead_code, reason = "first used by rename (Task 9)")]
     pub(crate) async fn lock_inodes(&self, inos: &[Ino]) -> Vec<InodeGuard> {
         self.inner.locks.lock_all(inos).await
     }
@@ -302,6 +301,39 @@ impl MountCore {
             facts,
         });
         state
+    }
+
+    /// Forgets what this mount remembered about a file that was unlinked or replaced, once
+    /// no write state needs it. Its inode number is never handed out again, so nothing else
+    /// will ask. Callers hold the file's InodeLock, so no open for write races the check.
+    pub(crate) fn forget_orphaned_file(&self, ino: Ino) {
+        let orphaned = self
+            .inner
+            .inodes
+            .lock()
+            .unwrap()
+            .get(ino)
+            .is_none_or(|inode| inode.orphaned);
+        if !orphaned {
+            return;
+        }
+        let mut files = self.inner.files.lock().unwrap();
+        if files.get(&ino).is_some_and(|file| file.write.is_none()) {
+            files.remove(&ino);
+        }
+    }
+
+    /// Test seam: whether this mount still keeps per-file facts for `ino`.
+    pub fn tracks_file_state(&self, ino: Ino) -> bool {
+        self.inner.files.lock().unwrap().contains_key(&ino)
+    }
+
+    /// Implicit folders above `path` may vanish or appear with it: drop their records.
+    pub(crate) fn invalidate_ancestors(&self, path: &FsPath) {
+        let mut meta = self.inner.meta.lock().unwrap();
+        for ancestor in path.ancestors() {
+            meta.invalidate(&ancestor);
+        }
     }
 
     fn buffers_dir(&self) -> std::path::PathBuf {

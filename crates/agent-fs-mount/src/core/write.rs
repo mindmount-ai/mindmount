@@ -110,6 +110,7 @@ impl MountCore {
         mode: OpenMode,
     ) -> Result<(Entry, Opened), Errno> {
         self.check_writable_mount()?;
+        self.refuse_virtual(parent, name)?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
         let path = parent_path.join(name).map_err(join_errno)?;
@@ -730,9 +731,12 @@ impl MountCore {
                 _ => false,
             }
         };
-        if installed && let Some((path, Origin::PendingCreate, _)) = &inode {
+        // An orphan's path may name a newer file by now: only a still-attached pending
+        // create is detached.
+        if installed && let Some((path, Origin::PendingCreate, false)) = &inode {
             self.inner.inodes.lock().unwrap().detach(path);
         }
+        self.forget_orphaned_file(ino);
     }
 
     pub(crate) fn write_handle_state(
