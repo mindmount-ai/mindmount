@@ -2,7 +2,10 @@ mod dir;
 mod lookup;
 mod namespace;
 mod read;
+mod shutdown;
 mod write;
+
+pub use shutdown::ShutdownReport;
 
 use std::collections::HashMap;
 use std::io;

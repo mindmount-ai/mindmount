@@ -1,0 +1,160 @@
+mod common;
+
+use std::time::{Duration, Instant};
+
+use agent_fs_mount::OpenMode;
+use agent_fs_mount::attr::ROOT_INO;
+use agent_fs_mount::errno::Errno;
+use common::Harness;
+use common::proxy::Mode;
+
+fn write_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        ..Default::default()
+    }
+}
+
+/// A new file `name` in the mount root holding `content`, not uploaded yet.
+async fn dirty_file(h: &Harness, name: &str, content: &'static [u8]) -> u64 {
+    let (root, _) = h.parent_and_name("/x").await;
+    let (_, opened) = h.core.create(root, name, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, bytes::Bytes::from_static(content))
+        .await
+        .unwrap();
+    opened.fh
+}
+
+#[tokio::test]
+async fn the_status_file_says_unknown_before_any_request() {
+    let h = Harness::new().await;
+    let status = h.status_text().await;
+    assert!(status.contains("reachable: unknown"), "{status}");
+    assert!(status.contains("last_success: never"), "{status}");
+}
+
+#[tokio::test]
+async fn the_status_file_reports_requests_and_reachability() {
+    let h = Harness::new().await;
+    h.put("/a", "x").await;
+    h.ino("/a").await;
+    let status = h.status_text().await;
+    assert!(status.contains("reachable: yes"), "{status}");
+    assert!(status.contains("requests: stat=1"), "{status}");
+    assert!(status.contains("dirty_buffers: 0"), "{status}");
+}
+
+#[tokio::test]
+async fn the_status_file_counts_dirty_buffers() {
+    let h = Harness::new().await;
+    let fh = dirty_file(&h, "d.txt", b"x").await;
+    assert!(h.status_text().await.contains("dirty_buffers: 1"));
+    h.core.flush(fh).await.unwrap();
+    assert!(h.status_text().await.contains("dirty_buffers: 0"));
+    h.core.release(fh).await;
+}
+
+#[tokio::test]
+async fn a_stopped_server_fails_fast_and_the_mount_recovers() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/a", "x").await;
+    proxy.set(Mode::Refuse);
+    let started = Instant::now();
+    assert_eq!(h.core.lookup(ROOT_INO, "a").await, Err(Errno::EIO));
+    assert!(started.elapsed() < Duration::from_millis(900));
+    assert!(h.status_text().await.contains("reachable: no"));
+    assert!(h.core.error_log_text().contains("stat /a EIO"));
+    proxy.set(Mode::Pass);
+    assert!(h.core.lookup(ROOT_INO, "a").await.is_ok());
+    assert!(h.status_text().await.contains("reachable: yes"));
+}
+
+#[tokio::test]
+async fn a_hung_server_times_out_without_blocking_other_requests() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/a", "x").await;
+    h.put("/b", "x").await;
+    proxy.set(Mode::Hang);
+    let core = h.core.clone();
+    let hung = tokio::spawn(async move {
+        let started = Instant::now();
+        (core.lookup(ROOT_INO, "a").await, started.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    proxy.set(Mode::Pass);
+    let started = Instant::now();
+    assert!(
+        h.core.lookup(ROOT_INO, "b").await.is_ok(),
+        "a new connection is not hung"
+    );
+    assert!(started.elapsed() < Duration::from_millis(500));
+    let (result, took) = hung.await.unwrap();
+    assert_eq!(result, Err(Errno::ETIMEDOUT));
+    assert!(took < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn a_failed_upload_keeps_the_buffer_and_the_next_flush_saves_it() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let fh = dirty_file(&h, "kept.txt", b"precious").await;
+    proxy.set(Mode::Refuse);
+    assert_eq!(h.core.flush(fh).await, Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    h.core.fsync(fh).await.unwrap();
+    h.core.release(fh).await;
+    assert_eq!(h.server_bytes("/kept.txt").await, b"precious");
+}
+
+#[tokio::test]
+async fn shutdown_saves_dirty_buffers() {
+    let h = Harness::new().await;
+    dirty_file(&h, "late.txt", b"unflushed").await;
+    let report = h.core.shutdown(Duration::from_secs(5)).await;
+    assert_eq!((report.saved, report.failed.len()), (1, 0));
+    assert_eq!(h.server_bytes("/late.txt").await, b"unflushed");
+}
+
+#[tokio::test]
+async fn shutdown_reports_what_it_could_not_save_and_keeps_the_buffer() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let fh = dirty_file(&h, "stuck.txt", b"stuck").await;
+    proxy.set(Mode::Refuse);
+    let report = h.core.shutdown(Duration::from_secs(5)).await;
+    assert_eq!((report.saved, report.failed.len()), (0, 1));
+    assert_eq!(report.failed[0].as_str(), "/stuck.txt");
+    assert!(h.core.error_log_text().contains("shutdown /stuck.txt"));
+    proxy.set(Mode::Pass);
+    h.core.flush(fh).await.unwrap();
+    assert_eq!(h.server_bytes("/stuck.txt").await, b"stuck");
+}
+
+#[tokio::test]
+async fn shutdown_gives_up_at_the_deadline_while_a_flush_hangs() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let fh = dirty_file(&h, "slow.txt", b"slow").await;
+    proxy.set(Mode::Hang);
+    let core = h.core.clone();
+    let flushing = tokio::spawn(async move { core.flush(fh).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = Instant::now();
+    let report = h.core.shutdown(Duration::from_millis(300)).await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(report.failed.len(), 1);
+    assert!(flushing.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn the_status_file_shows_the_token_expiry() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":2000000000}"#);
+    std::fs::write(&token, format!("h.{payload}.s")).unwrap();
+    let h = Harness::with_config(|c| c.token_file = Some(token.clone())).await;
+    assert!(
+        h.status_text()
+            .await
+            .contains("token_expires: 2033-05-18T03:33:20")
+    );
+}

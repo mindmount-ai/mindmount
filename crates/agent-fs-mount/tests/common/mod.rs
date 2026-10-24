@@ -163,6 +163,18 @@ impl Harness {
         files
     }
 
+    pub async fn status_text(&self) -> String {
+        use agent_fs_mount::attr::STATUS_FILE_INO;
+        let opened = self
+            .core
+            .open(STATUS_FILE_INO, OpenMode::read_only())
+            .await
+            .unwrap();
+        let bytes = self.core.read(opened.fh, 0, 64 * 1024).await.unwrap();
+        self.core.release(opened.fh).await;
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
     pub async fn parent_and_name(&self, path: &str) -> (Ino, String) {
         let path = p(path);
         let parent = self.ino(path.parent().unwrap().as_str()).await;

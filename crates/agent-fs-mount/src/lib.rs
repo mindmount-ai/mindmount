@@ -21,5 +21,5 @@ pub mod core;
 
 pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr};
 pub use config::{MountConfig, MountSettings};
-pub use core::MountCore;
+pub use core::{MountCore, ShutdownReport};
 pub use errno::Errno;

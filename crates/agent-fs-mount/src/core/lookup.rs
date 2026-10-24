@@ -99,8 +99,72 @@ impl MountCore {
         ))
     }
 
-    /// Replaced by the full status body in Task 10.
+    /// `/.agent-fs/status`: one `key: value` per line, for people and health checks.
     pub(crate) fn render_status(&self) -> String {
-        format!("root: {}\n", self.inner.config.root)
+        let config = &self.inner.config;
+        let health = self.inner.remote.health();
+        let counts = self.inner.remote.counts();
+        let timestamp = |time: Option<chrono::DateTime<chrono::Utc>>, missing: &str| {
+            time.map_or_else(|| missing.to_owned(), |t| t.to_rfc3339())
+        };
+        let token_expires = config
+            .token_file
+            .as_deref()
+            .and_then(crate::status::token_expiry);
+        format!(
+            "server: {}\nroot: {}\nread_only: {}\nreachable: {}\nlast_success: {}\nlast_error: {}\n\
+             token_expires: {}\ndirty_buffers: {}\ncache_bytes: {}/{}\n\
+             requests: stat={} list={} get={} range={} put={} append={} delete={} move={} read_batch={} total={}\n",
+            config.server_label,
+            config.root,
+            config.read_only,
+            reachability(&health),
+            timestamp(health.last_success, "never"),
+            health.last_error.as_deref().unwrap_or("none"),
+            timestamp(token_expires, "unknown"),
+            self.dirty_buffer_count(),
+            self.inner.content.used_bytes(),
+            self.inner.content.capacity(),
+            counts.stat,
+            counts.list,
+            counts.get,
+            counts.range,
+            counts.put,
+            counts.append,
+            counts.delete,
+            counts.moves,
+            counts.read_batch,
+            counts.total(),
+        )
+    }
+
+    /// Buffers with changes not saved yet. A buffer whose lock is held is being uploaded or
+    /// loaded, so it counts as unsaved. Lost buffers were discarded and are not counted.
+    fn dirty_buffer_count(&self) -> usize {
+        let writes: Vec<_> = self
+            .inner
+            .files
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|file| file.write.clone())
+            .filter(|write| !write.facts.is_lost())
+            .collect();
+        writes
+            .iter()
+            .filter(|write| write.state.try_lock().map_or(true, |state| state.dirty))
+            .count()
+    }
+}
+
+/// Before the first request nothing is known: `no` would make a freshly started mount look
+/// broken to a health check, and `yes` would be a guess.
+fn reachability(health: &crate::remote::Health) -> &'static str {
+    if health.reachable {
+        "yes"
+    } else if health.last_error.is_some() {
+        "no"
+    } else {
+        "unknown"
     }
 }
