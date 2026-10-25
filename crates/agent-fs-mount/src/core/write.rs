@@ -15,6 +15,7 @@ use crate::config::{IN_MEMORY_UPLOAD_MAX_BYTES, MAX_FILE_BYTES};
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
+use crate::locks::InodeGuard;
 use crate::names::{NameCheck, check_new_name, join_errno};
 use crate::remote::Fresh;
 
@@ -230,11 +231,11 @@ impl MountCore {
         state.ino = ino;
         // Installing a write state happens under the file's InodeLock (Concurrency model
         // rule 1), even though a new name rarely has one yet.
-        let _inode = self.lock_inode(ino).await;
+        let inode = self.lock_inode(ino).await;
         self.inner
             .files
             .set_served_etag(ino, state.base_etag.clone());
-        let state = self.install_write(state);
+        let state = self.install_write(&inode, state);
         let fh = self.insert_write_handle(ino, state, mode);
         let attr = self.local_attr(ino, Kind::File, 0);
         Ok((self.entry(attr), Opened::fresh(fh)))
@@ -246,10 +247,10 @@ impl MountCore {
     /// none: the new handle starts from the server.
     pub(crate) async fn open_for_write(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
         self.check_writable_mount()?;
-        let _inode = self.lock_inode(ino).await;
-        let state = match self.joinable_write_state(ino, mode).await? {
+        let inode = self.lock_inode(ino).await;
+        let state = match self.joinable_write_state(&inode, mode).await? {
             Some(state) => state,
-            None => self.new_write_state(ino, mode).await?,
+            None => self.new_write_state(&inode, mode).await?,
         };
         let fh = self.insert_write_handle(ino, state, mode);
         Ok(Opened::fresh(fh))
@@ -260,17 +261,17 @@ impl MountCore {
     /// checked again once its lock is ours.
     async fn joinable_write_state(
         &self,
-        ino: Ino,
+        inode: &InodeGuard,
         mode: OpenMode,
     ) -> Result<Option<Arc<AsyncMutex<WriteState>>>, Errno> {
-        let Some(state) = self.write_state(ino) else {
+        let Some(state) = self.write_state(inode.ino()) else {
             return Ok(None);
         };
         let mut guard = state.lock().await;
         if guard.is_lost() {
             return Ok(None);
         }
-        self.join_write_state(&mut guard, mode).await?;
+        self.join_write_state(inode, &mut guard, mode).await?;
         drop(guard);
         Ok(Some(state))
     }
@@ -293,12 +294,16 @@ impl MountCore {
         fh
     }
 
-    /// Another handle on a file this mount already writes; the caller holds the InodeLock.
-    /// The handle is counted only once the open succeeded, so a failed open never keeps the
-    /// state alive.
-    async fn join_write_state(&self, state: &mut WriteState, mode: OpenMode) -> Result<(), Errno> {
+    /// Another handle on a file this mount already writes. The handle is counted only once
+    /// the open succeeded, so a failed open never keeps the state alive.
+    async fn join_write_state(
+        &self,
+        inode: &InodeGuard,
+        state: &mut WriteState,
+        mode: OpenMode,
+    ) -> Result<(), Errno> {
         if mode.truncate {
-            self.truncate_buffer(state, 0).await?;
+            self.truncate_buffer(inode, state, 0).await?;
         } else if mode.read {
             self.switch_to_whole(state).await?;
         }
@@ -308,9 +313,10 @@ impl MountCore {
 
     async fn new_write_state(
         &self,
-        ino: Ino,
+        inode: &InodeGuard,
         mode: OpenMode,
     ) -> Result<Arc<AsyncMutex<WriteState>>, Errno> {
+        let ino = inode.ino();
         let path = self.path_of(ino)?;
         let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
         match Kind::of(&meta) {
@@ -339,7 +345,7 @@ impl MountCore {
             }
         }
         state.publish_size();
-        Ok(self.install_write(state))
+        Ok(self.install_write(inode, state))
     }
 
     /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when
@@ -411,8 +417,8 @@ impl MountCore {
     pub async fn flush(&self, fh: u64) -> Result<(), Errno> {
         match self.write_handle_state(fh) {
             Ok((ino, state)) => {
-                let _inode = self.lock_inode(ino).await;
-                self.commit(&mut *state.lock().await).await
+                let inode = self.lock_inode(ino).await;
+                self.commit(&inode, &mut *state.lock().await).await
             }
             Err(_) if self.inner.handles.lock().unwrap().contains_key(&fh) => Ok(()),
             Err(errno) => Err(errno),
@@ -435,25 +441,33 @@ impl MountCore {
             }
             self.check_writable_mount()?;
             check_file_size(size)?;
-            let _inode = self.lock_inode(ino).await;
+            let inode = self.lock_inode(ino).await;
             match self.write_state(ino) {
-                Some(state) => self.truncate_buffer(&mut *state.lock().await, size).await?,
+                Some(state) => {
+                    self.truncate_buffer(&inode, &mut *state.lock().await, size)
+                        .await?;
+                }
                 // An orphan's path names another file or nothing; only a handle whose save
                 // was rejected (its buffer discarded) gets here.
                 None if self.binding(ino).is_orphaned() => return Err(Errno::ESTALE),
-                None => self.truncate_closed_file(ino, size).await?,
+                None => self.truncate_closed_file(&inode, size).await?,
             }
         }
         self.getattr(ino).await
     }
 
-    /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount. The caller holds
-    /// the InodeLock, so an append whose outcome is unknown is settled by committing it.
-    async fn truncate_buffer(&self, state: &mut WriteState, size: u64) -> Result<(), Errno> {
+    /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount. The InodeLock is
+    /// held, so an append whose outcome is unknown is settled by committing it.
+    async fn truncate_buffer(
+        &self,
+        inode: &InodeGuard,
+        state: &mut WriteState,
+        size: u64,
+    ) -> Result<(), Errno> {
         state.ensure_live()?;
         if matches!(state.mode, BufferMode::Append { .. }) {
             if state.pending().is_some() {
-                self.commit(state).await?;
+                self.commit(inode, state).await?;
             }
             if size == 0 {
                 // Nothing of the old content survives: no need to load it, only to know
@@ -470,8 +484,9 @@ impl MountCore {
     }
 
     /// `truncate(2)` on a file nobody here has open: load (only the bytes that survive),
-    /// cut, conditional save; errors reach the caller. The caller holds the InodeLock.
-    async fn truncate_closed_file(&self, ino: Ino, size: u64) -> Result<(), Errno> {
+    /// cut, conditional save; errors reach the caller.
+    async fn truncate_closed_file(&self, inode: &InodeGuard, size: u64) -> Result<(), Errno> {
+        let ino = inode.ino();
         let path = self.path_of(ino)?;
         let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
         match Kind::of(&meta) {
@@ -487,7 +502,7 @@ impl MountCore {
         state
             .truncate(size)
             .map_err(|error| self.buffer_failure(&path, &error))?;
-        self.commit(&mut state).await
+        self.commit(inode, &mut state).await
     }
 
     /// An append whose response was lost may or may not be on the server, so the version
@@ -529,11 +544,16 @@ impl MountCore {
         Ok(())
     }
 
-    /// Uploads a dirty buffer, conditional on the base ETag (spec "When uploads happen").
-    /// The caller holds the file's InodeLock (Concurrency model rule 1). An upload whose
-    /// response was lost keeps its key (`SaveStatus::OutcomeUnknown`), and the next commit
-    /// reuses it (rule 4).
-    pub(crate) async fn commit(&self, state: &mut WriteState) -> Result<(), Errno> {
+    /// Uploads a dirty buffer, conditional on the base ETag (spec "When uploads happen"),
+    /// under the file's InodeLock (Concurrency model rule 1). An upload whose response was
+    /// lost keeps its key (`SaveStatus::OutcomeUnknown`), and the next commit reuses it
+    /// (rule 4).
+    pub(crate) async fn commit(
+        &self,
+        inode: &InodeGuard,
+        state: &mut WriteState,
+    ) -> Result<(), Errno> {
+        debug_assert_eq!(inode.ino(), state.ino);
         state.ensure_live()?;
         for _ in 0..MAX_UPLOADS_PER_COMMIT {
             if !state.is_dirty() {

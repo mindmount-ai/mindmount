@@ -371,7 +371,12 @@ impl MountCore {
     }
 
     /// Makes `state` the file's write state (replacing a lost one) and returns it shared.
-    pub(crate) fn install_write(&self, state: WriteState) -> Arc<tokio::sync::Mutex<WriteState>> {
+    pub(crate) fn install_write(
+        &self,
+        inode: &InodeGuard,
+        state: WriteState,
+    ) -> Arc<tokio::sync::Mutex<WriteState>> {
+        debug_assert_eq!(inode.ino(), state.ino);
         let ino = state.ino;
         let facts = state.facts();
         let state = Arc::new(tokio::sync::Mutex::new(state));

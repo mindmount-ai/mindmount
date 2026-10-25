@@ -59,13 +59,13 @@ impl MountCore {
     /// in-flight flush of the same file instead of racing it. An unlinked or replaced file
     /// is never uploaded (spec "Writing"), so its buffer is not a save.
     async fn save_for_shutdown(&self, ino: Ino, write: &InstalledWrite) -> Result<Saved, Errno> {
-        let _inode = self.lock_inode(ino).await;
+        let inode = self.lock_inode(ino).await;
         if self.binding(ino).is_orphaned() {
             return Ok(Saved::NothingToSave);
         }
         let mut state = write.state.lock().await;
         let was_dirty = state.is_dirty();
-        self.commit(&mut state).await?;
+        self.commit(&inode, &mut state).await?;
         Ok(if was_dirty {
             Saved::Uploaded
         } else {

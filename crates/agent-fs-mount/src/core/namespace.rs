@@ -4,6 +4,7 @@ use uuid::Uuid;
 use crate::attr::{Entry, Ino, Kind};
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
+use crate::locks::InodeGuard;
 use crate::names::join_errno;
 
 use super::rename_plan::{RenameTarget, ReplacePlan, replace_plan};
@@ -92,7 +93,7 @@ impl MountCore {
         refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
         let ino = self.inner.inodes.lock().unwrap().find(&path);
-        let _inode = match ino {
+        let inode = match ino {
             Some(ino) => Some(self.lock_inode(ino).await),
             None => None,
         };
@@ -109,8 +110,8 @@ impl MountCore {
             }
             Some(Origin::Server) | None => {}
         }
-        if let Some(ino) = ino {
-            self.settle_pending_upload(ino).await?;
+        if let Some(inode) = &inode {
+            self.settle_pending_upload(inode).await?;
         }
         let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
         if Kind::of(&meta) == Kind::Dir {
@@ -168,13 +169,13 @@ impl MountCore {
             .chain(target_ino)
             .chain(self.writers_below(&from))
             .collect();
-        let _inodes = self.lock_inodes(&locked).await;
+        let inodes = self.lock_inodes(&locked).await;
         let source_origin = match source_ino {
             Some(ino) => Some(self.binding(ino).origin_at(&from)?),
             None => None,
         };
         for ino in &locked {
-            self.settle_pending_upload(*ino).await?;
+            self.settle_pending_upload(guard_of(&inodes, *ino)).await?;
         }
         let target = self.rename_target(&to).await?;
         if no_replace && target != RenameTarget::Free {
@@ -201,7 +202,9 @@ impl MountCore {
         };
 
         if source_origin == Some(Origin::PendingCreate) {
-            self.upload_pending_create(source_ino).await?;
+            let source = source_ino.expect("an origin comes from a known inode");
+            self.upload_pending_create(guard_of(&inodes, source))
+                .await?;
         }
         if source_origin != Some(Origin::LocalFolder) {
             self.move_on_server(&from, &to, overwrite, target_if_match)
@@ -218,26 +221,22 @@ impl MountCore {
 
     /// An upload whose response was lost (Concurrency model rule 4) is settled before the
     /// file's name changes: its retry is matched to the request's path, so after a move or
-    /// delete it would no longer replay and would fail as a false `ESTALE`. The caller holds
-    /// the file's InodeLock, as `commit` requires.
-    async fn settle_pending_upload(&self, ino: Ino) -> Result<(), Errno> {
-        let Some(state) = self.write_state(ino) else {
+    /// delete it would no longer replay and would fail as a false `ESTALE`.
+    async fn settle_pending_upload(&self, inode: &InodeGuard) -> Result<(), Errno> {
+        let Some(state) = self.write_state(inode.ino()) else {
             return Ok(());
         };
         let mut state = state.lock().await;
         if state.pending().is_none() {
             return Ok(());
         }
-        self.commit(&mut state).await
+        self.commit(inode, &mut state).await
     }
 
-    /// A file not uploaded yet (an editor's temp file) is uploaded before it is moved. The
-    /// caller (`rename`) holds its InodeLock, as `commit` requires.
-    async fn upload_pending_create(&self, ino: Option<Ino>) -> Result<(), Errno> {
-        let state = ino
-            .and_then(|ino| self.write_state(ino))
-            .ok_or(Errno::ENOENT)?;
-        self.commit(&mut *state.lock().await).await
+    /// A file not uploaded yet (an editor's temp file) is uploaded before it is moved.
+    async fn upload_pending_create(&self, inode: &InodeGuard) -> Result<(), Errno> {
+        let state = self.write_state(inode.ino()).ok_or(Errno::ENOENT)?;
+        self.commit(inode, &mut *state.lock().await).await
     }
 
     async fn move_on_server(
@@ -297,4 +296,12 @@ impl MountCore {
             },
         })
     }
+}
+
+/// The guard `rename` took for `ino`, one of the inodes it locked.
+fn guard_of(guards: &[InodeGuard], ino: Ino) -> &InodeGuard {
+    guards
+        .iter()
+        .find(|guard| guard.ino() == ino)
+        .expect("every locked inode has a guard")
 }

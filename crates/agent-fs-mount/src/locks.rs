@@ -5,8 +5,19 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::attr::Ino;
 
-/// Held while one file's write state, uploads or name are being changed.
-pub type InodeGuard = OwnedMutexGuard<()>;
+/// Held while one file's write state, uploads or name are being changed. Functions that
+/// need the lock held take `&InodeGuard` as proof.
+pub struct InodeGuard {
+    ino: Ino,
+    _held: OwnedMutexGuard<()>,
+}
+
+impl InodeGuard {
+    /// The inode this guard locks.
+    pub fn ino(&self) -> Ino {
+        self.ino
+    }
+}
 
 /// Forget released locks once the table grows past this many entries.
 const PRUNE_ABOVE: usize = 4096;
@@ -20,7 +31,10 @@ pub struct InodeLocks {
 
 impl InodeLocks {
     pub async fn lock(&self, ino: Ino) -> InodeGuard {
-        self.slot(ino).lock_owned().await
+        InodeGuard {
+            ino,
+            _held: self.slot(ino).lock_owned().await,
+        }
     }
 
     /// Locks several inodes in ascending inode order, so two renames never deadlock.
@@ -66,7 +80,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiter.is_finished());
         drop(first);
-        waiter.await.unwrap();
+        assert_eq!(waiter.await.unwrap().ino(), 7);
     }
 
     #[tokio::test]
