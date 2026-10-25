@@ -1,18 +1,13 @@
 mod common;
 
 use agent_fs_proto::api::{
-    AclEntry, CreateLinkRequest, DeleteFolderRequest, DeleteFolderResponse, PrincipalType,
-    PutAnchorRequest, SetAclRequest,
+    AclEntry, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, PutAnchorRequest,
+    SetAclRequest,
 };
-use agent_fs_proto::path::FsPath;
-use common::{Actor, JwtIssuer, TestApp, add_anchor, assert_carrier_invariant, count};
+use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count, p};
 use reqwest::{Method, StatusCode};
 
 const WRITER_SCOPE: &str = "fs:read fs:write";
-
-fn p(raw: &str) -> FsPath {
-    FsPath::parse(raw).unwrap()
-}
 
 async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
@@ -32,22 +27,6 @@ async fn delete_folder_with_token(app: &TestApp, token: &str, path: &str) -> Sta
         .await
         .unwrap()
         .status()
-}
-
-async fn create_link(app: &TestApp, path: &str, target: &str, traverse: bool) {
-    let body = CreateLinkRequest {
-        path: p(path),
-        target: p(target),
-        traverse,
-    };
-    let created = app
-        .root()
-        .request(Method::POST, "/v1/links")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), 201, "link {path} -> {target}");
 }
 
 #[tokio::test]
@@ -107,7 +86,7 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
         .await
         .unwrap();
     assert!(anchored.status().is_success());
-    create_link(&app, "/d/ref", "/real", false).await;
+    app.link("/d/ref", "/real", false).await;
 
     assert_eq!(delete_folder(app.user("alice"), "/d").await.status(), 200);
     assert_eq!(
@@ -171,8 +150,9 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
 async fn outside_links_into_the_folder_are_unlinked() {
     let app = TestApp::spawn().await;
     app.root().put_text("/projects/p-1/t.md", "x").await;
-    create_link(&app, "/team-root/p-1", "/projects/p-1", true).await;
-    create_link(&app, "/team-root/t.md", "/projects/p-1/t.md", false).await;
+    app.link("/team-root/p-1", "/projects/p-1", true).await;
+    app.link("/team-root/t.md", "/projects/p-1/t.md", false)
+        .await;
     assert_eq!(delete_folder(app.root(), "/projects").await.status(), 200);
     assert_eq!(
         count(
@@ -199,7 +179,7 @@ async fn invalid_targets() {
     let app = TestApp::spawn().await;
     app.root().put_text("/f.md", "x").await;
     app.root().put_text("/real/r.md", "x").await;
-    create_link(&app, "/ref", "/real", false).await;
+    app.link("/ref", "/real", false).await;
     assert_eq!(delete_folder(app.root(), "/").await.status(), 400);
     assert_eq!(delete_folder(app.root(), "/f.md").await.status(), 400);
     assert_eq!(delete_folder(app.root(), "/ref").await.status(), 400);
@@ -221,8 +201,8 @@ async fn hidden_targets_answer_not_found() {
     app.root().put_text("/anchored/f.md", "x").await;
     app.make_carrier("/anchored", &bob_only).await;
     app.root().put_text("/target/sub/t.md", "x").await;
-    add_anchor(&app, "/target").await;
-    app.add_link("/hidden-dir/ref", "/target", true).await;
+    app.db_insert_anchor("/target").await;
+    app.db_insert_link("/hidden-dir/ref", "/target", true).await;
     app.make_carrier("/hidden-dir", &bob_only).await;
     let alice = || app.user("alice");
 
@@ -281,8 +261,8 @@ async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/outside").await;
-    app.add_link("/a/out", "/outside", true).await;
+    app.db_insert_anchor("/outside").await;
+    app.db_insert_link("/a/out", "/outside", true).await;
 
     let refused = [
         ("/b", "a folder outside paths"),

@@ -1,17 +1,12 @@
 mod common;
 
 use agent_fs_proto::error::ErrorCode;
-use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use agent_fs_server::store::resolver::{FollowFinal, resolve, resolve_batch};
-use common::TestApp;
+use common::{TestApp, p};
 use uuid::Uuid;
 
 const HOPS: u8 = 8;
-
-fn p(raw: &str) -> FsPath {
-    FsPath::parse(raw).unwrap()
-}
 
 async fn add_dir(app: &TestApp, path: &str) {
     app.owner_sql(&format!(

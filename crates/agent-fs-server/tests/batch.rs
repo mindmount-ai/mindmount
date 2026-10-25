@@ -7,7 +7,7 @@ use agent_fs_proto::api::{
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-use common::{Actor, JwtIssuer, TestApp, add_anchor, count, restrict};
+use common::{Actor, JwtIssuer, TestApp, count};
 use reqwest::Method;
 
 const WRITER_SCOPE: &str = "fs:read fs:write";
@@ -219,7 +219,7 @@ async fn hidden_content_below_a_new_path_is_not_found_at_the_item() {
 async fn folders_answer_like_a_put_does() {
     let app = TestApp::spawn().await;
     app.root().put_text("/vault/s.md", "x").await;
-    add_anchor(&app, "/anchored").await;
+    app.db_insert_anchor("/anchored").await;
     app.make_carrier("/vault", &[("user", "bob", true, false)])
         .await;
     for (folder, actor, expected) in [
@@ -235,7 +235,7 @@ async fn folders_answer_like_a_put_does() {
 #[tokio::test]
 async fn items_that_nest_through_a_link_are_rejected() {
     let app = TestApp::spawn().await;
-    add_anchor(&app, "/target").await;
+    app.db_insert_anchor("/target").await;
     app.root().put_text("/target/existing.md", "x").await;
     let link = CreateLinkRequest {
         path: FsPath::parse("/alias").unwrap(),
@@ -345,7 +345,7 @@ async fn external_keys_upsert_only_at_the_same_path() {
 #[tokio::test]
 async fn acl_links_and_snapshots_apply_per_item() {
     let app = TestApp::spawn().await;
-    add_anchor(&app, "/projects/p-1").await;
+    app.db_insert_anchor("/projects/p-1").await;
     app.root().put_text("/projects/p-1/t.md", "x").await;
     let link = CreateLinkRequest {
         path: FsPath::parse("/team-root/p-1").unwrap(),
@@ -402,12 +402,12 @@ async fn acl_links_and_snapshots_apply_per_item() {
 #[tokio::test]
 async fn a_hidden_link_does_not_write_or_reveal_its_target() {
     let app = TestApp::spawn().await;
-    add_anchor(&app, "/shared").await;
+    app.db_insert_anchor("/shared").await;
     app.root().put_text("/shared/f.md", "keep me").await;
     app.make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/private/alias", "/shared", true).await;
-    app.add_link("/private/file-alias.md", "/shared/f.md", false)
+    app.db_insert_link("/private/alias", "/shared", true).await;
+    app.db_insert_link("/private/file-alias.md", "/shared/f.md", false)
         .await;
 
     for path in ["/private/alias/f.md", "/private/file-alias.md"] {
@@ -448,8 +448,8 @@ async fn tokens_keep_their_paths_restriction_on_batches() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/outside").await;
-    app.add_link("/a/out", "/outside", true).await;
+    app.db_insert_anchor("/outside").await;
+    app.db_insert_link("/a/out", "/outside", true).await;
 
     let attempt = |path: &str| {
         app.client
@@ -774,10 +774,10 @@ async fn prefix_through_an_unreadable_link_is_not_found() {
     let app = TestApp::spawn().await;
     app.root().put_text("/shared/doc.md", "x").await;
     app.root().put_text("/private/own.md", "x").await;
-    add_anchor(&app, "/shared").await;
+    app.db_insert_anchor("/shared").await;
     app.make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/private/alias", "/shared", false).await;
+    app.db_insert_link("/private/alias", "/shared", false).await;
 
     let request = prefix_request("/private/alias", None);
     let response = app
@@ -801,8 +801,8 @@ async fn prefix_mode_does_not_descend_into_links() {
     let app = TestApp::spawn().await;
     app.root().put_text("/kb/own.md", "x").await;
     app.root().put_text("/other/far.md", "x").await;
-    add_anchor(&app, "/other").await;
-    app.add_link("/kb/alias", "/other", true).await;
+    app.db_insert_anchor("/other").await;
+    app.db_insert_link("/kb/alias", "/other", true).await;
     let lines = read_batch(app.root(), &prefix_request("/kb", None)).await;
     assert_eq!(shown_paths(&lines), ["/kb/own.md"]);
 }
@@ -810,12 +810,12 @@ async fn prefix_mode_does_not_descend_into_links() {
 #[tokio::test]
 async fn a_hidden_link_is_not_found_in_paths_mode() {
     let app = TestApp::spawn().await;
-    add_anchor(&app, "/shared").await;
+    app.db_insert_anchor("/shared").await;
     app.root().put_text("/shared/f.md", "secret target").await;
     app.make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/private/alias", "/shared", true).await;
-    app.add_link("/private/file-alias.md", "/shared/f.md", false)
+    app.db_insert_link("/private/alias", "/shared", true).await;
+    app.db_insert_link("/private/file-alias.md", "/shared/f.md", false)
         .await;
     let request = paths_request(&[
         "/private/alias/f.md",
@@ -887,11 +887,12 @@ async fn read_batch_keeps_the_tokens_paths_restriction() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/outside").await;
-    app.add_link("/a/out", "/outside", true).await;
+    app.db_insert_anchor("/outside").await;
+    app.db_insert_link("/a/out", "/outside", true).await;
     app.make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/private/hidden", "/outside", true).await;
+    app.db_insert_link("/private/hidden", "/outside", true)
+        .await;
 
     let post = |request: ReadBatchRequest| {
         app.client
@@ -1000,14 +1001,14 @@ async fn lookup_hides_links_that_are_or_lead_somewhere_hidden() {
     let app = TestApp::spawn().await;
     app.root().put_text("/shared/f.md", "x").await;
     app.root().put_text("/vault/v.md", "x").await;
-    add_anchor(&app, "/shared").await;
+    app.db_insert_anchor("/shared").await;
     app.make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
     app.make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/private/alias", "/shared", true).await;
-    app.add_link("/open-to-vault", "/vault", true).await;
-    app.add_link("/open-to-shared", "/shared", true).await;
+    app.db_insert_link("/private/alias", "/shared", true).await;
+    app.db_insert_link("/open-to-vault", "/vault", true).await;
+    app.db_insert_link("/open-to-shared", "/shared", true).await;
     let mut ids = Vec::new();
     for link in ["/private/alias", "/open-to-vault", "/open-to-shared"] {
         ids.push(stat(&app, link).await.node_id.unwrap());
@@ -1035,8 +1036,8 @@ async fn lookup_keeps_the_tokens_paths_restriction() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/outside").await;
-    app.add_link("/a/out", "/outside", true).await;
+    app.db_insert_anchor("/outside").await;
+    app.db_insert_link("/a/out", "/outside", true).await;
     let mut ids = Vec::new();
     for path in ["/a/f.md", "/b.md", "/a/out"] {
         let entry: EntryMeta = app
@@ -1115,7 +1116,7 @@ async fn read_batch_checks_the_token_paths_on_folder_items() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/c").await;
+    app.db_insert_anchor("/c").await;
     let scoped = issuer.token(&app.tenant, "scoped", "fs:read", Some(&["/a"]));
     let response = app
         .client
@@ -1238,13 +1239,14 @@ async fn the_inline_cap_applies_in_paths_mode_too() {
 async fn a_subtree_read_returns_visible_links_and_readable_anchors() {
     let app = TestApp::spawn().await;
     app.root().put_text("/kb/own.md", "x").await;
-    add_anchor(&app, "/kb/empty").await;
+    app.db_insert_anchor("/kb/empty").await;
     app.root().put_text("/other/far.md", "x").await;
-    add_anchor(&app, "/other").await;
-    app.add_link("/kb/alias", "/other", true).await;
+    app.db_insert_anchor("/other").await;
+    app.db_insert_link("/kb/alias", "/other", true).await;
     app.root().put_text("/secret/s.md", "x").await;
-    restrict(&app, "/secret", "bob").await;
-    app.add_link("/kb/hidden-alias", "/secret", true).await;
+    app.restrict("/secret", "bob").await;
+    app.db_insert_link("/kb/hidden-alias", "/secret", true)
+        .await;
 
     let as_alice = read_batch(app.user("alice"), &subtree_request("/kb", None, None)).await;
     assert_eq!(
@@ -1347,8 +1349,8 @@ async fn a_subtree_read_through_a_link_pages_with_shown_paths() {
     for name in ["a", "b", "c"] {
         app.root().put_text(&format!("/real/{name}.md"), "x").await;
     }
-    add_anchor(&app, "/real").await;
-    app.add_link("/via", "/real", true).await;
+    app.db_insert_anchor("/real").await;
+    app.db_insert_link("/via", "/real", true).await;
     let first = read_batch(app.root(), &subtree_request("/via", None, None)).await;
     assert_eq!(shown_paths(&first), ["/via/a.md", "/via/b.md"]);
     let cursor = next_cursor(&first).expect("a cut page has a cursor");

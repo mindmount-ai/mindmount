@@ -153,8 +153,8 @@ async fn links_are_listed_only_when_the_target_is_readable() {
         .await;
     app.make_carrier("/projects/p2", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/me/p1", "/projects/p1", true).await;
-    app.add_link("/me/p2", "/projects/p2", true).await;
+    app.db_insert_link("/me/p1", "/projects/p1", true).await;
+    app.db_insert_link("/me/p2", "/projects/p2", true).await;
 
     let listing = list(&app.user("alice"), "/me", None, 100).await;
     assert_eq!(names(&listing), vec!["p1"]);
@@ -266,7 +266,7 @@ async fn link_folder(app: &TestApp, link: &str, target: &str) {
          ON CONFLICT DO NOTHING"
     ))
     .await;
-    app.add_link(link, target, true).await;
+    app.db_insert_link(link, target, true).await;
 }
 
 #[tokio::test]
@@ -355,8 +355,8 @@ async fn hidden_and_visible_links_to_a_partly_shared_folder(app: &TestApp) {
         .await;
     app.make_carrier("/pub", &[("user", "alice", true, false)])
         .await;
-    app.add_link("/hid/l", "/shared", true).await;
-    app.add_link("/pub/l", "/shared", true).await;
+    app.db_insert_link("/hid/l", "/shared", true).await;
+    app.db_insert_link("/pub/l", "/shared", true).await;
 }
 
 #[tokio::test]

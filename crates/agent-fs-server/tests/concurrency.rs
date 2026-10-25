@@ -20,7 +20,7 @@ use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
 use agent_fs_server::store::locks::{lock_key, lock_paths};
 use chrono::{DateTime, Utc};
-use common::{Actor, TestApp, assert_carrier_invariant, etag_of, link, p};
+use common::{Actor, TestApp, assert_carrier_invariant, etag_of, p};
 use futures::future::join_all;
 use reqwest::Method;
 use sqlx::{Postgres, Transaction};
@@ -343,7 +343,7 @@ async fn writes_through_a_link_follow_its_target_when_it_moves() {
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
         app.root().put_text("/projects/p-1/seed.md", "x").await;
-        link(&app, "/me/p-1", "/projects/p-1", true).await;
+        app.link("/me/p-1", "/projects/p-1", true).await;
         let mv = move_as_root(&app, "/projects/p-1", "/archive/p-1");
         let writes = put_all(&app, numbered("/me/p-1/x"));
         let (moved, written) = if writes_first {

@@ -41,7 +41,7 @@ async fn folders_links_and_permissions() {
     assert_eq!(app.root().delete_file("/dir").await.status(), 409);
 
     app.root().put_text("/real.md", "x").await;
-    app.add_link("/alias.md", "/real.md", false).await;
+    app.db_insert_link("/alias.md", "/real.md", false).await;
     assert_eq!(app.root().delete_file("/alias.md").await.status(), 400);
 
     assert_eq!(
@@ -73,7 +73,7 @@ async fn deleting_through_a_folder_link_removes_the_target_file() {
     app.root().put_text("/conv/c1/t.md", "x").await;
     app.make_carrier("/conv/c1", &[("tenant", "*", true, true)])
         .await;
-    app.add_link("/me/c1", "/conv/c1", true).await;
+    app.db_insert_link("/me/c1", "/conv/c1", true).await;
     assert_eq!(app.root().delete_file("/me/c1/t.md").await.status(), 204);
     assert_eq!(
         count(

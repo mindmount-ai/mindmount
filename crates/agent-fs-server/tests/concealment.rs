@@ -12,7 +12,7 @@ use agent_fs_server::auth::{Authenticate, Caller};
 use agent_fs_server::config::AuthMode;
 use agent_fs_server::error::AppResult;
 use axum::http::HeaderMap;
-use common::{Actor, JwtIssuer, TestApp};
+use common::{Actor, JwtIssuer, TestApp, TestServer};
 use reqwest::Method;
 
 const READ_WRITE: &str = "fs:read fs:write";
@@ -110,7 +110,7 @@ async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_noth
     let token = issuer.token(&app.tenant, "alice", READ_WRITE, Some(&["/me"]));
     add_dir(&app, "/shared").await;
     add_file(&app, "/shared/f.md").await;
-    app.add_link("/me/l", "/shared", true).await;
+    app.db_insert_link("/me/l", "/shared", true).await;
 
     for route in ALL_ROUTES {
         let blocked_by_file = status_with_token(&app, &token, route, "/me/l/f.md/x").await;
@@ -224,7 +224,7 @@ async fn a_hidden_link_to_a_readable_file_neither_reads_nor_deletes_it() {
     add_file(&app, "/shared/f.md").await;
     app.make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/private/alias", "/shared", true).await;
+    app.db_insert_link("/private/alias", "/shared", true).await;
     let alice = app.user("alice");
 
     for route in [Route::Get, Route::Head, Route::Delete] {
@@ -283,10 +283,12 @@ async fn with_counting_authenticator(app: &TestApp) -> (TestApp, Arc<AtomicUsize
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(serve_on(listener, state.clone()));
     let counted = TestApp {
-        base_url,
+        server: TestServer {
+            base_url,
+            tenant: app.tenant.clone(),
+            state,
+        },
         client: reqwest::Client::new(),
-        tenant: app.tenant.clone(),
-        state,
     };
     (counted, calls)
 }

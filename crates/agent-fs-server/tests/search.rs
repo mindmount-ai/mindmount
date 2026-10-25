@@ -5,7 +5,7 @@ use agent_fs_proto::api::{
     TruncatedReason,
 };
 use agent_fs_proto::path::FsPath;
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, link, p, restrict};
+use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p};
 use reqwest::Method;
 
 async fn glob_status(actor: Actor<'_>, path: &str, pattern: &str) -> u16 {
@@ -79,10 +79,10 @@ async fn follows_only_traversable_readable_links_with_virtual_paths() {
     app.root().put_text("/projects/p-1/t.md", "x").await;
     app.root().put_text("/projects/p-2/t.md", "x").await;
     app.root().put_text("/accounts/acme/info.md", "x").await;
-    restrict(&app, "/projects/p-2", "bob").await;
-    link(&app, "/me/p-1", "/projects/p-1", true).await;
-    link(&app, "/me/p-2", "/projects/p-2", true).await;
-    link(&app, "/me/acme", "/accounts/acme", false).await;
+    app.restrict("/projects/p-2", "bob").await;
+    app.link("/me/p-1", "/projects/p-1", true).await;
+    app.link("/me/p-2", "/projects/p-2", true).await;
+    app.link("/me/acme", "/accounts/acme", false).await;
     let found = glob(app.user("alice"), "/me", "**/*.md", None).await;
     assert_eq!(strs(&found.paths), vec!["/me/p-1/t.md"]);
     assert!(found.is_complete());
@@ -93,8 +93,8 @@ async fn link_cycles_terminate() {
     let app = TestApp::spawn().await;
     app.root().put_text("/a/f.md", "x").await;
     app.root().put_text("/b/g.md", "x").await;
-    link(&app, "/a/to-b", "/b", true).await;
-    link(&app, "/b/to-a", "/a", true).await;
+    app.link("/a/to-b", "/b", true).await;
+    app.link("/b/to-a", "/a", true).await;
     let found = glob(app.root(), "/a", "**/*.md", None).await;
     assert_eq!(strs(&found.paths), vec!["/a/f.md", "/a/to-b/g.md"]);
 }
@@ -106,7 +106,7 @@ async fn hides_unreadable_files_and_reports_truncation() {
         app.root().put_text(&format!("/kb/f{i}.md"), "x").await;
     }
     app.root().put_text("/kb/secret/s.md", "x").await;
-    restrict(&app, "/kb/secret", "bob").await;
+    app.restrict("/kb/secret", "bob").await;
     let found = glob(app.user("alice"), "/kb", "**/*.md", Some(3)).await;
     assert_eq!(
         strs(&found.paths),
@@ -121,8 +121,8 @@ async fn an_unreadable_link_is_not_searchable_even_when_its_target_is_readable()
     let app = TestApp::spawn().await;
     app.root().put_text("/shared/doc.md", "x").await;
     app.root().put_text("/private/own.md", "x").await;
-    restrict(&app, "/private", "bob").await;
-    link(&app, "/private/alias", "/shared", true).await;
+    app.restrict("/private", "bob").await;
+    app.link("/private/alias", "/shared", true).await;
     assert_eq!(
         glob_status(app.user("alice"), "/private/alias", "**/*.md").await,
         404
@@ -143,8 +143,8 @@ async fn a_hidden_link_inside_the_searched_folder_is_not_followed() {
     app.root().put_text("/shared/doc.md", "x").await;
     app.root().put_text("/kb/sec/own.md", "x").await;
     app.root().put_text("/kb/open.md", "x").await;
-    restrict(&app, "/kb/sec", "bob").await;
-    link(&app, "/kb/sec/alias", "/shared", true).await;
+    app.restrict("/kb/sec", "bob").await;
+    app.link("/kb/sec/alias", "/shared", true).await;
     let found = glob(app.user("alice"), "/kb", "**/*.md", None).await;
     assert_eq!(strs(&found.paths), vec!["/kb/open.md"]);
     let as_bob = glob(app.user("bob"), "/kb", "**/*.md", None).await;
@@ -160,9 +160,9 @@ async fn a_search_root_that_is_a_file_answers_by_visibility() {
     app.root().put_text("/kb/mine.md", "x").await;
     app.root().put_text("/vault/secret.md", "x").await;
     app.root().put_text("/private/own.md", "x").await;
-    restrict(&app, "/vault", "bob").await;
-    restrict(&app, "/private", "bob").await;
-    link(&app, "/private/to-file", "/kb/mine.md", true).await;
+    app.restrict("/vault", "bob").await;
+    app.restrict("/private", "bob").await;
+    app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
     assert_eq!(glob_status(alice(), "/vault/secret.md", "*").await, 404);
     assert_eq!(glob_status(alice(), "/kb/mine.md", "*").await, 409);
@@ -177,24 +177,14 @@ async fn hidden_scopes_do_not_count_against_the_scope_limit() {
     app.root().put_text("/kb/own.md", "x").await;
     for i in 0..4 {
         app.root().put_text(&format!("/vault/v{i}/s.md"), "x").await;
-        restrict(&app, &format!("/vault/v{i}"), "bob").await;
-        link(
-            &app,
-            &format!("/kb/a-hidden-{i}"),
-            &format!("/vault/v{i}"),
-            true,
-        )
-        .await;
+        app.restrict(&format!("/vault/v{i}"), "bob").await;
+        app.link(&format!("/kb/a-hidden-{i}"), &format!("/vault/v{i}"), true)
+            .await;
     }
     for i in 0..2 {
         app.root().put_text(&format!("/pub/p{i}/t.md"), "x").await;
-        link(
-            &app,
-            &format!("/kb/z-open-{i}"),
-            &format!("/pub/p{i}"),
-            true,
-        )
-        .await;
+        app.link(&format!("/kb/z-open-{i}"), &format!("/pub/p{i}"), true)
+            .await;
     }
     let found = glob(app.user("alice"), "/kb", "**/*.md", None).await;
     assert_eq!(
@@ -212,17 +202,13 @@ async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
     app.root().put_text("/me/own.md", "x").await;
     for i in 0..4 {
         app.root().put_text(&format!("/out/o{i}/s.md"), "x").await;
-        link(&app, &format!("/me/a-out-{i}"), &format!("/out/o{i}"), true).await;
+        app.link(&format!("/me/a-out-{i}"), &format!("/out/o{i}"), true)
+            .await;
     }
     for i in 0..2 {
         app.root().put_text(&format!("/me/in/p{i}/t.md"), "x").await;
-        link(
-            &app,
-            &format!("/me/z-in-{i}"),
-            &format!("/me/in/p{i}"),
-            true,
-        )
-        .await;
+        app.link(&format!("/me/z-in-{i}"), &format!("/me/in/p{i}"), true)
+            .await;
     }
     let restricted = Caller {
         tenant: app.tenant.clone(),
@@ -269,8 +255,8 @@ async fn scopes_cut_by_the_query_limit_mark_the_search_partial() {
     app.root().put_text("/u/y.md", "x").await;
     let long_link = link_path_at_the_length_limit();
     assert_eq!(long_link.len(), 4_094);
-    link(&app, &long_link, "/t", true).await;
-    link(&app, "/t/l2", "/u", true).await;
+    app.link(&long_link, "/t", true).await;
+    app.link("/t/l2", "/u", true).await;
 
     // Scopes: `/s`, `/t` through the long link, and `/u` through `/t/l2`, whose virtual path
     // is past the limit. Three rows for a limit of two; the third is dropped in Rust.
@@ -545,8 +531,8 @@ async fn grep_follows_traversable_links_and_skips_blobs_and_hidden_files() {
     app.root()
         .put_text("/projects/secret/s.md", "pricing secret")
         .await;
-    restrict(&app, "/projects/secret", "bob").await;
-    link(&app, "/me/p-1", "/projects/p-1", true).await;
+    app.restrict("/projects/secret", "bob").await;
+    app.link("/me/p-1", "/projects/p-1", true).await;
     let blob = app
         .root()
         .request(Method::PUT, &Actor::file_url("/me/blob.bin"))
@@ -659,9 +645,9 @@ async fn a_grep_root_that_is_a_file_answers_by_visibility() {
     app.root().put_text("/kb/mine.md", "x").await;
     app.root().put_text("/vault/secret.md", "x").await;
     app.root().put_text("/private/own.md", "x").await;
-    restrict(&app, "/vault", "bob").await;
-    restrict(&app, "/private", "bob").await;
-    link(&app, "/private/to-file", "/kb/mine.md", true).await;
+    app.restrict("/vault", "bob").await;
+    app.restrict("/private", "bob").await;
+    app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
     let at = |path: &str| grep_request(path, "x");
     assert_eq!(grep_status(alice(), &at("/vault/secret.md")).await, 404);
@@ -675,8 +661,8 @@ async fn grep_does_not_follow_a_hidden_link_inside_the_searched_folder() {
     app.root().put_text("/shared/doc.md", "needle shared").await;
     app.root().put_text("/kb/sec/own.md", "needle own").await;
     app.root().put_text("/kb/open.md", "needle open").await;
-    restrict(&app, "/kb/sec", "bob").await;
-    link(&app, "/kb/sec/alias", "/shared", true).await;
+    app.restrict("/kb/sec", "bob").await;
+    app.link("/kb/sec/alias", "/shared", true).await;
     let as_alice = grep(app.user("alice"), &grep_request("/kb", "needle")).await;
     assert_eq!(matched_paths(&as_alice), vec!["/kb/open.md"]);
     let as_bob = grep(app.user("bob"), &grep_request("/kb", "needle")).await;

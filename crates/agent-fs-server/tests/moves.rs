@@ -1,17 +1,10 @@
 mod common;
 
-use agent_fs_proto::api::{CreateLinkRequest, MoveRequest, MoveResponse};
-use agent_fs_proto::path::FsPath;
-use common::{
-    Actor, JwtIssuer, TestApp, add_anchor, assert_carrier_invariant, count, etag_of, restrict,
-};
+use agent_fs_proto::api::{MoveRequest, MoveResponse};
+use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count, etag_of, p};
 use reqwest::Method;
 
 const WRITER_SCOPE: &str = "fs:read fs:write";
-
-fn p(raw: &str) -> FsPath {
-    FsPath::parse(raw).unwrap()
-}
 
 fn move_body(from: &str, to: &str, overwrite: bool) -> MoveRequest {
     MoveRequest {
@@ -33,22 +26,6 @@ async fn move_as(actor: &Actor<'_>, from: &str, to: &str, overwrite: bool) -> re
 
 async fn mv(app: &TestApp, from: &str, to: &str, overwrite: bool) -> reqwest::Response {
     move_as(&app.root(), from, to, overwrite).await
-}
-
-async fn link(app: &TestApp, path: &str, target: &str, traverse: bool) {
-    let body = CreateLinkRequest {
-        path: p(path),
-        target: p(target),
-        traverse,
-    };
-    let created = app
-        .root()
-        .request(Method::POST, "/v1/links")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), 201, "link {path} -> {target}");
 }
 
 async fn text(actor: &Actor<'_>, path: &str) -> String {
@@ -175,7 +152,7 @@ async fn all_or_nothing_when_part_of_the_subtree_is_read_only() {
 async fn links_follow_moved_targets_and_cannot_end_inside_them() {
     let app = TestApp::spawn().await;
     app.root().put_text("/projects/p-1/t.md", "hi").await;
-    link(&app, "/team-root/p-1", "/projects/p-1", true).await;
+    app.link("/team-root/p-1", "/projects/p-1", true).await;
     assert_eq!(
         mv(&app, "/projects/p-1", "/archive/p-1", false)
             .await
@@ -254,7 +231,7 @@ async fn a_writer_moves_a_folder_that_contains_a_link() {
     let app = TestApp::spawn().await;
     app.root().put_text("/real/doc.md", "hi").await;
     app.root().put_text("/work/notes.md", "x").await;
-    link(&app, "/work/ref", "/real", false).await;
+    app.link("/work/ref", "/real", false).await;
 
     let response = move_as(&app.user("alice"), "/work", "/archive/work", false).await;
     assert_eq!(response.status(), 200);
@@ -275,8 +252,8 @@ async fn hidden_sources_and_destinations_answer_not_found() {
     app.root().put_text("/anchored/f.md", "x").await;
     app.make_carrier("/anchored", &bob_only).await;
     app.root().put_text("/target/t.md", "x").await;
-    add_anchor(&app, "/target").await;
-    app.add_link("/hidden-dir/ref", "/target", true).await;
+    app.db_insert_anchor("/target").await;
+    app.db_insert_link("/hidden-dir/ref", "/target", true).await;
     app.make_carrier("/hidden-dir", &bob_only).await;
     app.root().put_text("/secret.md", "x").await;
     app.make_carrier("/secret.md", &bob_only).await;
@@ -336,7 +313,7 @@ async fn hidden_sources_and_destinations_answer_not_found() {
 async fn a_link_inside_its_hidden_target_answers_not_found() {
     let app = TestApp::spawn().await;
     app.root().put_text("/projects/p-1/open/f.md", "x").await;
-    link(&app, "/team-root/p-1", "/projects/p-1", true).await;
+    app.link("/team-root/p-1", "/projects/p-1", true).await;
     app.make_carrier("/projects/p-1", &[("user", "bob", true, true)])
         .await;
     app.make_carrier("/projects/p-1/open", &[("user", "alice", true, true)])
@@ -451,8 +428,8 @@ async fn tokens_keep_their_paths_restriction_on_moves() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/outside").await;
-    app.add_link("/a/out", "/outside", true).await;
+    app.db_insert_anchor("/outside").await;
+    app.db_insert_link("/a/out", "/outside", true).await;
 
     let refused = [
         ("/b.md", "/a/b.md", "source outside"),
@@ -556,7 +533,7 @@ async fn a_target_condition_on_a_hidden_destination_answers_like_without_it() {
     let app = TestApp::spawn().await;
     app.user("alice").put_text("/mine/tmp.md", "new").await;
     let hidden = etag_of(&app.root().put_text("/private/doc.md", "old").await);
-    restrict(&app, "/private", "bob").await;
+    app.restrict("/private", "bob").await;
     let plain = conditional_move(
         app.user("alice"),
         "/mine/tmp.md",

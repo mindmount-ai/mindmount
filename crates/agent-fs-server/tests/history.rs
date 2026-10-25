@@ -8,7 +8,7 @@ use agent_fs_proto::types::{ChangeOp, EntryMeta};
 use agent_fs_proto::wire::CONTEXT_HEADER;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count, link, p, restrict};
+use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count, p};
 use reqwest::Method;
 
 async fn changes(actor: Actor<'_>, path: &str, recursive: bool) -> ChangesResponse {
@@ -123,7 +123,7 @@ async fn revoking_access_hides_history_even_through_a_new_carrier() {
             .len(),
         1
     );
-    restrict(&app, "/team", "bob").await;
+    app.restrict("/team", "bob").await;
     assert!(
         changes(app.user("alice"), "/team", true)
             .await
@@ -140,7 +140,7 @@ async fn revoking_access_hides_history_even_through_a_new_carrier() {
 #[tokio::test]
 async fn rows_whose_recorded_carrier_is_gone_are_admin_only() {
     let app = TestApp::spawn().await;
-    restrict(&app, "/team", "alice").await;
+    app.restrict("/team", "alice").await;
     app.root().put_text("/team/x.md", "x").await;
     assert_eq!(
         ops(&changes(app.user("alice"), "/team", true).await),
@@ -168,7 +168,7 @@ async fn rows_whose_recorded_carrier_is_gone_are_admin_only() {
 async fn moves_out_of_a_restricted_folder_are_redacted() {
     let app = TestApp::spawn().await;
     app.root().put_text("/team/x.md", "x").await;
-    restrict(&app, "/team", "bob").await;
+    app.restrict("/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
     let log = changes(app.user("alice"), "/pub", true).await;
     let moved = log.changes.iter().find(|c| c.op == ChangeOp::Move).unwrap();
@@ -181,7 +181,7 @@ async fn moves_out_of_a_restricted_folder_are_redacted() {
 async fn moves_into_a_restricted_folder_show_the_departure_only() {
     let app = TestApp::spawn().await;
     app.root().put_text("/pub/y.md", "y").await;
-    restrict(&app, "/team", "bob").await;
+    app.restrict("/team", "bob").await;
     move_as_root(&app, "/pub/y.md", "/team/y.md").await;
     let log = changes(app.user("alice"), "/pub", true).await;
     let moved = log
@@ -209,7 +209,7 @@ fn moves(log: &ChangesResponse) -> usize {
 async fn a_hidden_destination_does_not_select_the_move() {
     let app = TestApp::spawn().await;
     app.root().put_text("/pub/y.md", "y").await;
-    restrict(&app, "/team", "bob").await;
+    app.restrict("/team", "bob").await;
     let body = MoveRequest {
         from: p("/pub/y.md"),
         to: p("/team/y.md"),
@@ -251,7 +251,7 @@ async fn a_hidden_destination_does_not_select_the_move() {
 async fn a_hidden_origin_does_not_select_the_move() {
     let app = TestApp::spawn().await;
     app.root().put_text("/team/x.md", "x").await;
-    restrict(&app, "/team", "bob").await;
+    app.restrict("/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
     assert_eq!(moves(&changes(app.user("alice"), "/team", true).await), 0);
     assert_eq!(
@@ -267,7 +267,7 @@ async fn acl_rows_are_admin_only_and_pages_chain() {
     for i in 0..5 {
         app.root().put_text(&format!("/d/f{i}.md"), "x").await;
     }
-    restrict(&app, "/d", "alice").await;
+    app.restrict("/d", "alice").await;
     assert!(!ops(&changes(app.user("alice"), "/d", true).await).contains(&"acl"));
     assert!(ops(&changes(app.root(), "/d", true).await).contains(&"acl"));
 
@@ -306,8 +306,8 @@ async fn acl_rows_are_admin_only_and_pages_chain() {
 async fn a_hidden_link_does_not_reveal_its_targets_history() {
     let app = TestApp::spawn().await;
     app.root().put_text("/shared/doc.md", "x").await;
-    restrict(&app, "/kb/sec", "bob").await;
-    link(&app, "/kb/sec/alias", "/shared", true).await;
+    app.restrict("/kb/sec", "bob").await;
+    app.link("/kb/sec/alias", "/shared", true).await;
 
     let hidden = app
         .user("alice")
@@ -329,8 +329,8 @@ async fn a_hidden_link_does_not_reveal_its_targets_history() {
 async fn link_rows_hide_targets_the_caller_cannot_read() {
     let app = TestApp::spawn().await;
     app.root().put_text("/secret/plan.md", "x").await;
-    restrict(&app, "/secret", "bob").await;
-    link(&app, "/me/s", "/secret", false).await;
+    app.restrict("/secret", "bob").await;
+    app.link("/me/s", "/secret", false).await;
 
     let alice_log = changes(app.user("alice"), "/me", true).await;
     assert_eq!(ops(&alice_log), vec!["link"]);
@@ -703,7 +703,7 @@ async fn restore_checks_versions_write_access_and_snapshot_visibility() {
     .await;
     assert_eq!(reader.status(), 403);
 
-    restrict(&app, "/kept", "bob").await;
+    app.restrict("/kept", "bob").await;
     let hidden = restore(app.user("alice"), &restore_first(Some("/mine.md"), None)).await;
     assert_eq!(hidden.status(), 404);
     let ok = restore(app.root(), &restore_first(None, Some(2))).await;
@@ -768,8 +768,8 @@ async fn a_hidden_link_does_not_reach_versions_snapshots_or_restore() {
     kept_anchor(&app).await;
     app.root().put_text("/kept/a.md", "v1").await;
     let change_id = versions_at(app.root(), "/kept/a.md").await.versions[0].change_id;
-    restrict(&app, "/kb/sec", "bob").await;
-    link(&app, "/kb/sec/alias", "/kept", true).await;
+    app.restrict("/kb/sec", "bob").await;
+    app.link("/kb/sec/alias", "/kept", true).await;
 
     let alice = || app.user("alice");
     let listed = versions(alice(), &[("path", "/kb/sec/alias/a.md".to_owned())]).await;
@@ -1017,7 +1017,7 @@ async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
     kept_anchor(&app).await;
     // Snapshotted while readable, then moved under a carrier the reader cannot read.
     let moved_in = node_id_of(&app, "/kept/open.md", "open").await;
-    restrict(&app, "/kept/vault", "bob").await;
+    app.restrict("/kept/vault", "bob").await;
     move_as_root(&app, "/kept/open.md", "/kept/vault/open.md").await;
     let live = node_id_of(&app, "/kept/vault/live.md", "live").await;
     let deleted = node_id_of(&app, "/kept/vault/deleted.md", "deleted").await;
@@ -1041,7 +1041,7 @@ async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
 async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
     let app = TestApp::spawn().await;
     kept_anchor(&app).await;
-    restrict(&app, "/kept/team", "alice").await;
+    app.restrict("/kept/team", "alice").await;
     let node = node_id_of(&app, "/kept/team/x.md", "x").await;
     assert_eq!(
         app.root().delete_file("/kept/team/x.md").await.status(),

@@ -3,7 +3,7 @@ mod common;
 use agent_fs_proto::api::{EditRequest, PutAnchorRequest, SetMetadataRequest, TenantSettings};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use common::{Actor, JwtIssuer, TestApp, add_anchor, count};
+use common::{Actor, JwtIssuer, TestApp, count};
 use reqwest::Method;
 
 const WRITER_SCOPE: &str = "fs:read fs:write";
@@ -173,7 +173,7 @@ async fn folders_answer_like_a_read_does() {
     let app = TestApp::spawn().await;
     app.root().put_text("/d/x.md", "x").await;
     app.root().put_text("/vault/s.md", "x").await;
-    add_anchor(&app, "/anchored").await;
+    app.db_insert_anchor("/anchored").await;
     app.make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
 
@@ -211,7 +211,7 @@ async fn an_edit_that_would_grow_past_the_cap_is_rejected_before_allocating() {
 async fn an_edit_follows_a_link_like_a_write() {
     let app = TestApp::spawn().await;
     app.root().put_text("/real.md", "one two").await;
-    app.add_link("/alias.md", "/real.md", false).await;
+    app.db_insert_link("/alias.md", "/real.md", false).await;
     let response = send(app.root(), &edit("/alias.md", "two", "2", false, None)).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
@@ -226,8 +226,8 @@ async fn a_hidden_link_neither_edits_nor_reveals_its_target() {
     app.root().put_text("/shared/f.md", "keep me").await;
     app.make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/private/alias", "/shared", true).await;
-    app.add_link("/private/file-alias.md", "/shared/f.md", false)
+    app.db_insert_link("/private/alias", "/shared", true).await;
+    app.db_insert_link("/private/file-alias.md", "/shared/f.md", false)
         .await;
 
     for path in ["/private/alias/f.md", "/private/file-alias.md"] {
@@ -262,8 +262,8 @@ async fn tokens_keep_their_paths_restriction_on_edits() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/outside").await;
-    app.add_link("/a/out", "/outside", true).await;
+    app.db_insert_anchor("/outside").await;
+    app.db_insert_link("/a/out", "/outside", true).await;
 
     let attempt = |path: &str| {
         app.client
@@ -368,7 +368,7 @@ async fn metadata_must_be_an_object_within_the_size_limit() {
 async fn metadata_patch_through_a_link_changes_the_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/m.md", "x").await;
-    app.add_link("/alias.md", "/m.md", false).await;
+    app.db_insert_link("/alias.md", "/m.md", false).await;
     let body = set_metadata("/alias.md", serde_json::json!({"k": 1}), None);
     assert_eq!(patch_metadata(app.root(), &body).await.status(), 200);
     assert_eq!(stat(&app, "/m.md").await.metadata.unwrap()["k"], 1);
@@ -379,7 +379,7 @@ async fn metadata_patch_on_folders_answers_like_a_read_does() {
     let app = TestApp::spawn().await;
     app.root().put_text("/d/x.md", "x").await;
     app.root().put_text("/vault/s.md", "x").await;
-    add_anchor(&app, "/anchored").await;
+    app.db_insert_anchor("/anchored").await;
     app.make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
 
@@ -401,8 +401,8 @@ async fn a_hidden_link_does_not_patch_or_reveal_its_target() {
     app.root().put_text("/shared/f.md", "keep me").await;
     app.make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/private/alias", "/shared", true).await;
-    app.add_link("/private/file-alias.md", "/shared/f.md", false)
+    app.db_insert_link("/private/alias", "/shared", true).await;
+    app.db_insert_link("/private/file-alias.md", "/shared/f.md", false)
         .await;
 
     for path in ["/private/alias/f.md", "/private/file-alias.md"] {
@@ -429,8 +429,8 @@ async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/outside").await;
-    app.add_link("/a/out", "/outside", true).await;
+    app.db_insert_anchor("/outside").await;
+    app.db_insert_link("/a/out", "/outside", true).await;
 
     let attempt = |path: &str| {
         app.client

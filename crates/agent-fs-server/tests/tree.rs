@@ -2,7 +2,7 @@ mod common;
 
 use agent_fs_proto::api::{CreateLinkRequest, TreeResponse, TruncatedReason};
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
-use common::{ADMIN_SCOPES, Actor, TestApp, link, p, restrict};
+use common::{ADMIN_SCOPES, Actor, TestApp, p};
 use reqwest::Method;
 
 fn tree_query(path: &str, depth: u32, per_dir: usize, limit: usize) -> [(&'static str, String); 4] {
@@ -78,10 +78,10 @@ async fn descends_only_into_traversable_readable_links() {
     app.root().put_text("/projects/p-1/t.md", "x").await;
     app.root().put_text("/accounts/acme/info.md", "x").await;
     app.root().put_text("/projects/p-2/t.md", "x").await;
-    restrict(&app, "/projects/p-2", "bob").await;
-    link(&app, "/me/p-1", "/projects/p-1", true).await;
-    link(&app, "/me/acme", "/accounts/acme", false).await;
-    link(&app, "/me/p-2", "/projects/p-2", true).await;
+    app.restrict("/projects/p-2", "bob").await;
+    app.link("/me/p-1", "/projects/p-1", true).await;
+    app.link("/me/acme", "/accounts/acme", false).await;
+    app.link("/me/p-2", "/projects/p-2", true).await;
     let walked = tree(app.user("alice"), "/me", 3, 20, 500).await;
     assert_eq!(paths(&walked), vec!["/me/acme", "/me/p-1", "/me/p-1/t.md"]);
     assert_eq!(walked.entries[0].kind, NodeKind::Link);
@@ -96,8 +96,8 @@ async fn link_cycles_are_walked_once() {
     let app = TestApp::spawn().await;
     app.root().put_text("/a/f.md", "x").await;
     app.root().put_text("/b/g.md", "x").await;
-    link(&app, "/a/to-b", "/b", true).await;
-    link(&app, "/b/to-a", "/a", true).await;
+    app.link("/a/to-b", "/b", true).await;
+    app.link("/b/to-a", "/a", true).await;
     assert_eq!(
         paths(&tree(app.root(), "/a", 10, 20, 500).await),
         vec!["/a/f.md", "/a/to-b", "/a/to-b/g.md", "/a/to-b/to-a"]
@@ -126,8 +126,8 @@ async fn a_hidden_link_inside_the_walked_folder_is_neither_shown_nor_followed() 
     app.root().put_text("/shared/doc.md", "x").await;
     app.root().put_text("/kb/sec/own.md", "x").await;
     app.root().put_text("/kb/open.md", "x").await;
-    restrict(&app, "/kb/sec", "bob").await;
-    link(&app, "/kb/sec/alias", "/shared", true).await;
+    app.restrict("/kb/sec", "bob").await;
+    app.link("/kb/sec/alias", "/shared", true).await;
     assert_eq!(
         paths(&tree(app.user("alice"), "/kb", 3, 20, 500).await),
         vec!["/kb/open.md"]
@@ -150,9 +150,9 @@ async fn a_tree_root_answers_in_the_concealment_order() {
     app.root().put_text("/kb/mine.md", "x").await;
     app.root().put_text("/vault/secret.md", "x").await;
     app.root().put_text("/private/own.md", "x").await;
-    restrict(&app, "/vault", "bob").await;
-    restrict(&app, "/private", "bob").await;
-    link(&app, "/private/to-file", "/kb/mine.md", true).await;
+    app.restrict("/vault", "bob").await;
+    app.restrict("/private", "bob").await;
+    app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
     assert_eq!(tree_status(alice(), "/vault/secret.md").await, 404);
     assert_eq!(tree_status(alice(), "/kb/mine.md").await, 409);
@@ -174,8 +174,8 @@ async fn stat_list_and_tree_agree_on_a_link_to_an_unreadable_anchor() {
         .await;
     app.make_carrier("/pub", &[("user", "alice", true, true)])
         .await;
-    link(&app, "/pub/team", "/team", true).await;
-    link(&app, "/pub/vault", "/vault", true).await;
+    app.link("/pub/team", "/team", true).await;
+    app.link("/pub/vault", "/vault", true).await;
     let alice = || app.user("alice");
 
     let stat = |path: &'static str| {

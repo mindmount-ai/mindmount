@@ -3,7 +3,7 @@ mod common;
 use agent_fs_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
-use common::{Actor, JwtIssuer, TestApp, add_anchor, count};
+use common::{Actor, JwtIssuer, TestApp, count};
 use reqwest::Method;
 
 const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
@@ -192,10 +192,10 @@ async fn deleting_a_link_keeps_the_target() {
 async fn links_through_a_hidden_link_need_admin_and_land_on_the_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/team/x.md", "x").await;
-    add_anchor(&app, "/team").await;
+    app.db_insert_anchor("/team").await;
     app.make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/hidden/l", "/team", true).await;
+    app.db_insert_link("/hidden/l", "/team", true).await;
 
     let denied = app
         .user("alice")
@@ -256,9 +256,9 @@ async fn admin_tokens_keep_their_paths_restriction_on_links() {
             .unwrap();
         assert!(written.status().is_success(), "{file}");
     }
-    add_anchor(&app, "/secret").await;
-    app.add_link("/a/out", "/secret", true).await;
-    app.add_link("/secret/l", "/a/t.md", false).await;
+    app.db_insert_anchor("/secret").await;
+    app.db_insert_link("/a/out", "/secret", true).await;
+    app.db_insert_link("/secret/l", "/a/t.md", false).await;
 
     let refused = [
         ("/b-link", "/a/t.md", "link path outside"),
@@ -372,9 +372,9 @@ async fn stat_hides_links_whose_target_is_outside_the_token_paths() {
             .await
             .unwrap();
     }
-    add_anchor(&app, "/secret").await;
-    app.add_link("/a/out", "/secret", true).await;
-    app.add_link("/a/in", "/a/t.md", false).await;
+    app.db_insert_anchor("/secret").await;
+    app.db_insert_link("/a/out", "/secret", true).await;
+    app.db_insert_link("/a/in", "/a/t.md", false).await;
     let scoped = issuer.token(&app.tenant, "alice", ADMIN_SCOPE, Some(&["/a"]));
     let stat_status = |path: &'static str| {
         app.client

@@ -3,25 +3,39 @@
 use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use sqlx::PgPool;
 
-pub use agent_fs_testkit::{env, test_config};
+pub use agent_fs_testkit::{TestServer, env, p};
 
 pub async fn app_pool() -> PgPool {
     PgPool::connect(&env().app_db_url).await.expect("app pool")
 }
 
-use agent_fs_proto::api::{AclEntry, CreateLinkRequest, PrincipalType, SetAclRequest};
+/// A pool as the table owner, which bypasses row-level security.
+async fn owner_pool() -> PgPool {
+    PgPool::connect(&env().admin_db_url)
+        .await
+        .expect("owner pool")
+}
+
 use agent_fs_proto::path::FsPath;
-use agent_fs_server::app::{AppState, build_state, serve_on};
 use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use agent_fs_server::config::{AuthConfig, AuthMode, Config, IssuerConfig};
 use reqwest::Method;
+use std::ops::Deref;
 use uuid::Uuid;
 
+/// A `TestServer` plus a plain HTTP client; the server's fields and helpers are reachable
+/// through `Deref`.
 pub struct TestApp {
-    pub base_url: String,
+    pub server: TestServer,
     pub client: reqwest::Client,
-    pub tenant: String,
-    pub state: AppState,
+}
+
+impl Deref for TestApp {
+    type Target = TestServer;
+
+    fn deref(&self) -> &TestServer {
+        &self.server
+    }
 }
 
 impl TestApp {
@@ -30,17 +44,9 @@ impl TestApp {
     }
 
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
-        let mut config = test_config();
-        customize(&mut config);
-        let state = build_state(config).await.expect("state");
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(serve_on(listener, state.clone()));
         Self {
-            base_url,
+            server: TestServer::spawn_with(customize).await,
             client: reqwest::Client::new(),
-            tenant: format!("t-{}", Uuid::new_v4()),
-            state,
         }
     }
 
@@ -79,7 +85,7 @@ impl TestApp {
     /// tenant UUID.
     pub async fn owner_sql(&self, sql: &str) {
         let tenant = self.tenant_uuid().await;
-        let pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+        let pool = owner_pool().await;
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
             .execute(&pool)
@@ -90,7 +96,7 @@ impl TestApp {
 
     /// Owner SQL without parameters (`ANALYZE`, DDL).
     pub async fn owner_raw(&self, sql: &'static str) {
-        let pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+        let pool = owner_pool().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&pool)
             .await
@@ -99,10 +105,13 @@ impl TestApp {
     }
 
     /// Makes `path` an ACL carrier with `entries` and repoints inheriting descendants,
-    /// as Plan 2's `PUT /v1/acl` does. Creates a dir anchor if no node exists at `path`.
+    /// as `PUT /v1/acl` does. Creates a dir anchor if no node exists at `path`.
+    ///
+    /// This writes the rows directly because tests need carriers the API refuses: under a
+    /// file, over an existing file, with a read-only grant and no write.
     pub async fn make_carrier(&self, path: &str, entries: &[(&str, &str, bool, bool)]) {
         let tenant = self.tenant_uuid().await;
-        let pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
+        let pool = owner_pool().await;
         let fs_path = FsPath::parse(path).unwrap();
         let (lower, upper) = fs_path.descendant_bounds();
         let ancestors: Vec<String> = fs_path
@@ -192,24 +201,49 @@ impl TestApp {
 
 impl TestApp {
     /// A link at `path` to the node at `target`, inheriting the carrier of its nearest
-    /// existing ancestor.
-    pub async fn add_link(&self, path: &str, target: &str, traverse: bool) {
-        let ancestors: Vec<String> = FsPath::parse(path)
-            .unwrap()
+    /// existing ancestor. Written directly, so the target's anchor must already exist.
+    pub async fn db_insert_link(&self, path: &str, target: &str, traverse: bool) {
+        let tenant = self.tenant_uuid().await;
+        let ancestors: Vec<String> = p(path)
             .ancestors_and_self()
             .iter()
-            .map(|p| format!("'{}'", p.as_str()))
+            .map(|ancestor| ancestor.as_str().to_owned())
             .collect();
-        self.owner_sql(&format!(
+        let pool = owner_pool().await;
+        sqlx::query(
             "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-             SELECT $1, '{path}', 'link', t.id, {traverse},
-                    (SELECT acl_node_id FROM nodes WHERE tenant_id = $1 AND path = ANY(ARRAY[{ancestors}])
+             SELECT $1, $2, 'link', t.id, $3,
+                    (SELECT acl_node_id FROM nodes WHERE tenant_id = $1 AND path = ANY($4)
                      ORDER BY length(path) DESC LIMIT 1),
                     't', 't'
-             FROM nodes t WHERE t.tenant_id = $1 AND t.path = '{target}'",
-            ancestors = ancestors.join(", ")
-        ))
-        .await;
+             FROM nodes t WHERE t.tenant_id = $1 AND t.path = $5",
+        )
+        .bind(tenant)
+        .bind(path)
+        .bind(traverse)
+        .bind(&ancestors)
+        .bind(target)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    /// A dir anchor under the root that inherits the root's carrier, so that links can target
+    /// it.
+    pub async fn db_insert_anchor(&self, path: &str) {
+        let tenant = self.tenant_uuid().await;
+        let pool = owner_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
+             SELECT $1, $2, 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
+        )
+        .bind(tenant)
+        .bind(path)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
     }
 }
 
@@ -387,15 +421,6 @@ pub async fn assert_carrier_invariant(app: &TestApp) {
     }
 }
 
-/// A dir anchor under the root that inherits the root's carrier, so that links can target it.
-pub async fn add_anchor(app: &TestApp, path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '{path}', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'"
-    ))
-    .await;
-}
-
 pub const ADMIN_SCOPES: &str = "fs:read fs:write fs:admin";
 
 impl TestApp {
@@ -405,49 +430,6 @@ impl TestApp {
             .request(method, self.url(url_path))
             .bearer_auth(token)
     }
-}
-
-pub fn p(raw: &str) -> FsPath {
-    FsPath::parse(raw).unwrap()
-}
-
-/// Creates a link through `POST /v1/links` as root, which also materializes the target's
-/// anchor.
-pub async fn link(app: &TestApp, path: &str, target: &str, traverse: bool) {
-    let body = CreateLinkRequest {
-        path: p(path),
-        target: p(target),
-        traverse,
-    };
-    let response = app
-        .root()
-        .request(Method::POST, "/v1/links")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 201);
-}
-
-/// Makes `path` readable and writable by `user` only.
-pub async fn restrict(app: &TestApp, path: &str, user: &str) {
-    let body = SetAclRequest {
-        path: p(path),
-        entries: vec![AclEntry {
-            principal_type: PrincipalType::User,
-            principal_id: user.into(),
-            can_read: true,
-            can_write: true,
-        }],
-    };
-    let response = app
-        .root()
-        .request(Method::PUT, "/v1/acl")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
 }
 
 /// Inserts `count` neighbour tenants in the same hash partition as `$1`, each with a root

@@ -4,7 +4,7 @@ use agent_fs_proto::api::{
     AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest,
 };
 use agent_fs_proto::path::FsPath;
-use common::{Actor, JwtIssuer, TestApp, add_anchor, assert_carrier_invariant, count};
+use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
 use reqwest::Method;
 
 const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
@@ -327,8 +327,8 @@ async fn readable_ids_endpoint() {
 async fn acl_through_a_link_applies_to_the_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/team/x.md", "x").await;
-    add_anchor(&app, "/team").await;
-    app.add_link("/shortcut", "/team", true).await;
+    app.db_insert_anchor("/team").await;
+    app.db_insert_link("/shortcut", "/team", true).await;
 
     let response: AclResponse = set_acl(&app, "/shortcut", vec![user("bob", true)])
         .await
@@ -350,8 +350,8 @@ async fn hidden_links_do_not_change_the_answer() {
     app.root().put_text("/team/x.md", "x").await;
     app.make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
-    add_anchor(&app, "/team").await;
-    app.add_link("/hidden/l", "/team", true).await;
+    app.db_insert_anchor("/team").await;
+    app.db_insert_link("/hidden/l", "/team", true).await;
     let alice = app.user("alice");
 
     for method in [Method::GET, Method::DELETE] {
@@ -425,9 +425,9 @@ async fn admin_tokens_keep_their_paths_restriction() {
     let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
     put_with_token(&app, &unrestricted, "/a/in.md").await;
     put_with_token(&app, &unrestricted, "/secret/f.md").await;
-    add_anchor(&app, "/secret").await;
-    app.add_link("/a/out", "/secret", true).await;
-    app.add_link("/a/to-file", "/secret/f.md", true).await;
+    app.db_insert_anchor("/secret").await;
+    app.db_insert_link("/a/out", "/secret", true).await;
+    app.db_insert_link("/a/to-file", "/secret/f.md", true).await;
 
     let outside = [
         "/secret",

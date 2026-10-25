@@ -6,7 +6,7 @@ mod common;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use agent_fs_server::blobs::BlobKey;
-use common::{Actor, TestApp, count, etag_of, restrict};
+use common::{Actor, TestApp, count, etag_of};
 use reqwest::{Method, Response};
 
 fn append_url(path: &str) -> String {
@@ -168,7 +168,7 @@ async fn append_answers_like_a_read_for_what_is_not_a_writable_file() {
     );
 
     let etag = etag_of(&app.root().put_text("/private/s.md", "a").await);
-    restrict(&app, "/private", "bob").await;
+    app.restrict("/private", "bob").await;
     assert_eq!(
         append(&app.user("alice"), "/private/s.md", Some(&etag), "b")
             .await

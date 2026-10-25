@@ -2,7 +2,7 @@ mod common;
 
 use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::wire::TENANT_HEADER;
-use common::{Actor, TestApp, etag_of, restrict};
+use common::{Actor, TestApp, etag_of};
 use reqwest::Method;
 
 #[tokio::test]
@@ -298,7 +298,7 @@ async fn if_match_on_a_missing_or_hidden_file_answers_like_without_it() {
     assert_eq!(missing.status(), 404);
 
     app.root().put_text("/private/s.md", "x").await;
-    restrict(&app, "/private", "bob").await;
+    app.restrict("/private", "bob").await;
     let hidden = app
         .user("alice")
         .request(Method::GET, &Actor::file_url("/private/s.md"))

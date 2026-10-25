@@ -3,7 +3,7 @@ mod common;
 use agent_fs_proto::api::{AclEntry, PrincipalType, PutAnchorRequest, SetAclRequest};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use common::{JwtIssuer, TestApp, add_anchor, assert_carrier_invariant, count};
+use common::{JwtIssuer, TestApp, assert_carrier_invariant, count};
 use reqwest::Method;
 
 const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
@@ -159,8 +159,8 @@ async fn invalid_anchor_operations() {
 #[tokio::test]
 async fn an_anchor_with_links_cannot_be_deleted() {
     let app = TestApp::spawn().await;
-    add_anchor(&app, "/team").await;
-    app.add_link("/l", "/team", true).await;
+    app.db_insert_anchor("/team").await;
+    app.db_insert_link("/l", "/team", true).await;
     assert_eq!(delete_anchor(&app, "/team").await.status(), 400);
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/team'").await,
@@ -172,10 +172,10 @@ async fn an_anchor_with_links_cannot_be_deleted() {
 async fn anchor_changes_through_a_link_apply_to_the_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/team/x.md", "x").await;
-    add_anchor(&app, "/team").await;
+    app.db_insert_anchor("/team").await;
     app.make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
-    app.add_link("/hidden/l", "/team", true).await;
+    app.db_insert_link("/hidden/l", "/team", true).await;
 
     let denied = app
         .user("alice")
@@ -231,7 +231,7 @@ async fn anchor_status_with_token(
 async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
     let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
-    add_anchor(&app, "/secret").await;
+    app.db_insert_anchor("/secret").await;
     app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/secret'")
         .await;
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
@@ -244,7 +244,7 @@ async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
         .await
         .unwrap();
     assert!(written.status().is_success());
-    app.add_link("/a/out", "/secret", true).await;
+    app.db_insert_link("/a/out", "/secret", true).await;
 
     for path in ["/secret", "/secret/f.md/x", "/a/out", "/b"] {
         for method in [Method::PUT, Method::DELETE] {

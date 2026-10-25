@@ -43,7 +43,7 @@ fn sha(data: &[u8]) -> [u8; 32] {
 }
 
 fn real_store() -> Arc<dyn BlobStore> {
-    build_blob_store(&common::test_config().blobs, &Default::default()).unwrap()
+    build_blob_store(&agent_fs_testkit::test_config().blobs, &Default::default()).unwrap()
 }
 
 /// Counts how uploads end, and records the largest single write.

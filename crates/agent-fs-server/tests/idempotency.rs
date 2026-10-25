@@ -6,7 +6,7 @@ mod common;
 use agent_fs_proto::api::{MoveRequest, MoveResponse};
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
-use common::{Actor, TestApp, count, etag_of, p, restrict};
+use common::{Actor, TestApp, count, etag_of, p};
 use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
 
@@ -286,7 +286,7 @@ async fn a_key_reused_for_another_path_is_refused_without_a_replay() {
             .status(),
         200
     );
-    restrict(&app, "/private", "bob").await;
+    app.restrict("/private", "bob").await;
     let elsewhere = keyed(
         alice
             .request(Method::PUT, &Actor::file_url("/open.md"))
@@ -343,7 +343,7 @@ async fn a_replay_never_answers_for_a_put_the_caller_can_no_longer_see() {
             .status(),
         200
     );
-    restrict(&app, "/private", "bob").await;
+    app.restrict("/private", "bob").await;
     let retry = put_if_match(&alice, "/private/k.md", &base, "v2", key).await;
     assert_eq!(retry.status(), 404);
     assert!(retry.headers().get("etag").is_none());
@@ -362,7 +362,7 @@ async fn a_replay_never_answers_for_a_delete_the_caller_can_no_longer_see() {
             .status(),
         204
     );
-    restrict(&app, "/private", "bob").await;
+    app.restrict("/private", "bob").await;
     assert_eq!(
         delete_if_match(&alice, "/private/d.md", &etag, key)
             .await
@@ -383,7 +383,7 @@ async fn a_replay_never_answers_for_a_move_the_caller_can_no_longer_see() {
             .status(),
         200
     );
-    restrict(&app, "/private", "bob").await;
+    app.restrict("/private", "bob").await;
     assert_eq!(
         move_keyed(&alice, "/private/a.md", "/private/b.md", key)
             .await
