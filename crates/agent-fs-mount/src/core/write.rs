@@ -9,8 +9,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::attr::{
-    Attr, ERRORS_FILE_INO, Entry, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO,
-    SetAttr,
+    ERRORS_FILE_INO, Entry, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO, SetAttr,
 };
 use crate::buffer::{BufferMode, PendingUpload, WriteBuffer, WriteState};
 use crate::config::{IN_MEMORY_UPLOAD_MAX_BYTES, MAX_FILE_BYTES};
@@ -163,22 +162,8 @@ impl MountCore {
             .served_etag = served_etag;
         let state = self.install_write(state);
         let fh = self.insert_write_handle(ino, state, mode);
-        let attr = Attr::new(
-            ino,
-            Kind::File,
-            0,
-            std::time::SystemTime::now(),
-            true,
-            self.owner(),
-        );
-        Ok((
-            self.entry(attr),
-            Opened {
-                fh,
-                keep_cache: false,
-                direct_io: false,
-            },
-        ))
+        let attr = self.local_attr(ino, Kind::File, 0);
+        Ok((self.entry(attr), Opened::fresh(fh)))
     }
 
     /// Spec "Writing": every write handle on a file in this mount shares one buffer. The
@@ -193,11 +178,7 @@ impl MountCore {
             None => self.new_write_state(ino, mode).await?,
         };
         let fh = self.insert_write_handle(ino, state, mode);
-        Ok(Opened {
-            fh,
-            keep_cache: false,
-            direct_io: false,
-        })
+        Ok(Opened::fresh(fh))
     }
 
     /// Joins the file's live write state, if any. A handle that holds the state's lock can

@@ -587,11 +587,7 @@ mod tests {
 
     #[test]
     fn open_flags_carry_cache_decisions() {
-        let opened = Opened {
-            fh: 1,
-            keep_cache: true,
-            direct_io: false,
-        };
+        let opened = Opened::keeping_cache(1, true);
         assert_eq!(fopen_flags(&opened), FopenFlags::FOPEN_KEEP_CACHE);
     }
 

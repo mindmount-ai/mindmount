@@ -1,9 +1,7 @@
-use std::time::SystemTime;
-
 use agent_fs_proto::path::FsPath;
 use uuid::Uuid;
 
-use crate::attr::{Attr, Entry, Ino, Kind, ROOT_INO, STATUS_DIR_INO};
+use crate::attr::{Entry, Ino, Kind, ROOT_INO, STATUS_DIR_INO};
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::meta::Scope;
@@ -46,14 +44,7 @@ impl MountCore {
                 .lock()
                 .unwrap()
                 .add_local(&path, Kind::Dir, Origin::LocalFolder);
-        Ok(self.entry(Attr::new(
-            ino,
-            Kind::Dir,
-            0,
-            SystemTime::now(),
-            true,
-            self.owner(),
-        )))
+        Ok(self.entry(self.local_attr(ino, Kind::Dir, 0)))
     }
 
     /// Spec "Folders": a local empty folder is forgotten; a server folder with files is

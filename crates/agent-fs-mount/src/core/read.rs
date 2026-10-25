@@ -57,11 +57,7 @@ impl MountCore {
                     source: ReadSource::Buffer(state),
                 },
             );
-            return Ok(Opened {
-                fh,
-                keep_cache: false,
-                direct_io: false,
-            });
+            return Ok(Opened::fresh(fh));
         }
         let path = self.path_of(ino)?;
         let meta = self.meta_for_open(&path).await?;
@@ -292,11 +288,7 @@ impl MountCore {
                 source: ReadSource::Whole(Arc::new(file)),
             },
         );
-        Opened {
-            fh,
-            keep_cache,
-            direct_io: false,
-        }
+        Opened::keeping_cache(fh, keep_cache)
     }
 
     /// Records the version served to the program (the base of a later save) and decides
@@ -345,11 +337,7 @@ impl MountCore {
                 source: ReadSource::Ranged(Arc::new(file)),
             },
         );
-        Ok(Opened {
-            fh,
-            keep_cache,
-            direct_io: false,
-        })
+        Ok(Opened::keeping_cache(fh, keep_cache))
     }
 
     async fn read_ranged(

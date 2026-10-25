@@ -184,6 +184,21 @@ pub struct Opened {
     pub direct_io: bool,
 }
 
+impl Opened {
+    /// A handle whose content the kernel must read anew.
+    pub fn fresh(fh: u64) -> Self {
+        Self::keeping_cache(fh, false)
+    }
+
+    pub fn keeping_cache(fh: u64, keep_cache: bool) -> Self {
+        Self {
+            fh,
+            keep_cache,
+            direct_io: false,
+        }
+    }
+}
+
 /// The `readlink` text for a link at `link` pointing at `target`: relative to the link's
 /// folder when the target is inside the mount root, else the absolute server path (the
 /// symlink then dangles; spec "Links").

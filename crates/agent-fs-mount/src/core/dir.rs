@@ -1,4 +1,4 @@
-use std::time::{Instant, SystemTime};
+use std::time::Instant;
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
@@ -33,7 +33,7 @@ impl MountCore {
         };
         entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
 
-        let dot = Attr::new(ino, Kind::Dir, 0, SystemTime::now(), true, self.owner());
+        let dot = self.local_attr(ino, Kind::Dir, 0);
         let dotdot = Attr {
             ino: self.parent_ino(ino),
             ..dot

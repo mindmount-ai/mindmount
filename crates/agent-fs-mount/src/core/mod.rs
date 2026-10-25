@@ -322,6 +322,12 @@ impl MountCore {
         attr
     }
 
+    /// The attributes of an entry this mount answers for without a server record: writable,
+    /// changed now.
+    pub(crate) fn local_attr(&self, ino: Ino, kind: Kind, size: u64) -> Attr {
+        Attr::new(ino, kind, size, SystemTime::now(), true, self.owner())
+    }
+
     /// The attributes of a record (assigning the inode), without storing it.
     pub(crate) fn attr_of(&self, path: &FsPath, meta: &EntryMeta) -> Attr {
         let ino = self
@@ -350,8 +356,7 @@ impl MountCore {
             let inode = inodes.get(ino).ok_or(Errno::ENOENT)?;
             (inode.kind, inode.last_attr)
         };
-        let mut attr =
-            last.unwrap_or_else(|| Attr::new(ino, kind, 0, SystemTime::now(), true, self.owner()));
+        let mut attr = last.unwrap_or_else(|| self.local_attr(ino, kind, 0));
         attr.ino = ino;
         if let Some(size) = self.size_override(ino) {
             attr.size = size;
@@ -418,14 +423,7 @@ impl MountCore {
             (ino, inode.kind)
         };
         let size = self.size_override(ino).unwrap_or(0);
-        Some(self.entry(Attr::new(
-            ino,
-            kind,
-            size,
-            SystemTime::now(),
-            true,
-            self.owner(),
-        )))
+        Some(self.entry(self.local_attr(ino, kind, size)))
     }
 
     /// The size of a file this mount is writing, read without waiting for an upload or load

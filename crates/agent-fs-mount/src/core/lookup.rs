@@ -113,14 +113,7 @@ impl MountCore {
     }
 
     fn default_root_attr(&self) -> Attr {
-        Attr::new(
-            ROOT_INO,
-            Kind::Dir,
-            0,
-            SystemTime::now(),
-            true,
-            self.owner(),
-        )
+        self.local_attr(ROOT_INO, Kind::Dir, 0)
     }
 
     /// The root's last record, however old, without storing anything.
