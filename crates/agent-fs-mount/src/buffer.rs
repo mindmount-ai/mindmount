@@ -212,13 +212,12 @@ impl WriteFacts {
     }
 }
 
-/// One file's pending changes, shared by every write handle on it in this mount. Changes
-/// to the content go through its methods, which keep `facts` current; code that replaces
-/// `buffer` or `mode` directly calls `publish_size`.
+/// One file's pending changes, shared by every write handle on it in this mount. The buffer
+/// and its mode change only through its methods, which keep `facts` current.
 pub struct WriteState {
     pub ino: Ino,
-    pub buffer: WriteBuffer,
-    pub mode: BufferMode,
+    buffer: WriteBuffer,
+    mode: BufferMode,
     /// False for a plain create not uploaded yet (its upload uses `If-None-Match: *`).
     pub on_server: bool,
     /// The condition of the next save (spec "The base ETag").
@@ -253,12 +252,54 @@ impl WriteState {
         }
     }
 
+    pub fn buffer(&self) -> &WriteBuffer {
+        &self.buffer
+    }
+
+    pub fn mode(&self) -> BufferMode {
+        self.mode
+    }
+
     pub fn facts(&self) -> Arc<WriteFacts> {
         self.facts.clone()
     }
 
-    pub fn publish_size(&self) {
+    fn publish_size(&self) {
         self.facts.size.store(self.size(), Ordering::Release);
+    }
+
+    /// `O_APPEND` without reading: the (empty) buffer collects bytes after `base_size`.
+    pub fn start_append(&mut self, base_size: u64) {
+        debug_assert!(self.buffer.is_empty());
+        self.mode = BufferMode::Append { base_size };
+        self.publish_size();
+    }
+
+    /// An append buffer became `whole`: the old content followed by the appended bytes.
+    pub fn replace_with_whole(&mut self, whole: WriteBuffer) {
+        self.buffer = whole;
+        self.mode = BufferMode::Whole;
+        self.publish_size();
+    }
+
+    /// The first `sent_len` appended bytes were saved, making the file `base_size` long:
+    /// they leave the buffer, and any bytes appended since stay dirty.
+    pub fn rebase_append(&mut self, base_size: u64, sent_len: u64) -> io::Result<()> {
+        debug_assert!(matches!(self.mode, BufferMode::Append { .. }));
+        self.mode = BufferMode::Append { base_size };
+        let dropped = self.buffer.drop_front(sent_len);
+        if !self.buffer.is_empty() {
+            self.mark_dirty();
+        }
+        self.publish_size();
+        dropped
+    }
+
+    /// An upload saved the buffer as the server's version `etag`, the base of the next save.
+    pub fn mark_saved(&mut self, etag: Option<String>) {
+        self.mark_clean();
+        self.on_server = true;
+        self.base_etag = etag;
     }
 
     pub fn status(&self) -> SaveStatus {
@@ -341,9 +382,14 @@ impl WriteState {
         Ok(())
     }
 
-    /// Cuts or extends a whole-file buffer to `len`.
+    /// Cuts or extends a whole-file buffer to `len`. An append buffer can only be emptied:
+    /// nothing of the old content survives, so it becomes an empty whole-file buffer without
+    /// loading it.
     pub fn truncate(&mut self, len: u64) -> io::Result<()> {
-        debug_assert_eq!(self.mode, BufferMode::Whole);
+        if let BufferMode::Append { .. } = self.mode {
+            debug_assert_eq!(len, 0, "an append buffer loads the old content first");
+            self.mode = BufferMode::Whole;
+        }
         self.buffer.set_len(len)?;
         self.mark_dirty();
         self.publish_size();
@@ -507,6 +553,44 @@ mod tests {
         state.upload_not_applied();
         assert_eq!(state.status(), SaveStatus::Dirty);
         assert_eq!(state.pending(), None);
+    }
+
+    #[test]
+    fn rebasing_an_append_keeps_the_bytes_written_since_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.start_append(10);
+        state.write_at(10, b"sentmore").unwrap();
+        assert_eq!(state.facts().size(), 18);
+        state.mark_saved(Some("\"n:2\"".into()));
+        state.rebase_append(14, 4).unwrap();
+        assert_eq!(state.mode(), BufferMode::Append { base_size: 14 });
+        assert_eq!(&state.buffer().read_all().unwrap()[..], b"more");
+        assert_eq!(state.status(), SaveStatus::Dirty);
+        assert_eq!(state.facts().size(), 18);
+    }
+
+    #[test]
+    fn emptying_an_append_buffer_makes_it_an_empty_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.start_append(10);
+        state.write_at(10, b"tail").unwrap();
+        state.truncate(0).unwrap();
+        assert_eq!(state.mode(), BufferMode::Whole);
+        assert_eq!(state.facts().size(), 0);
+    }
+
+    #[test]
+    fn replacing_with_a_whole_buffer_publishes_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.start_append(3);
+        let mut whole = WriteBuffer::new(dir.path()).unwrap();
+        whole.write_at(0, b"oldnew").unwrap();
+        state.replace_with_whole(whole);
+        assert_eq!(state.mode(), BufferMode::Whole);
+        assert_eq!(state.facts().size(), 6);
     }
 
     #[test]

@@ -325,27 +325,28 @@ impl MountCore {
             Kind::File => {}
         }
         let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
-        let mut state = WriteState::new(ino, self.new_buffer(&path)?, base_etag);
+        let mut buffer = self.new_buffer(&path)?;
         if mode.truncate {
+            let mut state = WriteState::new(ino, buffer, base_etag);
             state.mark_dirty();
-        } else if mode.append && !mode.read {
-            state.mode = BufferMode::Append {
-                base_size: file_size(&meta),
-            };
-        } else {
-            // Pinned to the version this open saw (`meta`), never the whole file in memory.
-            let etag = meta.etag.clone().ok_or(Errno::EIO)?;
-            self.load_into(&path, &etag, file_size(&meta), &mut state.buffer)
-                .await?;
-            if mode.read {
-                // A readable handle shows the program this version: the mount (one actor)
-                // has read it, so it is the base of the next save.
-                state.base_etag = Some(etag.clone());
-                self.inner.files.set_served_etag(ino, Some(etag));
-            }
+            return Ok(self.install_write(inode, state));
         }
-        state.publish_size();
-        Ok(self.install_write(inode, state))
+        if mode.append && !mode.read {
+            let mut state = WriteState::new(ino, buffer, base_etag);
+            state.start_append(file_size(&meta));
+            return Ok(self.install_write(inode, state));
+        }
+        // Pinned to the version this open saw (`meta`), never the whole file in memory.
+        let etag = meta.etag.clone().ok_or(Errno::EIO)?;
+        self.load_into(&path, &etag, file_size(&meta), &mut buffer)
+            .await?;
+        if !mode.read {
+            return Ok(self.install_write(inode, WriteState::new(ino, buffer, base_etag)));
+        }
+        // A readable handle shows the program this version: the mount (one actor) has read
+        // it, so it is the base of the next save.
+        self.inner.files.set_served_etag(ino, Some(etag.clone()));
+        Ok(self.install_write(inode, WriteState::new(ino, buffer, Some(etag))))
     }
 
     /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when
@@ -400,11 +401,9 @@ impl MountCore {
             }
         })?;
         let mut state = lock_live(&shared).await?;
-        if let BufferMode::Append { base_size } = state.mode {
-            let appending = offset == base_size + state.buffer.len();
-            if !appending {
-                self.switch_to_whole(&mut state).await?;
-            }
+        let appending = offset == state.size();
+        if matches!(state.mode(), BufferMode::Append { .. }) && !appending {
+            self.switch_to_whole(&mut state).await?;
         }
         state
             .write_at(offset, &data)
@@ -465,15 +464,13 @@ impl MountCore {
         size: u64,
     ) -> Result<(), Errno> {
         state.ensure_live()?;
-        if matches!(state.mode, BufferMode::Append { .. }) {
+        if matches!(state.mode(), BufferMode::Append { .. }) {
             if state.pending().is_some() {
                 self.commit(inode, state).await?;
             }
-            if size == 0 {
-                // Nothing of the old content survives: no need to load it, only to know
-                // which version the next save replaces.
-                state.mode = BufferMode::Whole;
-            } else {
+            // Emptied, nothing of the old content survives: no need to load it, only to know
+            // which version the next save replaces (`truncate` handles that case).
+            if size > 0 {
                 self.switch_to_whole(state).await?;
             }
         }
@@ -495,10 +492,11 @@ impl MountCore {
             Kind::File => {}
         }
         let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
-        let mut state = WriteState::new(ino, self.new_buffer(&path)?, base_etag);
+        let mut buffer = self.new_buffer(&path)?;
         let etag = meta.etag.clone().ok_or(Errno::EIO)?;
-        self.load_into(&path, &etag, size.min(file_size(&meta)), &mut state.buffer)
+        self.load_into(&path, &etag, size.min(file_size(&meta)), &mut buffer)
             .await?;
+        let mut state = WriteState::new(ino, buffer, base_etag);
         state
             .truncate(size)
             .map_err(|error| self.buffer_failure(&path, &error))?;
@@ -520,7 +518,7 @@ impl MountCore {
     /// ETag, loaded in 1 MiB ranges) followed by the appended bytes. A changed file means the
     /// appended bytes were based on content that no longer exists: `ESTALE`.
     pub(crate) async fn switch_to_whole(&self, state: &mut WriteState) -> Result<(), Errno> {
-        let BufferMode::Append { base_size } = state.mode else {
+        let BufferMode::Append { base_size } = state.mode() else {
             return Ok(());
         };
         self.check_append_settled(state)?;
@@ -536,11 +534,9 @@ impl MountCore {
             return Err(errno);
         }
         whole
-            .append_from(&state.buffer)
+            .append_from(state.buffer())
             .map_err(|error| self.buffer_failure(&path, &error))?;
-        state.buffer = whole;
-        state.mode = BufferMode::Whole;
-        state.publish_size();
+        state.replace_with_whole(whole);
         Ok(())
     }
 
@@ -576,14 +572,14 @@ impl MountCore {
     /// One upload of the buffer (or, for a lost append, of exactly the bytes that append sent).
     async fn upload_once(&self, state: &mut WriteState, path: &FsPath) -> Result<(), Errno> {
         let retrying = state.pending();
-        let too_big_for_an_append = state.buffer.len() > IN_MEMORY_UPLOAD_MAX_BYTES;
+        let too_big_for_an_append = state.buffer().len() > IN_MEMORY_UPLOAD_MAX_BYTES;
         if retrying.is_none() && too_big_for_an_append {
             // An append body is sent from memory; more bytes than that go as a streamed
             // whole-file upload instead.
             self.switch_to_whole(state).await?;
         }
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
-        let attempt = match state.mode {
+        let attempt = match state.mode() {
             BufferMode::Append { base_size } => {
                 self.send_append(state, path, base_size, retrying, key)
                     .await?
@@ -628,9 +624,9 @@ impl MountCore {
         let Some(base) = state.base_etag.clone() else {
             return Err(self.log_failure(Op::Save, path, Errno::EIO, APPEND_WITHOUT_BASE));
         };
-        let sent_len = retrying.map_or(state.buffer.len(), |pending| pending.sent_len);
+        let sent_len = retrying.map_or(state.buffer().len(), |pending| pending.sent_len);
         let bytes = state
-            .buffer
+            .buffer()
             .read_prefix(sent_len)
             .map_err(|error| self.buffer_failure(path, &error))?;
         state.start_upload(PendingUpload { key, sent_len });
@@ -658,7 +654,7 @@ impl MountCore {
             (None, true) => WriteCondition::None,
         };
         let (body, sha) = state
-            .buffer
+            .buffer()
             .upload_body()
             .map_err(|error| self.buffer_failure(path, &error))?;
         let sent_len = state.size();
@@ -687,28 +683,19 @@ impl MountCore {
         sent_len: u64,
         buffer_is_this_version: bool,
     ) {
-        state.mark_clean();
-        state.on_server = true;
-        state.base_etag = meta.etag.clone();
+        state.mark_saved(meta.etag.clone());
         let version = meta
             .node_id
             .zip(meta.version)
             .map(|(node, version)| ContentKey::whole(node, version));
-        match state.mode {
+        match state.mode() {
             BufferMode::Append { .. } => {
-                state.mode = BufferMode::Append {
-                    base_size: file_size(&meta),
-                };
-                if let Err(error) = state.buffer.drop_front(sent_len) {
+                if let Err(error) = state.rebase_append(file_size(&meta), sent_len) {
                     // The saved bytes cannot leave the buffer, so a later append would send
                     // them twice: refuse further changes on these handles instead.
                     state.mark_lost();
                     self.buffer_failure(path, &error);
                 }
-                if !state.buffer.is_empty() {
-                    state.mark_dirty();
-                }
-                state.publish_size();
             }
             BufferMode::Whole if buffer_is_this_version => self.cache_saved(state, &meta),
             BufferMode::Whole => {}
@@ -728,7 +715,7 @@ impl MountCore {
     /// Keeps a just-saved small file in the content cache, so the next open needs no `GET`.
     /// A file above `whole_file_max_bytes` is read by ranges, never as a cached whole copy.
     fn cache_saved(&self, state: &WriteState, meta: &EntryMeta) {
-        let len = state.buffer.len();
+        let len = state.buffer().len();
         let fits =
             len <= self.inner.config.whole_file_max_bytes && len <= self.inner.content.capacity();
         let (Some((node, version)), Some(etag)) = (meta.node_id.zip(meta.version), &meta.etag)
@@ -742,7 +729,7 @@ impl MountCore {
         if self
             .inner
             .content
-            .insert_from(key, state.buffer.file(), len)
+            .insert_from(key, state.buffer().file(), len)
             .is_ok()
         {
             self.inner.files.set_cached(state.ino, key, etag.clone());
@@ -784,7 +771,7 @@ impl MountCore {
         let mut state = lock_live(&state).await?;
         self.switch_to_whole(&mut state).await?;
         state
-            .buffer
+            .buffer()
             .read_at(offset, size)
             .map_err(|error| self.buffer_failure_of(state.ino, &error))
     }
