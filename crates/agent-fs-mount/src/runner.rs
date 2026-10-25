@@ -5,14 +5,16 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use agent_fs_client::Client;
 use fuser::{MountOption, SessionACL};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::oneshot;
 
 use crate::adapter::{AgentFs, FuseNotifier};
 use crate::config::MountConfig;
-use crate::core::MountCore;
+use crate::core::{MountCore, ShutdownReport};
 
 const FSNAME: &str = "agent-fs";
 /// Requests are dispatched to tokio at once, so one kernel-reading thread is enough.
@@ -20,11 +22,13 @@ const FUSE_LOOP_THREADS: usize = 1;
 const UNMOUNT_HELPER: &str = "fusermount3";
 /// After saving buffers, how long a signalled mount waits for its FUSE loop to end
 /// (it ends once no process uses the detached mount any more).
-const FUSE_LOOP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const FUSE_LOOP_EXIT_WAIT: Duration = Duration::from_secs(5);
 /// A mount still in use when it exits saves (or logs as unsaved) the writes made since
 /// the first save pass, within this deadline, cut short so that the whole shutdown stays
 /// within the flush deadline plus `FUSE_LOOP_EXIT_WAIT`.
-const LATE_SAVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+const LATE_SAVE_DEADLINE: Duration = Duration::from_secs(2);
+const FIRST_SAVE_PASS: &str = "flushed dirty buffers";
+const LATE_SAVE_PASS: &str = "saved writes made after the first save pass";
 
 /// The calling process's user and group (the default owner shown for entries).
 pub fn process_owner() -> (u32, u32) {
@@ -56,7 +60,7 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     let filesystem = AgentFs::new(core.clone(), runtime.handle().clone());
     let session = fuser::Session::new(filesystem, mountpoint, &options)?;
     let _ = notifier_slot.set(session.notifier());
-    let (loop_ended, mut ended) = tokio::sync::oneshot::channel::<()>();
+    let (loop_ended, loop_end) = oneshot::channel::<()>();
     let fuse_loop = std::thread::Builder::new()
         .name("agent-fs-fuse".into())
         .spawn(move || {
@@ -66,77 +70,25 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
         })?;
     tracing::info!(mountpoint = %mountpoint.display(), "mounted");
 
-    let ending = runtime.block_on(async {
-        tokio::select! {
-            () = termination() => Ending::Signalled,
-            _ = &mut ended => Ending::Unmounted,
-        }
-    });
-    let signalled_at = std::time::Instant::now();
-    for step in shutdown_steps(ending) {
-        match step {
-            Step::Detach => {
-                if let Err(error) = detach(mountpoint) {
-                    tracing::error!(%error, mountpoint = %mountpoint.display(), "could not detach the mount");
-                }
-            }
-            Step::SaveBuffers => {
-                let report = runtime.block_on(core.shutdown(flush_deadline));
-                tracing::info!(
-                    saved = report.saved,
-                    failed = report.failed.len(),
-                    "flushed dirty buffers"
-                );
-            }
-            Step::AwaitLoop => {
-                // A finished oneshot must not be polled again.
-                let finished = ending == Ending::Unmounted
-                    || loop_ended_within(&runtime, &mut ended, FUSE_LOOP_EXIT_WAIT);
-                if !finished {
-                    // Process exit closes /dev/fuse; the next start clears a stale mount.
-                    tracing::warn!(
-                        wait = ?FUSE_LOOP_EXIT_WAIT,
-                        "the mount is still in use; exiting without waiting for it"
-                    );
-                    // Descriptors still open may have written since the save pass: save
-                    // those writes now, or log each one as not saved.
-                    let late_deadline = late_save_deadline(flush_deadline, signalled_at.elapsed());
-                    let report = runtime.block_on(core.shutdown(late_deadline));
-                    tracing::info!(
-                        saved = report.saved,
-                        failed = report.failed.len(),
-                        "saved writes made after the first save pass"
-                    );
-                    runtime.shutdown_background();
-                    return Ok(());
-                }
-                tracing::info!("the FUSE loop ended");
-            }
+    let mut mounted = MountedSession {
+        mountpoint,
+        loop_end,
+    };
+    let ending = runtime.block_on(mounted.ending());
+    let deadlines = Deadlines {
+        flush: flush_deadline,
+        signalled_at: Instant::now(),
+    };
+    match runtime.block_on(shut_down(&core, &mut mounted, ending, deadlines)) {
+        FuseLoop::Ended => fuse_loop
+            .join()
+            .map_err(|_| io::Error::other("the FUSE loop panicked"))?,
+        FuseLoop::StillInUse => {
+            // Process exit closes /dev/fuse; the next start clears a stale mount.
+            runtime.shutdown_background();
+            Ok(())
         }
     }
-    fuse_loop
-        .join()
-        .map_err(|_| io::Error::other("the FUSE loop panicked"))?
-}
-
-/// The late save pass gets what is left of the shutdown budget (flush deadline plus the
-/// loop wait), at most `LATE_SAVE_DEADLINE`. It always runs: with no time left it still
-/// logs every file it cannot save.
-fn late_save_deadline(
-    flush_deadline: std::time::Duration,
-    since_signal: std::time::Duration,
-) -> std::time::Duration {
-    LATE_SAVE_DEADLINE.min((flush_deadline + FUSE_LOOP_EXIT_WAIT).saturating_sub(since_signal))
-}
-
-/// Waits at most `wait` for the FUSE loop to report its end. The timer is created inside
-/// the runtime: a tokio timer built outside one panics ("no reactor running").
-fn loop_ended_within(
-    runtime: &tokio::runtime::Runtime,
-    ended: &mut tokio::sync::oneshot::Receiver<()>,
-    wait: std::time::Duration,
-) -> bool {
-    runtime.block_on(async { tokio::time::timeout(wait, ended).await.is_ok() })
 }
 
 /// What ended the mount's normal life.
@@ -148,22 +100,127 @@ enum Ending {
     Unmounted,
 }
 
+/// Whether the FUSE loop ended before the process exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Step {
-    /// Lazy unmount: new lookups stop, open descriptors keep working and their
-    /// close-time flush still saves.
-    Detach,
-    /// Upload every dirty buffer within the configured deadline.
-    SaveBuffers,
-    /// Wait a bounded time for the FUSE loop; a mount still in use does not block exit.
-    AwaitLoop,
+enum FuseLoop {
+    Ended,
+    /// A process still uses the detached mount; exit does not wait for it.
+    StillInUse,
 }
 
-fn shutdown_steps(ending: Ending) -> &'static [Step] {
-    match ending {
-        Ending::Signalled => &[Step::Detach, Step::SaveBuffers, Step::AwaitLoop],
-        Ending::Unmounted => &[Step::SaveBuffers, Step::AwaitLoop],
+#[derive(Debug, Clone, Copy)]
+struct Deadlines {
+    /// The configured deadline of the first save pass.
+    flush: Duration,
+    /// When the shutdown started (a signal or an external unmount).
+    signalled_at: Instant,
+}
+
+impl Deadlines {
+    /// The late save pass gets what is left of the shutdown budget (flush deadline plus
+    /// the loop wait), at most `LATE_SAVE_DEADLINE`. It always runs: with no time left it
+    /// still logs every file it cannot save.
+    fn late_budget(&self) -> Duration {
+        LATE_SAVE_DEADLINE
+            .min((self.flush + FUSE_LOOP_EXIT_WAIT).saturating_sub(self.signalled_at.elapsed()))
     }
+}
+
+/// The part of `MountCore` the shutdown uses.
+trait ShutdownCore {
+    async fn shutdown(&self, deadline: Duration) -> ShutdownReport;
+}
+
+impl ShutdownCore for MountCore {
+    async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
+        MountCore::shutdown(self, deadline).await
+    }
+}
+
+/// The mounted FUSE session as the shutdown sees it.
+trait Session {
+    /// Lazy unmount: new lookups stop, open descriptors keep working and their
+    /// close-time flush still saves. A failure is logged, not returned.
+    fn detach_lazily(&mut self);
+    /// Whether the FUSE loop ends within `wait`.
+    async fn loop_ends_within(&mut self, wait: Duration) -> bool;
+}
+
+struct MountedSession<'a> {
+    mountpoint: &'a Path,
+    loop_end: oneshot::Receiver<()>,
+}
+
+impl MountedSession<'_> {
+    async fn ending(&mut self) -> Ending {
+        tokio::select! {
+            () = termination() => Ending::Signalled,
+            _ = &mut self.loop_end => Ending::Unmounted,
+        }
+    }
+}
+
+impl Session for MountedSession<'_> {
+    fn detach_lazily(&mut self) {
+        if let Err(error) = detach(self.mountpoint) {
+            tracing::error!(%error, mountpoint = %self.mountpoint.display(), "could not detach the mount");
+        }
+    }
+
+    /// Runs inside the runtime: a tokio timer built outside one panics ("no reactor running").
+    async fn loop_ends_within(&mut self, wait: Duration) -> bool {
+        tokio::time::timeout(wait, &mut self.loop_end).await.is_ok()
+    }
+}
+
+/// Detaches a signalled mount, saves the open files, waits a bounded time for the FUSE
+/// loop, and, when the mount is still in use, saves the writes made since the first pass.
+async fn shut_down(
+    core: &impl ShutdownCore,
+    session: &mut impl Session,
+    ending: Ending,
+    deadlines: Deadlines,
+) -> FuseLoop {
+    if ending == Ending::Signalled {
+        session.detach_lazily();
+    }
+    save_open_files(core, deadlines.flush).await;
+    let fuse_loop = wait_for_fuse_loop(session, ending).await;
+    if fuse_loop == FuseLoop::StillInUse {
+        save_late_writes(core, deadlines.late_budget()).await;
+    }
+    fuse_loop
+}
+
+/// Uploads every dirty buffer within the configured deadline.
+async fn save_open_files(core: &impl ShutdownCore, flush: Duration) {
+    log_shutdown(&core.shutdown(flush).await, FIRST_SAVE_PASS);
+}
+
+/// A mount still in use does not block exit.
+async fn wait_for_fuse_loop(session: &mut impl Session, ending: Ending) -> FuseLoop {
+    // After an external unmount the loop has ended and its finished oneshot must not be
+    // polled again.
+    let ended = ending == Ending::Unmounted || session.loop_ends_within(FUSE_LOOP_EXIT_WAIT).await;
+    if ended {
+        tracing::info!("the FUSE loop ended");
+        return FuseLoop::Ended;
+    }
+    tracing::warn!(
+        wait = ?FUSE_LOOP_EXIT_WAIT,
+        "the mount is still in use; exiting without waiting for it"
+    );
+    FuseLoop::StillInUse
+}
+
+/// Descriptors still open may have written since the first save pass: save those writes
+/// now, or log each one as not saved.
+async fn save_late_writes(core: &impl ShutdownCore, budget: Duration) {
+    log_shutdown(&core.shutdown(budget).await, LATE_SAVE_PASS);
+}
+
+fn log_shutdown(report: &ShutdownReport, pass: &str) {
+    tracing::info!(saved = report.saved, failed = report.failed.len(), "{pass}");
 }
 
 fn session_config(read_only: bool) -> fuser::Config {
@@ -235,21 +292,147 @@ fn detach(mountpoint: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const FLUSH: Duration = Duration::from_secs(20);
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Event {
+        Detach,
+        Save(Duration),
+        Wait(Duration),
+    }
+
+    type Events = Rc<RefCell<Vec<Event>>>;
+
+    struct FakeCore(Events);
+
+    impl ShutdownCore for FakeCore {
+        async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
+            self.0.borrow_mut().push(Event::Save(deadline));
+            ShutdownReport::default()
+        }
+    }
+
+    struct FakeSession {
+        events: Events,
+        loop_ends: bool,
+    }
+
+    impl Session for FakeSession {
+        fn detach_lazily(&mut self) {
+            self.events.borrow_mut().push(Event::Detach);
+        }
+
+        async fn loop_ends_within(&mut self, wait: Duration) -> bool {
+            self.events.borrow_mut().push(Event::Wait(wait));
+            self.loop_ends
+        }
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn signalled_ago(elapsed: Duration) -> Deadlines {
+        Deadlines {
+            flush: FLUSH,
+            signalled_at: Instant::now().checked_sub(elapsed).unwrap(),
+        }
+    }
+
+    /// Runs `shut_down` against fakes and returns its outcome and the calls it made.
+    fn shut_down_with_fakes(
+        ending: Ending,
+        loop_ends: bool,
+        deadlines: Deadlines,
+    ) -> (FuseLoop, Vec<Event>) {
+        let events = Events::default();
+        let core = FakeCore(events.clone());
+        let mut session = FakeSession {
+            events: events.clone(),
+            loop_ends,
+        };
+        let outcome = test_runtime().block_on(shut_down(&core, &mut session, ending, deadlines));
+        let calls = events.borrow().clone();
+        (outcome, calls)
+    }
 
     #[test]
-    fn the_late_save_pass_fits_in_the_shutdown_budget() {
-        let flush = Duration::from_secs(20);
+    fn a_signal_detaches_then_saves_then_waits_for_the_loop() {
+        let (outcome, calls) =
+            shut_down_with_fakes(Ending::Signalled, true, signalled_ago(Duration::ZERO));
+        assert_eq!(outcome, FuseLoop::Ended);
         assert_eq!(
-            late_save_deadline(flush, Duration::from_secs(3)),
+            calls,
+            [
+                Event::Detach,
+                Event::Save(FLUSH),
+                Event::Wait(FUSE_LOOP_EXIT_WAIT)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_external_unmount_only_saves() {
+        let (outcome, calls) =
+            shut_down_with_fakes(Ending::Unmounted, false, signalled_ago(Duration::ZERO));
+        assert_eq!(outcome, FuseLoop::Ended);
+        assert_eq!(calls, [Event::Save(FLUSH)]);
+    }
+
+    #[test]
+    fn a_mount_still_in_use_saves_late_writes_after_the_wait() {
+        let (outcome, calls) =
+            shut_down_with_fakes(Ending::Signalled, false, signalled_ago(Duration::ZERO));
+        assert_eq!(outcome, FuseLoop::StillInUse);
+        assert_eq!(
+            calls,
+            [
+                Event::Detach,
+                Event::Save(FLUSH),
+                Event::Wait(FUSE_LOOP_EXIT_WAIT),
+                Event::Save(LATE_SAVE_DEADLINE)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_late_pass_gets_only_what_is_left_of_the_budget() {
+        let (_, calls) = shut_down_with_fakes(
+            Ending::Signalled,
+            false,
+            signalled_ago(Duration::from_secs(24)),
+        );
+        let Some(&Event::Save(late)) = calls.last() else {
+            panic!("no late save pass: {calls:?}");
+        };
+        assert!(late <= Duration::from_secs(1), "late budget {late:?}");
+        assert!(late > Duration::ZERO, "late budget {late:?}");
+    }
+
+    #[test]
+    fn the_late_budget_never_runs_past_the_flush_deadline_plus_the_loop_wait() {
+        for seconds in [0, 3, 22, 24, 25, 40] {
+            let elapsed = Duration::from_secs(seconds);
+            let budget = signalled_ago(elapsed).late_budget();
+            assert!(budget <= LATE_SAVE_DEADLINE, "{seconds}s: {budget:?}");
+            let ends_at = elapsed + budget;
+            assert!(
+                ends_at <= (FLUSH + FUSE_LOOP_EXIT_WAIT).max(elapsed),
+                "{seconds}s: {budget:?}"
+            );
+        }
+        assert_eq!(
+            signalled_ago(Duration::from_secs(3)).late_budget(),
             LATE_SAVE_DEADLINE
         );
         assert_eq!(
-            late_save_deadline(flush, Duration::from_secs(24)),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            late_save_deadline(flush, Duration::from_secs(40)),
+            signalled_ago(Duration::from_secs(40)).late_budget(),
             Duration::ZERO
         );
     }
@@ -276,48 +459,27 @@ mod tests {
     }
 
     #[test]
-    fn a_signal_detaches_before_saving_and_waits_last() {
-        assert_eq!(
-            shutdown_steps(Ending::Signalled),
-            [Step::Detach, Step::SaveBuffers, Step::AwaitLoop]
-        );
-    }
-
-    #[test]
-    fn an_external_unmount_only_saves() {
-        assert_eq!(
-            shutdown_steps(Ending::Unmounted),
-            [Step::SaveBuffers, Step::AwaitLoop]
-        );
-    }
-
-    fn test_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    }
-
-    #[test]
-    fn waiting_for_a_busy_loop_outside_a_runtime_times_out_without_panicking() {
-        let runtime = test_runtime();
-        let (_still_running, mut ended) = tokio::sync::oneshot::channel::<()>();
-        let wait = std::time::Duration::from_millis(50);
-        let started = std::time::Instant::now();
-        assert!(!loop_ended_within(&runtime, &mut ended, wait));
+    fn waiting_for_a_busy_loop_times_out() {
+        let (_still_running, loop_end) = oneshot::channel::<()>();
+        let mut session = MountedSession {
+            mountpoint: Path::new("/unused"),
+            loop_end,
+        };
+        let wait = Duration::from_millis(50);
+        let started = Instant::now();
+        assert!(!test_runtime().block_on(session.loop_ends_within(wait)));
         assert!(started.elapsed() >= wait);
     }
 
     #[test]
     fn waiting_for_a_finished_loop_returns_at_once() {
-        let runtime = test_runtime();
-        let (loop_ended, mut ended) = tokio::sync::oneshot::channel::<()>();
+        let (loop_ended, loop_end) = oneshot::channel::<()>();
         loop_ended.send(()).unwrap();
-        assert!(loop_ended_within(
-            &runtime,
-            &mut ended,
-            std::time::Duration::from_secs(5)
-        ));
+        let mut session = MountedSession {
+            mountpoint: Path::new("/unused"),
+            loop_end,
+        };
+        assert!(test_runtime().block_on(session.loop_ends_within(Duration::from_secs(5))));
     }
 
     #[test]
