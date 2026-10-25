@@ -81,7 +81,7 @@ pub(crate) struct Inner {
     pub subtrees_with_content: Mutex<Vec<(FsPath, u64)>>,
     /// Subtree pages requested without content (a test seam for repeat walks).
     pub pages_without_content: AtomicU64,
-    /// A background refresh of the root's record is in flight (see `getattr`).
+    /// A background refresh of the root's record is in flight (see `getattr_root`).
     pub refreshing_root: AtomicBool,
     /// Write handles released lately, oldest first (see `remember_released_write`).
     pub released_writes: Mutex<VecDeque<(u64, Ino)>>,

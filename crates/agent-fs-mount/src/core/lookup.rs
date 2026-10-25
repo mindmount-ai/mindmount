@@ -48,35 +48,42 @@ impl MountCore {
         if matches!(ino, STATUS_DIR_INO | ERRORS_FILE_INO | STATUS_FILE_INO) {
             return Ok(self.virtual_entry(ino));
         }
+        if ino == ROOT_INO {
+            return self.getattr_root().await;
+        }
         // Spec "Buffers belong to the inode": an unlinked or replaced file still answers for
         // its open handles, never by its old path.
         if self.is_orphaned(ino) {
             return Ok(self.entry(self.orphan_attr(ino)?));
         }
         let path = self.path_of(ino)?;
-        if ino == ROOT_INO && self.root_needs_asking_while_down(&path) {
-            // Every path walk refreshes the root once its attributes expire: while the
-            // server is known to be down, waiting for each refresh to time out would make
-            // the status files slow to reach. One refresh runs in the background instead.
-            self.refresh_root_in_background(&path);
-            return Ok(self.entry(self.last_known_root_attr(&path)));
-        }
         if let Some(entry) = self.local_entry(&path) {
             return Ok(self.entry(self.own_attr(ino, entry.attr)?));
         }
-        match self.fetch_meta(&path).await {
-            Ok(Some(meta)) => Ok(self.entry(self.own_attr(ino, self.attr_of(&path, &meta))?)),
-            // The mount root may not exist yet: it appears once a file is written below it.
-            Ok(None) if ino == ROOT_INO => Ok(self.entry(self.default_root_attr())),
-            Ok(None) => Err(Errno::ENOENT),
-            // The kernel refreshes the root's attributes on every path walk once they expire;
-            // failing here would make the whole mount, the status folder included,
-            // unreachable while the server is down. The root is always a folder.
-            Err(Errno::EIO | Errno::ETIMEDOUT) if ino == ROOT_INO => {
-                Ok(self.entry(self.last_known_root_attr(&path)))
-            }
-            Err(errno) => Err(errno),
+        let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
+        Ok(self.entry(self.own_attr(ino, self.attr_of(&path, &meta))?))
+    }
+
+    /// The root is always a folder, and the kernel refreshes its attributes on every path
+    /// walk once they expire: an unreachable server must not make the whole mount, the
+    /// status folder included, unreachable. The root is never local or orphaned, and keeps
+    /// its inode.
+    async fn getattr_root(&self) -> Result<Entry, Errno> {
+        let root = &self.inner.config.root;
+        if self.root_needs_asking_while_down(root) {
+            // Waiting for each refresh to time out would make the status files slow to
+            // reach. One refresh runs in the background instead.
+            self.refresh_root_in_background(root);
+            return Ok(self.entry(self.last_known_root_attr(root)));
         }
+        let attr = match self.fetch_meta(root).await {
+            Ok(Some(meta)) => self.attr_of(root, &meta),
+            // The mount root may not exist yet: it appears once a file is written below it.
+            Ok(None) => self.default_root_attr(),
+            Err(Errno::EIO | Errno::ETIMEDOUT) => self.last_known_root_attr(root),
+            Err(errno) => return Err(errno),
+        };
+        Ok(self.entry(attr))
     }
 
     /// `attr` describes whatever the path names now: if `ino` lost that path meanwhile (an
