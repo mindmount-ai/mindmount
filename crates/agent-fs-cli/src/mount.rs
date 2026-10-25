@@ -5,7 +5,7 @@ use agent_fs_mount::{MountConfig, MountSettings};
 use agent_fs_proto::path::FsPath;
 use anyhow::Context;
 
-use crate::commands::Connection;
+use crate::commands::{Connection, Run};
 
 const DEFAULT_CACHE_DIR: &str = "/var/cache/agent-fs";
 
@@ -37,8 +37,18 @@ pub struct MountArgs {
     pub config: Option<PathBuf>,
 }
 
-/// Runs on its own thread: the runner builds its own tokio runtime.
-pub fn run(connection: &Connection, args: MountArgs) -> anyhow::Result<()> {
+impl Run for MountArgs {
+    /// The runner builds and blocks on its own tokio runtime. `spawn_blocking` threads carry
+    /// this runtime's context, where that panics, so use a plain thread.
+    async fn run(self, connection: &Connection) -> anyhow::Result<()> {
+        let connection = connection.clone();
+        std::thread::spawn(move || run_blocking(&connection, self))
+            .join()
+            .map_err(|_| anyhow::anyhow!("the mount thread panicked"))?
+    }
+}
+
+fn run_blocking(connection: &Connection, args: MountArgs) -> anyhow::Result<()> {
     let config = mount_config(connection, &args)?;
     let client = Client::new(connection.server.clone(), auth(connection, &args));
     agent_fs_mount::runner::run(&args.mountpoint, config, client).context("mount")
