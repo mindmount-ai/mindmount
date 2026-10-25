@@ -93,19 +93,14 @@ impl MountConfig {
     /// entries take 100k requests in the spike.
     pub fn apply(&mut self, settings: MountSettings) -> Result<(), String> {
         if let Some(ms) = settings.attr_ttl_ms {
-            if ms == 0 {
-                return Err("attr_ttl_ms must be greater than 0".into());
-            }
-            self.attr_ttl = Duration::from_millis(ms);
+            self.attr_ttl = Duration::from_millis(greater_than_zero("attr_ttl_ms", ms)?);
         }
         if let Some(ms) = settings.negative_ttl_ms {
             self.negative_ttl = Duration::from_millis(ms);
         }
         if let Some(ms) = settings.metadata_freshness_ms {
-            if ms == 0 {
-                return Err("metadata_freshness_ms must be greater than 0".into());
-            }
-            self.metadata_freshness = Duration::from_millis(ms);
+            self.metadata_freshness =
+                Duration::from_millis(greater_than_zero("metadata_freshness_ms", ms)?);
         }
         if let Some(bytes) = settings.cache_capacity_bytes {
             self.cache_capacity_bytes = bytes;
@@ -114,10 +109,7 @@ impl MountConfig {
             self.whole_file_max_bytes = bytes;
         }
         if let Some(bytes) = settings.range_chunk_bytes {
-            if bytes == 0 {
-                return Err("range_chunk_bytes must be greater than 0".into());
-            }
-            self.range_chunk_bytes = bytes;
+            self.range_chunk_bytes = greater_than_zero("range_chunk_bytes", bytes)?;
         }
         if let Some(chunks) = settings.read_ahead_chunks {
             self.read_ahead_chunks = chunks;
@@ -133,6 +125,13 @@ impl MountConfig {
         }
         Ok(())
     }
+}
+
+fn greater_than_zero(setting: &str, value: u64) -> Result<u64, String> {
+    if value == 0 {
+        return Err(format!("{setting} must be greater than 0"));
+    }
+    Ok(value)
 }
 
 /// The optional `--config` TOML file. Every field is optional.
@@ -182,12 +181,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(c.attr_ttl, Duration::from_millis(500));
-        assert!(
+        assert_eq!(
             c.apply(MountSettings {
                 attr_ttl_ms: Some(0),
                 ..Default::default()
-            })
-            .is_err()
+            }),
+            Err("attr_ttl_ms must be greater than 0".into())
         );
     }
 
