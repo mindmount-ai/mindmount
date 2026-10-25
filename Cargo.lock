@@ -30,7 +30,6 @@ version = "0.1.0"
 dependencies = [
  "agent-fs-proto",
  "bytes",
- "futures",
  "reqwest",
  "serde",
  "serde_json",
