@@ -6,7 +6,7 @@ use agent_fs_client::{ClientError, WriteCondition, reqwest};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, parse_etag};
 use bytes::Bytes;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use uuid::Uuid;
 
 use crate::attr::{Entry, Ino, Kind, OpenMode, Opened, SetAttr};
@@ -41,6 +41,59 @@ fn outcome_unknown(error: &ClientError) -> bool {
         ClientError::Timeout | ClientError::Http(_) => true,
         _ => false,
     }
+}
+
+/// One upload request: what it sent and how the server answered.
+struct Attempt {
+    result: Result<Fresh<EntryMeta>, ClientError>,
+    /// An append's byte count, or the whole size that was uploaded.
+    sent_len: u64,
+    /// The SHA-256 of a whole-file upload's body.
+    sent_sha: Option<String>,
+}
+
+/// What an upload did to the file on the server.
+enum UploadOutcome {
+    /// The server holds the buffer as `meta`'s version.
+    Saved(Fresh<EntryMeta>),
+    /// A retried whole-file upload was answered with the *earlier* attempt's recorded
+    /// result: the buffer still needs saving, on top of it.
+    ReplayedOlder(Fresh<EntryMeta>),
+    /// The base version is gone (`ESTALE`): the save is lost.
+    Conflict,
+    /// The response never arrived: the key is kept for the next commit (rule 4).
+    OutcomeUnknown(ClientError),
+    /// The server did not apply it: kept dirty, the next flush or fsync tries again.
+    Failed(ClientError),
+}
+
+impl Attempt {
+    /// `retried`: the request reused the key of an upload whose outcome was unknown.
+    fn outcome(self, retried: bool) -> UploadOutcome {
+        match self.result {
+            Ok(meta) => {
+                let replayed_older = retried
+                    && self.sent_sha.is_some()
+                    && meta.content_sha256.as_deref() != self.sent_sha.as_deref();
+                if replayed_older {
+                    UploadOutcome::ReplayedOlder(meta)
+                } else {
+                    UploadOutcome::Saved(meta)
+                }
+            }
+            Err(error) if errno_for(&error, Op::Save) == Errno::ESTALE => UploadOutcome::Conflict,
+            Err(error) if outcome_unknown(&error) => UploadOutcome::OutcomeUnknown(error),
+            Err(error) => UploadOutcome::Failed(error),
+        }
+    }
+}
+
+/// The state's lock, once the state is known not to be lost: a rejected save's handles fail
+/// with `ESTALE` (spec "Lost saves").
+async fn lock_live(state: &AsyncMutex<WriteState>) -> Result<MutexGuard<'_, WriteState>, Errno> {
+    let state = state.lock().await;
+    state.ensure_live()?;
+    Ok(state)
 }
 
 fn file_size(meta: &EntryMeta) -> u64 {
@@ -166,7 +219,7 @@ impl MountCore {
             self.apply_own_change(&path, OwnChange::Created { meta });
             self.inner.inodes.lock().unwrap().ino_for(&path, Kind::File)
         } else {
-            state.dirty = true;
+            state.mark_dirty();
             state.on_server = false;
             self.inner
                 .inodes
@@ -268,7 +321,7 @@ impl MountCore {
         let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
         let mut state = WriteState::new(ino, self.new_buffer(&path)?, base_etag);
         if mode.truncate {
-            state.dirty = true;
+            state.mark_dirty();
         } else if mode.append && !mode.read {
             state.mode = BufferMode::Append {
                 base_size: file_size(&meta),
@@ -330,7 +383,7 @@ impl MountCore {
 
     pub async fn write(&self, fh: u64, offset: u64, data: Bytes) -> Result<u32, Errno> {
         check_file_size(offset.saturating_add(data.len() as u64))?;
-        let (ino, state) = self.write_handle_state(fh).inspect_err(|_| {
+        let (ino, shared) = self.write_handle_state(fh).inspect_err(|_| {
             if let Some(ino) = self.inner.released_writes.take(fh) {
                 let path = self
                     .path_of(ino)
@@ -340,10 +393,7 @@ impl MountCore {
                     .record("write", &path, Errno::EBADF, WRITE_AFTER_RELEASE);
             }
         })?;
-        let mut state = state.lock().await;
-        if state.is_lost() {
-            return Err(Errno::ESTALE);
-        }
+        let mut state = lock_live(&shared).await?;
         if let BufferMode::Append { base_size } = state.mode {
             let appending = offset == base_size + state.buffer.len();
             if !appending {
@@ -400,11 +450,9 @@ impl MountCore {
     /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount. The caller holds
     /// the InodeLock, so an append whose outcome is unknown is settled by committing it.
     async fn truncate_buffer(&self, state: &mut WriteState, size: u64) -> Result<(), Errno> {
-        if state.is_lost() {
-            return Err(Errno::ESTALE);
-        }
+        state.ensure_live()?;
         if matches!(state.mode, BufferMode::Append { .. }) {
-            if state.pending.is_some() {
+            if state.pending().is_some() {
                 self.commit(state).await?;
             }
             if size == 0 {
@@ -446,7 +494,7 @@ impl MountCore {
     /// the buffer is based on is uncertain. Only a commit (under the InodeLock) settles it;
     /// paths without that lock refuse.
     fn check_append_settled(&self, state: &WriteState) -> Result<(), Errno> {
-        if state.pending.is_none() {
+        if state.pending().is_none() {
             return Ok(());
         }
         let path = self.path_of(state.ino)?;
@@ -483,22 +531,19 @@ impl MountCore {
 
     /// Uploads a dirty buffer, conditional on the base ETag (spec "When uploads happen").
     /// The caller holds the file's InodeLock (Concurrency model rule 1). An upload whose
-    /// response was lost keeps its key in `state.pending`, and the next commit reuses it
-    /// (rule 4).
+    /// response was lost keeps its key (`SaveStatus::OutcomeUnknown`), and the next commit
+    /// reuses it (rule 4).
     pub(crate) async fn commit(&self, state: &mut WriteState) -> Result<(), Errno> {
-        if state.is_lost() {
-            return Err(Errno::ESTALE);
-        }
+        state.ensure_live()?;
         for _ in 0..MAX_UPLOADS_PER_COMMIT {
-            if !state.dirty {
+            if !state.is_dirty() {
                 return Ok(());
             }
             let path = match self.binding(state.ino) {
                 Binding::Live { path, .. } => path,
                 // Unlinked or replaced while open: never recreate it (spec "Writing").
                 Binding::Orphaned => {
-                    state.dirty = false;
-                    state.pending = None;
+                    state.mark_clean();
                     return Ok(());
                 }
                 Binding::Virtual(_) | Binding::Unknown => return Err(Errno::ENOENT),
@@ -510,7 +555,7 @@ impl MountCore {
 
     /// One upload of the buffer (or, for a lost append, of exactly the bytes that append sent).
     async fn upload_once(&self, state: &mut WriteState, path: &FsPath) -> Result<(), Errno> {
-        let retrying = state.pending;
+        let retrying = state.pending();
         let too_big_for_an_append = state.buffer.len() > IN_MEMORY_UPLOAD_MAX_BYTES;
         if retrying.is_none() && too_big_for_an_append {
             // An append body is sent from memory; more bytes than that go as a streamed
@@ -518,69 +563,96 @@ impl MountCore {
             self.switch_to_whole(state).await?;
         }
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
-        let local = |error: io::Error| self.buffer_failure(path, &error);
-        let (result, sent_len, sent_sha) = match state.mode {
+        let attempt = match state.mode {
             BufferMode::Append { base_size } => {
-                let Some(base) = state.base_etag.clone() else {
-                    return Err(self.log_failure(Op::Save, path, Errno::EIO, APPEND_WITHOUT_BASE));
-                };
-                // Appended bytes never change: a retry re-sends exactly what was sent before.
-                let sent_len = retrying.map_or(state.buffer.len(), |pending| pending.sent_len);
-                let bytes = state.buffer.read_prefix(sent_len).map_err(local)?;
-                state.pending = Some(PendingUpload { key, sent_len });
-                let result = self
-                    .inner
-                    .remote
-                    .append(path, bytes, base_size, &base, key)
-                    .await;
-                (result, sent_len, None)
+                self.send_append(state, path, base_size, retrying, key)
+                    .await?
             }
-            BufferMode::Whole => {
-                let condition = match (&state.base_etag, state.on_server) {
-                    (_, false) => WriteCondition::IfAbsent,
-                    (Some(base), true) => WriteCondition::IfMatch(base.clone()),
-                    (None, true) => WriteCondition::None,
-                };
-                let (body, sha) = state.buffer.upload_body().map_err(local)?;
-                let sent_len = state.size();
-                state.pending = Some(PendingUpload { key, sent_len });
-                let result = self
-                    .inner
-                    .remote
-                    .put(path, body, Some(sent_len), condition, key)
-                    .await;
-                (result, sent_len, Some(sha))
-            }
+            BufferMode::Whole => self.send_whole(state, path, key).await?,
         };
-        match result {
-            Ok(meta) => {
-                state.pending = None;
-                // A retried whole-file upload may have been answered with the *earlier*
-                // attempt's recorded result: then the buffer still needs saving, on top of it.
-                let replayed_older = retrying.is_some()
-                    && sent_sha.is_some()
-                    && meta.content_sha256.as_deref() != sent_sha.as_deref();
-                self.after_upload(state, path, meta, sent_len, !replayed_older);
-                if replayed_older {
-                    state.dirty = true;
-                }
+        let sent_len = attempt.sent_len;
+        match attempt.outcome(retrying.is_some()) {
+            UploadOutcome::Saved(meta) => {
+                self.after_upload(state, path, meta, sent_len, true);
                 Ok(())
             }
-            Err(error) => {
-                if !outcome_unknown(&error) {
-                    state.pending = None;
-                }
-                let errno = errno_for(&error, Op::Save);
-                if errno == Errno::ESTALE {
-                    state.mark_lost();
-                    let detail = self.conflict_detail(path, state.base_etag.as_deref()).await;
-                    return Err(self.log_failure(Op::Save, path, errno, &detail));
-                }
-                // Kept dirty: the next flush or fsync tries again (with the same key if the
-                // outcome is unknown).
+            UploadOutcome::ReplayedOlder(meta) => {
+                self.after_upload(state, path, meta, sent_len, false);
+                state.mark_dirty();
+                Ok(())
+            }
+            UploadOutcome::Conflict => {
+                state.mark_lost();
+                let detail = self.conflict_detail(path, state.base_etag.as_deref()).await;
+                Err(self.log_failure(Op::Save, path, Errno::ESTALE, &detail))
+            }
+            UploadOutcome::OutcomeUnknown(error) => {
+                Err(self.remote_failure(Op::Save, path, &error, RecordOnFailure::Keep))
+            }
+            UploadOutcome::Failed(error) => {
+                state.upload_not_applied();
                 Err(self.remote_failure(Op::Save, path, &error, RecordOnFailure::Keep))
             }
         }
+    }
+
+    /// Appended bytes never change: a retry re-sends exactly the bytes the lost append sent.
+    async fn send_append(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        base_size: u64,
+        retrying: Option<PendingUpload>,
+        key: Uuid,
+    ) -> Result<Attempt, Errno> {
+        let Some(base) = state.base_etag.clone() else {
+            return Err(self.log_failure(Op::Save, path, Errno::EIO, APPEND_WITHOUT_BASE));
+        };
+        let sent_len = retrying.map_or(state.buffer.len(), |pending| pending.sent_len);
+        let bytes = state
+            .buffer
+            .read_prefix(sent_len)
+            .map_err(|error| self.buffer_failure(path, &error))?;
+        state.start_upload(PendingUpload { key, sent_len });
+        let result = self
+            .inner
+            .remote
+            .append(path, bytes, base_size, &base, key)
+            .await;
+        Ok(Attempt {
+            result,
+            sent_len,
+            sent_sha: None,
+        })
+    }
+
+    async fn send_whole(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        key: Uuid,
+    ) -> Result<Attempt, Errno> {
+        let condition = match (&state.base_etag, state.on_server) {
+            (_, false) => WriteCondition::IfAbsent,
+            (Some(base), true) => WriteCondition::IfMatch(base.clone()),
+            (None, true) => WriteCondition::None,
+        };
+        let (body, sha) = state
+            .buffer
+            .upload_body()
+            .map_err(|error| self.buffer_failure(path, &error))?;
+        let sent_len = state.size();
+        state.start_upload(PendingUpload { key, sent_len });
+        let result = self
+            .inner
+            .remote
+            .put(path, body, Some(sent_len), condition, key)
+            .await;
+        Ok(Attempt {
+            result,
+            sent_len,
+            sent_sha: Some(sha),
+        })
     }
 
     /// `sent_len`: an append's byte count (those bytes leave the buffer; any written since
@@ -595,7 +667,7 @@ impl MountCore {
         sent_len: u64,
         buffer_is_this_version: bool,
     ) {
-        state.dirty = false;
+        state.mark_clean();
         state.on_server = true;
         state.base_etag = meta.etag.clone();
         let version = meta
@@ -613,7 +685,9 @@ impl MountCore {
                     state.mark_lost();
                     self.buffer_failure(path, &error);
                 }
-                state.dirty = !state.is_lost() && !state.buffer.is_empty();
+                if !state.buffer.is_empty() {
+                    state.mark_dirty();
+                }
                 state.publish_size();
             }
             BufferMode::Whole if buffer_is_this_version => self.cache_saved(state, &meta),
@@ -687,10 +761,7 @@ impl MountCore {
         if !readable {
             return Err(Errno::EBADF);
         }
-        let mut state = state.lock().await;
-        if state.is_lost() {
-            return Err(Errno::ESTALE);
-        }
+        let mut state = lock_live(&state).await?;
         self.switch_to_whole(&mut state).await?;
         state
             .buffer
@@ -709,7 +780,7 @@ impl MountCore {
         }
         let binding = self.binding(ino);
         if let Binding::Live { path, .. } = &binding
-            && guard.dirty
+            && guard.is_dirty()
         {
             // Its errors could not reach the program any more: always worth a line.
             self.inner

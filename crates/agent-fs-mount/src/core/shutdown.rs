@@ -64,7 +64,7 @@ impl MountCore {
             return Ok(Saved::NothingToSave);
         }
         let mut state = write.state.lock().await;
-        let was_dirty = state.dirty;
+        let was_dirty = state.is_dirty();
         self.commit(&mut state).await?;
         Ok(if was_dirty {
             Saved::Uploaded

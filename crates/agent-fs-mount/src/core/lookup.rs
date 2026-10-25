@@ -225,7 +225,12 @@ impl MountCore {
             .files
             .live_writes()
             .iter()
-            .filter(|(_, write)| write.state.try_lock().map_or(true, |state| state.dirty))
+            .filter(|(_, write)| {
+                write
+                    .state
+                    .try_lock()
+                    .map_or(true, |state| state.is_dirty())
+            })
             .count()
     }
 }

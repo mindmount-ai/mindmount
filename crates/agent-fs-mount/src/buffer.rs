@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::attr::Ino;
 use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
+use crate::errno::Errno;
 
 /// Copies between files move at most this much at a time (Concurrency model rule 6).
 const COPY_CHUNK_BYTES: usize = 1 << 20;
@@ -168,6 +169,22 @@ pub enum BufferMode {
     Append { base_size: u64 },
 }
 
+/// Whether a file's changes are saved: the write lifecycle of a `WriteState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveStatus {
+    /// Nothing to upload: the last upload saved the buffer, or the file was unlinked or
+    /// replaced while open (it is never recreated).
+    Clean,
+    /// Changed since the last upload (a write, a plain create, `O_TRUNC`, a truncate).
+    Dirty,
+    /// Changed, and an upload whose response never arrived: the server may or may not have
+    /// applied it, so the next commit reuses its key (Concurrency model rule 4).
+    OutcomeUnknown(PendingUpload),
+    /// A save was rejected (`ESTALE`): the buffer is discarded and every later read, write
+    /// or save on these handles fails until they are closed (spec "Lost saves").
+    Lost,
+}
+
 /// What `getattr`, `lookup` and `open` need to know about a write state without waiting for
 /// its lock, which uploads and loads hold for as long as the network takes.
 #[derive(Debug, Default)]
@@ -193,18 +210,12 @@ pub struct WriteState {
     pub ino: Ino,
     pub buffer: WriteBuffer,
     pub mode: BufferMode,
-    /// Changed since the last upload (a write, a plain create, `O_TRUNC`, a truncate).
-    pub dirty: bool,
     /// False for a plain create not uploaded yet (its upload uses `If-None-Match: *`).
     pub on_server: bool,
     /// The condition of the next save (spec "The base ETag").
     pub base_etag: Option<String>,
     pub handles: u32,
-    /// A save was rejected (`ESTALE`): the buffer is discarded and every later read, write
-    /// or save on these handles fails until they are closed.
-    lost: bool,
-    /// An upload whose response never arrived; the next commit reuses its key.
-    pub pending: Option<PendingUpload>,
+    status: SaveStatus,
     facts: Arc<WriteFacts>,
 }
 
@@ -216,12 +227,10 @@ impl WriteState {
             ino,
             buffer,
             mode: BufferMode::Whole,
-            dirty: false,
             on_server: true,
             base_etag,
             handles: 1,
-            lost: false,
-            pending: None,
+            status: SaveStatus::Clean,
             facts: Arc::default(),
         };
         state.publish_size();
@@ -243,14 +252,70 @@ impl WriteState {
         self.facts.size.store(self.size(), Ordering::Release);
     }
 
+    pub fn status(&self) -> SaveStatus {
+        self.status
+    }
+
+    /// Has changes no upload is known to have saved.
+    pub fn is_dirty(&self) -> bool {
+        matches!(
+            self.status,
+            SaveStatus::Dirty | SaveStatus::OutcomeUnknown(_)
+        )
+    }
+
     pub fn is_lost(&self) -> bool {
-        self.lost
+        self.status == SaveStatus::Lost
+    }
+
+    /// The upload whose response never arrived, if any.
+    pub fn pending(&self) -> Option<PendingUpload> {
+        match self.status {
+            SaveStatus::OutcomeUnknown(pending) => Some(pending),
+            _ => None,
+        }
+    }
+
+    /// `ESTALE` once a save was rejected (spec "Lost saves").
+    pub fn ensure_live(&self) -> Result<(), Errno> {
+        if self.is_lost() {
+            Err(Errno::ESTALE)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The buffer changed. An upload whose outcome is unknown stays pending: its key must
+    /// still be reused.
+    pub fn mark_dirty(&mut self) {
+        if self.status == SaveStatus::Clean {
+            self.status = SaveStatus::Dirty;
+        }
+    }
+
+    /// Nothing is left to upload.
+    pub fn mark_clean(&mut self) {
+        self.status = SaveStatus::Clean;
+    }
+
+    /// An upload of the dirty buffer is being sent with `pending`'s key: until its answer
+    /// arrives, its outcome is unknown.
+    pub fn start_upload(&mut self, pending: PendingUpload) {
+        debug_assert!(self.is_dirty());
+        self.status = SaveStatus::OutcomeUnknown(pending);
+    }
+
+    /// The upload failed in a way that proves the server did not apply it: still dirty, and
+    /// the next commit uses a new key.
+    pub fn upload_not_applied(&mut self) {
+        if let SaveStatus::OutcomeUnknown(_) = self.status {
+            self.status = SaveStatus::Dirty;
+        }
     }
 
     /// A save was rejected: the buffer is discarded (spec "Lost saves").
     pub fn mark_lost(&mut self) {
-        self.lost = true;
-        self.dirty = false;
+        self.status = SaveStatus::Lost;
         self.facts.lost.store(true, Ordering::Release);
     }
 
@@ -262,7 +327,7 @@ impl WriteState {
             BufferMode::Append { base_size } => offset - base_size,
         };
         self.buffer.write_at(at, data)?;
-        self.dirty = true;
+        self.mark_dirty();
         self.publish_size();
         Ok(())
     }
@@ -271,7 +336,7 @@ impl WriteState {
     pub fn truncate(&mut self, len: u64) -> io::Result<()> {
         debug_assert_eq!(self.mode, BufferMode::Whole);
         self.buffer.set_len(len)?;
-        self.dirty = true;
+        self.mark_dirty();
         self.publish_size();
         Ok(())
     }
@@ -328,5 +393,63 @@ mod tests {
             sha,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    fn state(dir: &tempfile::TempDir) -> WriteState {
+        WriteState::new(16, WriteBuffer::new(dir.path()).unwrap(), None)
+    }
+
+    fn pending() -> PendingUpload {
+        PendingUpload {
+            key: Uuid::new_v4(),
+            sent_len: 3,
+        }
+    }
+
+    #[test]
+    fn a_write_makes_a_clean_state_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        assert_eq!(state.status(), SaveStatus::Clean);
+        state.write_at(0, b"abc").unwrap();
+        assert_eq!(state.status(), SaveStatus::Dirty);
+        assert!(state.is_dirty());
+    }
+
+    #[test]
+    fn a_write_during_an_unknown_outcome_keeps_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.mark_dirty();
+        let upload = pending();
+        state.start_upload(upload);
+        state.write_at(0, b"more").unwrap();
+        assert_eq!(state.status(), SaveStatus::OutcomeUnknown(upload));
+        assert_eq!(state.pending(), Some(upload));
+        assert!(state.is_dirty());
+    }
+
+    #[test]
+    fn an_upload_the_server_did_not_apply_stays_dirty_without_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.mark_dirty();
+        state.start_upload(pending());
+        state.upload_not_applied();
+        assert_eq!(state.status(), SaveStatus::Dirty);
+        assert_eq!(state.pending(), None);
+    }
+
+    #[test]
+    fn a_lost_state_stays_lost_and_refuses_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.mark_dirty();
+        state.mark_lost();
+        state.mark_dirty();
+        assert_eq!(state.status(), SaveStatus::Lost);
+        assert!(!state.is_dirty());
+        assert!(state.facts().is_lost());
+        assert_eq!(state.ensure_live(), Err(Errno::ESTALE));
     }
 }

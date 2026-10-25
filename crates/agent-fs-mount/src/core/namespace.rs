@@ -225,7 +225,7 @@ impl MountCore {
             return Ok(());
         };
         let mut state = state.lock().await;
-        if state.pending.is_none() {
+        if state.pending().is_none() {
             return Ok(());
         }
         self.commit(&mut state).await
