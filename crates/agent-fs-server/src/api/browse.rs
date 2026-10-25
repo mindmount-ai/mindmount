@@ -1,4 +1,4 @@
-use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
+use agent_fs_proto::types::{EntryMeta, ListResponse};
 use agent_fs_proto::wire::{ListQuery, StatQuery};
 use axum::Json;
 use axum::extract::{Query, State};
@@ -6,12 +6,10 @@ use axum::extract::{Query, State};
 use super::extract::{ReadScope, Tenant};
 use super::headers::parse_query_path;
 use crate::app::AppState;
-use crate::error::{AppError, AppResult};
-use crate::store::access::{Access, Need, Target, check_requested_path};
-use crate::store::listing::{ChildNode, list_children, visible_children};
-use crate::store::resolver::{FollowFinal, resolve};
-
-const DEFAULT_LIST_LIMIT: usize = 100;
+use crate::error::AppResult;
+use crate::store::access::check_requested_path;
+use crate::store::listing::list_page;
+use crate::store::node::stat as stat_node;
 
 /// Reports the node at `path`. A link in the final segment is reported itself (lstat), and
 /// only when the caller can see its target; links before it are followed.
@@ -28,32 +26,7 @@ pub async fn stat(
 ) -> AppResult<Json<EntryMeta>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
-    let max_hops = state.config.limits.max_link_hops;
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let resolved = resolve(&mut tx, tenant, &path, FollowFinal::No, max_hops).await?;
-    let mut access = Access::new(tenant, &caller);
-    let entry = match access
-        .classify_target(&mut tx, &resolved, Need::Read)
-        .await?
-    {
-        Target::Entry(link, _) if link.kind == NodeKind::Link => {
-            let target_perm = access
-                .link_target_perm(&mut tx, link)
-                .await?
-                .ok_or_else(|| AppError::not_found(&path))?;
-            link.to_entry(&path, target_perm.write)
-        }
-        Target::Entry(file, perm) => file.to_entry(&path, perm.write),
-        // An anchor the caller cannot read shows exactly as `list` shows it: an implicit
-        // folder.
-        Target::Folder(perm) => match &resolved.node {
-            Some(anchor) if perm.read => anchor.to_entry(&path, perm.write),
-            _ => EntryMeta::implicit_dir(path, perm.write),
-        },
-        Target::Hidden => return Err(AppError::not_found(&path)),
-    };
-    tx.commit().await?;
-    Ok(Json(entry))
+    Ok(Json(stat_node(&state, tenant, &caller, &path).await?))
 }
 
 #[utoipa::path(
@@ -69,76 +42,8 @@ pub async fn list(
 ) -> AppResult<Json<ListResponse>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
-    if let Some(cursor) = &query.cursor {
-        path.join(cursor)
-            .map_err(|_| AppError::invalid_request("cursor must be a single name"))?;
-    }
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_LIST_LIMIT)
-        .min(state.config.limits.list_max)
-        .max(1);
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let resolved = resolve(
-        &mut tx,
-        tenant,
-        &path,
-        FollowFinal::Yes,
-        state.config.limits.max_link_hops,
-    )
-    .await?;
-    let mut access = Access::new(tenant, &caller);
-    let folder_writable = access
-        .folder_visibility(&mut tx, &resolved)
-        .await?
-        .ok_or_else(|| AppError::not_found(&path))?
-        .write;
-    let readable = access.readable(&mut tx).await?;
-    if let Some(file) = resolved
-        .node
-        .as_ref()
-        .filter(|node| node.kind == NodeKind::File)
-    {
-        let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
-        return Err(AppError::not_a_directory(&path).obstructed_by(obstruction));
-    }
-
-    let mut children = list_children(
-        &mut tx,
-        tenant,
-        &resolved.physical,
-        readable.as_deref(),
-        query.cursor.as_deref(),
-        limit,
-    )
-    .await?;
-    let has_more = children.len() > limit;
-    children.truncate(limit);
-
-    let visible = visible_children(&mut tx, &mut access, &resolved.physical, &children).await?;
-    let mut entries = Vec::with_capacity(visible.len());
-    for child in &visible {
-        let shown = path.join(&child.name).map_err(AppError::invalid_path)?;
-        let (row, effective_carrier) = match &child.node {
-            ChildNode::Implicit { unreadable_anchor } => {
-                entries.push(EntryMeta::implicit_dir(
-                    shown,
-                    folder_writable && !unreadable_anchor,
-                ));
-                continue;
-            }
-            ChildNode::Node(row) => (row, row.acl_node_id),
-            ChildNode::Link { row, target } => (row, target.carrier),
-        };
-        let can_write = access.perm(&mut tx, effective_carrier).await?.write;
-        entries.push(row.to_entry(&shown, can_write));
-    }
-    tx.commit().await?;
-    let next_cursor = has_more
-        .then(|| children.last().map(|child| child.name.clone()))
-        .flatten();
-    Ok(Json(ListResponse {
-        entries,
-        next_cursor,
-    }))
+    let cursor = query.cursor.as_deref();
+    Ok(Json(
+        list_page(&state, tenant, &caller, &path, cursor, query.limit).await?,
+    ))
 }

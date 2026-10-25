@@ -1,13 +1,18 @@
 use std::collections::{BTreeSet, HashMap};
 
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::NodeKind;
+use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::Access;
 use super::node::{LinkTarget, NODE_COLUMNS, NODE_FROM, NodeRow, has_descendants};
-use crate::error::AppResult;
+use super::resolver::{FollowFinal, resolve};
+use crate::app::AppState;
+use crate::auth::Caller;
+use crate::error::{AppError, AppResult};
+
+const DEFAULT_LIST_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ListedChild {
@@ -270,4 +275,87 @@ pub async fn has_readable_descendant(
         .bind(readable)
         .fetch_one(&mut *conn)
         .await?)
+}
+
+/// One page of the folder at `path`: the children after `cursor`, at most `limit` of them
+/// (capped by `list_max`), with the cursor of the next page when there is one.
+pub async fn list_page(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    path: &FsPath,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> AppResult<ListResponse> {
+    if let Some(cursor) = cursor {
+        path.join(cursor)
+            .map_err(|_| AppError::invalid_request("cursor must be a single name"))?;
+    }
+    let limit = limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .min(state.config.limits.list_max)
+        .max(1);
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let resolved = resolve(
+        &mut tx,
+        tenant,
+        path,
+        FollowFinal::Yes,
+        state.config.limits.max_link_hops,
+    )
+    .await?;
+    let mut access = Access::new(tenant, caller);
+    let folder_writable = access
+        .folder_visibility(&mut tx, &resolved)
+        .await?
+        .ok_or_else(|| AppError::not_found(path))?
+        .write;
+    let readable = access.readable(&mut tx).await?;
+    if let Some(file) = resolved
+        .node
+        .as_ref()
+        .filter(|node| node.kind == NodeKind::File)
+    {
+        let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
+        return Err(AppError::not_a_directory(path).obstructed_by(obstruction));
+    }
+
+    let mut children = list_children(
+        &mut tx,
+        tenant,
+        &resolved.physical,
+        readable.as_deref(),
+        cursor,
+        limit,
+    )
+    .await?;
+    let has_more = children.len() > limit;
+    children.truncate(limit);
+
+    let visible = visible_children(&mut tx, &mut access, &resolved.physical, &children).await?;
+    let mut entries = Vec::with_capacity(visible.len());
+    for child in &visible {
+        let shown = path.join(&child.name).map_err(AppError::invalid_path)?;
+        let (row, effective_carrier) = match &child.node {
+            ChildNode::Implicit { unreadable_anchor } => {
+                entries.push(EntryMeta::implicit_dir(
+                    shown,
+                    folder_writable && !unreadable_anchor,
+                ));
+                continue;
+            }
+            ChildNode::Node(row) => (row, row.acl_node_id),
+            ChildNode::Link { row, target } => (row, target.carrier),
+        };
+        let can_write = access.perm(&mut tx, effective_carrier).await?.write;
+        entries.push(row.to_entry(&shown, can_write));
+    }
+    tx.commit().await?;
+    let next_cursor = has_more
+        .then(|| children.last().map(|child| child.name.clone()))
+        .flatten();
+    Ok(ListResponse {
+        entries,
+        next_cursor,
+    })
 }

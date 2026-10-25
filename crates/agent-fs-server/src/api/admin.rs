@@ -12,14 +12,13 @@ use super::extract::{AdminMutation, AdminScope, Mutation, ReadScope, Tenant};
 use super::headers::{PathQuery, parse_query_path};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
-use crate::store::access::{check_requested_path, readable_carrier_ids};
-use crate::store::acl::{get_acl, readable_carriers_within_paths, remove_acl, set_acl};
+use crate::store::access::check_requested_path;
+use crate::store::acl::{get_acl, remove_acl, set_acl};
 use crate::store::anchors::{delete_anchor, put_anchor};
 use crate::store::links::{create_link, delete_link};
 use crate::store::node::SnapshotPolicy;
-use crate::tenancy::load_stored_settings;
-
-const MIN_KEEP_LAST: u32 = 1;
+use crate::store::settings as tenant_settings;
+use crate::tenancy;
 
 #[utoipa::path(
     get, path = "/v1/tenant/settings",
@@ -30,7 +29,7 @@ pub async fn get_settings(
     State(state): State<AppState>,
     AdminScope(Tenant { id: tenant, .. }): AdminScope,
 ) -> AppResult<Json<TenantSettings>> {
-    Ok(Json(load_stored_settings(&state.db, tenant).await?))
+    Ok(Json(tenant_settings::get(&state.db, tenant).await?))
 }
 
 #[utoipa::path(
@@ -47,32 +46,7 @@ pub async fn put_settings(
     let Json(settings) = body.map_err(|rejection| {
         AppError::invalid_request(format!("invalid settings: {}", rejection.body_text()))
     })?;
-    let limits = &state.config.limits;
-    if settings
-        .inline_text_max_bytes
-        .is_some_and(|bytes| bytes > limits.max_inline_text_setting)
-    {
-        return Err(AppError::invalid_request(format!(
-            "inline_text_max_bytes must be at most {}",
-            limits.max_inline_text_setting
-        )));
-    }
-    if settings
-        .snapshot_keep_last
-        .is_some_and(|keep| keep < MIN_KEEP_LAST)
-    {
-        return Err(AppError::invalid_request(
-            "snapshot_keep_last must be at least 1",
-        ));
-    }
-    let stored =
-        serde_json::to_value(&settings).map_err(|error| AppError::internal(error.to_string()))?;
-    sqlx::query("UPDATE tenants SET settings = $2 WHERE id = $1")
-        .bind(tenant)
-        .bind(stored)
-        .execute(state.db.pool())
-        .await?;
-    state.tenants.invalidate_settings(tenant);
+    tenant_settings::put(&state, tenant, &settings).await?;
     Ok(Json(settings))
 }
 
@@ -242,26 +216,7 @@ pub async fn readable_ids(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
 ) -> AppResult<Json<ReadableIdsResponse>> {
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
-    let response = match (&caller.paths, readable) {
-        (None, None) => ReadableIdsResponse {
-            all: true,
-            ids: Vec::new(),
-            paths: None,
-        },
-        (None, Some(ids)) => ReadableIdsResponse {
-            all: false,
-            ids,
-            paths: None,
-        },
-        (Some(allowed), readable) => ReadableIdsResponse {
-            all: false,
-            ids: readable_carriers_within_paths(&mut tx, tenant, readable.as_deref(), allowed)
-                .await?,
-            paths: Some(allowed.clone()),
-        },
-    };
-    tx.commit().await?;
-    Ok(Json(response))
+    Ok(Json(
+        tenancy::readable_ids(&state.db, tenant, &caller).await?,
+    ))
 }

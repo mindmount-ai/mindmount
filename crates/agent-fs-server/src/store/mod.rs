@@ -21,6 +21,7 @@ pub mod node;
 pub mod preconditions;
 pub mod resolver;
 pub mod search;
+pub mod settings;
 pub mod subtree;
 pub mod tree;
 pub mod write;

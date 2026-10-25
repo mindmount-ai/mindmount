@@ -1,0 +1,63 @@
+//! A tenant's stored settings: the overrides of the server-wide defaults.
+
+use agent_fs_proto::api::TenantSettings;
+use uuid::Uuid;
+
+use crate::app::AppState;
+use crate::config::Limits;
+use crate::db::Db;
+use crate::error::{AppError, AppResult};
+
+const MIN_KEEP_LAST: u32 = 1;
+
+/// The ranges a tenant may set its settings in. A trait because `TenantSettings` is a wire
+/// type of `agent-fs-proto`, which knows neither `Limits` nor `AppError`.
+pub trait ValidateSettings {
+    fn validate(&self, limits: &Limits) -> AppResult<()>;
+}
+
+impl ValidateSettings for TenantSettings {
+    fn validate(&self, limits: &Limits) -> AppResult<()> {
+        if self
+            .inline_text_max_bytes
+            .is_some_and(|bytes| bytes > limits.max_inline_text_setting)
+        {
+            return Err(AppError::invalid_request(format!(
+                "inline_text_max_bytes must be at most {}",
+                limits.max_inline_text_setting
+            )));
+        }
+        if self
+            .snapshot_keep_last
+            .is_some_and(|keep| keep < MIN_KEEP_LAST)
+        {
+            return Err(AppError::invalid_request(format!(
+                "snapshot_keep_last must be at least {MIN_KEEP_LAST}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub async fn get(db: &Db, tenant: Uuid) -> AppResult<TenantSettings> {
+    let value: serde_json::Value = sqlx::query_scalar("SELECT settings FROM tenants WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(db.pool())
+        .await?;
+    serde_json::from_value(value)
+        .map_err(|error| AppError::internal(format!("bad stored settings: {error}")))
+}
+
+/// Validates and stores `settings`, then drops the cached copy so the next request sees them.
+pub async fn put(state: &AppState, tenant: Uuid, settings: &TenantSettings) -> AppResult<()> {
+    settings.validate(&state.config.limits)?;
+    let stored =
+        serde_json::to_value(settings).map_err(|error| AppError::internal(error.to_string()))?;
+    sqlx::query("UPDATE tenants SET settings = $2 WHERE id = $1")
+        .bind(tenant)
+        .bind(stored)
+        .execute(state.db.pool())
+        .await?;
+    state.tenants.invalidate_settings(tenant);
+    Ok(())
+}
