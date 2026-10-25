@@ -2,23 +2,23 @@
 //! `adapter` and `runner` (Linux only) connect it to the kernel through `fuser`.
 
 #[cfg(target_os = "linux")]
-pub mod adapter;
+pub(crate) mod adapter;
 pub mod attr;
-pub mod buffer;
-pub mod config;
-pub mod content;
+pub(crate) mod buffer;
+pub(crate) mod config;
+pub(crate) mod content;
 pub mod core;
 pub mod errno;
-pub mod inodes;
-pub mod locks;
-pub mod meta;
+pub(crate) mod inodes;
+pub(crate) mod locks;
+pub(crate) mod meta;
 pub mod names;
 pub mod notify;
-pub mod prefetch;
+pub(crate) mod prefetch;
 pub mod remote;
 #[cfg(target_os = "linux")]
 pub mod runner;
-pub mod status;
+pub(crate) mod status;
 pub mod workdir;
 
 pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr, StatFs};

@@ -302,6 +302,7 @@ impl WriteState {
         self.base_etag = etag;
     }
 
+    #[cfg(test)]
     pub fn status(&self) -> SaveStatus {
         self.status
     }
