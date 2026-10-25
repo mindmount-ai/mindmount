@@ -8,8 +8,9 @@ use axum::response::Response;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::extract::parse_query_path;
 use super::extract::{Mutation, ReadScope, Tenant};
-use super::headers::{entry_response, parse_query_path};
+use super::responses::entry_response;
 use crate::app::AppState;
 use crate::error::AppResult;
 use crate::store::history::{ChangesFilter, list_changes, list_versions, restore};

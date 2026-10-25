@@ -17,10 +17,11 @@ use uuid::Uuid;
 
 use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
-    byte_range, check_read_if_match, content_digest, content_length, entry_response,
+    byte_range, check_read_if_match, client_holds, content_digest, content_length,
     json_object_header, media_type_for, precondition, text_header,
 };
 use super::idempotency::{or_replay, success_status};
+use super::responses::{entry_response, not_modified_response, redirect_response};
 use crate::app::AppState;
 use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
@@ -316,14 +317,6 @@ impl ContentSource {
     }
 }
 
-/// Whether the client already holds `tag`, so the read answers `304 Not Modified`.
-fn holds_current(headers: &HeaderMap, tag: &str) -> bool {
-    headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        == Some(tag)
-}
-
 /// The body to serve for blob `sha`: the object, or a presigned URL when asked for one.
 async fn blob_payload(
     state: &AppState,
@@ -403,7 +396,7 @@ async fn build_read(
         body,
     } = source;
     check_read_if_match(options.headers, &etag)?;
-    if holds_current(options.headers, &etag) {
+    if client_holds(options.headers, &etag) {
         return Ok(FileRead::NotModified { etag });
     }
     let (payload, size) = if options.want_body {
@@ -441,25 +434,6 @@ async fn load_payload(
     };
     let size = text.len() as u64;
     Ok((Payload::Inline(text), size))
-}
-
-fn not_modified_response(etag: &str) -> Response {
-    let mut response = StatusCode::NOT_MODIFIED.into_response();
-    response.headers_mut().insert(
-        header::ETAG,
-        HeaderValue::from_str(etag).expect("etag is ASCII"),
-    );
-    response
-}
-
-fn redirect_response(url: &str) -> AppResult<Response> {
-    let mut response = StatusCode::FOUND.into_response();
-    response.headers_mut().insert(
-        header::LOCATION,
-        HeaderValue::from_str(url)
-            .map_err(|_| AppError::internal("presigned url is not a valid header"))?,
-    );
-    Ok(response)
 }
 
 fn file_headers(response: &mut Response, content: &FileContent) {
@@ -659,7 +633,7 @@ async fn load_for_append(
         .check_existing_file(&mut tx, &resolved, Need::Write)
         .await?;
     if (node.id, node.version) != (base.node_id, base.version) {
-        return Err(AppError::version_conflict("file changed since it was read"));
+        return Err(AppError::changed_since_read());
     }
     let content = match &node.blob_sha256 {
         None => CurrentContent::Inline(read_inline_content(&mut tx, tenant.id, node.id).await?),

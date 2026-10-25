@@ -116,6 +116,10 @@ impl AppError {
     pub fn version_conflict(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::VersionConflict, message)
     }
+    /// The file is no longer the version the client read.
+    pub fn changed_since_read() -> Self {
+        Self::version_conflict("file changed since it was read")
+    }
     pub fn already_exists(path: impl ToString) -> Self {
         Self::new(ErrorCode::AlreadyExists, "already exists").at(path)
     }

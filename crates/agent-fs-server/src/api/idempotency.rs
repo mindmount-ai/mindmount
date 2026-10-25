@@ -9,7 +9,8 @@ use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use super::headers::{entry_response, text_header};
+use super::headers::text_header;
+use super::responses::entry_response;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};

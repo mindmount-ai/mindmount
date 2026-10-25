@@ -4,8 +4,9 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use serde::Deserialize;
 
+use super::extract::parse_query_path;
 use super::extract::{ReadScope, Tenant};
-use super::headers::{ndjson, parse_query_path};
+use super::responses::ndjson;
 use crate::app::AppState;
 use crate::error::AppResult;
 use crate::store::search::{glob, grep};

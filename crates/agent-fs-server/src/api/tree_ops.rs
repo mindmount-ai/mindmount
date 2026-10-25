@@ -9,8 +9,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use super::extract::{IdempotencyKey, Mutation, Tenant};
-use super::headers::entry_response;
 use super::idempotency::or_replay;
+use super::responses::entry_response;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;

@@ -6,7 +6,7 @@ use axum::extract::State;
 use axum::response::Response;
 
 use super::extract::{Mutation, ReadScope, Tenant};
-use super::headers::ndjson;
+use super::responses::ndjson;
 use crate::app::AppState;
 use crate::error::AppResult;
 use crate::store::access::check_requested_path;

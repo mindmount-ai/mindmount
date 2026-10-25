@@ -8,8 +8,9 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 
-use super::extract::{AdminMutation, AdminScope, Mutation, ReadScope, Tenant};
-use super::headers::{PathQuery, parse_query_path};
+use super::extract::{
+    AdminMutation, AdminScope, Mutation, PathQuery, ReadScope, Tenant, parse_query_path,
+};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;

@@ -3,8 +3,7 @@ use agent_fs_proto::wire::{ListQuery, StatQuery};
 use axum::Json;
 use axum::extract::{Query, State};
 
-use super::extract::{ReadScope, Tenant};
-use super::headers::parse_query_path;
+use super::extract::{ReadScope, Tenant, parse_query_path};
 use crate::app::AppState;
 use crate::error::AppResult;
 use crate::store::access::check_requested_path;

@@ -1,13 +1,11 @@
+//! Request header parsing.
+
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::types::parse_etag;
 use agent_fs_proto::wire::CONTEXT_HEADER;
-use axum::Json;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, header};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::{Deserialize, Serialize};
 
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -21,46 +19,6 @@ const CONTENT_DIGEST_HEADER: &str = "content-digest";
 const GENERIC_BINARY: &str = "application/octet-stream";
 const SHA256_DIGEST_PREFIX: &str = "sha-256=:";
 const ANY_ETAG: &str = "*";
-const NDJSON: &str = "application/x-ndjson";
-
-/// The entry as JSON, with its `ETag` header.
-pub fn entry_response(status: StatusCode, entry: EntryMeta) -> Response {
-    let etag = entry
-        .etag
-        .as_deref()
-        .and_then(|etag| HeaderValue::from_str(etag).ok());
-    let mut response = (status, Json(entry)).into_response();
-    if let Some(etag) = etag {
-        response.headers_mut().insert(header::ETAG, etag);
-    }
-    response
-}
-
-/// One JSON line per item. The lines are assembled in memory (their producers bound the
-/// total size) and sent as one body; the wire format allows streaming them later.
-pub fn ndjson<T: Serialize>(lines: &[T]) -> AppResult<Response> {
-    let mut body = Vec::new();
-    for line in lines {
-        serde_json::to_writer(&mut body, line)
-            .map_err(|error| AppError::internal(error.to_string()))?;
-        body.push(b'\n');
-    }
-    let mut response = body.into_response();
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(NDJSON));
-    Ok(response)
-}
-
-/// `?path=` for endpoints that address one path.
-#[derive(Deserialize)]
-pub struct PathQuery {
-    pub path: String,
-}
-
-pub fn parse_query_path(raw: &str) -> AppResult<FsPath> {
-    FsPath::parse(raw).map_err(AppError::invalid_path)
-}
 
 /// The audit context for a mutating request, from the optional context header.
 pub fn request_context(
@@ -76,21 +34,61 @@ pub fn request_context(
     Ok(RequestContext::new(caller, context))
 }
 
-/// RFC 9110 `If-Match` on a read: absent, `*`, or a list naming `tag` passes; anything else
-/// is `412`. Callers run it after access checks, so a hidden file still answers `404`.
-pub fn check_read_if_match(headers: &HeaderMap, tag: &str) -> AppResult<()> {
-    let Some(value) = text_header(headers, header::IF_MATCH.as_str())? else {
-        return Ok(());
-    };
-    let matches = value
-        .split(',')
-        .map(str::trim)
-        .any(|candidate| candidate == ANY_ETAG || candidate == tag);
-    if matches {
-        Ok(())
-    } else {
-        Err(AppError::version_conflict("file changed since it was read"))
+/// RFC 9110 `If-Match`: `*` (a list holding `*` counts as `*`), or a list of entity tags.
+enum IfMatch {
+    Any,
+    Tags(Vec<String>),
+}
+
+impl IfMatch {
+    fn parse(headers: &HeaderMap) -> AppResult<Option<Self>> {
+        let Some(value) = text_header(headers, header::IF_MATCH.as_str())? else {
+            return Ok(None);
+        };
+        let tags: Vec<String> = value.split(',').map(|tag| tag.trim().to_owned()).collect();
+        if tags.iter().any(|tag| tag == ANY_ETAG) {
+            return Ok(Some(Self::Any));
+        }
+        Ok(Some(Self::Tags(tags)))
     }
+
+    fn matches(&self, tag: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Tags(tags) => tags.iter().any(|candidate| candidate == tag),
+        }
+    }
+
+    /// A write is conditional on exactly one live version, so `*`, a list, or a snapshot's
+    /// tag is malformed.
+    fn as_precondition(&self) -> AppResult<Precondition> {
+        let malformed = || AppError::invalid_request("malformed If-Match");
+        let Self::Tags(tags) = self else {
+            return Err(malformed());
+        };
+        let [tag] = tags.as_slice() else {
+            return Err(malformed());
+        };
+        let (node_id, version) = parse_etag(tag).ok_or_else(malformed)?;
+        Ok(Precondition::IfMatch { node_id, version })
+    }
+}
+
+/// `If-Match` on a read: absent, or naming `tag` (or `*`), passes; anything else is `412`.
+/// Callers run it after access checks, so a hidden file still answers `404`.
+pub fn check_read_if_match(headers: &HeaderMap, tag: &str) -> AppResult<()> {
+    match IfMatch::parse(headers)? {
+        Some(if_match) if !if_match.matches(tag) => Err(AppError::changed_since_read()),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the client's `If-None-Match` names `tag`, so a read answers `304 Not Modified`.
+pub fn client_holds(headers: &HeaderMap, tag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        == Some(tag)
 }
 
 pub fn text_header(headers: &HeaderMap, name: &str) -> AppResult<Option<String>> {
@@ -111,13 +109,9 @@ pub fn precondition(headers: &HeaderMap) -> AppResult<Precondition> {
     {
         return Ok(Precondition::CreateOnly);
     }
-    match text_header(headers, header::IF_MATCH.as_str())? {
+    match IfMatch::parse(headers)? {
         None => Ok(Precondition::None),
-        Some(value) => {
-            let (node_id, version) = parse_etag(&value)
-                .ok_or_else(|| AppError::invalid_request("malformed If-Match"))?;
-            Ok(Precondition::IfMatch { node_id, version })
-        }
+        Some(if_match) => if_match.as_precondition(),
     }
 }
 
@@ -224,4 +218,48 @@ pub fn byte_range(headers: &HeaderMap, size: u64) -> Option<ByteRange> {
         start,
         end_exclusive: end_inclusive + 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_proto::error::ErrorCode;
+    use agent_fs_proto::types::{etag, snapshot_etag};
+    use axum::http::HeaderValue;
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn with_if_match(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_MATCH, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn a_read_passes_on_any_listed_tag_or_a_star() {
+        let tag = etag(Uuid::new_v4(), 3);
+        assert!(check_read_if_match(&HeaderMap::new(), &tag).is_ok());
+        assert!(check_read_if_match(&with_if_match(&format!("\"x\", {tag}")), &tag).is_ok());
+        assert!(check_read_if_match(&with_if_match("\"x\", *"), &tag).is_ok());
+        let stale = check_read_if_match(&with_if_match("\"x\""), &tag).unwrap_err();
+        assert_eq!(stale.code, ErrorCode::VersionConflict);
+    }
+
+    #[test]
+    fn a_write_needs_exactly_one_live_tag() {
+        let node_id = Uuid::new_v4();
+        let live = etag(node_id, 4);
+        assert!(matches!(
+            precondition(&with_if_match(&format!(" {live} "))),
+            Ok(Precondition::IfMatch { node_id: id, version: 4 }) if id == node_id
+        ));
+        for malformed in [
+            "*".to_owned(),
+            format!("{live}, {live}"),
+            snapshot_etag(node_id, 9),
+        ] {
+            let error = precondition(&with_if_match(&malformed)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{malformed}");
+        }
+    }
 }
