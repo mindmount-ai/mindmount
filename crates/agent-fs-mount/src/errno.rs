@@ -86,7 +86,6 @@ impl Op {
 pub fn errno_for(error: &ClientError, op: Op) -> Errno {
     match error {
         ClientError::Timeout => Errno::ETIMEDOUT,
-        ClientError::Http(e) if e.is_timeout() => Errno::ETIMEDOUT,
         ClientError::Api { status, error } => api_errno(*status, error.as_ref(), op),
         // The token file is unreadable or holds no usable token: the mount cannot act.
         ClientError::TokenFile(_) | ClientError::InvalidToken => Errno::EACCES,
