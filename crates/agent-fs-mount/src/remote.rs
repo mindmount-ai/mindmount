@@ -31,13 +31,8 @@ impl<T> Fresh<T> {
     }
 
     /// A part of the answer is as fresh as the answer.
-    pub fn map<U>(self, part: impl FnOnce(T) -> U) -> Fresh<U> {
+    pub(crate) fn map<U>(self, part: impl FnOnce(T) -> U) -> Fresh<U> {
         Fresh(part(self.0))
-    }
-
-    /// What the answer implies (an implicit folder above an entry) is as fresh as the answer.
-    pub fn implies<U>(&self, implied: U) -> Fresh<U> {
-        Fresh(implied)
     }
 
     /// Test seam: a value standing in for a server answer.
@@ -55,8 +50,15 @@ impl<T> std::ops::Deref for Fresh<T> {
     }
 }
 
+impl Fresh<EntryMeta> {
+    /// The implicit folder at `path` that this answer, for an entry below it, implies exists.
+    pub(crate) fn implied_folder(&self, path: &FsPath, can_write: bool) -> Fresh<EntryMeta> {
+        Fresh(EntryMeta::implicit_dir(path.clone(), can_write))
+    }
+}
+
 impl<T> Fresh<Option<T>> {
-    pub fn transpose(self) -> Option<Fresh<T>> {
+    pub(crate) fn transpose(self) -> Option<Fresh<T>> {
         self.0.map(Fresh)
     }
 }

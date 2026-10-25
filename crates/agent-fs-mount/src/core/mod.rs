@@ -58,6 +58,8 @@ pub(crate) struct Inner {
     pub remote: Remote,
     pub notifier: Arc<dyn KernelNotifier>,
     pub inodes: Mutex<InodeTable>,
+    /// Taken while `snapshots` is held (`install_snapshot`); `snapshots` is never taken while
+    /// this is held.
     pub meta: Mutex<MetaCache>,
     pub errors: ErrorLog,
     pub next_fh: AtomicU64,
@@ -70,7 +72,8 @@ pub(crate) struct Inner {
     /// Concurrency model rule 1.
     pub locks: InodeLocks,
     pub detector: Mutex<RecursiveDetector>,
-    /// Subtree reads still fresh enough to answer `opendir` (spec "Recursive reads").
+    /// Subtree reads still fresh enough to answer `opendir` (spec "Recursive reads"). Lock
+    /// order: this before `meta`, never the reverse.
     pub snapshots: Mutex<Snapshots>,
     /// The last subtree read that failed or was too large.
     pub abandoned_subtree: Mutex<Option<AbandonedSubtree>>,
@@ -794,6 +797,60 @@ mod tests {
             .put_own(path.clone(), meta, Instant::now());
         core.remote_failure(Op::Load, &path, &error, record);
         core.inner.meta.lock().unwrap().latest(&path).is_some()
+    }
+
+    fn file_item(path: &str) -> Fresh<ReadBatchItem> {
+        let path = FsPath::parse(path).unwrap();
+        let mut meta = EntryMeta::implicit_dir(path.clone(), true);
+        meta.kind = agent_fs_proto::types::NodeKind::File;
+        meta.implicit = false;
+        Fresh::assumed(ReadBatchItem {
+            path,
+            meta: Some(meta),
+            content: None,
+            error: None,
+        })
+    }
+
+    /// A subtree read of `/tree` sent at `taken`, holding `/tree/a/x` and `/tree/b/y`.
+    fn tree_read(taken: Instant) -> SubtreeSnapshot {
+        let items = vec![file_item("/tree/a/x"), file_item("/tree/b/y")];
+        SubtreeSnapshot::build(FsPath::parse("/tree").unwrap(), true, items, taken)
+    }
+
+    #[tokio::test]
+    async fn a_change_logged_before_a_read_is_installed_is_applied_to_it() {
+        let cache = tempfile::tempdir().unwrap();
+        let core = core(&cache);
+        let taken = Instant::now();
+        core.apply_own_change(&FsPath::parse("/tree/a/x").unwrap(), OwnChange::Removed);
+        core.install_snapshot(tree_read(taken));
+        let tree = FsPath::parse("/tree").unwrap();
+        let snapshot = core.fresh_snapshot(&tree).expect("published");
+        assert!(
+            snapshot
+                .children(&FsPath::parse("/tree/a").unwrap())
+                .is_none()
+        );
+        assert!(
+            snapshot
+                .children(&FsPath::parse("/tree/b").unwrap())
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_older_than_a_change_above_its_root_is_not_published() {
+        let cache = tempfile::tempdir().unwrap();
+        let core = core(&cache);
+        let taken = Instant::now();
+        let to = FsPath::parse("/moved").unwrap();
+        core.apply_own_change(&FsPath::parse("/tree").unwrap(), OwnChange::Moved { to });
+        core.install_snapshot(tree_read(taken));
+        assert!(
+            core.fresh_snapshot(&FsPath::parse("/tree").unwrap())
+                .is_none()
+        );
     }
 
     #[tokio::test]

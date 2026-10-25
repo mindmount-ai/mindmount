@@ -148,27 +148,33 @@ fn insert_with_ancestors(
     meta: Fresh<EntryMeta>,
     can_write: bool,
 ) {
-    let answer = meta.implies(());
-    let mut child = path.clone();
-    let mut entry = Some(meta);
-    while let Some(parent) = child.parent() {
+    let Some(parent) = path.parent() else { return };
+    insert_implicit_folders(folders, root, &parent, &meta, can_write);
+    // The entry itself: an anchor replaces an implicit folder of the same name.
+    folders
+        .entry(parent)
+        .or_default()
+        .insert(path.name().to_owned(), meta);
+}
+
+/// Lists every folder from `folder` up to `root` in its parent, as an implicit folder
+/// implied by `answer`, until one is already listed.
+fn insert_implicit_folders(
+    folders: &mut HashMap<FsPath, BTreeMap<String, Fresh<EntryMeta>>>,
+    root: &FsPath,
+    folder: &FsPath,
+    answer: &Fresh<EntryMeta>,
+    can_write: bool,
+) {
+    let mut child = folder.clone();
+    while &child != root {
+        let Some(parent) = child.parent() else { return };
         let siblings = folders.entry(parent.clone()).or_default();
         let name = child.name().to_owned();
-        match entry.take() {
-            // The entry itself (an anchor replaces an implicit folder of the same name).
-            Some(meta) => {
-                siblings.insert(name, meta);
-            }
-            None if siblings.contains_key(&name) => return,
-            None => {
-                let folder = EntryMeta::implicit_dir(child.clone(), can_write);
-                siblings.insert(name, answer.implies(folder));
-            }
-        }
-        if &parent == root {
+        if siblings.contains_key(&name) {
             return;
         }
-        folders.entry(parent.clone()).or_default();
+        siblings.insert(name, answer.implied_folder(&child, can_write));
         child = parent;
     }
 }
