@@ -65,7 +65,7 @@ pub struct ChangesFilter {
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub actor: Option<String>,
-    pub op: Option<String>,
+    pub op: Option<ChangeOp>,
     pub cursor: Option<i64>,
     pub limit: usize,
 }
@@ -75,7 +75,7 @@ struct ChangeRow {
     id: i64,
     operation_id: Uuid,
     node_id: Uuid,
-    op: String,
+    op: ChangeOp,
     path: String,
     old_path: Option<String>,
     acl_node_id: Uuid,
@@ -128,7 +128,7 @@ pub async fn list_changes(
         .bind(filter.since)
         .bind(filter.until)
         .bind(&filter.actor)
-        .bind(&filter.op)
+        .bind(filter.op)
         .bind(filter.cursor)
         .bind(readable.as_deref())
         .bind(
@@ -202,7 +202,7 @@ fn visible_entry(
     let show_path = can_read(row.acl_node_id)
         && row.current_acl.is_none_or(can_read)
         && paths_allow(caller, &[&path]);
-    let show_old_path = row.op == ChangeOp::Move.as_str()
+    let show_old_path = row.op == ChangeOp::Move
         && row.old_acl_node_id.is_some_and(can_read)
         && old_path
             .as_ref()
@@ -215,7 +215,7 @@ fn visible_entry(
 
     let redacted = !show_path || (old_path.is_some() && !show_old_path);
     let mut context = if redacted { None } else { row.context };
-    if row.op == ChangeOp::Link.as_str() {
+    if row.op == ChangeOp::Link {
         conceal_link_target(caller, &mut context)?;
     }
     Ok(Some(ChangeEntry {
@@ -351,7 +351,7 @@ pub async fn load_snapshot(
 #[derive(sqlx::FromRow)]
 struct VersionRow {
     change_id: i64,
-    op: String,
+    op: ChangeOp,
     recorded_path: String,
     created_at: DateTime<Utc>,
     actor: String,

@@ -4,7 +4,7 @@ use agent_fs_proto::api::{
     AclEntry, ChangesResponse, CreateLinkRequest, EditRequest, MoveRequest, PrincipalType,
     PutAnchorRequest, RestoreRequest, SetAclRequest, TenantSettings, VersionsResponse,
 };
-use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::types::{ChangeOp, EntryMeta};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count, link, p, restrict};
@@ -73,7 +73,7 @@ async fn file_and_folder_logs_newest_first_including_moves() {
 
     move_as_root(&app, "/f/a.md", "/g/a.md").await;
     let folder = changes(app.root(), "/f", true).await;
-    assert_eq!(folder.changes[0].op, "move");
+    assert_eq!(folder.changes[0].op, ChangeOp::Move);
     assert_eq!(
         folder.changes[0].old_path.as_ref().unwrap().as_str(),
         "/f/a.md"
@@ -141,7 +141,7 @@ async fn moves_out_of_a_restricted_folder_are_redacted() {
     restrict(&app, "/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
     let log = changes(app.user("alice"), "/pub", true).await;
-    let moved = log.changes.iter().find(|c| c.op == "move").unwrap();
+    let moved = log.changes.iter().find(|c| c.op == ChangeOp::Move).unwrap();
     assert!(moved.redacted);
     assert!(moved.old_path.is_none());
     assert_eq!(moved.path.as_ref().unwrap().as_str(), "/pub/x.md");
@@ -157,7 +157,7 @@ async fn moves_into_a_restricted_folder_show_the_departure_only() {
     let moved = log
         .changes
         .iter()
-        .find(|c| c.op == "move")
+        .find(|c| c.op == ChangeOp::Move)
         .expect("the departure stays visible");
     assert!(moved.redacted);
     assert!(moved.path.is_none());
@@ -169,7 +169,10 @@ async fn moves_into_a_restricted_folder_show_the_departure_only() {
 }
 
 fn moves(log: &ChangesResponse) -> usize {
-    log.changes.iter().filter(|c| c.op == "move").count()
+    log.changes
+        .iter()
+        .filter(|c| c.op == ChangeOp::Move)
+        .count()
 }
 
 #[tokio::test]
@@ -200,7 +203,11 @@ async fn a_hidden_destination_does_not_select_the_move() {
     assert_eq!(moves(&changes(alice(), "/team/y.md", false).await), 0);
     assert_eq!(moves(&changes(alice(), "/team", true).await), 0);
     let departure = changes(alice(), "/pub", true).await;
-    let row = departure.changes.iter().find(|c| c.op == "move").unwrap();
+    let row = departure
+        .changes
+        .iter()
+        .find(|c| c.op == ChangeOp::Move)
+        .unwrap();
     assert!(row.redacted);
     assert!(
         row.context.is_none(),

@@ -5,6 +5,11 @@ use uuid::Uuid;
 use crate::path::FsPath;
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "text", rename_all = "snake_case")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
@@ -12,6 +17,57 @@ pub enum NodeKind {
     Link,
     /// An anchor row, or an implicit folder in listings (`implicit = true`).
     Dir,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Link => "link",
+            Self::Dir => "dir",
+        }
+    }
+}
+
+/// What an audit row records, as stored in `changes.op` and returned by `GET /v1/changes`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "text", rename_all = "snake_case")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOp {
+    Create,
+    Write,
+    Edit,
+    Move,
+    Delete,
+    Link,
+    Unlink,
+    Acl,
+    Policy,
+    Restore,
+    Metadata,
+}
+
+impl ChangeOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Write => "write",
+            Self::Edit => "edit",
+            Self::Move => "move",
+            Self::Delete => "delete",
+            Self::Link => "link",
+            Self::Unlink => "unlink",
+            Self::Acl => "acl",
+            Self::Policy => "policy",
+            Self::Restore => "restore",
+            Self::Metadata => "metadata",
+        }
+    }
 }
 
 /// Metadata for one entry: returned by `stat`, `list`, and every write.
@@ -99,8 +155,42 @@ mod tests {
     }
 
     #[test]
-    fn node_kind_serializes_snake_case() {
-        assert_eq!(serde_json::to_string(&NodeKind::File).unwrap(), "\"file\"");
-        assert_eq!(serde_json::to_string(&NodeKind::Dir).unwrap(), "\"dir\"");
+    fn node_kind_wire_strings_are_stable() {
+        for (kind, wire) in [
+            (NodeKind::File, "file"),
+            (NodeKind::Link, "link"),
+            (NodeKind::Dir, "dir"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
+            assert_eq!(
+                serde_json::from_value::<NodeKind>(serde_json::json!(wire)).unwrap(),
+                kind
+            );
+            assert_eq!(kind.as_str(), wire);
+        }
+    }
+
+    #[test]
+    fn change_op_wire_strings_are_stable() {
+        for (op, wire) in [
+            (ChangeOp::Create, "create"),
+            (ChangeOp::Write, "write"),
+            (ChangeOp::Edit, "edit"),
+            (ChangeOp::Move, "move"),
+            (ChangeOp::Delete, "delete"),
+            (ChangeOp::Link, "link"),
+            (ChangeOp::Unlink, "unlink"),
+            (ChangeOp::Acl, "acl"),
+            (ChangeOp::Policy, "policy"),
+            (ChangeOp::Restore, "restore"),
+            (ChangeOp::Metadata, "metadata"),
+        ] {
+            assert_eq!(serde_json::to_value(op).unwrap(), serde_json::json!(wire));
+            assert_eq!(
+                serde_json::from_value::<ChangeOp>(serde_json::json!(wire)).unwrap(),
+                op
+            );
+            assert_eq!(op.as_str(), wire);
+        }
     }
 }

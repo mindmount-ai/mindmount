@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::error::ErrorCode;
 use crate::path::FsPath;
-use crate::types::{EntryMeta, NodeKind};
+use crate::types::{ChangeOp, EntryMeta, NodeKind};
 
 /// Stored per-tenant overrides; `None` means "use the server default". A `PUT` replaces
 /// every setting, so an unknown (misspelled) field is rejected rather than silently
@@ -362,7 +362,7 @@ pub struct ChangeEntry {
     pub id: i64,
     pub operation_id: Uuid,
     pub node_id: Uuid,
-    pub op: String,
+    pub op: ChangeOp,
     pub path: Option<FsPath>,
     pub old_path: Option<FsPath>,
     pub redacted: bool,
@@ -389,7 +389,7 @@ pub struct ChangesResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionEntry {
     pub change_id: i64,
-    pub op: String,
+    pub op: ChangeOp,
     pub created_at: DateTime<Utc>,
     pub actor: String,
     pub size_bytes: i64,

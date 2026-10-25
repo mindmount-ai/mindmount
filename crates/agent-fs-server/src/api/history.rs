@@ -1,4 +1,5 @@
 use agent_fs_proto::api::{ChangesResponse, RestoreRequest, VersionsResponse};
+use agent_fs_proto::types::ChangeOp;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -24,14 +25,14 @@ pub struct ChangesQuery {
     pub since: Option<DateTime<Utc>>,
     pub until: Option<DateTime<Utc>>,
     pub actor: Option<String>,
-    pub op: Option<String>,
+    pub op: Option<ChangeOp>,
     pub cursor: Option<i64>,
     pub limit: Option<usize>,
 }
 
 #[utoipa::path(
     get, path = "/v1/changes",
-    params(("path" = String, Query, description = "Absolute path"), ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<String>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
+    params(("path" = String, Query, description = "Absolute path"), ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<ChangeOp>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
     responses((status = 200, body = agent_fs_proto::api::ChangesResponse), (status = 404, body = agent_fs_proto::error::ApiError), (status = 503, description = "The query ran out of the search time budget; narrow it and retry", body = agent_fs_proto::error::ApiError)),
     tag = "history"
 )]

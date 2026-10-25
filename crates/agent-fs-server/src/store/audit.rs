@@ -1,42 +1,10 @@
 use agent_fs_proto::path::FsPath;
+pub use agent_fs_proto::types::ChangeOp;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::error::AppResult;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChangeOp {
-    Create,
-    Write,
-    Edit,
-    Move,
-    Delete,
-    Link,
-    Unlink,
-    Acl,
-    Policy,
-    Restore,
-    Metadata,
-}
-
-impl ChangeOp {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Write => "write",
-            Self::Edit => "edit",
-            Self::Move => "move",
-            Self::Delete => "delete",
-            Self::Link => "link",
-            Self::Unlink => "unlink",
-            Self::Acl => "acl",
-            Self::Policy => "policy",
-            Self::Restore => "restore",
-            Self::Metadata => "metadata",
-        }
-    }
-}
 
 /// Shared by every audit row one request writes.
 #[derive(Debug, Clone)]

@@ -4,7 +4,6 @@ use agent_fs_client::reqwest::Body;
 use agent_fs_client::{Auth, Client};
 use agent_fs_proto::api::{GlobRequest, GrepLine, GrepOutput, GrepRequest};
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::NodeKind;
 use clap::{Args, Subcommand};
 use futures::StreamExt;
 use tokio_util::io::ReaderStream;
@@ -111,11 +110,7 @@ pub async fn run(connection: &Connection, command: FileCommand) -> anyhow::Resul
     match command {
         FileCommand::Ls { path } => {
             for entry in client.list_all(&fs_path(&path)?).await? {
-                let kind = match entry.kind {
-                    NodeKind::File => "file",
-                    NodeKind::Link => "link",
-                    NodeKind::Dir => "dir",
-                };
+                let kind = entry.kind.as_str();
                 let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
                 writeln!(out, "{kind}\t{size}\t{}", entry.name)?;
             }
@@ -219,7 +214,7 @@ pub async fn run(connection: &Connection, command: FileCommand) -> anyhow::Resul
                     "{}\t{}\t{}\t{shown}",
                     change.created_at.to_rfc3339(),
                     change.actor,
-                    change.op
+                    change.op.as_str()
                 )?;
             }
             if log.next_cursor.is_some() {
