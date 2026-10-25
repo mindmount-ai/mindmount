@@ -29,11 +29,19 @@ pub struct MetaCache {
     freshness: Duration,
 }
 
+/// How far one of this mount's own changes reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The path itself.
+    Path,
+    /// The path and everything below it (a folder rename).
+    Subtree,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct OwnChange {
     at: Instant,
-    /// Everything below the path changed too (a folder rename).
-    subtree: bool,
+    scope: Scope,
 }
 
 impl MetaCache {
@@ -67,19 +75,29 @@ impl MetaCache {
         true
     }
 
-    /// This mount just changed `path` on the server (and everything below it when
-    /// `subtree`): its records go, and answers to requests sent before now are dropped.
-    pub fn own_change(&mut self, path: &FsPath, subtree: bool) -> Instant {
+    /// This mount just changed `path` on the server, within `scope`: those records go, and
+    /// answers to requests sent before now are dropped.
+    pub fn own_change(&mut self, path: &FsPath, scope: Scope) -> Instant {
         let now = Instant::now();
-        if subtree {
-            self.records
-                .retain(|record, _| !record.is_same_or_descendant_of(path));
-        } else {
-            self.records.remove(path);
+        match scope {
+            Scope::Path => {
+                self.records.remove(path);
+            }
+            Scope::Subtree => self
+                .records
+                .retain(|record, _| !record.is_same_or_descendant_of(path)),
         }
-        let subtree = subtree || self.own_changes.get(path).is_some_and(|c| c.subtree);
+        let earlier_reached_subtree = self
+            .own_changes
+            .get(path)
+            .is_some_and(|change| change.scope == Scope::Subtree);
+        let scope = if earlier_reached_subtree {
+            Scope::Subtree
+        } else {
+            scope
+        };
         self.own_changes
-            .insert(path.clone(), OwnChange { at: now, subtree });
+            .insert(path.clone(), OwnChange { at: now, scope });
         self.prune_own_changes(now);
         now
     }
@@ -102,7 +120,7 @@ impl MetaCache {
 
     /// The record of this mount's own change, from the server's answer to it.
     pub fn put_own(&mut self, path: FsPath, meta: EntryMeta) {
-        let at = self.own_change(&path, false);
+        let at = self.own_change(&path, Scope::Path);
         self.records.insert(path, (meta, at));
     }
 
@@ -126,15 +144,16 @@ impl MetaCache {
 
     fn is_outdated(&self, path: &FsPath, sent_at: Instant) -> bool {
         let newer_record = self.records.get(path).is_some_and(|(_, at)| *at > sent_at);
-        let changed_since = |change: Option<&OwnChange>, exact: bool| {
-            change.is_some_and(|change| change.at > sent_at && (exact || change.subtree))
+        let changed_after_sent = |changed: &FsPath| {
+            self.own_changes
+                .get(changed)
+                .filter(|change| change.at > sent_at)
         };
         newer_record
-            || changed_since(self.own_changes.get(path), true)
-            || path
-                .ancestors()
-                .iter()
-                .any(|ancestor| changed_since(self.own_changes.get(ancestor), false))
+            || changed_after_sent(path).is_some()
+            || path.ancestors().iter().any(|ancestor| {
+                changed_after_sent(ancestor).is_some_and(|change| change.scope == Scope::Subtree)
+            })
     }
 }
 
@@ -173,7 +192,7 @@ mod tests {
         cache.put_own(p("/f"), record(8));
         assert_eq!(version(cache.put_at(p("/f"), record(7), sent)), Some(8));
         assert!(!cache.absent_at(&p("/f"), sent));
-        cache.own_change(&p("/g"), false);
+        cache.own_change(&p("/g"), Scope::Path);
         assert_eq!(cache.put_at(p("/g"), record(1), sent), None);
         assert!(cache.latest(&p("/g")).is_none());
     }
@@ -183,10 +202,10 @@ mod tests {
         let mut cache = MetaCache::new(Duration::from_secs(1));
         let sent = Instant::now();
         cache.put_at(p("/d/x"), record(1), sent);
-        cache.own_change(&p("/d"), true);
+        cache.own_change(&p("/d"), Scope::Subtree);
         assert!(cache.latest(&p("/d/x")).is_none());
         assert_eq!(cache.put_at(p("/d/x"), record(1), sent), None);
-        cache.own_change(&p("/e"), false);
+        cache.own_change(&p("/e"), Scope::Path);
         assert_eq!(version(cache.put_at(p("/e/y"), record(1), sent)), Some(1));
     }
 
@@ -196,7 +215,7 @@ mod tests {
             p(path),
             OwnChange {
                 at: long_ago,
-                subtree: false,
+                scope: Scope::Path,
             },
         )
     }
@@ -207,7 +226,7 @@ mod tests {
         cache
             .own_changes
             .extend((0..2 * OWN_CHANGES_PRUNE_AT).map(|i| forgotten(&format!("/old{i}"))));
-        cache.own_change(&p("/a"), false);
+        cache.own_change(&p("/a"), Scope::Path);
         assert_eq!(cache.own_changes.len(), 1, "the first change prunes");
 
         let live = cache.own_changes[&p("/a")];
@@ -218,7 +237,7 @@ mod tests {
             .own_changes
             .extend((0..5).map(|i| forgotten(&format!("/late{i}"))));
         let before = cache.own_changes.len();
-        cache.own_change(&p("/b"), false);
+        cache.own_change(&p("/b"), Scope::Path);
         assert_eq!(
             cache.own_changes.len(),
             before + 1,

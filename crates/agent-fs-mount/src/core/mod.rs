@@ -25,7 +25,7 @@ use crate::content::{ContentCache, ContentKey};
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::inodes::{InodeTable, Origin};
 use crate::locks::{InodeGuard, InodeLocks};
-use crate::meta::MetaCache;
+use crate::meta::{MetaCache, Scope};
 use crate::names::join_errno;
 use crate::notify::KernelNotifier;
 use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
@@ -513,7 +513,7 @@ impl MountCore {
         self.invalidate_snapshots(path);
         let mut meta = self.inner.meta.lock().unwrap();
         for ancestor in path.ancestors() {
-            meta.own_change(&ancestor, false);
+            meta.own_change(&ancestor, Scope::Path);
         }
     }
 

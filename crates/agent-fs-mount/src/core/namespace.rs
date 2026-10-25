@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::attr::{Attr, Entry, Ino, Kind, ROOT_INO, STATUS_DIR_INO};
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
+use crate::meta::Scope;
 use crate::names::{STATUS_DIR_NAME, join_errno};
 
 use super::{MountCore, RecordOnFailure};
@@ -155,7 +156,11 @@ impl MountCore {
         if let Some(removed) = removed {
             self.forget_orphaned_file(removed);
         }
-        self.inner.meta.lock().unwrap().own_change(&path, false);
+        self.inner
+            .meta
+            .lock()
+            .unwrap()
+            .own_change(&path, Scope::Path);
         self.invalidate_ancestors(&path);
         Ok(())
     }
@@ -266,8 +271,8 @@ impl MountCore {
         }
         {
             let mut meta = self.inner.meta.lock().unwrap();
-            meta.own_change(&from, true);
-            meta.own_change(&to, true);
+            meta.own_change(&from, Scope::Subtree);
+            meta.own_change(&to, Scope::Subtree);
         }
         self.invalidate_ancestors(&from);
         self.invalidate_ancestors(&to);
