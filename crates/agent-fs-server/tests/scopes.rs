@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use agent_fs_proto::types::etag;
 use agent_fs_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
-use common::{Actor, TestApp};
+use common::{Actor, TestApp, routed_operations};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -155,18 +155,6 @@ fn all_cases() -> Vec<ScopeCase> {
     cases.extend(read_cases());
     cases.extend(admin_cases());
     cases
-}
-
-/// `METHOD /route` for every method route registered in `api::routes`.
-fn routed_operations() -> BTreeSet<String> {
-    let method_call = regex::Regex::new(r"(?:^|[\s(.])(get|head|put|post|delete|patch)\(").unwrap();
-    let mut operations = BTreeSet::new();
-    for route in common::route_blocks() {
-        for method in method_call.captures_iter(route.methods_source) {
-            operations.insert(format!("{} {}", method[1].to_uppercase(), route.path));
-        }
-    }
-    operations
 }
 
 /// A `403` with the `forbidden` code; `HEAD` has no body to carry the code.

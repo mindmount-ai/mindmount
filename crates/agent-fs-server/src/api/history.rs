@@ -8,7 +8,7 @@ use axum::response::Response;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::extract::{Mutation, ReadScope};
+use super::extract::{Mutation, ReadScope, Tenant};
 use super::headers::{entry_response, parse_query_path};
 use crate::app::AppState;
 use crate::error::AppResult;
@@ -25,7 +25,7 @@ const MAX_CHANGES_LIMIT: usize = 1_000;
 )]
 pub async fn changes_handler(
     State(state): State<AppState>,
-    ReadScope(tenant): ReadScope,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Query(query): Query<ChangesQuery>,
 ) -> AppResult<Json<ChangesResponse>> {
     let filter = ChangesFilter {
@@ -41,9 +41,7 @@ pub async fn changes_handler(
             .unwrap_or(DEFAULT_CHANGES_LIMIT)
             .clamp(1, MAX_CHANGES_LIMIT),
     };
-    Ok(Json(
-        list_changes(&state, tenant.id, &tenant.caller, &filter).await?,
-    ))
+    Ok(Json(list_changes(&state, tenant, &caller, &filter).await?))
 }
 
 /// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
@@ -61,19 +59,12 @@ pub struct VersionsQuery {
 )]
 pub async fn versions_handler(
     State(state): State<AppState>,
-    ReadScope(tenant): ReadScope,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Query(query): Query<VersionsQuery>,
 ) -> AppResult<Json<VersionsResponse>> {
     let path = query.path.as_deref().map(parse_query_path).transpose()?;
     Ok(Json(
-        list_versions(
-            &state,
-            tenant.id,
-            &tenant.caller,
-            path.as_ref(),
-            query.node_id,
-        )
-        .await?,
+        list_versions(&state, tenant, &caller, path.as_ref(), query.node_id).await?,
     ))
 }
 
@@ -86,9 +77,12 @@ pub async fn versions_handler(
 )]
 pub async fn restore_handler(
     State(state): State<AppState>,
-    Mutation { tenant, ctx }: Mutation,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
     Json(body): Json<RestoreRequest>,
 ) -> AppResult<Response> {
-    let entry = restore(&state, tenant.id, &tenant.caller, &ctx, &body).await?;
+    let entry = restore(&state, tenant, &caller, &ctx, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))
 }

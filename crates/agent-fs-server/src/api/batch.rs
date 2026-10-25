@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::response::Response;
 
-use super::extract::{Mutation, ReadScope};
+use super::extract::{Mutation, ReadScope, Tenant};
 use super::headers::ndjson;
 use crate::app::AppState;
 use crate::error::AppResult;
@@ -21,14 +21,16 @@ use crate::store::batch::{lookup, read_batch, write_batch};
 )]
 pub async fn write_batch_handler(
     State(state): State<AppState>,
-    Mutation { tenant, ctx }: Mutation,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
     Json(body): Json<WriteBatchRequest>,
 ) -> AppResult<Json<WriteBatchResponse>> {
     for (index, item) in body.items.iter().enumerate() {
-        check_requested_path(&tenant.caller, &item.path)
-            .map_err(|error| error.with_item_index(index))?;
+        check_requested_path(&caller, &item.path).map_err(|error| error.with_item_index(index))?;
     }
-    let items = write_batch(&state, tenant.id, &tenant.caller, &ctx, &body.items).await?;
+    let items = write_batch(&state, tenant, &caller, &ctx, &body.items).await?;
     Ok(Json(WriteBatchResponse { items }))
 }
 
@@ -41,10 +43,10 @@ pub async fn write_batch_handler(
 )]
 pub async fn read_batch_handler(
     State(state): State<AppState>,
-    ReadScope(tenant): ReadScope,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Json(body): Json<ReadBatchRequest>,
 ) -> AppResult<Response> {
-    ndjson(&read_batch(&state, tenant.id, &tenant.caller, &body).await?)
+    ndjson(&read_batch(&state, tenant, &caller, &body).await?)
 }
 
 #[utoipa::path(
@@ -55,9 +57,9 @@ pub async fn read_batch_handler(
 )]
 pub async fn lookup_handler(
     State(state): State<AppState>,
-    ReadScope(tenant): ReadScope,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Json(body): Json<LookupRequest>,
 ) -> AppResult<Json<LookupResponse>> {
-    let entries = lookup(&state, tenant.id, &tenant.caller, &body).await?;
+    let entries = lookup(&state, tenant, &caller, &body).await?;
     Ok(Json(LookupResponse { entries }))
 }

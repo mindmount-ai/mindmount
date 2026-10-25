@@ -500,3 +500,15 @@ pub fn route_blocks() -> Vec<RouteBlock> {
         })
         .collect()
 }
+
+/// `METHOD /route` for every method route registered in `api::routes`.
+pub fn routed_operations() -> std::collections::BTreeSet<String> {
+    let method_call = regex::Regex::new(r"(?:^|[\s(.])(get|head|put|post|delete|patch)\(").unwrap();
+    let mut operations = std::collections::BTreeSet::new();
+    for route in route_blocks() {
+        for method in method_call.captures_iter(route.methods_source) {
+            operations.insert(format!("{} {}", method[1].to_uppercase(), route.path));
+        }
+    }
+    operations
+}

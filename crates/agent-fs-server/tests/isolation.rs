@@ -16,7 +16,7 @@ use agent_fs_proto::api::{
     TreeResponse, VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
 use agent_fs_proto::types::{EntryMeta, ListResponse};
-use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p};
+use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
 
@@ -37,18 +37,6 @@ const SETTINGS_A: TenantSettings = TenantSettings {
     snapshot_retention_days: None,
     snapshot_keep_last: Some(7),
 };
-
-/// `METHOD /route` for every method route registered in `api::routes`.
-fn routed_operations() -> BTreeSet<String> {
-    let method_call = regex::Regex::new(r"(?:^|[\s(.])(get|head|put|post|delete|patch)\(").unwrap();
-    let mut operations = BTreeSet::new();
-    for route in common::route_blocks() {
-        for method in method_call.captures_iter(route.methods_source) {
-            operations.insert(format!("{} {}", method[1].to_uppercase(), route.path));
-        }
-    }
-    operations
-}
 
 /// Requests as one tenant's token, remembering which routed operations were exercised.
 struct Probe<'a> {

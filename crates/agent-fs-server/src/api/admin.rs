@@ -28,9 +28,9 @@ const MIN_KEEP_LAST: u32 = 1;
 )]
 pub async fn get_settings(
     State(state): State<AppState>,
-    AdminScope(tenant): AdminScope,
+    AdminScope(Tenant { id: tenant, .. }): AdminScope,
 ) -> AppResult<Json<TenantSettings>> {
-    Ok(Json(load_stored_settings(&state.db, tenant.id).await?))
+    Ok(Json(load_stored_settings(&state.db, tenant).await?))
 }
 
 #[utoipa::path(
@@ -41,7 +41,7 @@ pub async fn get_settings(
 )]
 pub async fn put_settings(
     State(state): State<AppState>,
-    AdminScope(tenant): AdminScope,
+    AdminScope(Tenant { id: tenant, .. }): AdminScope,
     body: Result<Json<TenantSettings>, JsonRejection>,
 ) -> AppResult<Json<TenantSettings>> {
     let Json(settings) = body.map_err(|rejection| {
@@ -68,11 +68,11 @@ pub async fn put_settings(
     let stored =
         serde_json::to_value(&settings).map_err(|error| AppError::internal(error.to_string()))?;
     sqlx::query("UPDATE tenants SET settings = $2 WHERE id = $1")
-        .bind(tenant.id)
+        .bind(tenant)
         .bind(stored)
         .execute(state.db.pool())
         .await?;
-    state.tenants.invalidate_settings(tenant.id);
+    state.tenants.invalidate_settings(tenant);
     Ok(Json(settings))
 }
 
@@ -85,20 +85,15 @@ pub async fn put_settings(
 )]
 pub async fn put_acl(
     State(state): State<AppState>,
-    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
+    AdminMutation(Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }): AdminMutation,
     Json(body): Json<SetAclRequest>,
 ) -> AppResult<Json<AclResponse>> {
-    check_requested_path(&tenant.caller, &body.path)?;
+    check_requested_path(&caller, &body.path)?;
     Ok(Json(
-        set_acl(
-            &state,
-            tenant.id,
-            &tenant.caller,
-            &ctx,
-            &body.path,
-            &body.entries,
-        )
-        .await?,
+        set_acl(&state, tenant, &caller, &ctx, &body.path, &body.entries).await?,
     ))
 }
 
@@ -110,12 +105,15 @@ pub async fn put_acl(
 )]
 pub async fn delete_acl(
     State(state): State<AppState>,
-    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
+    AdminMutation(Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }): AdminMutation,
     Query(query): Query<PathQuery>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&tenant.caller, &path)?;
-    remove_acl(&state, tenant.id, &tenant.caller, &ctx, &path).await?;
+    check_requested_path(&caller, &path)?;
+    remove_acl(&state, tenant, &caller, &ctx, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -128,15 +126,18 @@ pub async fn delete_acl(
 )]
 pub async fn put_anchor_handler(
     State(state): State<AppState>,
-    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
+    AdminMutation(Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }): AdminMutation,
     Json(body): Json<PutAnchorRequest>,
 ) -> AppResult<Json<EntryMeta>> {
-    check_requested_path(&tenant.caller, &body.path)?;
+    check_requested_path(&caller, &body.path)?;
     Ok(Json(
         put_anchor(
             &state,
-            tenant.id,
-            &tenant.caller,
+            tenant,
+            &caller,
             &ctx,
             &body.path,
             SnapshotPolicy::from(body.snapshots),
@@ -153,12 +154,15 @@ pub async fn put_anchor_handler(
 )]
 pub async fn delete_anchor_handler(
     State(state): State<AppState>,
-    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
+    AdminMutation(Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }): AdminMutation,
     Query(query): Query<PathQuery>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&tenant.caller, &path)?;
-    delete_anchor(&state, tenant.id, &tenant.caller, &ctx, &path).await?;
+    check_requested_path(&caller, &path)?;
+    delete_anchor(&state, tenant, &caller, &ctx, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -171,15 +175,18 @@ pub async fn delete_anchor_handler(
 )]
 pub async fn create_link_handler(
     State(state): State<AppState>,
-    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
+    AdminMutation(Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }): AdminMutation,
     Json(body): Json<CreateLinkRequest>,
 ) -> AppResult<(StatusCode, Json<EntryMeta>)> {
-    check_requested_path(&tenant.caller, &body.path)?;
-    check_requested_path(&tenant.caller, &body.target)?;
+    check_requested_path(&caller, &body.path)?;
+    check_requested_path(&caller, &body.target)?;
     let entry = create_link(
         &state,
-        tenant.id,
-        &tenant.caller,
+        tenant,
+        &caller,
         &ctx,
         &body.path,
         &body.target,
@@ -197,12 +204,15 @@ pub async fn create_link_handler(
 )]
 pub async fn delete_link_handler(
     State(state): State<AppState>,
-    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
+    AdminMutation(Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }): AdminMutation,
     Query(query): Query<PathQuery>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&tenant.caller, &path)?;
-    delete_link(&state, tenant.id, &tenant.caller, &ctx, &path).await?;
+    check_requested_path(&caller, &path)?;
+    delete_link(&state, tenant, &caller, &ctx, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -214,14 +224,12 @@ pub async fn delete_link_handler(
 )]
 pub async fn read_acl(
     State(state): State<AppState>,
-    AdminScope(tenant): AdminScope,
+    AdminScope(Tenant { id: tenant, caller }): AdminScope,
     Query(query): Query<PathQuery>,
 ) -> AppResult<Json<AclResponse>> {
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&tenant.caller, &path)?;
-    Ok(Json(
-        get_acl(&state, tenant.id, &tenant.caller, &path).await?,
-    ))
+    check_requested_path(&caller, &path)?;
+    Ok(Json(get_acl(&state, tenant, &caller, &path).await?))
 }
 
 /// The carriers the caller can read, narrowed to the token's `paths` when it has them.

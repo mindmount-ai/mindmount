@@ -1,6 +1,7 @@
 //! Request extractors: the caller's tenant, the token scope a route needs, the audit context
-//! of a mutation and the file path a URL names. Token scopes are checked here and nowhere
-//! else; node ACLs are the storage layer's.
+//! of a mutation and the file path a URL names. Whether a token's scopes admit a request at
+//! all is decided here and nowhere else. The storage layer answers per-node permissions (ACLs,
+//! which it caps by the same scopes).
 //!
 //! Axum runs extractors in signature order, which is the order their errors win in.
 

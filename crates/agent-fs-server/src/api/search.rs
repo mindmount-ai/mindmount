@@ -4,7 +4,7 @@ use axum::extract::{Query, State};
 use axum::response::Response;
 use serde::Deserialize;
 
-use super::extract::ReadScope;
+use super::extract::{ReadScope, Tenant};
 use super::headers::{ndjson, parse_query_path};
 use crate::app::AppState;
 use crate::error::AppResult;
@@ -27,10 +27,10 @@ pub struct TreeQuery {
 )]
 pub async fn glob_handler(
     State(state): State<AppState>,
-    ReadScope(tenant): ReadScope,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Json(body): Json<GlobRequest>,
 ) -> AppResult<Json<GlobResponse>> {
-    Ok(Json(glob(&state, tenant.id, &tenant.caller, &body).await?))
+    Ok(Json(glob(&state, tenant, &caller, &body).await?))
 }
 
 /// Matching lines (or files) as NDJSON, ending with the summary line.
@@ -42,10 +42,10 @@ pub async fn glob_handler(
 )]
 pub async fn grep_handler(
     State(state): State<AppState>,
-    ReadScope(tenant): ReadScope,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Json(body): Json<GrepRequest>,
 ) -> AppResult<Response> {
-    ndjson(&grep(&state, tenant.id, &tenant.caller, &body).await?)
+    ndjson(&grep(&state, tenant, &caller, &body).await?)
 }
 
 #[utoipa::path(
@@ -56,7 +56,7 @@ pub async fn grep_handler(
 )]
 pub async fn tree_handler(
     State(state): State<AppState>,
-    ReadScope(tenant): ReadScope,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Query(query): Query<TreeQuery>,
 ) -> AppResult<Json<TreeResponse>> {
     let limits = &state.config.limits;
@@ -77,15 +77,6 @@ pub async fn tree_handler(
         .min(limits.tree_max_entries)
         .max(1);
     Ok(Json(
-        tree(
-            &state,
-            tenant.id,
-            &tenant.caller,
-            &path,
-            depth,
-            per_dir,
-            limit,
-        )
-        .await?,
+        tree(&state, tenant, &caller, &path, depth, per_dir, limit).await?,
     ))
 }

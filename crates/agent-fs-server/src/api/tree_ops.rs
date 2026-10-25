@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use super::extract::{IdempotencyKey, Mutation};
+use super::extract::{IdempotencyKey, Mutation, Tenant};
 use super::headers::entry_response;
 use super::idempotency::or_replay;
 use crate::app::AppState;
@@ -43,20 +43,22 @@ fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
 )]
 pub async fn move_handler(
     State(state): State<AppState>,
-    Mutation { tenant, ctx }: Mutation,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
     IdempotencyKey(key): IdempotencyKey,
     Json(body): Json<MoveRequest>,
 ) -> AppResult<Response> {
-    let caller = &tenant.caller;
-    check_requested_path(caller, &body.from)?;
-    check_requested_path(caller, &body.to)?;
+    check_requested_path(&caller, &body.from)?;
+    check_requested_path(&caller, &body.to)?;
     let request = ctx.with_idempotency_key(key);
     let options = MoveOptions {
         overwrite: body.overwrite,
         target_precondition: target_condition(&body)?,
     };
     let moved = move_path(
-        &state, tenant.id, caller, &request, &body.from, &body.to, options,
+        &state, tenant, &caller, &request, &body.from, &body.to, options,
     )
     .await
     .map(|response: MoveResponse| Json(response).into_response());
@@ -64,7 +66,7 @@ pub async fn move_handler(
         from: &body.from,
         to: &body.to,
     };
-    or_replay(&state, tenant.id, caller, &request, operation, moved).await
+    or_replay(&state, tenant, &caller, &request, operation, moved).await
 }
 
 #[utoipa::path(
@@ -76,12 +78,15 @@ pub async fn move_handler(
 )]
 pub async fn delete_folder_handler(
     State(state): State<AppState>,
-    Mutation { tenant, ctx }: Mutation,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
     Json(body): Json<DeleteFolderRequest>,
 ) -> AppResult<Json<DeleteFolderResponse>> {
-    check_requested_path(&tenant.caller, &body.path)?;
+    check_requested_path(&caller, &body.path)?;
     Ok(Json(
-        delete_folder(&state, tenant.id, &tenant.caller, &ctx, &body.path).await?,
+        delete_folder(&state, tenant, &caller, &ctx, &body.path).await?,
     ))
 }
 
@@ -94,11 +99,14 @@ pub async fn delete_folder_handler(
 )]
 pub async fn edit_handler(
     State(state): State<AppState>,
-    Mutation { tenant, ctx }: Mutation,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
     Json(body): Json<EditRequest>,
 ) -> AppResult<Response> {
-    check_requested_path(&tenant.caller, &body.path)?;
-    let entry = edit_file(&state, tenant.id, &tenant.caller, &ctx, &body).await?;
+    check_requested_path(&caller, &body.path)?;
+    let entry = edit_file(&state, tenant, &caller, &ctx, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))
 }
 
@@ -111,10 +119,13 @@ pub async fn edit_handler(
 )]
 pub async fn metadata_handler(
     State(state): State<AppState>,
-    Mutation { tenant, ctx }: Mutation,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
     Json(body): Json<SetMetadataRequest>,
 ) -> AppResult<Response> {
-    check_requested_path(&tenant.caller, &body.path)?;
-    let entry = set_metadata(&state, tenant.id, &tenant.caller, &ctx, &body).await?;
+    check_requested_path(&caller, &body.path)?;
+    let entry = set_metadata(&state, tenant, &caller, &ctx, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))
 }
