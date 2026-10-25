@@ -353,6 +353,110 @@ mod tests {
         });
     }
 
+    /// Every `limits.*` key, each set to a distinct value, lands in its own field.
+    #[test]
+    fn every_limits_env_key_sets_its_field() {
+        const KEYS: [&str; 34] = [
+            "max_file_bytes",
+            "inline_text_max_bytes",
+            "edit_blob_max_bytes",
+            "write_batch_max_items",
+            "write_batch_max_bytes",
+            "read_batch_max_bytes",
+            "list_max",
+            "large_upload_concurrency",
+            "upload_part_bytes",
+            "upload_parts_in_flight",
+            "max_link_hops",
+            "metadata_header_max_bytes",
+            "context_header_max_bytes",
+            "presign_ttl_secs",
+            "snapshot_retention_days",
+            "snapshot_keep_last",
+            "max_inline_text_setting",
+            "metadata_max_bytes",
+            "batch_max_paths",
+            "search_link_depth",
+            "search_max_scopes",
+            "glob_max",
+            "glob_default",
+            "search_time_budget_ms",
+            "grep_max",
+            "grep_default",
+            "grep_max_scan_bytes",
+            "grep_max_context",
+            "regex_size_limit",
+            "tree_default_depth",
+            "tree_max_depth",
+            "tree_per_dir",
+            "tree_max_entries",
+            "db_max_connections",
+        ];
+        const FIRST_VALUE: usize = 101;
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            for (offset, key) in KEYS.iter().enumerate() {
+                let value = FIRST_VALUE + offset;
+                jail.set_env(format!("AGENT_FS_LIMITS__{}", key.to_uppercase()), value);
+            }
+            let limits = Config::load(Some(Path::new("agent-fs.toml")))?.limits;
+            assert_eq!(limits.max_file_bytes, 101);
+            assert_eq!(limits.inline_text_max_bytes, 102);
+            assert_eq!(limits.edit_blob_max_bytes, 103);
+            assert_eq!(limits.write_batch_max_items, 104);
+            assert_eq!(limits.write_batch_max_bytes, 105);
+            assert_eq!(limits.read_batch_max_bytes, 106);
+            assert_eq!(limits.list_max, 107);
+            assert_eq!(limits.large_upload_concurrency, 108);
+            assert_eq!(limits.upload_part_bytes, 109);
+            assert_eq!(limits.upload_parts_in_flight, 110);
+            assert_eq!(limits.max_link_hops, 111);
+            assert_eq!(limits.metadata_header_max_bytes, 112);
+            assert_eq!(limits.context_header_max_bytes, 113);
+            assert_eq!(limits.presign_ttl_secs, 114);
+            assert_eq!(limits.snapshot_retention_days, 115);
+            assert_eq!(limits.snapshot_keep_last, 116);
+            assert_eq!(limits.max_inline_text_setting, 117);
+            assert_eq!(limits.metadata_max_bytes, 118);
+            assert_eq!(limits.batch_max_paths, 119);
+            assert_eq!(limits.search_link_depth, 120);
+            assert_eq!(limits.search_max_scopes, 121);
+            assert_eq!(limits.glob_max, 122);
+            assert_eq!(limits.glob_default, 123);
+            assert_eq!(limits.search_time_budget_ms, 124);
+            assert_eq!(limits.grep_max, 125);
+            assert_eq!(limits.grep_default, 126);
+            assert_eq!(limits.grep_max_scan_bytes, 127);
+            assert_eq!(limits.grep_max_context, 128);
+            assert_eq!(limits.regex_size_limit, 129);
+            assert_eq!(limits.tree_default_depth, 130);
+            assert_eq!(limits.tree_max_depth, 131);
+            assert_eq!(limits.tree_per_dir, 132);
+            assert_eq!(limits.tree_max_entries, 133);
+            assert_eq!(limits.db_max_connections, 134);
+            Ok(())
+        });
+    }
+
+    /// The same keys in the config file parse like the env vars.
+    #[test]
+    fn limits_file_keys_set_their_fields() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "agent-fs.toml",
+                &format!(
+                    "{MINIMAL}\n[limits]\nmax_link_hops = 3\nsearch_time_budget_ms = 250\npresign_ttl_secs = 60\ndb_max_connections = 7\n"
+                ),
+            )?;
+            let limits = Config::load(Some(Path::new("agent-fs.toml")))?.limits;
+            assert_eq!(limits.max_link_hops, 3);
+            assert_eq!(limits.search_time_budget_ms, 250);
+            assert_eq!(limits.presign_ttl_secs, 60);
+            assert_eq!(limits.db_max_connections, 7);
+            Ok(())
+        });
+    }
+
     #[test]
     fn limits_that_must_be_positive_are_validated() {
         let positive = [
