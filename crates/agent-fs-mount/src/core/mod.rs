@@ -15,7 +15,7 @@ mod write;
 pub(crate) use binding::Binding;
 pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
-pub(crate) use own_changes::{OwnChange, OwnChangeLog};
+pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
 pub use shutdown::ShutdownReport;
 pub(crate) use virtual_node::VirtualNode;

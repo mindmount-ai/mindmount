@@ -14,6 +14,7 @@ pub(crate) mod locks;
 pub(crate) mod meta;
 pub mod names;
 pub mod notify;
+pub(crate) mod own_change_log;
 pub(crate) mod prefetch;
 pub mod remote;
 #[cfg(target_os = "linux")]

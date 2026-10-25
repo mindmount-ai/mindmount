@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-use crate::core::OwnChangeLog;
+use crate::own_change_log::OwnChangeLog;
 use crate::remote::Fresh;
 
 /// Server metadata per path, stamped with the time its request was *sent*. Keyed by the
