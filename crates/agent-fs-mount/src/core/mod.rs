@@ -1,10 +1,12 @@
 mod dir;
 mod lookup;
 mod namespace;
+mod own_changes;
 mod read;
 mod shutdown;
 mod write;
 
+pub(crate) use own_changes::OwnChange;
 pub use shutdown::ShutdownReport;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -25,7 +27,7 @@ use crate::content::{ContentCache, ContentKey};
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::inodes::{InodeTable, Origin};
 use crate::locks::{InodeGuard, InodeLocks};
-use crate::meta::{MetaCache, Scope};
+use crate::meta::MetaCache;
 use crate::names::join_errno;
 use crate::notify::KernelNotifier;
 use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
@@ -336,14 +338,6 @@ impl MountCore {
         self.attr_of(path, winner.as_ref().unwrap_or(&meta))
     }
 
-    /// Stores the server's answer to this mount's own change of `path` (an upload, an
-    /// exclusive create): answers to requests sent before it are older from now on.
-    pub(crate) fn record_own_meta(&self, path: &FsPath, meta: EntryMeta) -> Attr {
-        let attr = self.attr_of(path, &meta);
-        self.inner.meta.lock().unwrap().put_own(path.clone(), meta);
-        attr
-    }
-
     /// The attributes of an entry this mount answers for without a server record: writable,
     /// changed now.
     pub(crate) fn local_attr(&self, ino: Ino, kind: Kind, size: u64) -> Attr {
@@ -525,38 +519,6 @@ impl MountCore {
     /// Test seam: whether this mount still keeps per-file facts for `ino`.
     pub fn tracks_file_state(&self, ino: Ino) -> bool {
         self.inner.files.lock().unwrap().contains_key(&ino)
-    }
-
-    /// Implicit folders above `path` may vanish or appear with it: drop their records (an
-    /// answer about them sent before now is older than this change).
-    pub(crate) fn invalidate_ancestors(&self, path: &FsPath) {
-        self.invalidate_snapshots(path);
-        let mut meta = self.inner.meta.lock().unwrap();
-        for ancestor in path.ancestors() {
-            meta.own_change(&ancestor, Scope::Path);
-        }
-    }
-
-    /// This mount changed `path`: a subtree read taken before the change would hide it.
-    /// A snapshot rooted at or below `path` is dropped; one that covers `path` keeps
-    /// answering for every folder the change did not touch.
-    pub(crate) fn invalidate_snapshots(&self, path: &FsPath) {
-        let freshness = self.inner.config.metadata_freshness;
-        let mut snapshots = self.inner.snapshots.lock().unwrap();
-        snapshots
-            .published
-            .retain(|snapshot| !snapshot.root.is_same_or_descendant_of(path));
-        for snapshot in snapshots
-            .published
-            .iter()
-            .filter(|snapshot| snapshot.covers(path))
-        {
-            snapshot.invalidate(path);
-        }
-        snapshots
-            .own_changes
-            .retain(|(at, _)| at.elapsed() < freshness);
-        snapshots.own_changes.push((Instant::now(), path.clone()));
     }
 
     /// The fresh subtree read that covers `path`, if any. Expired reads are dropped here.

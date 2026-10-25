@@ -18,7 +18,7 @@ use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::names::{NameCheck, check_new_name, join_errno};
 
-use super::{CachedWhole, Handle, MountCore, RecordOnFailure};
+use super::{CachedWhole, Handle, MountCore, OwnChange, RecordOnFailure};
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
@@ -134,11 +134,8 @@ impl MountCore {
                     self.remote_failure(Op::ExclusiveCreate, &path, &error, RecordOnFailure::Keep)
                 })?;
             state.base_etag = meta.etag.clone();
-            self.inner.inodes.lock().unwrap().mark_on_server(&path);
-            let ino = self.record_own_meta(&path, meta).ino;
-            // The file is on the server now, not local: a subtree read must not hide it.
-            self.invalidate_ancestors(&path);
-            ino
+            self.apply_own_change(&path, OwnChange::Created { meta });
+            self.inner.inodes.lock().unwrap().ino_for(&path, Kind::File)
         } else {
             state.dirty = true;
             state.on_server = false;
@@ -614,9 +611,7 @@ impl MountCore {
                 file.kernel_version = version;
             }
         }
-        self.inner.inodes.lock().unwrap().mark_on_server(path);
-        self.invalidate_snapshots(path);
-        self.record_own_meta(path, meta);
+        self.apply_own_change(path, OwnChange::Wrote { meta });
     }
 
     /// Keeps a just-saved small file in the content cache, so the next open needs no `GET`.

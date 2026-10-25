@@ -4,10 +4,9 @@ use uuid::Uuid;
 use crate::attr::{Entry, Ino, Kind, ROOT_INO, STATUS_DIR_INO};
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
-use crate::meta::Scope;
 use crate::names::{STATUS_DIR_NAME, join_errno};
 
-use super::{MountCore, RecordOnFailure};
+use super::{MountCore, OwnChange, RecordOnFailure};
 
 /// What `rename` found at the destination.
 enum Target {
@@ -143,16 +142,7 @@ impl MountCore {
             .map_err(|error| {
                 self.remote_failure(Op::Delete, &path, &error, RecordOnFailure::Keep)
             })?;
-        let removed = self.inner.inodes.lock().unwrap().detach(&path);
-        if let Some(removed) = removed {
-            self.forget_orphaned_file(removed);
-        }
-        self.inner
-            .meta
-            .lock()
-            .unwrap()
-            .own_change(&path, Scope::Path);
-        self.invalidate_ancestors(&path);
+        self.apply_own_change(&path, OwnChange::Removed);
         Ok(())
     }
 
@@ -248,25 +238,12 @@ impl MountCore {
                     .await?;
             }
         }
-        let replaced = {
-            let mut inodes = self.inner.inodes.lock().unwrap();
-            if source_origin != Some(Origin::LocalFolder) {
-                // The server now has `to`, so a folder made by `mkdir` above it exists there
-                // too and must be listed from the server (else the moved entry is hidden).
-                inodes.mark_on_server(&to);
-            }
-            inodes.rename(&from, &to)
+        let change = if source_origin == Some(Origin::LocalFolder) {
+            OwnChange::MovedLocalFolder { to }
+        } else {
+            OwnChange::Moved { to }
         };
-        if let Some(replaced) = replaced {
-            self.forget_orphaned_file(replaced);
-        }
-        {
-            let mut meta = self.inner.meta.lock().unwrap();
-            meta.own_change(&from, Scope::Subtree);
-            meta.own_change(&to, Scope::Subtree);
-        }
-        self.invalidate_ancestors(&from);
-        self.invalidate_ancestors(&to);
+        self.apply_own_change(&from, change);
         Ok(())
     }
 
