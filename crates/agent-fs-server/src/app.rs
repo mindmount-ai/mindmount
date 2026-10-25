@@ -19,7 +19,7 @@ use crate::blobs::{BlobStore, build_blob_store};
 use crate::config::{AuthMode, Config};
 use crate::db::Db;
 use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
-use crate::store::access::obstruction_answer;
+use crate::store::access::Access;
 use crate::tenancy::{EffectiveSettings, TenantRegistry};
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -141,7 +141,9 @@ async fn answer_for_caller(
     let caller = state.auth.authenticate(headers).await?;
     let tenant = state.tenant_id(&caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    obstruction_answer(&mut tx, tenant, &caller, obstruction).await
+    Access::new(tenant, &caller)
+        .obstruction_answer(&mut tx, obstruction)
+        .await
 }
 
 /// Runs inside `request_id`, which has set the header by then. The requested URI is not

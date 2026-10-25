@@ -4,7 +4,7 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Perm, carrier_perm, check_route, link_target_visible, readable_carrier_ids};
+use super::access::{Access, Perm, link_target_visible};
 use super::acl::stored_path;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
@@ -93,8 +93,9 @@ pub async fn create_link(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 let LockedLink { link, target: goal } = resolved;
-                check_route(tx, tenant, caller, link).await?;
-                check_route(tx, tenant, caller, goal).await?;
+                let mut access = Access::new(tenant, caller);
+                access.check_route(tx, link).await?;
+                access.check_route(tx, goal).await?;
 
                 if link.node.is_some() || has_descendants(tx, tenant, &link.physical).await? {
                     return Err(AppError::already_exists(path));
@@ -196,7 +197,9 @@ pub async fn delete_link(
         "the link change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                check_route(tx, tenant, caller, resolved).await?;
+                Access::new(tenant, caller)
+                    .check_route(tx, resolved)
+                    .await?;
                 let link = match &resolved.node {
                     Some(node) if node.kind == NodeKind::Link => node.clone(),
                     Some(_) => return Err(AppError::invalid_request("path is not a link").at(path)),
@@ -230,36 +233,37 @@ pub async fn delete_link(
     .await
 }
 
-/// The caller's permission on a link's target, or `None` when the link must stay hidden
-/// (`link_target_visible`). A folder target seen only through readable content below it
-/// grants nothing on its own node.
-pub async fn link_target_perm(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    link: &NodeRow,
-) -> AppResult<Option<Perm>> {
-    let target_id = link
-        .target_id
-        .ok_or_else(|| AppError::internal("link without a target"))?;
-    let target = fetch_node(conn, tenant, target_id).await?;
-    let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    let visible = link_target_visible(
-        conn,
-        tenant,
-        caller,
-        &stored_path(&target.path)?,
-        target.acl_node_id,
-        target.kind,
-        readable.as_deref(),
-    )
-    .await?;
-    if !visible {
-        return Ok(None);
+impl Access<'_> {
+    /// The caller's permission on a link's target, or `None` when the link must stay hidden
+    /// (`link_target_visible`). A folder target seen only through readable content below it
+    /// grants nothing on its own node.
+    pub async fn link_target_perm(
+        &mut self,
+        conn: &mut PgConnection,
+        link: &NodeRow,
+    ) -> AppResult<Option<Perm>> {
+        let target_id = link
+            .target_id
+            .ok_or_else(|| AppError::internal("link without a target"))?;
+        let target = fetch_node(conn, self.tenant, target_id).await?;
+        let readable = self.readable(conn).await?;
+        let visible = link_target_visible(
+            conn,
+            self.tenant,
+            self.caller,
+            &stored_path(&target.path)?,
+            target.acl_node_id,
+            target.kind,
+            readable.as_deref(),
+        )
+        .await?;
+        if !visible {
+            return Ok(None);
+        }
+        let perm = self.perm(conn, target.acl_node_id).await?;
+        Ok(Some(Perm {
+            read: perm.read,
+            write: perm.read && perm.write,
+        }))
     }
-    let perm = carrier_perm(conn, tenant, caller, target.acl_node_id).await?;
-    Ok(Some(Perm {
-        read: perm.read,
-        write: perm.read && perm.write,
-    }))
 }

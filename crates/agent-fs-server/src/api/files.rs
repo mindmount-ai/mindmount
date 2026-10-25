@@ -24,11 +24,11 @@ use crate::auth::Caller;
 use crate::blobs::{BlobKey, ByteRange};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
-use crate::store::access::{Need, check_requested_path};
+use crate::store::access::{Access, Need, check_requested_path};
 use crate::store::audit::RequestContext;
 use crate::store::files::{
-    Precondition, WriteRequest, blob_object_key, check_existing_file, check_file_write,
-    commit_write, delete_file, delete_orphaned_upload, read_inline_content, validate_external_key,
+    Precondition, WriteRequest, blob_object_key, commit_write, delete_file, delete_orphaned_upload,
+    read_inline_content, validate_external_key,
 };
 use crate::store::history::visible_snapshot;
 use crate::store::idempotency::KeyedOperation;
@@ -63,7 +63,11 @@ async fn preflight_write(
         state.config.limits.max_link_hops,
     )
     .await?;
-    check_file_write(&mut tx, tenant, caller, &resolved).await?;
+    let mut access = Access::new(tenant, caller);
+    let below = access.node_below_free_path(&mut tx, &resolved).await?;
+    access
+        .check_file_write(&mut tx, &resolved, below.as_ref())
+        .await?;
     tx.rollback().await?;
     Ok(())
 }
@@ -245,10 +249,13 @@ async fn load_file(
         state.config.limits.max_link_hops,
     )
     .await?;
-    let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Read).await?;
+    let mut access = Access::new(tenant, caller);
+    let (node, _) = access
+        .check_existing_file(&mut tx, &resolved, Need::Read)
+        .await?;
     let read = match request.query.at_change {
         Some(change_id) => {
-            load_snapshot_read(state, &mut tx, tenant, caller, node, change_id, request).await?
+            load_snapshot_read(state, &mut tx, &mut access, node, change_id, request).await?
         }
         None => load_live_read(state, &mut tx, tenant, node, request).await?,
     };
@@ -297,13 +304,13 @@ async fn load_live_read(
 async fn load_snapshot_read(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     node: NodeRow,
     change_id: i64,
     request: &ReadRequest<'_>,
 ) -> AppResult<Result<FileRead, Response>> {
-    let snapshot = visible_snapshot(conn, tenant, caller, change_id)
+    let tenant = access.tenant;
+    let snapshot = visible_snapshot(conn, access, change_id)
         .await?
         .filter(|snapshot| snapshot.node_id == node.id)
         .ok_or_else(|| AppError::not_found(request.path))?;
@@ -535,7 +542,9 @@ async fn load_for_append(
         state.config.limits.max_link_hops,
     )
     .await?;
-    let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Write).await?;
+    let (node, _) = Access::new(tenant, caller)
+        .check_existing_file(&mut tx, &resolved, Need::Write)
+        .await?;
     if (node.id, node.version) != (base.node_id, base.version) {
         return Err(AppError::version_conflict("file changed since it was read"));
     }

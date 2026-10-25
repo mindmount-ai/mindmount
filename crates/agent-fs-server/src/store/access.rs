@@ -36,7 +36,7 @@ fn principal_match(user_param: usize, groups_param: usize) -> String {
 }
 
 /// ACL entries on one carrier, combined across matching principals, capped by token scopes.
-pub async fn carrier_perm(
+async fn carrier_perm(
     conn: &mut PgConnection,
     tenant: Uuid,
     caller: &Caller,
@@ -86,23 +86,7 @@ pub fn check_requested_path(caller: &Caller, requested: &FsPath) -> AppResult<()
     Ok(())
 }
 
-/// Whether the route to a path may be used at all: the token's `paths` cover the requested
-/// and the physical path, and every link on the way is readable. Run it before any
-/// "something below is readable" fallback, so that the fallback never makes a hidden link
-/// usable. Errors name the requested path, never the physical one.
-///
-/// The order matters: a hidden link whose target lies outside `paths` must answer
-/// `not_found`, so the physical path is only checked once the links are known readable.
-pub async fn check_route(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-) -> AppResult<()> {
-    check_route_cached(conn, tenant, caller, resolved, &mut PermCache::default()).await
-}
-
-/// `check_route`, then read (and for `Need::Write`, write) access on the node's carrier.
+/// `Access::check` for a single question, with no other check to share lookups with.
 pub async fn check(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -110,28 +94,22 @@ pub async fn check(
     resolved: &Resolved,
     need: Need,
 ) -> AppResult<Perm> {
-    check_cached(
-        conn,
-        tenant,
-        caller,
-        resolved,
-        need,
-        &mut PermCache::default(),
-    )
-    .await
+    Access::new(tenant, caller)
+        .check(conn, resolved, need)
+        .await
 }
 
 /// What one request already looked up about the caller's access, so that each carrier's
 /// permission and the readable-carrier set are queried at most once.
 #[derive(Debug, Default)]
-pub struct PermCache {
+struct PermCache {
     perms: HashMap<Uuid, Perm>,
     /// `readable_carrier_ids`, once looked up.
     readable: Option<Option<Arc<[Uuid]>>>,
 }
 
 impl PermCache {
-    pub async fn perm(
+    async fn perm(
         &mut self,
         conn: &mut PgConnection,
         tenant: Uuid,
@@ -146,8 +124,7 @@ impl PermCache {
         Ok(perm)
     }
 
-    /// The carriers the caller may read (`None`: no filter), looked up once.
-    pub async fn readable(
+    async fn readable(
         &mut self,
         conn: &mut PgConnection,
         tenant: Uuid,
@@ -164,103 +141,178 @@ impl PermCache {
     }
 }
 
-/// The concealment order for a route, in one place: the token's `paths` on the requested
-/// path, then every traversed link readable (`not_found` otherwise), then `paths` on the
-/// physical path.
-pub async fn check_route_cached(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    cache: &mut PermCache,
-) -> AppResult<()> {
-    check_requested_path(caller, &resolved.requested)?;
-    for link in &resolved.traversed_links {
-        if !cache
-            .perm(conn, tenant, caller, link.link_carrier)
-            .await?
-            .read
-        {
-            return Err(AppError::not_found(&resolved.requested));
+/// One caller's access to one tenant, for the permission checks of one transaction. Every
+/// lookup is cached for its lifetime, so it must not outlive a write to the ACL entries it
+/// may have read.
+pub(crate) struct Access<'a> {
+    pub tenant: Uuid,
+    pub caller: &'a Caller,
+    perms: PermCache,
+}
+
+impl<'a> Access<'a> {
+    pub fn new(tenant: Uuid, caller: &'a Caller) -> Self {
+        Self {
+            tenant,
+            caller,
+            perms: PermCache::default(),
         }
     }
-    if !paths_allow(caller, &[&resolved.physical]) {
-        return Err(AppError::forbidden(OUTSIDE_PATHS));
-    }
-    Ok(())
-}
 
-/// `check` with every carrier queried at most once per cache.
-pub async fn check_cached(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    need: Need,
-    cache: &mut PermCache,
-) -> AppResult<Perm> {
-    check_route_cached(conn, tenant, caller, resolved, cache).await?;
-    check_carrier_cached(conn, tenant, caller, resolved, need, cache).await
-}
+    /// The caller's permission on one carrier: its ACL entries capped by the token's scopes.
+    pub async fn perm(&mut self, conn: &mut PgConnection, carrier: Uuid) -> AppResult<Perm> {
+        self.perms
+            .perm(conn, self.tenant, self.caller, carrier)
+            .await
+    }
 
-/// The carrier part of `check_cached`, for callers that checked the route already.
-pub async fn check_carrier_cached(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    need: Need,
-    cache: &mut PermCache,
-) -> AppResult<Perm> {
-    let perm = cache
-        .perm(conn, tenant, caller, resolved.carrier_id)
-        .await?;
-    if !perm.read {
-        return Err(AppError::not_found(&resolved.requested));
+    pub async fn can_read(&mut self, conn: &mut PgConnection, carrier: Uuid) -> AppResult<bool> {
+        Ok(self.perm(conn, carrier).await?.read)
     }
-    if need == Need::Write && !perm.write {
-        return Err(AppError::forbidden("no write access"));
-    }
-    Ok(perm)
-}
 
-/// A folder is visible when the caller can read its own node, or when something under it is
-/// readable (folders on the way to shared content). An anchor the caller cannot read is
-/// therefore visible exactly like an implicit folder. Returns `None` when the folder is not
-/// visible, and otherwise the caller's permission on the folder's carrier, with `read` (and
-/// so `write`) false when only the descendant fallback makes it visible: nothing about the
-/// folder's own node may then be shown.
-///
-/// The route (token paths, links on the way) is checked first, with its errors propagated:
-/// the descendant fallback must never make a hidden link usable.
-pub async fn folder_visibility(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    cache: &mut PermCache,
-) -> AppResult<Option<Perm>> {
-    check_route_cached(conn, tenant, caller, resolved, cache).await?;
-    let perm = cache
-        .perm(conn, tenant, caller, resolved.carrier_id)
-        .await?;
-    if resolved.node.is_some() && perm.read {
-        return Ok(Some(perm));
+    /// The carriers the caller may read (`None`: no filter).
+    pub async fn readable(&mut self, conn: &mut PgConnection) -> AppResult<Option<Arc<[Uuid]>>> {
+        self.perms.readable(conn, self.tenant, self.caller).await
     }
-    let readable = cache.readable(conn, tenant, caller).await?;
-    if !has_readable_descendant(conn, tenant, &resolved.physical, readable.as_deref()).await? {
-        return Ok(None);
+
+    /// Whether the route to a path may be used at all: the token's `paths` cover the
+    /// requested and the physical path, and every link on the way is readable. Run it before
+    /// any "something below is readable" fallback, so that the fallback never makes a hidden
+    /// link usable. Errors name the requested path, never the physical one.
+    ///
+    /// The order matters: a hidden link whose target lies outside `paths` must answer
+    /// `not_found`, so the physical path is only checked once the links are known readable.
+    pub async fn check_route(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+    ) -> AppResult<()> {
+        check_requested_path(self.caller, &resolved.requested)?;
+        for link in &resolved.traversed_links {
+            if !self.can_read(conn, link.link_carrier).await? {
+                return Err(AppError::not_found(&resolved.requested));
+            }
+        }
+        if !paths_allow(self.caller, &[&resolved.physical]) {
+            return Err(AppError::forbidden(OUTSIDE_PATHS));
+        }
+        Ok(())
     }
-    Ok(Some(Perm {
-        read: perm.read,
-        write: perm.read && perm.write,
-    }))
+
+    /// `check_route`, then read (and for `Need::Write`, write) access on the node's carrier.
+    pub async fn check(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+        need: Need,
+    ) -> AppResult<Perm> {
+        self.check_route(conn, resolved).await?;
+        self.check_carrier(conn, resolved, need).await
+    }
+
+    /// The carrier part of `check`, for callers that checked the route already.
+    pub async fn check_carrier(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+        need: Need,
+    ) -> AppResult<Perm> {
+        let perm = self.perm(conn, resolved.carrier_id).await?;
+        if !perm.read {
+            return Err(AppError::not_found(&resolved.requested));
+        }
+        if need == Need::Write && !perm.write {
+            return Err(AppError::forbidden("no write access"));
+        }
+        Ok(perm)
+    }
+
+    /// A folder is visible when the caller can read its own node, or when something under it
+    /// is readable (folders on the way to shared content). An anchor the caller cannot read
+    /// is therefore visible exactly like an implicit folder. Returns `None` when the folder
+    /// is not visible, and otherwise the caller's permission on the folder's carrier, with
+    /// `read` (and so `write`) false when only the descendant fallback makes it visible:
+    /// nothing about the folder's own node may then be shown.
+    ///
+    /// The route (token paths, links on the way) is checked first, with its errors
+    /// propagated: the descendant fallback must never make a hidden link usable.
+    pub async fn folder_visibility(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+    ) -> AppResult<Option<Perm>> {
+        self.check_route(conn, resolved).await?;
+        let perm = self.perm(conn, resolved.carrier_id).await?;
+        if resolved.node.is_some() && perm.read {
+            return Ok(Some(perm));
+        }
+        let readable = self.readable(conn).await?;
+        let physical = &resolved.physical;
+        if !has_readable_descendant(conn, self.tenant, physical, readable.as_deref()).await? {
+            return Ok(None);
+        }
+        Ok(Some(Perm {
+            read: perm.read,
+            write: perm.read && perm.write,
+        }))
+    }
+
+    /// The shared rule for a path that may hold a file, a link or a folder: a file or link
+    /// needs `need` on its own carrier (with `check`'s errors), anything else is a folder
+    /// that must be visible.
+    pub async fn classify_target<'r>(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &'r Resolved,
+        need: Need,
+    ) -> AppResult<Target<'r>> {
+        if let Some(node) = resolved
+            .node
+            .as_ref()
+            .filter(|node| node.kind != NodeKind::Dir)
+        {
+            let perm = self.check(conn, resolved, need).await?;
+            return Ok(Target::Entry(node, perm));
+        }
+        Ok(match self.folder_visibility(conn, resolved).await? {
+            Some(perm) => Target::Folder(perm),
+            None => Target::Hidden,
+        })
+    }
+
+    /// The answer for a structural error caused by `obstruction`, decided in `check_route`'s
+    /// order: `None` reveals the error. The obstructing node must also lie inside the token's
+    /// paths, since the error tells that something is there.
+    pub async fn obstruction_answer(
+        &mut self,
+        conn: &mut PgConnection,
+        obstruction: &Obstruction,
+    ) -> AppResult<Option<AppError>> {
+        let outside_paths = || Some(obstruction.replaced_by(AppError::forbidden(OUTSIDE_PATHS)));
+        if !paths_allow(self.caller, &[&obstruction.requested]) {
+            return Ok(outside_paths());
+        }
+        for carrier in &obstruction.link_carriers {
+            if !self.can_read(conn, *carrier).await? {
+                return Ok(Some(obstruction.concealed()));
+            }
+        }
+        if !paths_allow(self.caller, &[&obstruction.physical]) {
+            return Ok(outside_paths());
+        }
+        if !paths_allow(self.caller, &[&obstruction.path])
+            || !self.can_read(conn, obstruction.node_carrier).await?
+        {
+            return Ok(Some(obstruction.concealed()));
+        }
+        Ok(None)
+    }
 }
 
 /// Whether a link may be shown, since its `link_target` names its target: the target must
 /// lie inside the token's paths and be readable, or, for a folder target, be visible through
-/// readable content below it, as `folder_visibility` shows a folder. `stat`, `list` and
-/// `lookup` all decide with this.
+/// readable content below it, as `Access::folder_visibility` shows a folder. `stat`, `list`
+/// and `lookup` all decide with this.
 pub async fn link_target_visible(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -286,68 +338,11 @@ pub async fn link_target_visible(
 pub enum Target<'a> {
     /// A file or link, with the needed access on its carrier.
     Entry(&'a NodeRow, Perm),
-    /// A folder (an anchor or an implicit folder) the caller can see; see `folder_visibility`.
+    /// A folder (an anchor or an implicit folder) the caller can see; see
+    /// `Access::folder_visibility`.
     Folder(Perm),
     /// Nothing the caller can see.
     Hidden,
-}
-
-/// The shared rule for a path that may hold a file, a link or a folder: a file or link
-/// needs `need` on its own carrier (with `check`'s errors), anything else is a folder that
-/// must be visible.
-pub async fn classify_target<'a>(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &'a Resolved,
-    need: Need,
-    cache: &mut PermCache,
-) -> AppResult<Target<'a>> {
-    if let Some(node) = resolved
-        .node
-        .as_ref()
-        .filter(|node| node.kind != NodeKind::Dir)
-    {
-        let perm = check_cached(conn, tenant, caller, resolved, need, cache).await?;
-        return Ok(Target::Entry(node, perm));
-    }
-    Ok(
-        match folder_visibility(conn, tenant, caller, resolved, cache).await? {
-            Some(perm) => Target::Folder(perm),
-            None => Target::Hidden,
-        },
-    )
-}
-
-/// The answer for a structural error caused by `obstruction`, decided in `check_route`'s
-/// order: `None` reveals the error. The obstructing node must also lie inside the token's
-/// paths, since the error tells that something is there.
-pub async fn obstruction_answer(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    obstruction: &Obstruction,
-) -> AppResult<Option<AppError>> {
-    let outside_paths = || Some(obstruction.replaced_by(AppError::forbidden(OUTSIDE_PATHS)));
-    if !paths_allow(caller, &[&obstruction.requested]) {
-        return Ok(outside_paths());
-    }
-    for carrier in &obstruction.link_carriers {
-        if !carrier_perm(conn, tenant, caller, *carrier).await?.read {
-            return Ok(Some(obstruction.concealed()));
-        }
-    }
-    if !paths_allow(caller, &[&obstruction.physical]) {
-        return Ok(outside_paths());
-    }
-    if !paths_allow(caller, &[&obstruction.path])
-        || !carrier_perm(conn, tenant, caller, obstruction.node_carrier)
-            .await?
-            .read
-    {
-        return Ok(Some(obstruction.concealed()));
-    }
-    Ok(None)
 }
 
 /// Carriers the caller may read, for `acl_node_id = ANY(..)` filters. `None` means no filter.

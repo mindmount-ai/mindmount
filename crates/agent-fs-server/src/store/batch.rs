@@ -11,18 +11,15 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
-use super::access::{
-    Need, Perm, PermCache, check_requested_path, check_route, link_target_visible,
-    obstruction_answer, paths_allow, readable_carrier_ids,
-};
+use super::access::{Access, Need, Perm, check_requested_path, link_target_visible, paths_allow};
 use super::acl::stored_path;
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
 };
 use super::edit::validate_metadata;
 use super::files::{
-    check_existing_file_cached, check_file_write_cached, guess_media_type,
-    is_external_key_violation, nodes_below, reject_nodes_below, validate_external_key,
+    guess_media_type, is_external_key_violation, nodes_below, reject_nodes_below,
+    validate_external_key,
 };
 use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
@@ -270,8 +267,8 @@ async fn write_locked_batch(
     items: &[WriteBatchItem],
     resolved: &[Resolved],
 ) -> AppResult<Vec<EntryMeta>> {
-    let mut cache = PermCache::default();
-    let readable = cache.readable(conn, tenant, caller).await?;
+    let mut access = Access::new(tenant, caller);
+    let readable = access.readable(conn).await?;
     let new_paths: Vec<&FsPath> = resolved
         .iter()
         .filter(|r| r.node.is_none())
@@ -280,7 +277,8 @@ async fn write_locked_batch(
     let below = nodes_below(conn, tenant, &new_paths, readable.as_deref()).await?;
     for (index, r) in resolved.iter().enumerate() {
         let below = below.get(r.physical.as_str());
-        check_file_write_cached(conn, tenant, caller, r, below, &mut cache)
+        access
+            .check_file_write(conn, r, below)
             .await
             .map_err(at(index))?;
         reject_nodes_below(r, below, readable.as_deref()).map_err(at(index))?;
@@ -687,8 +685,7 @@ fn failed_item(path: &FsPath, code: ErrorCode) -> ReadBatchLine {
 /// server error fails the whole batch.
 async fn item_error_code(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     error: AppError,
 ) -> AppResult<ErrorCode> {
     if error.status().is_server_error() {
@@ -697,7 +694,8 @@ async fn item_error_code(
     let Some(obstruction) = &error.obstruction else {
         return Ok(error.code);
     };
-    Ok(obstruction_answer(conn, tenant, caller, obstruction)
+    Ok(access
+        .obstruction_answer(conn, obstruction)
         .await?
         .map_or(error.code, |answer| answer.code))
 }
@@ -706,18 +704,19 @@ async fn item_error_code(
 /// the route and the file itself, each answered as the single-file read would.
 async fn read_item(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     resolved: AppResult<Resolved>,
-    cache: &mut PermCache,
 ) -> AppResult<Result<(NodeRow, Perm), ErrorCode>> {
     let resolved = match resolved {
         Ok(resolved) => resolved,
-        Err(error) => return Ok(Err(item_error_code(conn, tenant, caller, error).await?)),
+        Err(error) => return Ok(Err(item_error_code(conn, access, error).await?)),
     };
-    match check_existing_file_cached(conn, tenant, caller, &resolved, Need::Read, cache).await {
+    match access
+        .check_existing_file(conn, &resolved, Need::Read)
+        .await
+    {
         Ok(file) => Ok(Ok(file)),
-        Err(error) => Ok(Err(item_error_code(conn, tenant, caller, error).await?)),
+        Err(error) => Ok(Err(item_error_code(conn, access, error).await?)),
     }
 }
 
@@ -882,7 +881,7 @@ async fn read_paths(
     )
     .await?
     .into_iter();
-    let mut cache = PermCache::default();
+    let mut access = Access::new(tenant, caller);
     let mut outcomes = Vec::with_capacity(paths.len());
     for allowed in allowed {
         let outcome = match allowed {
@@ -891,7 +890,7 @@ async fn read_paths(
                 let item = resolved
                     .next()
                     .ok_or_else(|| AppError::internal("no resolution for an allowed path"))?;
-                read_item(&mut tx, tenant, caller, item, &mut cache).await?
+                read_item(&mut tx, &mut access, item).await?
             }
         };
         outcomes.push(outcome);
@@ -1008,7 +1007,8 @@ async fn read_prefix(
         state.config.limits.max_link_hops,
     )
     .await?;
-    check_route(&mut tx, tenant, caller, &resolved).await?;
+    let mut access = Access::new(tenant, caller);
+    access.check_route(&mut tx, &resolved).await?;
     let mut after = walk_start(request.cursor.as_deref(), prefix, &resolved.physical)?;
     let (_, upper) = resolved.physical.descendant_bounds();
     let kinds: &[NodeKind] = if request.include_links_and_anchors {
@@ -1016,8 +1016,7 @@ async fn read_prefix(
     } else {
         &FILE_KINDS
     };
-    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
-    let mut cache = PermCache::default();
+    let readable = access.readable(&mut tx).await?;
     let mut lines = Vec::new();
     loop {
         let page: Vec<PrefixRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -1046,10 +1045,7 @@ async fn read_prefix(
             if !prefix_row_visible(&mut tx, tenant, caller, row, readable.as_deref()).await? {
                 continue;
             }
-            let can_write = cache
-                .perm(&mut tx, tenant, caller, row.node.acl_node_id)
-                .await?
-                .write;
+            let can_write = access.perm(&mut tx, row.node.acl_node_id).await?.write;
             candidates.push(Candidate::Entry {
                 shown: stored_path(&row.node.path)?.rebase(&resolved.physical, prefix),
                 node: &row.node,
@@ -1100,7 +1096,8 @@ pub async fn lookup(
         validate_external_key(key)?;
     }
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
+    let mut access = Access::new(tenant, caller);
+    let readable = access.readable(&mut tx).await?;
     let rows: Vec<LookupRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NODE_COLUMNS}, t.acl_node_id AS target_carrier, t.kind AS target_kind
          FROM {NODE_FROM}
@@ -1115,7 +1112,6 @@ pub async fn lookup(
     .fetch_all(&mut *tx)
     .await?;
 
-    let mut cache = PermCache::default();
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
         let path = stored_path(&row.node.path)?;
@@ -1144,10 +1140,7 @@ pub async fn lookup(
                 continue;
             }
         }
-        let can_write = cache
-            .perm(&mut tx, tenant, caller, row.node.acl_node_id)
-            .await?
-            .write;
+        let can_write = access.perm(&mut tx, row.node.acl_node_id).await?.write;
         entries.push(row.node.to_entry(&path, can_write));
     }
     tx.commit().await?;

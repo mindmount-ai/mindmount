@@ -5,11 +5,11 @@ use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 use uuid::Uuid;
 
-use super::access::Need;
+use super::access::{Access, Need};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{
-    Precondition, WriteRequest, check_existing_file, delete_orphaned_upload, fetch_node,
-    locked_version, read_text, write_locked,
+    Precondition, WriteRequest, delete_orphaned_upload, fetch_node, locked_version, read_text,
+    write_locked,
 };
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::resolver::FollowFinal;
@@ -82,7 +82,9 @@ pub async fn edit_file(
         "the edit",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
+                let (node, _) = Access::new(tenant, caller)
+                    .check_existing_file(tx, resolved, Need::Write)
+                    .await?;
                 let version = locked_version(tx, tenant, node.id).await?;
                 if edit.if_version.is_some_and(|expected| expected != version) {
                     return Err(AppError::version_conflict("file changed since it was read"));
@@ -165,7 +167,9 @@ pub async fn set_metadata(
         "the metadata change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
+                let (node, _) = Access::new(tenant, caller)
+                    .check_existing_file(tx, resolved, Need::Write)
+                    .await?;
                 let version = locked_version(tx, tenant, node.id).await?;
                 if body.if_version.is_some_and(|expected| expected != version) {
                     return Err(AppError::version_conflict("file changed since it was read"));

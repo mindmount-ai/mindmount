@@ -5,8 +5,7 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::carrier_perm;
-use crate::auth::Caller;
+use super::access::Access;
 use crate::error::{AppError, AppResult};
 
 /// A node at or under a subtree root, with what tree operations need to check and audit it.
@@ -39,18 +38,20 @@ pub async fn subtree(
     .await?)
 }
 
-/// All or nothing: the caller must be able to write every carrier the subtree's nodes use.
-pub async fn check_subtree_writable(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    rows: &[SubtreeRow],
-) -> AppResult<()> {
-    let carriers: HashSet<Uuid> = rows.iter().map(|row| row.acl_node_id).collect();
-    for carrier in carriers {
-        if !carrier_perm(conn, tenant, caller, carrier).await?.write {
-            return Err(AppError::forbidden("part of the subtree is not writable"));
+impl Access<'_> {
+    /// All or nothing: the caller must be able to write every carrier the subtree's nodes
+    /// use.
+    pub async fn check_subtree_writable(
+        &mut self,
+        conn: &mut PgConnection,
+        rows: &[SubtreeRow],
+    ) -> AppResult<()> {
+        let carriers: HashSet<Uuid> = rows.iter().map(|row| row.acl_node_id).collect();
+        for carrier in carriers {
+            if !self.perm(conn, carrier).await?.write {
+                return Err(AppError::forbidden("part of the subtree is not writable"));
+            }
         }
+        Ok(())
     }
-    Ok(())
 }

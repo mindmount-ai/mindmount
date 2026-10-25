@@ -5,9 +5,7 @@ use axum::http::StatusCode;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{
-    Need, PermCache, Target, carrier_perm, check_cached, check_route_cached, classify_target,
-};
+use super::access::{Access, Need, Target};
 use super::acl::{parent_carrier, stored_path};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
 use super::files::{delete_file_locked, locked_version};
@@ -15,7 +13,7 @@ use super::idempotency::{KeyedOperation, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
-use super::subtree::{SubtreeRow, check_subtree_writable, subtree};
+use super::subtree::{SubtreeRow, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -114,12 +112,10 @@ impl LockTarget for LockMove<'_> {
 /// visible; its carriers are checked for write access with the rest of the subtree.
 async fn check_source(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     source: &Resolved,
-    cache: &mut PermCache,
 ) -> AppResult<()> {
-    match classify_target(conn, tenant, caller, source, Need::Write, cache).await? {
+    match access.classify_target(conn, source, Need::Write).await? {
         Target::Entry(..) | Target::Folder(_) => Ok(()),
         Target::Hidden => Err(AppError::not_found(&source.requested)),
     }
@@ -148,12 +144,13 @@ async fn any_descendant(
 /// answers `not_found`; a free destination needs write access to its carrier.
 async fn check_destination(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     destination: &Resolved,
-    cache: &mut PermCache,
 ) -> AppResult<Destination> {
-    match classify_target(conn, tenant, caller, destination, Need::Read, cache).await? {
+    match access
+        .classify_target(conn, destination, Need::Read)
+        .await?
+    {
         Target::Entry(node, _) if node.kind == NodeKind::File => return Ok(Destination::File),
         Target::Entry(..) | Target::Folder(_) => return Ok(Destination::Occupied),
         Target::Hidden => {}
@@ -161,30 +158,27 @@ async fn check_destination(
     if destination.node.is_some() {
         return Err(AppError::not_found(&destination.requested));
     }
-    if let Some((carrier, path)) = any_descendant(conn, tenant, &destination.physical).await? {
+    if let Some((carrier, path)) =
+        any_descendant(conn, access.tenant, &destination.physical).await?
+    {
         let obstruction = destination.obstruction(carrier, stored_path(&path)?);
         return Err(AppError::already_exists(&destination.requested).obstructed_by(obstruction));
     }
-    check_cached(conn, tenant, caller, destination, Need::Write, cache).await?;
+    access.check(conn, destination, Need::Write).await?;
     Ok(Destination::Free)
 }
 /// The caller needs write access on the destination: every moved node that does not keep an
 /// inner carrier ends up governed by the destination's carrier.
 async fn check_destination_carrier_writable(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     rows: &[SubtreeRow],
     rebase: &Rebase<'_>,
 ) -> AppResult<()> {
     let inherits_destination = rows
         .iter()
         .any(|row| !rebase.inner_carriers.contains(&row.acl_node_id));
-    if inherits_destination
-        && !carrier_perm(conn, tenant, caller, rebase.destination_carrier)
-            .await?
-            .write
-    {
+    if inherits_destination && !access.perm(conn, rebase.destination_carrier).await?.write {
         return Err(AppError::forbidden("no write access at the destination"));
     }
     Ok(())
@@ -346,11 +340,11 @@ pub async fn move_path(
                     source,
                     destination,
                 } = resolved;
-                let mut cache = PermCache::default();
-                check_route_cached(tx, tenant, caller, source, &mut cache).await?;
-                check_route_cached(tx, tenant, caller, destination, &mut cache).await?;
-                check_source(tx, tenant, caller, source, &mut cache).await?;
-                let found = check_destination(tx, tenant, caller, destination, &mut cache).await?;
+                let mut access = Access::new(tenant, caller);
+                access.check_route(tx, source).await?;
+                access.check_route(tx, destination).await?;
+                check_source(tx, &mut access, source).await?;
+                let found = check_destination(tx, &mut access, destination).await?;
 
                 if destination
                     .physical
@@ -368,8 +362,7 @@ pub async fn move_path(
                     }
                     Destination::Free => None,
                     Destination::File if options.overwrite && source_is_file => {
-                        check_cached(tx, tenant, caller, destination, Need::Write, &mut cache)
-                            .await?;
+                        access.check(tx, destination, Need::Write).await?;
                         let file = destination.node.clone().ok_or_else(|| {
                             AppError::internal("a file destination without its node")
                         })?;
@@ -407,8 +400,8 @@ pub async fn move_path(
                         .collect(),
                     destination_carrier,
                 };
-                check_subtree_writable(tx, tenant, caller, &rows).await?;
-                check_destination_carrier_writable(tx, tenant, caller, &rows, &rebase).await?;
+                access.check_subtree_writable(tx, &rows).await?;
+                check_destination_carrier_writable(tx, &mut access, &rows, &rebase).await?;
                 check_rebased_lengths(&rows, &source.physical, &destination.physical)
                     .map_err(|error| error.at(to))?;
 

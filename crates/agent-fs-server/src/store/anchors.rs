@@ -4,7 +4,7 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::check_route;
+use super::access::Access;
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::fetch_node;
@@ -125,7 +125,9 @@ pub async fn put_anchor(
         "the anchor change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                check_route(tx, tenant, caller, resolved).await?;
+                Access::new(tenant, caller)
+                    .check_route(tx, resolved)
+                    .await?;
                 let anchor_id = match &resolved.node {
                     Some(node) if node.kind != NodeKind::Dir => {
                         return Err(AppError::invalid_request("path is not a folder").at(path));
@@ -197,7 +199,9 @@ pub async fn delete_anchor(
         "the anchor change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                check_route(tx, tenant, caller, resolved).await?;
+                Access::new(tenant, caller)
+                    .check_route(tx, resolved)
+                    .await?;
                 if resolved.physical.is_root() {
                     return Err(
                         AppError::invalid_request("the root anchor cannot be removed").at(path),

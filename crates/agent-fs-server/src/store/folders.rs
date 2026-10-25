@@ -6,12 +6,12 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Need, PermCache, Target, classify_target};
+use super::access::{Access, Need, Target};
 use super::acl::stored_path;
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::resolver::{FollowFinal, Resolved};
-use super::subtree::{SubtreeRow, check_subtree_writable, subtree};
+use super::subtree::{SubtreeRow, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -36,12 +36,10 @@ struct LinkRow {
 /// only a visible target gets a structural error.
 async fn check_folder_target(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     resolved: &Resolved,
 ) -> AppResult<()> {
-    let mut cache = PermCache::default();
-    match classify_target(conn, tenant, caller, resolved, Need::Read, &mut cache).await? {
+    match access.classify_target(conn, resolved, Need::Read).await? {
         Target::Entry(node, _) => {
             return Err(AppError::invalid_request(if node.kind == NodeKind::Link {
                 "path is a link; use DELETE /v1/links"
@@ -165,9 +163,10 @@ pub async fn delete_folder(
         "the delete",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                check_folder_target(tx, tenant, caller, resolved).await?;
+                let mut access = Access::new(tenant, caller);
+                check_folder_target(tx, &mut access, resolved).await?;
                 let rows = subtree(tx, tenant, &resolved.physical).await?;
-                check_subtree_writable(tx, tenant, caller, &rows).await?;
+                access.check_subtree_writable(tx, &rows).await?;
 
                 let outside_links =
                     links_into_from_outside(tx, tenant, &resolved.physical, &rows).await?;

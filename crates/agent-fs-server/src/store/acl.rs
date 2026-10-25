@@ -7,7 +7,7 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::check_route;
+use super::access::Access;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::fetch_node;
@@ -273,7 +273,9 @@ pub async fn set_acl(
         "the ACL change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                check_route(tx, tenant, caller, resolved).await?;
+                Access::new(tenant, caller)
+                    .check_route(tx, resolved)
+                    .await?;
                 let carrier = make_carrier_locked(tx, tenant, resolved, &request.actor).await?;
                 replace_entries(tx, tenant, carrier, entries, &request.actor).await?;
                 record_change(
@@ -327,7 +329,9 @@ pub async fn remove_acl(
         "the ACL change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                check_route(tx, tenant, caller, resolved).await?;
+                Access::new(tenant, caller)
+                    .check_route(tx, resolved)
+                    .await?;
                 if resolved.physical.is_root() {
                     return Err(AppError::invalid_request("the root is always a carrier").at(path));
                 }
@@ -465,7 +469,9 @@ pub async fn get_acl(
         state.config.limits.max_link_hops,
     )
     .await?;
-    check_route(&mut tx, tenant, caller, &resolved).await?;
+    Access::new(tenant, caller)
+        .check_route(&mut tx, &resolved)
+        .await?;
     let carrier = fetch_node(&mut tx, tenant, resolved.carrier_id).await?;
     let entries = load_entries(&mut tx, tenant, carrier.id).await?;
     tx.commit().await?;

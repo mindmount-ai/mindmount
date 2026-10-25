@@ -11,14 +11,11 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{
-    Need, carrier_perm, check_requested_path, check_route, paths_allow, readable_carrier_ids,
-};
+use super::access::{Access, Need, check_requested_path, paths_allow};
 use super::acl::stored_path;
 use super::audit::{ChangeOp, RequestContext};
 use super::files::{
-    Precondition, WriteRequest, check_existing_file, commit_write, delete_orphaned_upload,
-    guess_media_type,
+    Precondition, WriteRequest, commit_write, delete_orphaned_upload, guess_media_type,
 };
 use super::resolver::{FollowFinal, resolve};
 use super::search::{limit_statement_time, within_budget};
@@ -112,8 +109,9 @@ pub async fn list_changes(
         state.config.limits.max_link_hops,
     )
     .await?;
-    check_route(&mut tx, tenant, caller, &resolved).await?;
-    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
+    let mut access = Access::new(tenant, caller);
+    access.check_route(&mut tx, &resolved).await?;
+    let readable = access.readable(&mut tx).await?;
     let (lower, upper) = resolved.physical.descendant_bounds();
     if !limit_statement_time(&mut tx, deadline).await? {
         tx.rollback().await?;
@@ -305,31 +303,27 @@ fn recorded_path_allowed(caller: &Caller, recorded_path: &str) -> AppResult<bool
 /// recorded path lies outside the token's `paths`, or its recorded carrier, or the node's
 /// current carrier, is unreadable. A recorded carrier that no longer exists is readable to
 /// `fs:admin` only.
-pub async fn visible_snapshot(
+pub(crate) async fn visible_snapshot(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     change_id: i64,
 ) -> AppResult<Option<SnapshotRow>> {
     let snapshot: Option<SnapshotRow> = sqlx::query_as(SNAPSHOT_SQL)
-        .bind(tenant)
+        .bind(access.tenant)
         .bind(change_id)
         .fetch_optional(&mut *conn)
         .await?;
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
-    if !recorded_path_allowed(caller, &snapshot.recorded_path)? {
+    if !recorded_path_allowed(access.caller, &snapshot.recorded_path)? {
         return Ok(None);
     }
-    if !carrier_perm(conn, tenant, caller, snapshot.acl_node_id)
-        .await?
-        .read
-    {
+    if !access.can_read(conn, snapshot.acl_node_id).await? {
         return Ok(None);
     }
     if let Some(current) = snapshot.current_acl
-        && !carrier_perm(conn, tenant, caller, current).await?.read
+        && !access.can_read(conn, current).await?
     {
         return Ok(None);
     }
@@ -337,13 +331,12 @@ pub async fn visible_snapshot(
 }
 
 /// `visible_snapshot`, answering `not_found` when there is none to show.
-pub async fn load_snapshot(
+async fn load_snapshot(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     change_id: i64,
 ) -> AppResult<SnapshotRow> {
-    visible_snapshot(conn, tenant, caller, change_id)
+    visible_snapshot(conn, access, change_id)
         .await?
         .ok_or_else(change_not_found)
 }
@@ -373,6 +366,7 @@ pub async fn list_versions(
         check_requested_path(caller, path)?;
     }
     let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let mut access = Access::new(tenant, caller);
     let node_id = match (path, node_id) {
         (Some(path), None) => {
             let resolved = resolve(
@@ -383,9 +377,10 @@ pub async fn list_versions(
                 state.config.limits.max_link_hops,
             )
             .await?;
-            check_existing_file(&mut tx, tenant, caller, &resolved, Need::Read)
-                .await?
-                .id
+            let (file, _) = access
+                .check_existing_file(&mut tx, &resolved, Need::Read)
+                .await?;
+            file.id
         }
         (None, Some(id)) => id,
         _ => {
@@ -394,7 +389,7 @@ pub async fn list_versions(
             ));
         }
     };
-    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
+    let readable = access.readable(&mut tx).await?;
     let rows: Vec<VersionRow> = sqlx::query_as(VERSIONS_SQL)
         .bind(tenant)
         .bind(node_id)
@@ -436,7 +431,7 @@ pub async fn restore(
         check_requested_path(caller, path)?;
     }
     let mut tx = state.db.tenant_tx(tenant).await?;
-    let snapshot = load_snapshot(&mut tx, tenant, caller, body.change_id).await?;
+    let snapshot = load_snapshot(&mut tx, &mut Access::new(tenant, caller), body.change_id).await?;
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {

@@ -7,10 +7,7 @@ use futures::TryStreamExt;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{
-    Need, Perm, PermCache, check, check_cached, check_carrier_cached, check_route_cached,
-    folder_visibility, readable_carrier_ids,
-};
+use super::access::{Access, Need, Perm, readable_carrier_ids};
 use super::acl::stored_path;
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
@@ -150,100 +147,68 @@ fn is_readable(readable: Option<&[Uuid]>, carrier: Uuid) -> bool {
     readable.is_none_or(|ids| ids.contains(&carrier))
 }
 
-/// Reads and deletes need a file at the path. Anything else is a folder to callers who can
-/// see one there (`folder_visibility`), and does not exist for everyone else. Errors name
-/// the requested path, never the physical one.
-pub async fn check_existing_file(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    need: Need,
-) -> AppResult<NodeRow> {
-    let (file, _) = check_existing_file_cached(
-        conn,
-        tenant,
-        caller,
-        resolved,
-        need,
-        &mut PermCache::default(),
-    )
-    .await?;
-    Ok(file)
-}
-
-/// `check_existing_file` with permissions cached across a request, returning the caller's
-/// permission on the file as well.
-pub async fn check_existing_file_cached(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    need: Need,
-    cache: &mut PermCache,
-) -> AppResult<(NodeRow, Perm)> {
-    let Some(file) = file_node(resolved) else {
-        return Err(
-            match folder_visibility(conn, tenant, caller, resolved, cache).await? {
+impl Access<'_> {
+    /// Reads and deletes need a file at the path. Anything else is a folder to callers who
+    /// can see one there (`folder_visibility`), and does not exist for everyone else. Errors
+    /// name the requested path, never the physical one. Returns the file with the caller's
+    /// permission on it.
+    pub async fn check_existing_file(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+        need: Need,
+    ) -> AppResult<(NodeRow, Perm)> {
+        let Some(file) = file_node(resolved) else {
+            return Err(match self.folder_visibility(conn, resolved).await? {
                 Some(_) => AppError::is_a_directory(&resolved.requested),
                 None => AppError::not_found(&resolved.requested),
-            },
-        );
-    };
-    let perm = check_cached(conn, tenant, caller, resolved, need, cache).await?;
-    Ok((file.clone(), perm))
-}
+            });
+        };
+        let perm = self.check(conn, resolved, need).await?;
+        Ok((file.clone(), perm))
+    }
 
-/// Writes need a file or a free path. A folder the caller can see is `is_a_directory`
-/// whatever their write access, as a read answers it; an anchor they cannot see is
-/// `not_found`. Nodes below a free path that the caller cannot see are left to
-/// `reject_nodes_below`.
-pub async fn check_file_write(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-) -> AppResult<()> {
-    let mut cache = PermCache::default();
-    let below = match &resolved.node {
-        Some(_) => None,
-        None => {
-            let readable = cache.readable(conn, tenant, caller).await?;
-            node_below(conn, tenant, &resolved.physical, readable.as_deref()).await?
+    /// For a free path, a node below it (`node_below`), as `check_file_write` takes it.
+    pub async fn node_below_free_path(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+    ) -> AppResult<Option<NodeBelow>> {
+        if resolved.node.is_some() {
+            return Ok(None);
         }
-    };
-    check_file_write_cached(conn, tenant, caller, resolved, below.as_ref(), &mut cache).await
-}
+        let readable = self.readable(conn).await?;
+        node_below(conn, self.tenant, &resolved.physical, readable.as_deref()).await
+    }
 
-/// `check_file_write` with permissions cached across a request. `below` is a node under a
-/// free path (`node_below`), if any.
-pub async fn check_file_write_cached(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    resolved: &Resolved,
-    below: Option<&NodeBelow>,
-    cache: &mut PermCache,
-) -> AppResult<()> {
-    match &resolved.node {
-        Some(node) if node.kind == NodeKind::File => {
-            check_cached(conn, tenant, caller, resolved, Need::Write, cache).await?;
-            Ok(())
-        }
-        Some(_) => Err(
-            match folder_visibility(conn, tenant, caller, resolved, cache).await? {
-                Some(_) => AppError::is_a_directory(&resolved.requested),
-                None => AppError::not_found(&resolved.requested),
-            },
-        ),
-        None => {
-            check_route_cached(conn, tenant, caller, resolved, cache).await?;
-            let readable = cache.readable(conn, tenant, caller).await?;
-            if below.is_some_and(|node| is_readable(readable.as_deref(), node.carrier)) {
-                return Err(AppError::is_a_directory(&resolved.requested));
+    /// Writes need a file or a free path. A folder the caller can see is `is_a_directory`
+    /// whatever their write access, as a read answers it; an anchor they cannot see is
+    /// `not_found`. `below` is a node under a free path (`node_below_free_path`), if any;
+    /// one the caller cannot see is left to `reject_nodes_below`.
+    pub async fn check_file_write(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+        below: Option<&NodeBelow>,
+    ) -> AppResult<()> {
+        match &resolved.node {
+            Some(node) if node.kind == NodeKind::File => {
+                self.check(conn, resolved, Need::Write).await?;
+                Ok(())
             }
-            check_carrier_cached(conn, tenant, caller, resolved, Need::Write, cache).await?;
-            Ok(())
+            Some(_) => Err(match self.folder_visibility(conn, resolved).await? {
+                Some(_) => AppError::is_a_directory(&resolved.requested),
+                None => AppError::not_found(&resolved.requested),
+            }),
+            None => {
+                self.check_route(conn, resolved).await?;
+                let readable = self.readable(conn).await?;
+                if below.is_some_and(|node| is_readable(readable.as_deref(), node.carrier)) {
+                    return Err(AppError::is_a_directory(&resolved.requested));
+                }
+                self.check_carrier(conn, resolved, Need::Write).await?;
+                Ok(())
+            }
         }
     }
 }
@@ -404,7 +369,11 @@ pub async fn commit_write(
         "the write",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                check_file_write(tx, tenant, caller, resolved).await?;
+                let mut access = Access::new(tenant, caller);
+                let below = access.node_below_free_path(tx, resolved).await?;
+                access
+                    .check_file_write(tx, resolved, below.as_ref())
+                    .await?;
                 let outcome = write_locked(tx, tenant, caller, request, write, resolved).await?;
                 remember_write(tx, tenant, request, &outcome, write.path, write.is_append).await?;
                 Ok(outcome)
@@ -683,17 +652,20 @@ pub async fn delete_file(
         "the delete",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
+                let mut access = Access::new(tenant, caller);
                 if resolved
                     .node
                     .as_ref()
                     .is_some_and(|node| node.kind == NodeKind::Link)
                 {
-                    check(tx, tenant, caller, resolved, Need::Write).await?;
+                    access.check(tx, resolved, Need::Write).await?;
                     return Err(AppError::invalid_request(
                         "path is a link; use DELETE /v1/links",
                     ));
                 }
-                let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
+                let (node, _) = access
+                    .check_existing_file(tx, resolved, Need::Write)
+                    .await?;
                 let version = locked_version(tx, tenant, node.id).await?;
                 check_precondition(precondition, Some((node.id, version)))?;
                 delete_file_locked(tx, tenant, request, &node, &resolved.physical).await?;

@@ -9,7 +9,7 @@ use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Need, check};
+use super::access::{Access, Need};
 use super::audit::RequestContext;
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
@@ -171,11 +171,10 @@ async fn still_writable(
     operation: KeyedOperation<'_>,
 ) -> AppResult<bool> {
     let max_hops = state.config.limits.max_link_hops;
+    let mut access = Access::new(tenant, caller);
     for path in operation.paths() {
         let checked = match resolve(conn, tenant, path, operation.follow_final(), max_hops).await {
-            Ok(resolved) => check(conn, tenant, caller, &resolved, Need::Write)
-                .await
-                .map(|_| ()),
+            Ok(resolved) => access.check(conn, &resolved, Need::Write).await.map(|_| ()),
             Err(error) => Err(error),
         };
         match checked {

@@ -15,9 +15,7 @@ use regex_syntax::hir::literal::{ExtractKind, Extractor};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{
-    PermCache, check_requested_path, folder_visibility, link_target_visible, paths_allow,
-};
+use super::access::{Access, check_requested_path, link_target_visible, paths_allow};
 use super::acl::stored_path;
 use super::batch::line_bytes;
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -156,8 +154,9 @@ pub async fn open_search_root(
 ) -> AppResult<SearchRoot> {
     check_requested_path(caller, path)?;
     let resolved = resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await?;
-    let mut cache = PermCache::default();
-    folder_visibility(conn, tenant, caller, &resolved, &mut cache)
+    let mut access = Access::new(tenant, caller);
+    access
+        .folder_visibility(conn, &resolved)
         .await?
         .ok_or_else(|| AppError::not_found(path))?;
     if let Some(file) = resolved
@@ -168,7 +167,7 @@ pub async fn open_search_root(
         let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
         return Err(AppError::not_a_directory(path).obstructed_by(obstruction));
     }
-    let readable = cache.readable(conn, tenant, caller).await?;
+    let readable = access.readable(conn).await?;
     Ok(SearchRoot { resolved, readable })
 }
 

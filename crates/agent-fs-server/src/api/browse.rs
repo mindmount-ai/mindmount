@@ -1,19 +1,13 @@
-use std::collections::HashMap;
-
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use agent_fs_proto::wire::{ListQuery, StatQuery};
 use axum::Json;
 use axum::extract::{Query, State};
-use uuid::Uuid;
 
 use super::headers::parse_query_path;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
-use crate::store::access::{
-    Need, PermCache, Target, carrier_perm, check_requested_path, classify_target, folder_visibility,
-};
-use crate::store::links::link_target_perm;
+use crate::store::access::{Access, Need, Target, check_requested_path};
 use crate::store::listing::{ChildNode, list_children, visible_children};
 use crate::store::resolver::{FollowFinal, resolve};
 
@@ -39,24 +33,27 @@ pub async fn stat(
     let max_hops = state.config.limits.max_link_hops;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, &path, FollowFinal::No, max_hops).await?;
-    let mut cache = PermCache::default();
-    let entry =
-        match classify_target(&mut tx, tenant, &caller, &resolved, Need::Read, &mut cache).await? {
-            Target::Entry(link, _) if link.kind == NodeKind::Link => {
-                let target_perm = link_target_perm(&mut tx, tenant, &caller, link)
-                    .await?
-                    .ok_or_else(|| AppError::not_found(&path))?;
-                link.to_entry(&path, target_perm.write)
-            }
-            Target::Entry(file, perm) => file.to_entry(&path, perm.write),
-            // An anchor the caller cannot read shows exactly as `list` shows it: an implicit
-            // folder.
-            Target::Folder(perm) => match &resolved.node {
-                Some(anchor) if perm.read => anchor.to_entry(&path, perm.write),
-                _ => EntryMeta::implicit_dir(path, perm.write),
-            },
-            Target::Hidden => return Err(AppError::not_found(&path)),
-        };
+    let mut access = Access::new(tenant, &caller);
+    let entry = match access
+        .classify_target(&mut tx, &resolved, Need::Read)
+        .await?
+    {
+        Target::Entry(link, _) if link.kind == NodeKind::Link => {
+            let target_perm = access
+                .link_target_perm(&mut tx, link)
+                .await?
+                .ok_or_else(|| AppError::not_found(&path))?;
+            link.to_entry(&path, target_perm.write)
+        }
+        Target::Entry(file, perm) => file.to_entry(&path, perm.write),
+        // An anchor the caller cannot read shows exactly as `list` shows it: an implicit
+        // folder.
+        Target::Folder(perm) => match &resolved.node {
+            Some(anchor) if perm.read => anchor.to_entry(&path, perm.write),
+            _ => EntryMeta::implicit_dir(path, perm.write),
+        },
+        Target::Hidden => return Err(AppError::not_found(&path)),
+    };
     tx.commit().await?;
     Ok(Json(entry))
 }
@@ -94,12 +91,13 @@ pub async fn list(
         state.config.limits.max_link_hops,
     )
     .await?;
-    let mut cache = PermCache::default();
-    let folder_writable = folder_visibility(&mut tx, tenant, &caller, &resolved, &mut cache)
+    let mut access = Access::new(tenant, &caller);
+    let folder_writable = access
+        .folder_visibility(&mut tx, &resolved)
         .await?
         .ok_or_else(|| AppError::not_found(&path))?
         .write;
-    let readable = cache.readable(&mut tx, tenant, &caller).await?;
+    let readable = access.readable(&mut tx).await?;
     if let Some(file) = resolved
         .node
         .as_ref()
@@ -130,7 +128,6 @@ pub async fn list(
         readable.as_deref(),
     )
     .await?;
-    let mut writable_by_carrier: HashMap<Uuid, bool> = HashMap::new();
     let mut entries = Vec::with_capacity(visible.len());
     for child in &visible {
         let shown = path.join(&child.name).map_err(AppError::invalid_path)?;
@@ -149,16 +146,7 @@ pub async fn list(
                 ..
             } => (row, *target_carrier),
         };
-        let can_write = match writable_by_carrier.get(&effective_carrier) {
-            Some(&writable) => writable,
-            None => {
-                let writable = carrier_perm(&mut tx, tenant, &caller, effective_carrier)
-                    .await?
-                    .write;
-                writable_by_carrier.insert(effective_carrier, writable);
-                writable
-            }
-        };
+        let can_write = access.perm(&mut tx, effective_carrier).await?.write;
         entries.push(row.to_entry(&shown, can_write));
     }
     tx.commit().await?;
