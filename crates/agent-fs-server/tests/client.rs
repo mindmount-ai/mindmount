@@ -32,6 +32,56 @@ fn client(app: &TestApp) -> Client {
 }
 
 #[tokio::test]
+async fn metadata_calls_time_out_on_a_silent_server() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = vec![];
+        loop {
+            held.push(listener.accept().await.unwrap());
+        }
+    });
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(200),
+        retry: RetryPolicy {
+            attempts: 1,
+            delays: vec![],
+        },
+        ..Default::default()
+    };
+    let fs = Client::with_config(format!("http://{addr}"), Auth::Bearer("t".into()), config);
+    let started = std::time::Instant::now();
+
+    let edit = fs
+        .edit(&EditRequest {
+            path: p("/a.md"),
+            old: "a".into(),
+            new: "b".into(),
+            replace_all: false,
+            if_version: None,
+        })
+        .await;
+    let glob = fs
+        .glob(&GlobRequest {
+            path: p("/"),
+            pattern: "*".into(),
+            limit: None,
+        })
+        .await;
+    let changes = fs.changes(&p("/"), true, None).await;
+    let write_batch = fs.write_batch(vec![]).await;
+
+    assert!(matches!(edit, Err(ClientError::Timeout)), "{edit:?}");
+    assert!(matches!(glob, Err(ClientError::Timeout)), "{glob:?}");
+    assert!(matches!(changes, Err(ClientError::Timeout)), "{changes:?}");
+    assert!(
+        matches!(write_batch, Err(ClientError::Timeout)),
+        "{write_batch:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
 async fn round_trips_every_file_operation() {
     let app = TestApp::spawn().await;
     let fs = client(&app);

@@ -227,7 +227,7 @@ impl MountCore {
                     self.inner.meta.lock().unwrap().invalidate(path);
                 }
                 self.log_failure(
-                    "read",
+                    "fetch",
                     path,
                     errno_for(&error, Op::Lookup),
                     &error.to_string(),

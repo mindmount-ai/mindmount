@@ -825,7 +825,8 @@ impl Client {
 
     pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
         self.json(
-            self.request(Method::POST, "/v1/edit").json(request),
+            self.metadata_request(Method::POST, "/v1/edit")
+                .json(request),
             Retry::No,
         )
         .await
@@ -833,7 +834,8 @@ impl Client {
 
     pub async fn glob(&self, request: &GlobRequest) -> Result<GlobResponse> {
         self.json(
-            self.request(Method::POST, "/v1/glob").json(request),
+            self.metadata_request(Method::POST, "/v1/glob")
+                .json(request),
             Retry::Yes,
         )
         .await
@@ -843,7 +845,7 @@ impl Client {
         self.ndjson(
             self.request(Method::POST, "/v1/grep").json(request),
             Retry::Yes,
-            None,
+            Some(self.config.stall_timeout),
         )
         .await
     }
@@ -905,13 +907,15 @@ impl Client {
         if let Some(limit) = limit {
             query.push(("limit", limit.to_string()));
         }
-        let builder = self.request(Method::GET, "/v1/changes").query(&query);
+        let builder = self
+            .metadata_request(Method::GET, "/v1/changes")
+            .query(&query);
         self.json(builder, Retry::Yes).await
     }
 
     pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse> {
         let builder = self
-            .request(Method::POST, "/v1/write-batch")
+            .metadata_request(Method::POST, "/v1/write-batch")
             .json(&WriteBatchRequest { items });
         self.json(builder, Retry::No).await
     }
