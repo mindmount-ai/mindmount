@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, MatchedPath, Request, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, header::HeaderName};
+use axum::http::{HeaderValue, header::HeaderName};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -55,7 +55,8 @@ impl FromRequestParts<AppState> for Caller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        // Several extractors of one request need the caller; a token is verified once.
+        // The concealment middleware, or an earlier extractor of this request, has usually
+        // authenticated already; a token is verified once.
         if let Some(caller) = parts.extensions.get::<Caller>() {
             return Ok(caller.clone());
         }
@@ -128,17 +129,27 @@ async fn request_id(mut request: Request, next: Next) -> Response {
 /// A structural error (a file where a folder was expected) names a node the caller may not
 /// be allowed to see. The caller gets the answer the route they asked about would give
 /// (`obstruction_answer`); when that cannot be decided, the path does not exist for them.
+///
+/// The caller is authenticated here and left in the request extensions, where the `Caller`
+/// extractor finds it, so a token is verified once. A failed authentication is not kept:
+/// the extractor repeats it and answers with its error.
 async fn conceal_obstructions(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let headers = request.headers().clone();
+    let caller = state.auth.authenticate(request.headers()).await.ok();
+    if let Some(caller) = &caller {
+        request.extensions_mut().insert(caller.clone());
+    }
     let response = next.run(request).await;
     let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
         return response;
     };
-    match answer_for_caller(&state, &headers, &obstruction).await {
+    let Some(caller) = caller else {
+        return obstruction.concealed().into_response();
+    };
+    match answer_for_caller(&state, &caller, &obstruction).await {
         Ok(None) => response,
         Ok(Some(answer)) => answer.into_response(),
         Err(_) => obstruction.concealed().into_response(),
@@ -147,13 +158,12 @@ async fn conceal_obstructions(
 
 async fn answer_for_caller(
     state: &AppState,
-    headers: &HeaderMap,
+    caller: &Caller,
     obstruction: &Obstruction,
 ) -> AppResult<Option<AppError>> {
-    let caller = state.auth.authenticate(headers).await?;
-    let tenant = state.tenant_id(&caller).await?;
+    let tenant = state.tenant_id(caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    Access::new(tenant, &caller)
+    Access::new(tenant, caller)
         .obstruction_answer(&mut tx, obstruction)
         .await
 }

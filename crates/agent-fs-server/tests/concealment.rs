@@ -3,7 +3,15 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use agent_fs_proto::types::{EntryMeta, ListResponse};
+use agent_fs_server::app::serve_on;
+use agent_fs_server::auth::{Authenticate, Caller};
+use agent_fs_server::config::AuthMode;
+use agent_fs_server::error::AppResult;
+use axum::http::HeaderMap;
 use common::{Actor, JwtIssuer, TestApp};
 use reqwest::Method;
 
@@ -244,4 +252,56 @@ async fn a_hidden_file_in_the_way_answers_not_found() {
         let body: serde_json::Value = visible.json().await.unwrap();
         assert_eq!(body["code"], "not_a_directory", "{route:?}");
     }
+}
+
+struct CountingAuthenticator {
+    inner: Arc<dyn Authenticate>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Authenticate for CountingAuthenticator {
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.authenticate(headers).await
+    }
+
+    fn mode(&self) -> AuthMode {
+        self.inner.mode()
+    }
+}
+
+/// A second server over `app`'s state whose authenticator counts its calls.
+async fn with_counting_authenticator(app: &TestApp) -> (TestApp, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut state = app.state.clone();
+    state.auth = Arc::new(CountingAuthenticator {
+        inner: Arc::clone(&app.state.auth),
+        calls: Arc::clone(&calls),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(serve_on(listener, state.clone()));
+    let counted = TestApp {
+        base_url,
+        client: reqwest::Client::new(),
+        tenant: app.tenant.clone(),
+        state,
+    };
+    (counted, calls)
+}
+
+/// The concealment middleware answers for the caller the handler sees, authenticated once.
+#[tokio::test]
+async fn an_obstructed_request_authenticates_once() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/vault/s.md", "x").await;
+    app.make_carrier("/vault", &[("user", "bob", true, true)])
+        .await;
+    let (counted, calls) = with_counting_authenticator(&app).await;
+
+    let hidden = status_as(&counted.user("alice"), Route::Get, "/vault/s.md/x").await;
+
+    assert_eq!(hidden.status(), 404);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
