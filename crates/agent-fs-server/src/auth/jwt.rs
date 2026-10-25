@@ -6,10 +6,11 @@ use anyhow::Context;
 use axum::http::{HeaderMap, header};
 use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use reqwest::Url;
 use serde::Deserialize;
 
 use super::{Authenticate, Caller, Scopes, is_valid_tenant_id};
-use crate::config::{AuthConfig, AuthMode, IssuerConfig};
+use crate::config::{AuthConfig, AuthMode, IssuerConfig, IssuerKeys};
 use crate::error::{AppError, AppResult};
 
 const CLOCK_SKEW_SECS: u64 = 60;
@@ -40,7 +41,7 @@ struct VerifyKey {
     key: DecodingKey,
 }
 
-pub struct IssuerKeys {
+pub struct TrustedIssuer {
     issuer: String,
     audience: String,
     keys: RwLock<Vec<VerifyKey>>,
@@ -48,7 +49,7 @@ pub struct IssuerKeys {
     jwks: Option<JwksSource>,
 }
 
-impl IssuerKeys {
+impl TrustedIssuer {
     pub fn from_public_pem(issuer: String, audience: String, pem: &str) -> anyhow::Result<Self> {
         let key = pem_key(pem)?;
         Ok(Self {
@@ -71,6 +72,26 @@ impl IssuerKeys {
             keys: RwLock::new(vec![key]),
             jwks: None,
         }
+    }
+
+    async fn from_jwks(
+        client: &reqwest::Client,
+        config: &IssuerConfig,
+        url: Url,
+    ) -> anyhow::Result<Self> {
+        let keys = fetch_jwks(client, url.as_str())
+            .await
+            .with_context(|| format!("fetching JWKS for issuer {}", config.issuer))?;
+        Ok(Self {
+            issuer: config.issuer.clone(),
+            audience: config.audience.clone(),
+            keys: RwLock::new(keys),
+            jwks: Some(JwksSource {
+                client: client.clone(),
+                url: url.into(),
+                last_on_demand_fetch: tokio::sync::Mutex::new(None),
+            }),
+        })
     }
 
     fn replace_keys(&self, keys: Vec<VerifyKey>) {
@@ -200,12 +221,12 @@ async fn fetch_jwks(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<V
 }
 
 pub struct JwtAuthenticator {
-    issuers: Vec<Arc<IssuerKeys>>,
+    issuers: Vec<Arc<TrustedIssuer>>,
     allow_hs256: bool,
 }
 
 impl JwtAuthenticator {
-    pub fn new(issuers: Vec<Arc<IssuerKeys>>, allow_hs256: bool) -> Self {
+    pub fn new(issuers: Vec<Arc<TrustedIssuer>>, allow_hs256: bool) -> Self {
         Self {
             issuers,
             allow_hs256,
@@ -279,52 +300,48 @@ async fn load_issuer(
     client: &reqwest::Client,
     config: &IssuerConfig,
     allow_hs256: bool,
-) -> anyhow::Result<Arc<IssuerKeys>> {
-    if let Some(file) = &config.public_key_file {
-        let pem = std::fs::read_to_string(file)?;
-        return Ok(Arc::new(IssuerKeys::from_public_pem(
-            config.issuer.clone(),
-            config.audience.clone(),
-            &pem,
-        )?));
+) -> anyhow::Result<Arc<TrustedIssuer>> {
+    match config.keys()? {
+        Some(IssuerKeys::PublicKeyFile(file)) => {
+            let pem = std::fs::read_to_string(file)?;
+            Ok(Arc::new(TrustedIssuer::from_public_pem(
+                config.issuer.clone(),
+                config.audience.clone(),
+                &pem,
+            )?))
+        }
+        Some(IssuerKeys::Jwks(url)) => {
+            let issuer = Arc::new(TrustedIssuer::from_jwks(client, config, url).await?);
+            spawn_jwks_refresh(Arc::clone(&issuer));
+            Ok(issuer)
+        }
+        None => load_hs256_issuer(config, allow_hs256),
     }
-    if let Some(url) = &config.jwks_url {
-        let keys = Arc::new(IssuerKeys {
-            issuer: config.issuer.clone(),
-            audience: config.audience.clone(),
-            keys: RwLock::new(
-                fetch_jwks(client, url)
-                    .await
-                    .with_context(|| format!("fetching JWKS for issuer {}", config.issuer))?,
-            ),
-            jwks: Some(JwksSource {
-                client: client.clone(),
-                url: url.clone(),
-                last_on_demand_fetch: tokio::sync::Mutex::new(None),
-            }),
-        });
-        spawn_jwks_refresh(client.clone(), Arc::clone(&keys), url.clone());
-        return Ok(keys);
-    }
-    if let (true, Some(env_name)) = (allow_hs256, &config.hs256_secret_env) {
-        let secret = read_secret_env(env_name).with_context(|| {
-            format!(
-                "issuer {}: reading hs256_secret_env {env_name}",
-                config.issuer
-            )
-        })?;
-        validate_hs256_secret(&secret)
-            .with_context(|| format!("issuer {}: hs256_secret_env {env_name}", config.issuer))?;
-        return Ok(Arc::new(IssuerKeys::from_hs256_secret(
-            config.issuer.clone(),
-            config.audience.clone(),
-            secret.as_bytes(),
-        )));
-    }
-    anyhow::bail!(
-        "issuer {} needs public_key_file, jwks_url, or (with allow_hs256) hs256_secret_env",
-        config.issuer
-    )
+}
+
+fn load_hs256_issuer(
+    config: &IssuerConfig,
+    allow_hs256: bool,
+) -> anyhow::Result<Arc<TrustedIssuer>> {
+    let (true, Some(env_name)) = (allow_hs256, &config.hs256_secret_env) else {
+        anyhow::bail!(
+            "issuer {} needs public_key_file, jwks_url, or (with allow_hs256) hs256_secret_env",
+            config.issuer
+        );
+    };
+    let secret = read_secret_env(env_name).with_context(|| {
+        format!(
+            "issuer {}: reading hs256_secret_env {env_name}",
+            config.issuer
+        )
+    })?;
+    validate_hs256_secret(&secret)
+        .with_context(|| format!("issuer {}: hs256_secret_env {env_name}", config.issuer))?;
+    Ok(Arc::new(TrustedIssuer::from_hs256_secret(
+        config.issuer.clone(),
+        config.audience.clone(),
+        secret.as_bytes(),
+    )))
 }
 
 /// `VarError::NotUnicode` displays the value, so the error is rebuilt without it.
@@ -345,13 +362,16 @@ fn validate_hs256_secret(secret: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn spawn_jwks_refresh(client: reqwest::Client, keys: Arc<IssuerKeys>, url: String) {
+fn spawn_jwks_refresh(issuer: Arc<TrustedIssuer>) {
     tokio::spawn(async move {
+        let Some(source) = &issuer.jwks else {
+            return;
+        };
         let mut interval = tokio::time::interval(JWKS_REFRESH);
         interval.tick().await;
         loop {
             interval.tick().await;
-            keys.refetch(&client, &url).await;
+            issuer.refetch(&source.client, &source.url).await;
         }
     });
 }
@@ -443,7 +463,8 @@ mod tests {
     }
 
     fn authenticator(public_pem: &str, audience: &str) -> JwtAuthenticator {
-        let keys = IssuerKeys::from_public_pem(ISSUER.into(), audience.into(), public_pem).unwrap();
+        let keys =
+            TrustedIssuer::from_public_pem(ISSUER.into(), audience.into(), public_pem).unwrap();
         JwtAuthenticator::new(vec![Arc::new(keys)], false)
     }
 
