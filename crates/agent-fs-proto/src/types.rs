@@ -134,6 +134,12 @@ pub fn etag(node_id: Uuid, version: i64) -> String {
     format!("\"{node_id}:{version}\"")
 }
 
+/// The ETag of the snapshot `change_id` took of node `node_id`. The `c` keeps it distinct
+/// from every live `etag`, so a conditional write never accepts it.
+pub fn snapshot_etag(node_id: Uuid, change_id: i64) -> String {
+    format!("\"{node_id}:c{change_id}\"")
+}
+
 pub fn parse_etag(raw: &str) -> Option<(Uuid, i64)> {
     let inner = raw.trim().strip_prefix('"')?.strip_suffix('"')?;
     let (id, version) = inner.split_once(':')?;
