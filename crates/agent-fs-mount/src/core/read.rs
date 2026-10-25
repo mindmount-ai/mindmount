@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::attr::{ERRORS_FILE_INO, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO};
 use crate::buffer::WriteState;
 use crate::content::ContentKey;
-use crate::errno::{Errno, Op, errno_for, is_not_found};
+use crate::errno::{Errno, Op, errno_for};
 
 use super::{CachedWhole, ChunkFailure, ChunkFetch, Handle, MountCore, RecordOnFailure};
 
@@ -219,9 +219,6 @@ impl MountCore {
             .get_if_changed(path, if_none_match)
             .await
             .map_err(|error| {
-                if is_not_found(&error) {
-                    self.inner.meta.lock().unwrap().invalidate(path);
-                }
                 self.remote_failure(Op::Fetch, path, &error, RecordOnFailure::DropIfNotFound)
             })
     }

@@ -778,3 +778,67 @@ impl MountCore {
         errno
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_client::Auth;
+
+    use crate::notify::RecordingNotifier;
+
+    use super::*;
+
+    /// No request is sent: `remote_failure` only maps, invalidates and logs.
+    const UNUSED_SERVER: &str = "http://127.0.0.1:9";
+
+    fn core(cache: &tempfile::TempDir) -> MountCore {
+        let config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
+        let client = Client::new(UNUSED_SERVER, Auth::Bearer("unused".to_owned()));
+        MountCore::new(config, client, Arc::new(RecordingNotifier::default())).unwrap()
+    }
+
+    fn stale() -> ClientError {
+        ClientError::Api {
+            status: 412,
+            error: None,
+        }
+    }
+
+    fn not_found() -> ClientError {
+        ClientError::Api {
+            status: 404,
+            error: None,
+        }
+    }
+
+    /// Whether the path's record survives a failed `Load` under `record`.
+    fn record_survives(error: ClientError, record: RecordOnFailure) -> bool {
+        let cache = tempfile::tempdir().unwrap();
+        let core = core(&cache);
+        let path = FsPath::parse("/f").unwrap();
+        let meta = EntryMeta::implicit_dir(path.clone(), true);
+        core.inner.meta.lock().unwrap().put_own(path.clone(), meta);
+        core.remote_failure(Op::Load, &path, &error, record);
+        core.inner.meta.lock().unwrap().latest(&path).is_some()
+    }
+
+    #[tokio::test]
+    async fn keep_never_drops_the_record() {
+        assert!(record_survives(stale(), RecordOnFailure::Keep));
+        assert!(record_survives(not_found(), RecordOnFailure::Keep));
+    }
+
+    #[tokio::test]
+    async fn drop_if_stale_drops_only_on_a_conflict() {
+        assert!(!record_survives(stale(), RecordOnFailure::DropIfStale));
+        assert!(record_survives(not_found(), RecordOnFailure::DropIfStale));
+    }
+
+    #[tokio::test]
+    async fn drop_if_not_found_drops_only_on_a_404() {
+        assert!(!record_survives(
+            not_found(),
+            RecordOnFailure::DropIfNotFound
+        ));
+        assert!(record_survives(stale(), RecordOnFailure::DropIfNotFound));
+    }
+}

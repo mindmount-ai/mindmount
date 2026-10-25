@@ -55,7 +55,7 @@ pub enum Op {
     Load,
     /// An upload or append conditional on the base ETag.
     Save,
-    /// An append whose outcome or base is unknown (logged, never mapped).
+    /// An append whose outcome or base is unknown (not mapped today; kept for exhaustiveness).
     Append,
     /// An `O_EXCL` create (`If-None-Match: *`).
     ExclusiveCreate,
