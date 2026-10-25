@@ -1,5 +1,6 @@
 mod common;
 
+use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use std::time::Duration;
 
 use agent_fs_proto::types::EntryMeta;
@@ -248,15 +249,9 @@ async fn metadata_context_and_external_key_are_stored() {
     let response = app
         .root()
         .request(Method::PUT, &Actor::file_url("/m.md"))
-        .header(
-            "x-agent-fs-metadata",
-            STANDARD.encode(r#"{"source":"drive"}"#),
-        )
-        .header(
-            "x-agent-fs-context",
-            STANDARD.encode(r#"{"session_id":"s-1"}"#),
-        )
-        .header("x-agent-fs-external-key", "drive:1")
+        .header(METADATA_HEADER, STANDARD.encode(r#"{"source":"drive"}"#))
+        .header(CONTEXT_HEADER, STANDARD.encode(r#"{"session_id":"s-1"}"#))
+        .header(EXTERNAL_KEY_HEADER, "drive:1")
         .body("x")
         .send()
         .await
@@ -275,7 +270,7 @@ async fn metadata_context_and_external_key_are_stored() {
     let clash = app
         .root()
         .request(Method::PUT, &Actor::file_url("/other.md"))
-        .header("x-agent-fs-external-key", "drive:1")
+        .header(EXTERNAL_KEY_HEADER, "drive:1")
         .body("x")
         .send()
         .await
@@ -293,7 +288,7 @@ async fn metadata_must_be_a_json_object() {
         let response = app
             .root()
             .request(Method::PUT, &Actor::file_url("/m.md"))
-            .header("x-agent-fs-metadata", STANDARD.encode(not_an_object))
+            .header(METADATA_HEADER, STANDARD.encode(not_an_object))
             .body("x")
             .send()
             .await
@@ -330,7 +325,7 @@ async fn a_concurrent_external_key_claim_is_a_conflict() {
     let write = app
         .root()
         .request(Method::PUT, &Actor::file_url("/racer.md"))
-        .header("x-agent-fs-external-key", "drive:race")
+        .header(EXTERNAL_KEY_HEADER, "drive:race")
         .body("x")
         .send();
     let write = tokio::spawn(write);
@@ -467,7 +462,7 @@ async fn external_keys_are_validated() {
     let put_with_key = |path: &'static str, key: String| {
         app.root()
             .request(Method::PUT, &Actor::file_url(path))
-            .header("x-agent-fs-external-key", key)
+            .header(EXTERNAL_KEY_HEADER, key)
             .body("x")
             .send()
     };

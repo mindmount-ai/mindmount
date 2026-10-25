@@ -4,6 +4,7 @@
 mod common;
 
 use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use agent_fs_server::blobs::BlobKey;
 use common::{Actor, TestApp, count, etag_of, restrict};
 use reqwest::{Method, Response};
@@ -202,7 +203,7 @@ async fn a_retried_append_replays_and_appends_once() {
         app.root()
             .request(Method::POST, &append_url("/log.md"))
             .header("if-match", &etag)
-            .header("idempotency-key", &key)
+            .header(IDEMPOTENCY_KEY_HEADER, &key)
             .body("b")
             .send()
     };
@@ -226,7 +227,7 @@ async fn a_put_reusing_an_appends_key_is_not_replayed_the_appends_result() {
         .root()
         .request(Method::POST, &append_url("/log.md"))
         .header("if-match", &etag)
-        .header("idempotency-key", &key)
+        .header(IDEMPOTENCY_KEY_HEADER, &key)
         .body("b")
         .send()
         .await
@@ -236,7 +237,7 @@ async fn a_put_reusing_an_appends_key_is_not_replayed_the_appends_result() {
         .root()
         .request(Method::PUT, &Actor::file_url("/log.md"))
         .header("if-match", &etag)
-        .header("idempotency-key", &key)
+        .header(IDEMPOTENCY_KEY_HEADER, &key)
         .body("c")
         .send()
         .await

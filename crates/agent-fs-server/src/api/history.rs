@@ -1,10 +1,10 @@
 use agent_fs_proto::api::{ChangesResponse, RestoreRequest, VersionsResponse};
 use agent_fs_proto::types::ChangeOp;
+use agent_fs_proto::wire::ChangesQuery;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -16,19 +16,6 @@ use crate::store::history::{ChangesFilter, list_changes, list_versions, restore}
 
 const DEFAULT_CHANGES_LIMIT: usize = 100;
 const MAX_CHANGES_LIMIT: usize = 1_000;
-
-#[derive(Deserialize)]
-pub struct ChangesQuery {
-    pub path: String,
-    #[serde(default)]
-    pub recursive: bool,
-    pub since: Option<DateTime<Utc>>,
-    pub until: Option<DateTime<Utc>>,
-    pub actor: Option<String>,
-    pub op: Option<ChangeOp>,
-    pub cursor: Option<i64>,
-    pub limit: Option<usize>,
-}
 
 #[utoipa::path(
     get, path = "/v1/changes",

@@ -7,6 +7,7 @@
 
 mod common;
 
+use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::future::Future;
 use std::time::Duration;
 
@@ -751,7 +752,7 @@ async fn a_retry_racing_its_first_attempt_answers_the_same_result() {
             let response = actor
                 .request(Method::PUT, &Actor::file_url("/c.md"))
                 .header("if-match", etag)
-                .header("idempotency-key", key.to_string())
+                .header(IDEMPOTENCY_KEY_HEADER, key.to_string())
                 .body("v1")
                 .send()
                 .await

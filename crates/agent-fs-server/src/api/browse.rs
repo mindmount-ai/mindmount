@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use agent_fs_proto::types::{EntryMeta, ListResponse};
+use agent_fs_proto::wire::{ListQuery, StatQuery};
 use axum::Json;
 use axum::extract::{Query, State};
-use serde::Deserialize;
 use uuid::Uuid;
 
 use super::headers::parse_query_path;
@@ -18,18 +18,6 @@ use crate::store::listing::{ChildNode, list_children, visible_children};
 use crate::store::resolver::{FollowFinal, resolve};
 
 const DEFAULT_LIST_LIMIT: usize = 100;
-
-#[derive(Deserialize)]
-pub struct StatQuery {
-    pub path: String,
-}
-
-#[derive(Deserialize)]
-pub struct ListQuery {
-    pub path: String,
-    pub cursor: Option<String>,
-    pub limit: Option<usize>,
-}
 
 /// Reports the node at `path`. A link in the final segment is reported itself (lstat), and
 /// only when the caller can see its target; links before it are followed.

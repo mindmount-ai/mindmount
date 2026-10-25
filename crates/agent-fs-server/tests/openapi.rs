@@ -2,6 +2,7 @@
 
 mod common;
 
+use agent_fs_proto::wire::TENANT_HEADER;
 use std::sync::{Mutex, OnceLock};
 
 use reqwest::Method;
@@ -134,8 +135,6 @@ async fn every_documented_operation_is_routed() {
     }
 }
 
-/// The router cannot list its routes, so the paths are read from the `api::routes` source.
-const API_ROUTES_SOURCE: &str = include_str!("../src/api/mod.rs");
 const ALL_METHODS: [&str; 6] = ["GET", "HEAD", "PUT", "POST", "DELETE", "PATCH"];
 
 /// Router to document: every path registered in `api::routes` is documented, and every
@@ -146,10 +145,9 @@ async fn every_routed_operation_is_documented() {
     let document = openapi_document(&app).await;
     let paths = document["paths"].as_object().unwrap();
 
-    let route_pattern = regex::Regex::new(r#"\.route\(\s*"([^"]+)""#).unwrap();
-    let routed: Vec<String> = route_pattern
-        .captures_iter(API_ROUTES_SOURCE)
-        .map(|captures| captures[1].replace("{*path}", "{path}"))
+    let routed: Vec<String> = common::route_blocks()
+        .into_iter()
+        .map(|route| route.path.replace("{*path}", "{path}"))
         .collect();
     assert_eq!(routed.len(), EXPECTED_PATHS.len(), "{routed:?}");
     for path in &routed {
@@ -379,7 +377,7 @@ async fn request_spans_record_the_route_template_not_the_path() {
         .client
         .get(app.url("/v1/stat"))
         .query(&[("path", "/span-secret/plan.md")])
-        .header("x-agent-fs-tenant", &app.tenant)
+        .header(TENANT_HEADER, &app.tenant)
         .send()
         .await
         .unwrap();

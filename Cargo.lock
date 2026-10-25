@@ -72,6 +72,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sqlx",
  "thiserror",
  "utoipa",

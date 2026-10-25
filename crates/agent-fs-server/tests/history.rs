@@ -5,6 +5,7 @@ use agent_fs_proto::api::{
     PutAnchorRequest, RestoreRequest, SetAclRequest, TenantSettings, VersionsResponse,
 };
 use agent_fs_proto::types::{ChangeOp, EntryMeta};
+use agent_fs_proto::wire::CONTEXT_HEADER;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count, link, p, restrict};
@@ -219,7 +220,7 @@ async fn a_hidden_destination_does_not_select_the_move() {
         .root()
         .request(Method::POST, "/v1/move")
         .header(
-            "x-agent-fs-context",
+            CONTEXT_HEADER,
             STANDARD.encode(r#"{"note":"to /team/y.md"}"#),
         )
         .json(&body)

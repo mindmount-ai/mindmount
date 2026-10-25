@@ -1,5 +1,6 @@
 mod common;
 
+use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -415,7 +416,7 @@ async fn old_idempotency_keys_are_pruned() {
     let app = TestApp::spawn().await;
     app.root()
         .request(Method::PUT, &Actor::file_url("/k.md"))
-        .header("idempotency-key", uuid::Uuid::new_v4().to_string())
+        .header(IDEMPOTENCY_KEY_HEADER, uuid::Uuid::new_v4().to_string())
         .body("x")
         .send()
         .await

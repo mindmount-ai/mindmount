@@ -2,6 +2,7 @@
 
 use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use axum::Json;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
@@ -14,8 +15,6 @@ use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::audit::RequestContext;
 use crate::store::idempotency::{KeyedOperation, Remembered, recall};
-
-pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
 /// What a retry gets when its first attempt already did the work: the precondition no
 /// longer holds, the source is gone, or the created file exists.

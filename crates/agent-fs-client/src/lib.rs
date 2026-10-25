@@ -14,6 +14,11 @@ use agent_fs_proto::api::{
 use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse};
+use agent_fs_proto::wire::routes;
+use agent_fs_proto::wire::{
+    ChangesQuery, GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, ListQuery, PRINCIPAL_HEADER, SCOPE_HEADER,
+    StatQuery, TENANT_HEADER,
+};
 use bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -23,12 +28,6 @@ use serde::de::DeserializeOwned;
 pub use reqwest;
 pub use uuid::Uuid;
 
-const TENANT_HEADER: &str = "x-agent-fs-tenant";
-const PRINCIPAL_HEADER: &str = "x-agent-fs-principal";
-const GROUPS_HEADER: &str = "x-agent-fs-groups";
-const SCOPE_HEADER: &str = "x-agent-fs-scope";
-
-const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 const ANY_ETAG: &str = "*";
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -598,7 +597,7 @@ impl Client {
     }
 
     fn file_url(path: &FsPath) -> String {
-        format!("/v1/files/{}", path.to_url_tail())
+        format!("{}{}", routes::FILES_PREFIX, path.to_url_tail())
     }
 
     /// Uploads `body`; pass `Body::wrap_stream` to upload without buffering the file.
@@ -675,7 +674,7 @@ impl Client {
         idempotency_key: Option<Uuid>,
     ) -> Result<MoveResponse> {
         let mut builder = self
-            .metadata_request(Method::POST, "/v1/move")
+            .metadata_request(Method::POST, routes::MOVE)
             .json(request);
         if let Some(key) = idempotency_key {
             builder = builder.header(IDEMPOTENCY_KEY_HEADER, key.to_string());
@@ -703,8 +702,10 @@ impl Client {
 
     pub async fn stat(&self, path: &FsPath) -> Result<EntryMeta> {
         let builder = self
-            .metadata_request(Method::GET, "/v1/stat")
-            .query(&[("path", path.as_str())]);
+            .metadata_request(Method::GET, routes::STAT)
+            .query(&StatQuery {
+                path: path.as_str().to_owned(),
+            });
         self.json(builder, Retry::Yes).await
     }
 
@@ -714,14 +715,14 @@ impl Client {
         cursor: Option<&str>,
         limit: Option<usize>,
     ) -> Result<ListResponse> {
-        let mut query = vec![("path", path.as_str().to_owned())];
-        if let Some(cursor) = cursor {
-            query.push(("cursor", cursor.to_owned()));
-        }
-        if let Some(limit) = limit {
-            query.push(("limit", limit.to_string()));
-        }
-        let builder = self.metadata_request(Method::GET, "/v1/list").query(&query);
+        let query = ListQuery {
+            path: path.as_str().to_owned(),
+            cursor: cursor.map(str::to_owned),
+            limit,
+        };
+        let builder = self
+            .metadata_request(Method::GET, routes::LIST)
+            .query(&query);
         self.json(builder, Retry::Yes).await
     }
 
@@ -819,13 +820,15 @@ impl Client {
             overwrite,
             target_if_match: None,
         };
-        let builder = self.metadata_request(Method::POST, "/v1/move").json(&body);
+        let builder = self
+            .metadata_request(Method::POST, routes::MOVE)
+            .json(&body);
         self.json(builder, Retry::No).await
     }
 
     pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
         self.json(
-            self.metadata_request(Method::POST, "/v1/edit")
+            self.metadata_request(Method::POST, routes::EDIT)
                 .json(request),
             Retry::No,
         )
@@ -834,7 +837,7 @@ impl Client {
 
     pub async fn glob(&self, request: &GlobRequest) -> Result<GlobResponse> {
         self.json(
-            self.metadata_request(Method::POST, "/v1/glob")
+            self.metadata_request(Method::POST, routes::GLOB)
                 .json(request),
             Retry::Yes,
         )
@@ -843,7 +846,7 @@ impl Client {
 
     pub async fn grep(&self, request: &GrepRequest) -> Result<Vec<GrepLine>> {
         self.ndjson(
-            self.request(Method::POST, "/v1/grep").json(request),
+            self.request(Method::POST, routes::GREP).json(request),
             Retry::Yes,
             Some(self.config.stall_timeout),
         )
@@ -863,7 +866,7 @@ impl Client {
             inline_max_bytes: Some(request.inline_max_bytes),
             include_links_and_anchors: true,
         };
-        let builder = self.request(Method::POST, "/v1/read-batch").json(&body);
+        let builder = self.request(Method::POST, routes::READ_BATCH).json(&body);
         let lines: Vec<ReadBatchLine> = self
             .ndjson(builder, Retry::Yes, Some(self.config.stall_timeout))
             .await?;
@@ -900,22 +903,25 @@ impl Client {
         recursive: bool,
         limit: Option<usize>,
     ) -> Result<ChangesResponse> {
-        let mut query = vec![
-            ("path", path.as_str().to_owned()),
-            ("recursive", recursive.to_string()),
-        ];
-        if let Some(limit) = limit {
-            query.push(("limit", limit.to_string()));
-        }
+        let query = ChangesQuery {
+            path: path.as_str().to_owned(),
+            recursive,
+            since: None,
+            until: None,
+            actor: None,
+            op: None,
+            cursor: None,
+            limit,
+        };
         let builder = self
-            .metadata_request(Method::GET, "/v1/changes")
+            .metadata_request(Method::GET, routes::CHANGES)
             .query(&query);
         self.json(builder, Retry::Yes).await
     }
 
     pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse> {
         let builder = self
-            .metadata_request(Method::POST, "/v1/write-batch")
+            .metadata_request(Method::POST, routes::WRITE_BATCH)
             .json(&WriteBatchRequest { items });
         self.json(builder, Retry::No).await
     }

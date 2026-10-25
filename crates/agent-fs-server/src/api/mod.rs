@@ -9,6 +9,7 @@ pub mod search;
 pub mod tree_ops;
 
 use agent_fs_proto::path::MAX_PATH_BYTES;
+use agent_fs_proto::wire::routes;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, patch, post, put};
@@ -41,59 +42,59 @@ fn read_batch_body_limit(limits: &Limits) -> usize {
 pub fn routes(limits: &Limits) -> Router<AppState> {
     Router::new()
         .route(
-            "/v1/files/{*path}",
+            routes::FILES_PATTERN,
             get(files::get_file)
                 .head(files::head_file)
                 .put(files::put_file)
                 .delete(files::delete_file_handler)
                 .post(files::append_file),
         )
-        .route("/v1/stat", get(browse::stat))
-        .route("/v1/list", get(browse::list))
-        .route("/v1/glob", post(search::glob_handler))
-        .route("/v1/grep", post(search::grep_handler))
-        .route("/v1/tree", get(search::tree_handler))
-        .route("/v1/changes", get(history::changes_handler))
-        .route("/v1/versions", get(history::versions_handler))
-        .route("/v1/restore", post(history::restore_handler))
+        .route(routes::STAT, get(browse::stat))
+        .route(routes::LIST, get(browse::list))
+        .route(routes::GLOB, post(search::glob_handler))
+        .route(routes::GREP, post(search::grep_handler))
+        .route(routes::TREE, get(search::tree_handler))
+        .route(routes::CHANGES, get(history::changes_handler))
+        .route(routes::VERSIONS, get(history::versions_handler))
+        .route(routes::RESTORE, post(history::restore_handler))
         .route(
-            "/v1/tenant/settings",
+            routes::TENANT_SETTINGS,
             get(admin::get_settings).put(admin::put_settings),
         )
         .route(
-            "/v1/acl",
+            routes::ACL,
             get(admin::read_acl)
                 .put(admin::put_acl)
                 .delete(admin::delete_acl),
         )
-        .route("/v1/acl/readable-ids", get(admin::readable_ids))
+        .route(routes::READABLE_IDS, get(admin::readable_ids))
         .route(
-            "/v1/anchors",
+            routes::ANCHORS,
             put(admin::put_anchor_handler).delete(admin::delete_anchor_handler),
         )
         .route(
-            "/v1/links",
+            routes::LINKS,
             post(admin::create_link_handler).delete(admin::delete_link_handler),
         )
         .route(
-            "/v1/edit",
+            routes::EDIT,
             post(tree_ops::edit_handler).layer(DefaultBodyLimit::max(edit_body_limit(limits))),
         )
-        .route("/v1/metadata", patch(tree_ops::metadata_handler))
-        .route("/v1/move", post(tree_ops::move_handler))
-        .route("/v1/delete-folder", post(tree_ops::delete_folder_handler))
+        .route(routes::METADATA, patch(tree_ops::metadata_handler))
+        .route(routes::MOVE, post(tree_ops::move_handler))
+        .route(routes::DELETE_FOLDER, post(tree_ops::delete_folder_handler))
         .route(
-            "/v1/write-batch",
+            routes::WRITE_BATCH,
             post(batch::write_batch_handler)
                 .layer(DefaultBodyLimit::max(limits.write_batch_max_bytes)),
         )
         .route(
-            "/v1/read-batch",
+            routes::READ_BATCH,
             post(batch::read_batch_handler)
                 .layer(DefaultBodyLimit::max(read_batch_body_limit(limits))),
         )
         .route(
-            "/v1/lookup",
+            routes::LOOKUP,
             post(batch::lookup_handler).layer(DefaultBodyLimit::max(read_batch_body_limit(limits))),
         )
 }

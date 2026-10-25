@@ -1,13 +1,10 @@
+use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use axum::http::HeaderMap;
 
 use super::{Authenticate, Caller, Scopes, is_valid_tenant_id};
 use crate::config::AuthMode;
 use crate::error::{AppError, AppResult};
 
-pub const TENANT_HEADER: &str = "x-agent-fs-tenant";
-pub const PRINCIPAL_HEADER: &str = "x-agent-fs-principal";
-pub const GROUPS_HEADER: &str = "x-agent-fs-groups";
-pub const SCOPE_HEADER: &str = "x-agent-fs-scope";
 pub const DEFAULT_TENANT: &str = "default";
 const DEFAULT_IDENTITY_SCOPE: &str = "fs:read fs:write";
 

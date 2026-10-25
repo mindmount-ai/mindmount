@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use sqlx::PgPool;
 
 pub use agent_fs_testkit::{env, test_config};
@@ -301,15 +302,15 @@ impl Actor<'_> {
             .app
             .client
             .request(method, self.app.url(url_path))
-            .header("x-agent-fs-tenant", &self.app.tenant);
+            .header(TENANT_HEADER, &self.app.tenant);
         if let Some(principal) = &self.principal {
-            builder = builder.header("x-agent-fs-principal", principal);
+            builder = builder.header(PRINCIPAL_HEADER, principal);
         }
         if let Some(groups) = &self.groups {
-            builder = builder.header("x-agent-fs-groups", groups);
+            builder = builder.header(GROUPS_HEADER, groups);
         }
         if let Some(scope) = &self.scope {
-            builder = builder.header("x-agent-fs-scope", scope);
+            builder = builder.header(SCOPE_HEADER, scope);
         }
         builder
     }
@@ -464,4 +465,38 @@ pub fn neighbour_roots_sql(count: i64) -> String {
          INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
          SELECT u, u, '/', 'dir', u, 's', 's' FROM neighbour"
     )
+}
+
+/// The router cannot list its routes, so they are read from the `api::routes` source, with
+/// each `routes::NAME` resolved against the proto's route constants.
+const API_ROUTES_SOURCE: &str = include_str!("../../src/api/mod.rs");
+const ROUTE_CONSTANTS_SOURCE: &str = include_str!("../../../agent-fs-proto/src/wire.rs");
+
+/// One `.route(..)` registration: its path and the source of its method handlers.
+pub struct RouteBlock {
+    pub path: String,
+    pub methods_source: &'static str,
+}
+
+pub fn route_blocks() -> Vec<RouteBlock> {
+    let constant = regex::Regex::new(r#"pub const ([A-Z_]+): &str = "(/[^"]+)";"#).unwrap();
+    let paths: std::collections::BTreeMap<_, _> = constant
+        .captures_iter(ROUTE_CONSTANTS_SOURCE)
+        .map(|captures| (captures[1].to_owned(), captures[2].to_owned()))
+        .collect();
+    let route_start = regex::Regex::new(r"\.route\(\s*routes::([A-Z_]+)").unwrap();
+    let starts: Vec<_> = route_start.captures_iter(API_ROUTES_SOURCE).collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(index, captures)| {
+            let end = starts
+                .get(index + 1)
+                .map_or(API_ROUTES_SOURCE.len(), |next| next.get(0).unwrap().start());
+            RouteBlock {
+                path: paths[&captures[1]].clone(),
+                methods_source: &API_ROUTES_SOURCE[captures.get(0).unwrap().end()..end],
+            }
+        })
+        .collect()
 }

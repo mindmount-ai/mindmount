@@ -1,6 +1,7 @@
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::types::parse_etag;
+use agent_fs_proto::wire::CONTEXT_HEADER;
 use axum::Json;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -15,9 +16,6 @@ use crate::error::{AppError, AppResult};
 use crate::store::audit::RequestContext;
 use crate::store::files::{Precondition, guess_media_type};
 
-pub const CONTEXT_HEADER: &str = "x-agent-fs-context";
-pub const METADATA_HEADER: &str = "x-agent-fs-metadata";
-pub const EXTERNAL_KEY_HEADER: &str = "x-agent-fs-external-key";
 const CONTENT_DIGEST_HEADER: &str = "content-digest";
 const GENERIC_BINARY: &str = "application/octet-stream";
 const SHA256_DIGEST_PREFIX: &str = "sha-256=:";

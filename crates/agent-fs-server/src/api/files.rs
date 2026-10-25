@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::etag;
+use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use axum::body::Body;
 use axum::extract::{OriginalUri, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
@@ -14,9 +15,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::headers::{
-    CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER, byte_range, check_read_if_match,
-    content_digest, content_length, entry_response, json_header, json_object_header,
-    media_type_for, precondition, text_header,
+    byte_range, check_read_if_match, content_digest, content_length, entry_response, json_header,
+    json_object_header, media_type_for, precondition, text_header,
 };
 use super::idempotency::{idempotency_key, or_replay};
 use crate::app::AppState;

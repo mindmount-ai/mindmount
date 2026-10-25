@@ -5,14 +5,13 @@ mod common;
 
 use agent_fs_proto::api::{MoveRequest, MoveResponse};
 use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use common::{Actor, TestApp, count, etag_of, p, restrict};
 use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
 
-const KEY_HEADER: &str = "idempotency-key";
-
 fn keyed(builder: RequestBuilder, key: Uuid) -> RequestBuilder {
-    builder.header(KEY_HEADER, key.to_string())
+    builder.header(IDEMPOTENCY_KEY_HEADER, key.to_string())
 }
 
 async fn put_if_match(
@@ -417,7 +416,7 @@ async fn a_malformed_key_is_rejected() {
     let response = app
         .root()
         .request(Method::PUT, &Actor::file_url("/k.md"))
-        .header(KEY_HEADER, "not-a-uuid")
+        .header(IDEMPOTENCY_KEY_HEADER, "not-a-uuid")
         .body("x")
         .send()
         .await

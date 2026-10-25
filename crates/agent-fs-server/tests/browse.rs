@@ -2,7 +2,8 @@ mod common;
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
-use agent_fs_server::api::browse::{self, ListQuery};
+use agent_fs_proto::wire::ListQuery;
+use agent_fs_server::api::browse;
 use agent_fs_server::auth::{Caller, Scopes};
 use axum::Json;
 use axum::extract::{Query, State};

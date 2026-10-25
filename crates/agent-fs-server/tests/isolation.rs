@@ -4,6 +4,7 @@
 
 mod common;
 
+use agent_fs_proto::wire::TENANT_HEADER;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
@@ -37,23 +38,13 @@ const SETTINGS_A: TenantSettings = TenantSettings {
     snapshot_keep_last: Some(7),
 };
 
-/// The router cannot list its routes, so they are read from the `api::routes` source.
-const API_ROUTES_SOURCE: &str = include_str!("../src/api/mod.rs");
-
 /// `METHOD /route` for every method route registered in `api::routes`.
 fn routed_operations() -> BTreeSet<String> {
-    let route_start = regex::Regex::new(r#"\.route\(\s*"([^"]+)""#).unwrap();
     let method_call = regex::Regex::new(r"(?:^|[\s(.])(get|head|put|post|delete|patch)\(").unwrap();
-    let starts: Vec<_> = route_start.captures_iter(API_ROUTES_SOURCE).collect();
     let mut operations = BTreeSet::new();
-    for (index, captures) in starts.iter().enumerate() {
-        let whole = captures.get(0).unwrap();
-        let end = starts
-            .get(index + 1)
-            .map_or(API_ROUTES_SOURCE.len(), |next| next.get(0).unwrap().start());
-        let methods = &API_ROUTES_SOURCE[whole.end()..end];
-        for method in method_call.captures_iter(methods) {
-            operations.insert(format!("{} {}", method[1].to_uppercase(), &captures[1]));
+    for route in common::route_blocks() {
+        for method in method_call.captures_iter(route.methods_source) {
+            operations.insert(format!("{} {}", method[1].to_uppercase(), route.path));
         }
     }
     operations
@@ -801,7 +792,7 @@ async fn jwt_tenant_cannot_be_overridden_by_headers() {
 
     let sneaky = app
         .bearer(&b, Method::GET, &Actor::file_url("/x.md"))
-        .header("x-agent-fs-tenant", &app.tenant)
+        .header(TENANT_HEADER, &app.tenant)
         .send()
         .await
         .unwrap();
@@ -809,7 +800,7 @@ async fn jwt_tenant_cannot_be_overridden_by_headers() {
     let unauthenticated = app
         .client
         .get(app.url(&Actor::file_url("/x.md")))
-        .header("x-agent-fs-tenant", &app.tenant)
+        .header(TENANT_HEADER, &app.tenant)
         .send()
         .await
         .unwrap();

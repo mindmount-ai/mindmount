@@ -1,6 +1,7 @@
 //! Shared test infrastructure: one Postgres + s3mock per test process, and in-process
 //! agent-fs servers on random ports. Used by the server's and the mount's integration tests.
 
+use agent_fs_proto::wire::TENANT_HEADER;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -198,7 +199,7 @@ impl TestServer {
     async fn admin(&self, method: reqwest::Method, route: &str, body: serde_json::Value) {
         let response = reqwest::Client::new()
             .request(method, format!("{}{route}", self.base_url))
-            .header("x-agent-fs-tenant", &self.tenant)
+            .header(TENANT_HEADER, &self.tenant)
             .json(&body)
             .send()
             .await

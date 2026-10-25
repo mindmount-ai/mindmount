@@ -1,6 +1,7 @@
 mod common;
 
 use agent_fs_proto::error::{ApiError, ErrorCode};
+use agent_fs_proto::wire::TENANT_HEADER;
 use common::{Actor, TestApp, etag_of, restrict};
 use reqwest::Method;
 
@@ -83,7 +84,7 @@ async fn presigned_redirect_only_for_blobs() {
     let get = |path: &str| {
         no_redirect
             .get(app.url(&format!("{}?redirect=presigned", Actor::file_url(path))))
-            .header("x-agent-fs-tenant", &app.tenant)
+            .header(TENANT_HEADER, &app.tenant)
             .send()
     };
     let blob = get("/b.bin").await.unwrap();
