@@ -108,7 +108,17 @@ mod tests {
             panic!("parsed as another command");
         };
         assert!(args.read_only);
-        assert_eq!(args.root, "/");
+        assert_eq!(args.root.as_str(), "/");
+    }
+
+    #[cfg(all(feature = "mount", target_os = "linux"))]
+    #[test]
+    fn mount_root_must_be_a_valid_fs_path() {
+        let invalid = Cli::try_parse_from(["agent-fs", "mount", "/mnt/fs", "--root", "relative"])
+            .err()
+            .expect("a relative root is rejected");
+        assert_eq!(invalid.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(invalid.exit_code(), 2);
     }
 
     #[cfg(all(feature = "mount", target_os = "linux"))]

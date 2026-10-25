@@ -213,7 +213,10 @@ mod tests {
 
     #[test]
     fn builders_leave_other_modes_alone() {
-        let auth = Auth::Bearer("t".into()).as_principal("ann").with_scope("s");
+        let auth = Auth::Bearer("t".into())
+            .as_principal("ann")
+            .with_groups(["g"])
+            .with_scope("s");
         assert!(matches!(auth, Auth::Bearer(token) if token == "t"));
     }
 }

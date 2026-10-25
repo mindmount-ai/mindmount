@@ -15,7 +15,7 @@ pub struct MountArgs {
     pub mountpoint: PathBuf,
     /// The server path shown at the mount point.
     #[arg(long, default_value = "/")]
-    pub root: String,
+    pub root: FsPath,
     /// Refuse every write locally.
     #[arg(long)]
     pub read_only: bool,
@@ -55,10 +55,9 @@ fn run_blocking(connection: &Connection, args: MountArgs) -> anyhow::Result<()> 
 }
 
 fn mount_config(connection: &Connection, args: &MountArgs) -> anyhow::Result<MountConfig> {
-    let root = FsPath::parse(&args.root).map_err(|e| anyhow::anyhow!("--root: {e}"))?;
     let (process_uid, process_gid) = agent_fs_mount::runner::process_owner();
     let mut config = MountConfig::new(
-        root,
+        args.root.clone(),
         args.cache_dir.clone(),
         args.uid.unwrap_or(process_uid),
         args.gid.unwrap_or(process_gid),
@@ -100,7 +99,7 @@ mod tests {
     fn args() -> MountArgs {
         MountArgs {
             mountpoint: "/mnt/fs".into(),
-            root: "/team".into(),
+            root: FsPath::parse("/team").unwrap(),
             read_only: true,
             token_file: None,
             uid: Some(1000),

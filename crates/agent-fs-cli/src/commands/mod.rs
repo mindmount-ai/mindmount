@@ -243,7 +243,10 @@ mod tests {
 
     #[test]
     fn grep_files_only_conflicts_with_count() {
-        assert!(Cli::try_parse_from(["agent-fs", "grep", "-l", "-c", "x", "/"]).is_err());
+        let conflict = Cli::try_parse_from(["agent-fs", "grep", "-l", "-c", "x", "/"])
+            .err()
+            .expect("-l with -c is rejected");
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
         assert!(Cli::try_parse_from(["agent-fs", "grep", "-l", "x", "/"]).is_ok());
         assert!(Cli::try_parse_from(["agent-fs", "grep", "-c", "x", "/"]).is_ok());
     }
