@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use agent_fs_proto::api::DeleteFolderResponse;
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -42,7 +43,7 @@ async fn check_folder_target(
     let mut cache = PermCache::default();
     match classify_target(conn, tenant, caller, resolved, Need::Read, &mut cache).await? {
         Target::Entry(node, _) => {
-            return Err(AppError::invalid_request(if node.kind == "link" {
+            return Err(AppError::invalid_request(if node.kind == NodeKind::Link {
                 "path is a link; use DELETE /v1/links"
             } else {
                 "path is a file; use DELETE /v1/files"
@@ -112,7 +113,7 @@ async fn record_folder_delete(
         .collect::<AppResult<Vec<_>>>()?;
     let inside = rows.iter().zip(&row_paths).map(|(row, path)| ChangeRecord {
         node_id: row.id,
-        op: if row.kind == "link" {
+        op: if row.kind == NodeKind::Link {
             ChangeOp::Unlink
         } else {
             ChangeOp::Delete
@@ -172,7 +173,7 @@ pub async fn delete_folder(
                     links_into_from_outside(tx, tenant, &resolved.physical, &rows).await?;
                 delete_subtree(tx, tenant, &resolved.physical).await?;
                 record_folder_delete(tx, tenant, request, &rows, &outside_links).await?;
-                let deleted = rows.iter().filter(|row| row.kind == "file").count();
+                let deleted = rows.iter().filter(|row| row.kind == NodeKind::File).count();
                 Ok(DeleteFolderResponse {
                     deleted: deleted as u64,
                 })

@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -123,8 +124,8 @@ fn evaluate_chain(
             continue;
         };
         let is_final = depth == last;
-        match row.kind.as_str() {
-            "file" if !is_final => {
+        match row.kind {
+            NodeKind::File if !is_final => {
                 return Err(
                     AppError::not_a_directory(requested).obstructed_by(route_obstruction(
                         requested,
@@ -135,7 +136,7 @@ fn evaluate_chain(
                     )),
                 );
             }
-            "link" if !is_final || follow_final == FollowFinal::Yes => {
+            NodeKind::Link if !is_final || follow_final == FollowFinal::Yes => {
                 let target = row
                     .target_path
                     .as_deref()
@@ -149,7 +150,7 @@ fn evaluate_chain(
                     target,
                 });
             }
-            _ => {}
+            NodeKind::File | NodeKind::Link | NodeKind::Dir => {}
         }
     }
 
@@ -162,7 +163,7 @@ fn evaluate_chain(
         .iter()
         .rev()
         .filter_map(|step| rows.get(step.as_str()))
-        .find(|row| row.kind == "dir" && row.snapshots.is_some())
+        .find(|row| row.kind == NodeKind::Dir && row.snapshots.is_some())
         .and_then(|row| row.snapshots)
         .unwrap_or(false);
     Ok(ChainOutcome::Done {

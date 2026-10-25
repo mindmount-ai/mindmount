@@ -1,5 +1,5 @@
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::types::{EntryMeta, NodeKind};
 use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -127,7 +127,7 @@ pub async fn put_anchor(
             Box::pin(async move {
                 check_route(tx, tenant, caller, resolved).await?;
                 let anchor_id = match &resolved.node {
-                    Some(node) if node.kind != "dir" => {
+                    Some(node) if node.kind != NodeKind::Dir => {
                         return Err(AppError::invalid_request("path is not a folder").at(path));
                     }
                     Some(node) => {
@@ -206,7 +206,7 @@ pub async fn delete_anchor(
                 let anchor = resolved
                     .node
                     .clone()
-                    .filter(|node| node.kind == "dir")
+                    .filter(|node| node.kind == NodeKind::Dir)
                     .ok_or_else(|| AppError::invalid_request("path is not an anchor").at(path))?;
                 if is_link_target(tx, tenant, anchor.id).await? {
                     return Err(AppError::invalid_request(

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use agent_fs_proto::api::{AclEntry, AclResponse, PrincipalType};
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
 use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -399,7 +400,7 @@ async fn remove_anchor_if_unused(
     tenant: Uuid,
     node: &NodeRow,
 ) -> AppResult<bool> {
-    if node.kind != "dir" || node.snapshots.is_some() {
+    if node.kind != NodeKind::Dir || node.snapshots.is_some() {
         return Ok(false);
     }
     let removed = sqlx::query(

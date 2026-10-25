@@ -2,6 +2,7 @@ mod common;
 
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
 use agent_fs_server::store::resolver::{FollowFinal, resolve, resolve_batch};
 use common::TestApp;
 use uuid::Uuid;
@@ -149,7 +150,7 @@ async fn final_link_is_returned_when_not_followed() {
     let resolved = resolve(&mut tx, tenant, &p("/l"), FollowFinal::No, HOPS)
         .await
         .unwrap();
-    assert_eq!(resolved.node.unwrap().kind, "link");
+    assert_eq!(resolved.node.unwrap().kind, NodeKind::Link);
     let followed = resolve(&mut tx, tenant, &p("/l"), FollowFinal::Yes, HOPS)
         .await
         .unwrap();

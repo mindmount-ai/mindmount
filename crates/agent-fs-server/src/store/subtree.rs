@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -13,7 +14,7 @@ use crate::error::{AppError, AppResult};
 pub struct SubtreeRow {
     pub id: Uuid,
     pub path: String,
-    pub kind: String,
+    pub kind: NodeKind,
     pub acl_node_id: Uuid,
     pub content_sha256: Option<Vec<u8>>,
     pub size_bytes: Option<i64>,

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use agent_fs_proto::types::{EntryMeta, ListResponse};
+use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use agent_fs_proto::wire::{ListQuery, StatQuery};
 use axum::Json;
 use axum::extract::{Query, State};
@@ -42,7 +42,7 @@ pub async fn stat(
     let mut cache = PermCache::default();
     let entry =
         match classify_target(&mut tx, tenant, &caller, &resolved, Need::Read, &mut cache).await? {
-            Target::Entry(link, _) if link.kind == "link" => {
+            Target::Entry(link, _) if link.kind == NodeKind::Link => {
                 let target_perm = link_target_perm(&mut tx, tenant, &caller, link)
                     .await?
                     .ok_or_else(|| AppError::not_found(&path))?;
@@ -100,7 +100,11 @@ pub async fn list(
         .ok_or_else(|| AppError::not_found(&path))?
         .write;
     let readable = cache.readable(&mut tx, tenant, &caller).await?;
-    if let Some(file) = resolved.node.as_ref().filter(|node| node.kind == "file") {
+    if let Some(file) = resolved
+        .node
+        .as_ref()
+        .filter(|node| node.kind == NodeKind::File)
+    {
         let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
         return Err(AppError::not_a_directory(&path).obstructed_by(obstruction));
     }

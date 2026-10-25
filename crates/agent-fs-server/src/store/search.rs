@@ -7,6 +7,7 @@ use agent_fs_proto::api::{
 };
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES};
+use agent_fs_proto::types::NodeKind;
 use globset::{GlobBuilder, GlobMatcher};
 use regex::{Regex, RegexBuilder};
 use regex_syntax::ParserBuilder;
@@ -30,7 +31,7 @@ const GLOB_CHARS: &[char] = &['*', '?', '[', '{', '\\'];
 const SCAN_PAGE: i64 = 1_000;
 const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
 /// Every scope of a search is a folder: links to files are never searched.
-const SCOPE_KIND: &str = "dir";
+const SCOPE_KIND: NodeKind = NodeKind::Dir;
 
 #[derive(Debug, Clone)]
 pub struct Scope {
@@ -159,7 +160,11 @@ pub async fn open_search_root(
     folder_visibility(conn, tenant, caller, &resolved, &mut cache)
         .await?
         .ok_or_else(|| AppError::not_found(path))?;
-    if let Some(file) = resolved.node.as_ref().filter(|node| node.kind == "file") {
+    if let Some(file) = resolved
+        .node
+        .as_ref()
+        .filter(|node| node.kind == NodeKind::File)
+    {
         let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
         return Err(AppError::not_a_directory(path).obstructed_by(obstruction));
     }

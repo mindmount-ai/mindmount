@@ -58,7 +58,7 @@ pub async fn record_change(
     .bind(tenant)
     .bind(request.operation_id)
     .bind(record.node_id)
-    .bind(record.op.as_str())
+    .bind(record.op)
     .bind(record.path.as_str())
     .bind(record.old_path.map(FsPath::as_str))
     .bind(record.acl_node_id)
@@ -80,7 +80,7 @@ pub async fn record_changes(
     records: &[ChangeRecord<'_>],
 ) -> AppResult<Vec<(Uuid, i64)>> {
     let node_ids: Vec<Uuid> = records.iter().map(|r| r.node_id).collect();
-    let ops: Vec<&str> = records.iter().map(|r| r.op.as_str()).collect();
+    let ops: Vec<ChangeOp> = records.iter().map(|r| r.op).collect();
     let paths: Vec<&str> = records.iter().map(|r| r.path.as_str()).collect();
     let old_paths: Vec<Option<&str>> = records
         .iter()

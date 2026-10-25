@@ -35,7 +35,6 @@ use crate::store::idempotency::KeyedOperation;
 use crate::store::node::NodeRow;
 use crate::store::resolver::{FollowFinal, resolve};
 
-const PRESIGNED_REDIRECT: &str = "presigned";
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 const FILES_URL_PREFIX: &str = "/v1/files/";
 
@@ -152,9 +151,18 @@ async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits
     })
 }
 
+/// How the body is delivered. Any value other than `presigned` is served directly.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Redirect {
+    Presigned,
+    #[serde(other)]
+    Direct,
+}
+
 #[derive(Deserialize, Default)]
 pub struct ReadQuery {
-    pub redirect: Option<String>,
+    pub redirect: Option<Redirect>,
     /// Serve the snapshot this change took of the file now at the path.
     pub at_change: Option<i64>,
 }
@@ -211,7 +219,7 @@ async fn blob_payload(
     query: &ReadQuery,
 ) -> AppResult<Payload> {
     let key = blob_object_key(conn, tenant, sha).await?;
-    if query.redirect.as_deref() != Some(PRESIGNED_REDIRECT) {
+    if query.redirect != Some(Redirect::Presigned) {
         return Ok(Payload::Blob(key));
     }
     let ttl = std::time::Duration::from_secs(state.config.limits.presign_ttl_secs);

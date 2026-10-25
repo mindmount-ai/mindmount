@@ -1,5 +1,6 @@
 use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
+use agent_fs_proto::types::NodeKind;
 use axum::http::StatusCode;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -153,7 +154,7 @@ async fn check_destination(
     cache: &mut PermCache,
 ) -> AppResult<Destination> {
     match classify_target(conn, tenant, caller, destination, Need::Read, cache).await? {
-        Target::Entry(node, _) if node.kind == "file" => return Ok(Destination::File),
+        Target::Entry(node, _) if node.kind == NodeKind::File => return Ok(Destination::File),
         Target::Entry(..) | Target::Folder(_) => return Ok(Destination::Occupied),
         Target::Hidden => {}
     }
@@ -357,7 +358,10 @@ pub async fn move_path(
                 {
                     return Err(AppError::invalid_request("cannot move a path into itself").at(to));
                 }
-                let source_is_file = source.node.as_ref().is_some_and(|node| node.kind == "file");
+                let source_is_file = source
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.kind == NodeKind::File);
                 let replaced = match found {
                     Destination::Free if options.target_if_match.is_some() => {
                         return Err(AppError::version_conflict("destination does not exist").at(to));

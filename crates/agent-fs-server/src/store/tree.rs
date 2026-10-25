@@ -98,8 +98,8 @@ pub async fn tree(
                     Some(physical)
                 }
                 ChildNode::Node(row) => {
-                    entries.push(entry(row.kind(), false, None, row.size_bytes));
-                    (row.kind == "dir").then_some(physical)
+                    entries.push(entry(row.kind, false, None, row.size_bytes));
+                    (row.kind == NodeKind::Dir).then_some(physical)
                 }
                 ChildNode::Link {
                     row,
@@ -113,7 +113,7 @@ pub async fn tree(
                         Some(target_path.clone()),
                         None,
                     ));
-                    let traversable = row.traverse == Some(true) && target_kind == "dir";
+                    let traversable = row.traverse == Some(true) && target_kind == NodeKind::Dir;
                     (traversable && descend && visited.insert(target_path.clone()))
                         .then_some(target_path)
                 }

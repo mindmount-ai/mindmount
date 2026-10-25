@@ -1,6 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -15,7 +16,7 @@ use crate::error::AppResult;
 pub struct ListedChild {
     pub name: String,
     /// `None` for an implicit folder (only deeper rows exist).
-    pub explicit_kind: Option<String>,
+    pub explicit_kind: Option<NodeKind>,
 }
 
 /// Index skip-scan, one probe per child. `$5` is the folder's child prefix ("/" or "/p/").
@@ -191,7 +192,7 @@ pub enum ChildNode {
         row: NodeRow,
         target_path: FsPath,
         target_carrier: Uuid,
-        target_kind: String,
+        target_kind: NodeKind,
     },
 }
 
@@ -231,7 +232,7 @@ pub async fn visible_children(
         .collect();
 
     let target_ids: Vec<Uuid> = rows.values().filter_map(|row| row.target_id).collect();
-    let targets: HashMap<Uuid, (Uuid, String)> = sqlx::query_as::<_, (Uuid, Uuid, String)>(
+    let targets: HashMap<Uuid, (Uuid, NodeKind)> = sqlx::query_as::<_, (Uuid, Uuid, NodeKind)>(
         "SELECT id, acl_node_id, kind FROM nodes WHERE tenant_id = $1 AND id = ANY($2)",
     )
     .bind(tenant)
@@ -265,7 +266,7 @@ pub async fn visible_children(
                         caller,
                         &target_path,
                         *carrier,
-                        kind,
+                        *kind,
                         readable,
                     )
                     .await?;
@@ -276,7 +277,7 @@ pub async fn visible_children(
                         row,
                         target_path,
                         target_carrier: *carrier,
-                        target_kind: kind.clone(),
+                        target_kind: *kind,
                     }
                 }
             },

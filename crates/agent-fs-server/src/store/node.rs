@@ -16,7 +16,7 @@ pub const NODE_FROM: &str =
 pub struct NodeRow {
     pub id: Uuid,
     pub path: String,
-    pub kind: String,
+    pub kind: NodeKind,
     pub target_id: Option<Uuid>,
     pub target_path: Option<String>,
     pub traverse: Option<bool>,
@@ -36,14 +36,6 @@ pub struct NodeRow {
 }
 
 impl NodeRow {
-    pub fn kind(&self) -> NodeKind {
-        match self.kind.as_str() {
-            "file" => NodeKind::File,
-            "link" => NodeKind::Link,
-            _ => NodeKind::Dir,
-        }
-    }
-
     pub fn fs_path(&self) -> FsPath {
         FsPath::parse(&self.path).expect("stored paths are valid")
     }
@@ -57,7 +49,7 @@ impl NodeRow {
         EntryMeta {
             path: shown_path.clone(),
             name: shown_path.name().to_owned(),
-            kind: self.kind(),
+            kind: self.kind,
             implicit: false,
             node_id: Some(self.id),
             size_bytes: self.size_bytes,

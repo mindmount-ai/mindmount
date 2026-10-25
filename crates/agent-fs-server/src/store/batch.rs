@@ -6,7 +6,7 @@ use agent_fs_proto::api::{
 };
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::types::{EntryMeta, NodeKind};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
@@ -932,13 +932,13 @@ struct PrefixRow {
     /// Carrier of a link's target; `None` for other nodes.
     target_carrier: Option<Uuid>,
     /// Kind of a link's target; `None` for other nodes.
-    target_kind: Option<String>,
+    target_kind: Option<NodeKind>,
 }
 
 /// The node kinds a prefix walk returns: files, or with `include_links_and_anchors` also
 /// links and anchors.
-const FILE_KINDS: [&str; 1] = ["file"];
-const ALL_KINDS: [&str; 3] = ["file", "link", "dir"];
+const FILE_KINDS: [NodeKind; 1] = [NodeKind::File];
+const ALL_KINDS: [NodeKind; 3] = [NodeKind::File, NodeKind::Link, NodeKind::Dir];
 
 /// The physical path a prefix walk continues after: the cursor, which must be a path below
 /// the requested `prefix`, moved onto the prefix's `physical` path.
@@ -964,13 +964,13 @@ async fn prefix_row_visible(
     row: &PrefixRow,
     readable: Option<&[Uuid]>,
 ) -> AppResult<bool> {
-    if row.node.kind != "link" {
+    if row.node.kind != NodeKind::Link {
         return Ok(true);
     }
     let (Some(target_path), Some(carrier), Some(kind)) = (
         row.node.target_path.as_deref(),
         row.target_carrier,
-        row.target_kind.as_deref(),
+        row.target_kind,
     ) else {
         return Ok(false);
     };
@@ -1011,7 +1011,7 @@ async fn read_prefix(
     check_route(&mut tx, tenant, caller, &resolved).await?;
     let mut after = walk_start(request.cursor.as_deref(), prefix, &resolved.physical)?;
     let (_, upper) = resolved.physical.descendant_bounds();
-    let kinds: &[&str] = if request.include_links_and_anchors {
+    let kinds: &[NodeKind] = if request.include_links_and_anchors {
         &ALL_KINDS
     } else {
         &FILE_KINDS
@@ -1076,7 +1076,7 @@ struct LookupRow {
     /// Carrier of a link's target; `None` for other nodes.
     target_carrier: Option<Uuid>,
     /// Kind of a link's target; `None` for other nodes.
-    target_kind: Option<String>,
+    target_kind: Option<NodeKind>,
 }
 
 /// Nodes by id or external key, at their physical paths. A node is returned only when the
@@ -1125,7 +1125,7 @@ pub async fn lookup(
         if row.node.target_id.is_some() {
             let (Some(carrier), Some(kind), Some(target)) = (
                 row.target_carrier,
-                row.target_kind.as_deref(),
+                row.target_kind,
                 row.node.target_path.as_deref(),
             ) else {
                 continue;

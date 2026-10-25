@@ -1,5 +1,5 @@
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::types::{EntryMeta, NodeKind};
 use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -198,7 +198,7 @@ pub async fn delete_link(
             Box::pin(async move {
                 check_route(tx, tenant, caller, resolved).await?;
                 let link = match &resolved.node {
-                    Some(node) if node.kind == "link" => node.clone(),
+                    Some(node) if node.kind == NodeKind::Link => node.clone(),
                     Some(_) => return Err(AppError::invalid_request("path is not a link").at(path)),
                     None => return Err(AppError::not_found(path)),
                 };
@@ -250,7 +250,7 @@ pub async fn link_target_perm(
         caller,
         &stored_path(&target.path)?,
         target.acl_node_id,
-        &target.kind,
+        target.kind,
         readable.as_deref(),
     )
     .await?;

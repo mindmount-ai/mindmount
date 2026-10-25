@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::types::{EntryMeta, NodeKind};
 use axum::http::StatusCode;
 use futures::TryStreamExt;
 use sqlx::PgConnection;
@@ -140,7 +140,10 @@ pub async fn has_descendants(
 }
 
 fn file_node(resolved: &Resolved) -> Option<&NodeRow> {
-    resolved.node.as_ref().filter(|node| node.kind == "file")
+    resolved
+        .node
+        .as_ref()
+        .filter(|node| node.kind == NodeKind::File)
 }
 
 fn is_readable(readable: Option<&[Uuid]>, carrier: Uuid) -> bool {
@@ -223,7 +226,7 @@ pub async fn check_file_write_cached(
     cache: &mut PermCache,
 ) -> AppResult<()> {
     match &resolved.node {
-        Some(node) if node.kind == "file" => {
+        Some(node) if node.kind == NodeKind::File => {
             check_cached(conn, tenant, caller, resolved, Need::Write, cache).await?;
             Ok(())
         }
@@ -498,7 +501,7 @@ pub(crate) async fn write_locked(
     resolved: &Resolved,
 ) -> AppResult<WriteOutcome> {
     let existing = match &resolved.node {
-        Some(node) if node.kind != "file" => {
+        Some(node) if node.kind != NodeKind::File => {
             return Err(AppError::is_a_directory(&resolved.requested));
         }
         Some(node) => Some((node.id, locked_version(conn, tenant, node.id).await?)),
@@ -683,7 +686,7 @@ pub async fn delete_file(
                 if resolved
                     .node
                     .as_ref()
-                    .is_some_and(|node| node.kind == "link")
+                    .is_some_and(|node| node.kind == NodeKind::Link)
                 {
                     check(tx, tenant, caller, resolved, Need::Write).await?;
                     return Err(AppError::invalid_request(

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -266,7 +267,7 @@ pub async fn link_target_visible(
     caller: &Caller,
     target_path: &FsPath,
     target_carrier: Uuid,
-    target_kind: &str,
+    target_kind: NodeKind,
     readable: Option<&[Uuid]>,
 ) -> AppResult<bool> {
     if !paths_allow(caller, &[target_path]) {
@@ -275,7 +276,7 @@ pub async fn link_target_visible(
     if readable.is_none_or(|ids| ids.contains(&target_carrier)) {
         return Ok(true);
     }
-    if target_kind != "dir" {
+    if target_kind != NodeKind::Dir {
         return Ok(false);
     }
     has_readable_descendant(conn, tenant, target_path, readable).await
@@ -302,7 +303,11 @@ pub async fn classify_target<'a>(
     need: Need,
     cache: &mut PermCache,
 ) -> AppResult<Target<'a>> {
-    if let Some(node) = resolved.node.as_ref().filter(|node| node.kind != "dir") {
+    if let Some(node) = resolved
+        .node
+        .as_ref()
+        .filter(|node| node.kind != NodeKind::Dir)
+    {
         let perm = check_cached(conn, tenant, caller, resolved, need, cache).await?;
         return Ok(Target::Entry(node, perm));
     }
