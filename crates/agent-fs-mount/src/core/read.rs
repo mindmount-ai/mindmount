@@ -119,7 +119,7 @@ impl MountCore {
     pub async fn release(&self, fh: u64) {
         let handle = self.inner.handles.lock().unwrap().remove(&fh);
         if let Some(Handle::Write { ino, state, .. }) = handle {
-            self.remember_released_write(fh, ino);
+            self.inner.released_writes.remember(fh, ino);
             self.release_write(ino, state).await;
         }
     }

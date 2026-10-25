@@ -1,5 +1,6 @@
+use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent_fs_client::{ClientError, WriteCondition, reqwest};
 use agent_fs_proto::path::FsPath;
@@ -26,6 +27,9 @@ const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (wri
 const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
 const APPEND_WITHOUT_BASE: &str = "append buffer has no base version";
 
+/// Released write handles remembered by `ReleasedWrites`.
+const RECENTLY_RELEASED_WRITES: usize = 64;
+
 /// A commit sends at most this many requests: a replay of a lost upload plus the current
 /// content (Concurrency model rule 4).
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
@@ -49,6 +53,37 @@ fn check_file_size(size: u64) -> Result<(), Errno> {
         Err(Errno::EFBIG)
     } else {
         Ok(())
+    }
+}
+
+/// Write handles released lately, oldest first. A write through one can still arrive (a
+/// memory mapping's pages written back after the last close): it is discarded, and logged
+/// once.
+#[derive(Default)]
+pub(crate) struct ReleasedWrites {
+    released: Mutex<VecDeque<ReleasedWrite>>,
+}
+
+struct ReleasedWrite {
+    fh: u64,
+    ino: Ino,
+}
+
+impl ReleasedWrites {
+    /// Remembers the handle, forgetting the oldest beyond `RECENTLY_RELEASED_WRITES`.
+    pub fn remember(&self, fh: u64, ino: Ino) {
+        let mut released = self.released.lock().unwrap();
+        if released.len() >= RECENTLY_RELEASED_WRITES {
+            released.pop_front();
+        }
+        released.push_back(ReleasedWrite { fh, ino });
+    }
+
+    /// The file of a recently released write handle, forgotten once asked for.
+    pub fn take(&self, fh: u64) -> Option<Ino> {
+        let mut released = self.released.lock().unwrap();
+        let position = released.iter().position(|released| released.fh == fh)?;
+        released.remove(position).map(|released| released.ino)
     }
 }
 
@@ -297,7 +332,7 @@ impl MountCore {
     pub async fn write(&self, fh: u64, offset: u64, data: Bytes) -> Result<u32, Errno> {
         check_file_size(offset.saturating_add(data.len() as u64))?;
         let (ino, state) = self.write_handle_state(fh).inspect_err(|_| {
-            if let Some(ino) = self.take_released_write(fh) {
+            if let Some(ino) = self.inner.released_writes.take(fh) {
                 let path = self
                     .path_of(ino)
                     .unwrap_or_else(|_| self.inner.config.root.clone());

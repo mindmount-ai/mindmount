@@ -12,8 +12,9 @@ pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
 pub(crate) use own_changes::{OwnChange, OwnChangeLog};
 pub use shutdown::ShutdownReport;
+use write::ReleasedWrites;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -43,8 +44,6 @@ use crate::workdir::MountDir;
 const CONTENT_DIR_NAME: &str = "content";
 /// Write buffers' folder inside this mount's own work folder (Concurrency model rule 5).
 const BUFFERS_DIR_NAME: &str = "buffers";
-/// Released write handles remembered for `remember_released_write`.
-const RECENTLY_RELEASED_WRITES: usize = 64;
 /// A `stat` whose answer was outdated by this mount's own change while in flight is sent
 /// once more.
 const STAT_ATTEMPTS: usize = 2;
@@ -91,8 +90,7 @@ pub(crate) struct Inner {
     pub pages_without_content: AtomicU64,
     /// A background refresh of the root's record is in flight (see `getattr_root`).
     pub refreshing_root: AtomicBool,
-    /// Write handles released lately, oldest first (see `remember_released_write`).
-    pub released_writes: Mutex<VecDeque<ReleasedWrite>>,
+    pub released_writes: ReleasedWrites,
 }
 
 pub(crate) struct AbandonedSubtree {
@@ -103,11 +101,6 @@ pub(crate) struct AbandonedSubtree {
 pub(crate) struct SubtreeWithContent {
     pub root: FsPath,
     pub evictions_before: u64,
-}
-
-pub(crate) struct ReleasedWrite {
-    pub fh: u64,
-    pub ino: Ino,
 }
 
 /// Published subtree reads (spec "Recursive reads").
@@ -198,7 +191,7 @@ impl MountCore {
             subtrees_with_content: Mutex::new(Vec::new()),
             pages_without_content: AtomicU64::new(0),
             refreshing_root: AtomicBool::new(false),
-            released_writes: Mutex::new(VecDeque::new()),
+            released_writes: ReleasedWrites::default(),
             config,
         };
         Ok(Self {
@@ -454,23 +447,6 @@ impl MountCore {
             return;
         }
         self.inner.files.forget_unless_written(ino);
-    }
-
-    /// A write handle was released. A write through it can still arrive (a memory mapping's
-    /// pages written back after the last close): it is discarded, and logged once.
-    pub(crate) fn remember_released_write(&self, fh: u64, ino: Ino) {
-        let mut released = self.inner.released_writes.lock().unwrap();
-        if released.len() >= RECENTLY_RELEASED_WRITES {
-            released.pop_front();
-        }
-        released.push_back(ReleasedWrite { fh, ino });
-    }
-
-    /// The file of a recently released write handle, forgotten once asked for.
-    pub(crate) fn take_released_write(&self, fh: u64) -> Option<Ino> {
-        let mut released = self.inner.released_writes.lock().unwrap();
-        let position = released.iter().position(|released| released.fh == fh)?;
-        released.remove(position).map(|released| released.ino)
     }
 
     /// Test seam: whether this mount still keeps per-file facts for `ino`.
