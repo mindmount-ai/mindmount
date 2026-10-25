@@ -1,7 +1,6 @@
 //! Shared test infrastructure: one Postgres + s3mock per test process, and in-process
 //! agent-fs servers on random ports. Used by the server's and the mount's integration tests.
 
-use agent_fs_proto::wire::TENANT_HEADER;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -11,6 +10,8 @@ use agent_fs_proto::api::{
     AclEntry, CreateLinkRequest, PrincipalType, PutAnchorRequest, SetAclRequest,
 };
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::wire::TENANT_HEADER;
+use agent_fs_proto::wire::routes::{ACL, ANCHORS, LINKS};
 use agent_fs_server::app::{AppState, build_state, serve_on};
 use agent_fs_server::config::{
     AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, JobsConfig, Limits,
@@ -261,18 +262,19 @@ impl TestServer {
         body: serde_json::Value,
         expected_status: u16,
     ) {
+        let request = format!("{method} {route} {body}");
         let response = reqwest::Client::new()
             .request(method, format!("{}{route}", self.base_url))
             .header(TENANT_HEADER, &self.tenant)
             .json(&body)
             .send()
             .await
-            .expect("admin request");
+            .unwrap_or_else(|error| panic!("{request}: {error}"));
         let status = response.status();
         assert_eq!(
             status.as_u16(),
             expected_status,
-            "{route}: {}",
+            "{request}: {}",
             response.text().await.unwrap()
         );
     }
@@ -293,7 +295,7 @@ impl TestServer {
         };
         self.admin(
             reqwest::Method::PUT,
-            "/v1/acl",
+            ACL,
             serde_json::to_value(request).unwrap(),
             StatusCode::OK.as_u16(),
         )
@@ -316,7 +318,7 @@ impl TestServer {
         };
         self.admin(
             reqwest::Method::POST,
-            "/v1/links",
+            LINKS,
             serde_json::to_value(request).unwrap(),
             StatusCode::CREATED.as_u16(),
         )
@@ -330,7 +332,7 @@ impl TestServer {
         };
         self.admin(
             reqwest::Method::PUT,
-            "/v1/anchors",
+            ANCHORS,
             serde_json::to_value(request).unwrap(),
             StatusCode::OK.as_u16(),
         )
