@@ -18,7 +18,7 @@ use super::headers::{
     byte_range, check_read_if_match, content_digest, content_length, entry_response, json_header,
     json_object_header, media_type_for, precondition, text_header,
 };
-use super::idempotency::{idempotency_key, or_replay};
+use super::idempotency::{idempotency_key, or_replay, success_status};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, ByteRange};
@@ -134,7 +134,10 @@ pub async fn put_file(
             kind: WriteKind::Replace,
         };
         let outcome = commit_write(&state, tenant, &caller, &request, &write).await?;
-        let response = entry_response(outcome.status(), outcome.entry(&path));
+        let response = entry_response(
+            success_status(outcome.keyed_outcome()),
+            outcome.entry(&path),
+        );
         if let Some(orphan) = outcome.orphaned_upload {
             delete_orphaned_upload(state.blobs.clone(), orphan);
         }
@@ -643,7 +646,7 @@ async fn append_to(
         kind: WriteKind::Append,
     };
     let outcome = commit_write(state, tenant, caller, request, &write).await?;
-    let response = entry_response(outcome.status(), outcome.entry(path));
+    let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
     }

@@ -4,7 +4,7 @@ use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use axum::Json;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -14,7 +14,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::audit::RequestContext;
-use crate::store::idempotency::{KeyedOperation, Remembered, recall};
+use crate::store::idempotency::{KeyedOperation, KeyedOutcome, Remembered, recall};
 
 /// What a retry gets when its first attempt already did the work: the precondition no
 /// longer holds, the source is gone, or the created file exists.
@@ -23,6 +23,15 @@ const REPLAYABLE: [ErrorCode; 3] = [
     ErrorCode::NotFound,
     ErrorCode::AlreadyExists,
 ];
+
+/// The status a successful operation answers with, first time and on replay.
+pub fn success_status(outcome: KeyedOutcome) -> StatusCode {
+    match outcome {
+        KeyedOutcome::Created => StatusCode::CREATED,
+        KeyedOutcome::Updated => StatusCode::OK,
+        KeyedOutcome::Deleted => StatusCode::NO_CONTENT,
+    }
+}
 
 pub fn idempotency_key(headers: &HeaderMap) -> AppResult<Option<Uuid>> {
     text_header(headers, IDEMPOTENCY_KEY_HEADER)?
@@ -60,7 +69,8 @@ pub async fn or_replay(
 /// The recorded answer as the operation first gave it: a `PUT`'s entry with its `ETag`
 /// header, a move's result, or a delete's bare status.
 fn replayed(remembered: Remembered, operation: KeyedOperation<'_>) -> AppResult<Response> {
-    let Remembered { status, body } = remembered;
+    let Remembered { outcome, body } = remembered;
+    let status = success_status(outcome);
     Ok(match operation {
         KeyedOperation::Put(_) | KeyedOperation::Append(_) => {
             entry_response(status, stored_body(body)?)

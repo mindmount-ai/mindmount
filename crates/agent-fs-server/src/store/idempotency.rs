@@ -2,9 +2,7 @@
 
 use std::time::Duration;
 
-use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
-use axum::http::StatusCode;
 use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -26,10 +24,6 @@ pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
 pub const RECALL_SQL: &str = "SELECT status, body FROM idempotency_keys
  WHERE tenant_id = $1 AND key = $2 AND actor = $3 AND operation = $4 AND paths = $5
    AND created_at > $6";
-
-/// Errors that mean the system could not answer, not that the caller lacks access: they
-/// propagate from the replay's access check instead of silently refusing the replay.
-const SYSTEM_ERRORS: [ErrorCode; 2] = [ErrorCode::Internal, ErrorCode::Unavailable];
 
 /// A keyed operation and the paths it names. A result is replayed only to a retry of the
 /// same operation on the same paths.
@@ -78,6 +72,43 @@ impl KeyedOperation<'_> {
     }
 }
 
+/// How a keyed operation succeeded, which decides the answer a retry is replayed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyedOutcome {
+    /// A new file, answered with its entry.
+    Created,
+    /// A changed file or a move, answered with its entry or the move's result.
+    Updated,
+    /// A removed file, answered without a body.
+    Deleted,
+}
+
+/// The `status` column holds the HTTP status each outcome answers with.
+const STORED_CREATED: i16 = 201;
+const STORED_UPDATED: i16 = 200;
+const STORED_DELETED: i16 = 204;
+
+impl KeyedOutcome {
+    fn stored(self) -> i16 {
+        match self {
+            Self::Created => STORED_CREATED,
+            Self::Updated => STORED_UPDATED,
+            Self::Deleted => STORED_DELETED,
+        }
+    }
+
+    fn from_stored(stored: i16) -> AppResult<Self> {
+        match stored {
+            STORED_CREATED => Ok(Self::Created),
+            STORED_UPDATED => Ok(Self::Updated),
+            STORED_DELETED => Ok(Self::Deleted),
+            _ => Err(AppError::internal(format!(
+                "stored status {stored} is invalid"
+            ))),
+        }
+    }
+}
+
 pub fn to_json<T: Serialize>(value: &T) -> AppResult<serde_json::Value> {
     serde_json::to_value(value).map_err(|error| AppError::internal(error.to_string()))
 }
@@ -90,7 +121,7 @@ pub async fn remember(
     tenant: Uuid,
     request: &RequestContext,
     operation: KeyedOperation<'_>,
-    status: StatusCode,
+    outcome: KeyedOutcome,
     body: Option<&serde_json::Value>,
 ) -> AppResult<()> {
     let Some(key) = request.idempotency_key else {
@@ -102,7 +133,7 @@ pub async fn remember(
         .bind(&request.actor)
         .bind(operation.name())
         .bind(operation.stored_paths())
-        .bind(status.as_u16() as i16)
+        .bind(outcome.stored())
         .bind(body)
         .execute(&mut *conn)
         .await?
@@ -113,9 +144,9 @@ pub async fn remember(
     Ok(())
 }
 
-/// A recorded answer: its status, and its JSON body if it had one.
+/// A recorded answer: how the operation succeeded, and its JSON body if it had one.
 pub struct Remembered {
-    pub status: StatusCode,
+    pub outcome: KeyedOutcome,
     pub body: Option<serde_json::Value>,
 }
 
@@ -150,12 +181,11 @@ pub async fn recall(
         .fetch_optional(&mut *tx)
         .await?;
     tx.rollback().await?;
-    row.map(|(status, body)| {
-        let status = u16::try_from(status)
-            .ok()
-            .and_then(|status| StatusCode::from_u16(status).ok())
-            .ok_or_else(|| AppError::internal(format!("stored status {status} is invalid")))?;
-        Ok(Remembered { status, body })
+    row.map(|(stored, body)| {
+        Ok(Remembered {
+            outcome: KeyedOutcome::from_stored(stored)?,
+            body,
+        })
     })
     .transpose()
 }
@@ -179,7 +209,7 @@ async fn still_writable(
         };
         match checked {
             Ok(()) => {}
-            Err(error) if SYSTEM_ERRORS.contains(&error.code) => return Err(error),
+            Err(error) if error.is_system_failure() => return Err(error),
             Err(_) => return Ok(false),
         }
     }

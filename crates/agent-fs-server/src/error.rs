@@ -147,6 +147,11 @@ impl AppError {
         Self::new(ErrorCode::Internal, message)
     }
 
+    /// The system could not answer (a 5xx), as opposed to an answer about the request.
+    pub fn is_system_failure(&self) -> bool {
+        self.status().is_server_error()
+    }
+
     pub fn status(&self) -> StatusCode {
         match self.code {
             ErrorCode::InvalidPath | ErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,

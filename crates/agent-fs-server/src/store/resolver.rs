@@ -269,7 +269,7 @@ pub async fn resolve_each(
             }),
             Ok(ChainOutcome::Follow { .. }) => {
                 match resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await {
-                    Err(error) if error.status().is_server_error() => return Err(error),
+                    Err(error) if error.is_system_failure() => return Err(error),
                     outcome => outcome,
                 }
             }

@@ -153,7 +153,7 @@ async fn item_error_code(
     access: &mut Access<'_>,
     error: AppError,
 ) -> AppResult<ErrorCode> {
-    if error.status().is_server_error() {
+    if error.is_system_failure() {
         return Err(error);
     }
     let Some(obstruction) = &error.obstruction else {

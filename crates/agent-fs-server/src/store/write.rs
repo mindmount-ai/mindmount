@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-use axum::http::StatusCode;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -12,7 +11,7 @@ use super::audit::{
 };
 use super::blob_rows::claim_blob;
 use super::external_key::{ensure_external_key_free, external_key_violation};
-use super::idempotency::{KeyedOperation, remember, to_json};
+use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, fetch_node, locked_version, stored_path};
 use super::preconditions::Precondition;
@@ -75,12 +74,12 @@ pub struct WriteOutcome {
 }
 
 impl WriteOutcome {
-    /// The status `PUT` answers: `201` for a new file, `200` for a replaced one.
-    pub fn status(&self) -> StatusCode {
+    /// A new file or a replaced one, as the handler answers it and a key records it.
+    pub fn keyed_outcome(&self) -> KeyedOutcome {
         if self.created {
-            StatusCode::CREATED
+            KeyedOutcome::Created
         } else {
-            StatusCode::OK
+            KeyedOutcome::Updated
         }
     }
 
@@ -222,7 +221,7 @@ pub fn reject_nodes_below(
     Err(error.obstructed_by(resolved.obstruction(node.carrier, node.path.clone())))
 }
 
-/// Records, for a keyed request, the answer `PUT` gives (`WriteOutcome::status` and
+/// Records, for a keyed request, the answer `PUT` gives (`WriteOutcome::keyed_outcome` and
 /// `WriteOutcome::entry`, as the handler answers it).
 async fn remember_write(
     conn: &mut PgConnection,
@@ -242,7 +241,7 @@ async fn remember_write(
         tenant,
         request,
         operation,
-        outcome.status(),
+        outcome.keyed_outcome(),
         Some(&body),
     )
     .await

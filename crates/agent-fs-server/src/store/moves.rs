@@ -1,7 +1,6 @@
 use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
 use agent_fs_proto::types::NodeKind;
-use axum::http::StatusCode;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -9,7 +8,7 @@ use super::access::{Access, Need, Target};
 use super::acl::parent_carrier;
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::files::delete_file_locked;
-use super::idempotency::{KeyedOperation, remember, to_json};
+use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
 use super::node::{locked_version, stored_path};
@@ -409,7 +408,15 @@ pub async fn move_path(
                 if request.idempotency_key.is_some() {
                     let body = to_json(&response)?;
                     let operation = KeyedOperation::Move { from, to };
-                    remember(tx, tenant, request, operation, StatusCode::OK, Some(&body)).await?;
+                    remember(
+                        tx,
+                        tenant,
+                        request,
+                        operation,
+                        KeyedOutcome::Updated,
+                        Some(&body),
+                    )
+                    .await?;
                 }
                 Ok(response)
             })

@@ -1,6 +1,5 @@
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
-use axum::http::StatusCode;
 use futures::TryStreamExt;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -8,7 +7,7 @@ use uuid::Uuid;
 use super::access::{Access, Need};
 use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::blob_rows::blob_object_key;
-use super::idempotency::{KeyedOperation, remember};
+use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, locked_version, stored_path};
 use super::preconditions::Precondition;
@@ -105,7 +104,7 @@ pub async fn delete_file(
                 precondition.check(Some((node.id, version)))?;
                 delete_file_locked(tx, tenant, request, &node, &resolved.physical).await?;
                 let operation = KeyedOperation::Delete(path);
-                remember(tx, tenant, request, operation, StatusCode::NO_CONTENT, None).await
+                remember(tx, tenant, request, operation, KeyedOutcome::Deleted, None).await
             })
         },
     )

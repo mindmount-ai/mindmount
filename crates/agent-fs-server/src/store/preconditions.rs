@@ -58,7 +58,6 @@ impl Precondition {
 #[cfg(test)]
 mod tests {
     use agent_fs_proto::error::ErrorCode;
-    use axum::http::StatusCode;
 
     use super::*;
 
@@ -66,7 +65,6 @@ mod tests {
 
     fn assert_conflict(result: AppResult<()>, message: &str) {
         let error = result.expect_err("the precondition should fail");
-        assert_eq!(error.status(), StatusCode::PRECONDITION_FAILED);
         assert_eq!(error.code, ErrorCode::VersionConflict);
         assert_eq!(error.message, message);
     }
