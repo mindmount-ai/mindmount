@@ -10,6 +10,7 @@ use agent_fs_proto::types::EntryMeta;
 use super::MountCore;
 use crate::attr::Ino;
 use crate::meta::Scope;
+use crate::remote::Fresh;
 
 /// How long an own change outdates server answers sent before it: longer than any request
 /// can stay in flight (client timeouts and retries), so an answer sent before the change is
@@ -139,9 +140,9 @@ impl OwnChangeLog {
 /// A change this mount just made on the server (or, for a local folder, only here).
 pub(crate) enum OwnChange {
     /// An exclusive create: the empty file is on the server now.
-    Created { meta: EntryMeta },
+    Created { meta: Fresh<EntryMeta> },
     /// An upload of the file's content.
-    Wrote { meta: EntryMeta },
+    Wrote { meta: Fresh<EntryMeta> },
     /// The file was deleted on the server.
     Removed,
     /// The path and everything below it moved to `to` on the server.

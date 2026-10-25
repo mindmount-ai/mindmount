@@ -17,6 +17,7 @@ use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::names::{NameCheck, check_new_name, join_errno};
+use crate::remote::Fresh;
 
 use super::{CachedWhole, Handle, MountCore, OwnChange, RecordOnFailure};
 
@@ -574,7 +575,7 @@ impl MountCore {
         &self,
         state: &mut WriteState,
         path: &FsPath,
-        meta: EntryMeta,
+        meta: Fresh<EntryMeta>,
         sent_len: u64,
         buffer_is_this_version: bool,
     ) {
@@ -651,15 +652,18 @@ impl MountCore {
     async fn conflict_detail(&self, path: &FsPath, base: Option<&str>) -> String {
         let base = base.unwrap_or("none");
         match self.inner.remote.stat(path).await {
-            Ok(current) => format!(
-                "base={base} current={} by={} at={}",
-                current.etag.unwrap_or_default(),
-                current.modified_by.unwrap_or_default(),
-                current
-                    .modified_at
-                    .map(|t| t.to_rfc3339())
-                    .unwrap_or_default()
-            ),
+            Ok(current) => {
+                let current = current.into_inner();
+                format!(
+                    "base={base} current={} by={} at={}",
+                    current.etag.unwrap_or_default(),
+                    current.modified_by.unwrap_or_default(),
+                    current
+                        .modified_at
+                        .map(|t| t.to_rfc3339())
+                        .unwrap_or_default()
+                )
+            }
             Err(_) => format!("base={base} current=unknown"),
         }
     }

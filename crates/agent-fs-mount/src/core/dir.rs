@@ -9,6 +9,7 @@ use crate::attr::{
 use crate::errno::{Errno, Op, is_not_found};
 use crate::inodes::Origin;
 use crate::names::{STATUS_DIR_NAME, join_errno};
+use crate::remote::Fresh;
 
 use super::lookup::{ERRORS_FILE_NAME, STATUS_FILE_NAME};
 use super::{MountCore, RecordOnFailure};
@@ -129,14 +130,15 @@ impl MountCore {
                     return Err(self.remote_failure(Op::List, path, &error, RecordOnFailure::Keep));
                 }
             };
-            for meta in page.entries {
+            let next_cursor = page.next_cursor.clone();
+            for meta in page.map(|page| page.entries) {
                 if self.is_status_folder(path, &meta.name) {
                     continue;
                 }
                 let child = path.join(&meta.name).map_err(join_errno)?;
                 entries.push((meta.name.clone(), self.record_meta(&child, meta, sent_at)));
             }
-            match page.next_cursor {
+            match next_cursor {
                 Some(next) => cursor = Some(next),
                 None => return Ok(entries),
             }
@@ -146,7 +148,7 @@ impl MountCore {
     fn entries_from_snapshot(
         &self,
         path: &FsPath,
-        children: &[EntryMeta],
+        children: &[Fresh<EntryMeta>],
         taken: Instant,
     ) -> Result<Vec<(String, Attr)>, Errno> {
         let mut entries = Vec::with_capacity(children.len());

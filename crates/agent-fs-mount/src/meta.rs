@@ -5,6 +5,7 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
 use crate::core::OwnChangeLog;
+use crate::remote::Fresh;
 
 /// Server metadata per path, stamped with the time its request was *sent*. Keyed by the
 /// path the mount asked for (a listing through a link shows entries at the requested path).
@@ -41,9 +42,15 @@ impl MetaCache {
     /// Stores the server's answer to a request sent at `sent_at`, unless this mount knows
     /// something newer. Returns the record that wins: the answer, a newer record, or `None`
     /// when this mount changed the path since and holds no record of the result.
-    pub fn put_at(&mut self, path: FsPath, meta: EntryMeta, sent_at: Instant) -> Option<EntryMeta> {
+    pub fn put_at(
+        &mut self,
+        path: FsPath,
+        meta: Fresh<EntryMeta>,
+        sent_at: Instant,
+    ) -> Option<EntryMeta> {
         if !self.is_outdated(&path, sent_at) {
-            self.records.insert(path.clone(), (meta, sent_at));
+            self.records
+                .insert(path.clone(), (meta.into_inner(), sent_at));
         }
         self.latest(&path).cloned()
     }
@@ -82,9 +89,9 @@ impl MetaCache {
     }
 
     /// The record of this mount's own change at `at`, from the server's answer to it.
-    pub fn put_own(&mut self, path: FsPath, meta: EntryMeta, at: Instant) {
+    pub fn put_own(&mut self, path: FsPath, meta: Fresh<EntryMeta>, at: Instant) {
         self.own_change(&path, Scope::Path, at);
-        self.records.insert(path, (meta, at));
+        self.records.insert(path, (meta.into_inner(), at));
     }
 
     pub(crate) fn own_changes(&self) -> &OwnChangeLog {
@@ -123,10 +130,10 @@ mod tests {
         FsPath::parse(raw).unwrap()
     }
 
-    fn record(version: i64) -> EntryMeta {
+    fn record(version: i64) -> Fresh<EntryMeta> {
         let mut meta = EntryMeta::implicit_dir(p("/f"), true);
         meta.version = Some(version);
-        meta
+        Fresh::assumed(meta)
     }
 
     fn version(meta: Option<EntryMeta>) -> Option<i64> {

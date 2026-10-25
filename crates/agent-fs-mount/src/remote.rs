@@ -19,6 +19,57 @@ pub type RemoteResult<T> = Result<T, ClientError>;
 /// The server's list page size (spec: list pages of 1,000).
 pub const LIST_PAGE_SIZE: usize = 1000;
 
+/// A server answer. Only `Remote` makes one: the metadata cache stores only these, because
+/// storing a record restarts its freshness, so a record read back from the cache must never
+/// be stored as new.
+#[derive(Debug, Clone)]
+pub struct Fresh<T>(T);
+
+impl<T> Fresh<T> {
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+
+    /// A part of the answer is as fresh as the answer.
+    pub fn map<U>(self, part: impl FnOnce(T) -> U) -> Fresh<U> {
+        Fresh(part(self.0))
+    }
+
+    /// What the answer implies (an implicit folder above an entry) is as fresh as the answer.
+    pub fn implies<U>(&self, implied: U) -> Fresh<U> {
+        Fresh(implied)
+    }
+
+    /// Test seam: a value standing in for a server answer.
+    #[cfg(test)]
+    pub(crate) fn assumed(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for Fresh<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> Fresh<Option<T>> {
+    pub fn transpose(self) -> Option<Fresh<T>> {
+        self.0.map(Fresh)
+    }
+}
+
+impl<T> IntoIterator for Fresh<Vec<T>> {
+    type Item = Fresh<T>;
+    type IntoIter = std::iter::Map<std::vec::IntoIter<T>, fn(T) -> Fresh<T>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter().map(Fresh as fn(T) -> Fresh<T>)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
     Stat,
@@ -249,20 +300,23 @@ impl Remote {
         self.health.lock().unwrap().clone()
     }
 
-    pub async fn stat(&self, path: &FsPath) -> RemoteResult<EntryMeta> {
-        self.call(RequestKind::Stat, self.client.stat(path)).await
+    pub async fn stat(&self, path: &FsPath) -> RemoteResult<Fresh<EntryMeta>> {
+        self.call(RequestKind::Stat, self.client.stat(path))
+            .await
+            .map(Fresh)
     }
 
     pub async fn list_page(
         &self,
         path: &FsPath,
         cursor: Option<&str>,
-    ) -> RemoteResult<ListResponse> {
+    ) -> RemoteResult<Fresh<ListResponse>> {
         self.call(
             RequestKind::List,
             self.client.list(path, cursor, Some(LIST_PAGE_SIZE)),
         )
         .await
+        .map(Fresh)
     }
 
     pub async fn get_if_changed(
@@ -298,7 +352,7 @@ impl Remote {
         content_length: Option<u64>,
         condition: WriteCondition,
         key: Uuid,
-    ) -> RemoteResult<EntryMeta> {
+    ) -> RemoteResult<Fresh<EntryMeta>> {
         let options = WriteOptions {
             condition,
             idempotency_key: Some(key),
@@ -307,6 +361,7 @@ impl Remote {
         };
         self.call(RequestKind::Put, self.client.put_with(path, body, &options))
             .await
+            .map(Fresh)
     }
 
     pub async fn append(
@@ -316,12 +371,13 @@ impl Remote {
         base_size: u64,
         if_match: &str,
         key: Uuid,
-    ) -> RemoteResult<EntryMeta> {
+    ) -> RemoteResult<Fresh<EntryMeta>> {
         self.call(
             RequestKind::Append,
             self.client.append(path, bytes, base_size, if_match, key),
         )
         .await
+        .map(Fresh)
     }
 
     pub async fn delete(
@@ -368,7 +424,7 @@ impl Remote {
         prefix: &FsPath,
         cursor: Option<String>,
         inline_max_bytes: u64,
-    ) -> RemoteResult<ReadBatchPage> {
+    ) -> RemoteResult<Fresh<ReadBatchPage>> {
         let request = ReadBatchRequest {
             cursor,
             inline_max_bytes: Some(inline_max_bytes),
@@ -380,5 +436,6 @@ impl Remote {
             self.client.read_batch_page(&request),
         )
         .await
+        .map(Fresh)
     }
 }

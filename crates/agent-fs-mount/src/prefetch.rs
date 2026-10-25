@@ -6,6 +6,8 @@ use agent_fs_proto::api::ReadBatchItem;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 
+use crate::remote::Fresh;
+
 /// After a subtree read is abandoned or fails, walks under that root list folder by folder
 /// for this long instead of asking again at every `opendir`.
 pub const SUBTREE_RETRY_BACKOFF: Duration = Duration::from_secs(30);
@@ -46,7 +48,7 @@ impl RecursiveDetector {
 pub struct SubtreeSnapshot {
     pub root: FsPath,
     taken: Instant,
-    folders: HashMap<FsPath, Vec<EntryMeta>>,
+    folders: HashMap<FsPath, Vec<Fresh<EntryMeta>>>,
     /// Folders this mount changed since the read: they are listed again, the rest of the
     /// snapshot stays usable.
     stale: Mutex<StaleFolders>,
@@ -65,20 +67,23 @@ impl SubtreeSnapshot {
     pub fn build(
         root: FsPath,
         root_can_write: bool,
-        items: Vec<ReadBatchItem>,
+        items: Vec<Fresh<ReadBatchItem>>,
         taken: Instant,
     ) -> Self {
-        let mut folders: HashMap<FsPath, BTreeMap<String, EntryMeta>> = HashMap::new();
+        let mut folders: HashMap<FsPath, BTreeMap<String, Fresh<EntryMeta>>> = HashMap::new();
         folders.entry(root.clone()).or_default();
         for item in items {
-            let Some(meta) = item.meta else { continue };
-            if item.path == root || !item.path.is_same_or_descendant_of(&root) {
+            let path = item.path.clone();
+            let Some(meta) = item.map(|item| item.meta).transpose() else {
+                continue;
+            };
+            if path == root || !path.is_same_or_descendant_of(&root) {
                 continue;
             }
             if meta.kind == NodeKind::Dir {
-                folders.entry(item.path.clone()).or_default();
+                folders.entry(path.clone()).or_default();
             }
-            insert_with_ancestors(&mut folders, &root, &item.path, meta, root_can_write);
+            insert_with_ancestors(&mut folders, &root, &path, meta, root_can_write);
         }
         let folders = folders
             .into_iter()
@@ -107,7 +112,7 @@ impl SubtreeSnapshot {
 
     /// The entries of `folder`, or `None` when `folder` is not a folder in the snapshot or
     /// was changed since.
-    pub fn children(&self, folder: &FsPath) -> Option<&[EntryMeta]> {
+    pub fn children(&self, folder: &FsPath) -> Option<&[Fresh<EntryMeta>]> {
         if self.is_stale(folder) {
             return None;
         }
@@ -137,12 +142,13 @@ impl SubtreeSnapshot {
 }
 
 fn insert_with_ancestors(
-    folders: &mut HashMap<FsPath, BTreeMap<String, EntryMeta>>,
+    folders: &mut HashMap<FsPath, BTreeMap<String, Fresh<EntryMeta>>>,
     root: &FsPath,
     path: &FsPath,
-    meta: EntryMeta,
+    meta: Fresh<EntryMeta>,
     can_write: bool,
 ) {
+    let answer = meta.implies(());
     let mut child = path.clone();
     let mut entry = Some(meta);
     while let Some(parent) = child.parent() {
@@ -155,7 +161,8 @@ fn insert_with_ancestors(
             }
             None if siblings.contains_key(&name) => return,
             None => {
-                siblings.insert(name, EntryMeta::implicit_dir(child.clone(), can_write));
+                let folder = EntryMeta::implicit_dir(child.clone(), can_write);
+                siblings.insert(name, answer.implies(folder));
             }
         }
         if &parent == root {
@@ -174,17 +181,17 @@ mod tests {
         FsPath::parse(raw).unwrap()
     }
 
-    fn file(path: &str) -> ReadBatchItem {
+    fn file(path: &str) -> Fresh<ReadBatchItem> {
         let path = p(path);
         let mut meta = EntryMeta::implicit_dir(path.clone(), true);
         meta.kind = NodeKind::File;
         meta.implicit = false;
-        ReadBatchItem {
+        Fresh::assumed(ReadBatchItem {
             path,
             meta: Some(meta),
             content: None,
             error: None,
-        }
+        })
     }
 
     #[test]

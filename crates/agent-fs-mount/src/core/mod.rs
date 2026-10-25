@@ -31,7 +31,7 @@ use crate::meta::MetaCache;
 use crate::names::join_errno;
 use crate::notify::KernelNotifier;
 use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
-use crate::remote::{Hold, Remote, RequestCounts, RequestKind};
+use crate::remote::{Fresh, Hold, Remote, RequestCounts, RequestKind};
 use crate::status::ErrorLog;
 use crate::workdir::MountDir;
 
@@ -322,9 +322,14 @@ impl MountCore {
 
     /// Stores the server's answer to a request sent at `sent_at` (spec "Metadata": newest
     /// answer wins) and returns the attributes of the record that wins, assigning the inode.
-    /// Never pass a record read from the cache: storing restarts its freshness. An answer
-    /// older than this mount's own change, with no newer record, is shown but not stored.
-    pub(crate) fn record_meta(&self, path: &FsPath, meta: EntryMeta, sent_at: Instant) -> Attr {
+    /// An answer older than this mount's own change, with no newer record, is shown but not
+    /// stored.
+    pub(crate) fn record_meta(
+        &self,
+        path: &FsPath,
+        meta: Fresh<EntryMeta>,
+        sent_at: Instant,
+    ) -> Attr {
         let winner = self
             .inner
             .meta
@@ -416,7 +421,7 @@ impl MountCore {
             };
             match settled {
                 Some(result) => return Ok(result),
-                None if attempt == STAT_ATTEMPTS => return Ok(answer),
+                None if attempt == STAT_ATTEMPTS => return Ok(answer.map(Fresh::into_inner)),
                 None => {}
             }
         }
@@ -609,11 +614,14 @@ impl MountCore {
                 Ok(page) => page,
                 Err(_) => break,
             };
-            for mut item in page.items {
-                self.cache_inline_content(&mut item);
-                items.push(item);
+            let next_cursor = page.next_cursor.clone();
+            for item in page.map(|page| page.items) {
+                items.push(item.map(|mut item| {
+                    self.cache_inline_content(&mut item);
+                    item
+                }));
             }
-            let Some(next) = page.next_cursor else {
+            let Some(next) = next_cursor else {
                 if with_content {
                     self.remember_subtree_content(root, evictions_before);
                 }
@@ -778,7 +786,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let core = core(&cache);
         let path = FsPath::parse("/f").unwrap();
-        let meta = EntryMeta::implicit_dir(path.clone(), true);
+        let meta = Fresh::assumed(EntryMeta::implicit_dir(path.clone(), true));
         core.inner
             .meta
             .lock()
