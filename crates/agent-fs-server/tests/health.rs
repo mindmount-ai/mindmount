@@ -27,28 +27,30 @@ async fn public_routes_ignore_a_bad_bearer_token_in_jwt_mode() {
         401,
         "the expired token is rejected elsewhere"
     );
-    for path in ["/health", "/metrics"] {
-        let answer = |token: Option<&str>| {
-            let mut request = app.client.get(app.url(path));
-            if let Some(token) = token {
-                request = request.bearer_auth(token);
-            }
-            async move {
-                let response = request.send().await.unwrap();
-                (response.status(), response.text().await.unwrap())
-            }
-        };
-        let without_token = answer(None).await;
-        assert_eq!(without_token.0, 200, "{path}: {}", without_token.1);
-        assert_eq!(
-            answer(Some("garbage")).await,
-            without_token,
-            "{path}: garbage"
-        );
-        assert_eq!(
-            answer(Some(&expired)).await,
-            without_token,
-            "{path}: expired"
+    let answer = |path: &'static str, token: Option<&str>| {
+        let mut request = app.client.get(app.url(path));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status(), response.text().await.unwrap())
+        }
+    };
+
+    let health = answer("/health", None).await;
+    assert_eq!(health.0, 200, "/health: {}", health.1);
+    assert_eq!(answer("/health", Some("garbage")).await, health);
+    assert_eq!(answer("/health", Some(&expired)).await, health);
+
+    // The metrics recorder is process-wide and parallel tests in this binary add samples
+    // between calls, so only the status and the absence of an error body are comparable.
+    for token in [None, Some("garbage"), Some(expired.as_str())] {
+        let (status, body) = answer("/metrics", token).await;
+        assert_eq!(status, 200, "/metrics with {token:?}: {body}");
+        assert!(
+            !body.contains("\"code\""),
+            "/metrics with {token:?}: {body}"
         );
     }
 }
