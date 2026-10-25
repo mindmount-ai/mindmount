@@ -24,6 +24,7 @@ use super::files::{
 use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve, resolve_batch, resolve_each};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -249,16 +250,6 @@ fn key_conflict(
         })
 }
 
-fn check_if_version(item: &WriteBatchItem, current: Option<i64>) -> AppResult<()> {
-    match (item.if_version, current) {
-        (Some(_), None) => Err(AppError::version_conflict("file does not exist")),
-        (Some(expected), Some(current)) if expected != current => {
-            Err(AppError::version_conflict("file changed since it was read"))
-        }
-        _ => Ok(()),
-    }
-}
-
 async fn write_locked_batch(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -295,8 +286,11 @@ async fn write_locked_batch(
         let current = r
             .node
             .as_ref()
-            .and_then(|node| versions.get(&node.id).copied());
-        check_if_version(item, current).map_err(at(index))?;
+            .and_then(|node| Some((node.id, *versions.get(&node.id)?)));
+        item.if_version
+            .map_or(Precondition::None, Precondition::IfVersion)
+            .check(current)
+            .map_err(at(index))?;
     }
     if let Some(conflict) = key_conflict(items, resolved, &key_holders(conn, tenant, items).await?)
     {

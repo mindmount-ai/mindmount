@@ -8,10 +8,10 @@ use uuid::Uuid;
 use super::access::{Access, Need};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{
-    Precondition, WriteRequest, delete_orphaned_upload, fetch_node, locked_version, read_text,
-    write_locked,
+    WriteRequest, delete_orphaned_upload, fetch_node, locked_version, read_text, write_locked,
 };
 use super::locking::{LockPath, Locked, with_locked_retry};
+use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -86,9 +86,9 @@ pub async fn edit_file(
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
                 let version = locked_version(tx, tenant, node.id).await?;
-                if edit.if_version.is_some_and(|expected| expected != version) {
-                    return Err(AppError::version_conflict("file changed since it was read"));
-                }
+                edit.if_version
+                    .map_or(Precondition::None, Precondition::IfVersion)
+                    .check(Some((node.id, version)))?;
 
                 let text = read_text(state, tx, tenant, &node, limits.edit_blob_max_bytes).await?;
                 let edited = apply_edit(&text, edit, limits.edit_blob_max_bytes)?;
@@ -171,9 +171,9 @@ pub async fn set_metadata(
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
                 let version = locked_version(tx, tenant, node.id).await?;
-                if body.if_version.is_some_and(|expected| expected != version) {
-                    return Err(AppError::version_conflict("file changed since it was read"));
-                }
+                body.if_version
+                    .map_or(Precondition::None, Precondition::IfVersion)
+                    .check(Some((node.id, version)))?;
                 sqlx::query(SET_METADATA_SQL)
                     .bind(tenant)
                     .bind(node.id)

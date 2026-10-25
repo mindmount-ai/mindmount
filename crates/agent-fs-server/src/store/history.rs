@@ -14,9 +14,8 @@ use uuid::Uuid;
 use super::access::{Access, Need, check_requested_path, paths_allow};
 use super::acl::stored_path;
 use super::audit::{ChangeOp, RequestContext};
-use super::files::{
-    Precondition, WriteRequest, commit_write, delete_orphaned_upload, guess_media_type,
-};
+use super::files::{WriteRequest, commit_write, delete_orphaned_upload, guess_media_type};
+use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
 use super::search::{limit_statement_time, within_budget};
 use crate::app::AppState;

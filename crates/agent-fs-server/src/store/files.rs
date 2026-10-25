@@ -16,6 +16,7 @@ use super::blob_rows::claim_blob;
 use super::idempotency::{KeyedOperation, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -58,18 +59,6 @@ pub(crate) fn is_external_key_violation(error: &sqlx::Error) -> bool {
                 .constraint()
                 .is_some_and(|name| name.contains(EXTERNAL_KEY_INDEX_MARKER))
     })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Precondition {
-    None,
-    IfMatch {
-        node_id: Uuid,
-        version: i64,
-    },
-    CreateOnly,
-    /// The target must exist at exactly this version.
-    IfVersion(i64),
 }
 
 pub struct WriteRequest<'a> {
@@ -397,29 +386,6 @@ pub(crate) async fn locked_version(
     )
 }
 
-fn check_precondition(precondition: Precondition, existing: Option<(Uuid, i64)>) -> AppResult<()> {
-    match (precondition, existing) {
-        (Precondition::CreateOnly, Some(_)) => {
-            Err(AppError::version_conflict("file already exists"))
-        }
-        (Precondition::IfMatch { .. }, None) => {
-            Err(AppError::version_conflict("file does not exist"))
-        }
-        (Precondition::IfMatch { node_id, version }, Some((id, current)))
-            if node_id != id || version != current =>
-        {
-            Err(AppError::version_conflict("file changed since it was read"))
-        }
-        (Precondition::IfVersion(_), None) => {
-            Err(AppError::version_conflict("file does not exist"))
-        }
-        (Precondition::IfVersion(expected), Some((_, current))) if expected != current => {
-            Err(AppError::version_conflict("file changed since it was read"))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// A new file cannot sit where nodes exist below it. The error names a descendant, so it is
 /// revealed only if the caller can read one: prefer a readable descendant, and otherwise let
 /// the concealment middleware answer `not_found`.
@@ -476,7 +442,7 @@ pub(crate) async fn write_locked(
         Some(node) => Some((node.id, locked_version(conn, tenant, node.id).await?)),
         None => None,
     };
-    check_precondition(write.precondition, existing)?;
+    write.precondition.check(existing)?;
     if existing.is_none() {
         reject_implicit_folder(conn, tenant, caller, resolved).await?;
     }
@@ -667,7 +633,7 @@ pub async fn delete_file(
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
                 let version = locked_version(tx, tenant, node.id).await?;
-                check_precondition(precondition, Some((node.id, version)))?;
+                precondition.check(Some((node.id, version)))?;
                 delete_file_locked(tx, tenant, request, &node, &resolved.physical).await?;
                 let operation = KeyedOperation::Delete(path);
                 remember(tx, tenant, request, operation, StatusCode::NO_CONTENT, None).await

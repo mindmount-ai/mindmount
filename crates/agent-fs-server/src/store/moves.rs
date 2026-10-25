@@ -12,6 +12,7 @@ use super::files::{delete_file_locked, locked_version};
 use super::idempotency::{KeyedOperation, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
+use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, subtree};
 use crate::app::AppState;
@@ -307,8 +308,8 @@ async fn record_moves(
 pub struct MoveOptions {
     /// A file replaces a destination file like a Unix rename.
     pub overwrite: bool,
-    /// With `overwrite`, the destination file must still be this node at this version.
-    pub target_if_match: Option<(Uuid, i64)>,
+    /// With `overwrite`, what the destination file must still be.
+    pub target_precondition: Precondition,
 }
 
 /// Moves the file, link or folder at `from` to `to` in one transaction. The caller must hold
@@ -357,23 +358,24 @@ pub async fn move_path(
                     .as_ref()
                     .is_some_and(|node| node.kind == NodeKind::File);
                 let replaced = match found {
-                    Destination::Free if options.target_if_match.is_some() => {
-                        return Err(AppError::version_conflict("destination does not exist").at(to));
+                    Destination::Free => {
+                        options
+                            .target_precondition
+                            .check_destination(None)
+                            .map_err(|error| error.at(to))?;
+                        None
                     }
-                    Destination::Free => None,
                     Destination::File if options.overwrite && source_is_file => {
                         access.check(tx, destination, Need::Write).await?;
                         let file = destination.node.clone().ok_or_else(|| {
                             AppError::internal("a file destination without its node")
                         })?;
-                        if let Some((node_id, version)) = options.target_if_match {
+                        if options.target_precondition != Precondition::None {
                             let current = locked_version(tx, tenant, file.id).await?;
-                            if file.id != node_id || current != version {
-                                return Err(AppError::version_conflict(
-                                    "destination changed since it was read",
-                                )
-                                .at(to));
-                            }
+                            options
+                                .target_precondition
+                                .check_destination(Some((file.id, current)))
+                                .map_err(|error| error.at(to))?;
                         }
                         Some(file)
                     }

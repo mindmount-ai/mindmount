@@ -15,6 +15,7 @@ pub mod locking;
 pub mod locks;
 pub mod moves;
 pub mod node;
+pub mod preconditions;
 pub mod resolver;
 pub mod search;
 pub mod subtree;

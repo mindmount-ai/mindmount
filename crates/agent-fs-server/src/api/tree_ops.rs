@@ -7,7 +7,6 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use uuid::Uuid;
 
 use super::headers::{entry_response, request_context};
 use super::idempotency::{idempotency_key, or_replay};
@@ -19,10 +18,11 @@ use crate::store::edit::{edit_file, set_metadata};
 use crate::store::folders::delete_folder;
 use crate::store::idempotency::KeyedOperation;
 use crate::store::moves::{MoveOptions, move_path};
+use crate::store::preconditions::Precondition;
 
-fn target_condition(body: &MoveRequest) -> AppResult<Option<(Uuid, i64)>> {
+fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
     let Some(tag) = body.target_if_match.as_deref() else {
-        return Ok(None);
+        return Ok(Precondition::None);
     };
     if !body.overwrite {
         return Err(AppError::invalid_request(
@@ -30,7 +30,7 @@ fn target_condition(body: &MoveRequest) -> AppResult<Option<(Uuid, i64)>> {
         ));
     }
     parse_etag(tag)
-        .map(Some)
+        .map(|(node_id, version)| Precondition::IfMatch { node_id, version })
         .ok_or_else(|| AppError::invalid_request("malformed target_if_match"))
 }
 
@@ -55,7 +55,7 @@ pub async fn move_handler(
         .with_idempotency_key(idempotency_key(&headers)?);
     let options = MoveOptions {
         overwrite: body.overwrite,
-        target_if_match: target_condition(&body)?,
+        target_precondition: target_condition(&body)?,
     };
     let moved = move_path(
         &state, tenant, &caller, &request, &body.from, &body.to, options,

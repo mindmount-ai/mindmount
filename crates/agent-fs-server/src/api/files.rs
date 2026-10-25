@@ -27,12 +27,13 @@ use crate::ingest::{IngestLimits, ingest};
 use crate::store::access::{Access, Need, check_requested_path};
 use crate::store::audit::RequestContext;
 use crate::store::files::{
-    Precondition, WriteRequest, blob_object_key, commit_write, delete_file, delete_orphaned_upload,
+    WriteRequest, blob_object_key, commit_write, delete_file, delete_orphaned_upload,
     read_inline_content, validate_external_key,
 };
 use crate::store::history::visible_snapshot;
 use crate::store::idempotency::KeyedOperation;
 use crate::store::node::NodeRow;
+use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, resolve};
 
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
