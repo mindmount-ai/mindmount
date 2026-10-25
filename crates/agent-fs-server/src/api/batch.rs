@@ -9,6 +9,7 @@ use super::extract::{Mutation, ReadScope, Tenant};
 use super::responses::ndjson;
 use crate::app::AppState;
 use crate::error::AppResult;
+use crate::openapi::error_responses::{BadRequest, Conflict, PayloadTooLarge};
 use crate::store::access::check_requested_path;
 use crate::store::batch::{lookup, read_batch, write_batch};
 
@@ -16,7 +17,7 @@ use crate::store::batch::{lookup, read_batch, write_batch};
     post, path = "/v1/write-batch",
     params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
     request_body = agent_fs_proto::api::WriteBatchRequest,
-    responses((status = 200, body = agent_fs_proto::api::WriteBatchResponse), (status = 409, body = agent_fs_proto::error::ApiError), (status = 413, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, body = agent_fs_proto::api::WriteBatchResponse), Conflict, PayloadTooLarge),
     tag = "batch"
 )]
 pub async fn write_batch_handler(
@@ -38,7 +39,7 @@ pub async fn write_batch_handler(
 #[utoipa::path(
     post, path = "/v1/read-batch",
     request_body = agent_fs_proto::api::ReadBatchRequest,
-    responses((status = 200, description = "One JSON line per file, then a summary line", body = agent_fs_proto::api::ReadBatchLine, content_type = "application/x-ndjson"), (status = 400, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, description = "One JSON line per file, then a summary line", body = agent_fs_proto::api::ReadBatchLine, content_type = "application/x-ndjson"), BadRequest),
     tag = "batch"
 )]
 pub async fn read_batch_handler(
@@ -52,7 +53,7 @@ pub async fn read_batch_handler(
 #[utoipa::path(
     post, path = "/v1/lookup",
     request_body = agent_fs_proto::api::LookupRequest,
-    responses((status = 200, body = agent_fs_proto::api::LookupResponse), (status = 400, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, body = agent_fs_proto::api::LookupResponse), BadRequest),
     tag = "batch"
 )]
 pub async fn lookup_handler(

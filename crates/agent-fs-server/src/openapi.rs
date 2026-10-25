@@ -43,6 +43,37 @@ use crate::api::{admin, batch, browse, files, history, search, tree_ops};
 )]
 pub struct ApiDoc;
 
+/// The error responses the handlers document, each an `ApiError` body. A handler lists the
+/// ones it can answer with, e.g. `responses((status = 200, ..), NotFound, Conflict)`.
+pub mod error_responses {
+    use agent_fs_proto::error::ApiError;
+    use utoipa::IntoResponses;
+
+    #[derive(IntoResponses)]
+    #[response(status = 400)]
+    pub struct BadRequest(pub ApiError);
+
+    #[derive(IntoResponses)]
+    #[response(status = 403)]
+    pub struct Forbidden(pub ApiError);
+
+    #[derive(IntoResponses)]
+    #[response(status = 404)]
+    pub struct NotFound(pub ApiError);
+
+    #[derive(IntoResponses)]
+    #[response(status = 409)]
+    pub struct Conflict(pub ApiError);
+
+    #[derive(IntoResponses)]
+    #[response(status = 412)]
+    pub struct PreconditionFailed(pub ApiError);
+
+    #[derive(IntoResponses)]
+    #[response(status = 413)]
+    pub struct PayloadTooLarge(pub ApiError);
+}
+
 pub async fn openapi_json() -> axum::Json<utoipa::openapi::OpenApi> {
     axum::Json(ApiDoc::openapi())
 }

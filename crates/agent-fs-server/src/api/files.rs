@@ -27,6 +27,9 @@ use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
+use crate::openapi::error_responses::{
+    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,
+};
 use crate::store::access::{Access, Need};
 use crate::store::blob_rows::blob_object_key;
 use crate::store::external_key::validate_external_key;
@@ -164,7 +167,7 @@ where
     put, path = "/v1/files/{path}",
     params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
     request_body(content = Vec<u8>, description = "File content", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), (status = 409, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError), (status = 413, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), Conflict, PreconditionFailed, PayloadTooLarge),
     tag = "files"
 )]
 pub async fn put_file(
@@ -517,7 +520,7 @@ fn headers_response(mut content: FileContent) -> Response {
 #[utoipa::path(
     get, path = "/v1/files/{path}",
     params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
-    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), (status = 412, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn get_file(
@@ -542,7 +545,7 @@ pub async fn get_file(
 #[utoipa::path(
     head, path = "/v1/files/{path}",
     params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
-    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), (status = 412, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn head_file(
@@ -567,7 +570,7 @@ pub async fn head_file(
 #[utoipa::path(
     delete, path = "/v1/files/{path}",
     params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
-    responses((status = 204, description = "Deleted"), (status = 404, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError)),
+    responses((status = 204, description = "Deleted"), NotFound, PreconditionFailed),
     tag = "files"
 )]
 pub async fn delete_file_handler(
@@ -716,7 +719,7 @@ async fn append_to(
     post, path = "/v1/files/{path}",
     params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
     request_body(content = Vec<u8>, description = "Bytes to append", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), (status = 400, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError), (status = 413, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge),
     tag = "files"
 )]
 pub async fn append_file(

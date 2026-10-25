@@ -9,6 +9,7 @@ use super::extract::{ReadScope, Tenant};
 use super::responses::ndjson;
 use crate::app::AppState;
 use crate::error::AppResult;
+use crate::openapi::error_responses::{BadRequest, NotFound};
 use crate::store::search::{glob, grep};
 use crate::store::tree::tree;
 
@@ -23,7 +24,7 @@ pub struct TreeQuery {
 #[utoipa::path(
     post, path = "/v1/glob",
     request_body = agent_fs_proto::api::GlobRequest,
-    responses((status = 200, body = agent_fs_proto::api::GlobResponse), (status = 404, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, body = agent_fs_proto::api::GlobResponse), NotFound),
     tag = "search"
 )]
 pub async fn glob_handler(
@@ -38,7 +39,7 @@ pub async fn glob_handler(
 #[utoipa::path(
     post, path = "/v1/grep",
     request_body = agent_fs_proto::api::GrepRequest,
-    responses((status = 200, description = "One JSON line per result, then a summary line", body = agent_fs_proto::api::GrepLine, content_type = "application/x-ndjson"), (status = 400, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, description = "One JSON line per result, then a summary line", body = agent_fs_proto::api::GrepLine, content_type = "application/x-ndjson"), BadRequest, NotFound),
     tag = "search"
 )]
 pub async fn grep_handler(
@@ -52,7 +53,7 @@ pub async fn grep_handler(
 #[utoipa::path(
     get, path = "/v1/tree",
     params(("path" = String, Query, description = "Absolute path"), ("depth" = Option<u32>, Query), ("per_dir" = Option<usize>, Query), ("limit" = Option<usize>, Query)),
-    responses((status = 200, body = agent_fs_proto::api::TreeResponse), (status = 404, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, body = agent_fs_proto::api::TreeResponse), NotFound),
     tag = "search"
 )]
 pub async fn tree_handler(
