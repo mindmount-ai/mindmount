@@ -182,8 +182,6 @@ pub struct WriteBatchResponse {
 }
 
 /// Exactly one of `paths` and `prefix`.
-// Build one with `paths` or `prefix`, read it with `target`. The two stay separate fields so
-// the wire shape and its schema do not change.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatchRequest {

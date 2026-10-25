@@ -121,6 +121,29 @@ mod tests {
     }
 
     #[test]
+    fn changes_query_encodes_its_time_range_and_op() {
+        let at = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let query = ChangesQuery {
+            path: "/a".into(),
+            recursive: false,
+            since: Some(at("2026-01-02T03:04:05Z")),
+            until: Some(at("2026-01-02T03:04:06.5Z")),
+            actor: None,
+            op: Some(ChangeOp::Delete),
+            cursor: None,
+            limit: None,
+        };
+        assert_eq!(
+            serde_urlencoded::to_string(query).unwrap(),
+            "path=%2Fa&recursive=false&since=2026-01-02T03%3A04%3A05Z&until=2026-01-02T03%3A04%3A06.500Z&op=delete"
+        );
+    }
+
+    #[test]
     fn files_pattern_extends_the_files_prefix() {
         assert!(routes::FILES_PATTERN.starts_with(routes::FILES_PREFIX));
     }
