@@ -56,10 +56,7 @@ async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> Ap
     )
     .await?;
     let mut access = Access::new(tenant.id, &tenant.caller);
-    let below = access.node_below_free_path(&mut tx, &resolved).await?;
-    access
-        .check_file_write(&mut tx, &resolved, below.as_ref())
-        .await?;
+    access.check_single_file_write(&mut tx, &resolved).await?;
     tx.rollback().await?;
     Ok(())
 }
@@ -225,17 +222,17 @@ pub struct ReadQuery {
 /// Which content of the file at a path a read serves.
 enum ReadTarget<'a> {
     Live(&'a FsPath),
-    /// The snapshot that change `version` took of the file now at `path`.
+    /// The snapshot that change `change_id` took of the file now at `path`.
     Snapshot {
         path: &'a FsPath,
-        version: i64,
+        change_id: i64,
     },
 }
 
 impl<'a> ReadTarget<'a> {
     fn new(path: &'a FsPath, at_change: Option<i64>) -> Self {
         match at_change {
-            Some(version) => Self::Snapshot { path, version },
+            Some(change_id) => Self::Snapshot { path, change_id },
             None => Self::Live(path),
         }
     }
@@ -362,8 +359,8 @@ async fn read_file(
         .await?;
     let source = match target {
         ReadTarget::Live(_) => ContentSource::from_node(&node),
-        ReadTarget::Snapshot { path, version } => {
-            snapshot_source(&mut tx, &mut access, &node, path, version).await?
+        ReadTarget::Snapshot { path, change_id } => {
+            snapshot_source(&mut tx, &mut access, &node, path, change_id).await?
         }
     };
     let read = build_read(state, &mut tx, tenant.id, node, source, options).await?;

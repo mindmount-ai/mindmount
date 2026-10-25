@@ -190,8 +190,9 @@ async fn record_route(request: Request, next: Next) -> Response {
 }
 
 /// Layers run outermost first: request id, request span, then on every route the span's
-/// route template (`record_route`) and obstruction concealment. On the `/v1` routes, request metrics (labelled by route template) wrap the
-/// concealment, so the public metrics count the status the caller saw, never a concealed one.
+/// route template (`record_route`) and obstruction concealment. On the `/v1` routes, request
+/// metrics (labelled by route template) wrap the concealment, so the public metrics count the
+/// status the caller saw, never a concealed one.
 pub fn router(state: AppState) -> Router {
     let conceal = middleware::from_fn_with_state(state.clone(), conceal_obstructions);
     let api = crate::api::routes(&state.config.limits)

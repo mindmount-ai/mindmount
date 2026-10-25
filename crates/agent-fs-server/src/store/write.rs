@@ -94,8 +94,19 @@ fn is_readable(readable: Option<&[Uuid]>, carrier: Uuid) -> bool {
 }
 
 impl Access<'_> {
+    /// `check_file_write` for a single path: looks up the node below a free path itself,
+    /// where a batch looks them up for all its paths at once.
+    pub async fn check_single_file_write(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+    ) -> AppResult<()> {
+        let below = self.node_below_free_path(conn, resolved).await?;
+        self.check_file_write(conn, resolved, below.as_ref()).await
+    }
+
     /// For a free path, a node below it (`node_below`), as `check_file_write` takes it.
-    pub async fn node_below_free_path(
+    async fn node_below_free_path(
         &mut self,
         conn: &mut PgConnection,
         resolved: &Resolved,
@@ -266,10 +277,7 @@ pub async fn commit_write(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 let mut access = Access::new(tenant, caller);
-                let below = access.node_below_free_path(tx, resolved).await?;
-                access
-                    .check_file_write(tx, resolved, below.as_ref())
-                    .await?;
+                access.check_single_file_write(tx, resolved).await?;
                 let outcome = write_locked(tx, tenant, caller, request, write, resolved).await?;
                 remember_write(tx, tenant, request, &outcome, write.path, write.kind).await?;
                 Ok(outcome)

@@ -20,6 +20,11 @@ pub enum Precondition {
 }
 
 impl Precondition {
+    /// Whether the write depends on the target's current state.
+    pub fn is_conditional(self) -> bool {
+        self != Self::None
+    }
+
     /// Checks the file at a path against `existing`: its id and locked version, or `None`
     /// when the path is free.
     pub fn check(self, existing: Option<(Uuid, i64)>) -> AppResult<()> {

@@ -357,7 +357,7 @@ pub async fn move_path(
                         let file = destination.node.clone().ok_or_else(|| {
                             AppError::internal("a file destination without its node")
                         })?;
-                        if options.target_precondition != Precondition::None {
+                        if options.target_precondition.is_conditional() {
                             let current = locked_version(tx, tenant, file.id).await?;
                             options
                                 .target_precondition

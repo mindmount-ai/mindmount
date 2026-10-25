@@ -742,7 +742,7 @@ mod tests {
         });
     }
 
-    /// The same keys in the config file parse like the env vars.
+    /// Representative keys (not all of them) parse from the config file like the env vars.
     #[test]
     fn limits_file_keys_set_their_fields() {
         Jail::expect_with(|jail| {
