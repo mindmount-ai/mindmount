@@ -85,7 +85,7 @@ async fn follows_only_traversable_readable_links_with_virtual_paths() {
     link(&app, "/me/acme", "/accounts/acme", false).await;
     let found = glob(app.user("alice"), "/me", "**/*.md", None).await;
     assert_eq!(strs(&found.paths), vec!["/me/p-1/t.md"]);
-    assert!(found.complete);
+    assert!(found.is_complete());
 }
 
 #[tokio::test]
@@ -112,7 +112,7 @@ async fn hides_unreadable_files_and_reports_truncation() {
         strs(&found.paths),
         vec!["/kb/f0.md", "/kb/f1.md", "/kb/f2.md"]
     );
-    assert!(!found.complete);
+    assert!(!found.is_complete());
     assert_eq!(found.truncated_reason, Some(TruncatedReason::Limit));
 }
 
@@ -201,7 +201,7 @@ async fn hidden_scopes_do_not_count_against_the_scope_limit() {
         strs(&found.paths),
         vec!["/kb/own.md", "/kb/z-open-0/t.md", "/kb/z-open-1/t.md"]
     );
-    assert!(found.complete, "{:?}", found.truncated_reason);
+    assert!(found.is_complete(), "{:?}", found.truncated_reason);
 }
 
 #[tokio::test]
@@ -245,7 +245,7 @@ async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
         strs(&found.paths),
         vec!["/me/z-in-0/t.md", "/me/z-in-1/t.md"]
     );
-    assert!(found.complete, "{:?}", found.truncated_reason);
+    assert!(found.is_complete(), "{:?}", found.truncated_reason);
 }
 
 /// A link path under `/s` whose length, plus `/l2`, passes the 4,096-byte path limit.
@@ -275,7 +275,7 @@ async fn scopes_cut_by_the_query_limit_mark_the_search_partial() {
     // Scopes: `/s`, `/t` through the long link, and `/u` through `/t/l2`, whose virtual path
     // is past the limit. Three rows for a limit of two; the third is dropped in Rust.
     let found = glob(app.root(), "/s", "**/*.md", None).await;
-    assert!(!found.complete);
+    assert!(!found.is_complete());
     assert_eq!(found.truncated_reason, Some(TruncatedReason::Scopes));
 }
 
@@ -284,7 +284,7 @@ async fn a_spent_time_budget_returns_partial_results() {
     let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 0).await;
     app.root().put_text("/kb/a.md", "x").await;
     let found = glob(app.root(), "/kb", "**/*.md", None).await;
-    assert!(!found.complete);
+    assert!(!found.is_complete());
     assert_eq!(found.truncated_reason, Some(TruncatedReason::Time));
 }
 

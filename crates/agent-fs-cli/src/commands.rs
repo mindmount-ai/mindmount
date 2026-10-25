@@ -179,10 +179,9 @@ pub async fn run(connection: &Connection, command: FileCommand) -> anyhow::Resul
                     } => writeln!(out, "{path}:{n}")?,
                     GrepLine::File { path, count: None } => writeln!(out, "{path}")?,
                     GrepLine::Summary {
-                        complete: false,
-                        truncated_reason,
+                        truncated_reason: Some(reason),
                         ..
-                    } => eprintln!("results truncated: {truncated_reason:?}"),
+                    } => eprintln!("results truncated: {reason:?}"),
                     GrepLine::Summary { .. } => {}
                 }
             }

@@ -4,10 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_fs_client::{
-    Client, ClientError, Fetched, ReadBatchPage, ReadBatchPrefixRequest, WriteCondition,
-    WriteOptions, reqwest,
+    Client, ClientError, Fetched, ReadBatchPage, WriteCondition, WriteOptions, reqwest,
 };
-use agent_fs_proto::api::MoveRequest;
+use agent_fs_proto::api::{MoveRequest, ReadBatchRequest};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use bytes::Bytes;
@@ -370,11 +369,11 @@ impl Remote {
         cursor: Option<String>,
         inline_max_bytes: u64,
     ) -> RemoteResult<ReadBatchPage> {
-        let request = ReadBatchPrefixRequest {
-            prefix: prefix.clone(),
+        let request = ReadBatchRequest {
             cursor,
-            inline_max_bytes,
-            max_bytes: None,
+            inline_max_bytes: Some(inline_max_bytes),
+            include_links_and_anchors: true,
+            ..ReadBatchRequest::prefix(prefix.clone())
         };
         self.call(
             RequestKind::ReadBatch,

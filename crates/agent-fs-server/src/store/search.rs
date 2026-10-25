@@ -490,11 +490,7 @@ pub async fn glob(
         matches.truncate(limit);
         reason = reason.or(Some(TruncatedReason::Limit));
     }
-    Ok(GlobResponse {
-        paths: matches,
-        complete: reason.is_none(),
-        truncated_reason: reason,
-    })
+    Ok(GlobResponse::new(matches, reason))
 }
 
 const MAX_PREFILTER_LITERALS: usize = 16;
@@ -726,12 +722,11 @@ impl GrepRun {
     }
 
     fn finish(mut self) -> Vec<GrepLine> {
-        self.lines.push(GrepLine::Summary {
-            complete: self.reason.is_none(),
-            truncated_reason: self.reason,
-            skipped_blob_files: self.skipped_blob_files,
-            files_scanned: self.files_scanned,
-        });
+        self.lines.push(GrepLine::summary(
+            self.reason,
+            self.skipped_blob_files,
+            self.files_scanned,
+        ));
         self.lines
     }
 

@@ -128,12 +128,7 @@ pub async fn tree(
         }
     }
     tx.rollback().await?;
-    Ok(TreeResponse {
-        entries,
-        more,
-        complete: reason.is_none(),
-        truncated_reason: reason,
-    })
+    Ok(TreeResponse::new(entries, more, reason))
 }
 
 /// The folder's listing within the time budget: `None` once it has run out.

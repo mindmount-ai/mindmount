@@ -182,6 +182,8 @@ pub struct WriteBatchResponse {
 }
 
 /// Exactly one of `paths` and `prefix`.
+// Build one with `paths` or `prefix`, read it with `target`. The two stay separate fields so
+// the wire shape and its schema do not change.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatchRequest {
@@ -198,6 +200,62 @@ pub struct ReadBatchRequest {
     /// Prefix mode: also return links and readable anchors, not only files.
     #[serde(default)]
     pub include_links_and_anchors: bool,
+}
+
+/// What a `read-batch` request reads.
+#[derive(Debug, Clone, Copy)]
+pub enum ReadBatchTarget<'a> {
+    Paths(&'a [FsPath]),
+    Prefix(&'a FsPath),
+}
+
+/// A `read-batch` request that set both `paths` and `prefix`, or neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbiguousReadBatchTarget;
+
+impl std::fmt::Display for AmbiguousReadBatchTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("set exactly one of paths or prefix")
+    }
+}
+
+impl std::error::Error for AmbiguousReadBatchTarget {}
+
+impl ReadBatchRequest {
+    /// Reads these files, each answering for itself.
+    pub fn paths(paths: Vec<FsPath>) -> Self {
+        Self {
+            paths: Some(paths),
+            ..Self::without_target()
+        }
+    }
+
+    /// Reads the subtree under `prefix`.
+    pub fn prefix(prefix: FsPath) -> Self {
+        Self {
+            prefix: Some(prefix),
+            ..Self::without_target()
+        }
+    }
+
+    pub fn target(&self) -> Result<ReadBatchTarget<'_>, AmbiguousReadBatchTarget> {
+        match (&self.paths, &self.prefix) {
+            (Some(paths), None) => Ok(ReadBatchTarget::Paths(paths)),
+            (None, Some(prefix)) => Ok(ReadBatchTarget::Prefix(prefix)),
+            _ => Err(AmbiguousReadBatchTarget),
+        }
+    }
+
+    fn without_target() -> Self {
+        Self {
+            paths: None,
+            prefix: None,
+            max_bytes: None,
+            cursor: None,
+            inline_max_bytes: None,
+            include_links_and_anchors: false,
+        }
+    }
 }
 
 /// One file's `meta` and, for inline text, its `content`; or the `error` for that path alone.
@@ -266,8 +324,23 @@ pub struct GlobRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobResponse {
     pub paths: Vec<FsPath>,
-    pub complete: bool,
+    // Always `truncated_reason.is_none()`; kept as a field for the wire. Read `is_complete`.
+    complete: bool,
     pub truncated_reason: Option<TruncatedReason>,
+}
+
+impl GlobResponse {
+    pub fn new(paths: Vec<FsPath>, truncated_reason: Option<TruncatedReason>) -> Self {
+        Self {
+            paths,
+            complete: truncated_reason.is_none(),
+            truncated_reason,
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.truncated_reason.is_none()
+    }
 }
 
 /// What `grep` reports for each matching file: its lines, its path, or its path and count.
@@ -301,8 +374,28 @@ pub struct TreeResponse {
     pub entries: Vec<TreeEntry>,
     /// The folders whose listing was cut at `per_dir` children.
     pub more: Vec<FsPath>,
-    pub complete: bool,
+    // Always `truncated_reason.is_none()`; kept as a field for the wire. Read `is_complete`.
+    complete: bool,
     pub truncated_reason: Option<TruncatedReason>,
+}
+
+impl TreeResponse {
+    pub fn new(
+        entries: Vec<TreeEntry>,
+        more: Vec<FsPath>,
+        truncated_reason: Option<TruncatedReason>,
+    ) -> Self {
+        Self {
+            entries,
+            more,
+            complete: truncated_reason.is_none(),
+            truncated_reason,
+        }
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.truncated_reason.is_none()
+    }
 }
 
 /// Searches the inline files under `path`. Results come in search-scope order (the root
@@ -351,6 +444,22 @@ pub enum GrepLine {
         skipped_blob_files: u64,
         files_scanned: u64,
     },
+}
+
+impl GrepLine {
+    /// The last line; `complete` is derived from `truncated_reason`, so build it here.
+    pub fn summary(
+        truncated_reason: Option<TruncatedReason>,
+        skipped_blob_files: u64,
+        files_scanned: u64,
+    ) -> Self {
+        Self::Summary {
+            complete: truncated_reason.is_none(),
+            truncated_reason,
+            skipped_blob_files,
+            files_scanned,
+        }
+    }
 }
 
 /// One audit row of `GET /v1/changes`, at the physical path where the data lived. A side
@@ -413,4 +522,91 @@ pub struct RestoreRequest {
     pub change_id: i64,
     pub path: Option<FsPath>,
     pub if_version: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn path(text: &str) -> FsPath {
+        FsPath::parse(text).unwrap()
+    }
+
+    #[test]
+    fn complete_glob_response_keeps_its_wire_shape() {
+        let response = GlobResponse::new(vec![path("/a")], None);
+        assert!(response.is_complete());
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            json!({"paths": ["/a"], "complete": true, "truncated_reason": null})
+        );
+    }
+
+    #[test]
+    fn truncated_glob_response_keeps_its_wire_shape() {
+        let response = GlobResponse::new(vec![], Some(TruncatedReason::Limit));
+        assert!(!response.is_complete());
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            json!({"paths": [], "complete": false, "truncated_reason": "limit"})
+        );
+    }
+
+    #[test]
+    fn tree_response_keeps_its_wire_shape() {
+        let response = TreeResponse::new(vec![], vec![path("/a")], Some(TruncatedReason::Time));
+        assert!(!response.is_complete());
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            json!({
+                "entries": [],
+                "more": ["/a"],
+                "complete": false,
+                "truncated_reason": "time"
+            })
+        );
+    }
+
+    #[test]
+    fn grep_summary_line_keeps_its_wire_shape() {
+        let line = GrepLine::summary(None, 2, 7);
+        assert_eq!(
+            serde_json::to_value(&line).unwrap(),
+            json!({
+                "type": "summary",
+                "complete": true,
+                "truncated_reason": null,
+                "skipped_blob_files": 2,
+                "files_scanned": 7
+            })
+        );
+    }
+
+    #[test]
+    fn completeness_follows_the_reason_whatever_the_wire_said() {
+        let wire = json!({"paths": [], "complete": true, "truncated_reason": "bytes"});
+        let response: GlobResponse = serde_json::from_value(wire).unwrap();
+        assert!(!response.is_complete());
+    }
+
+    #[test]
+    fn a_request_names_exactly_one_target() {
+        let by_paths = ReadBatchRequest::paths(vec![path("/a")]);
+        assert!(matches!(by_paths.target(), Ok(ReadBatchTarget::Paths(_))));
+        let by_prefix = ReadBatchRequest::prefix(path("/a"));
+        assert!(matches!(by_prefix.target(), Ok(ReadBatchTarget::Prefix(_))));
+
+        let both = ReadBatchRequest {
+            prefix: Some(path("/a")),
+            ..ReadBatchRequest::paths(vec![path("/a")])
+        };
+        assert!(both.target().is_err());
+        let neither = ReadBatchRequest {
+            prefix: None,
+            ..ReadBatchRequest::prefix(path("/a"))
+        };
+        assert!(neither.target().is_err());
+    }
 }

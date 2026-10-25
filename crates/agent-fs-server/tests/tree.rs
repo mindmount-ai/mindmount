@@ -54,7 +54,7 @@ async fn walks_breadth_first_with_depth_and_caps() {
     }
     let shallow = tree(app.root(), "/t", 1, 20, 500).await;
     assert_eq!(paths(&shallow), vec!["/t/a.md", "/t/d", "/t/z.md"]);
-    assert!(shallow.complete);
+    assert!(shallow.is_complete());
     assert_eq!(shallow.entries[0].size_bytes, Some(1));
     assert!(shallow.entries[1].implicit);
     assert_eq!(
@@ -68,7 +68,7 @@ async fn walks_breadth_first_with_depth_and_caps() {
     );
     let limited = tree(app.root(), "/t", 3, 20, 2).await;
     assert_eq!(limited.entries.len(), 2);
-    assert!(!limited.complete);
+    assert!(!limited.is_complete());
     assert_eq!(limited.truncated_reason, Some(TruncatedReason::Limit));
 }
 
@@ -213,7 +213,7 @@ async fn a_spent_time_budget_returns_a_partial_tree() {
     app.root().put_text("/kb/a.md", "x").await;
     let walked = tree(app.root(), "/kb", 3, 20, 500).await;
     assert!(walked.entries.is_empty());
-    assert!(!walked.complete);
+    assert!(!walked.is_complete());
     assert_eq!(walked.truncated_reason, Some(TruncatedReason::Time));
 }
 

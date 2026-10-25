@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use agent_fs_proto::api::{
-    LookupRequest, ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary, WriteBatchItem,
+    LookupRequest, ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary,
+    ReadBatchTarget, WriteBatchItem,
 };
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
@@ -598,15 +599,18 @@ pub async fn read_batch(
     caller: &Caller,
     request: &ReadBatchRequest,
 ) -> AppResult<Vec<ReadBatchLine>> {
-    if request.paths.is_some() && pages_subtree(request) {
+    let target = request
+        .target()
+        .map_err(|error| AppError::invalid_request(error.to_string()))?;
+    if matches!(target, ReadBatchTarget::Paths(_)) && pages_subtree(request) {
         return Err(AppError::invalid_request(
             "cursor and include_links_and_anchors need prefix mode",
         ));
     }
     let limits = &state.config.limits;
     let mut budget = Budget::new(limits, request.max_bytes);
-    let mut lines = match (&request.paths, &request.prefix) {
-        (Some(paths), None) => {
+    let mut lines = match target {
+        ReadBatchTarget::Paths(paths) => {
             if paths.len() > limits.batch_max_paths {
                 return Err(AppError::too_large(format!(
                     "at most {} paths per read-batch",
@@ -623,17 +627,12 @@ pub async fn read_batch(
             )
             .await?
         }
-        (None, Some(prefix)) => {
+        ReadBatchTarget::Prefix(prefix) => {
             read_prefix(state, tenant, caller, request, prefix, &mut budget).await?
         }
-        _ => {
-            return Err(AppError::invalid_request(
-                "set exactly one of paths or prefix",
-            ));
-        }
     };
-    let next_cursor = match (&request.prefix, budget.complete) {
-        (Some(_), false) => match last_item_path(&lines) {
+    let next_cursor = match (target, budget.complete) {
+        (ReadBatchTarget::Prefix(_), false) => match last_item_path(&lines) {
             Some(path) => Some(path),
             // A page that holds nothing cannot move the walk on. Readers from before paging
             // keep their empty, incomplete answer.

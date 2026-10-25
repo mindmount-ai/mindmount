@@ -194,17 +194,6 @@ pub enum Fetched {
     },
 }
 
-/// One page of a subtree read, in path order.
-#[derive(Debug, Clone)]
-pub struct ReadBatchPrefixRequest {
-    pub prefix: FsPath,
-    /// `next_cursor` of the previous page; `None` starts at the beginning.
-    pub cursor: Option<String>,
-    /// Inline content larger than this is left out; `0` returns metadata only.
-    pub inline_max_bytes: u64,
-    pub max_bytes: Option<u64>,
-}
-
 #[derive(Debug, Clone)]
 pub struct ReadBatchPage {
     pub items: Vec<ReadBatchItem>,
@@ -853,20 +842,11 @@ impl Client {
         .await
     }
 
-    /// One page of files, links and readable anchors under `request.prefix`. A page that
-    /// cannot hold even one entry within `max_bytes` fails with `413`.
-    pub async fn read_batch_page(&self, request: &ReadBatchPrefixRequest) -> Result<ReadBatchPage> {
-        let body = ReadBatchRequest {
-            paths: None,
-            prefix: Some(request.prefix.clone()),
-            max_bytes: request
-                .max_bytes
-                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX)),
-            cursor: request.cursor.clone(),
-            inline_max_bytes: Some(request.inline_max_bytes),
-            include_links_and_anchors: true,
-        };
-        let builder = self.request(Method::POST, routes::READ_BATCH).json(&body);
+    /// One page, in path order, of a subtree read: `ReadBatchRequest::prefix` with
+    /// `include_links_and_anchors`, continued by `cursor` (the previous page's `next_cursor`).
+    /// A page that cannot hold even one entry within `max_bytes` fails with `413`.
+    pub async fn read_batch_page(&self, request: &ReadBatchRequest) -> Result<ReadBatchPage> {
+        let builder = self.request(Method::POST, routes::READ_BATCH).json(request);
         let lines: Vec<ReadBatchLine> = self
             .ndjson(builder, Retry::Yes, Some(self.config.stall_timeout))
             .await?;

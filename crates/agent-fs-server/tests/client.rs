@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_fs_client::{
-    Auth, Client, ClientConfig, ClientError, Fetched, ReadBatchPrefixRequest, RetryPolicy, Uuid,
-    WriteCondition, WriteOptions,
+    Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy, Uuid, WriteCondition,
+    WriteOptions,
 };
 use agent_fs_proto::api::{
-    EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest,
+    EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest, ReadBatchRequest,
 };
 use agent_fs_proto::error::ErrorCode;
 use axum::Router;
@@ -759,6 +759,15 @@ async fn a_keyed_move_whose_response_is_lost_is_answered_by_the_retry() {
     assert_eq!(direct.read(&p("/m-dst.md")).await.unwrap().as_ref(), b"new");
 }
 
+fn subtree_page_request(prefix: &str, max_bytes: Option<usize>) -> ReadBatchRequest {
+    ReadBatchRequest {
+        max_bytes,
+        inline_max_bytes: Some(0),
+        include_links_and_anchors: true,
+        ..ReadBatchRequest::prefix(p(prefix))
+    }
+}
+
 #[tokio::test]
 async fn subtree_pages_follow_the_cursor() {
     let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 4).await;
@@ -766,12 +775,7 @@ async fn subtree_pages_follow_the_cursor() {
     for i in 0..10 {
         fs.put(&p(&format!("/s/{i}.md")), "x", None).await.unwrap();
     }
-    let mut request = ReadBatchPrefixRequest {
-        prefix: p("/s"),
-        cursor: None,
-        inline_max_bytes: 0,
-        max_bytes: None,
-    };
+    let mut request = subtree_page_request("/s", None);
     let mut paths = Vec::new();
     loop {
         let page = fs.read_batch_page(&request).await.unwrap();
@@ -790,12 +794,7 @@ async fn a_subtree_page_too_small_for_one_entry_is_413() {
     let app = TestApp::spawn().await;
     let fs = client(&app);
     fs.put(&p("/s/a.md"), "x", None).await.unwrap();
-    let request = ReadBatchPrefixRequest {
-        prefix: p("/s"),
-        cursor: None,
-        inline_max_bytes: 0,
-        max_bytes: Some(5),
-    };
+    let request = subtree_page_request("/s", Some(5));
     let error = fs.read_batch_page(&request).await.unwrap_err();
     assert_eq!(error.status(), Some(413), "{error:?}");
 }
