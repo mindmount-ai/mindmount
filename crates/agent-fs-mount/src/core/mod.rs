@@ -6,6 +6,7 @@ mod namespace;
 mod own_changes;
 mod prefetcher;
 mod read;
+mod rename_plan;
 mod shutdown;
 mod write;
 

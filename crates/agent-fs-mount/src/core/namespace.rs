@@ -6,24 +6,8 @@ use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::names::{STATUS_DIR_NAME, join_errno};
 
+use super::rename_plan::{RenameTarget, ReplacePlan, replace_plan};
 use super::{MountCore, OwnChange, RecordOnFailure};
-
-/// What `rename` found at the destination.
-enum Target {
-    Free,
-    File {
-        ino: Option<Ino>,
-        etag: Option<String>,
-    },
-    Folder,
-    /// A new file that exists only in this mount (not uploaded yet). The server has nothing
-    /// at that name as far as this mount knows, so the move must not overwrite one.
-    LocalFile,
-    /// A folder that exists only in this mount; `rename` may replace it while it is empty.
-    LocalFolder {
-        empty: bool,
-    },
-}
 
 impl MountCore {
     /// Spec "Folders": one `stat` checks the name is free; the folder then exists only in
@@ -192,32 +176,21 @@ impl MountCore {
             self.settle_pending_upload(*ino).await?;
         }
         let target = self.rename_target(&to).await?;
-        if no_replace && !matches!(target, Target::Free) {
+        if no_replace && target != RenameTarget::Free {
             return Err(Errno::EEXIST);
         }
 
-        let source_is_dir = match source_origin {
-            Some(Origin::LocalFolder) => true,
-            Some(Origin::PendingCreate) => false,
+        let source_kind = match source_origin {
+            Some(Origin::LocalFolder) => Kind::Dir,
+            Some(Origin::PendingCreate) => Kind::File,
             Some(Origin::Server) | None => {
                 let source = self.fetch_meta(&from).await?.ok_or(Errno::ENOENT)?;
-                Kind::of(&source) == Kind::Dir
+                Kind::of(&source)
             }
         };
-        let (overwrite, target_if_match) = match target {
-            Target::Free => (false, None),
-            Target::LocalFolder { .. } if !source_is_dir => return Err(Errno::EISDIR),
-            Target::LocalFolder { empty: false } => return Err(Errno::ENOTEMPTY),
-            Target::LocalFolder { empty: true } => (false, None),
-            Target::Folder if source_is_dir => return Err(Errno::ENOTEMPTY),
-            Target::Folder => return Err(Errno::EISDIR),
-            Target::File { .. } | Target::LocalFile if source_is_dir => {
-                return Err(Errno::ENOTDIR);
-            }
-            // The local file is orphaned by the inode rename below; if another mount created
-            // the name meanwhile, the move fails and the rename is `ESTALE`.
-            Target::LocalFile => (false, None),
-            Target::File { ino, etag } => {
+        let (overwrite, target_if_match) = match replace_plan(source_kind, target)? {
+            ReplacePlan::KeepTarget => (false, None),
+            ReplacePlan::ReplaceFile { ino, etag } => {
                 let base = match ino {
                     Some(ino) => self.base_etag_for(ino, etag.as_deref()),
                     None => etag,
@@ -226,17 +199,12 @@ impl MountCore {
             }
         };
 
-        match source_origin {
-            Some(Origin::LocalFolder) => {}
-            Some(Origin::PendingCreate) => {
-                self.upload_pending_create(source_ino).await?;
-                self.move_on_server(&from, &to, overwrite, target_if_match)
-                    .await?;
-            }
-            Some(Origin::Server) | None => {
-                self.move_on_server(&from, &to, overwrite, target_if_match)
-                    .await?;
-            }
+        if source_origin == Some(Origin::PendingCreate) {
+            self.upload_pending_create(source_ino).await?;
+        }
+        if source_origin != Some(Origin::LocalFolder) {
+            self.move_on_server(&from, &to, overwrite, target_if_match)
+                .await?;
         }
         let change = if source_origin == Some(Origin::LocalFolder) {
             OwnChange::MovedLocalFolder { to }
@@ -320,19 +288,19 @@ impl MountCore {
         }
     }
 
-    async fn rename_target(&self, to: &FsPath) -> Result<Target, Errno> {
+    async fn rename_target(&self, to: &FsPath) -> Result<RenameTarget, Errno> {
         if let Some(entry) = self.local_entry(to) {
             return Ok(match entry.attr.kind {
-                Kind::Dir => Target::LocalFolder {
+                Kind::Dir => RenameTarget::LocalFolder {
                     empty: !self.inner.inodes.lock().unwrap().has_local_descendants(to),
                 },
-                _ => Target::LocalFile,
+                _ => RenameTarget::LocalFile,
             });
         }
         Ok(match self.fetch_meta(to).await? {
-            None => Target::Free,
-            Some(meta) if Kind::of(&meta) == Kind::Dir => Target::Folder,
-            Some(meta) => Target::File {
+            None => RenameTarget::Free,
+            Some(meta) if Kind::of(&meta) == Kind::Dir => RenameTarget::Folder,
+            Some(meta) => RenameTarget::File {
                 ino: self.inner.inodes.lock().unwrap().find(to),
                 etag: meta.etag,
             },
