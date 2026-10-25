@@ -1,4 +1,5 @@
 use std::fmt;
+use std::str::FromStr;
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -224,6 +225,13 @@ impl fmt::Display for FsPath {
     }
 }
 
+impl FromStr for FsPath {
+    type Err = PathError;
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse(raw)
+    }
+}
+
 impl TryFrom<String> for FsPath {
     type Error = PathError;
     fn try_from(value: String) -> Result<Self, Self::Error> {
@@ -266,6 +274,13 @@ mod tests {
         );
         let long = format!("/{}", vec!["y".repeat(200); 25].join("/"));
         assert_eq!(FsPath::parse(&long), Err(PathError::TooLong));
+    }
+
+    #[test]
+    fn from_str_validates_like_parse() {
+        assert_eq!("/a/b".parse::<FsPath>(), FsPath::parse("/a/b"));
+        assert_eq!("a/b".parse::<FsPath>(), Err(PathError::NotAbsolute));
+        assert_eq!("/a/../b".parse::<FsPath>(), FsPath::parse("/a/../b"));
     }
 
     #[test]
