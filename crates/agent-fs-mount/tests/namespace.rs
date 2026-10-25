@@ -33,7 +33,7 @@ async fn an_editor_save_is_one_upload_and_one_move() {
     let before = h.counts();
     editor_save(&h, "/doc.md", b"v2").await.unwrap();
     let used = h.counts().since(&before);
-    assert_eq!((used.put, used.moves), (1, 1));
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Move]), (1, 1));
     assert!(
         used.total() <= 5,
         "spec: an editor-style save costs at most 5 requests ({used:?})"
@@ -523,7 +523,7 @@ async fn renaming_a_new_file_still_open_uploads_it_then_moves_it() {
         .await
         .unwrap();
     let used = h.counts().since(&before);
-    assert_eq!((used.put, used.moves), (1, 1));
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Move]), (1, 1));
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/new.txt").await, b"unflushed");
@@ -580,7 +580,7 @@ async fn a_local_folder_renamed_to_a_free_name_stays_local() {
         .await
         .unwrap();
     assert_eq!(
-        h.counts().since(&before).moves,
+        h.counts().since(&before)[RequestKind::Move],
         0,
         "nothing on the server to move"
     );

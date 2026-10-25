@@ -68,13 +68,14 @@ async fn a_recursive_walk_reads_the_subtree_instead_of_every_folder_and_file() {
     let before = h.counts();
     assert_eq!(walk(&h, tree).await, 128);
     let used = h.counts().since(&before);
-    assert!(used.read_batch >= 1, "{used:?}");
+    assert!(used[RequestKind::ReadBatch] >= 1, "{used:?}");
     assert!(
-        used.list <= 3,
+        used[RequestKind::List] <= 3,
         "only the opendirs before the walk was recognised: {used:?}"
     );
     assert_eq!(
-        used.get, 0,
+        used[RequestKind::Get],
+        0,
         "file content came inline with the subtree read: {used:?}"
     );
     assert!(used.total() <= 10, "{used:?}");
@@ -97,13 +98,17 @@ async fn a_repeat_walk_reads_metadata_only_and_fetches_only_changed_files() {
     let before = h.counts();
     assert_eq!(walk(&h, tree).await, 128);
     let used = h.counts().since(&before);
-    assert!(used.read_batch >= 1, "{used:?}");
+    assert!(used[RequestKind::ReadBatch] >= 1, "{used:?}");
     assert_eq!(
         h.core.subtree_pages_without_content(),
-        used.read_batch,
+        used[RequestKind::ReadBatch],
         "every page of the repeat read is metadata-only: {used:?}"
     );
-    assert_eq!(used.get, 1, "only the changed file is fetched: {used:?}");
+    assert_eq!(
+        used[RequestKind::Get],
+        1,
+        "only the changed file is fetched: {used:?}"
+    );
     assert_eq!(
         h.read_file("/tree/d1/d2/d3/f0.txt").await.unwrap(),
         b"changed\nNEEDLE\n",
@@ -120,7 +125,7 @@ async fn a_single_listing_never_prefetches() {
         let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
         h.core.releasedir(fh);
     }
-    assert_eq!(h.counts().read_batch, 0);
+    assert_eq!(h.counts()[RequestKind::ReadBatch], 0);
 }
 
 const DEEP_FOLDER: &str = "/tree/d0/d0/d0";
@@ -131,7 +136,7 @@ async fn start_walk(h: &Harness) {
         let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
         h.core.releasedir(fh);
     }
-    assert_eq!(h.counts().read_batch, 1);
+    assert_eq!(h.counts()[RequestKind::ReadBatch], 1);
 }
 
 async fn list_names(h: &Harness, folder: &str) -> Vec<String> {
@@ -273,7 +278,11 @@ async fn a_walk_longer_than_the_freshness_window_reads_the_subtree_again() {
     let before = h.counts();
     list_names(&h, DEEP_FOLDER).await;
     let used = h.counts().since(&before);
-    assert_eq!((used.read_batch, used.list), (1, 0), "{used:?}");
+    assert_eq!(
+        (used[RequestKind::ReadBatch], used[RequestKind::List]),
+        (1, 0),
+        "{used:?}"
+    );
 }
 
 #[tokio::test]
@@ -288,12 +297,20 @@ async fn a_change_inside_a_walk_relists_only_the_changed_folders() {
     let sibling = list_names(&h, "/tree/d0/d0/d1").await;
     assert_eq!(sibling, [".", "..", "f0.txt", "f1.txt"]);
     let used = h.counts().since(&before);
-    assert_eq!((used.read_batch, used.list), (0, 0), "{used:?}");
+    assert_eq!(
+        (used[RequestKind::ReadBatch], used[RequestKind::List]),
+        (0, 0),
+        "{used:?}"
+    );
 
     let changed = list_names(&h, DEEP_FOLDER).await;
     assert_eq!(changed, [".", "..", "f0.txt"]);
     let used = h.counts().since(&before);
-    assert_eq!((used.read_batch, used.list), (0, 1), "{used:?}");
+    assert_eq!(
+        (used[RequestKind::ReadBatch], used[RequestKind::List]),
+        (0, 1),
+        "{used:?}"
+    );
 }
 
 #[tokio::test]
@@ -325,7 +342,7 @@ async fn a_flush_inside_a_walk_shows_in_the_next_listing() {
     let listed = h.core.readdir(fh, 0).unwrap();
     let size_of = |name: &str| listed.iter().find(|i| i.name == name).unwrap().attr.size;
     assert_eq!((size_of("f0.txt"), size_of("new.txt")), (6, 3));
-    assert_eq!(h.counts().read_batch, 1);
+    assert_eq!(h.counts()[RequestKind::ReadBatch], 1);
 }
 
 #[tokio::test]
@@ -355,7 +372,7 @@ async fn a_subtree_over_the_page_cap_is_abandoned_and_not_retried_during_the_bac
         assert_eq!(names.len(), 2100 + 2, "listing still correct");
     }
     assert_eq!(
-        h.counts().read_batch,
+        h.counts()[RequestKind::ReadBatch],
         2,
         "two pages, then abandoned, then no retry"
     );

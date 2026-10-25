@@ -95,8 +95,7 @@ impl MountCore {
         if self.inner.meta.lock().unwrap().fresh(root).is_some() {
             return false;
         }
-        let health = self.inner.remote.health();
-        !health.reachable && health.failed_at.is_some()
+        self.inner.remote.health().is_known_down()
     }
 
     /// At most one in flight: the next walks answer from the last known record meanwhile.
@@ -183,38 +182,31 @@ impl MountCore {
     fn render_status(&self) -> String {
         let config = &self.inner.config;
         let health = self.inner.remote.health();
-        let counts = self.inner.remote.counts();
         let timestamp = |time: Option<chrono::DateTime<chrono::Utc>>, missing: &str| {
             time.map_or_else(|| missing.to_owned(), |t| t.to_rfc3339())
         };
+        let last_error = health.last_failure.as_ref().map_or_else(
+            || "none".to_owned(),
+            |failure| format!("{} {}", failure.when.wall.to_rfc3339(), failure.error),
+        );
         let token_expires = config
             .token_file
             .as_deref()
             .and_then(crate::status::token_expiry);
         format!(
             "server: {}\nroot: {}\nread_only: {}\nreachable: {}\nlast_success: {}\nlast_error: {}\n\
-             token_expires: {}\ndirty_buffers: {}\ncache_bytes: {}/{}\n\
-             requests: stat={} list={} get={} range={} put={} append={} delete={} move={} read_batch={} total={}\n",
+             token_expires: {}\ndirty_buffers: {}\ncache_bytes: {}/{}\nrequests: {}\n",
             config.server_label,
             config.root,
             config.read_only,
             reachability(&health),
-            timestamp(health.last_success, "never"),
-            health.last_error.as_deref().unwrap_or("none"),
+            timestamp(health.last_success.map(|success| success.wall), "never"),
+            last_error,
             timestamp(token_expires, "unknown"),
             self.dirty_buffer_count(),
             self.inner.content.used_bytes(),
             self.inner.content.capacity(),
-            counts.stat,
-            counts.list,
-            counts.get,
-            counts.range,
-            counts.put,
-            counts.append,
-            counts.delete,
-            counts.moves,
-            counts.read_batch,
-            counts.total(),
+            self.inner.remote.counts(),
         )
     }
 
@@ -238,9 +230,9 @@ impl MountCore {
 /// Before the first request nothing is known: `no` would make a freshly started mount look
 /// broken to a health check, and `yes` would be a guess.
 fn reachability(health: &crate::remote::Health) -> &'static str {
-    if health.reachable {
+    if health.reachable() {
         "yes"
-    } else if health.last_error.is_some() {
+    } else if health.last_failure.is_some() {
         "no"
     } else {
         "unknown"

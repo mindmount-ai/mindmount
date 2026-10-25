@@ -33,7 +33,7 @@ async fn opening_a_large_file_fetches_nothing_and_head_reads_one_chunk() {
     assert_eq!(h.counts().since(&before).total(), 0);
     let head = h.core.read(opened.fh, 0, 4096).await.unwrap();
     assert_eq!(&head[..], &data[..4096]);
-    assert_eq!(h.counts().since(&before).range, 1);
+    assert_eq!(h.counts().since(&before)[RequestKind::Range], 1);
     h.core.release(opened.fh).await;
 }
 
@@ -48,7 +48,7 @@ async fn tail_reads_only_the_last_chunk() {
     let offset = data.len() as u64 - 4096;
     let tail = h.core.read(opened.fh, offset, 4096).await.unwrap();
     assert_eq!(&tail[..], &data[data.len() - 4096..]);
-    assert_eq!(h.counts().since(&before).range, 1);
+    assert_eq!(h.counts().since(&before)[RequestKind::Range], 1);
     h.core.release(opened.fh).await;
 }
 
@@ -69,7 +69,11 @@ async fn sequential_reads_fetch_the_next_chunk_ahead() {
         .await
         .unwrap();
     assert_eq!(&third[..], &data[2 * CHUNK as usize..3 * CHUNK as usize]);
-    assert_eq!(h.counts().since(&before).range, 0, "served from read-ahead");
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Range],
+        0,
+        "served from read-ahead"
+    );
     h.core.release(opened.fh).await;
 }
 
@@ -85,7 +89,7 @@ async fn sequential_reads_keep_a_window_of_chunks_ahead() {
     h.core.read(opened.fh, CHUNK, CHUNK as u32).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        h.counts().since(&before).range,
+        h.counts().since(&before)[RequestKind::Range],
         2 + 4,
         "the two chunks read, then the default window of four ahead"
     );
@@ -100,7 +104,7 @@ async fn sequential_reads_keep_a_window_of_chunks_ahead() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        h.counts().since(&before).range,
+        h.counts().since(&before)[RequestKind::Range],
         data.len() as u64 / CHUNK,
         "each chunk once, nothing past the end"
     );
@@ -186,7 +190,7 @@ async fn a_read_spanning_chunks_and_past_eof_is_clamped() {
         .unwrap();
     assert!(at_eof.is_empty());
     assert_eq!(
-        h.counts().since(&before).range,
+        h.counts().since(&before)[RequestKind::Range],
         1,
         "EOF read sends no request"
     );
@@ -214,7 +218,7 @@ async fn concurrent_reads_of_one_chunk_send_one_request() {
         assert_eq!(&joined.unwrap().unwrap()[..], &data[..4096]);
     }
     assert_eq!(
-        h.counts().since(&before).range,
+        h.counts().since(&before)[RequestKind::Range],
         1,
         "one fetch, joined by every read"
     );
@@ -250,7 +254,7 @@ async fn a_sequential_read_with_reads_in_flight_fetches_each_chunk_once() {
     assert_eq!(out, data);
     let chunks = data.len() as u64 / CHUNK;
     assert_eq!(
-        h.counts().since(&before).range,
+        h.counts().since(&before)[RequestKind::Range],
         chunks,
         "one request per chunk"
     );

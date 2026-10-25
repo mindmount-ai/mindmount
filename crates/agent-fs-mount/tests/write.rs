@@ -39,7 +39,7 @@ async fn a_python_style_write_creates_the_file_with_one_upload() {
     let h = Harness::new().await;
     let before = h.counts();
     h.write_file("/new.txt", b"hello").await.unwrap();
-    assert_eq!(h.counts().since(&before).put, 1);
+    assert_eq!(h.counts().since(&before)[RequestKind::Put], 1);
     assert_eq!(h.server_bytes("/new.txt").await, b"hello");
 }
 
@@ -57,7 +57,7 @@ async fn shell_redirection_into_a_new_file_uploads_twice() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
-    assert_eq!(h.counts().since(&before).put, 2);
+    assert_eq!(h.counts().since(&before)[RequestKind::Put], 2);
     assert_eq!(h.server_bytes("/out.txt").await, b"data");
 }
 
@@ -370,7 +370,7 @@ async fn a_lost_save_response_retried_without_changes_is_one_replay() {
     let before = h.counts();
     h.core.fsync(opened.fh).await.unwrap();
     assert_eq!(
-        h.counts().since(&before).put,
+        h.counts().since(&before)[RequestKind::Put],
         1,
         "the server replays the saved result"
     );
@@ -407,7 +407,7 @@ async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() 
     let before = h.counts();
     h.core.fsync(opened.fh).await.unwrap();
     assert_eq!(
-        h.counts().since(&before).put,
+        h.counts().since(&before)[RequestKind::Put],
         2,
         "the replayed result, then the newer content"
     );
@@ -486,7 +486,11 @@ async fn truncating_settles_a_lost_append_first() {
     let before = h.counts();
     // The open holds the InodeLock, so it settles the lost append before truncating.
     let truncated = h.core.open(ino, truncate_mode()).await.unwrap();
-    assert_eq!(h.counts().since(&before).append, 1, "the replayed append");
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Append],
+        1,
+        "the replayed append"
+    );
     h.core
         .write(truncated.fh, 0, Bytes::from_static(b"new"))
         .await
@@ -544,7 +548,12 @@ async fn an_append_handle_sends_one_append_with_only_the_new_bytes() {
     h.core.release(opened.fh).await;
     let used = h.counts().since(&before);
     assert_eq!(
-        (used.append, used.put, used.get, used.range),
+        (
+            used[RequestKind::Append],
+            used[RequestKind::Put],
+            used[RequestKind::Get],
+            used[RequestKind::Range]
+        ),
         (1, 0, 0, 0),
         "nothing loaded, one append"
     );
@@ -566,7 +575,7 @@ async fn a_lost_append_response_is_replayed_not_applied_twice() {
     proxy.set(Mode::Pass);
     let before = h.counts();
     h.core.fsync(opened.fh).await.unwrap();
-    assert_eq!(h.counts().since(&before).append, 1);
+    assert_eq!(h.counts().since(&before)[RequestKind::Append], 1);
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
     assert!(!h.core.error_log_text().contains("ESTALE"));
@@ -590,7 +599,7 @@ async fn an_append_handle_that_seeks_saves_the_whole_file() {
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
     let used = h.counts().since(&before);
-    assert_eq!((used.put, used.append), (1, 0));
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Append]), (1, 0));
     assert_eq!(h.server_bytes("/f.txt").await, b"Jello\nworld\n");
 }
 
@@ -635,7 +644,7 @@ async fn an_append_larger_than_an_in_memory_body_is_saved_as_a_whole_file() {
     h.core.release(opened.fh).await;
     let used = h.counts().since(&before);
     assert_eq!(
-        (used.append, used.put),
+        (used[RequestKind::Append], used[RequestKind::Put]),
         (0, 1),
         "one streamed whole-file upload"
     );
@@ -868,7 +877,7 @@ async fn a_partial_write_to_a_large_file_loads_it_in_one_mib_ranges() {
     let opened = h.core.open(ino, write_mode()).await.unwrap();
     let used = h.counts().since(&before);
     assert_eq!(
-        (used.range, used.get),
+        (used[RequestKind::Range], used[RequestKind::Get]),
         (13, 0),
         "13 version-pinned 1 MiB ranges, no whole GET"
     );

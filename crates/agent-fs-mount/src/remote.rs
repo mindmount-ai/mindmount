@@ -1,7 +1,9 @@
+use std::fmt;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use agent_fs_client::{
     Client, ClientError, Fetched, ReadBatchPage, WriteCondition, WriteOptions, reqwest,
@@ -72,81 +74,141 @@ impl<T> IntoIterator for Fresh<Vec<T>> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestKind {
-    Stat,
-    List,
-    Get,
-    Range,
-    Put,
-    Append,
-    Delete,
-    Move,
-    ReadBatch,
+/// Declares every kind of server request once: the enum, its order, and its status-file label.
+macro_rules! request_kinds {
+    ($($kind:ident => $label:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum RequestKind {
+            $($kind),*
+        }
+
+        impl RequestKind {
+            /// Every kind, in the status file's order.
+            pub const ALL: [RequestKind; [$($label),*].len()] = [$(RequestKind::$kind),*];
+
+            /// The kind's name in the status file.
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(RequestKind::$kind => $label),*
+                }
+            }
+        }
+    };
 }
 
+request_kinds! {
+    Stat => "stat",
+    List => "list",
+    Get => "get",
+    Range => "range",
+    Put => "put",
+    Append => "append",
+    Delete => "delete",
+    Move => "move",
+    ReadBatch => "read_batch",
+}
+
+const REQUEST_KIND_COUNT: usize = RequestKind::ALL.len();
+
+/// Requests made so far, by kind (`RequestKind` discriminants index the counters).
 #[derive(Debug, Default)]
-struct Counters {
-    stat: AtomicU64,
-    list: AtomicU64,
-    get: AtomicU64,
-    range: AtomicU64,
-    put: AtomicU64,
-    append: AtomicU64,
-    delete: AtomicU64,
-    moves: AtomicU64,
-    read_batch: AtomicU64,
+struct Counters([AtomicU64; REQUEST_KIND_COUNT]);
+
+impl Counters {
+    fn record(&self, kind: RequestKind) {
+        self.0[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> RequestCounts {
+        RequestCounts(self.0.each_ref().map(|count| count.load(Ordering::Relaxed)))
+    }
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct RequestCounts {
-    pub stat: u64,
-    pub list: u64,
-    pub get: u64,
-    pub range: u64,
-    pub put: u64,
-    pub append: u64,
-    pub delete: u64,
-    pub moves: u64,
-    pub read_batch: u64,
-}
+/// Request counts by kind, read with `counts[RequestKind::Stat]`.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCounts([u64; REQUEST_KIND_COUNT]);
 
 impl RequestCounts {
     pub fn total(&self) -> u64 {
-        self.stat
-            + self.list
-            + self.get
-            + self.range
-            + self.put
-            + self.append
-            + self.delete
-            + self.moves
-            + self.read_batch
+        self.0.iter().sum()
     }
 
     /// Requests made since `earlier`.
     pub fn since(&self, earlier: &RequestCounts) -> RequestCounts {
-        RequestCounts {
-            stat: self.stat - earlier.stat,
-            list: self.list - earlier.list,
-            get: self.get - earlier.get,
-            range: self.range - earlier.range,
-            put: self.put - earlier.put,
-            append: self.append - earlier.append,
-            delete: self.delete - earlier.delete,
-            moves: self.moves - earlier.moves,
-            read_batch: self.read_batch - earlier.read_batch,
+        RequestCounts(std::array::from_fn(|kind| self.0[kind] - earlier.0[kind]))
+    }
+}
+
+impl std::ops::Index<RequestKind> for RequestCounts {
+    type Output = u64;
+
+    fn index(&self, kind: RequestKind) -> &u64 {
+        &self.0[kind as usize]
+    }
+}
+
+/// `stat=1 list=0 … read_batch=0 total=1`: the status file's `requests:` line.
+impl fmt::Display for RequestCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for kind in RequestKind::ALL {
+            write!(f, "{}={} ", kind.label(), self[kind])?;
+        }
+        write!(f, "total={}", self.total())
+    }
+}
+
+impl fmt::Debug for RequestCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(RequestKind::ALL.map(|kind| (kind.label(), self[kind])))
+            .finish()
+    }
+}
+
+/// When the server last answered, and when and how a request last failed. Timestamps are
+/// formatted only when shown.
+#[derive(Debug, Clone, Default)]
+pub struct Health {
+    pub last_success: Option<Moment>,
+    pub last_failure: Option<Failure>,
+}
+
+/// A point in time: monotonic to order events, wall-clock to show them.
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    pub at: Instant,
+    pub wall: DateTime<Utc>,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            wall: Utc::now(),
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Health {
-    pub reachable: bool,
-    pub last_success: Option<DateTime<Utc>>,
-    pub last_error: Option<String>,
-    /// When the last failure happened (monotonic, for "failed just now" checks).
-    pub failed_at: Option<std::time::Instant>,
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub when: Moment,
+    pub error: String,
+}
+
+impl Health {
+    /// The last request reached the server. False before any request.
+    pub fn reachable(&self) -> bool {
+        match (&self.last_success, &self.last_failure) {
+            (Some(success), Some(failure)) => success.at >= failure.when.at,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// The last request failed to reach the server (not merely "never contacted").
+    pub fn is_known_down(&self) -> bool {
+        self.last_failure.is_some() && !self.reachable()
+    }
 }
 
 /// Holds requests of one kind until released — lets tests pause a request mid-operation to
@@ -230,7 +292,7 @@ impl Remote {
             .acquire()
             .await
             .expect("the semaphore is never closed");
-        self.counter(kind).fetch_add(1, Ordering::Relaxed);
+        self.counters.record(kind);
         let hold = self
             .hold
             .lock()
@@ -248,21 +310,6 @@ impl Remote {
         result
     }
 
-    fn counter(&self, kind: RequestKind) -> &AtomicU64 {
-        let c = &self.counters;
-        match kind {
-            RequestKind::Stat => &c.stat,
-            RequestKind::List => &c.list,
-            RequestKind::Get => &c.get,
-            RequestKind::Range => &c.range,
-            RequestKind::Put => &c.put,
-            RequestKind::Append => &c.append,
-            RequestKind::Delete => &c.delete,
-            RequestKind::Move => &c.moves,
-            RequestKind::ReadBatch => &c.read_batch,
-        }
-    }
-
     /// Any HTTP answer below 500 proves the server is reachable.
     fn record<T>(&self, result: &RemoteResult<T>) {
         let mut health = self.health.lock().unwrap();
@@ -270,32 +317,18 @@ impl Remote {
             Ok(_)
             | Err(ClientError::Api {
                 status: 0..=499, ..
-            }) => {
-                health.reachable = true;
-                health.last_success = Some(Utc::now());
-            }
+            }) => health.last_success = Some(Moment::now()),
             Err(error) => {
-                health.reachable = false;
-                health.last_error = Some(format!("{} {error}", Utc::now().to_rfc3339()));
-                health.failed_at = Some(std::time::Instant::now());
+                health.last_failure = Some(Failure {
+                    when: Moment::now(),
+                    error: error.to_string(),
+                });
             }
         }
     }
 
     pub fn counts(&self) -> RequestCounts {
-        let c = &self.counters;
-        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        RequestCounts {
-            stat: load(&c.stat),
-            list: load(&c.list),
-            get: load(&c.get),
-            range: load(&c.range),
-            put: load(&c.put),
-            append: load(&c.append),
-            delete: load(&c.delete),
-            moves: load(&c.moves),
-            read_batch: load(&c.read_batch),
-        }
+        self.counters.snapshot()
     }
 
     pub fn health(&self) -> Health {
@@ -439,5 +472,67 @@ impl Remote {
         )
         .await
         .map(Fresh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn moment_after(earlier: Moment) -> Moment {
+        Moment {
+            at: earlier.at + Duration::from_millis(1),
+            ..earlier
+        }
+    }
+
+    fn failure_at(when: Moment) -> Failure {
+        Failure {
+            when,
+            error: "connection refused".into(),
+        }
+    }
+
+    #[test]
+    fn the_status_line_lists_every_kind_in_order_then_the_total() {
+        let counters = Counters::default();
+        counters.record(RequestKind::Move);
+        counters.record(RequestKind::Move);
+        counters.record(RequestKind::ReadBatch);
+        assert_eq!(
+            counters.snapshot().to_string(),
+            "stat=0 list=0 get=0 range=0 put=0 append=0 delete=0 move=2 read_batch=1 total=3"
+        );
+    }
+
+    #[test]
+    fn counts_since_subtract_kind_by_kind() {
+        let counters = Counters::default();
+        counters.record(RequestKind::Stat);
+        let before = counters.snapshot();
+        counters.record(RequestKind::Stat);
+        counters.record(RequestKind::Put);
+        let since = counters.snapshot().since(&before);
+        assert_eq!((since[RequestKind::Stat], since[RequestKind::Put]), (1, 1));
+        assert_eq!(since.total(), 2);
+    }
+
+    #[test]
+    fn the_latest_outcome_decides_reachability() {
+        let mut health = Health::default();
+        assert!(
+            !health.reachable() && !health.is_known_down(),
+            "never contacted"
+        );
+        let first = Moment::now();
+        health.last_failure = Some(failure_at(first));
+        assert!(health.is_known_down());
+        let second = moment_after(first);
+        health.last_success = Some(second);
+        assert!(health.reachable() && !health.is_known_down());
+        health.last_failure = Some(failure_at(moment_after(second)));
+        assert!(health.is_known_down());
     }
 }

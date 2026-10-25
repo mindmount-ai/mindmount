@@ -20,9 +20,16 @@ async fn counts_requests_and_records_health() {
     remote.list_page(&p("/"), None).await.unwrap();
 
     let counts = remote.counts();
-    assert_eq!((counts.stat, counts.list, counts.total()), (2, 1, 3));
+    assert_eq!(
+        (
+            counts[RequestKind::Stat],
+            counts[RequestKind::List],
+            counts.total()
+        ),
+        (2, 1, 3)
+    );
     assert!(
-        remote.health().reachable,
+        remote.health().reachable(),
         "a 404 still proves the server is reachable"
     );
 }
@@ -44,7 +51,7 @@ async fn an_unreachable_server_is_reported_and_fails_fast() {
     let started = Instant::now();
     assert!(remote.stat(&p("/a")).await.is_err());
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(!remote.health().reachable);
+    assert!(!remote.health().reachable());
 }
 
 #[tokio::test]
@@ -70,7 +77,7 @@ async fn releases_its_permit_after_every_request() {
     for task in tasks {
         task.await.unwrap();
     }
-    assert_eq!(remote.counts().stat, 10);
+    assert_eq!(remote.counts()[RequestKind::Stat], 10);
 }
 
 #[tokio::test]
@@ -90,7 +97,7 @@ async fn the_mount_never_has_more_than_max_in_flight_requests_outstanding() {
     hold.entered().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
-        h.counts().since(&before).stat,
+        h.counts().since(&before)[RequestKind::Stat],
         MAX_IN_FLIGHT as u64,
         "the other lookups wait for a permit"
     );
@@ -98,5 +105,5 @@ async fn the_mount_never_has_more_than_max_in_flight_requests_outstanding() {
     for lookup in lookups {
         lookup.await.unwrap().unwrap();
     }
-    assert_eq!(h.counts().since(&before).stat, LOOKUPS as u64);
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], LOOKUPS as u64);
 }

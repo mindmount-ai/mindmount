@@ -40,7 +40,7 @@ async fn lists_every_entry_in_name_order_across_pages() {
     assert_eq!(listed.len(), 2502, "2,500 files plus . and ..");
     assert_eq!(&listed[..3], [".", "..", "f00000.txt"]);
     assert_eq!(
-        h.counts().since(&before).list,
+        h.counts().since(&before)[RequestKind::List],
         3,
         "one list call per 1,000 entries"
     );

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use agent_fs_mount::attr::ROOT_INO;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::names::STATUS_DIR_NAME;
+use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Kind, Lookup, OpenMode};
 use common::Harness;
 use common::proxy::Mode;
@@ -166,13 +167,11 @@ async fn shutdown_saves_every_dirty_buffer_at_once() {
     let h = Harness::new().await;
     dirty_file(&h, "one.txt", b"1").await;
     dirty_file(&h, "two.txt", b"2").await;
-    let hold = h
-        .core
-        .hold_requests(agent_fs_mount::remote::RequestKind::Put);
+    let hold = h.core.hold_requests(RequestKind::Put);
     let core = h.core.clone();
     let shutdown = tokio::spawn(async move { core.shutdown(Duration::from_secs(10)).await });
     let both_sent = async {
-        while h.counts().put < 2 {
+        while h.counts()[RequestKind::Put] < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };

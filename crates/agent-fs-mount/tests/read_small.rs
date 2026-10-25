@@ -5,6 +5,7 @@ use std::time::Duration;
 use agent_fs_mount::OpenMode;
 use agent_fs_mount::attr::STATUS_FILE_INO;
 use agent_fs_mount::errno::Errno;
+use agent_fs_mount::remote::RequestKind;
 use common::{Harness, p};
 
 #[tokio::test]
@@ -57,7 +58,11 @@ async fn a_stale_record_at_open_costs_one_stat_and_reuses_the_cached_copy() {
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let spent = h.counts().since(&before);
     assert_eq!(
-        (spent.stat, spent.get, spent.total()),
+        (
+            spent[RequestKind::Stat],
+            spent[RequestKind::Get],
+            spent.total()
+        ),
         (1, 0, 1),
         "one stat, no content GET"
     );
@@ -87,11 +92,19 @@ async fn a_cached_file_grown_past_the_whole_file_limit_downloads_no_body_at_open
     let before = h.counts();
     let opened = h.core.open(ino, OpenMode::read_only()).await;
     let spent = h.counts().since(&before);
-    assert_eq!((spent.stat, spent.get), (1, 0), "a stat, no content GET");
+    assert_eq!(
+        (spent[RequestKind::Stat], spent[RequestKind::Get]),
+        (1, 0),
+        "a stat, no content GET"
+    );
     let opened = opened.expect("a ranged handle");
     let head = h.core.read(opened.fh, 0, 4).await.unwrap();
     assert_eq!(&head[..], b"xxxx");
-    assert_eq!(h.counts().since(&before).range, 1, "read by range");
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Range],
+        1,
+        "read by range"
+    );
     h.core.release(opened.fh).await;
 }
 
@@ -106,7 +119,7 @@ async fn a_404_at_open_invalidates_the_record() {
     let before = h.counts();
     assert_eq!(h.core.getattr(ino).await, Err(Errno::ENOENT));
     assert_eq!(
-        h.counts().since(&before).stat,
+        h.counts().since(&before)[RequestKind::Stat],
         1,
         "the record was dropped, so getattr asks the server"
     );

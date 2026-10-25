@@ -5,6 +5,7 @@ use std::time::Duration;
 use agent_fs_mount::Lookup;
 use agent_fs_mount::attr::{ERRORS_FILE_INO, Kind, ROOT_INO, STATUS_DIR_INO};
 use agent_fs_mount::errno::Errno;
+use agent_fs_mount::remote::RequestKind;
 use agent_fs_proto::api::PrincipalType;
 use common::{Harness, p, unreachable_core};
 
@@ -53,7 +54,7 @@ async fn metadata_records_are_fresh_for_one_second() {
     );
     tokio::time::sleep(Duration::from_millis(1100)).await;
     h.core.getattr(ino).await.unwrap();
-    assert_eq!(h.counts().since(&before).stat, 1);
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
 }
 
 #[tokio::test]
@@ -67,7 +68,7 @@ async fn a_record_read_often_still_expires() {
         h.core.getattr(ino).await.unwrap();
     }
     assert!(
-        h.counts().since(&before).stat >= 1,
+        h.counts().since(&before)[RequestKind::Stat] >= 1,
         "reading a record must not refresh its age"
     );
 }

@@ -47,7 +47,15 @@ async fn appending_to_a_large_file_sends_only_the_new_bytes_in_one_request() {
     let before = h.counts();
     append_line(&h, "/big.csv", b"new,row\n").await.unwrap();
     let used = h.counts().since(&before);
-    assert_eq!((used.append, used.get, used.range, used.put), (1, 0, 0, 0));
+    assert_eq!(
+        (
+            used[RequestKind::Append],
+            used[RequestKind::Get],
+            used[RequestKind::Range],
+            used[RequestKind::Put]
+        ),
+        (1, 0, 0, 0)
+    );
     let mut expected = data;
     expected.extend_from_slice(b"new,row\n");
     assert_eq!(h.server_bytes("/big.csv").await, expected);
@@ -70,7 +78,7 @@ async fn two_appends_in_one_open_are_one_request() {
     let before = h.counts();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
-    assert_eq!(h.counts().since(&before).append, 1);
+    assert_eq!(h.counts().since(&before)[RequestKind::Append], 1);
     assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\nc\n");
 }
 
@@ -146,7 +154,7 @@ async fn reading_through_an_append_handle_switches_to_the_whole_file() {
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
     assert_eq!(
-        h.counts().since(&before).put,
+        h.counts().since(&before)[RequestKind::Put],
         1,
         "a whole-file save after switching"
     );
@@ -175,7 +183,7 @@ async fn a_lost_append_response_is_replayed_once_and_later_bytes_follow() {
     let before = h.counts();
     h.core.fsync(opened.fh).await.unwrap();
     assert_eq!(
-        h.counts().since(&before).append,
+        h.counts().since(&before)[RequestKind::Append],
         2,
         "the replay, then the new bytes"
     );
