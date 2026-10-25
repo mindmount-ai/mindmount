@@ -4,14 +4,16 @@ BENCH_ASSERT=1 (default) fails on a missed request-count or request-kind target;
 BENCH_ASSERT_TIME=1 also fails on a missed time target (machine-dependent, off by default).
 """
 import os
-import re
 import subprocess
 import sys
 import time
 import uuid
+from dataclasses import dataclass
 
 sys.path.insert(0, "/tests")
-from conftest import MOUNT_B, delta, put, write_batch  # noqa: E402
+from conftest import (  # noqa: E402
+    MOUNT_B, PAST_FRESHNESS_SECONDS, delta, editor_save, put, request_counts, write_batch,
+)
 
 ASSERT = os.environ.get("BENCH_ASSERT", "1") == "1"
 ASSERT_TIME = os.environ.get("BENCH_ASSERT_TIME", "0") == "1"
@@ -21,34 +23,46 @@ ROOT = f"/bench-{uuid.uuid4().hex[:8]}"
 CACHED_REPEAT_READ = {"get": 0, "range": 0, "stat": 1, "total": 1}
 # A repeat walk reads metadata-only subtree pages; unchanged files open from the cache.
 NO_CONTENT_RETRANSFER = {"get": 0, "range": 0}
-results = []
+
+
+@dataclass
+class BenchResult:
+    name: str
+    seconds: float
+    used: dict
+    target_seconds: float | None
+    max_requests: int | None
+    limits: dict | None
+    in_time: bool
+    within_requests: bool
+
+
+results: list[BenchResult] = []
 # The status file is opened relative to its own folder: a path walk from the mount root
 # would revalidate the root (one `stat` each second) and count the probe as the operation's.
 STATUS_FOLDER = os.open(f"{MOUNT_B}/.agent-fs", os.O_RDONLY | os.O_DIRECTORY)
 
 
-def request_counts():
+def current_request_counts():
     status = os.open("status", os.O_RDONLY, dir_fd=STATUS_FOLDER)
     try:
-        text = os.read(status, 1 << 16).decode()
+        return request_counts(os.read(status, 1 << 16).decode())
     finally:
         os.close(status)
-    line = next(line for line in text.splitlines() if line.startswith("requests:"))
-    return {kind: int(count) for kind, count in re.findall(r"(\w+)=(\d+)", line)}
 
 
 def measure(name, target_seconds, max_requests, action, limits=None):
     """Times `action` and counts the mount's requests. `limits` caps single counters."""
-    before = request_counts()
+    before = current_request_counts()
     started = time.perf_counter()
     action()
     seconds = time.perf_counter() - started
-    used = delta(before, request_counts())
+    used = delta(before, current_request_counts())
     in_time = target_seconds is None or seconds <= target_seconds
     within_requests = (max_requests is None or used["total"] <= max_requests) and all(
         used[kind] <= most for kind, most in (limits or {}).items()
     )
-    results.append((name, seconds, used, target_seconds, max_requests, limits, in_time, within_requests))
+    results.append(BenchResult(name, seconds, used, target_seconds, max_requests, limits, in_time, within_requests))
 
 
 def run(command):
@@ -90,42 +104,37 @@ def verdict(in_time, within_requests):
 def report():
     print(f"{'operation':40} {'seconds':>8} {'requests':>9}  {'target':40} result  by kind")
     failed = False
-    for name, seconds, used, target, max_requests, limits, in_time, within_requests in results:
-        goal = describe_goal(target, max_requests, limits)
-        result = verdict(in_time, within_requests)
-        print(f"{name:40} {seconds:8.3f} {used['total']:9}  {goal:40} {result:6}  {describe_requests(used)}")
+    for row in results:
+        goal = describe_goal(row.target_seconds, row.max_requests, row.limits)
+        result = verdict(row.in_time, row.within_requests)
+        print(
+            f"{row.name:40} {row.seconds:8.3f} {row.used['total']:9}  {goal:40} {result:6}  "
+            f"{describe_requests(row.used)}"
+        )
         failed |= result == "MISSED"
     return failed
 
 
 def main():
     seed()
-    m = f"{MOUNT_B}{ROOT}"
-    measure("ls -l, 20,000 entries", 1.0, 25, lambda: run(f"ls -l {m}/big > /dev/null"))
-    measure("find, 5,120 files in 585 folders", 0.5, None, lambda: run(f"find {m}/tree -type f > /dev/null"))
-    time.sleep(1.1)
-    measure("first grep -r", 2.0, None, lambda: run(f"grep -r NEEDLE {m}/tree > /dev/null"))
-    time.sleep(1.1)
+    mounted = f"{MOUNT_B}{ROOT}"
+    measure("ls -l, 20,000 entries", 1.0, 25, lambda: run(f"ls -l {mounted}/big > /dev/null"))
+    measure("find, 5,120 files in 585 folders", 0.5, None, lambda: run(f"find {mounted}/tree -type f > /dev/null"))
+    time.sleep(PAST_FRESHNESS_SECONDS)
+    measure("first grep -r", 2.0, None, lambda: run(f"grep -r NEEDLE {mounted}/tree > /dev/null"))
+    time.sleep(PAST_FRESHNESS_SECONDS)
     measure(
         "repeat grep -r (no content re-transfer)", 1.5, None,
-        lambda: run(f"grep -r NEEDLE {m}/tree > /dev/null"), NO_CONTENT_RETRANSFER,
+        lambda: run(f"grep -r NEEDLE {mounted}/tree > /dev/null"), NO_CONTENT_RETRANSFER,
     )
-    open(f"{m}/doc.md").read()
-
-    def editor_save():
-        with open(f"{m}/doc.md.tmp", "w") as f:
-            f.write("v2")
-            f.flush()
-            os.fsync(f.fileno())
-        os.rename(f"{m}/doc.md.tmp", f"{m}/doc.md")
-
-    measure("editor-style save", None, 5, editor_save)
-    measure("50 MB read, cold", 50 * 1024 * 1024 / (150 * 1024 * 1024), None, lambda: run(f"cat {m}/mixed/50mb.bin > /dev/null"))
-    measure("50 MB read, repeat", None, None, lambda: run(f"cat {m}/mixed/50mb.bin > /dev/null"), CACHED_REPEAT_READ)
-    os.stat(f"{m}/doc.md")
-    measure("stat of a cached entry", None, 0, lambda: os.stat(f"{m}/doc.md"))
-    os.stat(f"{m}/mixed/15mb.csv")
-    measure(">> append to a 15 MB file", None, 1, lambda: run(f"printf 'new,row\\n' >> {m}/mixed/15mb.csv"))
+    open(f"{mounted}/doc.md").read()
+    measure("editor-style save", None, 5, lambda: editor_save(f"{mounted}/doc.md"))
+    measure("50 MB read, cold", 50 * 1024 * 1024 / (150 * 1024 * 1024), None, lambda: run(f"cat {mounted}/mixed/50mb.bin > /dev/null"))
+    measure("50 MB read, repeat", None, None, lambda: run(f"cat {mounted}/mixed/50mb.bin > /dev/null"), CACHED_REPEAT_READ)
+    os.stat(f"{mounted}/doc.md")
+    measure("stat of a cached entry", None, 0, lambda: os.stat(f"{mounted}/doc.md"))
+    os.stat(f"{mounted}/mixed/15mb.csv")
+    measure(">> append to a 15 MB file", None, 1, lambda: run(f"printf 'new,row\\n' >> {mounted}/mixed/15mb.csv"))
 
     if report() and ASSERT:
         sys.exit(1)

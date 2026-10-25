@@ -45,11 +45,25 @@ def write_batch(items):
         api("POST", "/v1/write-batch", {"items": items[start:start + 1000]})
 
 
+def request_counts(status_text):
+    """The request counters from the text of a mount's status file."""
+    line = next(line for line in status_text.splitlines() if line.startswith("requests:"))
+    return {kind: int(count) for kind, count in re.findall(r"(\w+)=(\d+)", line)}
+
+
 def requests_of(mount):
     """The mount's request counters from its status file."""
     with open(f"{mount}/.agent-fs/status") as status:
-        line = next(l for l in status if l.startswith("requests:"))
-    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
+        return request_counts(status.read())
+
+
+def editor_save(path, content="v2"):
+    """Editor-style save: write a temp file next to the target, then rename it over."""
+    with open(f"{path}.tmp", "w") as temp:
+        temp.write(content)
+        temp.flush()
+        os.fsync(temp.fileno())
+    os.rename(f"{path}.tmp", path)
 
 
 def delta(before, after):

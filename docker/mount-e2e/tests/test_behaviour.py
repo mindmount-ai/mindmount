@@ -9,8 +9,8 @@ import time
 
 import pytest
 
-from conftest import (MOUNT_A, MOUNT_RO, PAST_FRESHNESS_SECONDS, api, delta, errors_of, get,
-                      put, requests_of, wait_until, write_batch)
+from conftest import (MOUNT_A, MOUNT_RO, PAST_FRESHNESS_SECONDS, api, delta, editor_save,
+                      errors_of, get, put, requests_of, wait_until, write_batch)
 
 MIB = 1024 * 1024
 
@@ -71,11 +71,7 @@ def test_editor_style_save_costs_at_most_five_requests(folder):
     target = f"{MOUNT_A}{folder}/doc.md"
     assert open(target).read() == "v1"
     before = requests_of(MOUNT_A)
-    with open(f"{target}.tmp", "w") as temp:
-        temp.write("v2")
-        temp.flush()
-        os.fsync(temp.fileno())
-    os.rename(f"{target}.tmp", target)
+    editor_save(target)
     used = delta(before, requests_of(MOUNT_A))
     assert used["total"] <= 5, used
     assert get(f"{folder}/doc.md") == b"v2"
