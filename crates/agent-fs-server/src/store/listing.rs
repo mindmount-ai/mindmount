@@ -6,9 +6,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::link_target_visible;
-use super::acl::stored_path;
-use super::files::has_descendants;
-use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow, has_descendants, stored_path};
 use crate::auth::Caller;
 use crate::error::AppResult;
 

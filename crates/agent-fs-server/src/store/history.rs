@@ -4,7 +4,6 @@ use agent_fs_proto::api::{
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -12,12 +11,13 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, Need, check_requested_path, paths_allow};
-use super::acl::stored_path;
 use super::audit::{ChangeOp, RequestContext};
-use super::files::{WriteRequest, commit_write, delete_orphaned_upload, guess_media_type};
+use super::budget::{limit_statement_time, search_deadline, within_budget};
+use super::media::guess_media_type;
+use super::node::stored_path;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
-use super::search::{limit_statement_time, within_budget};
+use super::write::{WriteRequest, commit_write, delete_orphaned_upload};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::BlobKey;
@@ -98,7 +98,7 @@ pub async fn list_changes(
     caller.require_read()?;
     check_requested_path(caller, &filter.path)?;
     let limits = &state.config.limits;
-    let deadline = Instant::now() + Duration::from_millis(limits.search_time_budget_ms);
+    let deadline = search_deadline(limits);
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,

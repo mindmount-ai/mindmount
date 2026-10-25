@@ -14,7 +14,7 @@ use crate::auth::Caller;
 use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
 use crate::store::audit::RequestContext;
-use crate::store::files::guess_media_type;
+use crate::store::media::guess_media_type;
 use crate::store::preconditions::Precondition;
 
 const CONTENT_DIGEST_HEADER: &str = "content-digest";

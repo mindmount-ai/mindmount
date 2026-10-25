@@ -7,12 +7,12 @@ use uuid::Uuid;
 
 use super::access::{Access, Need};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
-use super::files::{
-    WriteRequest, delete_orphaned_upload, fetch_node, locked_version, read_text, write_locked,
-};
+use super::files::read_text;
 use super::locking::{LockPath, Locked, with_locked_retry};
+use super::node::{fetch_node, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
+use super::write::{WriteRequest, delete_orphaned_upload, write_locked};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};

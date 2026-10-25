@@ -1,11 +1,10 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use agent_fs_proto::api::{
     GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest, TruncatedReason,
 };
-use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES};
 use agent_fs_proto::types::NodeKind;
 use globset::{GlobBuilder, GlobMatcher};
@@ -16,8 +15,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, check_requested_path, link_target_visible, paths_allow};
-use super::acl::stored_path;
 use super::batch::line_bytes;
+use super::budget::{limit_statement_time, ran_out_of_time, search_deadline, within_budget};
+use super::node::stored_path;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -27,7 +27,6 @@ use crate::error::{AppError, AppResult};
 /// Characters that make a glob segment non-literal (`\` escapes the next character).
 const GLOB_CHARS: &[char] = &['*', '?', '[', '{', '\\'];
 const SCAN_PAGE: i64 = 1_000;
-const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
 /// Every scope of a search is a folder: links to files are never searched.
 const SCOPE_KIND: NodeKind = NodeKind::Dir;
 
@@ -104,43 +103,6 @@ pub const RANGE_PAGE_SQL: &str = "SELECT path FROM nodes
 /// A row of `SCOPES_SQL`: physical path, virtual path, bounds, and the link target's
 /// carrier (`None` for the root).
 type ScopeRow = (String, String, String, String, Option<Uuid>);
-
-/// Caps every following statement in this transaction at the time left in the search
-/// budget, so a slow scan can't outlive it. `false` when the budget is already spent.
-pub async fn limit_statement_time(conn: &mut PgConnection, deadline: Instant) -> AppResult<bool> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Ok(false);
-    }
-    let millis = left.as_millis().max(1).to_string();
-    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
-        .bind(millis)
-        .execute(&mut *conn)
-        .await?;
-    Ok(true)
-}
-
-/// Tells a statement timeout (the budget ran out mid-query: `None`) apart from real errors.
-/// After a timeout the transaction is aborted; the caller stops and rolls back.
-pub fn within_budget<T>(result: Result<T, sqlx::Error>) -> AppResult<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if is_statement_timeout(&error) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn is_statement_timeout(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|db| db.code())
-        .is_some_and(|code| code == STATEMENT_TIMEOUT_SQLSTATE)
-}
-
-/// A statement timeout already turned into an `AppError` (a 503) by a shared helper.
-pub fn ran_out_of_time(error: &AppError, deadline: Instant) -> bool {
-    error.code == ErrorCode::Unavailable && Instant::now() >= deadline
-}
 
 /// Opens the folder a search starts from, in the concealment order: the token's `paths` on
 /// the requested path, the route (links on the way, `paths` on the physical path), then the
@@ -427,7 +389,7 @@ pub async fn glob(
     } else {
         RANGE_PAGE_SQL
     };
-    let deadline = Instant::now() + Duration::from_millis(limits.search_time_budget_ms);
+    let deadline = search_deadline(limits);
 
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let root =
@@ -884,7 +846,7 @@ pub async fn grep(
             .max(1),
         max_scan_bytes: limits.grep_max_scan_bytes,
     };
-    let deadline = Instant::now() + Duration::from_millis(limits.search_time_budget_ms);
+    let deadline = search_deadline(limits);
 
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let root =

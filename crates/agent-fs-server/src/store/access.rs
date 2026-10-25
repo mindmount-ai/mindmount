@@ -150,6 +150,13 @@ pub(crate) struct Access<'a> {
     perms: PermCache,
 }
 
+fn file_node(resolved: &Resolved) -> Option<&NodeRow> {
+    resolved
+        .node
+        .as_ref()
+        .filter(|node| node.kind == NodeKind::File)
+}
+
 impl<'a> Access<'a> {
     pub fn new(tenant: Uuid, caller: &'a Caller) -> Self {
         Self {
@@ -306,6 +313,26 @@ impl<'a> Access<'a> {
             return Ok(Some(obstruction.concealed()));
         }
         Ok(None)
+    }
+
+    /// Reads and deletes need a file at the path. Anything else is a folder to callers who
+    /// can see one there (`folder_visibility`), and does not exist for everyone else. Errors
+    /// name the requested path, never the physical one. Returns the file with the caller's
+    /// permission on it.
+    pub async fn check_existing_file(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+        need: Need,
+    ) -> AppResult<(NodeRow, Perm)> {
+        let Some(file) = file_node(resolved) else {
+            return Err(match self.folder_visibility(conn, resolved).await? {
+                Some(_) => AppError::is_a_directory(&resolved.requested),
+                None => AppError::not_found(&resolved.requested),
+            });
+        };
+        let perm = self.check(conn, resolved, need).await?;
+        Ok((file.clone(), perm))
     }
 }
 

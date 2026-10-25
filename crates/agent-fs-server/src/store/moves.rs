@@ -6,12 +6,13 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
-use super::acl::{parent_carrier, stored_path};
+use super::acl::parent_carrier;
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
-use super::files::{delete_file_locked, locked_version};
+use super::files::delete_file_locked;
 use super::idempotency::{KeyedOperation, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
+use super::node::{locked_version, stored_path};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, subtree};
@@ -25,18 +26,6 @@ use crate::error::{AppError, AppResult};
 pub const LINKS_IN_SUBTREE_SQL: &str = "SELECT l.path, t.path, t.acl_node_id FROM nodes l
  JOIN nodes t ON t.tenant_id = l.tenant_id AND t.id = l.target_id
  WHERE l.tenant_id = $1 AND l.kind = 'link' AND (l.path = $2 OR (l.path > $3 AND l.path < $4))";
-
-/// `(link path, target path, target carrier)` for the links whose target sits in a subtree.
-/// Driven by the `(tenant_id, path)` range on the target side, then `nodes_target`. Binds
-/// like `LINKS_IN_SUBTREE_SQL`.
-///
-/// A move no longer runs it: the destination was free, so a link outside the moved subtree
-/// cannot lie inside a target that is inside it, and links inside it are covered by
-/// `LINKS_IN_SUBTREE_SQL`. It is kept for the plan of the index tests (EXPLAIN), which
-/// checks that it uses the indexes.
-pub const LINKS_INTO_SUBTREE_SQL: &str = "SELECT l.path, t.path, t.acl_node_id FROM nodes t
- JOIN nodes l ON l.tenant_id = t.tenant_id AND l.target_id = t.id
- WHERE t.tenant_id = $1 AND (t.path = $2 OR (t.path > $3 AND t.path < $4))";
 
 /// Both paths of a move, resolved and locked in one transaction.
 struct LockedMove {

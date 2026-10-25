@@ -27,3 +27,17 @@ pub async fn claim_blob(
     .await?;
     Ok(BlobKey::from_stored(key))
 }
+
+pub async fn blob_object_key(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    sha256: &[u8],
+) -> AppResult<BlobKey> {
+    let key: String =
+        sqlx::query_scalar("SELECT object_key FROM blobs WHERE tenant_id = $1 AND sha256 = $2")
+            .bind(tenant)
+            .bind(sha256)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(BlobKey::from_stored(key))
+}

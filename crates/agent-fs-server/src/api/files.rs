@@ -26,15 +26,15 @@ use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
 use crate::store::access::{Access, Need, check_requested_path};
 use crate::store::audit::RequestContext;
-use crate::store::files::{
-    WriteRequest, blob_object_key, commit_write, delete_file, delete_orphaned_upload,
-    read_inline_content, validate_external_key,
-};
+use crate::store::blob_rows::blob_object_key;
+use crate::store::external_key::validate_external_key;
+use crate::store::files::{delete_file, read_inline_content};
 use crate::store::history::visible_snapshot;
 use crate::store::idempotency::KeyedOperation;
 use crate::store::node::NodeRow;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, resolve};
+use crate::store::write::{WriteRequest, commit_write, delete_orphaned_upload};
 
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 const FILES_URL_PREFIX: &str = "/v1/files/";

@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use agent_fs_proto::api::{TreeEntry, TreeResponse, TruncatedReason};
 use agent_fs_proto::path::FsPath;
@@ -7,8 +7,9 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::budget::{limit_statement_time, ran_out_of_time, search_deadline};
 use super::listing::{ChildNode, VisibleChild, list_children, visible_children};
-use super::search::{limit_statement_time, open_search_root, ran_out_of_time};
+use super::search::open_search_root;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -42,7 +43,7 @@ pub async fn tree(
 ) -> AppResult<TreeResponse> {
     caller.require_read()?;
     let limits = &state.config.limits;
-    let deadline = Instant::now() + Duration::from_millis(limits.search_time_budget_ms);
+    let deadline = search_deadline(limits);
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let root = open_search_root(&mut tx, tenant, caller, path, limits.max_link_hops).await?;
     let readable = root.readable.as_deref();

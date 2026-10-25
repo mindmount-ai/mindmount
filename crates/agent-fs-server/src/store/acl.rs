@@ -10,9 +10,9 @@ use uuid::Uuid;
 use super::access::Access;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
-use super::files::fetch_node;
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::NodeRow;
+use super::node::{fetch_node, stored_path};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -64,10 +64,6 @@ pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn stored_path(raw: &str) -> AppResult<FsPath> {
-    FsPath::parse(raw).map_err(|_| AppError::internal("invalid stored path"))
 }
 
 /// Turns `resolved.physical` into a carrier (creating a dir anchor when no node exists there)

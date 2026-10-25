@@ -7,9 +7,9 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
-use super::acl::stored_path;
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
+use super::node::stored_path;
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, subtree};
 use crate::app::AppState;
@@ -19,7 +19,7 @@ use crate::error::{AppError, AppResult};
 /// `(id, path, carrier)` of every link whose target sits in a subtree. Driven by the
 /// `(tenant_id, path)` range on the target side, then `nodes_target`. `$2` is the subtree
 /// root, `$3`/`$4` its descendant bounds.
-const LINKS_INTO_SUBTREE_SQL: &str = "SELECT l.id, l.path, l.acl_node_id FROM nodes t
+pub const LINKS_INTO_SUBTREE_SQL: &str = "SELECT l.id, l.path, l.acl_node_id FROM nodes t
  JOIN nodes l ON l.tenant_id = t.tenant_id AND l.target_id = t.id
  WHERE t.tenant_id = $1 AND (t.path = $2 OR (t.path > $3 AND t.path < $4))";
 

@@ -10,13 +10,15 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_server::jobs::{
     DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL, PRUNE_SNAPSHOTS_SQL,
 };
-use agent_fs_server::store::files::{HAS_DESCENDANTS_SQL, READ_CONTENT_SQL};
+use agent_fs_server::store::files::READ_CONTENT_SQL;
+use agent_fs_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use agent_fs_server::store::history::{CHANGES_SQL, SNAPSHOT_SQL, VERSIONS_SQL};
 use agent_fs_server::store::idempotency::RECALL_SQL;
 use agent_fs_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
 };
-use agent_fs_server::store::moves::{LINKS_IN_SUBTREE_SQL, LINKS_INTO_SUBTREE_SQL};
+use agent_fs_server::store::moves::LINKS_IN_SUBTREE_SQL;
+use agent_fs_server::store::node::HAS_DESCENDANTS_SQL;
 use agent_fs_server::store::resolver::chain_sql;
 use agent_fs_server::store::search::{
     BASENAME_PAGE_SQL, GREP_PAGE_SQL, RANGE_PAGE_SQL, SCOPES_SQL,

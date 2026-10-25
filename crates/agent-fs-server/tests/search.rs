@@ -290,7 +290,7 @@ async fn a_spent_time_budget_returns_partial_results() {
 
 #[tokio::test]
 async fn a_statement_timeout_counts_as_an_exhausted_budget() {
-    use agent_fs_server::store::search::{limit_statement_time, within_budget};
+    use agent_fs_server::store::budget::{limit_statement_time, within_budget};
     use std::time::{Duration, Instant};
 
     let app = TestApp::spawn().await;

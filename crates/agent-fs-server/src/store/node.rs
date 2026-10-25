@@ -1,7 +1,10 @@
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind, etag};
 use chrono::{DateTime, Utc};
+use sqlx::PgConnection;
 use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
 
 /// Every node column except `content`, plus the link target's path. Content is fetched only
 /// when a file body is actually read.
@@ -71,4 +74,49 @@ impl NodeRow {
             metadata: Some(self.metadata.clone()),
         }
     }
+}
+
+pub(crate) fn stored_path(raw: &str) -> AppResult<FsPath> {
+    FsPath::parse(raw).map_err(|_| AppError::internal("invalid stored path"))
+}
+
+pub async fn fetch_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<NodeRow> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.id = $2"
+    )))
+    .bind(tenant)
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?)
+}
+
+pub const HAS_DESCENDANTS_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3)";
+
+pub async fn has_descendants(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    path: &FsPath,
+) -> AppResult<bool> {
+    let (lower, upper) = path.descendant_bounds();
+    Ok(sqlx::query_scalar(HAS_DESCENDANTS_SQL)
+        .bind(tenant)
+        .bind(lower)
+        .bind(upper)
+        .fetch_one(&mut *conn)
+        .await?)
+}
+
+pub(crate) async fn locked_version(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    id: Uuid,
+) -> AppResult<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT version FROM nodes WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
+            .bind(tenant)
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
 }
