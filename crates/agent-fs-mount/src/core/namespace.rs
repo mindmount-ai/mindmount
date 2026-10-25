@@ -1,12 +1,13 @@
 use agent_fs_proto::path::FsPath;
 use uuid::Uuid;
 
-use crate::attr::{Entry, Ino, Kind, ROOT_INO, STATUS_DIR_INO};
+use crate::attr::{Entry, Ino, Kind};
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
-use crate::names::{STATUS_DIR_NAME, join_errno};
+use crate::names::join_errno;
 
 use super::rename_plan::{RenameTarget, ReplacePlan, replace_plan};
+use super::virtual_node::refuse_virtual;
 use super::{MountCore, OwnChange, RecordOnFailure};
 
 impl MountCore {
@@ -14,7 +15,7 @@ impl MountCore {
     /// this mount until a file is created inside it.
     pub async fn mkdir(&self, parent: Ino, name: &str) -> Result<Entry, Errno> {
         self.check_writable_mount()?;
-        self.refuse_virtual(parent, name)?;
+        refuse_virtual(parent, name)?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
         let path = parent_path.join(name).map_err(join_errno)?;
@@ -34,7 +35,7 @@ impl MountCore {
     /// `ENOTEMPTY`; an anchor is managed through the API (`EPERM`).
     pub async fn rmdir(&self, parent: Ino, name: &str) -> Result<(), Errno> {
         self.check_writable_mount()?;
-        self.refuse_virtual(parent, name)?;
+        refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
         let (known, origin, has_local_entries) = {
             let inodes = self.inner.inodes.lock().unwrap();
@@ -88,7 +89,7 @@ impl MountCore {
     /// here) or on the server (deleted there) — never left behind.
     pub async fn unlink(&self, parent: Ino, name: &str) -> Result<(), Errno> {
         self.check_writable_mount()?;
-        self.refuse_virtual(parent, name)?;
+        refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
         let ino = self.inner.inodes.lock().unwrap().find(&path);
         let _inode = match ino {
@@ -96,7 +97,7 @@ impl MountCore {
             None => None,
         };
         let origin = match ino {
-            Some(ino) => Some(self.attached_origin(ino, &path)?),
+            Some(ino) => Some(self.binding(ino).origin_at(&path)?),
             None => None,
         };
         match origin {
@@ -141,8 +142,8 @@ impl MountCore {
         no_replace: bool,
     ) -> Result<(), Errno> {
         self.check_writable_mount()?;
-        self.refuse_virtual(parent, name)?;
-        self.refuse_virtual(new_parent, new_name)?;
+        refuse_virtual(parent, name)?;
+        refuse_virtual(new_parent, new_name)?;
         let from = self.child_path(parent, name)?;
         let to_parent = self.path_of(new_parent)?;
         self.check_create_name(&to_parent, new_name)?;
@@ -169,7 +170,7 @@ impl MountCore {
             .collect();
         let _inodes = self.lock_inodes(&locked).await;
         let source_origin = match source_ino {
-            Some(ino) => Some(self.attached_origin(ino, &from)?),
+            Some(ino) => Some(self.binding(ino).origin_at(&from)?),
             None => None,
         };
         for ino in &locked {
@@ -278,16 +279,6 @@ impl MountCore {
             .collect()
     }
 
-    /// The origin of `ino`, once its InodeLock is held: `ENOENT` if a rename or unlink that
-    /// held the lock first took it away from `path`.
-    fn attached_origin(&self, ino: Ino, path: &FsPath) -> Result<Origin, Errno> {
-        let inodes = self.inner.inodes.lock().unwrap();
-        match inodes.get(ino) {
-            Some(inode) if !inode.orphaned && inode.path == *path => Ok(inode.origin),
-            _ => Err(Errno::ENOENT),
-        }
-    }
-
     async fn rename_target(&self, to: &FsPath) -> Result<RenameTarget, Errno> {
         if let Some(entry) = self.local_entry(to) {
             return Ok(match entry.attr.kind {
@@ -305,14 +296,5 @@ impl MountCore {
                 etag: meta.etag,
             },
         })
-    }
-
-    /// The status folder is read-only and its name is reserved at the root.
-    pub(crate) fn refuse_virtual(&self, parent: Ino, name: &str) -> Result<(), Errno> {
-        match (parent, name) {
-            (STATUS_DIR_INO, _) => Err(Errno::EROFS),
-            (ROOT_INO, STATUS_DIR_NAME) => Err(Errno::EPERM),
-            _ => Ok(()),
-        }
     }
 }

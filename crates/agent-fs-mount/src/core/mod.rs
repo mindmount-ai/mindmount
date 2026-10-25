@@ -1,3 +1,4 @@
+mod binding;
 mod chunk_fetches;
 mod dir;
 mod file_table;
@@ -8,13 +9,16 @@ mod prefetcher;
 mod read;
 mod rename_plan;
 mod shutdown;
+mod virtual_node;
 mod write;
 
+pub(crate) use binding::Binding;
 pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
 pub(crate) use own_changes::{OwnChange, OwnChangeLog};
 pub(crate) use prefetcher::SubtreePrefetcher;
 pub use shutdown::ShutdownReport;
+pub(crate) use virtual_node::VirtualNode;
 use write::ReleasedWrites;
 
 use std::collections::HashMap;
@@ -293,14 +297,9 @@ impl MountCore {
         Ok(attr)
     }
 
-    /// Whether `ino` was unlinked or replaced (its handles keep working).
-    pub(crate) fn is_orphaned(&self, ino: Ino) -> bool {
-        self.inner
-            .inodes
-            .lock()
-            .unwrap()
-            .get(ino)
-            .is_some_and(|inode| inode.orphaned)
+    /// What `ino` stands for now.
+    pub(crate) fn binding(&self, ino: Ino) -> Binding {
+        Binding::of(&self.inner.inodes.lock().unwrap(), ino)
     }
 
     /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
@@ -388,14 +387,7 @@ impl MountCore {
     /// no write state needs it. Its inode number is never handed out again, so nothing else
     /// will ask. Callers hold the file's InodeLock, so no open for write races the check.
     pub(crate) fn forget_orphaned_file(&self, ino: Ino) {
-        let orphaned = self
-            .inner
-            .inodes
-            .lock()
-            .unwrap()
-            .get(ino)
-            .is_none_or(|inode| inode.orphaned);
-        if !orphaned {
+        if matches!(self.binding(ino), Binding::Live { .. }) {
             return;
         }
         self.inner.files.forget_unless_written(ino);
@@ -508,5 +500,22 @@ mod tests {
             RecordOnFailure::DropIfNotFound
         ));
         assert!(record_survives(stale(), RecordOnFailure::DropIfNotFound));
+    }
+
+    /// Review M6: only the three virtual inode numbers answer as virtual entries; any other
+    /// number this mount never handed out is `ENOENT`, sent to no server.
+    #[tokio::test]
+    async fn an_unknown_inode_is_enoent_not_the_status_file() {
+        const NEVER_HANDED_OUT: Ino = 9_999;
+        let cache = tempfile::tempdir().unwrap();
+        let core = core(&cache);
+        assert_eq!(core.getattr(NEVER_HANDED_OUT).await, Err(Errno::ENOENT));
+        assert_eq!(
+            core.open(NEVER_HANDED_OUT, crate::attr::OpenMode::read_only())
+                .await
+                .err(),
+            Some(Errno::ENOENT)
+        );
+        assert_eq!(core.request_counts().total(), 0);
     }
 }

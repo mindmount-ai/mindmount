@@ -8,13 +8,14 @@ use agent_fs_proto::types::{EntryMeta, parse_etag};
 use bytes::Bytes;
 use uuid::Uuid;
 
-use crate::attr::{ERRORS_FILE_INO, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO};
+use crate::attr::{Ino, Kind, OpenMode, Opened};
 use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 
 use super::{
     CachedWhole, ChunkFailure, ChunkFetch, Handle, KernelCopy, MountCore, RecordOnFailure,
+    VirtualNode,
 };
 
 pub(crate) enum ReadSource {
@@ -40,10 +41,10 @@ pub(crate) struct RangedFile {
 
 impl MountCore {
     pub async fn open(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
-        match ino {
-            STATUS_DIR_INO => return Err(Errno::EISDIR),
-            ERRORS_FILE_INO | STATUS_FILE_INO => return self.open_virtual(ino, mode),
-            _ => {}
+        match VirtualNode::from_ino(ino) {
+            Some(VirtualNode::StatusDir) => return Err(Errno::EISDIR),
+            Some(file) => return self.open_virtual(file, mode),
+            None => {}
         }
         if mode.write || mode.truncate {
             return self.open_for_write(ino, mode).await;
@@ -124,15 +125,11 @@ impl MountCore {
         }
     }
 
-    fn open_virtual(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
+    fn open_virtual(&self, file: VirtualNode, mode: OpenMode) -> Result<Opened, Errno> {
         if mode.write || mode.truncate {
             return Err(Errno::EROFS);
         }
-        let text = if ino == ERRORS_FILE_INO {
-            self.inner.errors.render()
-        } else {
-            self.render_status()
-        };
+        let text = self.render_virtual_file(file);
         let fh = self.new_fh();
         self.inner
             .handles

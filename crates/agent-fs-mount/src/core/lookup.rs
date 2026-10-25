@@ -3,34 +3,26 @@ use std::time::SystemTime;
 
 use agent_fs_proto::path::FsPath;
 
-use crate::attr::{
-    Attr, ERRORS_FILE_INO, Entry, Ino, Kind, Lookup, ROOT_INO, STATUS_DIR_INO, STATUS_FILE_INO,
-    StatFs,
-};
+use crate::attr::{Attr, Entry, Ino, Kind, Lookup, ROOT_INO, StatFs};
 use crate::errno::Errno;
-use crate::names::{MAX_NAME_BYTES, STATUS_DIR_NAME};
+use crate::names::MAX_NAME_BYTES;
 
-use super::MountCore;
+use super::{MountCore, VirtualNode};
 
-pub(crate) const ERRORS_FILE_NAME: &str = "errors";
 const STATFS_BLOCK_SIZE: u32 = 4096;
 /// 1 TiB: reported as both the size and the free space of the mount.
 const SYNTHETIC_CAPACITY_BYTES: u64 = 1 << 40;
 const SYNTHETIC_FILE_COUNT: u64 = u32::MAX as u64;
-pub(crate) const STATUS_FILE_NAME: &str = "status";
 
 impl MountCore {
     pub async fn lookup(&self, parent: Ino, name: &str) -> Result<Lookup, Errno> {
-        if parent == STATUS_DIR_INO {
-            return Ok(match self.virtual_entry_by_name(name) {
-                Some(entry) => Lookup::Found(entry),
-                None => Lookup::NotFound {
-                    cache_for: self.inner.config.negative_ttl,
-                },
-            });
+        if let Some(node) = VirtualNode::named(parent, name) {
+            return Ok(Lookup::Found(self.virtual_entry(node)));
         }
-        if parent == ROOT_INO && name == STATUS_DIR_NAME {
-            return Ok(Lookup::Found(self.virtual_entry(STATUS_DIR_INO)));
+        if VirtualNode::from_ino(parent) == Some(VirtualNode::StatusDir) {
+            return Ok(Lookup::NotFound {
+                cache_for: self.inner.config.negative_ttl,
+            });
         }
         let path = self.child_path(parent, name)?;
         if let Some(entry) = self.local_entry(&path) {
@@ -45,15 +37,15 @@ impl MountCore {
     }
 
     pub async fn getattr(&self, ino: Ino) -> Result<Entry, Errno> {
-        if matches!(ino, STATUS_DIR_INO | ERRORS_FILE_INO | STATUS_FILE_INO) {
-            return Ok(self.virtual_entry(ino));
+        if let Some(node) = VirtualNode::from_ino(ino) {
+            return Ok(self.virtual_entry(node));
         }
         if ino == ROOT_INO {
             return self.getattr_root().await;
         }
         // Spec "Buffers belong to the inode": an unlinked or replaced file still answers for
         // its open handles, never by its old path.
-        if self.is_orphaned(ino) {
+        if self.binding(ino).is_orphaned() {
             return Ok(self.entry(self.orphan_attr(ino)?));
         }
         let path = self.path_of(ino)?;
@@ -160,24 +152,17 @@ impl MountCore {
         }
     }
 
-    fn virtual_entry_by_name(&self, name: &str) -> Option<Entry> {
-        match name {
-            ERRORS_FILE_NAME => Some(self.virtual_entry(ERRORS_FILE_INO)),
-            STATUS_FILE_NAME => Some(self.virtual_entry(STATUS_FILE_INO)),
-            _ => None,
-        }
-    }
-
     /// Virtual entries are read-only; a file's size is its current rendering's length.
-    pub(crate) fn virtual_entry(&self, ino: Ino) -> Entry {
-        let (kind, size) = match ino {
-            STATUS_DIR_INO => (Kind::Dir, 0),
-            ERRORS_FILE_INO => (Kind::File, self.inner.errors.render().len() as u64),
-            _ => (Kind::File, self.render_status().len() as u64),
+    pub(crate) fn virtual_entry(&self, node: VirtualNode) -> Entry {
+        let size = match node {
+            VirtualNode::StatusDir => 0,
+            VirtualNode::ErrorsFile | VirtualNode::StatusFile => {
+                self.render_virtual_file(node).len() as u64
+            }
         };
         self.entry(Attr::new(
-            ino,
-            kind,
+            node.ino(),
+            node.kind(),
             size,
             SystemTime::now(),
             false,
@@ -185,8 +170,17 @@ impl MountCore {
         ))
     }
 
+    /// A virtual file's current content; the status folder renders as nothing.
+    pub(crate) fn render_virtual_file(&self, node: VirtualNode) -> String {
+        match node {
+            VirtualNode::StatusDir => String::new(),
+            VirtualNode::ErrorsFile => self.inner.errors.render(),
+            VirtualNode::StatusFile => self.render_status(),
+        }
+    }
+
     /// `/.agent-fs/status`: one `key: value` per line, for people and health checks.
-    pub(crate) fn render_status(&self) -> String {
+    fn render_status(&self) -> String {
         let config = &self.inner.config;
         let health = self.inner.remote.health();
         let counts = self.inner.remote.counts();

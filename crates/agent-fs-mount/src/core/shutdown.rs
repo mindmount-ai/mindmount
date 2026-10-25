@@ -60,7 +60,7 @@ impl MountCore {
     /// is never uploaded (spec "Writing"), so its buffer is not a save.
     async fn save_for_shutdown(&self, ino: Ino, write: &InstalledWrite) -> Result<Saved, Errno> {
         let _inode = self.lock_inode(ino).await;
-        if self.is_orphaned(ino) {
+        if self.binding(ino).is_orphaned() {
             return Ok(Saved::NothingToSave);
         }
         let mut state = write.state.lock().await;

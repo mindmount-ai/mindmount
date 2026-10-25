@@ -3,32 +3,23 @@ use std::time::Instant;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-use crate::attr::{
-    Attr, DirItem, ERRORS_FILE_INO, Ino, Kind, ROOT_INO, STATUS_DIR_INO, STATUS_FILE_INO,
-};
+use crate::attr::{Attr, DirItem, Ino, Kind, ROOT_INO};
 use crate::errno::{Errno, Op, is_not_found};
 use crate::inodes::Origin;
 use crate::names::{STATUS_DIR_NAME, join_errno};
 use crate::remote::Fresh;
 
-use super::lookup::{ERRORS_FILE_NAME, STATUS_FILE_NAME};
-use super::{MountCore, RecordOnFailure};
+use super::{MountCore, RecordOnFailure, VirtualNode};
 
 impl MountCore {
     /// Lists the folder now (spec: each `opendir` re-lists) and keeps the result for
     /// `readdir`/`readdirplus`, which page through it by offset.
     pub async fn opendir(&self, ino: Ino) -> Result<u64, Errno> {
-        let mut entries = if ino == STATUS_DIR_INO {
-            vec![
-                (
-                    ERRORS_FILE_NAME.to_owned(),
-                    self.virtual_entry(ERRORS_FILE_INO).attr,
-                ),
-                (
-                    STATUS_FILE_NAME.to_owned(),
-                    self.virtual_entry(STATUS_FILE_INO).attr,
-                ),
-            ]
+        let mut entries = if VirtualNode::from_ino(ino) == Some(VirtualNode::StatusDir) {
+            VirtualNode::STATUS_DIR_FILES
+                .into_iter()
+                .map(|node| (node.name().to_owned(), self.virtual_entry(node).attr))
+                .collect()
         } else {
             self.folder_entries(ino).await?
         };
@@ -182,7 +173,7 @@ impl MountCore {
     }
 
     fn parent_ino(&self, ino: Ino) -> Ino {
-        if ino == ROOT_INO || ino == STATUS_DIR_INO {
+        if ino == ROOT_INO || VirtualNode::from_ino(ino) == Some(VirtualNode::StatusDir) {
             return ROOT_INO;
         }
         let inodes = self.inner.inodes.lock().unwrap();

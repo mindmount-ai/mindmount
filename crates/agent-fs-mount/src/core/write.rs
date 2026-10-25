@@ -9,9 +9,7 @@ use bytes::Bytes;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
-use crate::attr::{
-    ERRORS_FILE_INO, Entry, Ino, Kind, OpenMode, Opened, STATUS_DIR_INO, STATUS_FILE_INO, SetAttr,
-};
+use crate::attr::{Entry, Ino, Kind, OpenMode, Opened, SetAttr};
 use crate::buffer::{BufferMode, PendingUpload, WriteBuffer, WriteState};
 use crate::config::{IN_MEMORY_UPLOAD_MAX_BYTES, MAX_FILE_BYTES};
 use crate::content::ContentKey;
@@ -20,7 +18,8 @@ use crate::inodes::Origin;
 use crate::names::{NameCheck, check_new_name, join_errno};
 use crate::remote::Fresh;
 
-use super::{Handle, MountCore, OwnChange, RecordOnFailure};
+use super::virtual_node::refuse_virtual;
+use super::{Binding, Handle, MountCore, OwnChange, RecordOnFailure, VirtualNode};
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
@@ -142,7 +141,7 @@ impl MountCore {
         mode: OpenMode,
     ) -> Result<(Entry, Opened), Errno> {
         self.check_writable_mount()?;
-        self.refuse_virtual(parent, name)?;
+        refuse_virtual(parent, name)?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
         let path = parent_path.join(name).map_err(join_errno)?;
@@ -381,7 +380,7 @@ impl MountCore {
         change: SetAttr,
     ) -> Result<Entry, Errno> {
         if let Some(size) = change.size {
-            if matches!(ino, STATUS_DIR_INO | ERRORS_FILE_INO | STATUS_FILE_INO) {
+            if VirtualNode::from_ino(ino).is_some() {
                 return Err(Errno::EROFS);
             }
             self.check_writable_mount()?;
@@ -391,7 +390,7 @@ impl MountCore {
                 Some(state) => self.truncate_buffer(&mut *state.lock().await, size).await?,
                 // An orphan's path names another file or nothing; only a handle whose save
                 // was rejected (its buffer discarded) gets here.
-                None if self.is_orphaned(ino) => return Err(Errno::ESTALE),
+                None if self.binding(ino).is_orphaned() => return Err(Errno::ESTALE),
                 None => self.truncate_closed_file(ino, size).await?,
             }
         }
@@ -494,17 +493,16 @@ impl MountCore {
             if !state.dirty {
                 return Ok(());
             }
-            let (path, orphaned) = {
-                let inodes = self.inner.inodes.lock().unwrap();
-                let inode = inodes.get(state.ino).ok_or(Errno::ENOENT)?;
-                (inode.path.clone(), inode.orphaned)
-            };
-            if orphaned {
+            let path = match self.binding(state.ino) {
+                Binding::Live { path, .. } => path,
                 // Unlinked or replaced while open: never recreate it (spec "Writing").
-                state.dirty = false;
-                state.pending = None;
-                return Ok(());
-            }
+                Binding::Orphaned => {
+                    state.dirty = false;
+                    state.pending = None;
+                    return Ok(());
+                }
+                Binding::Virtual(_) | Binding::Unknown => return Err(Errno::ENOENT),
+            };
             self.upload_once(state, &path).await?;
         }
         Ok(())
@@ -709,14 +707,8 @@ impl MountCore {
         if guard.handles > 0 {
             return;
         }
-        let inode = self
-            .inner
-            .inodes
-            .lock()
-            .unwrap()
-            .get(ino)
-            .map(|inode| (inode.path.clone(), inode.origin, inode.orphaned));
-        if let Some((path, _, false)) = &inode
+        let binding = self.binding(ino);
+        if let Binding::Live { path, .. } = &binding
             && guard.dirty
         {
             // Its errors could not reach the program any more: always worth a line.
@@ -730,7 +722,12 @@ impl MountCore {
         let installed = self.inner.files.uninstall_write(ino, &state);
         // An orphan's path may name a newer file by now: only a still-attached pending
         // create is detached.
-        if installed && let Some((path, Origin::PendingCreate, false)) = &inode {
+        if installed
+            && let Binding::Live {
+                path,
+                origin: Origin::PendingCreate,
+            } = &binding
+        {
             self.inner.inodes.lock().unwrap().detach(path);
         }
         self.forget_orphaned_file(ino);
