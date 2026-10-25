@@ -11,19 +11,32 @@ use agent_fs_proto::api::{
     AclEntry, CreateLinkRequest, PrincipalType, PutAnchorRequest, SetAclRequest,
 };
 use agent_fs_proto::path::FsPath;
-use agent_fs_server::app::{build_state, serve_on};
+use agent_fs_server::app::{AppState, build_state, serve_on};
 use agent_fs_server::config::{
     AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, JobsConfig, Limits,
 };
+use reqwest::StatusCode;
 use sqlx::PgPool;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::{GenericImage, ImageExt};
+use testcontainers_modules::testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use uuid::Uuid;
 
 pub const BUCKET: &str = "agent-fs-test";
+const APP_ROLE: &str = "agent_fs_test";
 const APP_ROLE_PASSWORD: &str = "test";
+const AWS_TEST_CREDENTIAL: &str = "test";
+const AWS_TEST_REGION: &str = "us-east-1";
+const POSTGRES_TAG: &str = "16-alpine";
+const POSTGRES_PORT: u16 = 5432;
+const POSTGRES_ADMIN_CREDENTIAL: &str = "postgres";
+const S3_MOCK_IMAGE: &str = "adobe/s3mock";
+const S3_MOCK_TAG: &str = "4.7.0";
+const S3_MOCK_PORT: u16 = 9090;
+const S3_READY_ATTEMPTS: u32 = 120;
+const S3_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const ENV_START_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct TestEnv {
     pub admin_db_url: String,
@@ -56,50 +69,36 @@ extern "C" fn remove_containers() {
 /// runtime can share them safely. They are removed by `remove_containers` on exit.
 pub fn env() -> &'static TestEnv {
     ENV.get_or_init(|| {
-        // SAFETY: called once, before any test spawns S3 clients that read these variables.
-        unsafe {
-            std::env::set_var("AWS_ACCESS_KEY_ID", "test");
-            std::env::set_var("AWS_SECRET_ACCESS_KEY", "test");
-            std::env::set_var("AWS_REGION", "us-east-1");
-        }
+        set_aws_credentials();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Runtime::new().expect("runtime");
             runtime.block_on(async move {
-                let postgres = Postgres::default().with_tag("16-alpine").start().await.expect("postgres");
-                let s3 = GenericImage::new("adobe/s3mock", "4.7.0")
-                    .with_exposed_port(9090.tcp())
-                    .with_wait_for(WaitFor::Nothing)
-                    .with_env_var("initialBuckets", BUCKET)
-                    .start()
-                    .await
-                    .expect("s3mock");
+                let postgres = start_postgres().await;
+                let s3 = start_s3_mock().await;
                 CONTAINER_IDS
                     .lock()
                     .unwrap()
                     .extend([postgres.id().to_owned(), s3.id().to_owned()]);
                 // SAFETY: `remove_containers` is a plain `extern "C" fn` with no captured state.
                 unsafe { atexit(remove_containers) };
-                let pg_port = postgres.get_host_port_ipv4(5432).await.expect("pg port");
-                let s3_port = s3.get_host_port_ipv4(9090).await.expect("s3 port");
+                let postgres_port = postgres
+                    .get_host_port_ipv4(POSTGRES_PORT)
+                    .await
+                    .expect("pg port");
+                let s3_port = s3.get_host_port_ipv4(S3_MOCK_PORT).await.expect("s3 port");
                 let s3_endpoint = format!("http://127.0.0.1:{s3_port}");
                 wait_for_http(&s3_endpoint).await;
 
-                let admin_db_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/postgres");
-                let admin = PgPool::connect(&admin_db_url).await.expect("admin pool");
-                agent_fs_server::db::MIGRATOR.run(&admin).await.expect("migrations");
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                    "CREATE ROLE agent_fs_test LOGIN PASSWORD '{APP_ROLE_PASSWORD}' IN ROLE agent_fs_app"
-                )))
-                .execute(&admin)
-                .await
-                .expect("app role");
-                admin.close().await;
+                let admin_db_url = format!(
+                    "postgres://{POSTGRES_ADMIN_CREDENTIAL}:{POSTGRES_ADMIN_CREDENTIAL}@127.0.0.1:{postgres_port}/postgres"
+                );
+                migrate_and_create_app_role(&admin_db_url).await;
 
                 sender
                     .send(TestEnv {
                         app_db_url: format!(
-                            "postgres://agent_fs_test:{APP_ROLE_PASSWORD}@127.0.0.1:{pg_port}/postgres"
+                            "postgres://{APP_ROLE}:{APP_ROLE_PASSWORD}@127.0.0.1:{postgres_port}/postgres"
                         ),
                         admin_db_url,
                         s3_endpoint,
@@ -110,17 +109,61 @@ pub fn env() -> &'static TestEnv {
                 std::future::pending::<()>().await;
             });
         });
-        receiver.recv_timeout(Duration::from_secs(180)).expect("test environment did not start")
+        receiver
+            .recv_timeout(ENV_START_TIMEOUT)
+            .expect("test environment did not start")
     })
+}
+
+fn set_aws_credentials() {
+    // SAFETY: called once, before any test spawns S3 clients that read these variables.
+    unsafe {
+        std::env::set_var("AWS_ACCESS_KEY_ID", AWS_TEST_CREDENTIAL);
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", AWS_TEST_CREDENTIAL);
+        std::env::set_var("AWS_REGION", AWS_TEST_REGION);
+    }
+}
+
+async fn start_postgres() -> ContainerAsync<Postgres> {
+    Postgres::default()
+        .with_tag(POSTGRES_TAG)
+        .start()
+        .await
+        .expect("postgres")
+}
+
+async fn start_s3_mock() -> ContainerAsync<GenericImage> {
+    GenericImage::new(S3_MOCK_IMAGE, S3_MOCK_TAG)
+        .with_exposed_port(S3_MOCK_PORT.tcp())
+        .with_wait_for(WaitFor::Nothing)
+        .with_env_var("initialBuckets", BUCKET)
+        .start()
+        .await
+        .expect("s3mock")
+}
+
+async fn migrate_and_create_app_role(admin_db_url: &str) {
+    let admin = PgPool::connect(admin_db_url).await.expect("admin pool");
+    agent_fs_server::db::MIGRATOR
+        .run(&admin)
+        .await
+        .expect("migrations");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE ROLE {APP_ROLE} LOGIN PASSWORD '{APP_ROLE_PASSWORD}' IN ROLE agent_fs_app"
+    )))
+    .execute(&admin)
+    .await
+    .expect("app role");
+    admin.close().await;
 }
 
 async fn wait_for_http(url: &str) {
     let client = reqwest::Client::new();
-    for _ in 0..120 {
+    for _ in 0..S3_READY_ATTEMPTS {
         if client.get(url).send().await.is_ok() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(S3_READY_POLL_INTERVAL).await;
     }
     panic!("{url} did not become ready");
 }
@@ -141,7 +184,7 @@ pub fn test_config() -> Config {
         blobs: BlobConfig {
             backend: BlobBackend::S3,
             bucket: env.bucket.clone(),
-            region: "us-east-1".into(),
+            region: AWS_TEST_REGION.into(),
             endpoint: Some(env.s3_endpoint.clone()),
             force_path_style: true,
             prefix: "agent-fs".into(),
@@ -160,20 +203,34 @@ pub fn test_config() -> Config {
 }
 
 /// An in-process server in open auth mode with a fresh tenant.
+#[derive(Clone)]
 pub struct TestServer {
     pub base_url: String,
     pub tenant: String,
+    pub state: AppState,
+}
+
+/// `FsPath::parse` for literals in tests.
+pub fn p(raw: &str) -> FsPath {
+    FsPath::parse(raw).unwrap()
 }
 
 impl TestServer {
     pub async fn spawn() -> Self {
-        let state = build_state(test_config()).await.expect("state");
+        Self::spawn_with(|_| {}).await
+    }
+
+    pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
+        let mut config = test_config();
+        customize(&mut config);
+        let state = build_state(config).await.expect("state");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(serve_on(listener, state));
+        tokio::spawn(serve_on(listener, state.clone()));
         Self {
             base_url,
             tenant: format!("t-{}", Uuid::new_v4()),
+            state,
         }
     }
 
@@ -197,7 +254,13 @@ impl TestServer {
         }
     }
 
-    async fn admin(&self, method: reqwest::Method, route: &str, body: serde_json::Value) {
+    async fn admin(
+        &self,
+        method: reqwest::Method,
+        route: &str,
+        body: serde_json::Value,
+        expected_status: u16,
+    ) {
         let response = reqwest::Client::new()
             .request(method, format!("{}{route}", self.base_url))
             .header(TENANT_HEADER, &self.tenant)
@@ -205,8 +268,10 @@ impl TestServer {
             .send()
             .await
             .expect("admin request");
-        assert!(
-            response.status().is_success(),
+        let status = response.status();
+        assert_eq!(
+            status.as_u16(),
+            expected_status,
             "{route}: {}",
             response.text().await.unwrap()
         );
@@ -215,7 +280,7 @@ impl TestServer {
     /// `entries`: (principal type, id, can_read, can_write).
     pub async fn set_acl(&self, path: &str, entries: &[(PrincipalType, &str, bool, bool)]) {
         let request = SetAclRequest {
-            path: FsPath::parse(path).unwrap(),
+            path: p(path),
             entries: entries
                 .iter()
                 .map(|(principal_type, id, can_read, can_write)| AclEntry {
@@ -230,33 +295,44 @@ impl TestServer {
             reqwest::Method::PUT,
             "/v1/acl",
             serde_json::to_value(request).unwrap(),
+            StatusCode::OK.as_u16(),
         )
         .await;
     }
 
-    pub async fn link(&self, path: &str, target: &str) {
+    /// Makes `path` readable and writable by `user` only.
+    pub async fn restrict(&self, path: &str, user: &str) {
+        self.set_acl(path, &[(PrincipalType::User, user, true, true)])
+            .await;
+    }
+
+    /// Creates a link through `POST /v1/links` as root, which also materializes the target's
+    /// anchor.
+    pub async fn link(&self, path: &str, target: &str, traverse: bool) {
         let request = CreateLinkRequest {
-            path: FsPath::parse(path).unwrap(),
-            target: FsPath::parse(target).unwrap(),
-            traverse: false,
+            path: p(path),
+            target: p(target),
+            traverse,
         };
         self.admin(
             reqwest::Method::POST,
             "/v1/links",
             serde_json::to_value(request).unwrap(),
+            StatusCode::CREATED.as_u16(),
         )
         .await;
     }
 
     pub async fn anchor(&self, path: &str) {
         let request = PutAnchorRequest {
-            path: FsPath::parse(path).unwrap(),
+            path: p(path),
             snapshots: None,
         };
         self.admin(
             reqwest::Method::PUT,
             "/v1/anchors",
             serde_json::to_value(request).unwrap(),
+            StatusCode::OK.as_u16(),
         )
         .await;
     }
