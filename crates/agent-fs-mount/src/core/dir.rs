@@ -113,7 +113,7 @@ impl MountCore {
         &self,
         path: &FsPath,
     ) -> Result<Vec<(String, Attr)>, Errno> {
-        if let Some(snapshot) = self.fresh_snapshot(path)
+        if let Some(snapshot) = self.inner.prefetcher.fresh_snapshot(path)
             && let Some(children) = snapshot.children(path)
         {
             return self.entries_from_snapshot(path, children, snapshot.taken());

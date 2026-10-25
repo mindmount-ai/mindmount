@@ -4,6 +4,7 @@ mod file_table;
 mod lookup;
 mod namespace;
 mod own_changes;
+mod prefetcher;
 mod read;
 mod shutdown;
 mod write;
@@ -11,31 +12,31 @@ mod write;
 pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
 pub(crate) use own_changes::{OwnChange, OwnChangeLog};
+pub(crate) use prefetcher::SubtreePrefetcher;
 pub use shutdown::ShutdownReport;
 use write::ReleasedWrites;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use agent_fs_client::{Client, ClientError};
-use agent_fs_proto::api::ReadBatchItem;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Entry, Ino, Kind, Owner, link_text};
 use crate::buffer::WriteState;
 use crate::config::MountConfig;
-use crate::content::{ContentCache, ContentKey};
+use crate::content::ContentCache;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::inodes::{InodeTable, Origin};
 use crate::locks::{InodeGuard, InodeLocks};
 use crate::meta::MetaCache;
 use crate::names::join_errno;
 use crate::notify::KernelNotifier;
-use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
+use crate::prefetch::RecursiveDetector;
 use crate::remote::{Fresh, Hold, Remote, RequestCounts, RequestKind};
 use crate::status::ErrorLog;
 use crate::workdir::MountDir;
@@ -61,8 +62,8 @@ pub(crate) struct Inner {
     pub remote: Remote,
     pub notifier: Arc<dyn KernelNotifier>,
     pub inodes: Mutex<InodeTable>,
-    /// Taken while `snapshots` is held (`install_snapshot`); `snapshots` is never taken while
-    /// this is held.
+    /// Taken while the prefetcher's lock is held (`SubtreePrefetcher::install`); that lock
+    /// is never taken while this is held.
     pub meta: Mutex<MetaCache>,
     pub errors: ErrorLog,
     pub next_fh: AtomicU64,
@@ -74,39 +75,11 @@ pub(crate) struct Inner {
     pub dirs: Mutex<HashMap<u64, Vec<DirItem>>>,
     /// Concurrency model rule 1.
     pub locks: InodeLocks,
-    pub detector: Mutex<RecursiveDetector>,
-    /// Subtree reads still fresh enough to answer `opendir` (spec "Recursive reads"). Lock
-    /// order: this before `meta`, never the reverse.
-    pub snapshots: Mutex<Snapshots>,
-    /// The last subtree read that failed or was too large.
-    pub abandoned_subtree: Mutex<Option<AbandonedSubtree>>,
-    /// Roots being read right now: a second walk does not start a duplicate read.
-    pub reading_subtrees: Mutex<HashSet<FsPath>>,
     pub chunk_fetches: ChunkFetches,
-    /// Roots whose subtree was read with inline content, with the content cache's eviction
-    /// count before that read (see `subtree_content_is_cached`).
-    pub subtrees_with_content: Mutex<Vec<SubtreeWithContent>>,
-    /// Subtree pages requested without content (a test seam for repeat walks).
-    pub pages_without_content: AtomicU64,
+    pub prefetcher: SubtreePrefetcher,
     /// A background refresh of the root's record is in flight (see `getattr_root`).
     pub refreshing_root: AtomicBool,
     pub released_writes: ReleasedWrites,
-}
-
-pub(crate) struct AbandonedSubtree {
-    pub root: FsPath,
-    pub at: Instant,
-}
-
-pub(crate) struct SubtreeWithContent {
-    pub root: FsPath,
-    pub evictions_before: u64,
-}
-
-/// Published subtree reads (spec "Recursive reads").
-#[derive(Default)]
-pub(crate) struct Snapshots {
-    pub published: Vec<Arc<SubtreeSnapshot>>,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -118,23 +91,6 @@ pub(crate) enum RecordOnFailure {
     DropIfStale,
     /// A real `404`: the path is gone.
     DropIfNotFound,
-}
-
-/// Marks a root as being read until dropped, also when the `opendir` is cancelled.
-struct ReadingSubtree<'a> {
-    core: &'a MountCore,
-    root: &'a FsPath,
-}
-
-impl Drop for ReadingSubtree<'_> {
-    fn drop(&mut self) {
-        self.core
-            .inner
-            .reading_subtrees
-            .lock()
-            .unwrap()
-            .remove(self.root);
-    }
 }
 
 /// An open file handle.
@@ -180,16 +136,11 @@ impl MountCore {
             files: FileTable::default(),
             dirs: Mutex::new(HashMap::new()),
             locks: InodeLocks::default(),
-            detector: Mutex::new(RecursiveDetector::new(
-                config.recursive_window,
-                config.recursive_min_opendirs,
-            )),
-            snapshots: Mutex::new(Snapshots::default()),
-            abandoned_subtree: Mutex::new(None),
-            reading_subtrees: Mutex::new(HashSet::new()),
             chunk_fetches: ChunkFetches::default(),
-            subtrees_with_content: Mutex::new(Vec::new()),
-            pages_without_content: AtomicU64::new(0),
+            prefetcher: SubtreePrefetcher::new(
+                config.metadata_freshness,
+                RecursiveDetector::new(config.recursive_window, config.recursive_min_opendirs),
+            ),
             refreshing_root: AtomicBool::new(false),
             released_writes: ReleasedWrites::default(),
             config,
@@ -234,7 +185,7 @@ impl MountCore {
 
     /// Test seam: subtree pages read without inline content (repeat walks).
     pub fn subtree_pages_without_content(&self) -> u64 {
-        self.inner.pages_without_content.load(Ordering::Relaxed)
+        self.inner.prefetcher.pages_without_content()
     }
 
     pub fn error_log_text(&self) -> String {
@@ -454,197 +405,6 @@ impl MountCore {
         self.inner.files.tracks(ino)
     }
 
-    /// The fresh subtree read that covers `path`, if any. Expired reads are dropped here.
-    pub(crate) fn fresh_snapshot(&self, path: &FsPath) -> Option<Arc<SubtreeSnapshot>> {
-        let freshness = self.inner.config.metadata_freshness;
-        let mut snapshots = self.inner.snapshots.lock().unwrap();
-        snapshots
-            .published
-            .retain(|snapshot| snapshot.is_fresh(freshness));
-        snapshots
-            .published
-            .iter()
-            .find(|snapshot| snapshot.covers(path))
-            .cloned()
-    }
-
-    /// `opendir` of `path` just happened: when it completes a recursive walk, reads the
-    /// walk's root in one go (unless that read is already fresh or recently failed).
-    pub(crate) async fn prefetch_for_walk(&self, path: &FsPath) {
-        let walk_root = self
-            .inner
-            .detector
-            .lock()
-            .unwrap()
-            .observe(path, Instant::now());
-        let Some(root) = walk_root else { return };
-        if self.fresh_snapshot(path).is_some() || self.subtree_recently_abandoned(&root) {
-            return;
-        }
-        if !self
-            .inner
-            .reading_subtrees
-            .lock()
-            .unwrap()
-            .insert(root.clone())
-        {
-            return;
-        }
-        let _reading = ReadingSubtree {
-            core: self,
-            root: &root,
-        };
-        self.read_subtree(&root).await;
-    }
-
-    fn subtree_recently_abandoned(&self, root: &FsPath) -> bool {
-        self.inner
-            .abandoned_subtree
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|abandoned| {
-                root.is_same_or_descendant_of(&abandoned.root)
-                    && abandoned.at.elapsed() < SUBTREE_RETRY_BACKOFF
-            })
-    }
-
-    /// Reads everything below `root` (spec "Recursive reads"). Failing is not an error: the
-    /// walk goes on listing folder by folder. Each page's inline content goes straight to the
-    /// content cache, so only metadata is held while the pages arrive. The snapshot is dated
-    /// from before the first request, so its names are never younger than they claim.
-    pub(crate) async fn read_subtree(&self, root: &FsPath) {
-        let taken = Instant::now();
-        let evictions_before = self.inner.content.evictions();
-        let with_content = !self.subtree_content_is_cached(root);
-        let inline_max_bytes = if with_content {
-            self.inner.config.prefetch_inline_max_bytes
-        } else {
-            0
-        };
-        let root_can_write = self
-            .inner
-            .meta
-            .lock()
-            .unwrap()
-            .latest(root)
-            .is_none_or(|meta| meta.can_write);
-        let mut items = Vec::new();
-        let mut cursor = None;
-        for _ in 0..self.inner.config.subtree_max_pages {
-            if !with_content {
-                self.inner
-                    .pages_without_content
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            let page = match self
-                .inner
-                .remote
-                .read_batch_page(root, cursor.take(), inline_max_bytes)
-                .await
-            {
-                Ok(page) => page,
-                Err(_) => break,
-            };
-            let next_cursor = page.next_cursor.clone();
-            for item in page.map(|page| page.items) {
-                items.push(item.map(|mut item| {
-                    self.cache_inline_content(&mut item);
-                    item
-                }));
-            }
-            let Some(next) = next_cursor else {
-                if with_content {
-                    self.remember_subtree_content(root, evictions_before);
-                }
-                self.install_snapshot(SubtreeSnapshot::build(
-                    root.clone(),
-                    root_can_write,
-                    items,
-                    taken,
-                ));
-                return;
-            };
-            cursor = Some(next);
-        }
-        *self.inner.abandoned_subtree.lock().unwrap() = Some(AbandonedSubtree {
-            root: root.clone(),
-            at: Instant::now(),
-        });
-    }
-
-    /// Whether a subtree read may leave content out. Rule: `root` lies inside a subtree read
-    /// with inline content, and the content cache has evicted nothing since that read began,
-    /// so every file it delivered is still cached. Files whose version changed since are
-    /// fetched at open, as usual; unchanged ones open from the cache.
-    fn subtree_content_is_cached(&self, root: &FsPath) -> bool {
-        let evictions = self.inner.content.evictions();
-        let mut read = self.inner.subtrees_with_content.lock().unwrap();
-        read.retain(|subtree| subtree.evictions_before == evictions);
-        read.iter()
-            .any(|subtree| root.is_same_or_descendant_of(&subtree.root))
-    }
-
-    fn remember_subtree_content(&self, root: &FsPath, evictions_before: u64) {
-        let mut read = self.inner.subtrees_with_content.lock().unwrap();
-        read.retain(|subtree| !subtree.root.is_same_or_descendant_of(root));
-        read.push(SubtreeWithContent {
-            root: root.clone(),
-            evictions_before,
-        });
-    }
-
-    /// Publishes a subtree read. Every change this mount made since the read was sent is
-    /// applied to it first (per path, so the rest stays usable); one at or above its root
-    /// makes it useless.
-    fn install_snapshot(&self, snapshot: SubtreeSnapshot) {
-        let freshness = self.inner.config.metadata_freshness;
-        let mut snapshots = self.inner.snapshots.lock().unwrap();
-        // Read under the snapshots lock: a change logged after this invalidates the read
-        // once it is published (`apply_own_change`).
-        let changes_since: Vec<FsPath> = self
-            .inner
-            .meta
-            .lock()
-            .unwrap()
-            .own_changes()
-            .changes_since(snapshot.taken())
-            .cloned()
-            .collect();
-        if changes_since
-            .iter()
-            .any(|path| snapshot.root.is_same_or_descendant_of(path))
-        {
-            return;
-        }
-        for path in changes_since.iter().filter(|path| snapshot.covers(path)) {
-            snapshot.invalidate(path);
-        }
-        snapshots.published.retain(|old| {
-            old.is_fresh(freshness) && !old.root.is_same_or_descendant_of(&snapshot.root)
-        });
-        snapshots.published.push(Arc::new(snapshot));
-    }
-
-    /// Moves a file's inline content into the version-keyed content cache (a failed insert
-    /// only means the next open fetches the file).
-    fn cache_inline_content(&self, item: &mut ReadBatchItem) {
-        let Some(content) = item.content.take() else {
-            return;
-        };
-        let Some((node, version)) = item
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.node_id.zip(meta.version))
-        else {
-            return;
-        };
-        let _ = self
-            .inner
-            .content
-            .insert(ContentKey::whole(node, version), content.as_bytes());
-    }
-
     fn buffers_dir(&self) -> std::path::PathBuf {
         self.inner.work_dir.path().join(BUFFERS_DIR_NAME)
     }
@@ -726,60 +486,6 @@ mod tests {
             .put_own(path.clone(), meta, Instant::now());
         core.remote_failure(Op::Load, &path, &error, record);
         core.inner.meta.lock().unwrap().latest(&path).is_some()
-    }
-
-    fn file_item(path: &str) -> Fresh<ReadBatchItem> {
-        let path = FsPath::parse(path).unwrap();
-        let mut meta = EntryMeta::implicit_dir(path.clone(), true);
-        meta.kind = agent_fs_proto::types::NodeKind::File;
-        meta.implicit = false;
-        Fresh::assumed(ReadBatchItem {
-            path,
-            meta: Some(meta),
-            content: None,
-            error: None,
-        })
-    }
-
-    /// A subtree read of `/tree` sent at `taken`, holding `/tree/a/x` and `/tree/b/y`.
-    fn tree_read(taken: Instant) -> SubtreeSnapshot {
-        let items = vec![file_item("/tree/a/x"), file_item("/tree/b/y")];
-        SubtreeSnapshot::build(FsPath::parse("/tree").unwrap(), true, items, taken)
-    }
-
-    #[tokio::test]
-    async fn a_change_logged_before_a_read_is_installed_is_applied_to_it() {
-        let cache = tempfile::tempdir().unwrap();
-        let core = core(&cache);
-        let taken = Instant::now();
-        core.apply_own_change(&FsPath::parse("/tree/a/x").unwrap(), OwnChange::Removed);
-        core.install_snapshot(tree_read(taken));
-        let tree = FsPath::parse("/tree").unwrap();
-        let snapshot = core.fresh_snapshot(&tree).expect("published");
-        assert!(
-            snapshot
-                .children(&FsPath::parse("/tree/a").unwrap())
-                .is_none()
-        );
-        assert!(
-            snapshot
-                .children(&FsPath::parse("/tree/b").unwrap())
-                .is_some()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_read_older_than_a_change_above_its_root_is_not_published() {
-        let cache = tempfile::tempdir().unwrap();
-        let core = core(&cache);
-        let taken = Instant::now();
-        let to = FsPath::parse("/moved").unwrap();
-        core.apply_own_change(&FsPath::parse("/tree").unwrap(), OwnChange::Moved { to });
-        core.install_snapshot(tree_read(taken));
-        assert!(
-            core.fresh_snapshot(&FsPath::parse("/tree").unwrap())
-                .is_none()
-        );
     }
 
     #[tokio::test]

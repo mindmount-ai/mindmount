@@ -172,7 +172,7 @@ impl MountCore {
     /// Brings every cache up to date with this mount's own change of `path`, in one order:
     /// inodes, metadata, the folders above, subtree reads, then the file table. The change is
     /// logged under the metadata lock before published subtree reads are invalidated: a
-    /// subtree read installed in between finds it in the log (`install_snapshot`).
+    /// subtree read installed in between finds it in the log (`SubtreePrefetcher::install`).
     pub(crate) fn apply_own_change(&self, path: &FsPath, change: OwnChange) {
         let changed: Vec<FsPath> = std::iter::once(path.clone())
             .chain(change.destination().cloned())
@@ -180,7 +180,7 @@ impl MountCore {
         let orphaned = self.apply_to_inodes(path, &change);
         self.apply_to_meta(path, change, &changed);
         for changed_path in &changed {
-            self.invalidate_snapshots(changed_path);
+            self.inner.prefetcher.invalidate(changed_path);
         }
         if let Some(ino) = orphaned {
             self.forget_orphaned_file(ino);
@@ -231,23 +231,6 @@ impl MountCore {
             OwnChange::MovedLocalFolder { to } => {
                 self.inner.inodes.lock().unwrap().rename(path, to)
             }
-        }
-    }
-
-    /// This mount changed `path`: a subtree read taken before the change would hide it.
-    /// A snapshot rooted at or below `path` is dropped; one that covers `path` keeps
-    /// answering for every folder the change did not touch.
-    fn invalidate_snapshots(&self, path: &FsPath) {
-        let mut snapshots = self.inner.snapshots.lock().unwrap();
-        snapshots
-            .published
-            .retain(|snapshot| !snapshot.root.is_same_or_descendant_of(path));
-        for snapshot in snapshots
-            .published
-            .iter()
-            .filter(|snapshot| snapshot.covers(path))
-        {
-            snapshot.invalidate(path);
         }
     }
 }
