@@ -1,3 +1,4 @@
+mod chunk_fetches;
 mod dir;
 mod file_table;
 mod lookup;
@@ -7,6 +8,7 @@ mod read;
 mod shutdown;
 mod write;
 
+pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
 pub(crate) use own_changes::{OwnChange, OwnChangeLog};
 pub use shutdown::ShutdownReport;
@@ -81,8 +83,7 @@ pub(crate) struct Inner {
     pub abandoned_subtree: Mutex<Option<AbandonedSubtree>>,
     /// Roots being read right now: a second walk does not start a duplicate read.
     pub reading_subtrees: Mutex<HashSet<FsPath>>,
-    /// Range chunks being fetched right now, joined by every read of the same chunk.
-    pub chunk_fetches: Mutex<HashMap<ContentKey, Arc<ChunkFetch>>>,
+    pub chunk_fetches: ChunkFetches,
     /// Roots whose subtree was read with inline content, with the content cache's eviction
     /// count before that read (see `subtree_content_is_cached`).
     pub subtrees_with_content: Mutex<Vec<SubtreeWithContent>>,
@@ -113,17 +114,6 @@ pub(crate) struct ReleasedWrite {
 #[derive(Default)]
 pub(crate) struct Snapshots {
     pub published: Vec<Arc<SubtreeSnapshot>>,
-}
-
-/// One chunk's fetch, shared by the reads that wait for it.
-pub(crate) type ChunkFetch = tokio::sync::OnceCell<Result<bytes::Bytes, ChunkFailure>>;
-
-/// A chunk fetch that failed, with the detail a foreground read logs (a read-ahead nobody
-/// reads is not an error worth a line).
-#[derive(Debug, Clone)]
-pub(crate) struct ChunkFailure {
-    pub errno: Errno,
-    pub detail: String,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -204,7 +194,7 @@ impl MountCore {
             snapshots: Mutex::new(Snapshots::default()),
             abandoned_subtree: Mutex::new(None),
             reading_subtrees: Mutex::new(HashSet::new()),
-            chunk_fetches: Mutex::new(HashMap::new()),
+            chunk_fetches: ChunkFetches::default(),
             subtrees_with_content: Mutex::new(Vec::new()),
             pages_without_content: AtomicU64::new(0),
             refreshing_root: AtomicBool::new(false),
@@ -246,7 +236,7 @@ impl MountCore {
 
     /// Test seam: range chunks whose fetch is still tracked.
     pub fn chunk_fetches_in_flight(&self) -> usize {
-        self.inner.chunk_fetches.lock().unwrap().len()
+        self.inner.chunk_fetches.in_flight()
     }
 
     /// Test seam: subtree pages read without inline content (repeat walks).

@@ -422,14 +422,7 @@ impl MountCore {
         index: u64,
     ) -> Result<Bytes, ChunkFailure> {
         let key = ContentKey::chunk(file.node_id, file.version, index);
-        let fetch = self
-            .inner
-            .chunk_fetches
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_default()
-            .clone();
+        let fetch = self.inner.chunk_fetches.join(key);
         let _forget = ForgetChunkFetch {
             core: self,
             key,
@@ -455,13 +448,7 @@ impl MountCore {
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
             let _ = core.inner.content.insert(key, &bytes);
-            let mut fetches = core.inner.chunk_fetches.lock().unwrap();
-            if fetches
-                .get(&key)
-                .is_some_and(|current| Arc::ptr_eq(current, &fetch))
-            {
-                fetches.remove(&key);
-            }
+            core.inner.chunk_fetches.finish(&key, &fetch);
         });
     }
 
@@ -523,21 +510,15 @@ struct ForgetChunkFetch<'a> {
 
 impl Drop for ForgetChunkFetch<'_> {
     fn drop(&mut self) {
-        let done = match self.fetch.get() {
+        let settled = match self.fetch.get() {
             Some(Ok(_)) => self.core.inner.content.contains(&self.key),
             Some(Err(_)) => true,
             None => false,
         };
-        let mut fetches = self.core.inner.chunk_fetches.lock().unwrap();
-        let Some(current) = fetches.get(&self.key) else {
-            return;
-        };
-        // Joiners clone the entry under this lock: the map's reference plus ours means
-        // nobody else waits.
-        let abandoned = !self.fetch.initialized() && Arc::strong_count(self.fetch) <= 2;
-        if Arc::ptr_eq(current, self.fetch) && (done || abandoned) {
-            fetches.remove(&self.key);
-        }
+        self.core
+            .inner
+            .chunk_fetches
+            .leave(&self.key, self.fetch, settled);
     }
 }
 
