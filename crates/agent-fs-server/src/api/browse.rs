@@ -119,15 +119,7 @@ pub async fn list(
     let has_more = children.len() > limit;
     children.truncate(limit);
 
-    let visible = visible_children(
-        &mut tx,
-        tenant,
-        &caller,
-        &resolved.physical,
-        &children,
-        readable.as_deref(),
-    )
-    .await?;
+    let visible = visible_children(&mut tx, &mut access, &resolved.physical, &children).await?;
     let mut entries = Vec::with_capacity(visible.len());
     for child in &visible {
         let shown = path.join(&child.name).map_err(AppError::invalid_path)?;
@@ -140,11 +132,7 @@ pub async fn list(
                 continue;
             }
             ChildNode::Node(row) => (row, row.acl_node_id),
-            ChildNode::Link {
-                row,
-                target_carrier,
-                ..
-            } => (row, *target_carrier),
+            ChildNode::Link { row, target } => (row, target.carrier),
         };
         let can_write = access.perm(&mut tx, effective_carrier).await?.write;
         entries.push(row.to_entry(&shown, can_write));

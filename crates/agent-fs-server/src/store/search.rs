@@ -14,10 +14,10 @@ use regex_syntax::hir::literal::{ExtractKind, Extractor};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Access, check_requested_path, link_target_visible, paths_allow};
+use super::access::{Access, check_requested_path, paths_allow};
 use super::batch::line_bytes;
 use super::budget::{limit_statement_time, ran_out_of_time, search_deadline, within_budget};
-use super::node::stored_path;
+use super::node::{LinkTarget, stored_path};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -38,8 +38,10 @@ pub struct Scope {
     pub hi: String,
 }
 
-pub struct SearchRoot {
+pub(crate) struct SearchRoot<'a> {
     pub resolved: Resolved,
+    /// The access check that opened the root, kept for the search's own checks.
+    pub access: Access<'a>,
     /// The carriers the caller may read (`None`: no filter).
     pub readable: Option<Arc<[Uuid]>>,
 }
@@ -51,9 +53,9 @@ pub struct SearchRoot {
 /// Scopes the caller may not search are pruned here, so they are neither expanded nor
 /// counted against the limit: a target outside the token's paths (`$9`..`$11`: each allowed
 /// path with its descendant bounds; `NULL` for no restriction) is never entered, and the
-/// final filter keeps a target only when `link_target_visible` would show it (its carrier is
+/// final filter keeps a target only when `Access::target_visible` would show it (its carrier is
 /// readable, or something below it is). A target hidden by that filter has no readable link
-/// inside it, so nothing is reached through it. `link_target_visible` still decides, in Rust.
+/// inside it, so nothing is reached through it. `Access::target_visible` still decides, in Rust.
 pub const SCOPES_SQL: &str = r#"
 WITH RECURSIVE scopes (phys, virt, lo, hi, target_carrier, depth) AS (
     SELECT $2::text COLLATE "C", $3::text COLLATE "C", $4::text COLLATE "C", $5::text COLLATE "C",
@@ -107,13 +109,13 @@ type ScopeRow = (String, String, String, String, Option<Uuid>);
 /// Opens the folder a search starts from, in the concealment order: the token's `paths` on
 /// the requested path, the route (links on the way, `paths` on the physical path), then the
 /// folder's visibility. Only then may a file there be reported as `not_a_directory`.
-pub async fn open_search_root(
+pub(crate) async fn open_search_root<'a>(
     conn: &mut PgConnection,
     tenant: Uuid,
-    caller: &Caller,
+    caller: &'a Caller,
     path: &FsPath,
     max_hops: u8,
-) -> AppResult<SearchRoot> {
+) -> AppResult<SearchRoot<'a>> {
     check_requested_path(caller, path)?;
     let resolved = resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await?;
     let mut access = Access::new(tenant, caller);
@@ -130,24 +132,26 @@ pub async fn open_search_root(
         return Err(AppError::not_a_directory(path).obstructed_by(obstruction));
     }
     let readable = access.readable(conn).await?;
-    Ok(SearchRoot { resolved, readable })
+    Ok(SearchRoot {
+        resolved,
+        access,
+        readable,
+    })
 }
 
 async fn load_scope_rows(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    root: &SearchRoot,
+    root: &SearchRoot<'_>,
     limits: &Limits,
 ) -> Result<Vec<ScopeRow>, sqlx::Error> {
     let (lo, hi) = root.resolved.physical.descendant_bounds();
-    let allowed = caller.paths.as_deref().map(allowed_bounds);
+    let allowed = root.access.caller.paths.as_deref().map(allowed_bounds);
     let (allowed_paths, allowed_lows, allowed_highs) = match allowed {
         Some((paths, lows, highs)) => (Some(paths), Some(lows), Some(highs)),
         None => (None, None, None),
     };
     sqlx::query_as(SCOPES_SQL)
-        .bind(tenant)
+        .bind(root.access.tenant)
         .bind(root.resolved.physical.as_str())
         .bind(root.resolved.requested.as_str())
         .bind(lo)
@@ -180,14 +184,12 @@ fn allowed_bounds(allowed: &[FsPath]) -> (Vec<String>, Vec<String>, Vec<String>)
 /// and its link's target is visible. `None` when the time budget ran out.
 async fn scope_allowed(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    root: &SearchRoot,
+    root: &mut SearchRoot<'_>,
     scope: &Scope,
     target_carrier: Option<Uuid>,
     deadline: Instant,
 ) -> AppResult<Option<bool>> {
-    if !paths_allow(caller, &[&scope.physical, &scope.virtual_path]) {
+    if !paths_allow(root.access.caller, &[&scope.physical, &scope.virtual_path]) {
         return Ok(Some(false));
     }
     // The root, which `open_search_root` already checked.
@@ -197,16 +199,12 @@ async fn scope_allowed(
     if !limit_statement_time(conn, deadline).await? {
         return Ok(None);
     }
-    let visible = link_target_visible(
-        conn,
-        tenant,
-        caller,
-        &scope.physical,
+    let target = LinkTarget {
+        path: scope.physical.clone(),
         carrier,
-        SCOPE_KIND,
-        root.readable.as_deref(),
-    )
-    .await;
+        kind: SCOPE_KIND,
+    };
+    let visible = root.access.target_visible(conn, &target).await;
     match visible {
         Err(error) if ran_out_of_time(&error, deadline) => Ok(None),
         visible => visible.map(Some),
@@ -219,9 +217,7 @@ async fn scope_allowed(
 /// links inside it.
 async fn visible_scopes(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    root: &SearchRoot,
+    root: &mut SearchRoot<'_>,
     rows: Vec<ScopeRow>,
     max_scopes: usize,
     deadline: Instant,
@@ -243,7 +239,7 @@ async fn visible_scopes(
             lo,
             hi,
         };
-        match scope_allowed(conn, tenant, caller, root, &scope, target_carrier, deadline).await? {
+        match scope_allowed(conn, root, &scope, target_carrier, deadline).await? {
             None => return Ok(None),
             Some(true) => allowed.push(scope),
             Some(false) => dropped.push(scope.virtual_path),
@@ -264,31 +260,20 @@ async fn visible_scopes(
 
 /// The search scopes under the time budget, and whether some were cut. `None` when the
 /// budget ran out first.
-pub async fn budgeted_scopes(
+async fn budgeted_scopes(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    root: &SearchRoot,
+    root: &mut SearchRoot<'_>,
     limits: &Limits,
     deadline: Instant,
 ) -> AppResult<Option<(Vec<Scope>, bool)>> {
     if !limit_statement_time(conn, deadline).await? {
         return Ok(None);
     }
-    let rows = load_scope_rows(conn, tenant, caller, root, limits).await;
+    let rows = load_scope_rows(conn, root, limits).await;
     let Some(rows) = within_budget(rows)? else {
         return Ok(None);
     };
-    visible_scopes(
-        conn,
-        tenant,
-        caller,
-        root,
-        rows,
-        limits.search_max_scopes,
-        deadline,
-    )
-    .await
+    visible_scopes(conn, root, rows, limits.search_max_scopes, deadline).await
 }
 
 /// The leading folder segments of a pattern that contain no glob characters.
@@ -392,15 +377,14 @@ pub async fn glob(
     let deadline = search_deadline(limits);
 
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let root =
+    let mut root =
         open_search_root(&mut tx, tenant, caller, &request.path, limits.max_link_hops).await?;
-    let requested = &root.resolved.requested;
     let mut matches: Vec<FsPath> = Vec::new();
-    let (scopes, mut reason) =
-        match budgeted_scopes(&mut tx, tenant, caller, &root, limits, deadline).await? {
-            Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
-            None => (Vec::new(), Some(TruncatedReason::Time)),
-        };
+    let (scopes, mut reason) = match budgeted_scopes(&mut tx, &mut root, limits, deadline).await? {
+        Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
+        None => (Vec::new(), Some(TruncatedReason::Time)),
+    };
+    let requested = &root.resolved.requested;
 
     'scopes: for scope in &scopes {
         let base = relative_base(scope, requested);
@@ -749,7 +733,7 @@ impl GrepRun {
 async fn grep_scope(
     conn: &mut PgConnection,
     tenant: Uuid,
-    root: &SearchRoot,
+    root: &SearchRoot<'_>,
     scope: &Scope,
     query: &GrepQuery,
     deadline: Instant,
@@ -849,13 +833,12 @@ pub async fn grep(
     let deadline = search_deadline(limits);
 
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let root =
+    let mut root =
         open_search_root(&mut tx, tenant, caller, &request.path, limits.max_link_hops).await?;
-    let (scopes, reason) =
-        match budgeted_scopes(&mut tx, tenant, caller, &root, limits, deadline).await? {
-            Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
-            None => (Vec::new(), Some(TruncatedReason::Time)),
-        };
+    let (scopes, reason) = match budgeted_scopes(&mut tx, &mut root, limits, deadline).await? {
+        Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
+        None => (Vec::new(), Some(TruncatedReason::Time)),
+    };
     let mut run = GrepRun {
         lines: Vec::new(),
         hits: 0,

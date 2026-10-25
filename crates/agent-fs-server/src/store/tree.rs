@@ -7,6 +7,7 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::access::Access;
 use super::budget::{limit_statement_time, ran_out_of_time, search_deadline};
 use super::listing::{ChildNode, VisibleChild, list_children, visible_children};
 use super::search::open_search_root;
@@ -45,8 +46,7 @@ pub async fn tree(
     let limits = &state.config.limits;
     let deadline = search_deadline(limits);
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let root = open_search_root(&mut tx, tenant, caller, path, limits.max_link_hops).await?;
-    let readable = root.readable.as_deref();
+    let mut root = open_search_root(&mut tx, tenant, caller, path, limits.max_link_hops).await?;
 
     let mut entries = Vec::new();
     let mut more = Vec::new();
@@ -59,10 +59,7 @@ pub async fn tree(
     }]);
 
     'walk: while let Some(folder) = queue.pop_front() {
-        let listing = list_folder(
-            &mut tx, tenant, caller, &folder, readable, per_dir, deadline,
-        )
-        .await?;
+        let listing = list_folder(&mut tx, &mut root.access, &folder, per_dir, deadline).await?;
         let Some(listing) = listing else {
             reason = Some(TruncatedReason::Time);
             break;
@@ -102,21 +99,16 @@ pub async fn tree(
                     entries.push(entry(row.kind, false, None, row.size_bytes));
                     (row.kind == NodeKind::Dir).then_some(physical)
                 }
-                ChildNode::Link {
-                    row,
-                    target_path,
-                    target_kind,
-                    ..
-                } => {
+                ChildNode::Link { row, target } => {
                     entries.push(entry(
                         NodeKind::Link,
                         false,
-                        Some(target_path.clone()),
+                        Some(target.path.clone()),
                         None,
                     ));
-                    let traversable = row.traverse == Some(true) && target_kind == NodeKind::Dir;
-                    (traversable && descend && visited.insert(target_path.clone()))
-                        .then_some(target_path)
+                    let traversable = row.traverse == Some(true) && target.kind == NodeKind::Dir;
+                    (traversable && descend && visited.insert(target.path.clone()))
+                        .then_some(target.path)
                 }
             };
             if let Some(physical) = next.filter(|_| descend) {
@@ -135,17 +127,15 @@ pub async fn tree(
 /// The folder's listing within the time budget: `None` once it has run out.
 async fn list_folder(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     folder: &Folder,
-    readable: Option<&[Uuid]>,
     per_dir: usize,
     deadline: Instant,
 ) -> AppResult<Option<FolderListing>> {
     if !limit_statement_time(conn, deadline).await? {
         return Ok(None);
     }
-    match visible_listing(conn, tenant, caller, &folder.physical, readable, per_dir).await {
+    match visible_listing(conn, access, &folder.physical, per_dir).await {
         Ok(listing) => Ok(Some(listing)),
         Err(error) if ran_out_of_time(&error, deadline) => Ok(None),
         Err(error) => Err(error),
@@ -154,15 +144,22 @@ async fn list_folder(
 
 async fn visible_listing(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     folder: &FsPath,
-    readable: Option<&[Uuid]>,
     per_dir: usize,
 ) -> AppResult<FolderListing> {
-    let mut children = list_children(conn, tenant, folder, readable, None, per_dir).await?;
+    let readable = access.readable(conn).await?;
+    let mut children = list_children(
+        conn,
+        access.tenant,
+        folder,
+        readable.as_deref(),
+        None,
+        per_dir,
+    )
+    .await?;
     let cut = children.len() > per_dir;
     children.truncate(per_dir);
-    let children = visible_children(conn, tenant, caller, folder, &children, readable).await?;
+    let children = visible_children(conn, access, folder, &children).await?;
     Ok(FolderListing { children, cut })
 }

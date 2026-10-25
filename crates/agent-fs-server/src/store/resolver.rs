@@ -138,9 +138,9 @@ fn evaluate_chain(
             }
             NodeKind::Link if !is_final || follow_final == FollowFinal::Yes => {
                 let target = row
-                    .target_path
-                    .as_deref()
-                    .and_then(|t| FsPath::parse(t).ok())
+                    .target
+                    .as_ref()
+                    .map(|target| target.path.clone())
                     .ok_or_else(|| AppError::not_found(requested))?;
                 return Ok(ChainOutcome::Follow {
                     link: TraversedLink {

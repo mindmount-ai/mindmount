@@ -14,7 +14,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
-use crate::store::access::{Access, Need, Perm, check_requested_path, link_target_visible};
+use crate::store::access::{Access, Need, Perm, check_requested_path};
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
 use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
 
@@ -393,10 +393,6 @@ struct PrefixRow {
     node: NodeRow,
     /// Byte length of the inline content; `None` for a blob file and for other nodes.
     content_bytes: Option<i32>,
-    /// Carrier of a link's target; `None` for other nodes.
-    target_carrier: Option<Uuid>,
-    /// Kind of a link's target; `None` for other nodes.
-    target_kind: Option<NodeKind>,
 }
 
 /// The node kinds a prefix walk returns: files, or with `include_links_and_anchors` also
@@ -417,37 +413,6 @@ fn walk_start(cursor: Option<&str>, prefix: &FsPath, physical: &FsPath) -> AppRe
         ));
     }
     Ok(cursor.rebase(prefix, physical).as_str().to_owned())
-}
-
-/// Whether the caller may see `row`: always for a file or an anchor (the walk only returns
-/// readable ones), and for a link only when its target is visible.
-async fn prefix_row_visible(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    row: &PrefixRow,
-    readable: Option<&[Uuid]>,
-) -> AppResult<bool> {
-    if row.node.kind != NodeKind::Link {
-        return Ok(true);
-    }
-    let (Some(target_path), Some(carrier), Some(kind)) = (
-        row.node.target_path.as_deref(),
-        row.target_carrier,
-        row.target_kind,
-    ) else {
-        return Ok(false);
-    };
-    link_target_visible(
-        conn,
-        tenant,
-        caller,
-        &stored_path(target_path)?,
-        carrier,
-        kind,
-        readable,
-    )
-    .await
 }
 
 /// Readable files under `prefix` in byte order, shown under the requested prefix, from after
@@ -485,8 +450,7 @@ async fn read_prefix(
     let mut lines = Vec::new();
     loop {
         let page: Vec<PrefixRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes,
-                    t.acl_node_id AS target_carrier, t.kind AS target_kind
+            "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes
              FROM {NODE_FROM}
              WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = ANY($6)
                AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
@@ -507,7 +471,8 @@ async fn read_prefix(
 
         let mut candidates = Vec::with_capacity(page.len());
         for row in &page {
-            if !prefix_row_visible(&mut tx, tenant, caller, row, readable.as_deref()).await? {
+            // The walk returns only readable files and anchors; a link also needs its target.
+            if !access.can_see_target(&mut tx, &row.node).await? {
                 continue;
             }
             let can_write = access.perm(&mut tx, row.node.acl_node_id).await?.write;

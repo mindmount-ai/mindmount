@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::listing::has_readable_descendant;
-use super::node::NodeRow;
+use super::node::{LinkTarget, NodeRow};
 use super::resolver::Resolved;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, Obstruction};
@@ -334,31 +334,47 @@ impl<'a> Access<'a> {
         let perm = self.check(conn, resolved, need).await?;
         Ok((file.clone(), perm))
     }
-}
 
-/// Whether a link may be shown, since its `link_target` names its target: the target must
-/// lie inside the token's paths and be readable, or, for a folder target, be visible through
-/// readable content below it, as `Access::folder_visibility` shows a folder. `stat`, `list`
-/// and `lookup` all decide with this.
-pub async fn link_target_visible(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    target_path: &FsPath,
-    target_carrier: Uuid,
-    target_kind: NodeKind,
-    readable: Option<&[Uuid]>,
-) -> AppResult<bool> {
-    if !paths_allow(caller, &[target_path]) {
-        return Ok(false);
+    /// Whether `node` may be shown as far as its link target goes: always for a file or a
+    /// folder, and for a link only when its target is visible (`target_visible`).
+    pub async fn can_see_target(
+        &mut self,
+        conn: &mut PgConnection,
+        node: &NodeRow,
+    ) -> AppResult<bool> {
+        if node.kind != NodeKind::Link {
+            return Ok(true);
+        }
+        let Some(target) = &node.target else {
+            return Ok(false);
+        };
+        self.target_visible(conn, target).await
     }
-    if readable.is_none_or(|ids| ids.contains(&target_carrier)) {
-        return Ok(true);
+
+    /// Whether a link to `target` may be shown, since its `link_target` names the target:
+    /// the target must lie inside the token's paths and be readable, or, for a folder
+    /// target, be visible through readable content below it, as `folder_visibility` shows a
+    /// folder. `stat`, `list`, `lookup` and the search scopes all decide with this.
+    pub async fn target_visible(
+        &mut self,
+        conn: &mut PgConnection,
+        target: &LinkTarget,
+    ) -> AppResult<bool> {
+        if !paths_allow(self.caller, &[&target.path]) {
+            return Ok(false);
+        }
+        let readable = self.readable(conn).await?;
+        if readable
+            .as_deref()
+            .is_none_or(|ids| ids.contains(&target.carrier))
+        {
+            return Ok(true);
+        }
+        if target.kind != NodeKind::Dir {
+            return Ok(false);
+        }
+        has_readable_descendant(conn, self.tenant, &target.path, readable.as_deref()).await
     }
-    if target_kind != NodeKind::Dir {
-        return Ok(false);
-    }
-    has_readable_descendant(conn, tenant, target_path, readable).await
 }
 
 /// What a caller who named a path directly may learn is there.

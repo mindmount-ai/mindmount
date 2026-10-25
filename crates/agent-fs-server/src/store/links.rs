@@ -4,12 +4,12 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Access, Perm, link_target_visible};
+use super::access::{Access, Perm};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
-use super::node::{NodeRow, fetch_node, has_descendants, stored_path};
+use super::node::{NodeRow, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -233,32 +233,21 @@ pub async fn delete_link(
 
 impl Access<'_> {
     /// The caller's permission on a link's target, or `None` when the link must stay hidden
-    /// (`link_target_visible`). A folder target seen only through readable content below it
+    /// (`target_visible`). A folder target seen only through readable content below it
     /// grants nothing on its own node.
     pub async fn link_target_perm(
         &mut self,
         conn: &mut PgConnection,
         link: &NodeRow,
     ) -> AppResult<Option<Perm>> {
-        let target_id = link
-            .target_id
+        let target = link
+            .target
+            .as_ref()
             .ok_or_else(|| AppError::internal("link without a target"))?;
-        let target = fetch_node(conn, self.tenant, target_id).await?;
-        let readable = self.readable(conn).await?;
-        let visible = link_target_visible(
-            conn,
-            self.tenant,
-            self.caller,
-            &stored_path(&target.path)?,
-            target.acl_node_id,
-            target.kind,
-            readable.as_deref(),
-        )
-        .await?;
-        if !visible {
+        if !self.target_visible(conn, target).await? {
             return Ok(None);
         }
-        let perm = self.perm(conn, target.acl_node_id).await?;
+        let perm = self.perm(conn, target.carrier).await?;
         Ok(Some(Perm {
             read: perm.read,
             write: perm.read && perm.write,

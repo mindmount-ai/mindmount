@@ -1,27 +1,37 @@
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind, etag};
 use chrono::{DateTime, Utc};
-use sqlx::PgConnection;
+use sqlx::postgres::PgRow;
+use sqlx::{FromRow, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 
-/// Every node column except `content`, plus the link target's path. Content is fetched only
-/// when a file body is actually read.
-pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, n.traverse, \
-     n.acl_node_id, n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
+/// Every node column except `content`, plus the link target's path, carrier and kind.
+/// Content is fetched only when a file body is actually read.
+pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
+     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
      n.version, n.snapshots, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
 
 pub const NODE_FROM: &str =
     "nodes n LEFT JOIN nodes t ON t.tenant_id = n.tenant_id AND t.id = n.target_id";
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// The node a link points at, as much of it as deciding whether the link may be shown needs.
+#[derive(Debug, Clone)]
+pub struct LinkTarget {
+    pub path: FsPath,
+    pub carrier: Uuid,
+    pub kind: NodeKind,
+}
+
+#[derive(Debug, Clone)]
 pub struct NodeRow {
     pub id: Uuid,
     pub path: String,
     pub kind: NodeKind,
     pub target_id: Option<Uuid>,
-    pub target_path: Option<String>,
+    /// The link's target, loaded with the link (`NODE_COLUMNS`); `None` for other nodes.
+    pub target: Option<LinkTarget>,
     pub traverse: Option<bool>,
     pub acl_node_id: Uuid,
     pub external_key: Option<String>,
@@ -36,6 +46,51 @@ pub struct NodeRow {
     pub modified_by: String,
     pub created_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
+}
+
+impl<'r> FromRow<'r, PgRow> for NodeRow {
+    fn from_row(row: &'r PgRow) -> sqlx::Result<Self> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            path: row.try_get("path")?,
+            kind: row.try_get("kind")?,
+            target_id: row.try_get("target_id")?,
+            target: link_target(row)?,
+            traverse: row.try_get("traverse")?,
+            acl_node_id: row.try_get("acl_node_id")?,
+            external_key: row.try_get("external_key")?,
+            blob_sha256: row.try_get("blob_sha256")?,
+            content_sha256: row.try_get("content_sha256")?,
+            size_bytes: row.try_get("size_bytes")?,
+            media_type: row.try_get("media_type")?,
+            version: row.try_get("version")?,
+            snapshots: row.try_get("snapshots")?,
+            metadata: row.try_get("metadata")?,
+            created_by: row.try_get("created_by")?,
+            modified_by: row.try_get("modified_by")?,
+            created_at: row.try_get("created_at")?,
+            modified_at: row.try_get("modified_at")?,
+        })
+    }
+}
+
+/// The target columns of `NODE_COLUMNS`, which the join sets exactly when the row is a link.
+fn link_target(row: &PgRow) -> sqlx::Result<Option<LinkTarget>> {
+    let path: Option<String> = row.try_get("target_path")?;
+    let carrier: Option<Uuid> = row.try_get("target_carrier")?;
+    let kind: Option<NodeKind> = row.try_get("target_kind")?;
+    let (Some(path), Some(carrier), Some(kind)) = (path, carrier, kind) else {
+        return Ok(None);
+    };
+    let path = FsPath::parse(&path).map_err(|error| sqlx::Error::ColumnDecode {
+        index: "target_path".to_owned(),
+        source: Box::new(error),
+    })?;
+    Ok(Some(LinkTarget {
+        path,
+        carrier,
+        kind,
+    }))
 }
 
 impl NodeRow {
@@ -66,10 +121,7 @@ impl NodeRow {
             modified_by: Some(self.modified_by.clone()),
             can_write,
             acl_id: Some(self.acl_node_id),
-            link_target: self
-                .target_path
-                .as_deref()
-                .and_then(|p| FsPath::parse(p).ok()),
+            link_target: self.target.as_ref().map(|target| target.path.clone()),
             traverse: self.traverse,
             metadata: Some(self.metadata.clone()),
         }

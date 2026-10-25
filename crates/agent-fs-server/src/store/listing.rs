@@ -5,9 +5,8 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::link_target_visible;
-use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow, has_descendants, stored_path};
-use crate::auth::Caller;
+use super::access::Access;
+use super::node::{LinkTarget, NODE_COLUMNS, NODE_FROM, NodeRow, has_descendants};
 use crate::error::AppResult;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -185,13 +184,8 @@ pub enum ChildNode {
     Implicit { unreadable_anchor: bool },
     /// A file or folder node the caller can read.
     Node(NodeRow),
-    /// A link whose target the caller may see (`link_target_visible`).
-    Link {
-        row: NodeRow,
-        target_path: FsPath,
-        target_carrier: Uuid,
-        target_kind: NodeKind,
-    },
+    /// A link whose target the caller may see (`Access::target_visible`).
+    Link { row: NodeRow, target: LinkTarget },
 }
 
 pub struct VisibleChild {
@@ -202,13 +196,11 @@ pub struct VisibleChild {
 /// The nodes behind `children` of the physical `folder`, in the same order. A link whose
 /// `link_target` would name a path the caller may not see is left out. `list` and `tree`
 /// both show a folder's children through this.
-pub async fn visible_children(
+pub(crate) async fn visible_children(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
+    access: &mut Access<'_>,
     folder: &FsPath,
     children: &[ListedChild],
-    readable: Option<&[Uuid]>,
 ) -> AppResult<Vec<VisibleChild>> {
     let child_prefix = folder.child_prefix();
     let child_paths: Vec<String> = children
@@ -218,7 +210,7 @@ pub async fn visible_children(
     let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
     )))
-    .bind(tenant)
+    .bind(access.tenant)
     .bind(&child_paths)
     .fetch_all(&mut *conn)
     .await?;
@@ -229,18 +221,6 @@ pub async fn visible_children(
         .map(|row| (row.path.rsplit('/').next().unwrap_or("").to_owned(), row))
         .collect();
 
-    let target_ids: Vec<Uuid> = rows.values().filter_map(|row| row.target_id).collect();
-    let targets: HashMap<Uuid, (Uuid, NodeKind)> = sqlx::query_as::<_, (Uuid, Uuid, NodeKind)>(
-        "SELECT id, acl_node_id, kind FROM nodes WHERE tenant_id = $1 AND id = ANY($2)",
-    )
-    .bind(tenant)
-    .bind(&target_ids)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .map(|(id, carrier, kind)| (id, (carrier, kind)))
-    .collect();
-
     let mut visible = Vec::with_capacity(children.len());
     for child in children {
         let row = rows.remove(&child.name);
@@ -249,36 +229,15 @@ pub async fn visible_children(
                 unreadable_anchor: row.is_some(),
             },
             (true, None) => continue,
-            (true, Some(row)) => match row.target_id {
-                None => ChildNode::Node(row),
-                Some(target) => {
-                    let (Some(target_path), Some((carrier, kind))) =
-                        (row.target_path.as_deref(), targets.get(&target))
-                    else {
-                        continue;
-                    };
-                    let target_path = stored_path(target_path)?;
-                    let shown = link_target_visible(
-                        conn,
-                        tenant,
-                        caller,
-                        &target_path,
-                        *carrier,
-                        *kind,
-                        readable,
-                    )
-                    .await?;
-                    if !shown {
-                        continue;
-                    }
-                    ChildNode::Link {
-                        row,
-                        target_path,
-                        target_carrier: *carrier,
-                        target_kind: *kind,
-                    }
+            (true, Some(row)) => {
+                if !access.can_see_target(conn, &row).await? {
+                    continue;
                 }
-            },
+                match row.target.clone() {
+                    None => ChildNode::Node(row),
+                    Some(target) => ChildNode::Link { row, target },
+                }
+            }
         };
         visible.push(VisibleChild {
             name: child.name.clone(),
