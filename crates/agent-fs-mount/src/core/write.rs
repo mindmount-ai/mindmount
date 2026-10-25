@@ -19,7 +19,7 @@ use crate::inodes::Origin;
 use crate::names::{NameCheck, check_new_name, join_errno};
 use crate::remote::Fresh;
 
-use super::{CachedWhole, Handle, MountCore, OwnChange, RecordOnFailure};
+use super::{Handle, MountCore, OwnChange, RecordOnFailure};
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
@@ -72,13 +72,7 @@ impl MountCore {
 
     /// Spec "The base ETag": the content this mount last served, else the current ETag.
     pub(crate) fn base_etag_for(&self, ino: Ino, current: Option<&str>) -> Option<String> {
-        let served = self
-            .inner
-            .files
-            .lock()
-            .unwrap()
-            .get(&ino)
-            .and_then(|file| file.served_etag.clone());
+        let served = self.inner.files.base_etag(ino);
         served.or_else(|| current.map(str::to_owned))
     }
 
@@ -150,14 +144,9 @@ impl MountCore {
         // Installing a write state happens under the file's InodeLock (Concurrency model
         // rule 1), even though a new name rarely has one yet.
         let _inode = self.lock_inode(ino).await;
-        let served_etag = state.base_etag.clone();
         self.inner
             .files
-            .lock()
-            .unwrap()
-            .entry(ino)
-            .or_default()
-            .served_etag = served_etag;
+            .set_served_etag(ino, state.base_etag.clone());
         let state = self.install_write(state);
         let fh = self.insert_write_handle(ino, state, mode);
         let attr = self.local_attr(ino, Kind::File, 0);
@@ -259,13 +248,7 @@ impl MountCore {
                 // A readable handle shows the program this version: the mount (one actor)
                 // has read it, so it is the base of the next save.
                 state.base_etag = Some(etag.clone());
-                self.inner
-                    .files
-                    .lock()
-                    .unwrap()
-                    .entry(ino)
-                    .or_default()
-                    .served_etag = Some(etag);
+                self.inner.files.set_served_etag(ino, Some(etag));
             }
         }
         state.publish_size();
@@ -603,14 +586,14 @@ impl MountCore {
             BufferMode::Whole if buffer_is_this_version => self.cache_saved(state, &meta),
             BufferMode::Whole => {}
         }
-        {
-            let mut files = self.inner.files.lock().unwrap();
-            let file = files.entry(state.ino).or_default();
-            file.served_etag = meta.etag.clone();
-            if buffer_is_this_version {
-                // The kernel's pages already hold what was just written.
-                file.kernel_version = version;
-            }
+        if buffer_is_this_version {
+            self.inner
+                .files
+                .note_saved_from_kernel(state.ino, meta.etag.clone(), version);
+        } else {
+            self.inner
+                .files
+                .set_served_etag(state.ino, meta.etag.clone());
         }
         self.apply_own_change(path, OwnChange::Wrote { meta });
     }
@@ -635,16 +618,7 @@ impl MountCore {
             .insert_from(key, state.buffer.file(), len)
             .is_ok()
         {
-            self.inner
-                .files
-                .lock()
-                .unwrap()
-                .entry(state.ino)
-                .or_default()
-                .cached = Some(CachedWhole {
-                key,
-                etag: etag.clone(),
-            });
+            self.inner.files.set_cached(state.ino, key, etag.clone());
         }
     }
 
@@ -718,21 +692,7 @@ impl MountCore {
         drop(guard);
         // Only the state this handle shared: a newer one (after a rejected save, or a create
         // over a name whose file was deleted elsewhere) belongs to other handles.
-        let installed = {
-            let mut files = self.inner.files.lock().unwrap();
-            match files.get_mut(&ino) {
-                Some(file)
-                    if file
-                        .write
-                        .as_ref()
-                        .is_some_and(|write| Arc::ptr_eq(&write.state, &state)) =>
-                {
-                    file.write = None;
-                    true
-                }
-                _ => false,
-            }
-        };
+        let installed = self.inner.files.uninstall_write(ino, &state);
         // An orphan's path may name a newer file by now: only a still-attached pending
         // create is detached.
         if installed && let Some((path, Origin::PendingCreate, false)) = &inode {

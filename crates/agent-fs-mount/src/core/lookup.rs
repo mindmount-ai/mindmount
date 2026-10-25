@@ -227,18 +227,11 @@ impl MountCore {
     /// Buffers with changes not saved yet. A buffer whose lock is held is being uploaded or
     /// loaded, so it counts as unsaved. Lost buffers were discarded and are not counted.
     fn dirty_buffer_count(&self) -> usize {
-        let writes: Vec<_> = self
-            .inner
+        self.inner
             .files
-            .lock()
-            .unwrap()
-            .values()
-            .filter_map(|file| file.write.clone())
-            .filter(|write| !write.facts.is_lost())
-            .collect();
-        writes
+            .live_writes()
             .iter()
-            .filter(|write| write.state.try_lock().map_or(true, |state| state.dirty))
+            .filter(|(_, write)| write.state.try_lock().map_or(true, |state| state.dirty))
             .count()
     }
 }

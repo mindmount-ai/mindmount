@@ -31,7 +31,8 @@ impl MountCore {
         let until = tokio::time::Instant::now() + deadline;
         let mut saves = JoinSet::new();
         let mut file_of_task = HashMap::new();
-        for (ino, write) in self.live_writes() {
+        // Lost buffers were discarded and reported when their save was rejected.
+        for (ino, write) in self.inner.files.live_writes() {
             let core = self.clone();
             let task = saves.spawn(async move {
                 tokio::time::timeout_at(until, core.save_for_shutdown(ino, &write)).await
@@ -52,18 +53,6 @@ impl MountCore {
             }
         }
         report
-    }
-
-    /// Lost buffers were discarded and reported when their save was rejected.
-    fn live_writes(&self) -> Vec<(Ino, InstalledWrite)> {
-        self.inner
-            .files
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(ino, file)| Some((*ino, file.write.clone()?)))
-            .filter(|(_, write)| !write.facts.is_lost())
-            .collect()
     }
 
     /// Takes the InodeLock first, like `flush` (Concurrency model rule 1), so it waits for an

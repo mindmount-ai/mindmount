@@ -296,15 +296,7 @@ impl MountCore {
 
     /// Files with a write state at or below `folder`, other than `folder` itself.
     fn writers_below(&self, folder: &FsPath) -> Vec<Ino> {
-        let writers: Vec<Ino> = self
-            .inner
-            .files
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, file)| file.write.is_some())
-            .map(|(ino, _)| *ino)
-            .collect();
+        let writers = self.inner.files.written_files();
         let inodes = self.inner.inodes.lock().unwrap();
         writers
             .into_iter()

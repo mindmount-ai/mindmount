@@ -13,7 +13,9 @@ use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 
-use super::{CachedWhole, ChunkFailure, ChunkFetch, Handle, MountCore, RecordOnFailure};
+use super::{
+    CachedWhole, ChunkFailure, ChunkFetch, Handle, KernelCopy, MountCore, RecordOnFailure,
+};
 
 pub(crate) enum ReadSource {
     /// A small file, whole, from the content cache.
@@ -254,11 +256,9 @@ impl MountCore {
     }
 
     fn cached_whole(&self, ino: Ino) -> Option<CachedWhole> {
-        let files = self.inner.files.lock().unwrap();
-        files
-            .get(&ino)?
-            .cached
-            .clone()
+        self.inner
+            .files
+            .cached(ino)
             .filter(|cached| self.inner.content.contains(&cached.key))
     }
 
@@ -270,13 +270,7 @@ impl MountCore {
         file: std::fs::File,
     ) -> Opened {
         let keep_cache = self.note_served(ino, key, &etag);
-        self.inner
-            .files
-            .lock()
-            .unwrap()
-            .entry(ino)
-            .or_default()
-            .cached = Some(CachedWhole { key, etag });
+        self.inner.files.set_cached(ino, key, etag);
         let fh = self.new_fh();
         self.inner.handles.lock().unwrap().insert(
             fh,
@@ -292,20 +286,13 @@ impl MountCore {
     /// whether the kernel's copy is still that version. A different version drops the
     /// kernel's attributes (so the size is re-read) and, by not keeping the cache, its pages.
     pub(crate) fn note_served(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
-        let version = ContentKey::whole(key.node_id, key.version);
-        let previous = {
-            let mut files = self.inner.files.lock().unwrap();
-            let state = files.entry(ino).or_default();
-            state.served_etag = Some(etag.to_owned());
-            state.kernel_version.replace(version)
-        };
-        match previous {
-            Some(previous) if previous == version => true,
-            Some(_) => {
+        match self.inner.files.note_served(ino, key, etag) {
+            KernelCopy::Current => true,
+            KernelCopy::Outdated => {
                 self.inner.notifier.inval_inode(ino);
                 false
             }
-            None => false,
+            KernelCopy::Unknown => false,
         }
     }
 
