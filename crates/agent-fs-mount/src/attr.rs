@@ -194,10 +194,10 @@ pub struct Opened {
 impl Opened {
     /// A handle whose content the kernel must read anew.
     pub fn fresh(fh: u64) -> Self {
-        Self::keeping_cache(fh, false)
+        Self::new(fh, false)
     }
 
-    pub fn keeping_cache(fh: u64, keep_cache: bool) -> Self {
+    pub fn new(fh: u64, keep_cache: bool) -> Self {
         Self {
             fh,
             keep_cache,

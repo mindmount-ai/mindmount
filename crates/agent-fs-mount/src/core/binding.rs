@@ -37,8 +37,9 @@ impl Binding {
         }
     }
 
-    pub fn is_orphaned(&self) -> bool {
-        matches!(self, Self::Orphaned)
+    /// Whether `ino` is `Orphaned` in `inodes`, without building the binding.
+    pub fn is_orphaned_in(inodes: &InodeTable, ino: Ino) -> bool {
+        VirtualNode::from_ino(ino).is_none() && inodes.get(ino).is_some_and(|inode| inode.orphaned)
     }
 
     /// The origin of an inode still named by `path`: `ENOENT` if a rename or unlink that held
@@ -89,7 +90,9 @@ mod tests {
         let ino = inodes.ino_for(&p("/a.txt"), Kind::File);
         inodes.detach(&p("/a.txt"));
         assert_eq!(Binding::of(&inodes, ino), Binding::Orphaned);
-        assert!(Binding::of(&inodes, ino).is_orphaned());
+        assert!(Binding::is_orphaned_in(&inodes, ino));
+        assert!(!Binding::is_orphaned_in(&inodes, ROOT_INO));
+        assert!(!Binding::is_orphaned_in(&inodes, NEVER_HANDED_OUT));
     }
 
     #[test]

@@ -631,7 +631,7 @@ mod tests {
 
     #[test]
     fn open_flags_carry_cache_decisions() {
-        let opened = Opened::keeping_cache(1, true);
+        let opened = Opened::new(1, true);
         assert_eq!(fopen_flags(&opened), FopenFlags::FOPEN_KEEP_CACHE);
     }
 

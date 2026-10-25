@@ -127,11 +127,6 @@ pub fn is_not_found(error: &ClientError) -> bool {
     matches!(error, ClientError::Api { status: 404, .. })
 }
 
-pub fn is_version_conflict(error: &ClientError) -> bool {
-    matches!(error, ClientError::Api { status: 412, .. })
-        || error.code() == Some(ErrorCode::VersionConflict)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

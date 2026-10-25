@@ -15,8 +15,8 @@ use crate::content::ContentKey;
 use crate::meta::MetaCache;
 use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
 
-/// The prefetch state, behind one lock. Lock order: this before `meta` (`install`), never
-/// the reverse; no other lock is taken while it is held.
+/// The prefetch state, behind one lock. Lock order: this, then `meta` (`install`) or a
+/// snapshot's `stale` lock; never the reverse, and nothing else while held.
 pub(crate) struct SubtreePrefetcher {
     /// A subtree read older than this is expired.
     freshness: Duration,

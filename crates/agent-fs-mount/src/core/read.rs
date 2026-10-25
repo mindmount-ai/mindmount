@@ -276,7 +276,7 @@ impl MountCore {
                 source: ReadSource::Whole(Arc::new(file)),
             },
         );
-        Opened::keeping_cache(fh, keep_cache)
+        Opened::new(fh, keep_cache)
     }
 
     /// Records the version served to the program (the base of a later save) and decides
@@ -318,7 +318,7 @@ impl MountCore {
                 source: ReadSource::Ranged(Arc::new(file)),
             },
         );
-        Ok(Opened::keeping_cache(fh, keep_cache))
+        Ok(Opened::new(fh, keep_cache))
     }
 
     async fn read_ranged(

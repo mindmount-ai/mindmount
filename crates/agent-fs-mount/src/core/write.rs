@@ -298,6 +298,7 @@ impl MountCore {
         state: &mut WriteState,
         mode: OpenMode,
     ) -> Result<(), Errno> {
+        debug_assert_eq!(inode.ino(), state.ino);
         if mode.truncate {
             self.truncate_buffer(inode, state, 0).await?;
         } else if mode.read {
@@ -444,7 +445,7 @@ impl MountCore {
                 }
                 // An orphan's path names another file or nothing; only a handle whose save
                 // was rejected (its buffer discarded) gets here.
-                None if self.binding(ino).is_orphaned() => return Err(Errno::ESTALE),
+                None if self.is_orphaned(ino) => return Err(Errno::ESTALE),
                 None => self.truncate_closed_file(&inode, size).await?,
             }
         }
@@ -459,6 +460,7 @@ impl MountCore {
         state: &mut WriteState,
         size: u64,
     ) -> Result<(), Errno> {
+        debug_assert_eq!(inode.ino(), state.ino);
         state.ensure_live()?;
         if matches!(state.mode(), BufferMode::Append { .. }) {
             if state.pending().is_some() {

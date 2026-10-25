@@ -103,6 +103,7 @@ impl FileTable {
             .and_then(|file| file.served_etag.clone())
     }
 
+    /// Remembers `key` (with its ETag) as the whole version last cached for the file.
     pub fn set_cached(&self, ino: Ino, key: ContentKey, etag: String) {
         self.files.lock().unwrap().entry(ino).or_default().cached = Some(CachedWhole { key, etag });
     }

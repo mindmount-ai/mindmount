@@ -7,7 +7,7 @@ use crate::attr::{Attr, BLOCK_SIZE, Entry, Ino, Kind, Lookup, ROOT_INO, StatFs};
 use crate::errno::Errno;
 use crate::names::MAX_NAME_BYTES;
 
-use super::{MountCore, VirtualNode};
+use super::{Binding, MountCore, VirtualNode};
 
 /// 1 TiB: reported as both the size and the free space of the mount.
 const SYNTHETIC_CAPACITY_BYTES: u64 = 1 << 40;
@@ -44,10 +44,11 @@ impl MountCore {
         }
         // Spec "Buffers belong to the inode": an unlinked or replaced file still answers for
         // its open handles, never by its old path.
-        if self.binding(ino).is_orphaned() {
-            return Ok(self.entry(self.orphan_attr(ino)?));
-        }
-        let path = self.path_of(ino)?;
+        let path = match self.binding(ino) {
+            Binding::Live { path, .. } => path,
+            Binding::Orphaned => return Ok(self.entry(self.orphan_attr(ino)?)),
+            Binding::Virtual(_) | Binding::Unknown => return Err(Errno::ENOENT),
+        };
         if let Some(entry) = self.local_entry(&path) {
             return Ok(self.entry(self.own_attr(ino, entry.attr)?));
         }

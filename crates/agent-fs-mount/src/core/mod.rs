@@ -69,8 +69,7 @@ pub(crate) struct Inner {
     pub remote: Remote,
     pub notifier: Arc<dyn KernelNotifier>,
     pub inodes: Mutex<InodeTable>,
-    /// Taken while the prefetcher's lock is held (`SubtreePrefetcher::install`); that lock
-    /// is never taken while this is held.
+    /// Taken after the prefetcher's lock (`SubtreePrefetcher::install`), never before it.
     pub meta: Mutex<MetaCache>,
     pub errors: ErrorLog,
     pub next_fh: AtomicU64,
@@ -308,6 +307,11 @@ impl MountCore {
         Binding::of(&self.inner.inodes.lock().unwrap(), ino)
     }
 
+    /// Whether `ino` is `Binding::Orphaned`, without cloning its path.
+    pub(crate) fn is_orphaned(&self, ino: Ino) -> bool {
+        Binding::is_orphaned_in(&self.inner.inodes.lock().unwrap(), ino)
+    }
+
     /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
     /// An answer older than this mount's own change of the path is asked for again once.
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
@@ -396,7 +400,9 @@ impl MountCore {
 
     /// Forgets what this mount remembered about a file that was unlinked or replaced, once
     /// no write state needs it. Its inode number is never handed out again, so nothing else
-    /// will ask. Callers hold the file's InodeLock, so no open for write races the check.
+    /// will ask. `forget_unless_written` checks and removes under the file-table lock, so an
+    /// installed write state is never dropped. A caller without the file's InodeLock may drop
+    /// facts a concurrent open had not installed yet, which is harmless for an orphan.
     pub(crate) fn forget_orphaned_file(&self, ino: Ino) {
         if matches!(self.binding(ino), Binding::Live { .. }) {
             return;
