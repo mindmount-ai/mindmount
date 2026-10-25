@@ -56,9 +56,10 @@ impl OwnChangeLog {
         }
     }
 
-    /// This mount changed `path`, within `scope`, at `at`.
+    /// This mount changed `path`, within `scope`, at `at`. A note never moves a time back:
+    /// two changes stamped in one order may be noted in the other.
     pub fn note(&mut self, path: &FsPath, scope: Scope, at: Instant) {
-        self.latest_change = Some(at);
+        self.latest_change = self.latest_change.max(Some(at));
         self.record(path, scope, at, Some(at));
     }
 
@@ -102,11 +103,12 @@ impl OwnChangeLog {
         } else {
             scope
         };
-        let changed_at = changed_at.or(earlier.and_then(|noted| noted.changed_at));
+        let changed_at = changed_at.max(earlier.and_then(|noted| noted.changed_at));
+        let noted_at = earlier.map_or(at, |noted| noted.at.max(at));
         self.noted.insert(
             path.clone(),
             Noted {
-                at,
+                at: noted_at,
                 scope,
                 changed_at,
             },
@@ -188,8 +190,9 @@ impl MountCore {
     /// Records and logs the change (and the folders above it) under one metadata lock.
     fn apply_to_meta(&self, path: &FsPath, change: OwnChange, changed: &[FsPath]) {
         let reaches_folders_above = change.reaches_folders_above();
-        let at = Instant::now();
         let mut meta = self.inner.meta.lock().unwrap();
+        // Stamped under the lock, so changes are logged in the order of their times.
+        let at = Instant::now();
         match change {
             OwnChange::Created { meta: record } | OwnChange::Wrote { meta: record } => {
                 meta.put_own(path.clone(), record, at);
@@ -339,6 +342,29 @@ mod tests {
             log.changed_since(&p("/a"), first - Duration::from_millis(1)),
             "a metadata answer still sees it"
         );
+    }
+
+    #[test]
+    fn a_note_stamped_earlier_never_moves_a_time_back() {
+        let mut log = OwnChangeLog::new(SUBTREE_WINDOW);
+        let earlier = Instant::now();
+        let later = earlier + Duration::from_millis(10);
+        log.note(&p("/a/f"), Scope::Path, later);
+        log.note_folders_above(&p("/a/f"), later);
+        log.note(&p("/a/g"), Scope::Path, earlier);
+        log.note_folders_above(&p("/a/g"), earlier);
+        log.note(&p("/a/f"), Scope::Path, earlier);
+        let between = earlier + Duration::from_millis(5);
+        assert!(
+            log.changed_since(&p("/a"), between),
+            "the folder keeps the later note"
+        );
+        assert!(
+            log.changed_since(&p("/a/f"), between),
+            "the path keeps the later note"
+        );
+        assert_eq!(log.latest_change, Some(later));
+        assert_eq!(changes(&log, between), ["/a/f"]);
     }
 
     /// Puts `count` changes noted at `at` into the log, without pruning.
