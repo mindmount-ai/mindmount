@@ -13,7 +13,7 @@ use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 
-use super::{ChunkFailure, ChunkFetch, Handle, MountCore};
+use super::{ChunkFailure, ChunkFetch, Handle, MountCore, RecordOnFailure};
 
 pub(crate) enum ReadSource {
     /// A small file, whole, from the content cache.
@@ -200,7 +200,7 @@ impl MountCore {
                         }
                         Fetched::NotModified => {
                             return Err(self.log_failure(
-                                "read",
+                                Op::Read,
                                 path,
                                 Errno::EIO,
                                 "not modified answer to an unconditional GET",
@@ -226,12 +226,7 @@ impl MountCore {
                 if is_not_found(&error) {
                     self.inner.meta.lock().unwrap().invalidate(path);
                 }
-                self.log_failure(
-                    "fetch",
-                    path,
-                    errno_for(&error, Op::Lookup),
-                    &error.to_string(),
-                )
+                self.remote_failure(Op::Fetch, path, &error, RecordOnFailure::DropIfNotFound)
             })
     }
 
@@ -244,7 +239,12 @@ impl MountCore {
         etag: String,
     ) -> Result<(ContentKey, String, std::fs::File), Errno> {
         let (node, version) = parse_etag(&etag).ok_or_else(|| {
-            self.log_failure("read", path, Errno::EIO, &format!("unreadable ETag {etag}"))
+            self.log_failure(
+                Op::Read,
+                path,
+                Errno::EIO,
+                &format!("unreadable ETag {etag}"),
+            )
         })?;
         let key = ContentKey::whole(node, version);
         if Some(key) != recorded {
@@ -253,11 +253,10 @@ impl MountCore {
             self.inner.meta.lock().unwrap().invalidate(path);
             self.inner.notifier.inval_inode(ino);
         }
-        let file = self
-            .inner
-            .content
-            .insert(key, bytes)
-            .map_err(|error| self.log_failure("read", path, Errno::EIO, &error.to_string()))?;
+        let file =
+            self.inner.content.insert(key, bytes).map_err(|error| {
+                self.log_failure(Op::Read, path, Errno::EIO, &error.to_string())
+            })?;
         Ok((key, etag, file))
     }
 
@@ -393,7 +392,7 @@ impl MountCore {
         let path = self
             .path_of(ino)
             .unwrap_or_else(|_| self.inner.config.root.clone());
-        self.log_failure("read", &path, failure.errno, &failure.detail)
+        self.log_failure(Op::Read, &path, failure.errno, &failure.detail)
     }
 
     /// Bytes `from..to` of one chunk: only those bytes from a cached chunk, else a slice of

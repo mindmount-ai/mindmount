@@ -6,12 +6,12 @@ use agent_fs_proto::types::EntryMeta;
 use crate::attr::{
     Attr, DirItem, ERRORS_FILE_INO, Ino, Kind, ROOT_INO, STATUS_DIR_INO, STATUS_FILE_INO,
 };
-use crate::errno::{Errno, Op, errno_for, is_not_found};
+use crate::errno::{Errno, Op, is_not_found};
 use crate::inodes::Origin;
 use crate::names::{STATUS_DIR_NAME, join_errno};
 
-use super::MountCore;
 use super::lookup::{ERRORS_FILE_NAME, STATUS_FILE_NAME};
+use super::{MountCore, RecordOnFailure};
 
 impl MountCore {
     /// Lists the folder now (spec: each `opendir` re-lists) and keeps the result for
@@ -126,12 +126,7 @@ impl MountCore {
                 // A folder removed remotely lists as empty instead of failing `ls`.
                 Err(error) if is_not_found(&error) => return Ok(entries),
                 Err(error) => {
-                    return Err(self.log_failure(
-                        "list",
-                        path,
-                        errno_for(&error, Op::List),
-                        &error.to_string(),
-                    ));
+                    return Err(self.remote_failure(Op::List, path, &error, RecordOnFailure::Keep));
                 }
             };
             for meta in page.entries {

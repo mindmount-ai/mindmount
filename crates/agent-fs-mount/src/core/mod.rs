@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use agent_fs_client::Client;
+use agent_fs_client::{Client, ClientError};
 use agent_fs_proto::api::ReadBatchItem;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
@@ -106,6 +106,17 @@ pub(crate) type ChunkFetch = tokio::sync::OnceCell<Result<bytes::Bytes, ChunkFai
 pub(crate) struct ChunkFailure {
     pub errno: Errno,
     pub detail: String,
+}
+
+/// What a failed request says about the path's metadata record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordOnFailure {
+    /// The failure says nothing about the record.
+    Keep,
+    /// An `ESTALE`: the record named a version that is gone, so the kernel's retry re-stats.
+    DropIfStale,
+    /// A real `404`: the path is gone.
+    DropIfNotFound,
 }
 
 /// Per-file facts the mount remembers between opens.
@@ -370,11 +381,11 @@ impl MountCore {
                 Ok(meta) => Some(meta),
                 Err(error) if is_not_found(&error) => None,
                 Err(error) => {
-                    return Err(self.log_failure(
-                        "stat",
+                    return Err(self.remote_failure(
+                        Op::Lookup,
                         path,
-                        errno_for(&error, Op::Lookup),
-                        &error.to_string(),
+                        &error,
+                        RecordOnFailure::Keep,
                     ));
                 }
             };
@@ -708,13 +719,34 @@ impl MountCore {
         self.inner.work_dir.path().join(BUFFERS_DIR_NAME)
     }
 
+    /// A request about `path` failed: maps the error, drops the path's record when
+    /// `record` says the failure proved it wrong, and logs the failure.
+    pub(crate) fn remote_failure(
+        &self,
+        op: Op,
+        path: &FsPath,
+        error: &ClientError,
+        record: RecordOnFailure,
+    ) -> Errno {
+        let errno = errno_for(error, op);
+        let proved_wrong = match record {
+            RecordOnFailure::Keep => false,
+            RecordOnFailure::DropIfStale => errno == Errno::ESTALE,
+            RecordOnFailure::DropIfNotFound => is_not_found(error),
+        };
+        if proved_wrong {
+            self.inner.meta.lock().unwrap().invalidate(path);
+        }
+        self.log_failure(op, path, errno, &error.to_string())
+    }
+
     /// Records failures worth reading later (spec: errors file and log); returns the errno.
-    pub(crate) fn log_failure(&self, op: &str, path: &FsPath, errno: Errno, detail: &str) -> Errno {
+    pub(crate) fn log_failure(&self, op: Op, path: &FsPath, errno: Errno, detail: &str) -> Errno {
         if matches!(
             errno,
             Errno::EIO | Errno::ETIMEDOUT | Errno::ESTALE | Errno::EACCES
         ) {
-            self.inner.errors.record(op, path, errno, detail);
+            self.inner.errors.record(op.label(), path, errno, detail);
         }
         errno
     }

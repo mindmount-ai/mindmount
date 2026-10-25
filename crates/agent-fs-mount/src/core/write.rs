@@ -19,7 +19,7 @@ use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::names::{NameCheck, check_new_name, join_errno};
 
-use super::{Handle, MountCore};
+use super::{Handle, MountCore, RecordOnFailure};
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
@@ -132,8 +132,7 @@ impl MountCore {
                 )
                 .await
                 .map_err(|error| {
-                    let errno = errno_for(&error, Op::ExclusiveCreate);
-                    self.log_failure("create", &path, errno, &error.to_string())
+                    self.remote_failure(Op::ExclusiveCreate, &path, &error, RecordOnFailure::Keep)
                 })?;
             state.base_etag = meta.etag.clone();
             self.inner.inodes.lock().unwrap().mark_on_server(&path);
@@ -325,12 +324,7 @@ impl MountCore {
                 .read_range(path, start..end, etag)
                 .await
                 .map_err(|error| {
-                    let errno = errno_for(&error, Op::Read);
-                    if errno == Errno::ESTALE {
-                        // The record named a version that is gone: the kernel's retry re-stats.
-                        self.inner.meta.lock().unwrap().invalidate(path);
-                    }
-                    self.log_failure("load", path, errno, &error.to_string())
+                    self.remote_failure(Op::Load, path, &error, RecordOnFailure::DropIfStale)
                 })?;
             buffer.write_at(start, &chunk).map_err(local)?;
             start = end;
@@ -460,7 +454,7 @@ impl MountCore {
             return Ok(());
         }
         let path = self.path_of(state.ino)?;
-        Err(self.log_failure("append", &path, Errno::EIO, APPEND_OUTCOME_UNKNOWN))
+        Err(self.log_failure(Op::Append, &path, Errno::EIO, APPEND_OUTCOME_UNKNOWN))
     }
 
     /// An append-only buffer becomes a whole-file buffer: old content (pinned to the base
@@ -473,7 +467,7 @@ impl MountCore {
         self.check_append_settled(state)?;
         let path = self.path_of(state.ino)?;
         let Some(base) = state.base_etag.clone() else {
-            return Err(self.log_failure("append", &path, Errno::EIO, APPEND_WITHOUT_BASE));
+            return Err(self.log_failure(Op::Append, &path, Errno::EIO, APPEND_WITHOUT_BASE));
         };
         let mut whole = self.new_buffer(&path)?;
         if let Err(errno) = self.load_into(&path, &base, base_size, &mut whole).await {
@@ -533,7 +527,7 @@ impl MountCore {
         let (result, sent_len, sent_sha) = match state.mode {
             BufferMode::Append { base_size } => {
                 let Some(base) = state.base_etag.clone() else {
-                    return Err(self.log_failure("save", path, Errno::EIO, APPEND_WITHOUT_BASE));
+                    return Err(self.log_failure(Op::Save, path, Errno::EIO, APPEND_WITHOUT_BASE));
                 };
                 // Appended bytes never change: a retry re-sends exactly what was sent before.
                 let sent_len = retrying.map_or(state.buffer.len(), |pending| pending.sent_len);
@@ -585,11 +579,11 @@ impl MountCore {
                 if errno == Errno::ESTALE {
                     state.mark_lost();
                     let detail = self.conflict_detail(path, state.base_etag.as_deref()).await;
-                    return Err(self.log_failure("save", path, errno, &detail));
+                    return Err(self.log_failure(Op::Save, path, errno, &detail));
                 }
                 // Kept dirty: the next flush or fsync tries again (with the same key if the
                 // outcome is unknown).
-                Err(self.log_failure("save", path, errno, &error.to_string()))
+                Err(self.remote_failure(Op::Save, path, &error, RecordOnFailure::Keep))
             }
         }
     }

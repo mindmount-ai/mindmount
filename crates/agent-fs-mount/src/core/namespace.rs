@@ -8,7 +8,7 @@ use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::names::{STATUS_DIR_NAME, join_errno};
 
-use super::MountCore;
+use super::{MountCore, RecordOnFailure};
 
 /// What `rename` found at the destination.
 enum Target {
@@ -99,12 +99,7 @@ impl MountCore {
             .list_page(&path, None)
             .await
             .map_err(|error| {
-                self.log_failure(
-                    "rmdir",
-                    &path,
-                    errno_for(&error, Op::List),
-                    &error.to_string(),
-                )
+                self.remote_failure(Op::RmdirCheck, &path, &error, RecordOnFailure::Keep)
             })?;
         if page.entries.is_empty() {
             Err(Errno::EPERM)
@@ -154,8 +149,7 @@ impl MountCore {
             .delete(&path, base, Uuid::new_v4())
             .await
             .map_err(|error| {
-                let errno = errno_for(&error, Op::Delete);
-                self.log_failure("unlink", &path, errno, &error.to_string())
+                self.remote_failure(Op::Delete, &path, &error, RecordOnFailure::Keep)
             })?;
         let removed = self.inner.inodes.lock().unwrap().detach(&path);
         if let Some(removed) = removed {
@@ -324,7 +318,7 @@ impl MountCore {
             Errno::EEXIST if !overwrite => Errno::ESTALE,
             errno => errno,
         };
-        Err(self.log_failure("rename", to, errno, &format!("from {from}: {error}")))
+        Err(self.log_failure(Op::Move, to, errno, &format!("from {from}: {error}")))
     }
 
     /// Files with a write state at or below `folder`, other than `folder` itself.
