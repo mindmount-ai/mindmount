@@ -64,18 +64,18 @@ pub async fn tree_handler(
     let path = parse_query_path(&query.path)?;
     let depth = query
         .depth
-        .unwrap_or(limits.tree_default_depth)
-        .min(limits.tree_max_depth)
+        .unwrap_or(limits.listing.tree_default_depth)
+        .min(limits.listing.tree_max_depth)
         .max(1);
     let per_dir = query
         .per_dir
-        .unwrap_or(limits.tree_per_dir)
-        .min(limits.list_max)
+        .unwrap_or(limits.listing.tree_per_dir)
+        .min(limits.listing.list_max)
         .max(1);
     let limit = query
         .limit
-        .unwrap_or(limits.tree_max_entries)
-        .min(limits.tree_max_entries)
+        .unwrap_or(limits.listing.tree_max_entries)
+        .min(limits.listing.tree_max_entries)
         .max(1);
     Ok(Json(
         tree(&state, tenant, &caller, &path, depth, per_dir, limit).await?,

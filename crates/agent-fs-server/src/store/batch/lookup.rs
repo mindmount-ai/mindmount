@@ -20,7 +20,7 @@ pub async fn lookup(
 ) -> AppResult<Vec<EntryMeta>> {
     let ids = request.node_ids.as_deref().unwrap_or_default();
     let keys = request.external_keys.as_deref().unwrap_or_default();
-    let max = state.config.limits.batch_max_paths;
+    let max = state.config.limits.batch.batch_max_paths;
     if ids.len() + keys.len() > max {
         return Err(AppError::too_large(format!(
             "at most {max} ids and keys per lookup"

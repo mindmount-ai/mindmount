@@ -31,9 +31,9 @@ impl Budget {
     fn new(limits: &Limits, max_bytes: Option<usize>) -> Self {
         Self {
             remaining_bytes: max_bytes
-                .unwrap_or(limits.read_batch_max_bytes)
-                .min(limits.read_batch_max_bytes),
-            remaining_lines: limits.batch_max_paths,
+                .unwrap_or(limits.batch.read_batch_max_bytes)
+                .min(limits.batch.read_batch_max_bytes),
+            remaining_lines: limits.batch.batch_max_paths,
             complete: true,
         }
     }
@@ -78,10 +78,10 @@ pub async fn read_batch(
     let mut budget = Budget::new(limits, request.max_bytes);
     let mut lines = match target {
         ReadBatchTarget::Paths(paths) => {
-            if paths.len() > limits.batch_max_paths {
+            if paths.len() > limits.batch.batch_max_paths {
                 return Err(AppError::too_large(format!(
                     "at most {} paths per read-batch",
-                    limits.batch_max_paths
+                    limits.batch.batch_max_paths
                 )));
             }
             read_paths(
@@ -342,7 +342,7 @@ async fn read_paths(
         &mut tx,
         tenant,
         &to_resolve,
-        state.config.limits.max_link_hops,
+        state.config.limits.links.max_link_hops,
     )
     .await?
     .into_iter();
@@ -434,7 +434,7 @@ async fn read_prefix(
         tenant,
         prefix,
         FollowFinal::Yes,
-        state.config.limits.max_link_hops,
+        state.config.limits.links.max_link_hops,
     )
     .await?;
     let mut access = Access::new(tenant, caller);

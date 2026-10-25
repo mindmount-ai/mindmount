@@ -315,7 +315,7 @@ pub async fn move_path(
             "the root cannot be moved or replaced",
         ));
     }
-    let max_hops = state.config.limits.max_link_hops;
+    let max_hops = state.config.limits.links.max_link_hops;
     let lock = LockMove { from, to };
     with_locked_retry(
         state,

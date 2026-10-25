@@ -717,7 +717,7 @@ async fn read_batch_charges_each_line_at_its_serialized_size() {
 
 #[tokio::test]
 async fn empty_files_still_consume_the_budget_and_the_entry_cap() {
-    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 10).await;
+    let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 10).await;
     let items: Vec<_> = (0..20)
         .map(|i| item(&format!("/empty/e{i:02}.md"), ""))
         .collect();
@@ -736,7 +736,7 @@ async fn empty_files_still_consume_the_budget_and_the_entry_cap() {
 
 #[tokio::test]
 async fn read_batch_rejects_ambiguous_and_oversized_requests() {
-    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 2).await;
+    let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 2).await;
     let both = ReadBatchRequest {
         paths: Some(vec![FsPath::parse("/a").unwrap()]),
         prefix: Some(FsPath::parse("/a").unwrap()),
@@ -1069,7 +1069,7 @@ async fn lookup_keeps_the_tokens_paths_restriction() {
 
 #[tokio::test]
 async fn lookup_rejects_too_many_ids_and_keys() {
-    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 2).await;
+    let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 2).await;
     let request = LookupRequest {
         node_ids: Some(vec![uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]),
         external_keys: Some(vec!["k".into()]),
@@ -1162,7 +1162,7 @@ fn next_cursor(lines: &[ReadBatchLine]) -> Option<String> {
 
 #[tokio::test]
 async fn a_subtree_read_pages_through_everything_once_in_order() {
-    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 10).await;
+    let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 10).await;
     let mut expected = Vec::new();
     for i in 0..25 {
         let path = format!("/t/{:02}/f.md", i);
@@ -1343,7 +1343,7 @@ async fn a_subtree_cursor_resumes_after_a_path_that_is_gone() {
 
 #[tokio::test]
 async fn a_subtree_read_through_a_link_pages_with_shown_paths() {
-    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 2).await;
+    let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 2).await;
     for name in ["a", "b", "c"] {
         app.root().put_text(&format!("/real/{name}.md"), "x").await;
     }
@@ -1426,7 +1426,7 @@ async fn a_subtree_read_leaves_out_links_whose_target_is_outside_the_token_paths
 
 #[tokio::test]
 async fn paging_a_subtree_under_concurrent_writes_stays_ordered_without_duplicates() {
-    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 7).await;
+    let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 7).await;
     for i in 0..40 {
         app.root().put_text(&format!("/live/{i:03}.md"), "x").await;
     }

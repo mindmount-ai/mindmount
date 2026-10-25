@@ -214,7 +214,7 @@ pub async fn stat(
     caller: &Caller,
     path: &FsPath,
 ) -> AppResult<EntryMeta> {
-    let max_hops = state.config.limits.max_link_hops;
+    let max_hops = state.config.limits.links.max_link_hops;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, path, FollowFinal::No, max_hops).await?;
     let mut access = Access::new(tenant, caller);

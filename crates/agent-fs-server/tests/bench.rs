@@ -87,7 +87,7 @@ async fn send_together(app: &TestApp, requests: Vec<Request>) {
 /// each kind of request in waves as wide as the pool, so each connection has prepared the
 /// statements before sampling starts.
 async fn warm_up(app: &TestApp, kinds: &[&dyn Fn(usize) -> RequestBuilder]) {
-    let connections = app.state.config.limits.db_max_connections as usize;
+    let connections = app.state.config.limits.database.db_max_connections as usize;
     let opened = join_all((0..connections).map(|_| app.state.db.pool().acquire())).await;
     assert!(opened.iter().all(Result::is_ok));
     drop(opened);

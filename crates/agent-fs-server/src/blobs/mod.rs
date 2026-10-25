@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use uuid::Uuid;
 
-use crate::config::{BlobBackend, BlobConfig, Limits};
+use crate::config::{BlobBackend, BlobConfig, UploadLimits};
 use crate::error::AppError;
 pub use s3::S3BlobStore;
 
@@ -103,7 +103,7 @@ pub trait BlobStore: Send + Sync {
 
 pub fn build_blob_store(
     config: &BlobConfig,
-    limits: &Limits,
+    limits: &UploadLimits,
 ) -> Result<Arc<dyn BlobStore>, BlobError> {
     match config.backend {
         BlobBackend::S3 => Ok(Arc::new(S3BlobStore::new(config, limits)?)),

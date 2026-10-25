@@ -183,7 +183,7 @@ pub async fn delete_anchor(
     request: &RequestContext,
     path: &FsPath,
 ) -> AppResult<()> {
-    let max_hops = state.config.limits.max_link_hops;
+    let max_hops = state.config.limits.links.max_link_hops;
     let target = LockPath {
         path,
         follow: FollowFinal::Yes,

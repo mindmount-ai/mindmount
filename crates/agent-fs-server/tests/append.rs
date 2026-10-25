@@ -188,7 +188,7 @@ async fn append_answers_like_a_read_for_what_is_not_a_writable_file() {
 
 #[tokio::test]
 async fn append_beyond_the_file_size_limit_is_413() {
-    let app = TestApp::spawn_with(|config| config.limits.max_file_bytes = 100).await;
+    let app = TestApp::spawn_with(|config| config.limits.upload.max_file_bytes = 100).await;
     let etag = etag_of(&app.root().put_text("/f.md", &"a".repeat(90)).await);
     let response = append(&app.root(), "/f.md", Some(&etag), "b".repeat(20)).await;
     assert_eq!(response.status(), 413);

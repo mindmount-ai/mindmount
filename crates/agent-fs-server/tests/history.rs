@@ -505,7 +505,10 @@ const LARGE_LOG_ROWS: i64 = 300_000;
 /// out, the answer is 503 with Retry-After, not a request that runs for as long as it takes.
 #[tokio::test]
 async fn the_change_log_query_is_bounded_by_the_time_budget() {
-    let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 1).await;
+    let app = TestApp::spawn_with(|config| {
+        config.limits.search.search_time_budget = std::time::Duration::from_millis(1)
+    })
+    .await;
     app.root().put_text("/big/seed.md", "x").await;
     app.owner_sql(&format!(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)

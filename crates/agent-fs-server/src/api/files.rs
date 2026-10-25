@@ -49,7 +49,7 @@ async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> Ap
         tenant.id,
         path,
         FollowFinal::Yes,
-        state.config.limits.max_link_hops,
+        state.config.limits.links.max_link_hops,
     )
     .await?;
     let mut access = Access::new(tenant.id, &tenant.caller);
@@ -85,8 +85,11 @@ impl WriteFields {
     /// A `PUT`'s fields, from its headers.
     fn for_put(headers: &HeaderMap, path: &FsPath, limits: &Limits) -> AppResult<Self> {
         let precondition = precondition(headers)?;
-        let metadata =
-            json_object_header(headers, METADATA_HEADER, limits.metadata_header_max_bytes)?;
+        let metadata = json_object_header(
+            headers,
+            METADATA_HEADER,
+            limits.metadata.metadata_header_max_bytes,
+        )?;
         let external_key = text_header(headers, EXTERNAL_KEY_HEADER)?;
         if let Some(key) = &external_key {
             validate_external_key(key)?;
@@ -176,7 +179,7 @@ pub async fn put_file(
         return Err(AppError::is_a_directory(&path));
     }
     let limits = &state.config.limits;
-    reject_oversize(content_length(&headers), limits.max_file_bytes)?;
+    reject_oversize(content_length(&headers), limits.upload.max_file_bytes)?;
     let fields = WriteFields::for_put(&headers, &path, limits)?;
     let mutation = mutation.with_idempotency_key(key);
     let written = async {
@@ -194,8 +197,8 @@ async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits
     let limits = &state.config.limits;
     Ok(IngestLimits {
         inline_max: state.settings(tenant).await?.inline_text_max_bytes,
-        max_file_bytes: limits.max_file_bytes,
-        part_bytes: limits.upload_part_bytes,
+        max_file_bytes: limits.upload.max_file_bytes,
+        part_bytes: limits.upload.upload_part_bytes,
         key_prefix: state.config.blobs.prefix.clone(),
     })
 }
@@ -329,7 +332,7 @@ async fn blob_payload(
     if redirect != Some(Redirect::Presigned) {
         return Ok(Payload::Blob(key));
     }
-    let ttl = std::time::Duration::from_secs(state.config.limits.presign_ttl_secs);
+    let ttl = state.config.limits.upload.presign_ttl;
     Ok(Payload::Redirect(state.blobs.presign_get(&key, ttl).await?))
 }
 
@@ -347,7 +350,7 @@ async fn read_file(
         tenant.id,
         target.path(),
         FollowFinal::Yes,
-        state.config.limits.max_link_hops,
+        state.config.limits.links.max_link_hops,
     )
     .await?;
     let mut access = Access::new(tenant.id, &tenant.caller);
@@ -626,7 +629,7 @@ async fn load_for_append(
         tenant.id,
         path,
         FollowFinal::Yes,
-        state.config.limits.max_link_hops,
+        state.config.limits.links.max_link_hops,
     )
     .await?;
     let (node, _) = Access::new(tenant.id, &tenant.caller)
@@ -689,7 +692,7 @@ async fn append_to(
     let current_size = u64::try_from(node.size_bytes.unwrap_or(0)).unwrap_or(0);
     reject_oversize(
         suffix_length.map(|length| current_size.saturating_add(length)),
-        state.config.limits.max_file_bytes,
+        state.config.limits.upload.max_file_bytes,
     )?;
     let current_failure = Arc::new(Mutex::new(None));
     let head = current_content_stream(state, current, current_failure.clone());

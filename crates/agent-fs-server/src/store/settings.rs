@@ -4,27 +4,27 @@ use agent_fs_proto::api::TenantSettings;
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::config::Limits;
+use crate::config::TenantDefaults;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
 const MIN_KEEP_LAST: u32 = 1;
 
 /// The ranges a tenant may set its settings in. A trait because `TenantSettings` is a wire
-/// type of `agent-fs-proto`, which knows neither `Limits` nor `AppError`.
+/// type of `agent-fs-proto`, which knows neither `TenantDefaults` nor `AppError`.
 pub trait ValidateSettings {
-    fn validate(&self, limits: &Limits) -> AppResult<()>;
+    fn validate(&self, defaults: &TenantDefaults) -> AppResult<()>;
 }
 
 impl ValidateSettings for TenantSettings {
-    fn validate(&self, limits: &Limits) -> AppResult<()> {
+    fn validate(&self, defaults: &TenantDefaults) -> AppResult<()> {
         if self
             .inline_text_max_bytes
-            .is_some_and(|bytes| bytes > limits.max_inline_text_setting)
+            .is_some_and(|bytes| bytes > defaults.max_inline_text_setting)
         {
             return Err(AppError::invalid_request(format!(
                 "inline_text_max_bytes must be at most {}",
-                limits.max_inline_text_setting
+                defaults.max_inline_text_setting
             )));
         }
         if self
@@ -50,7 +50,7 @@ pub async fn get(db: &Db, tenant: Uuid) -> AppResult<TenantSettings> {
 
 /// Validates and stores `settings`, then drops the cached copy so the next request sees them.
 pub async fn put(state: &AppState, tenant: Uuid, settings: &TenantSettings) -> AppResult<()> {
-    settings.validate(&state.config.limits)?;
+    settings.validate(&state.config.limits.tenant_defaults)?;
     let stored =
         serde_json::to_value(settings).map_err(|error| AppError::internal(error.to_string()))?;
     sqlx::query("UPDATE tenants SET settings = $2 WHERE id = $1")

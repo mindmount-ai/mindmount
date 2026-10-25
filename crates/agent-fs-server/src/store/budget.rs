@@ -1,16 +1,16 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use agent_fs_proto::error::ErrorCode;
 use sqlx::PgConnection;
 
-use crate::config::Limits;
+use crate::config::SearchLimits;
 use crate::error::{AppError, AppResult};
 
 const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
 
 /// When a search, tree walk or change-log read that starts now must stop.
-pub fn search_deadline(limits: &Limits) -> Instant {
-    Instant::now() + Duration::from_millis(limits.search_time_budget_ms)
+pub fn search_deadline(limits: &SearchLimits) -> Instant {
+    Instant::now() + limits.search_time_budget
 }
 
 /// Whether time is left in a search budget.

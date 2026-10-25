@@ -303,7 +303,7 @@ pub async fn remove_acl(
     request: &RequestContext,
     path: &FsPath,
 ) -> AppResult<()> {
-    let max_hops = state.config.limits.max_link_hops;
+    let max_hops = state.config.limits.links.max_link_hops;
     let target = LockPath {
         path,
         follow: FollowFinal::Yes,
@@ -443,7 +443,7 @@ pub async fn get_acl(
         tenant,
         path,
         FollowFinal::Yes,
-        state.config.limits.max_link_hops,
+        state.config.limits.links.max_link_hops,
     )
     .await?;
     Access::new(tenant, caller)

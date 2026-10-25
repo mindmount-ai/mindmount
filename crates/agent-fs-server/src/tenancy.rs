@@ -6,7 +6,7 @@ use agent_fs_proto::api::{ReadableIdsResponse, TenantSettings};
 use uuid::Uuid;
 
 use crate::auth::Caller;
-use crate::config::Limits;
+use crate::config::TenantDefaults;
 use crate::db::{Db, scope_to_tenant};
 use crate::error::{AppError, AppResult};
 use crate::store::access::readable_carrier_ids;
@@ -24,17 +24,17 @@ pub struct EffectiveSettings {
 }
 
 impl EffectiveSettings {
-    pub fn from_stored(stored: &TenantSettings, limits: &Limits) -> Self {
+    pub fn from_stored(stored: &TenantSettings, defaults: &TenantDefaults) -> Self {
         Self {
             inline_text_max_bytes: stored
                 .inline_text_max_bytes
-                .unwrap_or(limits.inline_text_max_bytes),
+                .unwrap_or(defaults.inline_text_max_bytes),
             snapshot_retention_days: stored
                 .snapshot_retention_days
-                .unwrap_or(limits.snapshot_retention_days),
+                .unwrap_or(defaults.snapshot_retention_days),
             snapshot_keep_last: stored
                 .snapshot_keep_last
-                .unwrap_or(limits.snapshot_keep_last),
+                .unwrap_or(defaults.snapshot_keep_last),
         }
     }
 }
@@ -100,7 +100,7 @@ impl TenantRegistry {
         &self,
         db: &Db,
         tenant: Uuid,
-        limits: &Limits,
+        defaults: &TenantDefaults,
     ) -> AppResult<EffectiveSettings> {
         if let Some((settings, loaded)) = self.settings.read().expect("settings cache").get(&tenant)
             && loaded.elapsed() < SETTINGS_TTL
@@ -108,7 +108,7 @@ impl TenantRegistry {
             return Ok(*settings);
         }
         let stored = settings::get(db, tenant).await?;
-        let effective = EffectiveSettings::from_stored(&stored, limits);
+        let effective = EffectiveSettings::from_stored(&stored, defaults);
         self.settings
             .write()
             .expect("settings cache")

@@ -79,7 +79,7 @@ pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
     op: &'static str,
     mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<T>>,
 ) -> AppResult<T> {
-    let max_hops = state.config.limits.max_link_hops;
+    let max_hops = state.config.limits.links.max_link_hops;
     for attempt in 0..MAX_RESOLVE_ATTEMPTS {
         wait_before_attempt(attempt).await;
         let mut tx = state.db.tenant_tx(tenant).await?;

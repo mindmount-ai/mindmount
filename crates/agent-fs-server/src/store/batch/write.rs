@@ -54,7 +54,7 @@ fn validate_item(item: &WriteBatchItem, limits: &Limits, inline_max: usize) -> A
         validate_external_key(key)?;
     }
     if let Some(metadata) = &item.metadata {
-        validate_metadata(metadata, limits.metadata_header_max_bytes)?;
+        validate_metadata(metadata, limits.metadata.metadata_header_max_bytes)?;
     }
     Ok(())
 }
@@ -65,10 +65,10 @@ fn validate_items(items: &[WriteBatchItem], limits: &Limits, inline_max: usize) 
     if items.is_empty() {
         return Err(AppError::invalid_request("items must not be empty"));
     }
-    if items.len() > limits.write_batch_max_items {
+    if items.len() > limits.batch.write_batch_max_items {
         return Err(AppError::too_large(format!(
             "at most {} items per batch",
-            limits.write_batch_max_items
+            limits.batch.write_batch_max_items
         )));
     }
     let mut seen_paths = HashSet::new();

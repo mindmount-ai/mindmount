@@ -43,7 +43,7 @@ impl AppState {
 
     pub async fn settings(&self, tenant: Uuid) -> AppResult<EffectiveSettings> {
         self.tenants
-            .settings(&self.db, tenant, &self.config.limits)
+            .settings(&self.db, tenant, &self.config.limits.tenant_defaults)
             .await
     }
 }
@@ -66,11 +66,17 @@ impl FromRequestParts<AppState> for Caller {
 }
 
 pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
-    let db = Db::connect(&config.database_url, config.limits.db_max_connections).await?;
+    let db = Db::connect(
+        &config.database_url,
+        config.limits.database.db_max_connections,
+    )
+    .await?;
     let auth = build_authenticator(&config.auth).await?;
-    let blobs = build_blob_store(&config.blobs, &config.limits)?;
+    let blobs = build_blob_store(&config.blobs, &config.limits.upload)?;
     crate::telemetry::metrics_handle();
-    let upload_slots = Arc::new(Semaphore::new(config.limits.large_upload_concurrency));
+    let upload_slots = Arc::new(Semaphore::new(
+        config.limits.upload.large_upload_concurrency,
+    ));
     Ok(AppState {
         config: Arc::new(config),
         db,

@@ -29,7 +29,7 @@ pub fn request_context(
     let context = json_header(
         headers,
         CONTEXT_HEADER,
-        state.config.limits.context_header_max_bytes,
+        state.config.limits.metadata.context_header_max_bytes,
     )?;
     Ok(RequestContext::new(caller, context))
 }

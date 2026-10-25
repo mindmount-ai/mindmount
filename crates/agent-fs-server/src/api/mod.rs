@@ -25,7 +25,7 @@ const JSON_BODY_OVERHEAD_BYTES: usize = 64 * 1024;
 /// An edit carries `old` and `new`, each up to the editable size, so that an oversize edit
 /// is answered by the edit itself rather than by the body limit.
 fn edit_body_limit(limits: &Limits) -> usize {
-    usize::try_from(limits.edit_blob_max_bytes)
+    usize::try_from(limits.upload.edit_blob_max_bytes)
         .unwrap_or(usize::MAX)
         .saturating_mul(2)
         .saturating_add(JSON_BODY_OVERHEAD_BYTES)
@@ -36,6 +36,7 @@ fn edit_body_limit(limits: &Limits) -> usize {
 /// limit reaches the endpoint.
 fn read_batch_body_limit(limits: &Limits) -> usize {
     limits
+        .batch
         .batch_max_paths
         .saturating_mul(MAX_PATH_BYTES)
         .saturating_add(JSON_BODY_OVERHEAD_BYTES)
@@ -88,7 +89,7 @@ pub fn routes(limits: &Limits) -> Router<AppState> {
         .route(
             routes::WRITE_BATCH,
             post(batch::write_batch_handler)
-                .layer(DefaultBodyLimit::max(limits.write_batch_max_bytes)),
+                .layer(DefaultBodyLimit::max(limits.batch.write_batch_max_bytes)),
         )
         .route(
             routes::READ_BATCH,

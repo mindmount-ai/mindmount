@@ -1,14 +1,30 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
-use serde::Deserialize;
+use reqwest::Url;
+use serde::{Deserialize, Deserializer};
 
 const ENV_PREFIX: &str = "AGENT_FS_";
 const AUTH_MODE_ENV: &str = "AGENT_FS_AUTH_MODE";
 const REDACTED: &str = "<redacted>";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("limits.{0} must be at least 1")]
+    NotPositive(&'static str),
+    #[error("jobs.interval_secs must be at least 1")]
+    ZeroJobInterval,
+    #[error("blobs.prefix {0:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]")]
+    NonCanonicalBlobPrefix(String),
+    #[error("issuer {0}: set public_key_file or jwks_url, not both")]
+    ConflictingIssuerKeys(String),
+    #[error("issuer {issuer}: jwks_url is not a valid URL: {reason}")]
+    InvalidJwksUrl { issuer: String, reason: String },
+}
 
 /// `Debug` redacts `database_url`, which carries the database password.
 #[derive(Clone, Deserialize)]
@@ -47,6 +63,16 @@ pub enum AuthMode {
     None,
 }
 
+impl AuthMode {
+    /// The mode as configured (`auth.mode`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jwt => "jwt",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AuthConfig {
     #[serde(default)]
@@ -57,6 +83,15 @@ pub struct AuthConfig {
     pub allow_hs256: bool,
 }
 
+impl AuthConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for issuer in &self.issuers {
+            issuer.keys()?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct IssuerConfig {
     pub issuer: String,
@@ -65,6 +100,31 @@ pub struct IssuerConfig {
     pub public_key_file: Option<PathBuf>,
     /// Name of the env var holding an HS256 secret. Used only when `allow_hs256` is true.
     pub hs256_secret_env: Option<String>,
+}
+
+/// Where an issuer's asymmetric verification keys come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssuerKeys {
+    PublicKeyFile(PathBuf),
+    Jwks(Url),
+}
+
+impl IssuerConfig {
+    /// `None` when the issuer names no asymmetric key source, leaving only `hs256_secret_env`.
+    pub fn keys(&self) -> Result<Option<IssuerKeys>, ConfigError> {
+        match (&self.public_key_file, &self.jwks_url) {
+            (Some(_), Some(_)) => Err(ConfigError::ConflictingIssuerKeys(self.issuer.clone())),
+            (Some(file), None) => Ok(Some(IssuerKeys::PublicKeyFile(file.clone()))),
+            (None, Some(url)) => {
+                let url = Url::parse(url).map_err(|error| ConfigError::InvalidJwksUrl {
+                    issuer: self.issuer.clone(),
+                    reason: error.to_string(),
+                })?;
+                Ok(Some(IssuerKeys::Jwks(url)))
+            }
+            (None, None) => Ok(None),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -86,126 +146,370 @@ pub struct BlobConfig {
     pub prefix: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+const KIB: usize = 1024;
+const MIB: usize = 1024 * KIB;
+const GIB: u64 = 1024 * MIB as u64;
+
+/// The `limits` table. Its keys are flat (`limits.list_max`, not `limits.listing.list_max`);
+/// the groups only organise them in code. A field is named after its key, except that a
+/// `Duration` drops the key's unit suffix.
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Limits {
+    #[serde(flatten)]
+    pub upload: UploadLimits,
+    #[serde(flatten)]
+    pub batch: BatchLimits,
+    #[serde(flatten)]
+    pub listing: ListingLimits,
+    #[serde(flatten)]
+    pub search: SearchLimits,
+    #[serde(flatten)]
+    pub links: LinkLimits,
+    #[serde(flatten)]
+    pub metadata: MetadataLimits,
+    #[serde(flatten)]
+    pub tenant_defaults: TenantDefaults,
+    #[serde(flatten)]
+    pub database: DatabaseLimits,
+}
+
+impl Limits {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.upload.validate()?;
+        self.batch.validate()?;
+        self.listing.validate()?;
+        self.search.validate()?;
+        self.links.validate()?;
+        self.metadata.validate()?;
+        self.tenant_defaults.validate()?;
+        self.database.validate()
+    }
+
+    /// The keys `validate` requires to be positive.
+    #[cfg(test)]
+    fn positive_keys(&self) -> Vec<&'static str> {
+        [
+            self.upload.positive_limits().as_slice(),
+            self.batch.positive_limits().as_slice(),
+            self.listing.positive_limits().as_slice(),
+            self.search.positive_limits().as_slice(),
+            self.links.positive_limits().as_slice(),
+            self.metadata.positive_limits().as_slice(),
+            self.tenant_defaults.positive_limits().as_slice(),
+            self.database.positive_limits().as_slice(),
+        ]
+        .concat()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+    }
+}
+
+/// A limit's key and its value widened to `u64`.
+type NamedLimit = (&'static str, u64);
+
+/// Zero would hang uploads (no part size, no upload slots) or make every request fail.
+fn require_positive(limits: &[NamedLimit]) -> Result<(), ConfigError> {
+    match limits.iter().find(|(_, value)| *value == 0) {
+        Some((key, _)) => Err(ConfigError::NotPositive(key)),
+        None => Ok(()),
+    }
+}
+
+fn widen(value: usize) -> u64 {
+    value as u64
+}
+
+fn duration_from_secs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    u64::deserialize(deserializer).map(Duration::from_secs)
+}
+
+fn duration_from_millis<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    u64::deserialize(deserializer).map(Duration::from_millis)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct UploadLimits {
     pub max_file_bytes: u64,
-    pub inline_text_max_bytes: usize,
     pub edit_blob_max_bytes: u64,
-    pub write_batch_max_items: usize,
-    pub write_batch_max_bytes: usize,
-    pub read_batch_max_bytes: usize,
-    pub list_max: usize,
     pub large_upload_concurrency: usize,
     pub upload_part_bytes: usize,
     pub upload_parts_in_flight: usize,
-    pub max_link_hops: u8,
-    pub metadata_header_max_bytes: usize,
-    pub context_header_max_bytes: usize,
-    pub presign_ttl_secs: u64,
-    pub snapshot_retention_days: u32,
-    pub snapshot_keep_last: u32,
-    pub max_inline_text_setting: usize,
-    pub metadata_max_bytes: usize,
+    #[serde(rename = "presign_ttl_secs", deserialize_with = "duration_from_secs")]
+    pub presign_ttl: Duration,
+}
+
+impl Default for UploadLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 5 * GIB,
+            edit_blob_max_bytes: 5_000_000,
+            large_upload_concurrency: 32,
+            upload_part_bytes: 8 * MIB,
+            upload_parts_in_flight: 2,
+            presign_ttl: Duration::from_secs(300),
+        }
+    }
+}
+
+impl UploadLimits {
+    fn positive_limits(&self) -> [NamedLimit; 5] {
+        [
+            ("max_file_bytes", self.max_file_bytes),
+            ("upload_part_bytes", widen(self.upload_part_bytes)),
+            ("upload_parts_in_flight", widen(self.upload_parts_in_flight)),
+            (
+                "large_upload_concurrency",
+                widen(self.large_upload_concurrency),
+            ),
+            ("presign_ttl_secs", self.presign_ttl.as_secs()),
+        ]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BatchLimits {
+    pub write_batch_max_items: usize,
+    pub write_batch_max_bytes: usize,
+    pub read_batch_max_bytes: usize,
     pub batch_max_paths: usize,
+}
+
+impl Default for BatchLimits {
+    fn default() -> Self {
+        Self {
+            write_batch_max_items: 1_000,
+            write_batch_max_bytes: 50_000_000,
+            read_batch_max_bytes: 32 * MIB,
+            batch_max_paths: 1_000,
+        }
+    }
+}
+
+impl BatchLimits {
+    fn positive_limits(&self) -> [NamedLimit; 4] {
+        [
+            ("write_batch_max_items", widen(self.write_batch_max_items)),
+            ("write_batch_max_bytes", widen(self.write_batch_max_bytes)),
+            ("read_batch_max_bytes", widen(self.read_batch_max_bytes)),
+            ("batch_max_paths", widen(self.batch_max_paths)),
+        ]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
+/// Folder listings and `tree`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ListingLimits {
+    pub list_max: usize,
+    pub tree_default_depth: u32,
+    pub tree_max_depth: u32,
+    pub tree_per_dir: usize,
+    pub tree_max_entries: usize,
+}
+
+impl Default for ListingLimits {
+    fn default() -> Self {
+        Self {
+            list_max: 1_000,
+            tree_default_depth: 3,
+            tree_max_depth: 10,
+            tree_per_dir: 20,
+            tree_max_entries: 500,
+        }
+    }
+}
+
+impl ListingLimits {
+    fn positive_limits(&self) -> [NamedLimit; 3] {
+        [
+            ("list_max", widen(self.list_max)),
+            ("tree_max_depth", u64::from(self.tree_max_depth)),
+            ("tree_max_entries", widen(self.tree_max_entries)),
+        ]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
+/// `glob`, `grep`, and the time budget shared by the queries that walk the tree.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SearchLimits {
     pub search_link_depth: i32,
     pub search_max_scopes: usize,
+    #[serde(
+        rename = "search_time_budget_ms",
+        deserialize_with = "duration_from_millis"
+    )]
+    pub search_time_budget: Duration,
     pub glob_max: usize,
     pub glob_default: usize,
-    pub search_time_budget_ms: u64,
     pub grep_max: usize,
     pub grep_default: usize,
     pub grep_max_scan_bytes: u64,
     pub grep_max_context: u32,
     pub regex_size_limit: usize,
-    pub tree_default_depth: u32,
-    pub tree_max_depth: u32,
-    pub tree_per_dir: usize,
-    pub tree_max_entries: usize,
-    /// Database connections per instance.
-    pub db_max_connections: u32,
 }
 
-const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
-
-impl Default for Limits {
+impl Default for SearchLimits {
     fn default() -> Self {
         Self {
-            max_file_bytes: 5 * 1024 * MIB as u64,
-            inline_text_max_bytes: 256 * KIB,
-            edit_blob_max_bytes: 5_000_000,
-            write_batch_max_items: 1_000,
-            write_batch_max_bytes: 50_000_000,
-            read_batch_max_bytes: 32 * MIB,
-            list_max: 1_000,
-            large_upload_concurrency: 32,
-            upload_part_bytes: 8 * MIB,
-            upload_parts_in_flight: 2,
-            max_link_hops: 8,
-            metadata_header_max_bytes: 4 * KIB,
-            context_header_max_bytes: KIB,
-            presign_ttl_secs: 300,
-            snapshot_retention_days: 90,
-            snapshot_keep_last: 20,
-            max_inline_text_setting: MIB,
-            metadata_max_bytes: 64 * KIB,
-            batch_max_paths: 1_000,
             search_link_depth: 4,
             search_max_scopes: 50,
+            search_time_budget: Duration::from_secs(10),
             glob_max: 1_000,
             glob_default: 200,
-            search_time_budget_ms: 10_000,
             grep_max: 1_000,
             grep_default: 200,
             grep_max_scan_bytes: 200_000_000,
             grep_max_context: 10,
             regex_size_limit: 10 * MIB,
-            tree_default_depth: 3,
-            tree_max_depth: 10,
-            tree_per_dir: 20,
-            tree_max_entries: 500,
+        }
+    }
+}
+
+impl SearchLimits {
+    fn positive_limits(&self) -> [NamedLimit; 5] {
+        [
+            ("search_max_scopes", widen(self.search_max_scopes)),
+            ("glob_max", widen(self.glob_max)),
+            ("grep_max", widen(self.grep_max)),
+            ("regex_size_limit", widen(self.regex_size_limit)),
+            ("grep_max_scan_bytes", self.grep_max_scan_bytes),
+        ]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LinkLimits {
+    pub max_link_hops: u8,
+}
+
+impl Default for LinkLimits {
+    fn default() -> Self {
+        Self { max_link_hops: 8 }
+    }
+}
+
+impl LinkLimits {
+    fn positive_limits(&self) -> [NamedLimit; 0] {
+        []
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
+/// File metadata (the header on upload and the `metadata` endpoint) and the audit context
+/// header.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MetadataLimits {
+    pub metadata_header_max_bytes: usize,
+    pub metadata_max_bytes: usize,
+    pub context_header_max_bytes: usize,
+}
+
+impl Default for MetadataLimits {
+    fn default() -> Self {
+        Self {
+            metadata_header_max_bytes: 4 * KIB,
+            metadata_max_bytes: 64 * KIB,
+            context_header_max_bytes: KIB,
+        }
+    }
+}
+
+impl MetadataLimits {
+    fn positive_limits(&self) -> [NamedLimit; 1] {
+        [("metadata_max_bytes", widen(self.metadata_max_bytes))]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
+/// Defaults for a tenant's settings, and the ceiling a tenant may raise its inline text
+/// threshold to.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct TenantDefaults {
+    pub inline_text_max_bytes: usize,
+    pub snapshot_retention_days: u32,
+    pub snapshot_keep_last: u32,
+    pub max_inline_text_setting: usize,
+}
+
+impl Default for TenantDefaults {
+    fn default() -> Self {
+        Self {
+            inline_text_max_bytes: 256 * KIB,
+            snapshot_retention_days: 90,
+            snapshot_keep_last: 20,
+            max_inline_text_setting: MIB,
+        }
+    }
+}
+
+impl TenantDefaults {
+    fn positive_limits(&self) -> [NamedLimit; 2] {
+        [
+            ("snapshot_keep_last", u64::from(self.snapshot_keep_last)),
+            (
+                "max_inline_text_setting",
+                widen(self.max_inline_text_setting),
+            ),
+        ]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DatabaseLimits {
+    /// Database connections per instance.
+    pub db_max_connections: u32,
+}
+
+impl Default for DatabaseLimits {
+    fn default() -> Self {
+        Self {
             db_max_connections: 32,
         }
     }
 }
 
-impl Limits {
-    /// Zero would hang uploads (no part size, no upload slots) or make every request fail.
-    pub fn validate(&self) -> Result<(), String> {
-        let must_be_positive = [
-            ("max_file_bytes", self.max_file_bytes),
-            ("upload_part_bytes", self.upload_part_bytes as u64),
-            ("upload_parts_in_flight", self.upload_parts_in_flight as u64),
-            (
-                "large_upload_concurrency",
-                self.large_upload_concurrency as u64,
-            ),
-            ("list_max", self.list_max as u64),
-            ("write_batch_max_items", self.write_batch_max_items as u64),
-            ("write_batch_max_bytes", self.write_batch_max_bytes as u64),
-            ("read_batch_max_bytes", self.read_batch_max_bytes as u64),
-            ("presign_ttl_secs", self.presign_ttl_secs),
-            ("snapshot_keep_last", u64::from(self.snapshot_keep_last)),
-            (
-                "max_inline_text_setting",
-                self.max_inline_text_setting as u64,
-            ),
-            ("metadata_max_bytes", self.metadata_max_bytes as u64),
-            ("batch_max_paths", self.batch_max_paths as u64),
-            ("search_max_scopes", self.search_max_scopes as u64),
-            ("glob_max", self.glob_max as u64),
-            ("grep_max", self.grep_max as u64),
-            ("regex_size_limit", self.regex_size_limit as u64),
-            ("grep_max_scan_bytes", self.grep_max_scan_bytes),
-            ("tree_max_depth", u64::from(self.tree_max_depth)),
-            ("tree_max_entries", self.tree_max_entries as u64),
-            ("db_max_connections", u64::from(self.db_max_connections)),
-        ];
-        match must_be_positive.iter().find(|(_, value)| *value == 0) {
-            Some((name, _)) => Err(format!("limits.{name} must be at least 1")),
-            None => Ok(()),
-        }
+impl DatabaseLimits {
+    fn positive_limits(&self) -> [NamedLimit; 1] {
+        [("db_max_connections", u64::from(self.db_max_connections))]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
     }
 }
 
@@ -236,9 +540,9 @@ impl Default for JobsConfig {
 
 impl JobsConfig {
     /// `tokio::time::interval` panics on a zero period.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.interval_secs == 0 {
-            return Err("jobs.interval_secs must be at least 1".to_owned());
+            return Err(ConfigError::ZeroJobInterval);
         }
         Ok(())
     }
@@ -273,11 +577,14 @@ impl Config {
                     .map(|_| "auth.mode".into()),
             )
             .extract()?;
-        config.validate()?;
+        config
+            .validate()
+            .map_err(|error| figment::Error::from(error.to_string()))?;
         Ok(config)
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.auth.validate()?;
         self.blobs.validate()?;
         self.limits.validate()?;
         self.jobs.validate()
@@ -289,7 +596,7 @@ impl BlobConfig {
     /// stored ones, so the prefix must already be in object storage's canonical form: no
     /// empty segments (leading, trailing or doubled `/`), no `.` or `..`, and nothing the
     /// store would percent-encode.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         let canonical = self.prefix.split('/').all(|segment| {
             !segment.is_empty()
                 && segment != "."
@@ -301,10 +608,7 @@ impl BlobConfig {
         if canonical {
             return Ok(());
         }
-        Err(format!(
-            "blobs.prefix {:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]",
-            self.prefix
-        ))
+        Err(ConfigError::NonCanonicalBlobPrefix(self.prefix.clone()))
     }
 }
 
@@ -330,8 +634,8 @@ mod tests {
             jail.create_file("agent-fs.toml", MINIMAL)?;
             let config = Config::load(Some(Path::new("agent-fs.toml")))?;
             assert_eq!(config.auth.mode, AuthMode::Jwt);
-            assert_eq!(config.limits.inline_text_max_bytes, 262_144);
-            assert_eq!(config.limits.max_file_bytes, 5 * 1024 * 1024 * 1024);
+            assert_eq!(config.limits.tenant_defaults.inline_text_max_bytes, 262_144);
+            assert_eq!(config.limits.upload.max_file_bytes, 5 * 1024 * 1024 * 1024);
             assert_eq!(config.blobs.prefix, "agent-fs");
             assert_eq!(config.listen_addr.port(), 7070);
             Ok(())
@@ -348,7 +652,7 @@ mod tests {
             let config = Config::load(Some(Path::new("agent-fs.toml")))?;
             assert_eq!(config.auth.mode, AuthMode::None);
             assert_eq!(config.blobs.bucket, "other");
-            assert_eq!(config.limits.list_max, 50);
+            assert_eq!(config.limits.listing.list_max, 50);
             Ok(())
         });
     }
@@ -400,40 +704,40 @@ mod tests {
                 jail.set_env(format!("AGENT_FS_LIMITS__{}", key.to_uppercase()), value);
             }
             let limits = Config::load(Some(Path::new("agent-fs.toml")))?.limits;
-            assert_eq!(limits.max_file_bytes, 101);
-            assert_eq!(limits.inline_text_max_bytes, 102);
-            assert_eq!(limits.edit_blob_max_bytes, 103);
-            assert_eq!(limits.write_batch_max_items, 104);
-            assert_eq!(limits.write_batch_max_bytes, 105);
-            assert_eq!(limits.read_batch_max_bytes, 106);
-            assert_eq!(limits.list_max, 107);
-            assert_eq!(limits.large_upload_concurrency, 108);
-            assert_eq!(limits.upload_part_bytes, 109);
-            assert_eq!(limits.upload_parts_in_flight, 110);
-            assert_eq!(limits.max_link_hops, 111);
-            assert_eq!(limits.metadata_header_max_bytes, 112);
-            assert_eq!(limits.context_header_max_bytes, 113);
-            assert_eq!(limits.presign_ttl_secs, 114);
-            assert_eq!(limits.snapshot_retention_days, 115);
-            assert_eq!(limits.snapshot_keep_last, 116);
-            assert_eq!(limits.max_inline_text_setting, 117);
-            assert_eq!(limits.metadata_max_bytes, 118);
-            assert_eq!(limits.batch_max_paths, 119);
-            assert_eq!(limits.search_link_depth, 120);
-            assert_eq!(limits.search_max_scopes, 121);
-            assert_eq!(limits.glob_max, 122);
-            assert_eq!(limits.glob_default, 123);
-            assert_eq!(limits.search_time_budget_ms, 124);
-            assert_eq!(limits.grep_max, 125);
-            assert_eq!(limits.grep_default, 126);
-            assert_eq!(limits.grep_max_scan_bytes, 127);
-            assert_eq!(limits.grep_max_context, 128);
-            assert_eq!(limits.regex_size_limit, 129);
-            assert_eq!(limits.tree_default_depth, 130);
-            assert_eq!(limits.tree_max_depth, 131);
-            assert_eq!(limits.tree_per_dir, 132);
-            assert_eq!(limits.tree_max_entries, 133);
-            assert_eq!(limits.db_max_connections, 134);
+            assert_eq!(limits.upload.max_file_bytes, 101);
+            assert_eq!(limits.tenant_defaults.inline_text_max_bytes, 102);
+            assert_eq!(limits.upload.edit_blob_max_bytes, 103);
+            assert_eq!(limits.batch.write_batch_max_items, 104);
+            assert_eq!(limits.batch.write_batch_max_bytes, 105);
+            assert_eq!(limits.batch.read_batch_max_bytes, 106);
+            assert_eq!(limits.listing.list_max, 107);
+            assert_eq!(limits.upload.large_upload_concurrency, 108);
+            assert_eq!(limits.upload.upload_part_bytes, 109);
+            assert_eq!(limits.upload.upload_parts_in_flight, 110);
+            assert_eq!(limits.links.max_link_hops, 111);
+            assert_eq!(limits.metadata.metadata_header_max_bytes, 112);
+            assert_eq!(limits.metadata.context_header_max_bytes, 113);
+            assert_eq!(limits.upload.presign_ttl, Duration::from_secs(114));
+            assert_eq!(limits.tenant_defaults.snapshot_retention_days, 115);
+            assert_eq!(limits.tenant_defaults.snapshot_keep_last, 116);
+            assert_eq!(limits.tenant_defaults.max_inline_text_setting, 117);
+            assert_eq!(limits.metadata.metadata_max_bytes, 118);
+            assert_eq!(limits.batch.batch_max_paths, 119);
+            assert_eq!(limits.search.search_link_depth, 120);
+            assert_eq!(limits.search.search_max_scopes, 121);
+            assert_eq!(limits.search.glob_max, 122);
+            assert_eq!(limits.search.glob_default, 123);
+            assert_eq!(limits.search.search_time_budget, Duration::from_millis(124));
+            assert_eq!(limits.search.grep_max, 125);
+            assert_eq!(limits.search.grep_default, 126);
+            assert_eq!(limits.search.grep_max_scan_bytes, 127);
+            assert_eq!(limits.search.grep_max_context, 128);
+            assert_eq!(limits.search.regex_size_limit, 129);
+            assert_eq!(limits.listing.tree_default_depth, 130);
+            assert_eq!(limits.listing.tree_max_depth, 131);
+            assert_eq!(limits.listing.tree_per_dir, 132);
+            assert_eq!(limits.listing.tree_max_entries, 133);
+            assert_eq!(limits.database.db_max_connections, 134);
             Ok(())
         });
     }
@@ -449,38 +753,17 @@ mod tests {
                 ),
             )?;
             let limits = Config::load(Some(Path::new("agent-fs.toml")))?.limits;
-            assert_eq!(limits.max_link_hops, 3);
-            assert_eq!(limits.search_time_budget_ms, 250);
-            assert_eq!(limits.presign_ttl_secs, 60);
-            assert_eq!(limits.db_max_connections, 7);
+            assert_eq!(limits.links.max_link_hops, 3);
+            assert_eq!(limits.search.search_time_budget, Duration::from_millis(250));
+            assert_eq!(limits.upload.presign_ttl, Duration::from_secs(60));
+            assert_eq!(limits.database.db_max_connections, 7);
             Ok(())
         });
     }
 
     #[test]
     fn limits_that_must_be_positive_are_validated() {
-        let positive = [
-            "max_file_bytes",
-            "upload_part_bytes",
-            "upload_parts_in_flight",
-            "large_upload_concurrency",
-            "list_max",
-            "write_batch_max_items",
-            "write_batch_max_bytes",
-            "read_batch_max_bytes",
-            "presign_ttl_secs",
-            "snapshot_keep_last",
-            "max_inline_text_setting",
-            "metadata_max_bytes",
-            "batch_max_paths",
-            "search_max_scopes",
-            "glob_max",
-            "grep_max",
-            "regex_size_limit",
-            "grep_max_scan_bytes",
-            "tree_max_depth",
-            "tree_max_entries",
-        ];
+        let positive = Limits::default().positive_keys();
         for limit in positive {
             Jail::expect_with(|jail| {
                 jail.create_file("agent-fs.toml", MINIMAL)?;
@@ -541,6 +824,30 @@ mod tests {
             Ok(())
         });
         assert!(JobsConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn an_issuer_with_both_a_public_key_file_and_a_jwks_url_is_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "agent-fs.toml",
+                &format!(
+                    r#"{MINIMAL}
+                    [[auth.issuers]]
+                    issuer = "https://issuer.test"
+                    audience = "agent-fs"
+                    public_key_file = "issuer.pub"
+                    jwks_url = "https://issuer.test/jwks.json"
+                    "#
+                ),
+            )?;
+            let error = Config::load(Some(Path::new("agent-fs.toml")))
+                .expect_err("two key sources for one issuer are rejected");
+            let message = error.to_string();
+            assert!(message.contains("public_key_file"), "{message}");
+            assert!(message.contains("jwks_url"), "{message}");
+            Ok(())
+        });
     }
 
     #[test]

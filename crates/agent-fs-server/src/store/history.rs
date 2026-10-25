@@ -97,14 +97,14 @@ pub async fn list_changes(
 ) -> AppResult<ChangesResponse> {
     check_requested_path(caller, &filter.path)?;
     let limits = &state.config.limits;
-    let deadline = search_deadline(limits);
+    let deadline = search_deadline(&limits.search);
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,
         tenant,
         &filter.path,
         FollowFinal::Yes,
-        state.config.limits.max_link_hops,
+        state.config.limits.links.max_link_hops,
     )
     .await?;
     let mut access = Access::new(tenant, caller);
@@ -371,7 +371,7 @@ pub async fn list_versions(
                 tenant,
                 path,
                 FollowFinal::Yes,
-                state.config.limits.max_link_hops,
+                state.config.limits.links.max_link_hops,
             )
             .await?;
             let (file, _) = access

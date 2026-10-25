@@ -13,7 +13,7 @@ use agent_fs_proto::api::{
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::app::{build_state, serve_on};
 use agent_fs_server::config::{
-    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, JobsConfig, Limits,
+    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, JobsConfig, Limits,
 };
 use sqlx::PgPool;
 use testcontainers_modules::postgres::Postgres;
@@ -147,7 +147,9 @@ pub fn test_config() -> Config {
             prefix: "agent-fs".into(),
         },
         limits: Limits {
-            db_max_connections: TEST_DB_MAX_CONNECTIONS,
+            database: DatabaseLimits {
+                db_max_connections: TEST_DB_MAX_CONNECTIONS,
+            },
             ..Limits::default()
         },
         jobs: JobsConfig {

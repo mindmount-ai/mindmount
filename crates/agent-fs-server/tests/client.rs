@@ -170,7 +170,7 @@ async fn paths_with_reserved_characters_are_encoded_once() {
 
 #[tokio::test]
 async fn list_all_follows_the_cursor_to_the_last_page() {
-    let app = TestApp::spawn_with(|config| config.limits.list_max = 2).await;
+    let app = TestApp::spawn_with(|config| config.limits.listing.list_max = 2).await;
     let fs = client(&app);
     for i in 0..5 {
         fs.put(&p(&format!("/many/f{i}.md")), "x", None)
@@ -770,7 +770,7 @@ fn subtree_page_request(prefix: &str, max_bytes: Option<usize>) -> ReadBatchRequ
 
 #[tokio::test]
 async fn subtree_pages_follow_the_cursor() {
-    let app = TestApp::spawn_with(|config| config.limits.batch_max_paths = 4).await;
+    let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 4).await;
     let fs = client(&app);
     for i in 0..10 {
         fs.put(&p(&format!("/s/{i}.md")), "x", None).await.unwrap();

@@ -209,7 +209,10 @@ async fn stat_list_and_tree_agree_on_a_link_to_an_unreadable_anchor() {
 
 #[tokio::test]
 async fn a_spent_time_budget_returns_a_partial_tree() {
-    let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 0).await;
+    let app = TestApp::spawn_with(|config| {
+        config.limits.search.search_time_budget = std::time::Duration::ZERO
+    })
+    .await;
     app.root().put_text("/kb/a.md", "x").await;
     let walked = tree(app.root(), "/kb", 3, 20, 500).await;
     assert!(walked.entries.is_empty());

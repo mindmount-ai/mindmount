@@ -11,7 +11,7 @@ use object_store::signer::Signer;
 use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
 
 use super::{BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream};
-use crate::config::{BlobConfig, Limits};
+use crate::config::{BlobConfig, UploadLimits};
 
 pub struct S3BlobStore {
     store: Arc<AmazonS3>,
@@ -28,7 +28,7 @@ fn map_error(error: object_store::Error) -> BlobError {
 
 impl S3BlobStore {
     /// Credentials come from the standard AWS environment chain, never from the config file.
-    pub fn new(config: &BlobConfig, limits: &Limits) -> Result<Self, BlobError> {
+    pub fn new(config: &BlobConfig, limits: &UploadLimits) -> Result<Self, BlobError> {
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
             .with_region(&config.region)

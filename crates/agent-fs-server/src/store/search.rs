@@ -159,8 +159,8 @@ async fn load_scope_rows(
         .bind(lo)
         .bind(hi)
         .bind(root.readable.as_deref())
-        .bind(limits.search_link_depth)
-        .bind(limits.search_max_scopes.saturating_add(1) as i64)
+        .bind(limits.search.search_link_depth)
+        .bind(limits.search.search_max_scopes.saturating_add(1) as i64)
         .bind(allowed_paths)
         .bind(allowed_lows)
         .bind(allowed_highs)
@@ -283,7 +283,7 @@ async fn budgeted_scopes(
     let Some(rows) = within_budget(rows)? else {
         return Ok(None);
     };
-    visible_scopes(conn, root, rows, limits.search_max_scopes, deadline).await
+    visible_scopes(conn, root, rows, limits.search.search_max_scopes, deadline).await
 }
 
 /// The leading folder segments of a pattern that contain no glob characters.
@@ -372,8 +372,8 @@ pub async fn glob(
     let limits = &state.config.limits;
     let limit = request
         .limit
-        .unwrap_or(limits.glob_default)
-        .min(limits.glob_max)
+        .unwrap_or(limits.search.glob_default)
+        .min(limits.search.glob_max)
         .max(1);
     let matcher = matcher(&request.pattern)?;
     let literal = literal_prefix(&request.pattern);
@@ -383,11 +383,17 @@ pub async fn glob(
     } else {
         RANGE_PAGE_SQL
     };
-    let deadline = search_deadline(limits);
+    let deadline = search_deadline(&limits.search);
 
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let mut root =
-        open_search_root(&mut tx, tenant, caller, &request.path, limits.max_link_hops).await?;
+    let mut root = open_search_root(
+        &mut tx,
+        tenant,
+        caller,
+        &request.path,
+        limits.links.max_link_hops,
+    )
+    .await?;
     let mut matches: Vec<FsPath> = Vec::new();
     let (scopes, mut reason) = match budgeted_scopes(&mut tx, &mut root, limits, deadline).await? {
         Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
@@ -820,7 +826,11 @@ pub async fn grep(
         request.pattern.clone()
     };
     let query = GrepQuery {
-        regex: build_regex(&pattern, request.case_insensitive, limits.regex_size_limit)?,
+        regex: build_regex(
+            &pattern,
+            request.case_insensitive,
+            limits.search.regex_size_limit,
+        )?,
         include: request
             .include_glob
             .as_deref()
@@ -830,19 +840,25 @@ pub async fn grep(
             .map(|literals| literals.iter().map(|l| contains_pattern(l)).collect()),
         case_insensitive: request.case_insensitive,
         output: request.output,
-        context: request.context_lines.min(limits.grep_max_context) as usize,
+        context: request.context_lines.min(limits.search.grep_max_context) as usize,
         limit: request
             .limit
-            .unwrap_or(limits.grep_default)
-            .min(limits.grep_max)
+            .unwrap_or(limits.search.grep_default)
+            .min(limits.search.grep_max)
             .max(1),
-        max_scan_bytes: limits.grep_max_scan_bytes,
+        max_scan_bytes: limits.search.grep_max_scan_bytes,
     };
-    let deadline = search_deadline(limits);
+    let deadline = search_deadline(&limits.search);
 
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let mut root =
-        open_search_root(&mut tx, tenant, caller, &request.path, limits.max_link_hops).await?;
+    let mut root = open_search_root(
+        &mut tx,
+        tenant,
+        caller,
+        &request.path,
+        limits.links.max_link_hops,
+    )
+    .await?;
     let (scopes, reason) = match budgeted_scopes(&mut tx, &mut root, limits, deadline).await? {
         Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
         None => (Vec::new(), Some(TruncatedReason::Time)),
@@ -851,6 +867,7 @@ pub async fn grep(
         lines: Vec::new(),
         hits: 0,
         response_bytes_left: limits
+            .batch
             .read_batch_max_bytes
             .saturating_sub(SUMMARY_RESERVE_BYTES),
         files_scanned: 0,

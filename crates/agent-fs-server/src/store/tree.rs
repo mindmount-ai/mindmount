@@ -43,9 +43,10 @@ pub async fn tree(
     limit: usize,
 ) -> AppResult<TreeResponse> {
     let limits = &state.config.limits;
-    let deadline = search_deadline(limits);
+    let deadline = search_deadline(&limits.search);
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let mut root = open_search_root(&mut tx, tenant, caller, path, limits.max_link_hops).await?;
+    let mut root =
+        open_search_root(&mut tx, tenant, caller, path, limits.links.max_link_hops).await?;
 
     let mut entries = Vec::new();
     let mut more = Vec::new();

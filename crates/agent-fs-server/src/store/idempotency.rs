@@ -200,7 +200,7 @@ async fn still_writable(
     caller: &Caller,
     operation: KeyedOperation<'_>,
 ) -> AppResult<bool> {
-    let max_hops = state.config.limits.max_link_hops;
+    let max_hops = state.config.limits.links.max_link_hops;
     let mut access = Access::new(tenant, caller);
     for path in operation.paths() {
         let checked = match resolve(conn, tenant, path, operation.follow_final(), max_hops).await {

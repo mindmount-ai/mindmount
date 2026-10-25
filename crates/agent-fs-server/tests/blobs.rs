@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use agent_fs_server::blobs::{BlobKey, ByteRange, build_blob_store};
-use agent_fs_server::config::{BlobBackend, BlobConfig, Limits};
+use agent_fs_server::config::{BlobBackend, BlobConfig, UploadLimits};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use uuid::Uuid;
@@ -18,7 +18,7 @@ fn store() -> std::sync::Arc<dyn agent_fs_server::blobs::BlobStore> {
         force_path_style: true,
         prefix: "test".into(),
     };
-    build_blob_store(&config, &Limits::default()).unwrap()
+    build_blob_store(&config, &UploadLimits::default()).unwrap()
 }
 
 fn pattern(len: usize) -> Vec<u8> {

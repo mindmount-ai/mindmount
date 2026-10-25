@@ -173,7 +173,7 @@ async fn a_search_root_that_is_a_file_answers_by_visibility() {
 /// reveal themselves through a `scopes` truncation.
 #[tokio::test]
 async fn hidden_scopes_do_not_count_against_the_scope_limit() {
-    let app = TestApp::spawn_with(|config| config.limits.search_max_scopes = 3).await;
+    let app = TestApp::spawn_with(|config| config.limits.search.search_max_scopes = 3).await;
     app.root().put_text("/kb/own.md", "x").await;
     for i in 0..4 {
         app.root().put_text(&format!("/vault/v{i}/s.md"), "x").await;
@@ -208,7 +208,7 @@ async fn hidden_scopes_do_not_count_against_the_scope_limit() {
 async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
     use agent_fs_server::auth::{Caller, Scopes};
 
-    let app = TestApp::spawn_with(|config| config.limits.search_max_scopes = 3).await;
+    let app = TestApp::spawn_with(|config| config.limits.search.search_max_scopes = 3).await;
     app.root().put_text("/me/own.md", "x").await;
     for i in 0..4 {
         app.root().put_text(&format!("/out/o{i}/s.md"), "x").await;
@@ -264,7 +264,7 @@ fn link_path_at_the_length_limit() -> String {
 /// name), so the search is partial.
 #[tokio::test]
 async fn scopes_cut_by_the_query_limit_mark_the_search_partial() {
-    let app = TestApp::spawn_with(|config| config.limits.search_max_scopes = 2).await;
+    let app = TestApp::spawn_with(|config| config.limits.search.search_max_scopes = 2).await;
     app.root().put_text("/t/x.md", "x").await;
     app.root().put_text("/u/y.md", "x").await;
     let long_link = link_path_at_the_length_limit();
@@ -281,7 +281,10 @@ async fn scopes_cut_by_the_query_limit_mark_the_search_partial() {
 
 #[tokio::test]
 async fn a_spent_time_budget_returns_partial_results() {
-    let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 0).await;
+    let app = TestApp::spawn_with(|config| {
+        config.limits.search.search_time_budget = std::time::Duration::ZERO
+    })
+    .await;
     app.root().put_text("/kb/a.md", "x").await;
     let found = glob(app.root(), "/kb", "**/*.md", None).await;
     assert!(!found.is_complete());
@@ -618,7 +621,7 @@ async fn a_long_matching_line_is_cut_to_a_bounded_size() {
 #[tokio::test]
 async fn grep_stops_at_the_response_byte_budget() {
     const BUDGET: usize = 4_096;
-    let app = TestApp::spawn_with(|config| config.limits.read_batch_max_bytes = BUDGET).await;
+    let app = TestApp::spawn_with(|config| config.limits.batch.read_batch_max_bytes = BUDGET).await;
     let text = format!("needle {}\n", "y".repeat(1_000)).repeat(3);
     for i in 0..10 {
         app.root().put_text(&format!("/kb/f{i}.md"), &text).await;
@@ -640,7 +643,10 @@ async fn grep_stops_at_the_response_byte_budget() {
 
 #[tokio::test]
 async fn grep_with_a_spent_time_budget_returns_a_partial_summary() {
-    let app = TestApp::spawn_with(|config| config.limits.search_time_budget_ms = 0).await;
+    let app = TestApp::spawn_with(|config| {
+        config.limits.search.search_time_budget = std::time::Duration::ZERO
+    })
+    .await;
     app.root().put_text("/kb/a.md", "needle").await;
     let found = grep(app.root(), &grep_request("/kb", "needle")).await;
     assert_eq!(found.len(), 1, "summary only");

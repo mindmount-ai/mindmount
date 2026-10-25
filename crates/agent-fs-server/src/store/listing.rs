@@ -293,7 +293,7 @@ pub async fn list_page(
     }
     let limit = limit
         .unwrap_or(DEFAULT_LIST_LIMIT)
-        .min(state.config.limits.list_max)
+        .min(state.config.limits.listing.list_max)
         .max(1);
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
@@ -301,7 +301,7 @@ pub async fn list_page(
         tenant,
         path,
         FollowFinal::Yes,
-        state.config.limits.max_link_hops,
+        state.config.limits.links.max_link_hops,
     )
     .await?;
     let mut access = Access::new(tenant, caller);

@@ -189,7 +189,7 @@ async fn folders_answer_like_a_read_does() {
 
 #[tokio::test]
 async fn an_edit_that_would_grow_past_the_cap_is_rejected_before_allocating() {
-    let app = TestApp::spawn_with(|config| config.limits.edit_blob_max_bytes = 1_000).await;
+    let app = TestApp::spawn_with(|config| config.limits.upload.edit_blob_max_bytes = 1_000).await;
     app.root().put_text("/a.md", &"a".repeat(600)).await;
     let response = send(app.root(), &edit("/a.md", "a", "bb", true, None)).await;
     assert_eq!(response.status(), 413);
