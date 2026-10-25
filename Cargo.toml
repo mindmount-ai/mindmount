@@ -7,10 +7,9 @@ edition = "2024"
 license = "MIT"
 publish = false
 
-# Keep debug builds small: line numbers for our crates, no debug info for dependencies.
-# Full debug info left ~40 GB of stale object files behind over a few dozen test builds.
+# No debug info in dev builds. On macOS any debug info (even line tables) keeps every object
+# file beside the binary, and each rebuild leaves the old ones behind: target/debug/deps
+# reached 800k files, and the first reqwest client in each test binary scans that directory
+# (~18 s per binary). Panic and assertion messages still carry file:line.
 [profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
 debug = false
