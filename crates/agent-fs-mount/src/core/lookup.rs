@@ -3,13 +3,12 @@ use std::time::SystemTime;
 
 use agent_fs_proto::path::FsPath;
 
-use crate::attr::{Attr, Entry, Ino, Kind, Lookup, ROOT_INO, StatFs};
+use crate::attr::{Attr, BLOCK_SIZE, Entry, Ino, Kind, Lookup, ROOT_INO, StatFs};
 use crate::errno::Errno;
 use crate::names::MAX_NAME_BYTES;
 
 use super::{MountCore, VirtualNode};
 
-const STATFS_BLOCK_SIZE: u32 = 4096;
 /// 1 TiB: reported as both the size and the free space of the mount.
 const SYNTHETIC_CAPACITY_BYTES: u64 = 1 << 40;
 const SYNTHETIC_FILE_COUNT: u64 = u32::MAX as u64;
@@ -140,11 +139,11 @@ impl MountCore {
 
     /// Synthetic capacity, answered without a request.
     pub fn statfs(&self) -> StatFs {
-        let blocks = SYNTHETIC_CAPACITY_BYTES / u64::from(STATFS_BLOCK_SIZE);
+        let blocks = SYNTHETIC_CAPACITY_BYTES / u64::from(BLOCK_SIZE);
         StatFs {
             blocks,
             free_blocks: blocks,
-            block_size: STATFS_BLOCK_SIZE,
+            block_size: BLOCK_SIZE,
             files: SYNTHETIC_FILE_COUNT,
             free_files: SYNTHETIC_FILE_COUNT,
             name_max: MAX_NAME_BYTES as u32,

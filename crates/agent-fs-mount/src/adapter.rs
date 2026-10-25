@@ -19,12 +19,11 @@ use fuser::{
 };
 use tokio::runtime::Handle;
 
-use crate::attr::{Attr, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr};
+use crate::attr::{Attr, BLOCK_SIZE, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr};
 use crate::core::MountCore;
 use crate::errno::Errno;
 use crate::notify::KernelNotifier;
 
-const BLOCK_SIZE: u32 = 4096;
 const SECTOR_BYTES: u64 = 512;
 /// Every inode keeps generation 0: inode numbers are never reused within a mount.
 const GENERATION: Generation = Generation(0);

@@ -8,7 +8,7 @@ use agent_fs_proto::types::{EntryMeta, parse_etag};
 use bytes::Bytes;
 use uuid::Uuid;
 
-use crate::attr::{Ino, Kind, OpenMode, Opened};
+use crate::attr::{Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
@@ -69,7 +69,7 @@ impl MountCore {
             Kind::Symlink => return Err(Errno::ELOOP),
             Kind::File => {}
         }
-        let size = meta.size_bytes.unwrap_or(0).max(0) as u64;
+        let size = file_size(&meta);
         if size > self.inner.config.whole_file_max_bytes {
             return self.open_ranged(ino, &meta, size);
         }

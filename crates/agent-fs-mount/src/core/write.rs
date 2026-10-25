@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use uuid::Uuid;
 
-use crate::attr::{Entry, Ino, Kind, OpenMode, Opened, SetAttr};
+use crate::attr::{Entry, Ino, Kind, OpenMode, Opened, SetAttr, file_size};
 use crate::buffer::{BufferMode, PendingUpload, WriteBuffer, WriteState};
 use crate::config::{IN_MEMORY_UPLOAD_MAX_BYTES, MAX_FILE_BYTES};
 use crate::content::ContentKey;
@@ -95,10 +95,6 @@ async fn lock_live(state: &AsyncMutex<WriteState>) -> Result<MutexGuard<'_, Writ
     let state = state.lock().await;
     state.ensure_live()?;
     Ok(state)
-}
-
-fn file_size(meta: &EntryMeta) -> u64 {
-    meta.size_bytes.unwrap_or(0).max(0) as u64
 }
 
 fn check_file_size(size: u64) -> Result<(), Errno> {

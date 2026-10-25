@@ -16,6 +16,16 @@ pub const DIR_WRITABLE_MODE: u16 = 0o755;
 pub const DIR_READ_ONLY_MODE: u16 = 0o555;
 pub const SYMLINK_MODE: u16 = 0o777;
 
+/// The block size reported for every file and for the file system.
+pub const BLOCK_SIZE: u32 = 4096;
+
+/// A file's size as its record states it; a missing or negative size reads as empty.
+pub fn file_size(meta: &EntryMeta) -> u64 {
+    meta.size_bytes
+        .and_then(|size| u64::try_from(size).ok())
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     File,
@@ -116,10 +126,7 @@ impl Attr {
     pub fn from_meta(ino: Ino, meta: &EntryMeta, link_text: Option<&str>, owner: Owner) -> Attr {
         let kind = Kind::of(meta);
         let size = match kind {
-            Kind::File => meta
-                .size_bytes
-                .and_then(|s| u64::try_from(s).ok())
-                .unwrap_or(0),
+            Kind::File => file_size(meta),
             Kind::Symlink => link_text.map_or(0, |t| t.len() as u64),
             Kind::Dir => 0,
         };
