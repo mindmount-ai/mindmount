@@ -172,6 +172,7 @@ impl FileTable {
     }
 
     /// Whether any facts are kept for the file.
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn tracks(&self, ino: Ino) -> bool {
         self.files.lock().unwrap().contains_key(&ino)
     }

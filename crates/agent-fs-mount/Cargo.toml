@@ -26,7 +26,13 @@ uuid = { version = "1.29.0", features = ["v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "=0.18.0"
 
+[features]
+# Hooks the integration tests drive (request holds, internal counters). The integration
+# tests enable it through the dev-dependency on this crate; production builds never do.
+test-seams = []
+
 [dev-dependencies]
+agent-fs-mount = { path = ".", features = ["test-seams"] }
 agent-fs-testkit = { path = "../agent-fs-testkit" }
 tokio = { version = "1.54.1", features = ["full", "test-util"] }
 toml = "1.1.8"

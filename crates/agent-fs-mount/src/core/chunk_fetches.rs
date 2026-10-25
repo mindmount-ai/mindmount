@@ -57,6 +57,7 @@ impl ChunkFetches {
     }
 
     /// Chunks whose fetch is still tracked.
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn in_flight(&self) -> usize {
         self.fetches.lock().unwrap().len()
     }

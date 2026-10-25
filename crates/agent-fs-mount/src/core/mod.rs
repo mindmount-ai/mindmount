@@ -42,7 +42,9 @@ use crate::meta::MetaCache;
 use crate::names::join_errno;
 use crate::notify::KernelNotifier;
 use crate::prefetch::RecursiveDetector;
-use crate::remote::{Fresh, Hold, Remote, RequestCounts, RequestKind};
+use crate::remote::{Fresh, Remote, RequestCounts};
+#[cfg(any(test, feature = "test-seams"))]
+use crate::remote::{Hold, RequestKind};
 use crate::status::ErrorLog;
 use crate::workdir::MountDir;
 
@@ -169,12 +171,14 @@ impl MountCore {
     }
 
     /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn hold_requests(&self, kind: RequestKind) -> Arc<Hold> {
         self.inner.remote.hold(kind)
     }
 
     /// Test seam (see `remote::Hold`): answers to requests of `kind` wait until the hold is
     /// released.
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn hold_answers(&self, kind: RequestKind) -> Arc<Hold> {
         self.inner.remote.hold_answers(kind)
     }
@@ -184,11 +188,13 @@ impl MountCore {
     }
 
     /// Test seam: range chunks whose fetch is still tracked.
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn chunk_fetches_in_flight(&self) -> usize {
         self.inner.chunk_fetches.in_flight()
     }
 
     /// Test seam: subtree pages read without inline content (repeat walks).
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn subtree_pages_without_content(&self) -> u64 {
         self.inner.prefetcher.pages_without_content()
     }
@@ -399,6 +405,7 @@ impl MountCore {
     }
 
     /// Test seam: whether this mount still keeps per-file facts for `ino`.
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn tracks_file_state(&self, ino: Ino) -> bool {
         self.inner.files.tracks(ino)
     }

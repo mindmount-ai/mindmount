@@ -1,8 +1,10 @@
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
+#[cfg(any(test, feature = "test-seams"))]
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agent_fs_client::{
@@ -211,16 +213,27 @@ impl Health {
     }
 }
 
-/// Holds requests of one kind until released — lets tests pause a request mid-operation to
-/// check the Concurrency model's interleavings. Production mounts never create one.
+/// Where a `Hold` stops a request.
+#[cfg(any(test, feature = "test-seams"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldPoint {
+    /// Before the request is sent (a slow server).
+    BeforeSend,
+    /// After its answer arrived (an answer delayed in transit).
+    AfterAnswer,
+}
+
+/// Test seam: holds requests of one kind until released, so tests can pause a request
+/// mid-operation to check the Concurrency model's interleavings. Only built for tests.
+#[cfg(any(test, feature = "test-seams"))]
 pub struct Hold {
     kind: RequestKind,
-    /// Hold the answer once it arrived, instead of the request before it is sent.
-    answers: bool,
+    point: HoldPoint,
     open: tokio::sync::watch::Sender<bool>,
     entered: tokio::sync::Notify,
 }
 
+#[cfg(any(test, feature = "test-seams"))]
 impl Hold {
     /// Returns once a request is waiting at the hold.
     pub async fn entered(&self) {
@@ -232,9 +245,13 @@ impl Hold {
         let _ = self.open.send(true);
     }
 
-    async fn pass(&self) {
-        let mut open = self.open.subscribe();
-        self.entered.notify_one();
+    /// Waits for the release when `hold` stops requests at `point`.
+    async fn pass_if_at(hold: Option<&Hold>, point: HoldPoint) {
+        let Some(hold) = hold.filter(|hold| hold.point == point) else {
+            return;
+        };
+        let mut open = hold.open.subscribe();
+        hold.entered.notify_one();
         let _ = open.wait_for(|open| *open).await;
     }
 }
@@ -244,6 +261,7 @@ pub struct Remote {
     permits: Semaphore,
     counters: Counters,
     health: Mutex<Health>,
+    #[cfg(any(test, feature = "test-seams"))]
     hold: Mutex<Option<Arc<Hold>>>,
 }
 
@@ -254,32 +272,46 @@ impl Remote {
             permits: Semaphore::new(max_in_flight),
             counters: Counters::default(),
             health: Mutex::new(Health::default()),
+            #[cfg(any(test, feature = "test-seams"))]
             hold: Mutex::new(None),
         }
     }
 
     /// Test seam: requests of `kind` wait (holding their in-flight permit, like requests to
     /// a slow server) until the returned hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn hold(&self, kind: RequestKind) -> Arc<Hold> {
-        self.install_hold(kind, false)
+        self.install_hold(kind, HoldPoint::BeforeSend)
     }
 
     /// Test seam: requests of `kind` are sent, and their answers wait until the returned
     /// hold is released (an answer delayed in transit).
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn hold_answers(&self, kind: RequestKind) -> Arc<Hold> {
-        self.install_hold(kind, true)
+        self.install_hold(kind, HoldPoint::AfterAnswer)
     }
 
-    fn install_hold(&self, kind: RequestKind, answers: bool) -> Arc<Hold> {
+    #[cfg(any(test, feature = "test-seams"))]
+    fn install_hold(&self, kind: RequestKind, point: HoldPoint) -> Arc<Hold> {
         let (open, _) = tokio::sync::watch::channel(false);
         let hold = Arc::new(Hold {
             kind,
-            answers,
+            point,
             open,
             entered: tokio::sync::Notify::new(),
         });
         *self.hold.lock().unwrap() = Some(hold.clone());
         hold
+    }
+
+    /// The hold not released yet for requests of `kind`, if any.
+    #[cfg(any(test, feature = "test-seams"))]
+    fn active_hold(&self, kind: RequestKind) -> Option<Arc<Hold>> {
+        self.hold
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|hold| hold.kind == kind && !*hold.open.borrow())
     }
 
     async fn call<T>(
@@ -293,19 +325,13 @@ impl Remote {
             .await
             .expect("the semaphore is never closed");
         self.counters.record(kind);
-        let hold = self
-            .hold
-            .lock()
-            .unwrap()
-            .clone()
-            .filter(|hold| hold.kind == kind && !*hold.open.borrow());
-        if let Some(hold) = hold.as_ref().filter(|hold| !hold.answers) {
-            hold.pass().await;
-        }
+        #[cfg(any(test, feature = "test-seams"))]
+        let hold = self.active_hold(kind);
+        #[cfg(any(test, feature = "test-seams"))]
+        Hold::pass_if_at(hold.as_deref(), HoldPoint::BeforeSend).await;
         let result = request.await;
-        if let Some(hold) = hold.as_ref().filter(|hold| hold.answers) {
-            hold.pass().await;
-        }
+        #[cfg(any(test, feature = "test-seams"))]
+        Hold::pass_if_at(hold.as_deref(), HoldPoint::AfterAnswer).await;
         self.record(&result);
         result
     }

@@ -2,6 +2,7 @@
 //! its root's whole subtree in one go, and the published read answers the walk's listings.
 
 use std::collections::HashSet;
+#[cfg(any(test, feature = "test-seams"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ pub(crate) struct SubtreePrefetcher {
     freshness: Duration,
     state: Mutex<PrefetchState>,
     /// Subtree pages requested without content (a test seam for repeat walks).
+    #[cfg(any(test, feature = "test-seams"))]
     pages_without_content: AtomicU64,
 }
 
@@ -70,6 +72,7 @@ impl SubtreePrefetcher {
                 reading: HashSet::new(),
                 with_content: Vec::new(),
             }),
+            #[cfg(any(test, feature = "test-seams"))]
             pages_without_content: AtomicU64::new(0),
         }
     }
@@ -149,10 +152,12 @@ impl SubtreePrefetcher {
         });
     }
 
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn count_page_without_content(&self) {
         self.pages_without_content.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn pages_without_content(&self) -> u64 {
         self.pages_without_content.load(Ordering::Relaxed)
     }
@@ -245,6 +250,7 @@ impl MountCore {
         let mut items = Vec::new();
         let mut cursor = None;
         for _ in 0..self.inner.config.subtree_max_pages {
+            #[cfg(any(test, feature = "test-seams"))]
             if !with_content {
                 prefetcher.count_page_without_content();
             }

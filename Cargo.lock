@@ -43,6 +43,7 @@ name = "agent-fs-mount"
 version = "0.1.0"
 dependencies = [
  "agent-fs-client",
+ "agent-fs-mount",
  "agent-fs-proto",
  "agent-fs-testkit",
  "base64 0.23.1",
