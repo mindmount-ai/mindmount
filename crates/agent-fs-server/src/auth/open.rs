@@ -2,6 +2,7 @@ use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT
 use axum::http::HeaderMap;
 
 use super::{Authenticate, Caller, Scopes, is_valid_tenant_id};
+use crate::api::headers::text_header;
 use crate::config::AuthMode;
 use crate::error::{AppError, AppResult};
 
@@ -10,29 +11,17 @@ const DEFAULT_IDENTITY_SCOPE: &str = "fs:read fs:write";
 
 pub struct OpenAuthenticator;
 
-fn header<'a>(headers: &'a HeaderMap, name: &str) -> AppResult<Option<&'a str>> {
-    headers
-        .get(name)
-        .map(|value| {
-            value
-                .to_str()
-                .map_err(|_| AppError::invalid_request(format!("{name} must be ASCII")))
-        })
-        .transpose()
-}
-
 #[async_trait::async_trait]
 impl Authenticate for OpenAuthenticator {
     async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
-        let tenant = header(headers, TENANT_HEADER)?
-            .unwrap_or(DEFAULT_TENANT)
-            .to_owned();
+        let tenant =
+            text_header(headers, TENANT_HEADER)?.unwrap_or_else(|| DEFAULT_TENANT.to_owned());
         if !is_valid_tenant_id(&tenant) {
             return Err(AppError::invalid_request("invalid tenant header"));
         }
-        let groups_header = header(headers, GROUPS_HEADER)?;
-        let scope_header = header(headers, SCOPE_HEADER)?;
-        let Some(principal) = header(headers, PRINCIPAL_HEADER)? else {
+        let groups_header = text_header(headers, GROUPS_HEADER)?;
+        let scope_header = text_header(headers, SCOPE_HEADER)?;
+        let Some(principal) = text_header(headers, PRINCIPAL_HEADER)? else {
             if groups_header.is_some() || scope_header.is_some() {
                 return Err(AppError::invalid_request(format!(
                     "{GROUPS_HEADER} and {SCOPE_HEADER} require {PRINCIPAL_HEADER}"
@@ -49,10 +38,10 @@ impl Authenticate for OpenAuthenticator {
                     .collect()
             })
             .unwrap_or_default();
-        let scopes = Scopes::parse(scope_header.unwrap_or(DEFAULT_IDENTITY_SCOPE));
+        let scopes = Scopes::parse(scope_header.as_deref().unwrap_or(DEFAULT_IDENTITY_SCOPE));
         Ok(Caller {
             tenant,
-            principal: principal.to_owned(),
+            principal,
             groups,
             scopes,
             paths: None,

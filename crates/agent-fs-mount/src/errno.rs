@@ -118,7 +118,6 @@ mod tests {
                 path: None,
                 request_id: String::new(),
                 item_index: None,
-                redacted: None,
             }),
         }
     }

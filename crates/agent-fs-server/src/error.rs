@@ -12,6 +12,11 @@ tokio::task_local! {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+/// A database that is down or busy usually recovers within this; clients wait this long.
+const UNAVAILABLE_RETRY_AFTER_SECS: u64 = 1;
+/// Shown instead of an internal error's message, which can name internals.
+const INTERNAL_ERROR_MESSAGE: &str = "internal error";
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{code:?}: {message}")]
 pub struct AppError {
@@ -19,11 +24,10 @@ pub struct AppError {
     pub message: String,
     pub path: Option<String>,
     pub item_index: Option<usize>,
-    pub redacted: Option<bool>,
     pub retry_after_secs: Option<u64>,
     /// The node that caused a structural error (a file where a folder was expected). Never
-    /// serialized (boxed to keep `AppResult` small): the concealment middleware turns the error into `not_found` unless the
-    /// caller can read it.
+    /// serialized: the concealment middleware turns the error into `not_found` unless the
+    /// caller can read it. Boxed to keep `AppResult` small.
     pub obstruction: Option<Box<Obstruction>>,
 }
 
@@ -71,7 +75,6 @@ impl AppError {
             message: message.into(),
             path: None,
             item_index: None,
-            redacted: None,
             retry_after_secs: None,
             obstruction: None,
         }
@@ -143,12 +146,21 @@ impl AppError {
     }
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self {
-            retry_after_secs: Some(1),
+            retry_after_secs: Some(UNAVAILABLE_RETRY_AFTER_SECS),
             ..Self::new(ErrorCode::Unavailable, message)
         }
     }
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message)
+    }
+
+    /// The message the client sees: an internal error's own message stays in the logs.
+    fn public_message(&self) -> String {
+        if self.code == ErrorCode::Internal {
+            INTERNAL_ERROR_MESSAGE.to_owned()
+        } else {
+            self.message.clone()
+        }
     }
 
     /// The system could not answer (a 5xx), as opposed to an answer about the request.
@@ -185,15 +197,10 @@ impl IntoResponse for AppError {
         let retry_after = self.retry_after_secs;
         let body = ApiError {
             code: self.code,
-            message: if self.code == ErrorCode::Internal {
-                "internal error".into()
-            } else {
-                self.message
-            },
+            message: self.public_message(),
             path: self.path,
             request_id,
             item_index: self.item_index,
-            redacted: self.redacted,
         };
         let mut response = (status, Json(body)).into_response();
         if let Some(seconds) = retry_after {

@@ -30,8 +30,6 @@ pub struct ApiError {
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_index: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub redacted: Option<bool>,
 }
 
 #[cfg(test)]
@@ -46,7 +44,6 @@ mod tests {
             path: Some("/a".into()),
             request_id: "r1".into(),
             item_index: None,
-            redacted: None,
         };
         let json = serde_json::to_value(&error).unwrap();
         assert_eq!(json["code"], "not_a_directory");

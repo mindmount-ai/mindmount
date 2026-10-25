@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::auth::{Authenticate, Caller, build_authenticator};
 use crate::blobs::{BlobStore, build_blob_store};
-use crate::config::{AuthMode, Config};
+use crate::config::Config;
 use crate::db::Db;
 use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
 use crate::store::access::Access;
@@ -89,11 +89,7 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let auth_mode = match state.auth.mode() {
-        AuthMode::Jwt => "jwt",
-        AuthMode::None => "none",
-    };
-    Json(json!({ "status": "ok", "auth_mode": auth_mode }))
+    Json(json!({ "status": "ok", "auth_mode": state.auth.mode().as_str() }))
 }
 
 /// Reuses an incoming `x-request-id` of at most `MAX_REQUEST_ID_BYTES` or makes one; error
