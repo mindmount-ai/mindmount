@@ -120,7 +120,7 @@ pub async fn write_batch(
         tenant,
         lock,
         "the batch",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(write_locked_batch(
                 tx, tenant, caller, request, items, resolved,
             ))

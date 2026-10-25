@@ -162,7 +162,7 @@ pub async fn delete_folder(
         tenant,
         target,
         "the delete",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 check_folder_target(tx, tenant, caller, resolved).await?;
                 let rows = subtree(tx, tenant, &resolved.physical).await?;

@@ -17,6 +17,9 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 
+const INSERT_LINK_SQL: &str = "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
+             VALUES ($1, $2, 'link', $3, $4, $5, $6, $6) RETURNING id";
+
 /// The link path and the target, resolved and locked in one transaction.
 struct LockedLink {
     link: Resolved,
@@ -82,9 +85,14 @@ pub async fn create_link(
     traverse: bool,
 ) -> AppResult<EntryMeta> {
     let lock = LockLink { path, target };
-    with_locked_retry(state, tenant, lock, "the link change", |Locked(tx, locked, _)| {
-        Box::pin(async move {
-            let LockedLink { link, target: goal } = locked;
+    with_locked_retry(
+        state,
+        tenant,
+        lock,
+        "the link change",
+        |Locked { tx, resolved, .. }| {
+            Box::pin(async move {
+                let LockedLink { link, target: goal } = resolved;
                 check_route(tx, tenant, caller, link).await?;
                 check_route(tx, tenant, caller, goal).await?;
 
@@ -92,9 +100,10 @@ pub async fn create_link(
                     return Err(AppError::already_exists(path));
                 }
                 if link.physical.is_same_or_descendant_of(&goal.physical) {
-                    return Err(
-                        AppError::invalid_request("a link cannot target one of its own ancestors").at(path),
-                    );
+                    return Err(AppError::invalid_request(
+                        "a link cannot target one of its own ancestors",
+                    )
+                    .at(path));
                 }
                 let target_id = match &goal.node {
                     Some(node) => node.id,
@@ -126,18 +135,15 @@ pub async fn create_link(
                     None => return Err(AppError::not_found(target)),
                 };
 
-                let link_id: Uuid = sqlx::query_scalar(
-                    "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-                     VALUES ($1, $2, 'link', $3, $4, $5, $6, $6) RETURNING id",
-                )
-                .bind(tenant)
-                .bind(link.physical.as_str())
-                .bind(target_id)
-                .bind(traverse)
-                .bind(link.carrier_id)
-                .bind(&request.actor)
-                .fetch_one(&mut *tx)
-                .await?;
+                let link_id: Uuid = sqlx::query_scalar(INSERT_LINK_SQL)
+                    .bind(tenant)
+                    .bind(link.physical.as_str())
+                    .bind(target_id)
+                    .bind(traverse)
+                    .bind(link.carrier_id)
+                    .bind(&request.actor)
+                    .fetch_one(&mut *tx)
+                    .await?;
                 let audit = RequestContext {
                     context: Some(json!({
                         "target": goal.physical,
@@ -163,9 +169,10 @@ pub async fn create_link(
                 )
                 .await?;
                 let node = fetch_node(tx, tenant, link_id).await?;
-            Ok(node.to_entry(path, true))
-        })
-    })
+                Ok(node.to_entry(path, true))
+            })
+        },
+    )
     .await
 }
 
@@ -187,7 +194,7 @@ pub async fn delete_link(
         tenant,
         target,
         "the link change",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 check_route(tx, tenant, caller, resolved).await?;
                 let link = match &resolved.node {

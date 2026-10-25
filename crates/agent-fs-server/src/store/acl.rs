@@ -270,7 +270,7 @@ pub async fn set_acl(
         tenant,
         target,
         "the ACL change",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 check_route(tx, tenant, caller, resolved).await?;
                 let carrier = make_carrier_locked(tx, tenant, resolved, &request.actor).await?;
@@ -324,7 +324,7 @@ pub async fn remove_acl(
         tenant,
         target,
         "the ACL change",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 check_route(tx, tenant, caller, resolved).await?;
                 if resolved.physical.is_root() {

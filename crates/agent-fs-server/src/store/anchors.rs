@@ -123,7 +123,7 @@ pub async fn put_anchor(
         tenant,
         target,
         "the anchor change",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 check_route(tx, tenant, caller, resolved).await?;
                 let anchor_id = match &resolved.node {
@@ -133,7 +133,7 @@ pub async fn put_anchor(
                     Some(node) => {
                         sqlx::query(
                             "UPDATE nodes SET snapshots = $3, modified_by = $4, modified_at = now()
-                         WHERE tenant_id = $1 AND id = $2",
+                     WHERE tenant_id = $1 AND id = $2",
                         )
                         .bind(tenant)
                         .bind(node.id)
@@ -195,7 +195,7 @@ pub async fn delete_anchor(
         tenant,
         target,
         "the anchor change",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 check_route(tx, tenant, caller, resolved).await?;
                 if resolved.physical.is_root() {

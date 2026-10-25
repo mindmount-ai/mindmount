@@ -59,14 +59,14 @@ impl LockTarget for LockPath<'_> {
     }
 }
 
-/// What a write's body works with: the open transaction and its locked target. The third
-/// field lets the body's future borrow from the caller (`'env`) for as long as it borrows the
-/// transaction (`'c`).
-pub(crate) struct Locked<'c, 'env: 'c, V>(
-    pub &'c mut PgConnection,
-    pub &'c V,
-    pub PhantomData<&'c &'env ()>,
-);
+/// What a write's body works with: the open transaction and what its target resolved to.
+pub(crate) struct Locked<'c, 'env: 'c, V> {
+    pub tx: &'c mut PgConnection,
+    pub resolved: &'c V,
+    /// Lets the body's future borrow from the caller (`'env`) for as long as it borrows the
+    /// transaction (`'c`).
+    env: PhantomData<&'c &'env ()>,
+}
 
 /// Runs `body` in a tenant transaction that holds the locks of `target`, and commits what it
 /// did. A path that changed before its locks were taken starts over in a fresh transaction,
@@ -87,7 +87,12 @@ pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
             tx.rollback().await?;
             continue;
         };
-        let outcome = body(Locked(&mut tx, &locked, PhantomData)).await?;
+        let outcome = body(Locked {
+            tx: &mut tx,
+            resolved: &locked,
+            env: PhantomData,
+        })
+        .await?;
         tx.commit().await?;
         return Ok(outcome);
     }

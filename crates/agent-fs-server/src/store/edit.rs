@@ -18,6 +18,10 @@ use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
 
+const SET_METADATA_SQL: &str =
+    "UPDATE nodes SET metadata = $3, version = version + 1, modified_by = $4, modified_at = now()
+             WHERE tenant_id = $1 AND id = $2";
+
 /// Length of the edited text, or `None` on overflow.
 fn edited_len(text_len: usize, replaced: usize, old_len: usize, new_len: usize) -> Option<u64> {
     let removed = replaced.checked_mul(old_len)?;
@@ -76,7 +80,7 @@ pub async fn edit_file(
         tenant,
         target,
         "the edit",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
                 let version = locked_version(tx, tenant, node.id).await?;
@@ -154,42 +158,45 @@ pub async fn set_metadata(
         path: &body.path,
         follow: FollowFinal::Yes,
     };
-    with_locked_retry(state, tenant, target, "the metadata change", |Locked(tx, resolved, _)| {
-        Box::pin(async move {
-            let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
-            let version = locked_version(tx, tenant, node.id).await?;
-            if body.if_version.is_some_and(|expected| expected != version) {
-                return Err(AppError::version_conflict("file changed since it was read"));
-            }
-            sqlx::query(
-                "UPDATE nodes SET metadata = $3, version = version + 1, modified_by = $4, modified_at = now()
-                 WHERE tenant_id = $1 AND id = $2",
-            )
-            .bind(tenant)
-            .bind(node.id)
-            .bind(&body.metadata)
-            .bind(&request.actor)
-            .execute(&mut *tx)
-            .await?;
-            record_change(
-                tx,
-                tenant,
-                request,
-                &ChangeRecord {
-                    node_id: node.id,
-                    op: ChangeOp::Metadata,
-                    path: &resolved.physical,
-                    old_path: None,
-                    acl_node_id: node.acl_node_id,
-                    old_acl_node_id: None,
-                    content_sha256: None,
-                    size_bytes: None,
-                },
-            )
-            .await?;
-            let updated = fetch_node(tx, tenant, node.id).await?;
-            Ok(updated.to_entry(&body.path, true))
-        })
-    })
+    with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the metadata change",
+        |Locked { tx, resolved, .. }| {
+            Box::pin(async move {
+                let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
+                let version = locked_version(tx, tenant, node.id).await?;
+                if body.if_version.is_some_and(|expected| expected != version) {
+                    return Err(AppError::version_conflict("file changed since it was read"));
+                }
+                sqlx::query(SET_METADATA_SQL)
+                    .bind(tenant)
+                    .bind(node.id)
+                    .bind(&body.metadata)
+                    .bind(&request.actor)
+                    .execute(&mut *tx)
+                    .await?;
+                record_change(
+                    tx,
+                    tenant,
+                    request,
+                    &ChangeRecord {
+                        node_id: node.id,
+                        op: ChangeOp::Metadata,
+                        path: &resolved.physical,
+                        old_path: None,
+                        acl_node_id: node.acl_node_id,
+                        old_acl_node_id: None,
+                        content_sha256: None,
+                        size_bytes: None,
+                    },
+                )
+                .await?;
+                let updated = fetch_node(tx, tenant, node.id).await?;
+                Ok(updated.to_entry(&body.path, true))
+            })
+        },
+    )
     .await
 }

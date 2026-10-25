@@ -399,7 +399,7 @@ pub async fn commit_write(
         tenant,
         target,
         "the write",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 check_file_write(tx, tenant, caller, resolved).await?;
                 let outcome = write_locked(tx, tenant, caller, request, write, resolved).await?;
@@ -678,7 +678,7 @@ pub async fn delete_file(
         tenant,
         target,
         "the delete",
-        |Locked(tx, resolved, _)| {
+        |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 if resolved
                     .node

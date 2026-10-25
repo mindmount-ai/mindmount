@@ -334,93 +334,99 @@ pub async fn move_path(
     }
     let max_hops = state.config.limits.max_link_hops;
     let lock = LockMove { from, to };
-    with_locked_retry(state, tenant, lock, "the move", |Locked(tx, locked, _)| {
-        Box::pin(async move {
-            let LockedMove {
-                source,
-                destination,
-            } = locked;
-            let mut cache = PermCache::default();
-            check_route_cached(tx, tenant, caller, source, &mut cache).await?;
-            check_route_cached(tx, tenant, caller, destination, &mut cache).await?;
-            check_source(tx, tenant, caller, source, &mut cache).await?;
-            let found = check_destination(tx, tenant, caller, destination, &mut cache).await?;
+    with_locked_retry(
+        state,
+        tenant,
+        lock,
+        "the move",
+        |Locked { tx, resolved, .. }| {
+            Box::pin(async move {
+                let LockedMove {
+                    source,
+                    destination,
+                } = resolved;
+                let mut cache = PermCache::default();
+                check_route_cached(tx, tenant, caller, source, &mut cache).await?;
+                check_route_cached(tx, tenant, caller, destination, &mut cache).await?;
+                check_source(tx, tenant, caller, source, &mut cache).await?;
+                let found = check_destination(tx, tenant, caller, destination, &mut cache).await?;
 
-            if destination
-                .physical
-                .is_same_or_descendant_of(&source.physical)
-            {
-                return Err(AppError::invalid_request("cannot move a path into itself").at(to));
-            }
-            let source_is_file = source.node.as_ref().is_some_and(|node| node.kind == "file");
-            let replaced = match found {
-                Destination::Free if options.target_if_match.is_some() => {
-                    return Err(AppError::version_conflict("destination does not exist").at(to));
+                if destination
+                    .physical
+                    .is_same_or_descendant_of(&source.physical)
+                {
+                    return Err(AppError::invalid_request("cannot move a path into itself").at(to));
                 }
-                Destination::Free => None,
-                Destination::File if options.overwrite && source_is_file => {
-                    check_cached(tx, tenant, caller, destination, Need::Write, &mut cache).await?;
-                    let file = destination
-                        .node
-                        .clone()
-                        .ok_or_else(|| AppError::internal("a file destination without its node"))?;
-                    if let Some((node_id, version)) = options.target_if_match {
-                        let current = locked_version(tx, tenant, file.id).await?;
-                        if file.id != node_id || current != version {
-                            return Err(AppError::version_conflict(
-                                "destination changed since it was read",
-                            )
-                            .at(to));
-                        }
+                let source_is_file = source.node.as_ref().is_some_and(|node| node.kind == "file");
+                let replaced = match found {
+                    Destination::Free if options.target_if_match.is_some() => {
+                        return Err(AppError::version_conflict("destination does not exist").at(to));
                     }
-                    Some(file)
-                }
-                Destination::File | Destination::Occupied => {
-                    return Err(AppError::already_exists(to));
-                }
-            };
-            let rows = subtree(tx, tenant, &source.physical).await?;
-            // A replaced file that carries its own entries takes them with it, like a Unix
-            // rename: the moved file then inherits from the destination folder.
-            let destination_carrier = match &replaced {
-                Some(file) if file.is_carrier() => {
-                    parent_carrier(tx, tenant, &destination.physical, max_hops).await?
-                }
-                _ => destination.carrier_id,
-            };
-            let rebase = Rebase {
-                source: &source.physical,
-                destination: &destination.physical,
-                inner_carriers: rows
-                    .iter()
-                    .filter(|row| row.id == row.acl_node_id)
-                    .map(|row| row.id)
-                    .collect(),
-                destination_carrier,
-            };
-            check_subtree_writable(tx, tenant, caller, &rows).await?;
-            check_destination_carrier_writable(tx, tenant, caller, &rows, &rebase).await?;
-            check_rebased_lengths(&rows, &source.physical, &destination.physical)
-                .map_err(|error| error.at(to))?;
+                    Destination::Free => None,
+                    Destination::File if options.overwrite && source_is_file => {
+                        check_cached(tx, tenant, caller, destination, Need::Write, &mut cache)
+                            .await?;
+                        let file = destination.node.clone().ok_or_else(|| {
+                            AppError::internal("a file destination without its node")
+                        })?;
+                        if let Some((node_id, version)) = options.target_if_match {
+                            let current = locked_version(tx, tenant, file.id).await?;
+                            if file.id != node_id || current != version {
+                                return Err(AppError::version_conflict(
+                                    "destination changed since it was read",
+                                )
+                                .at(to));
+                            }
+                        }
+                        Some(file)
+                    }
+                    Destination::File | Destination::Occupied => {
+                        return Err(AppError::already_exists(to));
+                    }
+                };
+                let rows = subtree(tx, tenant, &source.physical).await?;
+                // A replaced file that carries its own entries takes them with it, like a Unix
+                // rename: the moved file then inherits from the destination folder.
+                let destination_carrier = match &replaced {
+                    Some(file) if file.is_carrier() => {
+                        parent_carrier(tx, tenant, &destination.physical, max_hops).await?
+                    }
+                    _ => destination.carrier_id,
+                };
+                let rebase = Rebase {
+                    source: &source.physical,
+                    destination: &destination.physical,
+                    inner_carriers: rows
+                        .iter()
+                        .filter(|row| row.id == row.acl_node_id)
+                        .map(|row| row.id)
+                        .collect(),
+                    destination_carrier,
+                };
+                check_subtree_writable(tx, tenant, caller, &rows).await?;
+                check_destination_carrier_writable(tx, tenant, caller, &rows, &rebase).await?;
+                check_rebased_lengths(&rows, &source.physical, &destination.physical)
+                    .map_err(|error| error.at(to))?;
 
-            if let Some(file) = &replaced {
-                delete_file_locked(tx, tenant, request, file, &destination.physical).await?;
-            }
-            apply_rebase(tx, tenant, &rebase, &request.actor).await?;
-            reject_link_inside_its_target(tx, tenant, destination).await?;
-            record_moves(tx, tenant, request, &rows, &rebase).await?;
-            let response = MoveResponse {
-                from: from.clone(),
-                to: to.clone(),
-                moved: rows.len() as u64,
-            };
-            if request.idempotency_key.is_some() {
-                let body = to_json(&response)?;
-                let operation = KeyedOperation::Move { from, to };
-                remember(tx, tenant, request, operation, StatusCode::OK, Some(&body)).await?;
-            }
-            Ok(response)
-        })
-    })
+                if let Some(file) = &replaced {
+                    delete_file_locked(tx, tenant, request, file, &destination.physical).await?;
+                }
+                apply_rebase(tx, tenant, &rebase, &request.actor).await?;
+                reject_link_inside_its_target(tx, tenant, destination).await?;
+                record_moves(tx, tenant, request, &rows, &rebase).await?;
+                let response = MoveResponse {
+                    from: from.clone(),
+                    to: to.clone(),
+                    moved: rows.len() as u64,
+                };
+                if request.idempotency_key.is_some() {
+                    let body = to_json(&response)?;
+                    let operation = KeyedOperation::Move { from, to };
+                    remember(tx, tenant, request, operation, StatusCode::OK, Some(&body)).await?;
+                }
+                Ok(response)
+            })
+        },
+    )
     .await
 }
