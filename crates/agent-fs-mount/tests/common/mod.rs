@@ -229,16 +229,7 @@ pub fn no_retry_config() -> ClientConfig {
 
 /// A core whose server port refuses connections, with a short timeout and no retries.
 pub fn unreachable_core() -> MountCore {
-    let client = Client::with_config(
-        "http://127.0.0.1:9",
-        Auth::Open {
-            tenant: "t".into(),
-            principal: None,
-            groups: vec![],
-            scope: None,
-        },
-        no_retry_config(),
-    );
+    let client = Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config());
     let cache = std::env::temp_dir().join(format!("agent-fs-mount-{}", uuid::Uuid::new_v4()));
     MountCore::new(
         MountConfig::new(FsPath::root(), cache, 1000, 1000),

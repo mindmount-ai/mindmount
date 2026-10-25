@@ -20,6 +20,48 @@ pub enum Auth {
     },
 }
 
+impl Auth {
+    /// Open mode in `tenant`, as root: no principal, no groups, no scope.
+    pub fn open(tenant: impl Into<String>) -> Self {
+        Self::Open {
+            tenant: tenant.into(),
+            principal: None,
+            groups: vec![],
+            scope: None,
+        }
+    }
+
+    /// Acts as `principal`. Only meaningful for open mode.
+    #[must_use]
+    pub fn as_principal(mut self, principal: impl Into<String>) -> Self {
+        if let Self::Open {
+            principal: slot, ..
+        } = &mut self
+        {
+            *slot = Some(principal.into());
+        }
+        self
+    }
+
+    /// Acts with these groups. Only meaningful for open mode.
+    #[must_use]
+    pub fn with_groups<G: Into<String>>(mut self, groups: impl IntoIterator<Item = G>) -> Self {
+        if let Self::Open { groups: slot, .. } = &mut self {
+            *slot = groups.into_iter().map(Into::into).collect();
+        }
+        self
+    }
+
+    /// Narrows the caller's scope. Only meaningful for open mode.
+    #[must_use]
+    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
+        if let Self::Open { scope: slot, .. } = &mut self {
+            *slot = Some(scope.into());
+        }
+        self
+    }
+}
+
 impl std::fmt::Debug for Auth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -125,5 +167,53 @@ impl<'a> AuthState<'a> {
         self.reloaded = true;
         self.force_reload = true;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_defaults_to_root_without_groups_or_scope() {
+        let Auth::Open {
+            tenant,
+            principal,
+            groups,
+            scope,
+        } = Auth::open("acme")
+        else {
+            panic!("not open mode");
+        };
+        assert_eq!(tenant, "acme");
+        assert_eq!(principal, None);
+        assert!(groups.is_empty());
+        assert_eq!(scope, None);
+    }
+
+    #[test]
+    fn builders_set_their_field_on_open_mode() {
+        let auth = Auth::open("acme")
+            .as_principal("ann")
+            .with_groups(["a", "b"])
+            .with_scope("fs:read");
+        let Auth::Open {
+            principal,
+            groups,
+            scope,
+            ..
+        } = auth
+        else {
+            panic!("not open mode");
+        };
+        assert_eq!(principal.as_deref(), Some("ann"));
+        assert_eq!(groups, ["a", "b"]);
+        assert_eq!(scope.as_deref(), Some("fs:read"));
+    }
+
+    #[test]
+    fn builders_leave_other_modes_alone() {
+        let auth = Auth::Bearer("t".into()).as_principal("ann").with_scope("s");
+        assert!(matches!(auth, Auth::Bearer(token) if token == "t"));
     }
 }

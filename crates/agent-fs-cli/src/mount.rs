@@ -71,12 +71,7 @@ fn auth(connection: &Connection, args: &MountArgs) -> Auth {
     match (&args.token_file, &connection.token) {
         (Some(file), _) => Auth::TokenFile(file.clone()),
         (None, Some(token)) => Auth::Bearer(token.clone()),
-        (None, None) => Auth::Open {
-            tenant: connection.tenant.clone(),
-            principal: None,
-            groups: vec![],
-            scope: None,
-        },
+        (None, None) => Auth::open(connection.tenant.clone()),
     }
 }
 

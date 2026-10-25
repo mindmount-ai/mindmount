@@ -37,16 +37,7 @@ async fn counts_requests_and_records_health() {
 #[tokio::test]
 async fn an_unreachable_server_is_reported_and_fails_fast() {
     // Nothing listens on this port: connection refused.
-    let client = Client::with_config(
-        "http://127.0.0.1:9",
-        Auth::Open {
-            tenant: "t".into(),
-            principal: None,
-            groups: vec![],
-            scope: None,
-        },
-        no_retry_config(),
-    );
+    let client = Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config());
     let remote = Remote::new(client, 8);
     let started = Instant::now();
     assert!(remote.stat(&p("/a")).await.is_err());

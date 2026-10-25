@@ -20,15 +20,7 @@ use axum::response::IntoResponse;
 use common::{ADMIN_SCOPES, TestApp, p};
 
 fn client(app: &TestApp) -> Client {
-    Client::new(
-        app.base_url.clone(),
-        Auth::Open {
-            tenant: app.tenant.clone(),
-            principal: None,
-            groups: vec![],
-            scope: None,
-        },
-    )
+    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone()))
 }
 
 #[tokio::test]
@@ -241,12 +233,7 @@ async fn stub(
 }
 
 fn open_auth() -> Auth {
-    Auth::Open {
-        tenant: "t".into(),
-        principal: None,
-        groups: vec![],
-        scope: None,
-    }
+    Auth::open("t")
 }
 
 fn fast_config(attempts: u32) -> ClientConfig {
@@ -651,12 +638,7 @@ async fn lossy_proxy(upstream: String, method: Method, loss: Loss) -> (String, A
 fn through(proxy: &str, app: &TestApp) -> Client {
     Client::with_config(
         proxy.to_owned(),
-        Auth::Open {
-            tenant: app.tenant.clone(),
-            principal: None,
-            groups: vec![],
-            scope: None,
-        },
+        Auth::open(app.tenant.clone()),
         fast_config(3),
     )
 }

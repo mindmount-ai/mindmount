@@ -190,11 +190,10 @@ impl TestServer {
     }
 
     pub fn open_auth(&self, principal: Option<&str>, groups: &[&str]) -> Auth {
-        Auth::Open {
-            tenant: self.tenant.clone(),
-            principal: principal.map(str::to_owned),
-            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
-            scope: None,
+        let auth = Auth::open(self.tenant.clone()).with_groups(groups.iter().copied());
+        match principal {
+            Some(principal) => auth.as_principal(principal),
+            None => auth,
         }
     }
 

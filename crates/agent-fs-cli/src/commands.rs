@@ -35,12 +35,7 @@ impl Connection {
     pub fn client(&self) -> Client {
         let auth = match &self.token {
             Some(token) => Auth::Bearer(token.clone()),
-            None => Auth::Open {
-                tenant: self.tenant.clone(),
-                principal: None,
-                groups: vec![],
-                scope: None,
-            },
+            None => Auth::open(self.tenant.clone()),
         };
         Client::new(self.server.clone(), auth)
     }
