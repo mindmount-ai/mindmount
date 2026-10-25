@@ -82,6 +82,14 @@ impl Mutation {
         let ctx = request_context(state, &tenant.caller, &parts.headers)?;
         Ok(Self { tenant, ctx })
     }
+
+    /// The same change, recorded under `key` so a retry can replay it.
+    pub fn with_idempotency_key(self, key: Option<Uuid>) -> Self {
+        Self {
+            ctx: self.ctx.with_idempotency_key(key),
+            ..self
+        }
+    }
 }
 
 impl FromRequestParts<AppState> for Mutation {

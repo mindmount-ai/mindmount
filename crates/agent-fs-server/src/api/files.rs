@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_fs_proto::path::FsPath;
@@ -9,7 +10,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -21,12 +22,11 @@ use super::headers::{
 };
 use super::idempotency::{or_replay, success_status};
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::blobs::{BlobKey, ByteRange};
+use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
 use crate::store::access::{Access, Need};
-use crate::store::audit::RequestContext;
 use crate::store::blob_rows::blob_object_key;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::{delete_file, read_inline_content};
@@ -41,28 +41,119 @@ const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 
 /// Fails fast on access and structure problems before any bytes are uploaded. The write
 /// transaction re-checks everything under locks.
-async fn preflight_write(
-    state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    path: &FsPath,
-) -> AppResult<()> {
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
+async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> AppResult<()> {
+    let mut tx = state.db.tenant_read_tx(tenant.id).await?;
     let resolved = resolve(
         &mut tx,
-        tenant,
+        tenant.id,
         path,
         FollowFinal::Yes,
         state.config.limits.max_link_hops,
     )
     .await?;
-    let mut access = Access::new(tenant, caller);
+    let mut access = Access::new(tenant.id, &tenant.caller);
     let below = access.node_below_free_path(&mut tx, &resolved).await?;
     access
         .check_file_write(&mut tx, &resolved, below.as_ref())
         .await?;
     tx.rollback().await?;
     Ok(())
+}
+
+/// `too_large` when a declared size is over the file size cap.
+fn reject_oversize(declared_size: Option<u64>, max_file_bytes: u64) -> AppResult<()> {
+    if declared_size.is_some_and(|size| size > max_file_bytes) {
+        return Err(AppError::too_large(format!(
+            "file exceeds {max_file_bytes} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// A write's fields other than its content.
+struct WriteFields {
+    kind: WriteKind,
+    precondition: Precondition,
+    media_type: Option<String>,
+    metadata: Option<serde_json::Value>,
+    external_key: Option<String>,
+    expected_digest: Option<[u8; 32]>,
+}
+
+impl WriteFields {
+    /// A `PUT`'s fields, from its headers.
+    fn for_put(headers: &HeaderMap, path: &FsPath, limits: &Limits) -> AppResult<Self> {
+        let precondition = precondition(headers)?;
+        let metadata =
+            json_object_header(headers, METADATA_HEADER, limits.metadata_header_max_bytes)?;
+        let external_key = text_header(headers, EXTERNAL_KEY_HEADER)?;
+        if let Some(key) = &external_key {
+            validate_external_key(key)?;
+        }
+        let expected_digest = content_digest(headers)?;
+        Ok(Self {
+            kind: WriteKind::Replace,
+            precondition,
+            media_type: media_type_for(headers, path),
+            metadata,
+            external_key,
+            expected_digest,
+        })
+    }
+
+    /// An append keeps everything but the content of the version it extends.
+    fn for_append(base: AppendBase) -> Self {
+        Self {
+            kind: WriteKind::Append,
+            precondition: Precondition::IfMatch {
+                node_id: base.node_id,
+                version: base.version,
+            },
+            media_type: None,
+            metadata: None,
+            external_key: None,
+            expected_digest: None,
+        }
+    }
+}
+
+/// Stores `content` as the file's new content, commits the write and answers with the entry.
+async fn ingest_and_commit<S, E>(
+    state: &AppState,
+    mutation: &Mutation,
+    path: &FsPath,
+    content: S,
+    fields: WriteFields,
+) -> AppResult<Response>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Display,
+{
+    let Tenant { id: tenant, caller } = &mutation.tenant;
+    let ingested = ingest(
+        content,
+        state.blobs.as_ref(),
+        *tenant,
+        &ingest_limits(state, *tenant).await?,
+        fields.expected_digest,
+        &state.upload_slots,
+    )
+    .await?;
+    let write = WriteRequest {
+        path,
+        content: &ingested,
+        media_type: fields.media_type,
+        metadata: fields.metadata,
+        external_key: fields.external_key,
+        precondition: fields.precondition,
+        kind: fields.kind,
+    };
+    let outcome = commit_write(state, *tenant, caller, &mutation.ctx, &write).await?;
+    let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
+    if let Some(orphan) = outcome.orphaned_upload {
+        delete_orphaned_upload(state.blobs.clone(), orphan);
+    }
+    Ok(response)
 }
 
 #[utoipa::path(
@@ -74,10 +165,7 @@ async fn preflight_write(
 )]
 pub async fn put_file(
     State(state): State<AppState>,
-    Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }: Mutation,
+    mutation: Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
     headers: HeaderMap,
@@ -87,54 +175,18 @@ pub async fn put_file(
         return Err(AppError::is_a_directory(&path));
     }
     let limits = &state.config.limits;
-    if content_length(&headers).is_some_and(|len| len > limits.max_file_bytes) {
-        return Err(AppError::too_large(format!(
-            "file exceeds {} bytes",
-            limits.max_file_bytes
-        )));
-    }
-    let precondition = precondition(&headers)?;
-    let metadata = json_object_header(&headers, METADATA_HEADER, limits.metadata_header_max_bytes)?;
-    let external_key = text_header(&headers, EXTERNAL_KEY_HEADER)?;
-    if let Some(key) = &external_key {
-        validate_external_key(key)?;
-    }
-    let expected_digest = content_digest(&headers)?;
-    let media_type = media_type_for(&headers, &path);
-    let request = ctx.with_idempotency_key(key);
-    let written: AppResult<Response> = async {
-        preflight_write(&state, tenant, &caller, &path).await?;
-        let ingested = ingest(
-            Box::pin(body.into_data_stream()),
-            state.blobs.as_ref(),
-            tenant,
-            &ingest_limits(&state, tenant).await?,
-            expected_digest,
-            &state.upload_slots,
-        )
-        .await?;
-        let write = WriteRequest {
-            path: &path,
-            content: &ingested,
-            media_type,
-            metadata,
-            external_key,
-            precondition,
-            kind: WriteKind::Replace,
-        };
-        let outcome = commit_write(&state, tenant, &caller, &request, &write).await?;
-        let response = entry_response(
-            success_status(outcome.keyed_outcome()),
-            outcome.entry(&path),
-        );
-        if let Some(orphan) = outcome.orphaned_upload {
-            delete_orphaned_upload(state.blobs.clone(), orphan);
-        }
-        Ok(response)
+    reject_oversize(content_length(&headers), limits.max_file_bytes)?;
+    let fields = WriteFields::for_put(&headers, &path, limits)?;
+    let mutation = mutation.with_idempotency_key(key);
+    let written = async {
+        preflight_write(&state, &mutation.tenant, &path).await?;
+        let content = Box::pin(body.into_data_stream());
+        ingest_and_commit(&state, &mutation, &path, content, fields).await
     }
     .await;
+    let Mutation { tenant, ctx } = &mutation;
     let operation = KeyedOperation::Put(&path);
-    or_replay(&state, tenant, &caller, &request, operation, written).await
+    or_replay(&state, tenant.id, &tenant.caller, ctx, operation, written).await
 }
 
 async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits> {
@@ -590,29 +642,28 @@ struct AppendRequest<'a> {
 /// before any byte is read. The read transaction ends before the caller streams anything.
 async fn load_for_append(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
+    tenant: &Tenant,
     path: &FsPath,
     base: AppendBase,
 ) -> AppResult<(NodeRow, CurrentContent)> {
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let mut tx = state.db.tenant_read_tx(tenant.id).await?;
     let resolved = resolve(
         &mut tx,
-        tenant,
+        tenant.id,
         path,
         FollowFinal::Yes,
         state.config.limits.max_link_hops,
     )
     .await?;
-    let (node, _) = Access::new(tenant, caller)
+    let (node, _) = Access::new(tenant.id, &tenant.caller)
         .check_existing_file(&mut tx, &resolved, Need::Write)
         .await?;
     if (node.id, node.version) != (base.node_id, base.version) {
         return Err(AppError::version_conflict("file changed since it was read"));
     }
     let content = match &node.blob_sha256 {
-        None => CurrentContent::Inline(read_inline_content(&mut tx, tenant, node.id).await?),
-        Some(sha) => CurrentContent::Blob(blob_object_key(&mut tx, tenant, sha).await?),
+        None => CurrentContent::Inline(read_inline_content(&mut tx, tenant.id, node.id).await?),
+        Some(sha) => CurrentContent::Blob(blob_object_key(&mut tx, tenant.id, sha).await?),
     };
     tx.rollback().await?;
     Ok((node, content))
@@ -651,9 +702,7 @@ fn current_content_stream(
 /// Writes the current content followed by the request's body, as a `PUT` of the whole would.
 async fn append_to(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    mutation: &Mutation,
     append: AppendRequest<'_>,
 ) -> AppResult<Response> {
     let AppendRequest {
@@ -662,54 +711,28 @@ async fn append_to(
         suffix,
         suffix_length,
     } = append;
-    let (node, current) = load_for_append(state, tenant, caller, path, base).await?;
-    let max_file_bytes = state.config.limits.max_file_bytes;
+    let (node, current) = load_for_append(state, &mutation.tenant, path, base).await?;
     let current_size = u64::try_from(node.size_bytes.unwrap_or(0)).unwrap_or(0);
-    if suffix_length.is_some_and(|length| current_size.saturating_add(length) > max_file_bytes) {
-        return Err(AppError::too_large(format!(
-            "file exceeds {max_file_bytes} bytes"
-        )));
-    }
+    reject_oversize(
+        suffix_length.map(|length| current_size.saturating_add(length)),
+        state.config.limits.max_file_bytes,
+    )?;
     let current_failure = Arc::new(Mutex::new(None));
     let head = current_content_stream(state, current, current_failure.clone());
     let tail = suffix.into_data_stream().map_err(|error| error.to_string());
-    let ingested = ingest(
-        Box::pin(head.chain(tail)),
-        state.blobs.as_ref(),
-        tenant,
-        &ingest_limits(state, tenant).await?,
-        None,
-        &state.upload_slots,
-    )
-    .await;
-    let ingested = match ingested {
-        Ok(ingested) => ingested,
-        Err(error) => {
+    let content = Box::pin(head.chain(tail));
+    let fields = WriteFields::for_append(base);
+    ingest_and_commit(state, mutation, path, content, fields)
+        .await
+        .map_err(|error| {
+            // Only a failed read of the current content sets `current_failure`, and that
+            // fails the ingest, so it is the cause of this error.
             let current_error = current_failure
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
-            return Err(current_error.unwrap_or(error));
-        }
-    };
-    let write = WriteRequest {
-        path,
-        content: &ingested,
-        media_type: None,
-        metadata: None,
-        external_key: None,
-        precondition: Precondition::IfMatch {
-            node_id: base.node_id,
-            version: base.version,
-        },
-        kind: WriteKind::Append,
-    };
-    let outcome = commit_write(state, tenant, caller, request, &write).await?;
-    let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
-    if let Some(orphan) = outcome.orphaned_upload {
-        delete_orphaned_upload(state.blobs.clone(), orphan);
-    }
-    Ok(response)
+            current_error.unwrap_or(error)
+        })
 }
 
 #[utoipa::path(
@@ -721,10 +744,7 @@ async fn append_to(
 )]
 pub async fn append_file(
     State(state): State<AppState>,
-    Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }: Mutation,
+    mutation: Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
     Query(query): Query<AppendQuery>,
@@ -737,14 +757,15 @@ pub async fn append_file(
     let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
         return Err(AppError::invalid_request("append needs If-Match"));
     };
-    let request = ctx.with_idempotency_key(key);
+    let mutation = mutation.with_idempotency_key(key);
     let append = AppendRequest {
         path: &path,
         base: AppendBase { node_id, version },
         suffix: body,
         suffix_length: content_length(&headers),
     };
-    let appended = append_to(&state, tenant, &caller, &request, append).await;
+    let appended = append_to(&state, &mutation, append).await;
+    let Mutation { tenant, ctx } = &mutation;
     let operation = KeyedOperation::Append(&path);
-    or_replay(&state, tenant, &caller, &request, operation, appended).await
+    or_replay(&state, tenant.id, &tenant.caller, ctx, operation, appended).await
 }
