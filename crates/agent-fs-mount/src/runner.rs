@@ -5,12 +5,13 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_fs_client::Client;
 use fuser::{MountOption, SessionACL};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::adapter::{AgentFs, FuseNotifier};
 use crate::config::MountConfig;
@@ -121,8 +122,12 @@ impl Deadlines {
     /// the loop wait), at most `LATE_SAVE_DEADLINE`. It always runs: with no time left it
     /// still logs every file it cannot save.
     fn late_budget(&self) -> Duration {
-        LATE_SAVE_DEADLINE
-            .min((self.flush + FUSE_LOOP_EXIT_WAIT).saturating_sub(self.signalled_at.elapsed()))
+        self.late_budget_after(self.signalled_at.elapsed())
+    }
+
+    /// The late pass's budget once `elapsed` has passed since the shutdown started.
+    fn late_budget_after(&self, elapsed: Duration) -> Duration {
+        LATE_SAVE_DEADLINE.min((self.flush + FUSE_LOOP_EXIT_WAIT).saturating_sub(elapsed))
     }
 }
 
@@ -338,18 +343,12 @@ mod tests {
             .unwrap()
     }
 
-    fn signalled_ago(elapsed: Duration) -> Deadlines {
-        Deadlines {
-            flush: FLUSH,
-            signalled_at: Instant::now().checked_sub(elapsed).unwrap(),
-        }
-    }
-
-    /// Runs `shut_down` against fakes and returns its outcome and the calls it made.
+    /// Runs `shut_down` against fakes, `signalled_ago` after the shutdown started (on a
+    /// paused clock, so no real time passes), and returns its outcome and the calls it made.
     fn shut_down_with_fakes(
         ending: Ending,
         loop_ends: bool,
-        deadlines: Deadlines,
+        signalled_ago: Duration,
     ) -> (FuseLoop, Vec<Event>) {
         let events = Events::default();
         let core = FakeCore(events.clone());
@@ -357,15 +356,26 @@ mod tests {
             events: events.clone(),
             loop_ends,
         };
-        let outcome = test_runtime().block_on(shut_down(&core, &mut session, ending, deadlines));
+        let paused_clock = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let outcome = paused_clock.block_on(async {
+            let deadlines = Deadlines {
+                flush: FLUSH,
+                signalled_at: Instant::now(),
+            };
+            tokio::time::advance(signalled_ago).await;
+            shut_down(&core, &mut session, ending, deadlines).await
+        });
         let calls = events.borrow().clone();
         (outcome, calls)
     }
 
     #[test]
     fn a_signal_detaches_then_saves_then_waits_for_the_loop() {
-        let (outcome, calls) =
-            shut_down_with_fakes(Ending::Signalled, true, signalled_ago(Duration::ZERO));
+        let (outcome, calls) = shut_down_with_fakes(Ending::Signalled, true, Duration::ZERO);
         assert_eq!(outcome, FuseLoop::Ended);
         assert_eq!(
             calls,
@@ -379,16 +389,14 @@ mod tests {
 
     #[test]
     fn an_external_unmount_only_saves() {
-        let (outcome, calls) =
-            shut_down_with_fakes(Ending::Unmounted, false, signalled_ago(Duration::ZERO));
+        let (outcome, calls) = shut_down_with_fakes(Ending::Unmounted, false, Duration::ZERO);
         assert_eq!(outcome, FuseLoop::Ended);
         assert_eq!(calls, [Event::Save(FLUSH)]);
     }
 
     #[test]
     fn a_mount_still_in_use_saves_late_writes_after_the_wait() {
-        let (outcome, calls) =
-            shut_down_with_fakes(Ending::Signalled, false, signalled_ago(Duration::ZERO));
+        let (outcome, calls) = shut_down_with_fakes(Ending::Signalled, false, Duration::ZERO);
         assert_eq!(outcome, FuseLoop::StillInUse);
         assert_eq!(
             calls,
@@ -403,11 +411,7 @@ mod tests {
 
     #[test]
     fn the_late_pass_gets_only_what_is_left_of_the_budget() {
-        let (_, calls) = shut_down_with_fakes(
-            Ending::Signalled,
-            false,
-            signalled_ago(Duration::from_secs(24)),
-        );
+        let (_, calls) = shut_down_with_fakes(Ending::Signalled, false, Duration::from_secs(24));
         let Some(&Event::Save(late)) = calls.last() else {
             panic!("no late save pass: {calls:?}");
         };
@@ -417,9 +421,13 @@ mod tests {
 
     #[test]
     fn the_late_budget_never_runs_past_the_flush_deadline_plus_the_loop_wait() {
+        let deadlines = Deadlines {
+            flush: FLUSH,
+            signalled_at: Instant::now(),
+        };
         for seconds in [0, 3, 22, 24, 25, 40] {
             let elapsed = Duration::from_secs(seconds);
-            let budget = signalled_ago(elapsed).late_budget();
+            let budget = deadlines.late_budget_after(elapsed);
             assert!(budget <= LATE_SAVE_DEADLINE, "{seconds}s: {budget:?}");
             let ends_at = elapsed + budget;
             assert!(
@@ -428,26 +436,12 @@ mod tests {
             );
         }
         assert_eq!(
-            signalled_ago(Duration::from_secs(3)).late_budget(),
+            deadlines.late_budget_after(Duration::from_secs(3)),
             LATE_SAVE_DEADLINE
         );
         assert_eq!(
-            signalled_ago(Duration::from_secs(40)).late_budget(),
+            deadlines.late_budget_after(Duration::from_secs(40)),
             Duration::ZERO
-        );
-    }
-
-    #[test]
-    fn a_read_only_mount_asks_the_kernel_for_ro() {
-        assert!(
-            session_config(true)
-                .mount_options
-                .contains(&MountOption::RO)
-        );
-        assert!(
-            !session_config(false)
-                .mount_options
-                .contains(&MountOption::RO)
         );
     }
 

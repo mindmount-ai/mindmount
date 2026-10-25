@@ -28,5 +28,5 @@ fuser = "=0.18.0"
 
 [dev-dependencies]
 agent-fs-testkit = { path = "../agent-fs-testkit" }
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full", "test-util"] }
 toml = "1.1.8"
