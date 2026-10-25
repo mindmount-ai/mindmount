@@ -264,6 +264,24 @@ impl JwtIssuer {
         scope: &str,
         paths: Option<&[&str]>,
     ) -> String {
+        let expires_at = chrono::Utc::now().timestamp() + JWT_TTL_SECS;
+        self.token_expiring_at(tenant, subject, scope, paths, expires_at)
+    }
+
+    /// A token that expired an hour ago, signed like a valid one.
+    pub fn expired_token(&self, tenant: &str, subject: &str, scope: &str) -> String {
+        let expires_at = chrono::Utc::now().timestamp() - JWT_TTL_SECS;
+        self.token_expiring_at(tenant, subject, scope, None, expires_at)
+    }
+
+    fn token_expiring_at(
+        &self,
+        tenant: &str,
+        subject: &str,
+        scope: &str,
+        paths: Option<&[&str]>,
+        expires_at: i64,
+    ) -> String {
         mint_token(
             &self.private_pem,
             &TokenRequest {
@@ -274,7 +292,7 @@ impl JwtIssuer {
                 groups: Vec::new(),
                 scope: scope.to_owned(),
                 paths: paths.map(|paths| paths.iter().map(|p| (*p).to_owned()).collect()),
-                expires_at: chrono::Utc::now().timestamp() + JWT_TTL_SECS,
+                expires_at,
             },
         )
         .expect("mint token")

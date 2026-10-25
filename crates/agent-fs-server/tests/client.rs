@@ -24,7 +24,7 @@ fn client(app: &TestApp) -> Client {
 }
 
 #[tokio::test]
-async fn metadata_calls_time_out_on_a_silent_server() {
+async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -35,6 +35,7 @@ async fn metadata_calls_time_out_on_a_silent_server() {
     });
     let config = ClientConfig {
         request_timeout: Duration::from_millis(200),
+        stall_timeout: Duration::from_millis(200),
         retry: RetryPolicy {
             attempts: 1,
             delays: vec![],
@@ -62,6 +63,18 @@ async fn metadata_calls_time_out_on_a_silent_server() {
         .await;
     let changes = fs.changes(&p("/"), true, None).await;
     let write_batch = fs.write_batch(vec![]).await;
+    let grep = fs
+        .grep(&GrepRequest {
+            path: p("/"),
+            pattern: "x".into(),
+            fixed: true,
+            case_insensitive: false,
+            include_glob: None,
+            output: GrepOutput::Files,
+            context_lines: 0,
+            limit: None,
+        })
+        .await;
 
     assert!(matches!(edit, Err(ClientError::Timeout)), "{edit:?}");
     assert!(matches!(glob, Err(ClientError::Timeout)), "{glob:?}");
@@ -70,6 +83,7 @@ async fn metadata_calls_time_out_on_a_silent_server() {
         matches!(write_batch, Err(ClientError::Timeout)),
         "{write_batch:?}"
     );
+    assert!(matches!(grep, Err(ClientError::Timeout)), "{grep:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
