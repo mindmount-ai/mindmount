@@ -5,19 +5,6 @@ use agent_fs_mount::remote::RequestKind;
 use agent_fs_proto::api::WriteBatchItem;
 use common::{Harness, p};
 
-async fn names(h: &Harness, ino: u64) -> Vec<String> {
-    let fh = h.core.opendir(ino).await.unwrap();
-    let names = h
-        .core
-        .readdir(fh, 0)
-        .unwrap()
-        .into_iter()
-        .map(|item| item.name)
-        .collect();
-    h.core.releasedir(fh);
-    names
-}
-
 #[tokio::test]
 async fn lists_every_entry_in_name_order_across_pages() {
     let h = Harness::new().await;
@@ -36,7 +23,7 @@ async fn lists_every_entry_in_name_order_across_pages() {
     }
     let big = h.ino("/big").await;
     let before = h.counts();
-    let listed = names(&h, big).await;
+    let listed = h.names_in(big).await;
     assert_eq!(listed.len(), 2502, "2,500 files plus . and ..");
     assert_eq!(&listed[..3], [".", "..", "f00000.txt"]);
     assert_eq!(
@@ -71,7 +58,7 @@ async fn links_are_symlinks_and_the_status_folder_is_hidden() {
     let h = Harness::new().await;
     h.put("/docs/a.md", "x").await;
     h.put("/.agent-fs/real.txt", "x").await;
-    h.server.link("/l", "/docs").await;
+    h.server.link("/l", "/docs", false).await;
     let fh = h.core.opendir(ROOT_INO).await.unwrap();
     let items = h.core.readdir(fh, 0).unwrap();
     let kinds: Vec<(&str, Kind)> = items
@@ -87,7 +74,7 @@ async fn links_are_symlinks_and_the_status_folder_is_hidden() {
 async fn the_status_folder_lists_its_files() {
     let h = Harness::new().await;
     assert_eq!(
-        names(&h, STATUS_DIR_INO).await,
+        h.names_in(STATUS_DIR_INO).await,
         [".", "..", "errors", "status"]
     );
 }
@@ -97,9 +84,9 @@ async fn each_opendir_re_lists_so_new_names_appear_at_once() {
     let h = Harness::new().await;
     h.put("/d/a", "x").await;
     let d = h.ino("/d").await;
-    assert_eq!(names(&h, d).await.len(), 3);
+    assert_eq!(h.names_in(d).await.len(), 3);
     h.put("/d/b", "x").await;
-    assert_eq!(names(&h, d).await.len(), 4);
+    assert_eq!(h.names_in(d).await.len(), 4);
 }
 
 #[tokio::test]

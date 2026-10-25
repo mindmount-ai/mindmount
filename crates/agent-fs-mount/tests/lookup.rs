@@ -24,7 +24,7 @@ async fn statfs_reports_free_space_without_asking_the_server() {
 async fn finds_files_folders_and_links() {
     let h = Harness::new().await;
     h.put("/docs/a.md", "hello").await;
-    h.server.link("/l", "/docs").await;
+    h.server.link("/l", "/docs", false).await;
 
     let docs = h.core.getattr(h.ino("/docs").await).await.unwrap();
     assert_eq!(docs.attr.kind, Kind::Dir);

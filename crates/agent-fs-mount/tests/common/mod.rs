@@ -16,8 +16,30 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_testkit::TestServer;
 
-pub fn p(raw: &str) -> FsPath {
-    FsPath::parse(raw).unwrap()
+pub use agent_fs_testkit::p;
+
+pub fn write_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        ..OpenMode::default()
+    }
+}
+
+/// `>>`: append without reading.
+pub fn append_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        append: true,
+        ..OpenMode::default()
+    }
+}
+
+pub fn truncate_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        truncate: true,
+        ..OpenMode::default()
+    }
 }
 
 /// A server, a `MountCore` over it, and helpers that drive the core the way the kernel
@@ -53,10 +75,7 @@ impl Harness {
 
     /// A second mount over the same server and tenant (two-mount tests).
     pub fn second_mount(&self) -> Harness {
-        let server = TestServer {
-            base_url: self.server.base_url.clone(),
-            tenant: self.server.tenant.clone(),
-        };
+        let server = self.server.clone();
         let client = server.client();
         Self::over(server, client, |_| {})
     }
@@ -163,6 +182,24 @@ impl Harness {
         files
     }
 
+    /// The names `readdir` lists for the folder `ino`.
+    pub async fn names_in(&self, ino: Ino) -> Vec<String> {
+        let fh = self.core.opendir(ino).await.unwrap();
+        let names = self
+            .core
+            .readdir(fh, 0)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        self.core.releasedir(fh);
+        names
+    }
+
+    pub async fn names_at(&self, folder: &str) -> Vec<String> {
+        self.names_in(self.ino(folder).await).await
+    }
+
     pub async fn status_text(&self) -> String {
         use agent_fs_mount::attr::STATUS_FILE_INO;
         let opened = self
@@ -184,21 +221,10 @@ impl Harness {
     /// Python `open(path, "w").write(data)`: create (or truncate), one write, close.
     pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<(), Errno> {
         let fh = match self.try_ino(path).await? {
-            Some(ino) => {
-                let mode = OpenMode {
-                    write: true,
-                    truncate: true,
-                    ..OpenMode::default()
-                };
-                self.core.open(ino, mode).await?.fh
-            }
+            Some(ino) => self.core.open(ino, truncate_mode()).await?.fh,
             None => {
                 let (parent, name) = self.parent_and_name(path).await;
-                let mode = OpenMode {
-                    write: true,
-                    ..OpenMode::default()
-                };
-                self.core.create(parent, &name, mode).await?.1.fh
+                self.core.create(parent, &name, write_mode()).await?.1.fh
             }
         };
         let result = async {

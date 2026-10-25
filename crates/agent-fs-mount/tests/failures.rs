@@ -6,16 +6,9 @@ use agent_fs_mount::attr::ROOT_INO;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::names::STATUS_DIR_NAME;
 use agent_fs_mount::remote::RequestKind;
-use agent_fs_mount::{Kind, Lookup, OpenMode};
-use common::Harness;
+use agent_fs_mount::{Kind, Lookup};
 use common::proxy::Mode;
-
-fn write_mode() -> OpenMode {
-    OpenMode {
-        write: true,
-        ..Default::default()
-    }
-}
+use common::{Harness, write_mode};
 
 /// A new file `name` in the mount root holding `content`, not uploaded yet.
 async fn dirty_file(h: &Harness, name: &str, content: &'static [u8]) -> u64 {

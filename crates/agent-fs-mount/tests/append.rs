@@ -6,16 +6,8 @@ use agent_fs_mount::OpenMode;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use bytes::Bytes;
-use common::Harness;
 use common::proxy::Mode;
-
-fn append_mode() -> OpenMode {
-    OpenMode {
-        write: true,
-        append: true,
-        ..OpenMode::default()
-    }
-}
+use common::{Harness, append_mode, write_mode};
 
 fn csv(rows: usize) -> Vec<u8> {
     (0..rows)
@@ -218,7 +210,7 @@ async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
     hold.entered().await;
     let opener = tokio::spawn({
         let core = h.core.clone();
-        async move { core.open(ino, write_only()).await }
+        async move { core.open(ino, write_mode()).await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!opener.is_finished(), "the open waits for the state's lock");
@@ -233,11 +225,4 @@ async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
     h.core.release(fresh.fh).await;
     h.core.release(appender.fh).await;
     assert_eq!(h.server_bytes("/f.txt").await, b"Rewritten\n");
-}
-
-fn write_only() -> OpenMode {
-    OpenMode {
-        write: true,
-        ..OpenMode::default()
-    }
 }

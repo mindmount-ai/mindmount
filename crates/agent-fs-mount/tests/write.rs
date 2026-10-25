@@ -8,31 +8,7 @@ use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{OpenMode, SetAttr};
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, p};
-
-fn write_mode() -> OpenMode {
-    OpenMode {
-        write: true,
-        ..OpenMode::default()
-    }
-}
-
-/// `>>`: append without reading.
-fn append_mode() -> OpenMode {
-    OpenMode {
-        write: true,
-        append: true,
-        ..OpenMode::default()
-    }
-}
-
-fn truncate_mode() -> OpenMode {
-    OpenMode {
-        write: true,
-        truncate: true,
-        ..OpenMode::default()
-    }
-}
+use common::{Harness, append_mode, p, truncate_mode, write_mode};
 
 #[tokio::test]
 async fn a_python_style_write_creates_the_file_with_one_upload() {

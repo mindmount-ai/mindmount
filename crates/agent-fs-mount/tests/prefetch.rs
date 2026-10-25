@@ -139,19 +139,6 @@ async fn start_walk(h: &Harness) {
     assert_eq!(h.counts()[RequestKind::ReadBatch], 1);
 }
 
-async fn list_names(h: &Harness, folder: &str) -> Vec<String> {
-    let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
-    let names = h
-        .core
-        .readdir(fh, 0)
-        .unwrap()
-        .into_iter()
-        .map(|i| i.name)
-        .collect();
-    h.core.releasedir(fh);
-    names
-}
-
 #[tokio::test]
 async fn a_file_this_mount_is_writing_is_read_from_its_buffer_not_the_snapshot() {
     let h = Harness::new().await;
@@ -219,7 +206,7 @@ async fn a_subtree_read_answered_before_this_mounts_save_never_rolls_the_file_ba
     h.write_file(&file, b"mine").await.unwrap();
     hold.release();
     walk.await.unwrap();
-    list_names(&h, DEEP_FOLDER).await;
+    h.names_at(DEEP_FOLDER).await;
     assert_eq!(h.read_file(&file).await.unwrap(), b"mine");
     h.write_file(&file, b"mine again").await.unwrap();
     assert_eq!(h.server_bytes(&file).await, b"mine again");
@@ -234,7 +221,7 @@ async fn an_unlink_during_a_subtree_read_stays_unlisted() {
     h.core.unlink(folder, "f1.txt").await.unwrap();
     hold.release();
     walk.await.unwrap();
-    assert_eq!(list_names(&h, DEEP_FOLDER).await, [".", "..", "f0.txt"]);
+    assert_eq!(h.names_at(DEEP_FOLDER).await, [".", "..", "f0.txt"]);
 }
 
 #[tokio::test]
@@ -250,7 +237,7 @@ async fn an_exclusive_create_inside_a_walk_shows_in_the_next_listing() {
     };
     let (_, created) = h.core.create(folder, "tmp1234", exclusive).await.unwrap();
     assert_eq!(
-        list_names(&h, DEEP_FOLDER).await,
+        h.names_at(DEEP_FOLDER).await,
         [".", "..", "f0.txt", "f1.txt", "tmp1234"]
     );
     h.core.release(created.fh).await;
@@ -263,7 +250,7 @@ async fn this_mounts_own_changes_show_up_inside_a_walk() {
     start_walk(&h).await;
     let folder = h.ino(DEEP_FOLDER).await;
     h.core.unlink(folder, "f1.txt").await.unwrap();
-    assert_eq!(list_names(&h, DEEP_FOLDER).await, [".", "..", "f0.txt"]);
+    assert_eq!(h.names_at(DEEP_FOLDER).await, [".", "..", "f0.txt"]);
 }
 
 #[tokio::test]
@@ -276,7 +263,7 @@ async fn a_walk_longer_than_the_freshness_window_reads_the_subtree_again() {
     start_walk(&h).await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let before = h.counts();
-    list_names(&h, DEEP_FOLDER).await;
+    h.names_at(DEEP_FOLDER).await;
     let used = h.counts().since(&before);
     assert_eq!(
         (used[RequestKind::ReadBatch], used[RequestKind::List]),
@@ -294,7 +281,7 @@ async fn a_change_inside_a_walk_relists_only_the_changed_folders() {
     h.core.unlink(folder, "f1.txt").await.unwrap();
 
     let before = h.counts();
-    let sibling = list_names(&h, "/tree/d0/d0/d1").await;
+    let sibling = h.names_at("/tree/d0/d0/d1").await;
     assert_eq!(sibling, [".", "..", "f0.txt", "f1.txt"]);
     let used = h.counts().since(&before);
     assert_eq!(
@@ -303,7 +290,7 @@ async fn a_change_inside_a_walk_relists_only_the_changed_folders() {
         "{used:?}"
     );
 
-    let changed = list_names(&h, DEEP_FOLDER).await;
+    let changed = h.names_at(DEEP_FOLDER).await;
     assert_eq!(changed, [".", "..", "f0.txt"]);
     let used = h.counts().since(&before);
     assert_eq!(
@@ -368,7 +355,7 @@ async fn a_subtree_over_the_page_cap_is_abandoned_and_not_retried_during_the_bac
             let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
             h.core.releasedir(fh);
         }
-        let names = list_names(&h, "/big/a/b").await;
+        let names = h.names_at("/big/a/b").await;
         assert_eq!(names.len(), 2100 + 2, "listing still correct");
     }
     assert_eq!(

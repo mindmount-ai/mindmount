@@ -7,14 +7,7 @@ use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Lookup, OpenMode, SetAttr};
 use bytes::Bytes;
-use common::{Harness, p};
-
-fn write_mode() -> OpenMode {
-    OpenMode {
-        write: true,
-        ..OpenMode::default()
-    }
-}
+use common::{Harness, p, write_mode};
 
 /// Editor-style save: write a temp file next to the target, then rename it over the target.
 async fn editor_save(h: &Harness, path: &str, content: &[u8]) -> Result<(), Errno> {
@@ -594,19 +587,6 @@ async fn a_local_folder_renamed_to_a_free_name_stays_local() {
     ));
 }
 
-async fn listed_names(h: &Harness, folder: u64) -> Vec<String> {
-    let fh = h.core.opendir(folder).await.unwrap();
-    let names = h
-        .core
-        .readdir(fh, 0)
-        .unwrap()
-        .into_iter()
-        .map(|item| item.name)
-        .collect();
-    h.core.releasedir(fh);
-    names
-}
-
 #[tokio::test]
 async fn a_file_moved_into_a_new_folder_is_listed_there_and_keeps_it_non_empty() {
     let h = Harness::new().await;
@@ -617,7 +597,7 @@ async fn a_file_moved_into_a_new_folder_is_listed_there_and_keeps_it_non_empty()
         .rename(ROOT_INO, "data.csv", out, "data.csv", false)
         .await
         .unwrap();
-    assert_eq!(listed_names(&h, out).await, [".", "..", "data.csv"]);
+    assert_eq!(h.names_in(out).await, [".", "..", "data.csv"]);
     assert_eq!(h.core.rmdir(ROOT_INO, "out").await, Err(Errno::ENOTEMPTY));
     assert_eq!(h.server_bytes("/out/data.csv").await, b"a,b");
 }
@@ -639,7 +619,7 @@ async fn a_new_file_moved_into_a_new_folder_is_listed_there_and_keeps_it_non_emp
         .rename(ROOT_INO, "new.txt", out, "new.txt", false)
         .await
         .unwrap();
-    assert_eq!(listed_names(&h, out).await, [".", "..", "new.txt"]);
+    assert_eq!(h.names_in(out).await, [".", "..", "new.txt"]);
     assert_eq!(h.core.rmdir(ROOT_INO, "out").await, Err(Errno::ENOTEMPTY));
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
@@ -656,7 +636,7 @@ async fn a_folder_moved_into_a_new_folder_is_listed_there() {
         .rename(ROOT_INO, "src", out, "src", false)
         .await
         .unwrap();
-    assert_eq!(listed_names(&h, out).await, [".", "..", "src"]);
+    assert_eq!(h.names_in(out).await, [".", "..", "src"]);
     assert_eq!(h.core.rmdir(ROOT_INO, "out").await, Err(Errno::ENOTEMPTY));
 }
 
