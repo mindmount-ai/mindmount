@@ -12,12 +12,12 @@ use uuid::Uuid;
 
 use super::access::{Access, Need, check_requested_path, paths_allow};
 use super::audit::{ChangeOp, RequestContext};
-use super::budget::{limit_statement_time, search_deadline, within_budget};
+use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use super::media::guess_media_type;
 use super::node::stored_path;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
-use super::write::{WriteRequest, commit_write, delete_orphaned_upload};
+use super::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::BlobKey;
@@ -112,7 +112,7 @@ pub async fn list_changes(
     access.check_route(&mut tx, &resolved).await?;
     let readable = access.readable(&mut tx).await?;
     let (lower, upper) = resolved.physical.descendant_bounds();
-    if !limit_statement_time(&mut tx, deadline).await? {
+    if limit_statement_time(&mut tx, deadline).await? == BudgetOutcome::Exceeded {
         tx.rollback().await?;
         return Err(change_log_out_of_time());
     }
@@ -477,8 +477,7 @@ pub async fn restore(
         metadata: None,
         external_key: None,
         precondition,
-        op_override: Some(ChangeOp::Restore),
-        is_append: false,
+        kind: WriteKind::Restore,
     };
     let outcome = commit_write(state, tenant, caller, request, &write).await?;
     if let Some(orphan) = outcome.orphaned_upload {

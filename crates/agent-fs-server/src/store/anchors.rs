@@ -6,9 +6,9 @@ use uuid::Uuid;
 
 use super::access::Access;
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
-use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
+use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::fetch_node;
+use super::node::{SnapshotPolicy, fetch_node};
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -21,7 +21,7 @@ pub async fn insert_anchor(
     tenant: Uuid,
     physical: &FsPath,
     acl_node_id: Uuid,
-    snapshots: Option<bool>,
+    snapshots: SnapshotPolicy,
     actor: &str,
 ) -> AppResult<Uuid> {
     Ok(sqlx::query_scalar(
@@ -31,7 +31,7 @@ pub async fn insert_anchor(
     .bind(tenant)
     .bind(physical.as_str())
     .bind(acl_node_id)
-    .bind(snapshots)
+    .bind(Option::<bool>::from(snapshots))
     .bind(actor)
     .fetch_one(&mut *conn)
     .await?)
@@ -41,7 +41,7 @@ pub async fn insert_anchor(
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AnchorChange {
     /// Created or updated by `PUT /v1/anchors`.
-    Set { snapshots: Option<bool> },
+    Set { snapshots: SnapshotPolicy },
     /// Created to be the target of a new link.
     CreatedForLink,
     /// Removed, by `DELETE /v1/anchors` or as an unused former carrier.
@@ -52,7 +52,7 @@ impl AnchorChange {
     fn context(self, caller_context: &Option<serde_json::Value>) -> serde_json::Value {
         match self {
             Self::Set { snapshots } => {
-                json!({ "snapshots": snapshots, "caller_context": caller_context })
+                json!({ "snapshots": Option::<bool>::from(snapshots), "caller_context": caller_context })
             }
             Self::CreatedForLink => {
                 json!({ "snapshots": null, "created_for_link": true, "caller_context": caller_context })
@@ -89,16 +89,12 @@ pub(crate) async fn audit_policy(
         conn,
         tenant,
         &request,
-        &ChangeRecord {
-            node_id: anchor.anchor_id,
-            op: ChangeOp::Policy,
-            path: anchor.physical,
-            old_path: None,
-            acl_node_id: anchor.acl_node_id,
-            old_acl_node_id: anchor.old_acl_node_id,
-            content_sha256: None,
-            size_bytes: None,
-        },
+        &ChangeRecord::policy(
+            anchor.anchor_id,
+            anchor.physical,
+            anchor.acl_node_id,
+            anchor.old_acl_node_id,
+        ),
     )
     .await?;
     Ok(())
@@ -112,7 +108,7 @@ pub async fn put_anchor(
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,
-    snapshots: Option<bool>,
+    snapshots: SnapshotPolicy,
 ) -> AppResult<EntryMeta> {
     let target = LockPath {
         path,
@@ -139,7 +135,7 @@ pub async fn put_anchor(
                         )
                         .bind(tenant)
                         .bind(node.id)
-                        .bind(snapshots)
+                        .bind(Option::<bool>::from(snapshots))
                         .bind(&request.actor)
                         .execute(&mut *tx)
                         .await?;

@@ -9,10 +9,9 @@ use uuid::Uuid;
 
 use super::access::Access;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
-use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
+use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::NodeRow;
-use super::node::{fetch_node, stored_path};
+use super::node::{NodeRow, SnapshotPolicy, fetch_node, stored_path};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -278,16 +277,7 @@ pub async fn set_acl(
                     tx,
                     tenant,
                     &acl_audit_context(request, entries),
-                    &ChangeRecord {
-                        node_id: carrier,
-                        op: ChangeOp::Acl,
-                        path: &resolved.physical,
-                        old_path: None,
-                        acl_node_id: carrier,
-                        old_acl_node_id: Some(resolved.carrier_id),
-                        content_sha256: None,
-                        size_bytes: None,
-                    },
+                    &ChangeRecord::acl(carrier, &resolved.physical, carrier, resolved.carrier_id),
                 )
                 .await?;
                 Ok(AclResponse {
@@ -378,16 +368,7 @@ pub(crate) async fn audit_carrier_removed(
         conn,
         tenant,
         &acl_audit_context(request, &[]),
-        &ChangeRecord {
-            node_id: node.id,
-            op: ChangeOp::Acl,
-            path: physical,
-            old_path: None,
-            acl_node_id: parent,
-            old_acl_node_id: Some(node.id),
-            content_sha256: None,
-            size_bytes: None,
-        },
+        &ChangeRecord::acl(node.id, physical, parent, node.id),
     )
     .await?;
     Ok(())
@@ -400,7 +381,7 @@ async fn remove_anchor_if_unused(
     tenant: Uuid,
     node: &NodeRow,
 ) -> AppResult<bool> {
-    if node.kind != NodeKind::Dir || node.snapshots.is_some() {
+    if node.kind != NodeKind::Dir || node.snapshots != SnapshotPolicy::Inherit {
         return Ok(false);
     }
     let removed = sqlx::query(

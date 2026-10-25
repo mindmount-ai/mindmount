@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
-use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
+use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::stored_path;
 use super::resolver::{FollowFinal, Resolved};
@@ -109,33 +109,23 @@ async fn record_folder_delete(
         .iter()
         .map(|link| stored_path(&link.path))
         .collect::<AppResult<Vec<_>>>()?;
-    let inside = rows.iter().zip(&row_paths).map(|(row, path)| ChangeRecord {
-        node_id: row.id,
-        op: if row.kind == NodeKind::Link {
-            ChangeOp::Unlink
-        } else {
-            ChangeOp::Delete
-        },
-        path,
-        old_path: None,
-        acl_node_id: row.acl_node_id,
-        old_acl_node_id: None,
-        content_sha256: row.content_sha256.as_deref(),
-        size_bytes: row.size_bytes,
-    });
+    let inside = rows
+        .iter()
+        .zip(&row_paths)
+        .map(|(row, path)| match row.kind {
+            NodeKind::Link => ChangeRecord::unlink(row.id, path, row.acl_node_id),
+            NodeKind::File | NodeKind::Dir => ChangeRecord::delete(
+                row.id,
+                path,
+                row.acl_node_id,
+                row.content_sha256.as_deref(),
+                row.size_bytes,
+            ),
+        });
     let outside = outside_links
         .iter()
         .zip(&link_paths)
-        .map(|(link, path)| ChangeRecord {
-            node_id: link.id,
-            op: ChangeOp::Unlink,
-            path,
-            old_path: None,
-            acl_node_id: link.acl_node_id,
-            old_acl_node_id: None,
-            content_sha256: None,
-            size_bytes: None,
-        });
+        .map(|(link, path)| ChangeRecord::unlink(link.id, path, link.acl_node_id));
     let records: Vec<ChangeRecord<'_>> = inside.chain(outside).collect();
     record_changes(conn, tenant, request, &records).await?;
     Ok(())

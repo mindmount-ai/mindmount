@@ -8,7 +8,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::Access;
-use super::budget::{limit_statement_time, ran_out_of_time, search_deadline};
+use super::budget::{BudgetOutcome, limit_statement_time, ran_out_of_time, search_deadline};
 use super::listing::{ChildNode, VisibleChild, list_children, visible_children};
 use super::search::open_search_root;
 use crate::app::AppState;
@@ -132,7 +132,7 @@ async fn list_folder(
     per_dir: usize,
     deadline: Instant,
 ) -> AppResult<Option<FolderListing>> {
-    if !limit_statement_time(conn, deadline).await? {
+    if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
         return Ok(None);
     }
     match visible_listing(conn, access, &folder.physical, per_dir).await {

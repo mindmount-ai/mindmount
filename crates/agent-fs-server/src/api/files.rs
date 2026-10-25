@@ -34,7 +34,7 @@ use crate::store::idempotency::KeyedOperation;
 use crate::store::node::NodeRow;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, resolve};
-use crate::store::write::{WriteRequest, commit_write, delete_orphaned_upload};
+use crate::store::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
 
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 const FILES_URL_PREFIX: &str = "/v1/files/";
@@ -131,8 +131,7 @@ pub async fn put_file(
             metadata,
             external_key,
             precondition,
-            op_override: None,
-            is_append: false,
+            kind: WriteKind::Replace,
         };
         let outcome = commit_write(&state, tenant, &caller, &request, &write).await?;
         let response = entry_response(outcome.status(), outcome.entry(&path));
@@ -641,8 +640,7 @@ async fn append_to(
             node_id: base.node_id,
             version: base.version,
         },
-        op_override: None,
-        is_append: true,
+        kind: WriteKind::Append,
     };
     let outcome = commit_write(state, tenant, caller, request, &write).await?;
     let response = entry_response(outcome.status(), outcome.entry(path));

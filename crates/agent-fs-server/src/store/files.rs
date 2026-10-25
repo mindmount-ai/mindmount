@@ -6,7 +6,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, Need};
-use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
+use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::blob_rows::blob_object_key;
 use super::idempotency::{KeyedOperation, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
@@ -138,16 +138,13 @@ pub async fn delete_file_locked(
         conn,
         tenant,
         request,
-        &ChangeRecord {
-            node_id: node.id,
-            op: ChangeOp::Delete,
-            path: physical,
-            old_path: None,
-            acl_node_id: node.acl_node_id,
-            old_acl_node_id: None,
-            content_sha256: node.content_sha256.as_deref(),
-            size_bytes: node.size_bytes,
-        },
+        &ChangeRecord::delete(
+            node.id,
+            physical,
+            node.acl_node_id,
+            node.content_sha256.as_deref(),
+            node.size_bytes,
+        ),
     )
     .await?;
     for link in &links {
@@ -156,16 +153,7 @@ pub async fn delete_file_locked(
             conn,
             tenant,
             request,
-            &ChangeRecord {
-                node_id: link.id,
-                op: ChangeOp::Unlink,
-                path: &link_path,
-                old_path: None,
-                acl_node_id: link.acl_node_id,
-                old_acl_node_id: None,
-                content_sha256: None,
-                size_bytes: None,
-            },
+            &ChangeRecord::unlink(link.id, &link_path, link.acl_node_id),
         )
         .await?;
     }

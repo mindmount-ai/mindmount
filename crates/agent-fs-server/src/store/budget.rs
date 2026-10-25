@@ -13,19 +13,29 @@ pub fn search_deadline(limits: &Limits) -> Instant {
     Instant::now() + Duration::from_millis(limits.search_time_budget_ms)
 }
 
+/// Whether time is left in a search budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetOutcome {
+    Within,
+    Exceeded,
+}
+
 /// Caps every following statement in this transaction at the time left in the search
-/// budget, so a slow scan can't outlive it. `false` when the budget is already spent.
-pub async fn limit_statement_time(conn: &mut PgConnection, deadline: Instant) -> AppResult<bool> {
+/// budget, so a slow scan can't outlive it. `Exceeded` when the budget is already spent.
+pub async fn limit_statement_time(
+    conn: &mut PgConnection,
+    deadline: Instant,
+) -> AppResult<BudgetOutcome> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
-        return Ok(false);
+        return Ok(BudgetOutcome::Exceeded);
     }
     let millis = left.as_millis().max(1).to_string();
     sqlx::query("SELECT set_config('statement_timeout', $1, true)")
         .bind(millis)
         .execute(&mut *conn)
         .await?;
-    Ok(true)
+    Ok(BudgetOutcome::Within)
 }
 
 /// Tells a statement timeout (the budget ran out mid-query: `None`) apart from real errors.

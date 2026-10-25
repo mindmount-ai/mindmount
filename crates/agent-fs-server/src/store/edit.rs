@@ -6,13 +6,13 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use super::access::{Access, Need};
-use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
+use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::files::read_text;
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{fetch_node, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
-use super::write::{WriteRequest, delete_orphaned_upload, write_locked};
+use super::write::{WriteKind, WriteRequest, delete_orphaned_upload, write_locked};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -120,8 +120,7 @@ pub async fn edit_file(
                         node_id: node.id,
                         version,
                     },
-                    op_override: Some(ChangeOp::Edit),
-                    is_append: false,
+                    kind: WriteKind::Edit,
                 };
                 write_locked(tx, tenant, caller, request, &write, resolved).await
             })
@@ -185,16 +184,7 @@ pub async fn set_metadata(
                     tx,
                     tenant,
                     request,
-                    &ChangeRecord {
-                        node_id: node.id,
-                        op: ChangeOp::Metadata,
-                        path: &resolved.physical,
-                        old_path: None,
-                        acl_node_id: node.acl_node_id,
-                        old_acl_node_id: None,
-                        content_sha256: None,
-                        size_bytes: None,
-                    },
+                    &ChangeRecord::metadata(node.id, &resolved.physical, node.acl_node_id),
                 )
                 .await?;
                 let updated = fetch_node(tx, tenant, node.id).await?;

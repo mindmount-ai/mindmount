@@ -6,10 +6,10 @@ use uuid::Uuid;
 
 use super::access::{Access, Perm};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
-use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
+use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
-use super::node::{NodeRow, fetch_node, has_descendants};
+use super::node::{NodeRow, SnapshotPolicy, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -112,7 +112,7 @@ pub async fn create_link(
                             tenant,
                             &goal.physical,
                             goal.carrier_id,
-                            None,
+                            SnapshotPolicy::Inherit,
                             &request.actor,
                         )
                         .await?;
@@ -155,16 +155,7 @@ pub async fn create_link(
                     tx,
                     tenant,
                     &audit,
-                    &ChangeRecord {
-                        node_id: link_id,
-                        op: ChangeOp::Link,
-                        path: &link.physical,
-                        old_path: None,
-                        acl_node_id: link.carrier_id,
-                        old_acl_node_id: None,
-                        content_sha256: None,
-                        size_bytes: None,
-                    },
+                    &ChangeRecord::link(link_id, &link.physical, link.carrier_id),
                 )
                 .await?;
                 let node = fetch_node(tx, tenant, link_id).await?;
@@ -212,16 +203,7 @@ pub async fn delete_link(
                     tx,
                     tenant,
                     request,
-                    &ChangeRecord {
-                        node_id: link.id,
-                        op: ChangeOp::Unlink,
-                        path: &resolved.physical,
-                        old_path: None,
-                        acl_node_id: link.acl_node_id,
-                        old_acl_node_id: None,
-                        content_sha256: None,
-                        size_bytes: None,
-                    },
+                    &ChangeRecord::unlink(link.id, &resolved.physical, link.acl_node_id),
                 )
                 .await?;
                 Ok(())

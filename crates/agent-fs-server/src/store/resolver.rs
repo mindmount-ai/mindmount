@@ -5,7 +5,7 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow, SnapshotPolicy};
 use crate::error::{AppError, AppResult, Obstruction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,9 +163,8 @@ fn evaluate_chain(
         .iter()
         .rev()
         .filter_map(|step| rows.get(step.as_str()))
-        .find(|row| row.kind == NodeKind::Dir && row.snapshots.is_some())
-        .and_then(|row| row.snapshots)
-        .unwrap_or(false);
+        .find(|row| row.kind == NodeKind::Dir && row.snapshots != SnapshotPolicy::Inherit)
+        .is_some_and(|row| row.snapshots == SnapshotPolicy::On);
     Ok(ChainOutcome::Done {
         carrier_id: deepest.acl_node_id,
         snapshots,

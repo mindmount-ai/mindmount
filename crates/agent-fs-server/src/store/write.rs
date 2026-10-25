@@ -30,10 +30,41 @@ pub struct WriteRequest<'a> {
     pub metadata: Option<serde_json::Value>,
     pub external_key: Option<String>,
     pub precondition: Precondition,
-    /// Audit op for both create and update; `None` means create/write.
-    pub op_override: Option<ChangeOp>,
-    /// The write is an append, so a key it carries is recorded as the append's.
-    pub is_append: bool,
+    pub kind: WriteKind,
+}
+
+/// What a write does to a file, which decides its audit op and the operation a key it
+/// carries is recorded under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteKind {
+    /// The body replaces the file, or creates it.
+    Replace,
+    /// The body is added to the end of the file.
+    Append,
+    /// A text edit of the file.
+    Edit,
+    /// A snapshot written back over the file, or to a new path.
+    Restore,
+}
+
+impl WriteKind {
+    /// The audit op of a write that `created` the file or changed an existing one.
+    pub fn change_op(self, created: bool) -> ChangeOp {
+        match self {
+            Self::Replace | Self::Append if created => ChangeOp::Create,
+            Self::Replace | Self::Append => ChangeOp::Write,
+            Self::Edit => ChangeOp::Edit,
+            Self::Restore => ChangeOp::Restore,
+        }
+    }
+
+    /// An append answers as a `PUT` does, but is keyed as its own operation.
+    fn keyed_operation(self, requested: &FsPath) -> KeyedOperation<'_> {
+        match self {
+            Self::Append => KeyedOperation::Append(requested),
+            Self::Replace | Self::Edit | Self::Restore => KeyedOperation::Put(requested),
+        }
+    }
 }
 
 pub struct WriteOutcome {
@@ -199,17 +230,13 @@ async fn remember_write(
     request: &RequestContext,
     outcome: &WriteOutcome,
     requested: &FsPath,
-    is_append: bool,
+    kind: WriteKind,
 ) -> AppResult<()> {
     if request.idempotency_key.is_none() {
         return Ok(());
     }
     let body = to_json(&outcome.entry(requested))?;
-    let operation = if is_append {
-        KeyedOperation::Append(requested)
-    } else {
-        KeyedOperation::Put(requested)
-    };
+    let operation = kind.keyed_operation(requested);
     remember(
         conn,
         tenant,
@@ -245,7 +272,7 @@ pub async fn commit_write(
                     .check_file_write(tx, resolved, below.as_ref())
                     .await?;
                 let outcome = write_locked(tx, tenant, caller, request, write, resolved).await?;
-                remember_write(tx, tenant, request, &outcome, write.path, write.is_append).await?;
+                remember_write(tx, tenant, request, &outcome, write.path, write.kind).await?;
                 Ok(outcome)
             })
         },
@@ -350,20 +377,14 @@ pub(crate) async fn write_locked(
         conn,
         tenant,
         request,
-        &ChangeRecord {
+        &ChangeRecord::content(
+            write.kind.change_op(existing.is_none()),
             node_id,
-            op: write.op_override.unwrap_or(if existing.is_some() {
-                ChangeOp::Write
-            } else {
-                ChangeOp::Create
-            }),
-            path: &resolved.physical,
-            old_path: None,
-            acl_node_id: node.acl_node_id,
-            old_acl_node_id: None,
-            content_sha256: Some(sha),
-            size_bytes: Some(size),
-        },
+            &resolved.physical,
+            node.acl_node_id,
+            sha,
+            size,
+        ),
     )
     .await?;
     if resolved.snapshots {

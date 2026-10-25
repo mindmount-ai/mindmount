@@ -290,7 +290,7 @@ async fn a_spent_time_budget_returns_partial_results() {
 
 #[tokio::test]
 async fn a_statement_timeout_counts_as_an_exhausted_budget() {
-    use agent_fs_server::store::budget::{limit_statement_time, within_budget};
+    use agent_fs_server::store::budget::{BudgetOutcome, limit_statement_time, within_budget};
     use std::time::{Duration, Instant};
 
     let app = TestApp::spawn().await;
@@ -300,10 +300,11 @@ async fn a_statement_timeout_counts_as_an_exhausted_budget() {
         .tenant_read_tx(app.tenant_uuid().await)
         .await
         .unwrap();
-    assert!(
+    assert_eq!(
         limit_statement_time(&mut tx, Instant::now() + Duration::from_millis(20))
             .await
-            .unwrap()
+            .unwrap(),
+        BudgetOutcome::Within
     );
     let slept = sqlx::query("SELECT pg_sleep(1)").execute(&mut *tx).await;
     assert!(within_budget(slept).unwrap().is_none());

@@ -13,7 +13,7 @@ use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::store::access::Access;
 use crate::store::audit::{
-    ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
+    ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
 };
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::{is_external_key_violation, validate_external_key};
@@ -23,7 +23,7 @@ use crate::store::media::guess_media_type;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
-use crate::store::write::{nodes_below, reject_nodes_below};
+use crate::store::write::{WriteKind, nodes_below, reject_nodes_below};
 
 fn at(index: usize) -> impl Fn(AppError) -> AppError {
     move |error| error.with_item_index(index)
@@ -474,19 +474,15 @@ async fn record_batch(
     let records: Vec<ChangeRecord> = prepared
         .iter()
         .zip(node_ids)
-        .map(|(p, id)| ChangeRecord {
-            node_id: *id,
-            op: if p.existing.is_some() {
-                ChangeOp::Write
-            } else {
-                ChangeOp::Create
-            },
-            path: &p.resolved.physical,
-            old_path: None,
-            acl_node_id: nodes[id].acl_node_id,
-            old_acl_node_id: None,
-            content_sha256: Some(&p.sha),
-            size_bytes: Some(p.size()),
+        .map(|(p, id)| {
+            ChangeRecord::content(
+                WriteKind::Replace.change_op(p.existing.is_none()),
+                *id,
+                &p.resolved.physical,
+                nodes[id].acl_node_id,
+                &p.sha,
+                p.size(),
+            )
         })
         .collect();
     let change_ids: HashMap<Uuid, i64> = record_changes(conn, tenant, request, &records)

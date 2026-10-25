@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 use super::access::{Access, check_requested_path, paths_allow};
 use super::batch::line_bytes;
-use super::budget::{limit_statement_time, ran_out_of_time, search_deadline, within_budget};
+use super::budget::{
+    BudgetOutcome, limit_statement_time, ran_out_of_time, search_deadline, within_budget,
+};
 use super::node::{LinkTarget, stored_path};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
@@ -180,34 +182,42 @@ fn allowed_bounds(allowed: &[FsPath]) -> (Vec<String>, Vec<String>, Vec<String>)
     (paths, lows, highs)
 }
 
-/// Whether one scope may be searched on its own: its paths lie inside the token's `paths`,
-/// and its link's target is visible. `None` when the time budget ran out.
-async fn scope_allowed(
+/// Whether one scope may be searched on its own, or the time budget ran out first.
+enum ScopeVerdict {
+    Allowed,
+    Dropped,
+    OutOfTime,
+}
+
+/// A scope is allowed when its paths lie inside the token's `paths` and its link's target is
+/// visible.
+async fn scope_verdict(
     conn: &mut PgConnection,
     root: &mut SearchRoot<'_>,
     scope: &Scope,
     target_carrier: Option<Uuid>,
     deadline: Instant,
-) -> AppResult<Option<bool>> {
+) -> AppResult<ScopeVerdict> {
     if !paths_allow(root.access.caller, &[&scope.physical, &scope.virtual_path]) {
-        return Ok(Some(false));
+        return Ok(ScopeVerdict::Dropped);
     }
     // The root, which `open_search_root` already checked.
     let Some(carrier) = target_carrier else {
-        return Ok(Some(true));
+        return Ok(ScopeVerdict::Allowed);
     };
-    if !limit_statement_time(conn, deadline).await? {
-        return Ok(None);
+    if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
+        return Ok(ScopeVerdict::OutOfTime);
     }
     let target = LinkTarget {
         path: scope.physical.clone(),
         carrier,
         kind: SCOPE_KIND,
     };
-    let visible = root.access.target_visible(conn, &target).await;
-    match visible {
-        Err(error) if ran_out_of_time(&error, deadline) => Ok(None),
-        visible => visible.map(Some),
+    match root.access.target_visible(conn, &target).await {
+        Ok(true) => Ok(ScopeVerdict::Allowed),
+        Ok(false) => Ok(ScopeVerdict::Dropped),
+        Err(error) if ran_out_of_time(&error, deadline) => Ok(ScopeVerdict::OutOfTime),
+        Err(error) => Err(error),
     }
 }
 
@@ -239,10 +249,10 @@ async fn visible_scopes(
             lo,
             hi,
         };
-        match scope_allowed(conn, root, &scope, target_carrier, deadline).await? {
-            None => return Ok(None),
-            Some(true) => allowed.push(scope),
-            Some(false) => dropped.push(scope.virtual_path),
+        match scope_verdict(conn, root, &scope, target_carrier, deadline).await? {
+            ScopeVerdict::OutOfTime => return Ok(None),
+            ScopeVerdict::Allowed => allowed.push(scope),
+            ScopeVerdict::Dropped => dropped.push(scope.virtual_path),
         }
     }
     let mut kept: Vec<Scope> = allowed
@@ -266,7 +276,7 @@ async fn budgeted_scopes(
     limits: &Limits,
     deadline: Instant,
 ) -> AppResult<Option<(Vec<Scope>, bool)>> {
-    if !limit_statement_time(conn, deadline).await? {
+    if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
         return Ok(None);
     }
     let rows = load_scope_rows(conn, root, limits).await;
@@ -394,7 +404,7 @@ pub async fn glob(
         let mut scope_matches = 0;
         let mut after = lo;
         loop {
-            if !limit_statement_time(&mut tx, deadline).await? {
+            if limit_statement_time(&mut tx, deadline).await? == BudgetOutcome::Exceeded {
                 reason = Some(TruncatedReason::Time);
                 break 'scopes;
             }
@@ -742,7 +752,7 @@ async fn grep_scope(
     let base = relative_base(scope, &root.resolved.requested);
     let mut after = scope.lo.clone();
     loop {
-        if !limit_statement_time(conn, deadline).await? {
+        if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
             return Ok(run.stop(TruncatedReason::Time));
         }
         let page: Result<Vec<(String, Option<String>)>, sqlx::Error> =

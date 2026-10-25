@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
 use super::acl::parent_carrier;
-use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
+use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::files::delete_file_locked;
 use super::idempotency::{KeyedOperation, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
@@ -277,15 +277,14 @@ async fn record_moves(
     let records: Vec<ChangeRecord<'_>> = rows
         .iter()
         .zip(old_paths.iter().zip(&new_paths))
-        .map(|(row, (old_path, path))| ChangeRecord {
-            node_id: row.id,
-            op: ChangeOp::Move,
-            path,
-            old_path: Some(old_path),
-            acl_node_id: rebase.carrier_after(row.acl_node_id),
-            old_acl_node_id: Some(row.acl_node_id),
-            content_sha256: None,
-            size_bytes: None,
+        .map(|(row, (old_path, path))| {
+            ChangeRecord::moved(
+                row.id,
+                old_path,
+                path,
+                row.acl_node_id,
+                rebase.carrier_after(row.acl_node_id),
+            )
         })
         .collect();
     record_changes(conn, tenant, request, &records).await?;

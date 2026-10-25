@@ -43,6 +43,101 @@ pub struct ChangeRecord<'a> {
     pub size_bytes: Option<i64>,
 }
 
+impl<'a> ChangeRecord<'a> {
+    /// A row with no move, carrier change or content.
+    fn plain(op: ChangeOp, node_id: Uuid, path: &'a FsPath, acl_node_id: Uuid) -> Self {
+        Self {
+            node_id,
+            op,
+            path,
+            old_path: None,
+            acl_node_id,
+            old_acl_node_id: None,
+            content_sha256: None,
+            size_bytes: None,
+        }
+    }
+
+    /// New content for a file: `op` is `create`, `write`, `edit` or `restore`.
+    pub fn content(
+        op: ChangeOp,
+        node_id: Uuid,
+        path: &'a FsPath,
+        acl_node_id: Uuid,
+        content_sha256: &'a [u8],
+        size_bytes: i64,
+    ) -> Self {
+        Self {
+            content_sha256: Some(content_sha256),
+            size_bytes: Some(size_bytes),
+            ..Self::plain(op, node_id, path, acl_node_id)
+        }
+    }
+
+    /// A removed node, with the content it had (none for a folder).
+    pub fn delete(
+        node_id: Uuid,
+        path: &'a FsPath,
+        acl_node_id: Uuid,
+        content_sha256: Option<&'a [u8]>,
+        size_bytes: Option<i64>,
+    ) -> Self {
+        Self {
+            content_sha256,
+            size_bytes,
+            ..Self::plain(ChangeOp::Delete, node_id, path, acl_node_id)
+        }
+    }
+
+    pub fn moved(
+        node_id: Uuid,
+        old_path: &'a FsPath,
+        path: &'a FsPath,
+        old_acl_node_id: Uuid,
+        acl_node_id: Uuid,
+    ) -> Self {
+        Self {
+            old_path: Some(old_path),
+            old_acl_node_id: Some(old_acl_node_id),
+            ..Self::plain(ChangeOp::Move, node_id, path, acl_node_id)
+        }
+    }
+
+    pub fn link(node_id: Uuid, path: &'a FsPath, acl_node_id: Uuid) -> Self {
+        Self::plain(ChangeOp::Link, node_id, path, acl_node_id)
+    }
+
+    pub fn unlink(node_id: Uuid, path: &'a FsPath, acl_node_id: Uuid) -> Self {
+        Self::plain(ChangeOp::Unlink, node_id, path, acl_node_id)
+    }
+
+    /// An ACL change that moved the node's carrier from `old_acl_node_id`.
+    pub fn acl(node_id: Uuid, path: &'a FsPath, acl_node_id: Uuid, old_acl_node_id: Uuid) -> Self {
+        Self {
+            old_acl_node_id: Some(old_acl_node_id),
+            ..Self::plain(ChangeOp::Acl, node_id, path, acl_node_id)
+        }
+    }
+
+    /// An anchor's snapshot policy or existence changed; `old_acl_node_id` is set when its
+    /// carrier changed too.
+    pub fn policy(
+        node_id: Uuid,
+        path: &'a FsPath,
+        acl_node_id: Uuid,
+        old_acl_node_id: Option<Uuid>,
+    ) -> Self {
+        Self {
+            old_acl_node_id,
+            ..Self::plain(ChangeOp::Policy, node_id, path, acl_node_id)
+        }
+    }
+
+    pub fn metadata(node_id: Uuid, path: &'a FsPath, acl_node_id: Uuid) -> Self {
+        Self::plain(ChangeOp::Metadata, node_id, path, acl_node_id)
+    }
+}
+
 pub async fn record_change(
     conn: &mut PgConnection,
     tenant: Uuid,

@@ -16,6 +16,7 @@ use crate::store::access::{check_requested_path, readable_carrier_ids};
 use crate::store::acl::{get_acl, readable_carriers_within_paths, remove_acl, set_acl};
 use crate::store::anchors::{delete_anchor, put_anchor};
 use crate::store::links::{create_link, delete_link};
+use crate::store::node::SnapshotPolicy;
 use crate::tenancy::load_stored_settings;
 
 const MIN_KEEP_LAST: u32 = 1;
@@ -146,7 +147,7 @@ pub async fn put_anchor_handler(
             &caller,
             &request,
             &body.path,
-            body.snapshots,
+            SnapshotPolicy::from(body.snapshots),
         )
         .await?,
     ))
