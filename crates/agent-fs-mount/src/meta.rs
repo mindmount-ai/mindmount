@@ -4,15 +4,7 @@ use std::time::{Duration, Instant};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-/// How long this mount remembers one of its own changes: longer than any request can stay
-/// in flight (client timeouts and retries), so an answer sent before the change is always
-/// recognised as older.
-const OWN_CHANGE_MEMORY: Duration = Duration::from_secs(120);
-/// Forgotten own changes are not pruned below this many remembered.
-const OWN_CHANGES_PRUNE_AT: usize = 1024;
-/// Above `OWN_CHANGES_PRUNE_AT`, the map is pruned when it has doubled since the last
-/// prune, or after this long, so a bulk write never scans it on every upload.
-const OWN_CHANGES_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+use crate::core::OwnChangeLog;
 
 /// Server metadata per path, stamped with the time its request was *sent*. Keyed by the
 /// path the mount asked for (a listing through a link shows entries at the requested path).
@@ -23,9 +15,7 @@ const OWN_CHANGES_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 /// the record back to the older version.
 pub struct MetaCache {
     records: HashMap<FsPath, (EntryMeta, Instant)>,
-    own_changes: HashMap<FsPath, OwnChange>,
-    last_prune: Instant,
-    len_after_last_prune: usize,
+    own_changes: OwnChangeLog,
     freshness: Duration,
 }
 
@@ -38,19 +28,12 @@ pub enum Scope {
     Subtree,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct OwnChange {
-    at: Instant,
-    scope: Scope,
-}
-
 impl MetaCache {
     pub fn new(freshness: Duration) -> Self {
         Self {
             records: HashMap::new(),
-            own_changes: HashMap::new(),
-            last_prune: Instant::now(),
-            len_after_last_prune: 0,
+            // A subtree read is as fresh as the metadata it answers with.
+            own_changes: OwnChangeLog::new(freshness),
             freshness,
         }
     }
@@ -75,10 +58,9 @@ impl MetaCache {
         true
     }
 
-    /// This mount just changed `path` on the server, within `scope`: those records go, and
-    /// answers to requests sent before now are dropped.
-    pub fn own_change(&mut self, path: &FsPath, scope: Scope) -> Instant {
-        let now = Instant::now();
+    /// This mount changed `path` on the server at `at`, within `scope`: those records go,
+    /// and answers to requests sent before `at` are dropped.
+    pub fn own_change(&mut self, path: &FsPath, scope: Scope, at: Instant) {
         match scope {
             Scope::Path => {
                 self.records.remove(path);
@@ -87,41 +69,26 @@ impl MetaCache {
                 .records
                 .retain(|record, _| !record.is_same_or_descendant_of(path)),
         }
-        let earlier_reached_subtree = self
-            .own_changes
-            .get(path)
-            .is_some_and(|change| change.scope == Scope::Subtree);
-        let scope = if earlier_reached_subtree {
-            Scope::Subtree
-        } else {
-            scope
-        };
-        self.own_changes
-            .insert(path.clone(), OwnChange { at: now, scope });
-        self.prune_own_changes(now);
-        now
+        self.own_changes.note(path, scope, at);
     }
 
-    fn prune_own_changes(&mut self, now: Instant) {
-        let len = self.own_changes.len();
-        if len <= OWN_CHANGES_PRUNE_AT {
-            return;
+    /// Implicit folders above `path` may vanish or appear with its change at `at`: their
+    /// records go, and answers about them sent before `at` are dropped.
+    pub fn own_change_above(&mut self, path: &FsPath, at: Instant) {
+        for ancestor in path.ancestors() {
+            self.records.remove(&ancestor);
         }
-        let doubled = len >= self.len_after_last_prune.max(OWN_CHANGES_PRUNE_AT) * 2;
-        let interval_passed = now.duration_since(self.last_prune) >= OWN_CHANGES_PRUNE_INTERVAL;
-        if !doubled && !interval_passed {
-            return;
-        }
-        self.own_changes
-            .retain(|_, change| now.duration_since(change.at) < OWN_CHANGE_MEMORY);
-        self.last_prune = now;
-        self.len_after_last_prune = self.own_changes.len();
+        self.own_changes.note_folders_above(path, at);
     }
 
-    /// The record of this mount's own change, from the server's answer to it.
-    pub fn put_own(&mut self, path: FsPath, meta: EntryMeta) {
-        let at = self.own_change(&path, Scope::Path);
+    /// The record of this mount's own change at `at`, from the server's answer to it.
+    pub fn put_own(&mut self, path: FsPath, meta: EntryMeta, at: Instant) {
+        self.own_change(&path, Scope::Path, at);
         self.records.insert(path, (meta, at));
+    }
+
+    pub(crate) fn own_changes(&self) -> &OwnChangeLog {
+        &self.own_changes
     }
 
     /// A record younger than the freshness window.
@@ -144,16 +111,7 @@ impl MetaCache {
 
     fn is_outdated(&self, path: &FsPath, sent_at: Instant) -> bool {
         let newer_record = self.records.get(path).is_some_and(|(_, at)| *at > sent_at);
-        let changed_after_sent = |changed: &FsPath| {
-            self.own_changes
-                .get(changed)
-                .filter(|change| change.at > sent_at)
-        };
-        newer_record
-            || changed_after_sent(path).is_some()
-            || path.ancestors().iter().any(|ancestor| {
-                changed_after_sent(ancestor).is_some_and(|change| change.scope == Scope::Subtree)
-            })
+        newer_record || self.own_changes.changed_since(path, sent_at)
     }
 }
 
@@ -189,10 +147,10 @@ mod tests {
     fn an_answer_sent_before_an_own_change_is_dropped() {
         let mut cache = MetaCache::new(Duration::from_secs(1));
         let sent = Instant::now();
-        cache.put_own(p("/f"), record(8));
+        cache.put_own(p("/f"), record(8), Instant::now());
         assert_eq!(version(cache.put_at(p("/f"), record(7), sent)), Some(8));
         assert!(!cache.absent_at(&p("/f"), sent));
-        cache.own_change(&p("/g"), Scope::Path);
+        cache.own_change(&p("/g"), Scope::Path, Instant::now());
         assert_eq!(cache.put_at(p("/g"), record(1), sent), None);
         assert!(cache.latest(&p("/g")).is_none());
     }
@@ -202,46 +160,21 @@ mod tests {
         let mut cache = MetaCache::new(Duration::from_secs(1));
         let sent = Instant::now();
         cache.put_at(p("/d/x"), record(1), sent);
-        cache.own_change(&p("/d"), Scope::Subtree);
+        cache.own_change(&p("/d"), Scope::Subtree, Instant::now());
         assert!(cache.latest(&p("/d/x")).is_none());
         assert_eq!(cache.put_at(p("/d/x"), record(1), sent), None);
-        cache.own_change(&p("/e"), Scope::Path);
+        cache.own_change(&p("/e"), Scope::Path, Instant::now());
         assert_eq!(version(cache.put_at(p("/e/y"), record(1), sent)), Some(1));
     }
 
-    fn forgotten(path: &str) -> (FsPath, OwnChange) {
-        let long_ago = Instant::now() - OWN_CHANGE_MEMORY - Duration::from_secs(1);
-        (
-            p(path),
-            OwnChange {
-                at: long_ago,
-                scope: Scope::Path,
-            },
-        )
-    }
-
     #[test]
-    fn forgotten_own_changes_are_not_scanned_on_every_change() {
+    fn a_change_outdates_answers_about_the_folders_above_it() {
         let mut cache = MetaCache::new(Duration::from_secs(1));
-        cache
-            .own_changes
-            .extend((0..2 * OWN_CHANGES_PRUNE_AT).map(|i| forgotten(&format!("/old{i}"))));
-        cache.own_change(&p("/a"), Scope::Path);
-        assert_eq!(cache.own_changes.len(), 1, "the first change prunes");
-
-        let live = cache.own_changes[&p("/a")];
-        cache
-            .own_changes
-            .extend((0..OWN_CHANGES_PRUNE_AT).map(|i| (p(&format!("/live{i}")), live)));
-        cache
-            .own_changes
-            .extend((0..5).map(|i| forgotten(&format!("/late{i}"))));
-        let before = cache.own_changes.len();
-        cache.own_change(&p("/b"), Scope::Path);
-        assert_eq!(
-            cache.own_changes.len(),
-            before + 1,
-            "no second scan within the interval"
-        );
+        let sent = Instant::now();
+        cache.put_at(p("/a"), record(1), sent);
+        cache.own_change_above(&p("/a/b/f"), Instant::now());
+        assert!(cache.latest(&p("/a")).is_none());
+        assert_eq!(cache.put_at(p("/a/b"), record(1), sent), None);
+        assert_eq!(version(cache.put_at(p("/a/b/f"), record(1), sent)), Some(1));
     }
 }

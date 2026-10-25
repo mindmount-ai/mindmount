@@ -6,7 +6,7 @@ mod read;
 mod shutdown;
 mod write;
 
-pub(crate) use own_changes::OwnChange;
+pub(crate) use own_changes::{OwnChange, OwnChangeLog};
 pub use shutdown::ShutdownReport;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -104,14 +104,10 @@ pub(crate) struct ReleasedWrite {
     pub ino: Ino,
 }
 
-/// Published subtree reads, and this mount's recent changes: a subtree read still in flight
-/// when one happened must not show what was there before (spec "Recursive reads").
+/// Published subtree reads (spec "Recursive reads").
 #[derive(Default)]
 pub(crate) struct Snapshots {
     pub published: Vec<Arc<SubtreeSnapshot>>,
-    /// `(when, path)` of each own change, kept for one freshness window: an older subtree
-    /// read is never published.
-    pub own_changes: Vec<(Instant, FsPath)>,
 }
 
 /// One chunk's fetch, shared by the reads that wait for it.
@@ -664,11 +660,16 @@ impl MountCore {
     fn install_snapshot(&self, snapshot: SubtreeSnapshot) {
         let freshness = self.inner.config.metadata_freshness;
         let mut snapshots = self.inner.snapshots.lock().unwrap();
-        let changes_since: Vec<FsPath> = snapshots
-            .own_changes
-            .iter()
-            .filter(|(at, _)| *at >= snapshot.taken())
-            .map(|(_, path)| path.clone())
+        // Read under the snapshots lock: a change logged after this invalidates the read
+        // once it is published (`apply_own_change`).
+        let changes_since: Vec<FsPath> = self
+            .inner
+            .meta
+            .lock()
+            .unwrap()
+            .own_changes()
+            .changes_since(snapshot.taken())
+            .cloned()
             .collect();
         if changes_since
             .iter()
@@ -778,7 +779,11 @@ mod tests {
         let core = core(&cache);
         let path = FsPath::parse("/f").unwrap();
         let meta = EntryMeta::implicit_dir(path.clone(), true);
-        core.inner.meta.lock().unwrap().put_own(path.clone(), meta);
+        core.inner
+            .meta
+            .lock()
+            .unwrap()
+            .put_own(path.clone(), meta, Instant::now());
         core.remote_failure(Op::Load, &path, &error, record);
         core.inner.meta.lock().unwrap().latest(&path).is_some()
     }
