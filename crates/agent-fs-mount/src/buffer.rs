@@ -94,15 +94,28 @@ impl WriteBuffer {
         Ok(())
     }
 
+    /// The content from `start` to the end, 1 MiB at a time; it ends after the first error.
+    pub fn chunks_from(&self, start: u64) -> impl Iterator<Item = io::Result<Bytes>> + '_ {
+        let mut offset = start;
+        std::iter::from_fn(move || {
+            if offset >= self.len {
+                return None;
+            }
+            let chunk = self.read_at(offset, COPY_CHUNK_BYTES as u32);
+            offset = match &chunk {
+                Ok(bytes) => offset + bytes.len() as u64,
+                Err(_) => self.len,
+            };
+            Some(chunk)
+        })
+    }
+
     /// Appends another buffer's content, 1 MiB at a time (turning an append-only buffer into
     /// a whole-file buffer without holding either in memory).
     pub fn append_from(&mut self, other: &WriteBuffer) -> io::Result<()> {
-        let mut offset = 0;
-        while offset < other.len {
-            let chunk = other.read_at(offset, COPY_CHUNK_BYTES as u32)?;
+        for chunk in other.chunks_from(0) {
             let at = self.len;
-            self.write_at(at, &chunk)?;
-            offset += chunk.len() as u64;
+            self.write_at(at, &chunk?)?;
         }
         Ok(())
     }
@@ -111,14 +124,13 @@ impl WriteBuffer {
     /// saved), shifting the rest down 1 MiB at a time.
     pub fn drop_front(&mut self, count: u64) -> io::Result<()> {
         let count = count.min(self.len);
-        let remaining = self.len - count;
         let mut moved = 0;
-        while moved < remaining {
-            let chunk = self.read_at(count + moved, COPY_CHUNK_BYTES as u32)?;
+        for chunk in self.chunks_from(count) {
+            let chunk = chunk?;
             self.file.write_all_at(&chunk, moved)?;
             moved += chunk.len() as u64;
         }
-        self.set_len(remaining)
+        self.set_len(self.len - count)
     }
 
     /// The upload body and the SHA-256 (lowercase hex) of exactly what it sends. In memory
@@ -143,11 +155,8 @@ impl WriteBuffer {
 
     fn sha256(&self) -> io::Result<String> {
         let mut hasher = Sha256::new();
-        let mut offset = 0;
-        while offset < self.len {
-            let chunk = self.read_at(offset, COPY_CHUNK_BYTES as u32)?;
-            hasher.update(&chunk);
-            offset += chunk.len() as u64;
+        for chunk in self.chunks_from(0) {
+            hasher.update(&chunk?);
         }
         Ok(hex::encode(hasher.finalize()))
     }
@@ -381,6 +390,66 @@ mod tests {
             &buffer.read_all().unwrap()[..],
             &data[COPY_CHUNK_BYTES + 5..]
         );
+    }
+
+    fn buffer_holding(dir: &tempfile::TempDir, len: usize) -> (WriteBuffer, Vec<u8>) {
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        buffer.write_at(0, &data).unwrap();
+        (buffer, data)
+    }
+
+    fn chunk_lengths(buffer: &WriteBuffer, start: u64) -> Vec<usize> {
+        buffer
+            .chunks_from(start)
+            .map(|chunk| chunk.unwrap().len())
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_buffer_has_no_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (buffer, _) = buffer_holding(&dir, 0);
+        assert!(chunk_lengths(&buffer, 0).is_empty());
+    }
+
+    #[test]
+    fn an_exact_multiple_of_the_chunk_size_ends_on_a_full_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (buffer, _) = buffer_holding(&dir, 2 * COPY_CHUNK_BYTES);
+        assert_eq!(
+            chunk_lengths(&buffer, 0),
+            [COPY_CHUNK_BYTES, COPY_CHUNK_BYTES]
+        );
+    }
+
+    #[test]
+    fn a_ragged_tail_is_the_last_short_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (buffer, data) = buffer_holding(&dir, COPY_CHUNK_BYTES + 17);
+        assert_eq!(chunk_lengths(&buffer, 0), [COPY_CHUNK_BYTES, 17]);
+        let joined: Vec<u8> = buffer
+            .chunks_from(0)
+            .flat_map(|chunk| chunk.unwrap().to_vec())
+            .collect();
+        assert_eq!(joined, data);
+    }
+
+    #[test]
+    fn chunks_from_mid_chunk_cover_the_rest_of_the_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (buffer, data) = buffer_holding(&dir, 2 * COPY_CHUNK_BYTES);
+        let start = COPY_CHUNK_BYTES / 2;
+        assert_eq!(
+            chunk_lengths(&buffer, start as u64),
+            [COPY_CHUNK_BYTES, COPY_CHUNK_BYTES / 2]
+        );
+        let joined: Vec<u8> = buffer
+            .chunks_from(start as u64)
+            .flat_map(|chunk| chunk.unwrap().to_vec())
+            .collect();
+        assert_eq!(joined, data[start..]);
+        assert!(chunk_lengths(&buffer, data.len() as u64).is_empty());
     }
 
     #[test]
