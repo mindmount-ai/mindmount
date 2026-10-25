@@ -122,12 +122,13 @@ impl Deadlines {
     /// the loop wait), at most `LATE_SAVE_DEADLINE`. It always runs: with no time left it
     /// still logs every file it cannot save.
     fn late_budget(&self) -> Duration {
-        self.late_budget_after(self.signalled_at.elapsed())
+        Self::late_budget_after(self.flush, self.signalled_at.elapsed())
     }
 
-    /// The late pass's budget once `elapsed` has passed since the shutdown started.
-    fn late_budget_after(&self, elapsed: Duration) -> Duration {
-        LATE_SAVE_DEADLINE.min((self.flush + FUSE_LOOP_EXIT_WAIT).saturating_sub(elapsed))
+    /// The late pass's budget once `elapsed` has passed since a shutdown with this `flush`
+    /// deadline started.
+    fn late_budget_after(flush: Duration, elapsed: Duration) -> Duration {
+        LATE_SAVE_DEADLINE.min((flush + FUSE_LOOP_EXIT_WAIT).saturating_sub(elapsed))
     }
 }
 
@@ -421,13 +422,9 @@ mod tests {
 
     #[test]
     fn the_late_budget_never_runs_past_the_flush_deadline_plus_the_loop_wait() {
-        let deadlines = Deadlines {
-            flush: FLUSH,
-            signalled_at: Instant::now(),
-        };
         for seconds in [0, 3, 22, 24, 25, 40] {
             let elapsed = Duration::from_secs(seconds);
-            let budget = deadlines.late_budget_after(elapsed);
+            let budget = Deadlines::late_budget_after(FLUSH, elapsed);
             assert!(budget <= LATE_SAVE_DEADLINE, "{seconds}s: {budget:?}");
             let ends_at = elapsed + budget;
             assert!(
@@ -436,12 +433,26 @@ mod tests {
             );
         }
         assert_eq!(
-            deadlines.late_budget_after(Duration::from_secs(3)),
+            Deadlines::late_budget_after(FLUSH, Duration::from_secs(3)),
             LATE_SAVE_DEADLINE
         );
         assert_eq!(
-            deadlines.late_budget_after(Duration::from_secs(40)),
+            Deadlines::late_budget_after(FLUSH, Duration::from_secs(40)),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn a_read_only_mount_asks_the_kernel_for_ro() {
+        assert!(
+            session_config(true)
+                .mount_options
+                .contains(&MountOption::RO)
+        );
+        assert!(
+            !session_config(false)
+                .mount_options
+                .contains(&MountOption::RO)
         );
     }
 
