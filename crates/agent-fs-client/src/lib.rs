@@ -60,14 +60,10 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// The pause before retry number `retry` (1 for the first retry).
-    fn delay_before(&self, retry: u32) -> Duration {
-        let index = usize::try_from(retry.saturating_sub(1)).unwrap_or(usize::MAX);
-        self.delays
-            .get(index)
-            .or(self.delays.last())
-            .copied()
-            .unwrap_or_default()
+    /// The pause before each retry in turn: `delays`, then the last one forever.
+    fn backoff(&self) -> impl Iterator<Item = Duration> + '_ {
+        let last = self.delays.last().copied().unwrap_or_default();
+        self.delays.iter().copied().chain(std::iter::repeat(last))
     }
 }
 
@@ -208,6 +204,70 @@ enum Retry {
     No,
 }
 
+impl Retry {
+    /// A write is sent again only with a key: a condition alone would turn a lost success into
+    /// a false `412`, `404` or `409` on the retry.
+    fn when_keyed(key: Option<Uuid>) -> Self {
+        if key.is_some() { Self::Yes } else { Self::No }
+    }
+}
+
+/// How long one attempt of a call may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deadline {
+    /// The whole attempt within `request_timeout`.
+    Metadata,
+    /// The whole attempt within `request_timeout` plus `length` at the minimum upload rate;
+    /// unbounded when the length is unknown.
+    Upload { length: Option<u64> },
+    /// The headers, and then each body chunk, within `stall_timeout`.
+    Stall,
+}
+
+/// How an endpoint's request is sent: whether it is retried, and how long it may take.
+#[derive(Debug, Clone, Copy)]
+struct Call {
+    retry: Retry,
+    deadline: Deadline,
+}
+
+impl Call {
+    fn metadata(retry: Retry) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Metadata,
+        }
+    }
+
+    fn upload(length: Option<u64>, retry: Retry) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Upload { length },
+        }
+    }
+
+    fn stall(retry: Retry) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Stall,
+        }
+    }
+}
+
+trait IdempotentExt {
+    /// Names the operation with `key`, so that a retry after a lost response gets its result.
+    fn idempotent(self, key: Option<Uuid>) -> Self;
+}
+
+impl IdempotentExt for RequestBuilder {
+    fn idempotent(self, key: Option<Uuid>) -> Self {
+        match key {
+            Some(key) => self.header(IDEMPOTENCY_KEY_HEADER, key.to_string()),
+            None => self,
+        }
+    }
+}
+
 /// The precondition a write carries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum WriteCondition {
@@ -231,25 +291,17 @@ pub struct WriteOptions {
 }
 
 impl WriteOptions {
-    /// A write is sent again only with a key: a condition alone would turn a lost success into
-    /// a false `412` or `404` on the retry.
     fn retry(&self) -> Retry {
-        if self.idempotency_key.is_some() {
-            Retry::Yes
-        } else {
-            Retry::No
-        }
+        Retry::when_keyed(self.idempotency_key)
     }
 
-    fn apply(&self, mut builder: RequestBuilder) -> RequestBuilder {
-        builder = match &self.condition {
+    fn apply(&self, builder: RequestBuilder) -> RequestBuilder {
+        let mut builder = match &self.condition {
             WriteCondition::None => builder,
             WriteCondition::IfMatch(tag) => builder.header(reqwest::header::IF_MATCH, tag),
             WriteCondition::IfAbsent => builder.header(reqwest::header::IF_NONE_MATCH, ANY_ETAG),
-        };
-        if let Some(key) = self.idempotency_key {
-            builder = builder.header(IDEMPOTENCY_KEY_HEADER, key.to_string());
         }
+        .idempotent(self.idempotency_key);
         if let Some(media_type) = &self.media_type {
             builder = builder.header(reqwest::header::CONTENT_TYPE, media_type);
         }
@@ -296,6 +348,47 @@ impl TokenFile {
             };
         }
         Ok(cached.token.clone())
+    }
+}
+
+/// The token-file authentication of one call: every attempt carries the current token, and a
+/// `401` reads the file again, once.
+struct AuthState<'a> {
+    token_file: Option<&'a TokenFile>,
+    reloaded: bool,
+    force_reload: bool,
+}
+
+impl<'a> AuthState<'a> {
+    fn new(token_file: Option<&'a TokenFile>) -> Self {
+        Self {
+            token_file,
+            reloaded: false,
+            force_reload: false,
+        }
+    }
+
+    /// Sets the token file's `Authorization` header on one attempt's request. `Client::request`
+    /// already set any static credentials.
+    fn apply(&mut self, request: &mut reqwest::Request) -> Result<()> {
+        let Some(file) = self.token_file else {
+            return Ok(());
+        };
+        let token = file.current(std::mem::take(&mut self.force_reload))?;
+        let value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| ClientError::InvalidToken)?;
+        request.headers_mut().insert(AUTHORIZATION, value);
+        Ok(())
+    }
+
+    /// Whether to send again after a `401`, with the token file read again: true at most once.
+    fn reload_after_401(&mut self) -> bool {
+        if self.token_file.is_none() || self.reloaded {
+            return false;
+        }
+        self.reloaded = true;
+        self.force_reload = true;
+        true
     }
 }
 
@@ -389,7 +482,7 @@ impl Client {
             .request(method, format!("{}{}", self.base_url, path_and_query));
         match &self.auth {
             Auth::Bearer(token) => builder.bearer_auth(token),
-            // `send` sets the header, so that every attempt carries the current token.
+            // `AuthState` sets the header, so that every attempt carries the current token.
             Auth::TokenFile(_) => builder,
             Auth::Open {
                 tenant,
@@ -412,125 +505,96 @@ impl Client {
         }
     }
 
-    /// A request for a metadata call, bounded by `request_timeout`.
-    fn metadata_request(&self, method: Method, path_and_query: &str) -> RequestBuilder {
-        self.request(method, path_and_query)
-            .timeout(self.config.request_timeout)
+    /// The total deadline `deadline` sets on each attempt, if any.
+    fn total_timeout(&self, deadline: Deadline) -> Option<Duration> {
+        match deadline {
+            Deadline::Metadata => Some(self.config.request_timeout),
+            Deadline::Upload { length } => {
+                let rate = self.config.min_upload_bytes_per_sec.max(1);
+                length
+                    .map(|length| self.config.request_timeout + Duration::from_secs(length / rate))
+            }
+            Deadline::Stall => None,
+        }
     }
 
-    /// The deadline for an upload of `length` bytes; none when the length is unknown.
-    fn upload_timeout(&self, length: Option<u64>) -> Option<Duration> {
-        let rate = self.config.min_upload_bytes_per_sec.max(1);
-        length.map(|length| self.config.request_timeout + Duration::from_secs(length / rate))
+    /// The deadline `deadline` sets for the response headers, if any.
+    fn header_deadline(&self, deadline: Deadline) -> Option<Duration> {
+        match deadline {
+            Deadline::Stall => Some(self.config.stall_timeout),
+            Deadline::Metadata | Deadline::Upload { .. } => None,
+        }
     }
 
     /// Sends `builder` and reads the whole response inside each attempt: a connection that
     /// drops or stalls after the headers is retried like one that failed before them. A
     /// retried write is the same request, with the same `Idempotency-Key`.
-    async fn send_buffered(&self, builder: RequestBuilder, retry: Retry) -> Result<Buffered> {
-        self.send_buffered_within(builder, retry, None).await
-    }
-
-    /// Like `send_buffered`, and the headers must also arrive within `header_deadline`.
-    async fn send_buffered_within(
-        &self,
-        builder: RequestBuilder,
-        retry: Retry,
-        header_deadline: Option<Duration>,
-    ) -> Result<Buffered> {
+    async fn send(&self, builder: RequestBuilder, call: Call) -> Result<Buffered> {
         let stall_timeout = self.config.stall_timeout;
-        self.attempts(
-            builder,
-            retry,
-            header_deadline,
-            |response: Response| async move {
-                let status = response.status();
-                let headers = response.headers().clone();
-                let body = read_body(response, stall_timeout).await?;
-                Ok(Buffered {
-                    status,
-                    headers,
-                    body,
-                })
-            },
-        )
-        .await
-    }
-
-    /// Returns once the headers arrive; the body stream is the caller's and is not retried.
-    /// Only for `read_response`.
-    async fn send(
-        &self,
-        builder: RequestBuilder,
-        retry: Retry,
-        header_deadline: Option<Duration>,
-    ) -> Result<Response> {
-        self.attempts(
-            builder,
-            retry,
-            header_deadline,
-            |response: Response| async move { Ok(response) },
-        )
+        self.attempts(builder, call, |response: Response| async move {
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = read_body(response, stall_timeout).await?;
+            Ok(Buffered {
+                status,
+                headers,
+                body,
+            })
+        })
         .await
     }
 
     /// The attempt loop: `finish` turns a response into the caller's answer within the
-    /// attempt, so its failures are retried too. Retries transient failures when `retry`
+    /// attempt, so its failures are retried too. Retries transient failures when `call`
     /// allows and the body can be sent again, and reads the token file again once after a
     /// `401`.
-    async fn attempts<T, F, Fut>(
-        &self,
-        builder: RequestBuilder,
-        retry: Retry,
-        header_deadline: Option<Duration>,
-        finish: F,
-    ) -> Result<T>
+    async fn attempts<T, F, Fut>(&self, builder: RequestBuilder, call: Call, finish: F) -> Result<T>
     where
         T: Answer,
         F: Fn(Response) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        let builder = match self.total_timeout(call.deadline) {
+            Some(timeout) => builder.timeout(timeout),
+            None => builder,
+        };
+        let header_deadline = self.header_deadline(call.deadline);
         let mut pending = Some(builder.build()?);
         let replayable = pending
             .as_ref()
             .is_some_and(|request| request.try_clone().is_some());
-        let attempts = match (retry, replayable) {
-            (Retry::Yes, true) => self.config.retry.attempts.max(1),
-            _ => 1,
+        let retries = match (call.retry, replayable) {
+            (Retry::Yes, true) => self.config.retry.attempts.saturating_sub(1),
+            _ => 0,
         };
-        let mut attempt = 1;
-        let mut reloaded_token = false;
-        let mut force_reload = false;
+        let mut pauses = self
+            .config
+            .retry
+            .backoff()
+            .take(usize::try_from(retries).unwrap_or(usize::MAX));
+        let mut auth = AuthState::new(self.token_file.as_deref());
         loop {
             let mut request = match (replayable, pending.as_ref()) {
                 (true, Some(original)) => original.try_clone().expect("checked as replayable"),
                 // A body that cannot be cloned is sent exactly once.
                 _ => pending.take().expect("a one-shot request is sent once"),
             };
-            if let Some(file) = &self.token_file {
-                let token = file.current(force_reload)?;
-                let value = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|_| ClientError::InvalidToken)?;
-                request.headers_mut().insert(AUTHORIZATION, value);
-            }
-            force_reload = false;
+            auth.apply(&mut request)?;
             let outcome = match self.execute(request, header_deadline).await {
                 Ok(response)
                     if response.status() == StatusCode::UNAUTHORIZED
-                        && self.token_file.is_some()
                         && replayable
-                        && !reloaded_token =>
+                        && auth.reload_after_401() =>
                 {
-                    reloaded_token = true;
-                    force_reload = true;
                     continue;
                 }
                 Ok(response) => finish(response).await,
                 Err(error) => Err(error),
             };
-            if attempt < attempts && is_transient(&outcome) {
-                tokio::time::sleep(self.config.retry.delay_before(attempt)).await;
-                attempt += 1;
+            if is_transient(&outcome)
+                && let Some(pause) = pauses.next()
+            {
+                tokio::time::sleep(pause).await;
                 continue;
             }
             return outcome;
@@ -565,23 +629,18 @@ impl Client {
         })
     }
 
-    async fn json<T: DeserializeOwned>(&self, builder: RequestBuilder, retry: Retry) -> Result<T> {
-        let answer = self.send_buffered(builder, retry).await?.checked()?;
+    async fn json<T: DeserializeOwned>(&self, builder: RequestBuilder, call: Call) -> Result<T> {
+        let answer = self.send(builder, call).await?.checked()?;
         serde_json::from_slice(&answer.body).map_err(ClientError::Decode)
     }
 
-    /// One value per line of the whole response; the headers must arrive within
-    /// `header_deadline` when given.
+    /// One value per line of the whole response.
     async fn ndjson<T: DeserializeOwned>(
         &self,
         builder: RequestBuilder,
-        retry: Retry,
-        header_deadline: Option<Duration>,
+        call: Call,
     ) -> Result<Vec<T>> {
-        let answer = self
-            .send_buffered_within(builder, retry, header_deadline)
-            .await?
-            .checked()?;
+        let answer = self.send(builder, call).await?.checked()?;
         parse_ndjson(&String::from_utf8_lossy(&answer.body))
     }
 
@@ -596,16 +655,11 @@ impl Client {
         body: impl Into<reqwest::Body>,
         content_type: Option<&str>,
     ) -> Result<EntryMeta> {
-        let body: reqwest::Body = body.into();
-        let length = body.as_bytes().map(|bytes| bytes.len() as u64);
-        let mut builder = self.request(Method::PUT, &Self::file_url(path)).body(body);
-        if let Some(content_type) = content_type {
-            builder = builder.header(reqwest::header::CONTENT_TYPE, content_type);
-        }
-        if let Some(timeout) = self.upload_timeout(length) {
-            builder = builder.timeout(timeout);
-        }
-        self.json(builder, Retry::No).await
+        let opts = WriteOptions {
+            media_type: content_type.map(str::to_owned),
+            ..WriteOptions::default()
+        };
+        self.put_with(path, body.into(), &opts).await
     }
 
     /// Uploads `body` under `opts`. A streamed body (`Body::wrap_stream`) is sent once; a
@@ -619,11 +673,8 @@ impl Client {
         let length = opts
             .content_length
             .or_else(|| body.as_bytes().map(|bytes| bytes.len() as u64));
-        let mut builder = opts.apply(self.request(Method::PUT, &Self::file_url(path)).body(body));
-        if let Some(timeout) = self.upload_timeout(length) {
-            builder = builder.timeout(timeout);
-        }
-        self.json(builder, opts.retry()).await
+        let builder = opts.apply(self.request(Method::PUT, &Self::file_url(path)).body(body));
+        self.json(builder, Call::upload(length, opts.retry())).await
     }
 
     /// Adds `bytes` to the end of the version `if_match` names, a file of `base_size` bytes.
@@ -638,64 +689,54 @@ impl Client {
         idempotency_key: Uuid,
     ) -> Result<EntryMeta> {
         let resulting_size = base_size.saturating_add(bytes.len() as u64);
-        let mut builder = self
+        let idempotency_key = Some(idempotency_key);
+        let builder = self
             .request(Method::POST, &format!("{}?append", Self::file_url(path)))
             .header(reqwest::header::IF_MATCH, if_match)
-            .header(IDEMPOTENCY_KEY_HEADER, idempotency_key.to_string())
+            .idempotent(idempotency_key)
             .body(bytes);
-        if let Some(timeout) = self.upload_timeout(Some(resulting_size)) {
-            builder = builder.timeout(timeout);
-        }
-        self.json(builder, Retry::Yes).await
+        let call = Call::upload(Some(resulting_size), Retry::when_keyed(idempotency_key));
+        self.json(builder, call).await
     }
 
     pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()> {
-        let builder = opts.apply(self.metadata_request(Method::DELETE, &Self::file_url(path)));
-        self.send_buffered(builder, opts.retry()).await?.checked()?;
+        let builder = opts.apply(self.request(Method::DELETE, &Self::file_url(path)));
+        self.send(builder, Call::metadata(opts.retry()))
+            .await?
+            .checked()?;
         Ok(())
     }
 
-    /// Retried only with a key: a keyless retry of a move that succeeded would answer `404` or
-    /// `409`.
     pub async fn move_with(
         &self,
         request: &MoveRequest,
         idempotency_key: Option<Uuid>,
     ) -> Result<MoveResponse> {
-        let mut builder = self
-            .metadata_request(Method::POST, routes::MOVE)
-            .json(request);
-        if let Some(key) = idempotency_key {
-            builder = builder.header(IDEMPOTENCY_KEY_HEADER, key.to_string());
-        }
-        let retry = if idempotency_key.is_some() {
-            Retry::Yes
-        } else {
-            Retry::No
-        };
-        self.json(builder, retry).await
+        let builder = self
+            .request(Method::POST, routes::MOVE)
+            .json(request)
+            .idempotent(idempotency_key);
+        let call = Call::metadata(Retry::when_keyed(idempotency_key));
+        self.json(builder, call).await
     }
 
-    /// The checked response, for streaming a file with `bytes_stream()`.
+    /// The checked response, for streaming a file with `bytes_stream()`. Returns once the
+    /// headers arrive; the body stream is the caller's and is not retried.
     pub async fn read_response(&self, path: &FsPath) -> Result<Response> {
-        Self::checked(
-            self.send(
-                self.request(Method::GET, &Self::file_url(path)),
-                Retry::Yes,
-                Some(self.config.stall_timeout),
-            )
-            .await?,
-        )
-        .await
+        let builder = self.request(Method::GET, &Self::file_url(path));
+        let response = self
+            .attempts(builder, Call::stall(Retry::Yes), |response| async move {
+                Ok(response)
+            })
+            .await?;
+        Self::checked(response).await
     }
 
     pub async fn stat(&self, path: &FsPath) -> Result<EntryMeta> {
-        let builder = self
-            .metadata_request(Method::GET, routes::STAT)
-            .query(&StatQuery {
-                path: path.as_str().to_owned(),
-            });
-        self.json(builder, Retry::Yes).await
+        let builder = self.request(Method::GET, routes::STAT).query(&StatQuery {
+            path: path.as_str().to_owned(),
+        });
+        self.json(builder, Call::metadata(Retry::Yes)).await
     }
 
     pub async fn list(
@@ -709,23 +750,19 @@ impl Client {
             cursor: cursor.map(str::to_owned),
             limit,
         };
-        let builder = self
-            .metadata_request(Method::GET, routes::LIST)
-            .query(&query);
-        self.json(builder, Retry::Yes).await
+        let builder = self.request(Method::GET, routes::LIST).query(&query);
+        self.json(builder, Call::metadata(Retry::Yes)).await
     }
 
     pub async fn delete(&self, path: &FsPath) -> Result<()> {
-        let builder = self.metadata_request(Method::DELETE, &Self::file_url(path));
-        self.send_buffered(builder, Retry::No).await?.checked()?;
-        Ok(())
+        self.delete_with(path, &WriteOptions::default()).await
     }
 
     /// The whole file. Read inside the retry boundary: a body cut off mid-way is retried.
     pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
         let builder = self.request(Method::GET, &Self::file_url(path));
         Ok(self
-            .send_buffered_within(builder, Retry::Yes, Some(self.config.stall_timeout))
+            .send(builder, Call::stall(Retry::Yes))
             .await?
             .checked()?
             .body)
@@ -742,9 +779,7 @@ impl Client {
             builder = builder.header(reqwest::header::IF_NONE_MATCH, tag);
         }
         // Buffered: a body cut off mid-way is retried.
-        let answer = self
-            .send_buffered_within(builder, Retry::Yes, Some(self.config.stall_timeout))
-            .await?;
+        let answer = self.send(builder, Call::stall(Retry::Yes)).await?;
         if answer.status == StatusCode::NOT_MODIFIED {
             return Ok(Fetched::NotModified);
         }
@@ -782,7 +817,7 @@ impl Client {
             )
             .header(reqwest::header::IF_MATCH, if_match);
         let answer = self
-            .send_buffered_within(builder, Retry::Yes, Some(self.config.stall_timeout))
+            .send(builder, Call::stall(Retry::Yes))
             .await?
             .checked()?;
         let partial = answer.status == StatusCode::PARTIAL_CONTENT;
@@ -803,43 +838,28 @@ impl Client {
         to: &FsPath,
         overwrite: bool,
     ) -> Result<MoveResponse> {
-        let body = MoveRequest {
+        let request = MoveRequest {
             from: from.clone(),
             to: to.clone(),
             overwrite,
             target_if_match: None,
         };
-        let builder = self
-            .metadata_request(Method::POST, routes::MOVE)
-            .json(&body);
-        self.json(builder, Retry::No).await
+        self.move_with(&request, None).await
     }
 
     pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
-        self.json(
-            self.metadata_request(Method::POST, routes::EDIT)
-                .json(request),
-            Retry::No,
-        )
-        .await
+        let builder = self.request(Method::POST, routes::EDIT).json(request);
+        self.json(builder, Call::metadata(Retry::No)).await
     }
 
     pub async fn glob(&self, request: &GlobRequest) -> Result<GlobResponse> {
-        self.json(
-            self.metadata_request(Method::POST, routes::GLOB)
-                .json(request),
-            Retry::Yes,
-        )
-        .await
+        let builder = self.request(Method::POST, routes::GLOB).json(request);
+        self.json(builder, Call::metadata(Retry::Yes)).await
     }
 
     pub async fn grep(&self, request: &GrepRequest) -> Result<Vec<GrepLine>> {
-        self.ndjson(
-            self.request(Method::POST, routes::GREP).json(request),
-            Retry::Yes,
-            Some(self.config.stall_timeout),
-        )
-        .await
+        let builder = self.request(Method::POST, routes::GREP).json(request);
+        self.ndjson(builder, Call::stall(Retry::Yes)).await
     }
 
     /// One page, in path order, of a subtree read: `ReadBatchRequest::prefix` with
@@ -847,9 +867,7 @@ impl Client {
     /// A page that cannot hold even one entry within `max_bytes` fails with `413`.
     pub async fn read_batch_page(&self, request: &ReadBatchRequest) -> Result<ReadBatchPage> {
         let builder = self.request(Method::POST, routes::READ_BATCH).json(request);
-        let lines: Vec<ReadBatchLine> = self
-            .ndjson(builder, Retry::Yes, Some(self.config.stall_timeout))
-            .await?;
+        let lines: Vec<ReadBatchLine> = self.ndjson(builder, Call::stall(Retry::Yes)).await?;
         let mut page = ReadBatchPage {
             items: Vec::new(),
             next_cursor: None,
@@ -893,17 +911,15 @@ impl Client {
             cursor: None,
             limit,
         };
-        let builder = self
-            .metadata_request(Method::GET, routes::CHANGES)
-            .query(&query);
-        self.json(builder, Retry::Yes).await
+        let builder = self.request(Method::GET, routes::CHANGES).query(&query);
+        self.json(builder, Call::metadata(Retry::Yes)).await
     }
 
     pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse> {
         let builder = self
-            .metadata_request(Method::POST, routes::WRITE_BATCH)
+            .request(Method::POST, routes::WRITE_BATCH)
             .json(&WriteBatchRequest { items });
-        self.json(builder, Retry::No).await
+        self.json(builder, Call::metadata(Retry::No)).await
     }
 }
 
@@ -943,5 +959,25 @@ mod tests {
             "{error}"
         );
         assert_eq!(error.code(), None);
+    }
+
+    #[test]
+    fn backoff_repeats_the_last_delay() {
+        let policy = RetryPolicy {
+            attempts: 5,
+            delays: vec![Duration::from_millis(1), Duration::from_millis(2)],
+        };
+        let pauses: Vec<_> = policy.backoff().take(4).collect();
+        assert_eq!(pauses, [1, 2, 2, 2].map(Duration::from_millis));
+    }
+
+    #[test]
+    fn backoff_without_delays_does_not_pause() {
+        let policy = RetryPolicy {
+            attempts: 3,
+            delays: Vec::new(),
+        };
+        let pauses: Vec<_> = policy.backoff().take(2).collect();
+        assert_eq!(pauses, [Duration::ZERO; 2]);
     }
 }
