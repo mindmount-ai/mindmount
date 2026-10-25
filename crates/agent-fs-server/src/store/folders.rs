@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::access::{Need, PermCache, Target, classify_target};
 use super::acl::stored_path;
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
-use super::files::{MAX_RESOLVE_ATTEMPTS, resolve_and_lock, wait_before_attempt};
+use super::locking::{LockPath, Locked, with_locked_retry};
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, check_subtree_writable, subtree};
 use crate::app::AppState;
@@ -153,31 +153,31 @@ pub async fn delete_folder(
     request: &RequestContext,
     path: &FsPath,
 ) -> AppResult<DeleteFolderResponse> {
-    let max_hops = state.config.limits.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) =
-            resolve_and_lock(&mut tx, tenant, path, FollowFinal::No, max_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        check_folder_target(&mut tx, tenant, caller, &resolved).await?;
-        let rows = subtree(&mut tx, tenant, &resolved.physical).await?;
-        check_subtree_writable(&mut tx, tenant, caller, &rows).await?;
+    let target = LockPath {
+        path,
+        follow: FollowFinal::No,
+    };
+    with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the delete",
+        |Locked(tx, resolved, _)| {
+            Box::pin(async move {
+                check_folder_target(tx, tenant, caller, resolved).await?;
+                let rows = subtree(tx, tenant, &resolved.physical).await?;
+                check_subtree_writable(tx, tenant, caller, &rows).await?;
 
-        let outside_links =
-            links_into_from_outside(&mut tx, tenant, &resolved.physical, &rows).await?;
-        delete_subtree(&mut tx, tenant, &resolved.physical).await?;
-        record_folder_delete(&mut tx, tenant, request, &rows, &outside_links).await?;
-        tx.commit().await?;
-        let deleted = rows.iter().filter(|row| row.kind == "file").count();
-        return Ok(DeleteFolderResponse {
-            deleted: deleted as u64,
-        });
-    }
-    Err(AppError::unavailable(
-        "the path kept changing during the delete; retry",
-    ))
+                let outside_links =
+                    links_into_from_outside(tx, tenant, &resolved.physical, &rows).await?;
+                delete_subtree(tx, tenant, &resolved.physical).await?;
+                record_folder_delete(tx, tenant, request, &rows, &outside_links).await?;
+                let deleted = rows.iter().filter(|row| row.kind == "file").count();
+                Ok(DeleteFolderResponse {
+                    deleted: deleted as u64,
+                })
+            })
+        },
+    )
+    .await
 }

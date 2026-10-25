@@ -7,7 +7,8 @@ use uuid::Uuid;
 use super::access::check_route;
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
-use super::files::{MAX_RESOLVE_ATTEMPTS, fetch_node, resolve_and_lock, wait_before_attempt};
+use super::files::fetch_node;
+use super::locking::{LockPath, Locked, with_locked_retry};
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -113,66 +114,66 @@ pub async fn put_anchor(
     path: &FsPath,
     snapshots: Option<bool>,
 ) -> AppResult<EntryMeta> {
-    let max_hops = state.config.limits.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) =
-            resolve_and_lock(&mut tx, tenant, path, FollowFinal::Yes, max_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        check_route(&mut tx, tenant, caller, &resolved).await?;
-        let anchor_id = match &resolved.node {
-            Some(node) if node.kind != "dir" => {
-                return Err(AppError::invalid_request("path is not a folder").at(path));
-            }
-            Some(node) => {
-                sqlx::query(
-                    "UPDATE nodes SET snapshots = $3, modified_by = $4, modified_at = now()
-                     WHERE tenant_id = $1 AND id = $2",
-                )
-                .bind(tenant)
-                .bind(node.id)
-                .bind(snapshots)
-                .bind(&request.actor)
-                .execute(&mut *tx)
-                .await?;
-                node.id
-            }
-            None => {
-                insert_anchor(
-                    &mut tx,
+    let target = LockPath {
+        path,
+        follow: FollowFinal::Yes,
+    };
+    with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the anchor change",
+        |Locked(tx, resolved, _)| {
+            Box::pin(async move {
+                check_route(tx, tenant, caller, resolved).await?;
+                let anchor_id = match &resolved.node {
+                    Some(node) if node.kind != "dir" => {
+                        return Err(AppError::invalid_request("path is not a folder").at(path));
+                    }
+                    Some(node) => {
+                        sqlx::query(
+                            "UPDATE nodes SET snapshots = $3, modified_by = $4, modified_at = now()
+                         WHERE tenant_id = $1 AND id = $2",
+                        )
+                        .bind(tenant)
+                        .bind(node.id)
+                        .bind(snapshots)
+                        .bind(&request.actor)
+                        .execute(&mut *tx)
+                        .await?;
+                        node.id
+                    }
+                    None => {
+                        insert_anchor(
+                            tx,
+                            tenant,
+                            &resolved.physical,
+                            resolved.carrier_id,
+                            snapshots,
+                            &request.actor,
+                        )
+                        .await?
+                    }
+                };
+                let anchor = fetch_node(tx, tenant, anchor_id).await?;
+                audit_policy(
+                    tx,
                     tenant,
-                    &resolved.physical,
-                    resolved.carrier_id,
-                    snapshots,
-                    &request.actor,
+                    request,
+                    &AnchorRecord {
+                        anchor_id,
+                        physical: &resolved.physical,
+                        acl_node_id: anchor.acl_node_id,
+                        old_acl_node_id: None,
+                    },
+                    AnchorChange::Set { snapshots },
                 )
-                .await?
-            }
-        };
-        let anchor = fetch_node(&mut tx, tenant, anchor_id).await?;
-        audit_policy(
-            &mut tx,
-            tenant,
-            request,
-            &AnchorRecord {
-                anchor_id,
-                physical: &resolved.physical,
-                acl_node_id: anchor.acl_node_id,
-                old_acl_node_id: None,
-            },
-            AnchorChange::Set { snapshots },
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(anchor.to_entry(path, true));
-    }
-    Err(AppError::unavailable(
-        "the path kept changing during the anchor change; retry",
-    ))
+                .await?;
+                Ok(anchor.to_entry(path, true))
+            })
+        },
+    )
+    .await
 }
 
 /// Removes the anchor at `path`; a carrier anchor's nodes fall back to the parent carrier
@@ -185,66 +186,63 @@ pub async fn delete_anchor(
     path: &FsPath,
 ) -> AppResult<()> {
     let max_hops = state.config.limits.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) =
-            resolve_and_lock(&mut tx, tenant, path, FollowFinal::Yes, max_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        check_route(&mut tx, tenant, caller, &resolved).await?;
-        if resolved.physical.is_root() {
-            return Err(AppError::invalid_request("the root anchor cannot be removed").at(path));
-        }
-        let anchor = resolved
-            .node
-            .clone()
-            .filter(|node| node.kind == "dir")
-            .ok_or_else(|| AppError::invalid_request("path is not an anchor").at(path))?;
-        if is_link_target(&mut tx, tenant, anchor.id).await? {
-            return Err(
-                AppError::invalid_request("links point at this anchor; delete them first").at(path),
-            );
-        }
-        let parent = parent_carrier(&mut tx, tenant, &resolved.physical, max_hops).await?;
-        if anchor.is_carrier() {
-            unmake_carrier_locked(&mut tx, tenant, &anchor, parent).await?;
-            audit_carrier_removed(
-                &mut tx,
-                tenant,
-                request,
-                &anchor,
-                &resolved.physical,
-                parent,
-            )
-            .await?;
-        }
-        sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
-            .bind(tenant)
-            .bind(anchor.id)
-            .execute(&mut *tx)
-            .await?;
-        audit_policy(
-            &mut tx,
-            tenant,
-            request,
-            &AnchorRecord {
-                anchor_id: anchor.id,
-                physical: &resolved.physical,
-                acl_node_id: parent,
-                old_acl_node_id: Some(anchor.acl_node_id),
-            },
-            AnchorChange::Deleted,
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(());
-    }
-    Err(AppError::unavailable(
-        "the path kept changing during the anchor change; retry",
-    ))
+    let target = LockPath {
+        path,
+        follow: FollowFinal::Yes,
+    };
+    with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the anchor change",
+        |Locked(tx, resolved, _)| {
+            Box::pin(async move {
+                check_route(tx, tenant, caller, resolved).await?;
+                if resolved.physical.is_root() {
+                    return Err(
+                        AppError::invalid_request("the root anchor cannot be removed").at(path),
+                    );
+                }
+                let anchor = resolved
+                    .node
+                    .clone()
+                    .filter(|node| node.kind == "dir")
+                    .ok_or_else(|| AppError::invalid_request("path is not an anchor").at(path))?;
+                if is_link_target(tx, tenant, anchor.id).await? {
+                    return Err(AppError::invalid_request(
+                        "links point at this anchor; delete them first",
+                    )
+                    .at(path));
+                }
+                let parent = parent_carrier(tx, tenant, &resolved.physical, max_hops).await?;
+                if anchor.is_carrier() {
+                    unmake_carrier_locked(tx, tenant, &anchor, parent).await?;
+                    audit_carrier_removed(tx, tenant, request, &anchor, &resolved.physical, parent)
+                        .await?;
+                }
+                sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
+                    .bind(tenant)
+                    .bind(anchor.id)
+                    .execute(&mut *tx)
+                    .await?;
+                audit_policy(
+                    tx,
+                    tenant,
+                    request,
+                    &AnchorRecord {
+                        anchor_id: anchor.id,
+                        physical: &resolved.physical,
+                        acl_node_id: parent,
+                        old_acl_node_id: Some(anchor.acl_node_id),
+                    },
+                    AnchorChange::Deleted,
+                )
+                .await?;
+                Ok(())
+            })
+        },
+    )
+    .await
 }
 
 async fn is_link_target(conn: &mut PgConnection, tenant: Uuid, node: Uuid) -> AppResult<bool> {

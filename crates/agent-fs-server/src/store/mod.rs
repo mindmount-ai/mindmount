@@ -11,6 +11,7 @@ pub mod history;
 pub mod idempotency;
 pub mod links;
 pub mod listing;
+pub mod locking;
 pub mod locks;
 pub mod moves;
 pub mod node;

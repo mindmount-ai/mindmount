@@ -9,7 +9,8 @@ use uuid::Uuid;
 use super::access::check_route;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
-use super::files::{MAX_RESOLVE_ATTEMPTS, fetch_node, resolve_and_lock, wait_before_attempt};
+use super::files::fetch_node;
+use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::NodeRow;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
@@ -260,47 +261,47 @@ pub async fn set_acl(
     entries: &[AclEntry],
 ) -> AppResult<AclResponse> {
     validate_entries(entries)?;
-    let max_hops = state.config.limits.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) =
-            resolve_and_lock(&mut tx, tenant, path, FollowFinal::Yes, max_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        check_route(&mut tx, tenant, caller, &resolved).await?;
-        let carrier = make_carrier_locked(&mut tx, tenant, &resolved, &request.actor).await?;
-        replace_entries(&mut tx, tenant, carrier, entries, &request.actor).await?;
-        record_change(
-            &mut tx,
-            tenant,
-            &acl_audit_context(request, entries),
-            &ChangeRecord {
-                node_id: carrier,
-                op: ChangeOp::Acl,
-                path: &resolved.physical,
-                old_path: None,
-                acl_node_id: carrier,
-                old_acl_node_id: Some(resolved.carrier_id),
-                content_sha256: None,
-                size_bytes: None,
-            },
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(AclResponse {
-            path: path.clone(),
-            carrier_path: resolved.physical,
-            carrier_id: carrier,
-            explicit: true,
-            entries: entries.to_vec(),
-        });
-    }
-    Err(AppError::unavailable(
-        "the path kept changing during the ACL change; retry",
-    ))
+    let target = LockPath {
+        path,
+        follow: FollowFinal::Yes,
+    };
+    with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the ACL change",
+        |Locked(tx, resolved, _)| {
+            Box::pin(async move {
+                check_route(tx, tenant, caller, resolved).await?;
+                let carrier = make_carrier_locked(tx, tenant, resolved, &request.actor).await?;
+                replace_entries(tx, tenant, carrier, entries, &request.actor).await?;
+                record_change(
+                    tx,
+                    tenant,
+                    &acl_audit_context(request, entries),
+                    &ChangeRecord {
+                        node_id: carrier,
+                        op: ChangeOp::Acl,
+                        path: &resolved.physical,
+                        old_path: None,
+                        acl_node_id: carrier,
+                        old_acl_node_id: Some(resolved.carrier_id),
+                        content_sha256: None,
+                        size_bytes: None,
+                    },
+                )
+                .await?;
+                Ok(AclResponse {
+                    path: path.clone(),
+                    carrier_path: resolved.physical.clone(),
+                    carrier_id: carrier,
+                    explicit: true,
+                    entries: entries.to_vec(),
+                })
+            })
+        },
+    )
+    .await
 }
 
 /// Stops `path` being a carrier: its nodes inherit from the parent carrier again, and an
@@ -314,48 +315,52 @@ pub async fn remove_acl(
     path: &FsPath,
 ) -> AppResult<()> {
     let max_hops = state.config.limits.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) =
-            resolve_and_lock(&mut tx, tenant, path, FollowFinal::Yes, max_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        check_route(&mut tx, tenant, caller, &resolved).await?;
-        if resolved.physical.is_root() {
-            return Err(AppError::invalid_request("the root is always a carrier").at(path));
-        }
-        let node = resolved
-            .node
-            .clone()
-            .filter(NodeRow::is_carrier)
-            .ok_or_else(|| AppError::invalid_request("path is not an ACL carrier").at(path))?;
-        let parent = parent_carrier(&mut tx, tenant, &resolved.physical, max_hops).await?;
-        unmake_carrier_locked(&mut tx, tenant, &node, parent).await?;
-        audit_carrier_removed(&mut tx, tenant, request, &node, &resolved.physical, parent).await?;
-        if remove_anchor_if_unused(&mut tx, tenant, &node).await? {
-            audit_policy(
-                &mut tx,
-                tenant,
-                request,
-                &AnchorRecord {
-                    anchor_id: node.id,
-                    physical: &resolved.physical,
-                    acl_node_id: parent,
-                    old_acl_node_id: Some(node.acl_node_id),
-                },
-                AnchorChange::Deleted,
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        return Ok(());
-    }
-    Err(AppError::unavailable(
-        "the path kept changing during the ACL change; retry",
-    ))
+    let target = LockPath {
+        path,
+        follow: FollowFinal::Yes,
+    };
+    with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the ACL change",
+        |Locked(tx, resolved, _)| {
+            Box::pin(async move {
+                check_route(tx, tenant, caller, resolved).await?;
+                if resolved.physical.is_root() {
+                    return Err(AppError::invalid_request("the root is always a carrier").at(path));
+                }
+                let node = resolved
+                    .node
+                    .clone()
+                    .filter(NodeRow::is_carrier)
+                    .ok_or_else(|| {
+                        AppError::invalid_request("path is not an ACL carrier").at(path)
+                    })?;
+                let parent = parent_carrier(tx, tenant, &resolved.physical, max_hops).await?;
+                unmake_carrier_locked(tx, tenant, &node, parent).await?;
+                audit_carrier_removed(tx, tenant, request, &node, &resolved.physical, parent)
+                    .await?;
+                if remove_anchor_if_unused(tx, tenant, &node).await? {
+                    audit_policy(
+                        tx,
+                        tenant,
+                        request,
+                        &AnchorRecord {
+                            anchor_id: node.id,
+                            physical: &resolved.physical,
+                            acl_node_id: parent,
+                            old_acl_node_id: Some(node.acl_node_id),
+                        },
+                        AnchorChange::Deleted,
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        },
+    )
+    .await
 }
 
 /// The `acl` audit row for `node` no longer being a carrier: its nodes inherit from

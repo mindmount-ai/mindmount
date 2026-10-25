@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::time::Duration;
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
@@ -18,19 +17,15 @@ use super::audit::{
 };
 use super::blob_rows::claim_blob;
 use super::idempotency::{KeyedOperation, remember, to_json};
-use super::locks::lock_paths;
+use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
-use super::resolver::{FollowFinal, Resolved, resolve};
+use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{Ingested, Stored};
 
-/// The spec's limit on resolving again when a link or ancestor moved between resolve and lock.
-pub(crate) const MAX_RESOLVE_ATTEMPTS: usize = 3;
-/// Retries back off exponentially from this delay, capped by `MAX_RESOLVE_ATTEMPTS`.
-const RESOLVE_RETRY_BASE_DELAY: Duration = Duration::from_millis(10);
 const UNIQUE_VIOLATION: &str = "23505";
 /// A violation names the partition's index, whose name Postgres derives from the partition
 /// and its columns (`nodes_p7_tenant_id_external_key_idx`), not the parent's `nodes_external_key`.
@@ -358,43 +353,6 @@ pub async fn blob_object_key(
     Ok(BlobKey::from_stored(key))
 }
 
-/// Resolve, lock the physical path (exclusive) and its ancestors (shared), and resolve again.
-/// Returns `None` when the physical path changed in between; the caller retries in a fresh
-/// transaction.
-pub async fn resolve_and_lock(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    path: &FsPath,
-    follow_final: FollowFinal,
-    max_hops: u8,
-) -> AppResult<Option<Resolved>> {
-    let first = resolve(conn, tenant, path, follow_final, max_hops).await?;
-    lock_paths(
-        conn,
-        tenant,
-        std::slice::from_ref(&first.physical),
-        &first.physical.ancestors(),
-    )
-    .await?;
-    let locked = resolve(conn, tenant, path, follow_final, max_hops).await?;
-    Ok((locked.physical == first.physical).then_some(locked))
-}
-
-/// The pause before resolve attempt `attempt`: none before the first, then doubling from
-/// `RESOLVE_RETRY_BASE_DELAY`.
-fn resolve_retry_delay(attempt: usize) -> Duration {
-    match attempt.checked_sub(1) {
-        None => Duration::ZERO,
-        Some(retry) => RESOLVE_RETRY_BASE_DELAY * 2u32.pow(retry as u32),
-    }
-}
-
-pub(crate) async fn wait_before_attempt(attempt: usize) {
-    if attempt > 0 {
-        tokio::time::sleep(resolve_retry_delay(attempt)).await;
-    }
-}
-
 /// Records, for a keyed request, the answer `PUT` gives (`WriteOutcome::status` and
 /// `WriteOutcome::entry`, as the handler answers it).
 async fn remember_write(
@@ -432,33 +390,25 @@ pub async fn commit_write(
     request: &RequestContext,
     write: &WriteRequest<'_>,
 ) -> AppResult<WriteOutcome> {
-    let max_hops = state.config.limits.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) =
-            resolve_and_lock(&mut tx, tenant, write.path, FollowFinal::Yes, max_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        check_file_write(&mut tx, tenant, caller, &resolved).await?;
-        let outcome = write_locked(&mut tx, tenant, caller, request, write, &resolved).await?;
-        remember_write(
-            &mut tx,
-            tenant,
-            request,
-            &outcome,
-            write.path,
-            write.is_append,
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(outcome);
-    }
-    Err(AppError::unavailable(
-        "the path kept changing during the write; retry",
-    ))
+    let target = LockPath {
+        path: write.path,
+        follow: FollowFinal::Yes,
+    };
+    with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the write",
+        |Locked(tx, resolved, _)| {
+            Box::pin(async move {
+                check_file_write(tx, tenant, caller, resolved).await?;
+                let outcome = write_locked(tx, tenant, caller, request, write, resolved).await?;
+                remember_write(tx, tenant, request, &outcome, write.path, write.is_append).await?;
+                Ok(outcome)
+            })
+        },
+    )
+    .await
 }
 
 pub(crate) async fn locked_version(
@@ -719,46 +669,37 @@ pub async fn delete_file(
     path: &FsPath,
     precondition: Precondition,
 ) -> AppResult<()> {
-    let max_hops = state.config.limits.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) =
-            resolve_and_lock(&mut tx, tenant, path, FollowFinal::No, max_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        if resolved
-            .node
-            .as_ref()
-            .is_some_and(|node| node.kind == "link")
-        {
-            check(&mut tx, tenant, caller, &resolved, Need::Write).await?;
-            return Err(AppError::invalid_request(
-                "path is a link; use DELETE /v1/links",
-            ));
-        }
-        let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Write).await?;
-        let version = locked_version(&mut tx, tenant, node.id).await?;
-        check_precondition(precondition, Some((node.id, version)))?;
-        delete_file_locked(&mut tx, tenant, request, &node, &resolved.physical).await?;
-        let operation = KeyedOperation::Delete(path);
-        remember(
-            &mut tx,
-            tenant,
-            request,
-            operation,
-            StatusCode::NO_CONTENT,
-            None,
-        )
-        .await?;
-        tx.commit().await?;
-        return Ok(());
-    }
-    Err(AppError::unavailable(
-        "the path kept changing during the delete; retry",
-    ))
+    let target = LockPath {
+        path,
+        follow: FollowFinal::No,
+    };
+    with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the delete",
+        |Locked(tx, resolved, _)| {
+            Box::pin(async move {
+                if resolved
+                    .node
+                    .as_ref()
+                    .is_some_and(|node| node.kind == "link")
+                {
+                    check(tx, tenant, caller, resolved, Need::Write).await?;
+                    return Err(AppError::invalid_request(
+                        "path is a link; use DELETE /v1/links",
+                    ));
+                }
+                let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
+                let version = locked_version(tx, tenant, node.id).await?;
+                check_precondition(precondition, Some((node.id, version)))?;
+                delete_file_locked(tx, tenant, request, &node, &resolved.physical).await?;
+                let operation = KeyedOperation::Delete(path);
+                remember(tx, tenant, request, operation, StatusCode::NO_CONTENT, None).await
+            })
+        },
+    )
+    .await
 }
 
 /// Deletes one file row and audits `delete`, plus `unlink` for every link that targeted it
@@ -820,17 +761,4 @@ pub async fn delete_file_locked(
         .await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_retries_back_off_exponentially() {
-        let delays: Vec<u128> = (0..MAX_RESOLVE_ATTEMPTS)
-            .map(|attempt| resolve_retry_delay(attempt).as_millis())
-            .collect();
-        assert_eq!(delays, vec![0, 10, 20]);
-    }
 }

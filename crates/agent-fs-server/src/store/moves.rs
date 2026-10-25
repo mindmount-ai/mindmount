@@ -9,8 +9,9 @@ use super::access::{
 };
 use super::acl::{parent_carrier, stored_path};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_changes};
-use super::files::{MAX_RESOLVE_ATTEMPTS, delete_file_locked, locked_version, wait_before_attempt};
+use super::files::{delete_file_locked, locked_version};
 use super::idempotency::{KeyedOperation, remember, to_json};
+use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, check_subtree_writable, subtree};
@@ -72,33 +73,40 @@ impl Rebase<'_> {
     }
 }
 
-/// Locks both physical paths exclusively and their ancestors shared, in one call so that the
-/// global lock order holds. Returns `None` when either path changed before the locks were
-/// taken.
-async fn resolve_and_lock_move(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    from: &FsPath,
-    to: &FsPath,
-    max_hops: u8,
-) -> AppResult<Option<LockedMove>> {
-    let first_source = resolve(conn, tenant, from, FollowFinal::No, max_hops).await?;
-    let first_destination = resolve(conn, tenant, to, FollowFinal::No, max_hops).await?;
-    let mut shared = first_source.physical.ancestors();
-    shared.extend(first_destination.physical.ancestors());
-    let exclusive = [
-        first_source.physical.clone(),
-        first_destination.physical.clone(),
-    ];
-    lock_paths(conn, tenant, &exclusive, &shared).await?;
-    let source = resolve(conn, tenant, from, FollowFinal::No, max_hops).await?;
-    let destination = resolve(conn, tenant, to, FollowFinal::No, max_hops).await?;
-    let changed = source.physical != first_source.physical
-        || destination.physical != first_destination.physical;
-    Ok((!changed).then_some(LockedMove {
-        source,
-        destination,
-    }))
+/// Both paths of a move. Locks both physical paths exclusively and their ancestors shared,
+/// in one call so that the global lock order holds.
+struct LockMove<'a> {
+    from: &'a FsPath,
+    to: &'a FsPath,
+}
+
+impl LockTarget for LockMove<'_> {
+    type Locked = LockedMove;
+
+    async fn resolve_and_lock(
+        &self,
+        conn: &mut PgConnection,
+        tenant: Uuid,
+        max_hops: u8,
+    ) -> AppResult<Option<LockedMove>> {
+        let first_source = resolve(conn, tenant, self.from, FollowFinal::No, max_hops).await?;
+        let first_destination = resolve(conn, tenant, self.to, FollowFinal::No, max_hops).await?;
+        let mut shared = first_source.physical.ancestors();
+        shared.extend(first_destination.physical.ancestors());
+        let exclusive = [
+            first_source.physical.clone(),
+            first_destination.physical.clone(),
+        ];
+        lock_paths(conn, tenant, &exclusive, &shared).await?;
+        let source = resolve(conn, tenant, self.from, FollowFinal::No, max_hops).await?;
+        let destination = resolve(conn, tenant, self.to, FollowFinal::No, max_hops).await?;
+        let changed = source.physical != first_source.physical
+            || destination.physical != first_destination.physical;
+        Ok((!changed).then_some(LockedMove {
+            source,
+            destination,
+        }))
+    }
 }
 
 /// A file or link source needs write access to its own carrier. A folder source must be
@@ -325,116 +333,94 @@ pub async fn move_path(
         ));
     }
     let max_hops = state.config.limits.max_link_hops;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(LockedMove {
-            source,
-            destination,
-        }) = resolve_and_lock_move(&mut tx, tenant, from, to, max_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        let mut cache = PermCache::default();
-        check_route_cached(&mut tx, tenant, caller, &source, &mut cache).await?;
-        check_route_cached(&mut tx, tenant, caller, &destination, &mut cache).await?;
-        check_source(&mut tx, tenant, caller, &source, &mut cache).await?;
-        let found = check_destination(&mut tx, tenant, caller, &destination, &mut cache).await?;
+    let lock = LockMove { from, to };
+    with_locked_retry(state, tenant, lock, "the move", |Locked(tx, locked, _)| {
+        Box::pin(async move {
+            let LockedMove {
+                source,
+                destination,
+            } = locked;
+            let mut cache = PermCache::default();
+            check_route_cached(tx, tenant, caller, source, &mut cache).await?;
+            check_route_cached(tx, tenant, caller, destination, &mut cache).await?;
+            check_source(tx, tenant, caller, source, &mut cache).await?;
+            let found = check_destination(tx, tenant, caller, destination, &mut cache).await?;
 
-        if destination
-            .physical
-            .is_same_or_descendant_of(&source.physical)
-        {
-            return Err(AppError::invalid_request("cannot move a path into itself").at(to));
-        }
-        let source_is_file = source.node.as_ref().is_some_and(|node| node.kind == "file");
-        let replaced = match found {
-            Destination::Free if options.target_if_match.is_some() => {
-                return Err(AppError::version_conflict("destination does not exist").at(to));
+            if destination
+                .physical
+                .is_same_or_descendant_of(&source.physical)
+            {
+                return Err(AppError::invalid_request("cannot move a path into itself").at(to));
             }
-            Destination::Free => None,
-            Destination::File if options.overwrite && source_is_file => {
-                check_cached(
-                    &mut tx,
-                    tenant,
-                    caller,
-                    &destination,
-                    Need::Write,
-                    &mut cache,
-                )
-                .await?;
-                let file = destination
-                    .node
-                    .clone()
-                    .ok_or_else(|| AppError::internal("a file destination without its node"))?;
-                if let Some((node_id, version)) = options.target_if_match {
-                    let current = locked_version(&mut tx, tenant, file.id).await?;
-                    if file.id != node_id || current != version {
-                        return Err(AppError::version_conflict(
-                            "destination changed since it was read",
-                        )
-                        .at(to));
-                    }
+            let source_is_file = source.node.as_ref().is_some_and(|node| node.kind == "file");
+            let replaced = match found {
+                Destination::Free if options.target_if_match.is_some() => {
+                    return Err(AppError::version_conflict("destination does not exist").at(to));
                 }
-                Some(file)
-            }
-            Destination::File | Destination::Occupied => {
-                return Err(AppError::already_exists(to));
-            }
-        };
-        let rows = subtree(&mut tx, tenant, &source.physical).await?;
-        // A replaced file that carries its own entries takes them with it, like a Unix
-        // rename: the moved file then inherits from the destination folder.
-        let destination_carrier = match &replaced {
-            Some(file) if file.is_carrier() => {
-                parent_carrier(&mut tx, tenant, &destination.physical, max_hops).await?
-            }
-            _ => destination.carrier_id,
-        };
-        let rebase = Rebase {
-            source: &source.physical,
-            destination: &destination.physical,
-            inner_carriers: rows
-                .iter()
-                .filter(|row| row.id == row.acl_node_id)
-                .map(|row| row.id)
-                .collect(),
-            destination_carrier,
-        };
-        check_subtree_writable(&mut tx, tenant, caller, &rows).await?;
-        check_destination_carrier_writable(&mut tx, tenant, caller, &rows, &rebase).await?;
-        check_rebased_lengths(&rows, &source.physical, &destination.physical)
-            .map_err(|error| error.at(to))?;
+                Destination::Free => None,
+                Destination::File if options.overwrite && source_is_file => {
+                    check_cached(tx, tenant, caller, destination, Need::Write, &mut cache).await?;
+                    let file = destination
+                        .node
+                        .clone()
+                        .ok_or_else(|| AppError::internal("a file destination without its node"))?;
+                    if let Some((node_id, version)) = options.target_if_match {
+                        let current = locked_version(tx, tenant, file.id).await?;
+                        if file.id != node_id || current != version {
+                            return Err(AppError::version_conflict(
+                                "destination changed since it was read",
+                            )
+                            .at(to));
+                        }
+                    }
+                    Some(file)
+                }
+                Destination::File | Destination::Occupied => {
+                    return Err(AppError::already_exists(to));
+                }
+            };
+            let rows = subtree(tx, tenant, &source.physical).await?;
+            // A replaced file that carries its own entries takes them with it, like a Unix
+            // rename: the moved file then inherits from the destination folder.
+            let destination_carrier = match &replaced {
+                Some(file) if file.is_carrier() => {
+                    parent_carrier(tx, tenant, &destination.physical, max_hops).await?
+                }
+                _ => destination.carrier_id,
+            };
+            let rebase = Rebase {
+                source: &source.physical,
+                destination: &destination.physical,
+                inner_carriers: rows
+                    .iter()
+                    .filter(|row| row.id == row.acl_node_id)
+                    .map(|row| row.id)
+                    .collect(),
+                destination_carrier,
+            };
+            check_subtree_writable(tx, tenant, caller, &rows).await?;
+            check_destination_carrier_writable(tx, tenant, caller, &rows, &rebase).await?;
+            check_rebased_lengths(&rows, &source.physical, &destination.physical)
+                .map_err(|error| error.at(to))?;
 
-        if let Some(file) = &replaced {
-            delete_file_locked(&mut tx, tenant, request, file, &destination.physical).await?;
-        }
-        apply_rebase(&mut tx, tenant, &rebase, &request.actor).await?;
-        reject_link_inside_its_target(&mut tx, tenant, &destination).await?;
-        record_moves(&mut tx, tenant, request, &rows, &rebase).await?;
-        let response = MoveResponse {
-            from: from.clone(),
-            to: to.clone(),
-            moved: rows.len() as u64,
-        };
-        if request.idempotency_key.is_some() {
-            let body = to_json(&response)?;
-            let operation = KeyedOperation::Move { from, to };
-            remember(
-                &mut tx,
-                tenant,
-                request,
-                operation,
-                StatusCode::OK,
-                Some(&body),
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        return Ok(response);
-    }
-    Err(AppError::unavailable(
-        "the paths kept changing during the move; retry",
-    ))
+            if let Some(file) = &replaced {
+                delete_file_locked(tx, tenant, request, file, &destination.physical).await?;
+            }
+            apply_rebase(tx, tenant, &rebase, &request.actor).await?;
+            reject_link_inside_its_target(tx, tenant, destination).await?;
+            record_moves(tx, tenant, request, &rows, &rebase).await?;
+            let response = MoveResponse {
+                from: from.clone(),
+                to: to.clone(),
+                moved: rows.len() as u64,
+            };
+            if request.idempotency_key.is_some() {
+                let body = to_json(&response)?;
+                let operation = KeyedOperation::Move { from, to };
+                remember(tx, tenant, request, operation, StatusCode::OK, Some(&body)).await?;
+            }
+            Ok(response)
+        })
+    })
+    .await
 }

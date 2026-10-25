@@ -21,10 +21,10 @@ use super::audit::{
 };
 use super::edit::validate_metadata;
 use super::files::{
-    MAX_RESOLVE_ATTEMPTS, check_existing_file_cached, check_file_write_cached, guess_media_type,
+    check_existing_file_cached, check_file_write_cached, guess_media_type,
     is_external_key_violation, nodes_below, reject_nodes_below, validate_external_key,
-    wait_before_attempt,
 };
+use super::locking::{LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
 use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use super::resolver::{FollowFinal, Resolved, resolve, resolve_batch, resolve_each};
@@ -114,43 +114,47 @@ pub async fn write_batch(
     validate_items(items, limits, inline_max)?;
     let paths: Vec<FsPath> = items.iter().map(|item| item.path.clone()).collect();
 
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) =
-            resolve_and_lock_batch(&mut tx, tenant, &paths, limits.max_link_hops).await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        let entries =
-            write_locked_batch(&mut tx, tenant, caller, request, items, &resolved).await?;
-        tx.commit().await?;
-        return Ok(entries);
-    }
-    Err(AppError::unavailable(
-        "paths kept changing during the batch; retry",
-    ))
+    let lock = LockBatch { paths: &paths };
+    with_locked_retry(
+        state,
+        tenant,
+        lock,
+        "the batch",
+        |Locked(tx, resolved, _)| {
+            Box::pin(write_locked_batch(
+                tx, tenant, caller, request, items, resolved,
+            ))
+        },
+    )
+    .await
 }
 
-/// `resolve_and_lock` for many paths: exclusive locks on every physical path and shared
-/// locks on their ancestors, in one sorted pass. `None` when a physical path changed.
-async fn resolve_and_lock_batch(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    paths: &[FsPath],
-    max_hops: u8,
-) -> AppResult<Option<Vec<Resolved>>> {
-    let first = resolve_batch(conn, tenant, paths, max_hops).await?;
-    let exclusive: Vec<FsPath> = first.iter().map(|r| r.physical.clone()).collect();
-    let shared: Vec<FsPath> = exclusive.iter().flat_map(FsPath::ancestors).collect();
-    lock_paths(conn, tenant, &exclusive, &shared).await?;
-    let locked = resolve_batch(conn, tenant, paths, max_hops).await?;
-    let unchanged = locked
-        .iter()
-        .zip(&first)
-        .all(|(now, before)| now.physical == before.physical);
-    Ok(unchanged.then_some(locked))
+/// Many paths: exclusive locks on every physical path and shared locks on their ancestors,
+/// in one sorted pass.
+struct LockBatch<'a> {
+    paths: &'a [FsPath],
+}
+
+impl LockTarget for LockBatch<'_> {
+    type Locked = Vec<Resolved>;
+
+    async fn resolve_and_lock(
+        &self,
+        conn: &mut PgConnection,
+        tenant: Uuid,
+        max_hops: u8,
+    ) -> AppResult<Option<Vec<Resolved>>> {
+        let first = resolve_batch(conn, tenant, self.paths, max_hops).await?;
+        let exclusive: Vec<FsPath> = first.iter().map(|r| r.physical.clone()).collect();
+        let shared: Vec<FsPath> = exclusive.iter().flat_map(FsPath::ancestors).collect();
+        lock_paths(conn, tenant, &exclusive, &shared).await?;
+        let locked = resolve_batch(conn, tenant, self.paths, max_hops).await?;
+        let unchanged = locked
+            .iter()
+            .zip(&first)
+            .all(|(now, before)| now.physical == before.physical);
+        Ok(unchanged.then_some(locked))
+    }
 }
 
 /// Two items that reach the same file through links would write it twice.

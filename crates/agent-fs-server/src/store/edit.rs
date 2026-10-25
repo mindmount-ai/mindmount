@@ -8,9 +8,10 @@ use uuid::Uuid;
 use super::access::Need;
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::files::{
-    MAX_RESOLVE_ATTEMPTS, Precondition, WriteRequest, check_existing_file, delete_orphaned_upload,
-    fetch_node, locked_version, read_text, resolve_and_lock, wait_before_attempt, write_locked,
+    Precondition, WriteRequest, check_existing_file, delete_orphaned_upload, fetch_node,
+    locked_version, read_text, write_locked,
 };
+use super::locking::{LockPath, Locked, with_locked_retry};
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -66,69 +67,65 @@ pub async fn edit_file(
     validate_edit(edit)?;
     let limits = &state.config.limits;
     let settings = state.settings(tenant).await?;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) = resolve_and_lock(
-            &mut tx,
-            tenant,
-            &edit.path,
-            FollowFinal::Yes,
-            limits.max_link_hops,
-        )
-        .await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Write).await?;
-        let version = locked_version(&mut tx, tenant, node.id).await?;
-        if edit.if_version.is_some_and(|expected| expected != version) {
-            return Err(AppError::version_conflict("file changed since it was read"));
-        }
+    let target = LockPath {
+        path: &edit.path,
+        follow: FollowFinal::Yes,
+    };
+    let outcome = with_locked_retry(
+        state,
+        tenant,
+        target,
+        "the edit",
+        |Locked(tx, resolved, _)| {
+            Box::pin(async move {
+                let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
+                let version = locked_version(tx, tenant, node.id).await?;
+                if edit.if_version.is_some_and(|expected| expected != version) {
+                    return Err(AppError::version_conflict("file changed since it was read"));
+                }
 
-        let text = read_text(state, &mut tx, tenant, &node, limits.edit_blob_max_bytes).await?;
-        let edited = apply_edit(&text, edit, limits.edit_blob_max_bytes)?;
-        let ingest_limits = IngestLimits {
-            inline_max: settings.inline_text_max_bytes,
-            max_file_bytes: limits.max_file_bytes,
-            part_bytes: limits.upload_part_bytes,
-            key_prefix: state.config.blobs.prefix.clone(),
-        };
-        let body = futures::stream::once(async move { Ok::<_, Infallible>(Bytes::from(edited)) });
-        let ingested = ingest(
-            Box::pin(body),
-            state.blobs.as_ref(),
-            tenant,
-            &ingest_limits,
-            None,
-            &state.upload_slots,
-        )
-        .await?;
+                let text = read_text(state, tx, tenant, &node, limits.edit_blob_max_bytes).await?;
+                let edited = apply_edit(&text, edit, limits.edit_blob_max_bytes)?;
+                let ingest_limits = IngestLimits {
+                    inline_max: settings.inline_text_max_bytes,
+                    max_file_bytes: limits.max_file_bytes,
+                    part_bytes: limits.upload_part_bytes,
+                    key_prefix: state.config.blobs.prefix.clone(),
+                };
+                let body =
+                    futures::stream::once(async move { Ok::<_, Infallible>(Bytes::from(edited)) });
+                let ingested = ingest(
+                    Box::pin(body),
+                    state.blobs.as_ref(),
+                    tenant,
+                    &ingest_limits,
+                    None,
+                    &state.upload_slots,
+                )
+                .await?;
 
-        let write = WriteRequest {
-            path: &edit.path,
-            content: &ingested,
-            media_type: None,
-            metadata: None,
-            external_key: None,
-            precondition: Precondition::IfMatch {
-                node_id: node.id,
-                version,
-            },
-            op_override: Some(ChangeOp::Edit),
-            is_append: false,
-        };
-        let outcome = write_locked(&mut tx, tenant, caller, request, &write, &resolved).await?;
-        tx.commit().await?;
-        if let Some(orphan) = outcome.orphaned_upload {
-            delete_orphaned_upload(state.blobs.clone(), orphan);
-        }
-        return Ok(outcome.node.to_entry(&edit.path, true));
+                let write = WriteRequest {
+                    path: &edit.path,
+                    content: &ingested,
+                    media_type: None,
+                    metadata: None,
+                    external_key: None,
+                    precondition: Precondition::IfMatch {
+                        node_id: node.id,
+                        version,
+                    },
+                    op_override: Some(ChangeOp::Edit),
+                    is_append: false,
+                };
+                write_locked(tx, tenant, caller, request, &write, resolved).await
+            })
+        },
+    )
+    .await?;
+    if let Some(orphan) = outcome.orphaned_upload {
+        delete_orphaned_upload(state.blobs.clone(), orphan);
     }
-    Err(AppError::unavailable(
-        "the path kept changing during the edit; retry",
-    ))
+    Ok(outcome.node.to_entry(&edit.path, true))
 }
 
 pub(crate) fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) -> AppResult<()> {
@@ -153,55 +150,46 @@ pub async fn set_metadata(
 ) -> AppResult<EntryMeta> {
     let limits = &state.config.limits;
     validate_metadata(&body.metadata, limits.metadata_max_bytes)?;
-    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
-        wait_before_attempt(attempt).await;
-        let mut tx = state.db.tenant_tx(tenant).await?;
-        let Some(resolved) = resolve_and_lock(
-            &mut tx,
-            tenant,
-            &body.path,
-            FollowFinal::Yes,
-            limits.max_link_hops,
-        )
-        .await?
-        else {
-            tx.rollback().await?;
-            continue;
-        };
-        let node = check_existing_file(&mut tx, tenant, caller, &resolved, Need::Write).await?;
-        let version = locked_version(&mut tx, tenant, node.id).await?;
-        if body.if_version.is_some_and(|expected| expected != version) {
-            return Err(AppError::version_conflict("file changed since it was read"));
-        }
-        sqlx::query(
-            "UPDATE nodes SET metadata = $3, version = version + 1, modified_by = $4, modified_at = now()
-             WHERE tenant_id = $1 AND id = $2",
-        )
-        .bind(tenant)
-        .bind(node.id)
-        .bind(&body.metadata)
-        .bind(&request.actor)
-        .execute(&mut *tx)
-        .await?;
-        record_change(
-            &mut tx,
-            tenant,
-            request,
-            &ChangeRecord {
-                node_id: node.id,
-                op: ChangeOp::Metadata,
-                path: &resolved.physical,
-                old_path: None,
-                acl_node_id: node.acl_node_id,
-                old_acl_node_id: None,
-                content_sha256: None,
-                size_bytes: None,
-            },
-        )
-        .await?;
-        let updated = fetch_node(&mut tx, tenant, node.id).await?;
-        tx.commit().await?;
-        return Ok(updated.to_entry(&body.path, true));
-    }
-    Err(AppError::unavailable("the path kept changing; retry"))
+    let target = LockPath {
+        path: &body.path,
+        follow: FollowFinal::Yes,
+    };
+    with_locked_retry(state, tenant, target, "the metadata change", |Locked(tx, resolved, _)| {
+        Box::pin(async move {
+            let node = check_existing_file(tx, tenant, caller, resolved, Need::Write).await?;
+            let version = locked_version(tx, tenant, node.id).await?;
+            if body.if_version.is_some_and(|expected| expected != version) {
+                return Err(AppError::version_conflict("file changed since it was read"));
+            }
+            sqlx::query(
+                "UPDATE nodes SET metadata = $3, version = version + 1, modified_by = $4, modified_at = now()
+                 WHERE tenant_id = $1 AND id = $2",
+            )
+            .bind(tenant)
+            .bind(node.id)
+            .bind(&body.metadata)
+            .bind(&request.actor)
+            .execute(&mut *tx)
+            .await?;
+            record_change(
+                tx,
+                tenant,
+                request,
+                &ChangeRecord {
+                    node_id: node.id,
+                    op: ChangeOp::Metadata,
+                    path: &resolved.physical,
+                    old_path: None,
+                    acl_node_id: node.acl_node_id,
+                    old_acl_node_id: None,
+                    content_sha256: None,
+                    size_bytes: None,
+                },
+            )
+            .await?;
+            let updated = fetch_node(tx, tenant, node.id).await?;
+            Ok(updated.to_entry(&body.path, true))
+        })
+    })
+    .await
 }
