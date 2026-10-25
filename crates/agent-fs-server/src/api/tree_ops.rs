@@ -5,13 +5,13 @@ use agent_fs_proto::api::{
 use agent_fs_proto::types::parse_etag;
 use axum::Json;
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use super::headers::{entry_response, request_context};
-use super::idempotency::{idempotency_key, or_replay};
+use super::extract::{IdempotencyKey, Mutation};
+use super::headers::entry_response;
+use super::idempotency::or_replay;
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;
 use crate::store::edit::{edit_file, set_metadata};
@@ -43,22 +43,20 @@ fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
 )]
 pub async fn move_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    Mutation { tenant, ctx }: Mutation,
+    IdempotencyKey(key): IdempotencyKey,
     Json(body): Json<MoveRequest>,
 ) -> AppResult<Response> {
-    caller.require_write()?;
-    check_requested_path(&caller, &body.from)?;
-    check_requested_path(&caller, &body.to)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?
-        .with_idempotency_key(idempotency_key(&headers)?);
+    let caller = &tenant.caller;
+    check_requested_path(caller, &body.from)?;
+    check_requested_path(caller, &body.to)?;
+    let request = ctx.with_idempotency_key(key);
     let options = MoveOptions {
         overwrite: body.overwrite,
         target_precondition: target_condition(&body)?,
     };
     let moved = move_path(
-        &state, tenant, &caller, &request, &body.from, &body.to, options,
+        &state, tenant.id, caller, &request, &body.from, &body.to, options,
     )
     .await
     .map(|response: MoveResponse| Json(response).into_response());
@@ -66,7 +64,7 @@ pub async fn move_handler(
         from: &body.from,
         to: &body.to,
     };
-    or_replay(&state, tenant, &caller, &request, operation, moved).await
+    or_replay(&state, tenant.id, caller, &request, operation, moved).await
 }
 
 #[utoipa::path(
@@ -78,16 +76,12 @@ pub async fn move_handler(
 )]
 pub async fn delete_folder_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    Mutation { tenant, ctx }: Mutation,
     Json(body): Json<DeleteFolderRequest>,
 ) -> AppResult<Json<DeleteFolderResponse>> {
-    caller.require_write()?;
-    check_requested_path(&caller, &body.path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
+    check_requested_path(&tenant.caller, &body.path)?;
     Ok(Json(
-        delete_folder(&state, tenant, &caller, &request, &body.path).await?,
+        delete_folder(&state, tenant.id, &tenant.caller, &ctx, &body.path).await?,
     ))
 }
 
@@ -100,15 +94,11 @@ pub async fn delete_folder_handler(
 )]
 pub async fn edit_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    Mutation { tenant, ctx }: Mutation,
     Json(body): Json<EditRequest>,
 ) -> AppResult<Response> {
-    caller.require_write()?;
-    check_requested_path(&caller, &body.path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
-    let entry = edit_file(&state, tenant, &caller, &request, &body).await?;
+    check_requested_path(&tenant.caller, &body.path)?;
+    let entry = edit_file(&state, tenant.id, &tenant.caller, &ctx, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))
 }
 
@@ -121,14 +111,10 @@ pub async fn edit_handler(
 )]
 pub async fn metadata_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    Mutation { tenant, ctx }: Mutation,
     Json(body): Json<SetMetadataRequest>,
 ) -> AppResult<Response> {
-    caller.require_write()?;
-    check_requested_path(&caller, &body.path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
-    let entry = set_metadata(&state, tenant, &caller, &request, &body).await?;
+    check_requested_path(&tenant.caller, &body.path)?;
+    let entry = set_metadata(&state, tenant.id, &tenant.caller, &ctx, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))
 }

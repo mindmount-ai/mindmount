@@ -3,14 +3,14 @@ use agent_fs_proto::types::ChangeOp;
 use agent_fs_proto::wire::ChangesQuery;
 use axum::Json;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::headers::{entry_response, parse_query_path, request_context};
+use super::extract::{Mutation, ReadScope};
+use super::headers::{entry_response, parse_query_path};
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::error::AppResult;
 use crate::store::history::{ChangesFilter, list_changes, list_versions, restore};
 
@@ -25,7 +25,7 @@ const MAX_CHANGES_LIMIT: usize = 1_000;
 )]
 pub async fn changes_handler(
     State(state): State<AppState>,
-    caller: Caller,
+    ReadScope(tenant): ReadScope,
     Query(query): Query<ChangesQuery>,
 ) -> AppResult<Json<ChangesResponse>> {
     let filter = ChangesFilter {
@@ -41,8 +41,9 @@ pub async fn changes_handler(
             .unwrap_or(DEFAULT_CHANGES_LIMIT)
             .clamp(1, MAX_CHANGES_LIMIT),
     };
-    let tenant = state.tenant_id(&caller).await?;
-    Ok(Json(list_changes(&state, tenant, &caller, &filter).await?))
+    Ok(Json(
+        list_changes(&state, tenant.id, &tenant.caller, &filter).await?,
+    ))
 }
 
 /// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
@@ -60,13 +61,19 @@ pub struct VersionsQuery {
 )]
 pub async fn versions_handler(
     State(state): State<AppState>,
-    caller: Caller,
+    ReadScope(tenant): ReadScope,
     Query(query): Query<VersionsQuery>,
 ) -> AppResult<Json<VersionsResponse>> {
     let path = query.path.as_deref().map(parse_query_path).transpose()?;
-    let tenant = state.tenant_id(&caller).await?;
     Ok(Json(
-        list_versions(&state, tenant, &caller, path.as_ref(), query.node_id).await?,
+        list_versions(
+            &state,
+            tenant.id,
+            &tenant.caller,
+            path.as_ref(),
+            query.node_id,
+        )
+        .await?,
     ))
 }
 
@@ -79,12 +86,9 @@ pub async fn versions_handler(
 )]
 pub async fn restore_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    Mutation { tenant, ctx }: Mutation,
     Json(body): Json<RestoreRequest>,
 ) -> AppResult<Response> {
-    let request = request_context(&state, &caller, &headers)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let entry = restore(&state, tenant, &caller, &request, &body).await?;
+    let entry = restore(&state, tenant.id, &tenant.caller, &ctx, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))
 }

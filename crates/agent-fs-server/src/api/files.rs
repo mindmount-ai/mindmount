@@ -2,10 +2,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::etag;
-use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
+use agent_fs_proto::wire::{EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use axum::body::Body;
-use axum::extract::{OriginalUri, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
@@ -14,17 +14,18 @@ use serde::Deserialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
-    byte_range, check_read_if_match, content_digest, content_length, entry_response, json_header,
+    byte_range, check_read_if_match, content_digest, content_length, entry_response,
     json_object_header, media_type_for, precondition, text_header,
 };
-use super::idempotency::{idempotency_key, or_replay, success_status};
+use super::idempotency::{or_replay, success_status};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, ByteRange};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{IngestLimits, ingest};
-use crate::store::access::{Access, Need, check_requested_path};
+use crate::store::access::{Access, Need};
 use crate::store::audit::RequestContext;
 use crate::store::blob_rows::blob_object_key;
 use crate::store::external_key::validate_external_key;
@@ -37,15 +38,6 @@ use crate::store::resolver::{FollowFinal, resolve};
 use crate::store::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
 
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
-const FILES_URL_PREFIX: &str = "/v1/files/";
-
-/// The raw tail is still percent-encoded. axum's `Path` extractor would decode it, and
-/// `from_url_tail` decodes each segment again: `%2520` would become a space and `%2F` would
-/// split a segment. Taking the tail from the URI keeps decoding to exactly once.
-pub fn path_from_uri(uri: &Uri) -> AppResult<FsPath> {
-    let tail = uri.path().strip_prefix(FILES_URL_PREFIX).unwrap_or("");
-    FsPath::from_url_tail(tail).map_err(AppError::invalid_path)
-}
 
 /// Fails fast on access and structure problems before any bytes are uploaded. The write
 /// transaction re-checks everything under locks.
@@ -82,14 +74,15 @@ async fn preflight_write(
 )]
 pub async fn put_file(
     State(state): State<AppState>,
-    caller: Caller,
-    OriginalUri(uri): OriginalUri,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
+    FsPathParam(path): FsPathParam,
+    IdempotencyKey(key): IdempotencyKey,
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Response> {
-    caller.require_write()?;
-    let path = path_from_uri(&uri)?;
-    check_requested_path(&caller, &path)?;
     if path.is_root() {
         return Err(AppError::is_a_directory(&path));
     }
@@ -102,17 +95,13 @@ pub async fn put_file(
     }
     let precondition = precondition(&headers)?;
     let metadata = json_object_header(&headers, METADATA_HEADER, limits.metadata_header_max_bytes)?;
-    let context = json_header(&headers, CONTEXT_HEADER, limits.context_header_max_bytes)?;
     let external_key = text_header(&headers, EXTERNAL_KEY_HEADER)?;
     if let Some(key) = &external_key {
         validate_external_key(key)?;
     }
     let expected_digest = content_digest(&headers)?;
     let media_type = media_type_for(&headers, &path);
-    let request =
-        RequestContext::new(&caller, context).with_idempotency_key(idempotency_key(&headers)?);
-
-    let tenant = state.tenant_id(&caller).await?;
+    let request = ctx.with_idempotency_key(key);
     let written: AppResult<Response> = async {
         preflight_write(&state, tenant, &caller, &path).await?;
         let ingested = ingest(
@@ -237,12 +226,10 @@ async fn blob_payload(
 /// describe the same write even while another request overwrites the file.
 async fn load_file(
     state: &AppState,
+    tenant: Uuid,
     caller: &Caller,
     request: &ReadRequest<'_>,
 ) -> AppResult<Result<FileRead, Response>> {
-    caller.require_read()?;
-    check_requested_path(caller, request.path)?;
-    let tenant = state.tenant_id(caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,
@@ -398,19 +385,18 @@ fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
 )]
 pub async fn get_file(
     State(state): State<AppState>,
-    caller: Caller,
-    OriginalUri(uri): OriginalUri,
+    FsPathParam(path): FsPathParam,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Query(query): Query<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let path = path_from_uri(&uri)?;
     let request = ReadRequest {
         path: &path,
         headers: &headers,
         query: &query,
         want_body: true,
     };
-    let read = match load_file(&state, &caller, &request).await? {
+    let read = match load_file(&state, tenant, &caller, &request).await? {
         Ok(read) => read,
         Err(not_modified) => return Ok(not_modified),
     };
@@ -449,19 +435,18 @@ pub async fn get_file(
 )]
 pub async fn head_file(
     State(state): State<AppState>,
-    caller: Caller,
-    OriginalUri(uri): OriginalUri,
+    FsPathParam(path): FsPathParam,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Query(query): Query<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let path = path_from_uri(&uri)?;
     let request = ReadRequest {
         path: &path,
         headers: &headers,
         query: &query,
         want_body: false,
     };
-    let read = match load_file(&state, &caller, &request).await? {
+    let read = match load_file(&state, tenant, &caller, &request).await? {
         Ok(read) => read,
         Err(not_modified) => return Ok(not_modified),
     };
@@ -478,22 +463,16 @@ pub async fn head_file(
 )]
 pub async fn delete_file_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    OriginalUri(uri): OriginalUri,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
+    FsPathParam(path): FsPathParam,
+    IdempotencyKey(key): IdempotencyKey,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    caller.require_write()?;
-    let path = path_from_uri(&uri)?;
-    check_requested_path(&caller, &path)?;
-    let context = json_header(
-        &headers,
-        CONTEXT_HEADER,
-        state.config.limits.context_header_max_bytes,
-    )?;
     let precondition = precondition(&headers)?;
-    let request =
-        RequestContext::new(&caller, context).with_idempotency_key(idempotency_key(&headers)?);
-    let tenant = state.tenant_id(&caller).await?;
+    let request = ctx.with_idempotency_key(key);
     let deleted = delete_file(&state, tenant, &caller, &request, &path, precondition)
         .await
         .map(|()| StatusCode::NO_CONTENT.into_response());
@@ -662,29 +641,23 @@ async fn append_to(
 )]
 pub async fn append_file(
     State(state): State<AppState>,
-    caller: Caller,
-    OriginalUri(uri): OriginalUri,
+    Mutation {
+        tenant: Tenant { id: tenant, caller },
+        ctx,
+    }: Mutation,
+    FsPathParam(path): FsPathParam,
+    IdempotencyKey(key): IdempotencyKey,
     Query(query): Query<AppendQuery>,
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Response> {
-    caller.require_write()?;
     if query.append.is_none() {
         return Err(AppError::invalid_request("POST on a file needs ?append"));
     }
-    let path = path_from_uri(&uri)?;
-    check_requested_path(&caller, &path)?;
     let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
         return Err(AppError::invalid_request("append needs If-Match"));
     };
-    let context = json_header(
-        &headers,
-        CONTEXT_HEADER,
-        state.config.limits.context_header_max_bytes,
-    )?;
-    let request =
-        RequestContext::new(&caller, context).with_idempotency_key(idempotency_key(&headers)?);
-    let tenant = state.tenant_id(&caller).await?;
+    let request = ctx.with_idempotency_key(key);
     let append = AppendRequest {
         path: &path,
         base: AppendBase { node_id, version },

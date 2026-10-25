@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod batch;
 pub mod browse;
+pub mod extract;
 pub mod files;
 pub mod headers;
 pub mod history;

@@ -3,9 +3,9 @@ use agent_fs_proto::wire::{ListQuery, StatQuery};
 use axum::Json;
 use axum::extract::{Query, State};
 
+use super::extract::{ReadScope, Tenant};
 use super::headers::parse_query_path;
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{Access, Need, Target, check_requested_path};
 use crate::store::listing::{ChildNode, list_children, visible_children};
@@ -23,13 +23,11 @@ const DEFAULT_LIST_LIMIT: usize = 100;
 )]
 pub async fn stat(
     State(state): State<AppState>,
-    caller: Caller,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Query(query): Query<StatQuery>,
 ) -> AppResult<Json<EntryMeta>> {
-    caller.require_read()?;
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
-    let tenant = state.tenant_id(&caller).await?;
     let max_hops = state.config.limits.max_link_hops;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(&mut tx, tenant, &path, FollowFinal::No, max_hops).await?;
@@ -66,10 +64,9 @@ pub async fn stat(
 )]
 pub async fn list(
     State(state): State<AppState>,
-    caller: Caller,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Query(query): Query<ListQuery>,
 ) -> AppResult<Json<ListResponse>> {
-    caller.require_read()?;
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
     if let Some(cursor) = &query.cursor {
@@ -81,7 +78,6 @@ pub async fn list(
         .unwrap_or(DEFAULT_LIST_LIMIT)
         .min(state.config.limits.list_max)
         .max(1);
-    let tenant = state.tenant_id(&caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,

@@ -4,6 +4,7 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use agent_fs_proto::wire::ListQuery;
 use agent_fs_server::api::browse;
+use agent_fs_server::api::extract::{ReadScope, Tenant};
 use agent_fs_server::auth::{Caller, Scopes};
 use axum::Json;
 use axum::extract::{Query, State};
@@ -310,7 +311,11 @@ async fn links_to_targets_outside_the_token_paths_are_not_listed() {
         cursor: None,
         limit: None,
     };
-    let Json(listing) = browse::list(State(app.state.clone()), restricted, Query(query))
+    let reader = ReadScope(Tenant {
+        id: app.tenant_uuid().await,
+        caller: restricted,
+    });
+    let Json(listing) = browse::list(State(app.state.clone()), reader, Query(query))
         .await
         .unwrap();
     assert_eq!(names(&listing), vec!["in", "target"]);

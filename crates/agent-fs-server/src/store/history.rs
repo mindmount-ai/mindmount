@@ -95,7 +95,6 @@ pub async fn list_changes(
     caller: &Caller,
     filter: &ChangesFilter,
 ) -> AppResult<ChangesResponse> {
-    caller.require_read()?;
     check_requested_path(caller, &filter.path)?;
     let limits = &state.config.limits;
     let deadline = search_deadline(limits);
@@ -360,7 +359,6 @@ pub async fn list_versions(
     path: Option<&FsPath>,
     node_id: Option<Uuid>,
 ) -> AppResult<VersionsResponse> {
-    caller.require_read()?;
     if let Some(path) = path {
         check_requested_path(caller, path)?;
     }
@@ -425,7 +423,6 @@ pub async fn restore(
     request: &RequestContext,
     body: &RestoreRequest,
 ) -> AppResult<EntryMeta> {
-    caller.require_write()?;
     if let Some(path) = &body.path {
         check_requested_path(caller, path)?;
     }

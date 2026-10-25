@@ -6,11 +6,11 @@ use agent_fs_proto::types::EntryMeta;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 
-use super::headers::{PathQuery, parse_query_path, request_context};
+use super::extract::{AdminMutation, AdminScope, Mutation, ReadScope, Tenant};
+use super::headers::{PathQuery, parse_query_path};
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{check_requested_path, readable_carrier_ids};
 use crate::store::acl::{get_acl, readable_carriers_within_paths, remove_acl, set_acl};
@@ -28,11 +28,9 @@ const MIN_KEEP_LAST: u32 = 1;
 )]
 pub async fn get_settings(
     State(state): State<AppState>,
-    caller: Caller,
+    AdminScope(tenant): AdminScope,
 ) -> AppResult<Json<TenantSettings>> {
-    caller.require_admin()?;
-    let tenant = state.tenant_id(&caller).await?;
-    Ok(Json(load_stored_settings(&state.db, tenant).await?))
+    Ok(Json(load_stored_settings(&state.db, tenant.id).await?))
 }
 
 #[utoipa::path(
@@ -43,10 +41,9 @@ pub async fn get_settings(
 )]
 pub async fn put_settings(
     State(state): State<AppState>,
-    caller: Caller,
+    AdminScope(tenant): AdminScope,
     body: Result<Json<TenantSettings>, JsonRejection>,
 ) -> AppResult<Json<TenantSettings>> {
-    caller.require_admin()?;
     let Json(settings) = body.map_err(|rejection| {
         AppError::invalid_request(format!("invalid settings: {}", rejection.body_text()))
     })?;
@@ -68,15 +65,14 @@ pub async fn put_settings(
             "snapshot_keep_last must be at least 1",
         ));
     }
-    let tenant = state.tenant_id(&caller).await?;
     let stored =
         serde_json::to_value(&settings).map_err(|error| AppError::internal(error.to_string()))?;
     sqlx::query("UPDATE tenants SET settings = $2 WHERE id = $1")
-        .bind(tenant)
+        .bind(tenant.id)
         .bind(stored)
         .execute(state.db.pool())
         .await?;
-    state.tenants.invalidate_settings(tenant);
+    state.tenants.invalidate_settings(tenant.id);
     Ok(Json(settings))
 }
 
@@ -89,16 +85,20 @@ pub async fn put_settings(
 )]
 pub async fn put_acl(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
     Json(body): Json<SetAclRequest>,
 ) -> AppResult<Json<AclResponse>> {
-    caller.require_admin()?;
-    check_requested_path(&caller, &body.path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
+    check_requested_path(&tenant.caller, &body.path)?;
     Ok(Json(
-        set_acl(&state, tenant, &caller, &request, &body.path, &body.entries).await?,
+        set_acl(
+            &state,
+            tenant.id,
+            &tenant.caller,
+            &ctx,
+            &body.path,
+            &body.entries,
+        )
+        .await?,
     ))
 }
 
@@ -110,16 +110,12 @@ pub async fn put_acl(
 )]
 pub async fn delete_acl(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
     Query(query): Query<PathQuery>,
 ) -> AppResult<StatusCode> {
-    caller.require_admin()?;
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&caller, &path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
-    remove_acl(&state, tenant, &caller, &request, &path).await?;
+    check_requested_path(&tenant.caller, &path)?;
+    remove_acl(&state, tenant.id, &tenant.caller, &ctx, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -132,20 +128,16 @@ pub async fn delete_acl(
 )]
 pub async fn put_anchor_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
     Json(body): Json<PutAnchorRequest>,
 ) -> AppResult<Json<EntryMeta>> {
-    caller.require_admin()?;
-    check_requested_path(&caller, &body.path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
+    check_requested_path(&tenant.caller, &body.path)?;
     Ok(Json(
         put_anchor(
             &state,
-            tenant,
-            &caller,
-            &request,
+            tenant.id,
+            &tenant.caller,
+            &ctx,
             &body.path,
             SnapshotPolicy::from(body.snapshots),
         )
@@ -161,16 +153,12 @@ pub async fn put_anchor_handler(
 )]
 pub async fn delete_anchor_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
     Query(query): Query<PathQuery>,
 ) -> AppResult<StatusCode> {
-    caller.require_admin()?;
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&caller, &path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
-    delete_anchor(&state, tenant, &caller, &request, &path).await?;
+    check_requested_path(&tenant.caller, &path)?;
+    delete_anchor(&state, tenant.id, &tenant.caller, &ctx, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -183,20 +171,16 @@ pub async fn delete_anchor_handler(
 )]
 pub async fn create_link_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
     Json(body): Json<CreateLinkRequest>,
 ) -> AppResult<(StatusCode, Json<EntryMeta>)> {
-    caller.require_admin()?;
-    check_requested_path(&caller, &body.path)?;
-    check_requested_path(&caller, &body.target)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
+    check_requested_path(&tenant.caller, &body.path)?;
+    check_requested_path(&tenant.caller, &body.target)?;
     let entry = create_link(
         &state,
-        tenant,
-        &caller,
-        &request,
+        tenant.id,
+        &tenant.caller,
+        &ctx,
         &body.path,
         &body.target,
         body.traverse,
@@ -213,16 +197,12 @@ pub async fn create_link_handler(
 )]
 pub async fn delete_link_handler(
     State(state): State<AppState>,
-    caller: Caller,
-    headers: HeaderMap,
+    AdminMutation(Mutation { tenant, ctx }): AdminMutation,
     Query(query): Query<PathQuery>,
 ) -> AppResult<StatusCode> {
-    caller.require_admin()?;
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&caller, &path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    let request = request_context(&state, &caller, &headers)?;
-    delete_link(&state, tenant, &caller, &request, &path).await?;
+    check_requested_path(&tenant.caller, &path)?;
+    delete_link(&state, tenant.id, &tenant.caller, &ctx, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -234,14 +214,14 @@ pub async fn delete_link_handler(
 )]
 pub async fn read_acl(
     State(state): State<AppState>,
-    caller: Caller,
+    AdminScope(tenant): AdminScope,
     Query(query): Query<PathQuery>,
 ) -> AppResult<Json<AclResponse>> {
-    caller.require_admin()?;
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&caller, &path)?;
-    let tenant = state.tenant_id(&caller).await?;
-    Ok(Json(get_acl(&state, tenant, &caller, &path).await?))
+    check_requested_path(&tenant.caller, &path)?;
+    Ok(Json(
+        get_acl(&state, tenant.id, &tenant.caller, &path).await?,
+    ))
 }
 
 /// The carriers the caller can read, narrowed to the token's `paths` when it has them.
@@ -252,10 +232,8 @@ pub async fn read_acl(
 )]
 pub async fn readable_ids(
     State(state): State<AppState>,
-    caller: Caller,
+    ReadScope(Tenant { id: tenant, caller }): ReadScope,
 ) -> AppResult<Json<ReadableIdsResponse>> {
-    caller.require_read()?;
-    let tenant = state.tenant_id(&caller).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let readable = readable_carrier_ids(&mut tx, tenant, &caller).await?;
     let response = match (&caller.paths, readable) {

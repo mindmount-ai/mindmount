@@ -369,7 +369,6 @@ pub async fn glob(
     caller: &Caller,
     request: &GlobRequest,
 ) -> AppResult<GlobResponse> {
-    caller.require_read()?;
     let limits = &state.config.limits;
     let limit = request
         .limit
@@ -814,7 +813,6 @@ pub async fn grep(
     caller: &Caller,
     request: &GrepRequest,
 ) -> AppResult<Vec<GrepLine>> {
-    caller.require_read()?;
     let limits = &state.config.limits;
     let pattern = if request.fixed {
         regex::escape(&request.pattern)

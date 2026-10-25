@@ -42,7 +42,6 @@ pub async fn tree(
     per_dir: usize,
     limit: usize,
 ) -> AppResult<TreeResponse> {
-    caller.require_read()?;
     let limits = &state.config.limits;
     let deadline = search_deadline(limits);
     let mut tx = state.db.tenant_read_tx(tenant).await?;

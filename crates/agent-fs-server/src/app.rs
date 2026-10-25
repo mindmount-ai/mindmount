@@ -55,7 +55,13 @@ impl FromRequestParts<AppState> for Caller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        state.auth.authenticate(&parts.headers).await
+        // Several extractors of one request need the caller; a token is verified once.
+        if let Some(caller) = parts.extensions.get::<Caller>() {
+            return Ok(caller.clone());
+        }
+        let caller = state.auth.authenticate(&parts.headers).await?;
+        parts.extensions.insert(caller.clone());
+        Ok(caller)
     }
 }
 
