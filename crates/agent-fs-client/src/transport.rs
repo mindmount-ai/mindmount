@@ -65,7 +65,7 @@ impl Call {
         }
     }
 
-    pub(crate) fn upload(length: Option<u64>, retry: Retry) -> Self {
+    pub(crate) fn upload(retry: Retry, length: Option<u64>) -> Self {
         Self {
             retry,
             deadline: Deadline::Upload { length },

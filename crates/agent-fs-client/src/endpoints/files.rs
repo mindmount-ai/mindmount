@@ -93,7 +93,7 @@ impl Client {
     }
 
     /// Uploads `body` under `opts`. A streamed body (`Body::wrap_stream`) is sent once; a
-    /// `Bytes` body is retried when the write is conditional or keyed.
+    /// `Bytes` body is retried when the write is keyed.
     pub async fn put_with(
         &self,
         path: &FsPath,
@@ -104,7 +104,7 @@ impl Client {
             .content_length
             .or_else(|| body.as_bytes().map(|bytes| bytes.len() as u64));
         let builder = opts.apply(self.request(Method::PUT, &file_url(path)).body(body));
-        self.json(builder, Call::upload(length, opts.retry())).await
+        self.json(builder, Call::upload(opts.retry(), length)).await
     }
 
     /// Adds `bytes` to the end of the version `if_match` names, a file of `base_size` bytes.
@@ -124,10 +124,7 @@ impl Client {
             .header(reqwest::header::IF_MATCH, if_match)
             .idempotent(Some(idempotency_key))
             .body(bytes);
-        let call = Call::upload(
-            Some(resulting_size),
-            Retry::when_keyed(Some(idempotency_key)),
-        );
+        let call = Call::upload(Retry::Yes, Some(resulting_size));
         self.json(builder, call).await
     }
 
