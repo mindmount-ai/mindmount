@@ -49,8 +49,13 @@ impl AgentFs {
         Self { core, runtime }
     }
 
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        self.runtime.spawn(task);
+    /// Runs `work` on a tokio task and answers the kernel from that task.
+    fn respond<R: Respond<T>, T: Send + 'static>(
+        &self,
+        reply: R,
+        work: impl Future<Output = Result<T, Errno>> + Send + 'static,
+    ) {
+        self.runtime.spawn(async move { reply.send(work.await) });
     }
 }
 
@@ -131,24 +136,113 @@ fn name_of(name: &OsStr) -> Result<String, Errno> {
     name.to_str().map(str::to_owned).ok_or(Errno::EINVAL)
 }
 
-fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
-    match result {
-        Ok(()) => reply.ok(),
-        Err(errno) => reply.error(fuse_errno(errno)),
+/// A fuser reply and the core value it answers with.
+trait Respond<T>: Send + 'static {
+    fn ok(self, value: T);
+    fn err(self, errno: Errno);
+
+    fn send(self, result: Result<T, Errno>)
+    where
+        Self: Sized,
+    {
+        match result {
+            Ok(value) => self.ok(value),
+            Err(errno) => self.err(errno),
+        }
     }
 }
 
-fn reply_entry(reply: ReplyEntry, result: Result<Entry, Errno>) {
-    match result {
-        Ok(entry) => reply.entry(&entry.ttl, &file_attr(&entry.attr), GENERATION),
-        Err(errno) => reply.error(fuse_errno(errno)),
+impl Respond<()> for ReplyEmpty {
+    fn ok(self, (): ()) {
+        ReplyEmpty::ok(self);
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
     }
 }
 
-fn reply_attr(reply: ReplyAttr, result: Result<Entry, Errno>) {
-    match result {
-        Ok(entry) => reply.attr(&entry.ttl, &file_attr(&entry.attr)),
-        Err(errno) => reply.error(fuse_errno(errno)),
+impl Respond<Entry> for ReplyAttr {
+    fn ok(self, entry: Entry) {
+        self.attr(&entry.ttl, &file_attr(&entry.attr));
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
+    }
+}
+
+/// `mkdir` answers with `Lookup::Found`, so one impl covers every entry reply.
+impl Respond<Lookup> for ReplyEntry {
+    fn ok(self, lookup: Lookup) {
+        match lookup {
+            Lookup::Found(entry) => self.entry(&entry.ttl, &file_attr(&entry.attr), GENERATION),
+            Lookup::NotFound { cache_for } if !cache_for.is_zero() => {
+                self.entry(&cache_for, &negative_attr(), GENERATION)
+            }
+            Lookup::NotFound { .. } => self.err(Errno::ENOENT),
+        }
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
+    }
+}
+
+impl Respond<Bytes> for ReplyData {
+    fn ok(self, bytes: Bytes) {
+        self.data(&bytes);
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
+    }
+}
+
+impl Respond<Opened> for ReplyOpen {
+    fn ok(self, opened: Opened) {
+        self.opened(FileHandle(opened.fh), fopen_flags(&opened));
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
+    }
+}
+
+impl Respond<u32> for ReplyWrite {
+    fn ok(self, written: u32) {
+        self.written(written);
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
+    }
+}
+
+impl Respond<(Entry, Opened)> for ReplyCreate {
+    fn ok(self, (entry, opened): (Entry, Opened)) {
+        self.created(
+            &entry.ttl,
+            &file_attr(&entry.attr),
+            GENERATION,
+            FileHandle(opened.fh),
+            fopen_flags(&opened),
+        );
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
+    }
+}
+
+impl Respond<()> for ReplyDirectory {
+    fn ok(self, (): ()) {
+        ReplyDirectory::ok(self);
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
+    }
+}
+
+impl Respond<()> for ReplyDirectoryPlus {
+    fn ok(self, (): ()) {
+        ReplyDirectoryPlus::ok(self);
+    }
+    fn err(self, errno: Errno) {
+        self.error(fuse_errno(errno));
     }
 }
 
@@ -170,28 +264,17 @@ impl Filesystem for AgentFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let (core, name) = (self.core.clone(), name_of(name));
-        self.spawn(async move {
-            let result = match name {
-                Ok(name) => core.lookup(parent.0, &name).await,
-                Err(errno) => Err(errno),
-            };
-            match result {
-                Ok(Lookup::Found(entry)) => {
-                    reply.entry(&entry.ttl, &file_attr(&entry.attr), GENERATION)
-                }
-                Ok(Lookup::NotFound { cache_for }) if !cache_for.is_zero() => {
-                    reply.entry(&cache_for, &negative_attr(), GENERATION)
-                }
-                Ok(Lookup::NotFound { .. }) => reply.error(fuse_errno(Errno::ENOENT)),
-                Err(errno) => reply.error(fuse_errno(errno)),
-            }
-        });
+        let name = match name_of(name) {
+            Ok(name) => name,
+            Err(errno) => return reply.err(errno),
+        };
+        let core = self.core.clone();
+        self.respond(reply, async move { core.lookup(parent.0, &name).await });
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         let core = self.core.clone();
-        self.spawn(async move { reply_attr(reply, core.getattr(ino.0).await) });
+        self.respond(reply, async move { core.getattr(ino.0).await });
     }
 
     /// Only the size is acted on; mode, owner and times are accepted and not stored.
@@ -214,9 +297,8 @@ impl Filesystem for AgentFs {
         reply: ReplyAttr,
     ) {
         let core = self.core.clone();
-        self.spawn(async move {
-            let result = core.setattr(ino.0, fh.map(|f| f.0), SetAttr { size }).await;
-            reply_attr(reply, result);
+        self.respond(reply, async move {
+            core.setattr(ino.0, fh.map(|f| f.0), SetAttr { size }).await
         });
     }
 
@@ -237,12 +319,10 @@ impl Filesystem for AgentFs {
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         let core = self.core.clone();
-        self.spawn(async move {
-            match core.readlink(ino.0).await {
-                Ok(text) => reply.data(text.as_bytes()),
-                Err(errno) => reply.error(fuse_errno(errno)),
-            }
-        });
+        self.respond(
+            reply,
+            async move { core.readlink(ino.0).await.map(Bytes::from) },
+        );
     }
 
     fn mkdir(
@@ -254,36 +334,32 @@ impl Filesystem for AgentFs {
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        let (core, name) = (self.core.clone(), name_of(name));
-        self.spawn(async move {
-            let result = match name {
-                Ok(name) => core.mkdir(parent.0, &name).await,
-                Err(errno) => Err(errno),
-            };
-            reply_entry(reply, result);
+        let name = match name_of(name) {
+            Ok(name) => name,
+            Err(errno) => return reply.err(errno),
+        };
+        let core = self.core.clone();
+        self.respond(reply, async move {
+            core.mkdir(parent.0, &name).await.map(Lookup::Found)
         });
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let (core, name) = (self.core.clone(), name_of(name));
-        self.spawn(async move {
-            let result = match name {
-                Ok(name) => core.unlink(parent.0, &name).await,
-                Err(errno) => Err(errno),
-            };
-            reply_empty(reply, result);
-        });
+        let name = match name_of(name) {
+            Ok(name) => name,
+            Err(errno) => return reply.err(errno),
+        };
+        let core = self.core.clone();
+        self.respond(reply, async move { core.unlink(parent.0, &name).await });
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let (core, name) = (self.core.clone(), name_of(name));
-        self.spawn(async move {
-            let result = match name {
-                Ok(name) => core.rmdir(parent.0, &name).await,
-                Err(errno) => Err(errno),
-            };
-            reply_empty(reply, result);
-        });
+        let name = match name_of(name) {
+            Ok(name) => name,
+            Err(errno) => return reply.err(errno),
+        };
+        let core = self.core.clone();
+        self.respond(reply, async move { core.rmdir(parent.0, &name).await });
     }
 
     /// Links are admin-managed (spec "Links").
@@ -295,7 +371,7 @@ impl Filesystem for AgentFs {
         _target: &Path,
         reply: ReplyEntry,
     ) {
-        reply.error(fuse_errno(Errno::EPERM));
+        reply.err(Errno::EPERM);
     }
 
     fn link(
@@ -306,7 +382,7 @@ impl Filesystem for AgentFs {
         _newname: &OsStr,
         reply: ReplyEntry,
     ) {
-        reply.error(fuse_errno(Errno::EPERM));
+        reply.err(Errno::EPERM);
     }
 
     fn mknod(
@@ -319,7 +395,7 @@ impl Filesystem for AgentFs {
         _rdev: u32,
         reply: ReplyEntry,
     ) {
-        reply.error(fuse_errno(Errno::EPERM));
+        reply.err(Errno::EPERM);
     }
 
     fn rename(
@@ -333,29 +409,24 @@ impl Filesystem for AgentFs {
         reply: ReplyEmpty,
     ) {
         if flags.intersects(RenameFlags::RENAME_EXCHANGE | RenameFlags::RENAME_WHITEOUT) {
-            return reply.error(fuse_errno(Errno::EINVAL));
+            return reply.err(Errno::EINVAL);
         }
         let no_replace = flags.contains(RenameFlags::RENAME_NOREPLACE);
-        let (core, name, newname) = (self.core.clone(), name_of(name), name_of(newname));
-        self.spawn(async move {
-            let result = match (name, newname) {
-                (Ok(name), Ok(newname)) => {
-                    core.rename(parent.0, &name, newparent.0, &newname, no_replace)
-                        .await
-                }
-                (Err(errno), _) | (_, Err(errno)) => Err(errno),
-            };
-            reply_empty(reply, result);
+        let (name, newname) = match (name_of(name), name_of(newname)) {
+            (Ok(name), Ok(newname)) => (name, newname),
+            (Err(errno), _) | (_, Err(errno)) => return reply.err(errno),
+        };
+        let core = self.core.clone();
+        self.respond(reply, async move {
+            core.rename(parent.0, &name, newparent.0, &newname, no_replace)
+                .await
         });
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let core = self.core.clone();
-        self.spawn(async move {
-            match core.open(ino.0, OpenMode::from_flags(flags.0)).await {
-                Ok(opened) => reply.opened(FileHandle(opened.fh), fopen_flags(&opened)),
-                Err(errno) => reply.error(fuse_errno(errno)),
-            }
+        self.respond(reply, async move {
+            core.open(ino.0, OpenMode::from_flags(flags.0)).await
         });
     }
 
@@ -369,27 +440,19 @@ impl Filesystem for AgentFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let (core, name) = (self.core.clone(), name_of(name));
+        let name = match name_of(name) {
+            Ok(name) => name,
+            Err(errno) => return reply.err(errno),
+        };
         let mode = OpenMode {
             write: true,
             ..OpenMode::from_flags(flags)
         };
-        self.spawn(async move {
-            let result = match name {
-                Ok(name) => core.create(parent.0, &name, mode).await,
-                Err(errno) => Err(errno),
-            };
-            match result {
-                Ok((entry, opened)) => reply.created(
-                    &entry.ttl,
-                    &file_attr(&entry.attr),
-                    GENERATION,
-                    FileHandle(opened.fh),
-                    fopen_flags(&opened),
-                ),
-                Err(errno) => reply.error(fuse_errno(errno)),
-            }
-        });
+        let core = self.core.clone();
+        self.respond(
+            reply,
+            async move { core.create(parent.0, &name, mode).await },
+        );
     }
 
     fn read(
@@ -404,12 +467,7 @@ impl Filesystem for AgentFs {
         reply: ReplyData,
     ) {
         let core = self.core.clone();
-        self.spawn(async move {
-            match core.read(fh.0, offset, size).await {
-                Ok(bytes) => reply.data(&bytes),
-                Err(errno) => reply.error(fuse_errno(errno)),
-            }
-        });
+        self.respond(reply, async move { core.read(fh.0, offset, size).await });
     }
 
     fn write(
@@ -425,12 +483,7 @@ impl Filesystem for AgentFs {
         reply: ReplyWrite,
     ) {
         let (core, data) = (self.core.clone(), Bytes::copy_from_slice(data));
-        self.spawn(async move {
-            match core.write(fh.0, offset, data).await {
-                Ok(written) => reply.written(written),
-                Err(errno) => reply.error(fuse_errno(errno)),
-            }
-        });
+        self.respond(reply, async move { core.write(fh.0, offset, data).await });
     }
 
     fn flush(
@@ -442,7 +495,7 @@ impl Filesystem for AgentFs {
         reply: ReplyEmpty,
     ) {
         let core = self.core.clone();
-        self.spawn(async move { reply_empty(reply, core.flush(fh.0).await) });
+        self.respond(reply, async move { core.flush(fh.0).await });
     }
 
     fn fsync(
@@ -454,7 +507,7 @@ impl Filesystem for AgentFs {
         reply: ReplyEmpty,
     ) {
         let core = self.core.clone();
-        self.spawn(async move { reply_empty(reply, core.fsync(fh.0).await) });
+        self.respond(reply, async move { core.fsync(fh.0).await });
     }
 
     fn release(
@@ -468,19 +521,17 @@ impl Filesystem for AgentFs {
         reply: ReplyEmpty,
     ) {
         let core = self.core.clone();
-        self.spawn(async move {
+        self.respond(reply, async move {
             core.release(fh.0).await;
-            reply.ok();
+            Ok(())
         });
     }
 
+    /// A directory handle carries no cache decision: `Opened::fresh` sends no open flags.
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let core = self.core.clone();
-        self.spawn(async move {
-            match core.opendir(ino.0).await {
-                Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
-                Err(errno) => reply.error(fuse_errno(errno)),
-            }
+        self.respond(reply, async move {
+            core.opendir(ino.0).await.map(Opened::fresh)
         });
     }
 
@@ -500,10 +551,7 @@ impl Filesystem for AgentFs {
                 &item.name,
             )
         });
-        match result {
-            Ok(()) => reply.ok(),
-            Err(errno) => reply.error(fuse_errno(errno)),
-        }
+        reply.send(result);
     }
 
     fn readdirplus(
@@ -525,10 +573,7 @@ impl Filesystem for AgentFs {
                 GENERATION,
             )
         });
-        match result {
-            Ok(()) => reply.ok(),
-            Err(errno) => reply.error(fuse_errno(errno)),
-        }
+        reply.send(result);
     }
 
     fn releasedir(
@@ -589,6 +634,11 @@ mod tests {
     fn open_flags_carry_cache_decisions() {
         let opened = Opened::keeping_cache(1, true);
         assert_eq!(fopen_flags(&opened), FopenFlags::FOPEN_KEEP_CACHE);
+    }
+
+    #[test]
+    fn a_directory_handle_opens_without_flags() {
+        assert_eq!(fopen_flags(&Opened::fresh(7)), FopenFlags::empty());
     }
 
     #[test]
