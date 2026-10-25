@@ -82,6 +82,35 @@ async fn file_and_folder_logs_newest_first_including_moves() {
     assert!(!folder.changes[0].redacted);
 }
 
+async fn changes_with_op_filter(app: &TestApp, op: &str) -> reqwest::Response {
+    app.root()
+        .request(Method::GET, "/v1/changes")
+        .query(&[("path", "/f"), ("recursive", "true"), ("op", op)])
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_op_filter_returns_only_that_operation() {
+    let app = TestApp::spawn().await;
+    app.root().put_text("/f/a.md", "one").await;
+    app.root().put_text("/f/a.md", "two").await;
+    move_as_root(&app, "/f/a.md", "/f/b.md").await;
+
+    let response = changes_with_op_filter(&app, "move").await;
+    assert_eq!(response.status(), 200);
+    let log: ChangesResponse = response.json().await.unwrap();
+    assert_eq!(ops(&log), vec!["move"]);
+}
+
+#[tokio::test]
+async fn an_unknown_op_filter_is_rejected_as_a_bad_request() {
+    let app = TestApp::spawn().await;
+    let response = changes_with_op_filter(&app, "teleport").await;
+    assert_eq!(response.status(), 400);
+}
+
 #[tokio::test]
 async fn revoking_access_hides_history_even_through_a_new_carrier() {
     let app = TestApp::spawn().await;
