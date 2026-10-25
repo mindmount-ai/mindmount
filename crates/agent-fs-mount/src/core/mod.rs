@@ -71,20 +71,35 @@ pub(crate) struct Inner {
     /// Subtree reads still fresh enough to answer `opendir` (spec "Recursive reads").
     pub snapshots: Mutex<Snapshots>,
     /// The last subtree read that failed or was too large.
-    pub abandoned_subtree: Mutex<Option<(FsPath, Instant)>>,
+    pub abandoned_subtree: Mutex<Option<AbandonedSubtree>>,
     /// Roots being read right now: a second walk does not start a duplicate read.
     pub reading_subtrees: Mutex<HashSet<FsPath>>,
     /// Range chunks being fetched right now, joined by every read of the same chunk.
     pub chunk_fetches: Mutex<HashMap<ContentKey, Arc<ChunkFetch>>>,
     /// Roots whose subtree was read with inline content, with the content cache's eviction
     /// count before that read (see `subtree_content_is_cached`).
-    pub subtrees_with_content: Mutex<Vec<(FsPath, u64)>>,
+    pub subtrees_with_content: Mutex<Vec<SubtreeWithContent>>,
     /// Subtree pages requested without content (a test seam for repeat walks).
     pub pages_without_content: AtomicU64,
     /// A background refresh of the root's record is in flight (see `getattr_root`).
     pub refreshing_root: AtomicBool,
     /// Write handles released lately, oldest first (see `remember_released_write`).
-    pub released_writes: Mutex<VecDeque<(u64, Ino)>>,
+    pub released_writes: Mutex<VecDeque<ReleasedWrite>>,
+}
+
+pub(crate) struct AbandonedSubtree {
+    pub root: FsPath,
+    pub at: Instant,
+}
+
+pub(crate) struct SubtreeWithContent {
+    pub root: FsPath,
+    pub evictions_before: u64,
+}
+
+pub(crate) struct ReleasedWrite {
+    pub fh: u64,
+    pub ino: Ino,
 }
 
 /// Published subtree reads, and this mount's recent changes: a subtree read still in flight
@@ -124,13 +139,20 @@ pub(crate) enum RecordOnFailure {
 pub(crate) struct FileState {
     /// ETag of the content this mount last served for the file: the base of a later save.
     pub served_etag: Option<String>,
-    /// The version whose pages and size the kernel may hold for this inode.
-    pub kernel_version: Option<(uuid::Uuid, i64)>,
-    /// The whole version cached on disk for this inode, with its ETag (for If-None-Match).
-    pub cached: Option<(ContentKey, String)>,
+    /// The whole version whose pages and size the kernel may hold for this inode.
+    pub kernel_version: Option<ContentKey>,
+    /// The whole version cached on disk for this inode.
+    pub cached: Option<CachedWhole>,
     /// This mount's pending changes to the file, shared by every write handle on it
     /// (Concurrency model rules 1 and 3).
     pub write: Option<InstalledWrite>,
+}
+
+/// A whole version in the content cache, with its ETag (for If-None-Match).
+#[derive(Clone)]
+pub(crate) struct CachedWhole {
+    pub key: ContentKey,
+    pub etag: String,
 }
 
 /// A file's write state, with the facts that are read without its lock.
@@ -490,14 +512,14 @@ impl MountCore {
         if released.len() >= RECENTLY_RELEASED_WRITES {
             released.pop_front();
         }
-        released.push_back((fh, ino));
+        released.push_back(ReleasedWrite { fh, ino });
     }
 
     /// The file of a recently released write handle, forgotten once asked for.
     pub(crate) fn take_released_write(&self, fh: u64) -> Option<Ino> {
         let mut released = self.inner.released_writes.lock().unwrap();
-        let position = released.iter().position(|(released, _)| *released == fh)?;
-        released.remove(position).map(|(_, ino)| ino)
+        let position = released.iter().position(|released| released.fh == fh)?;
+        released.remove(position).map(|released| released.ino)
     }
 
     /// Test seam: whether this mount still keeps per-file facts for `ino`.
@@ -586,8 +608,9 @@ impl MountCore {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|(abandoned, at)| {
-                root.is_same_or_descendant_of(abandoned) && at.elapsed() < SUBTREE_RETRY_BACKOFF
+            .is_some_and(|abandoned| {
+                root.is_same_or_descendant_of(&abandoned.root)
+                    && abandoned.at.elapsed() < SUBTREE_RETRY_BACKOFF
             })
     }
 
@@ -646,7 +669,10 @@ impl MountCore {
             };
             cursor = Some(next);
         }
-        *self.inner.abandoned_subtree.lock().unwrap() = Some((root.clone(), Instant::now()));
+        *self.inner.abandoned_subtree.lock().unwrap() = Some(AbandonedSubtree {
+            root: root.clone(),
+            at: Instant::now(),
+        });
     }
 
     /// Whether a subtree read may leave content out. Rule: `root` lies inside a subtree read
@@ -656,15 +682,18 @@ impl MountCore {
     fn subtree_content_is_cached(&self, root: &FsPath) -> bool {
         let evictions = self.inner.content.evictions();
         let mut read = self.inner.subtrees_with_content.lock().unwrap();
-        read.retain(|(_, evictions_before)| *evictions_before == evictions);
+        read.retain(|subtree| subtree.evictions_before == evictions);
         read.iter()
-            .any(|(prefix, _)| root.is_same_or_descendant_of(prefix))
+            .any(|subtree| root.is_same_or_descendant_of(&subtree.root))
     }
 
     fn remember_subtree_content(&self, root: &FsPath, evictions_before: u64) {
         let mut read = self.inner.subtrees_with_content.lock().unwrap();
-        read.retain(|(prefix, _)| !prefix.is_same_or_descendant_of(root));
-        read.push((root.clone(), evictions_before));
+        read.retain(|subtree| !subtree.root.is_same_or_descendant_of(root));
+        read.push(SubtreeWithContent {
+            root: root.clone(),
+            evictions_before,
+        });
     }
 
     /// Publishes a subtree read. Every change this mount made since the read was sent is

@@ -13,7 +13,7 @@ use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for, is_not_found};
 
-use super::{ChunkFailure, ChunkFetch, Handle, MountCore, RecordOnFailure};
+use super::{CachedWhole, ChunkFailure, ChunkFetch, Handle, MountCore, RecordOnFailure};
 
 pub(crate) enum ReadSource {
     /// A small file, whole, from the content cache.
@@ -175,16 +175,16 @@ impl MountCore {
         &self,
         ino: Ino,
         path: &FsPath,
-        cached: Option<(ContentKey, String)>,
+        cached: Option<CachedWhole>,
         recorded: Option<ContentKey>,
     ) -> Result<Opened, Errno> {
-        let if_none_match = cached.as_ref().map(|(_, etag)| etag.as_str());
+        let if_none_match = cached.as_ref().map(|cached| cached.etag.as_str());
         let (key, etag, file) = match self.get_whole(path, if_none_match).await? {
             Fetched::Content { bytes, etag } => {
                 self.store_whole(ino, path, recorded, &bytes, etag)?
             }
             Fetched::NotModified => {
-                let still_cached = cached.and_then(|(key, etag)| {
+                let still_cached = cached.and_then(|CachedWhole { key, etag }| {
                     self.inner.content.get(&key).map(|file| (key, etag, file))
                 });
                 match still_cached {
@@ -256,13 +256,13 @@ impl MountCore {
         Ok((key, etag, file))
     }
 
-    fn cached_whole(&self, ino: Ino) -> Option<(ContentKey, String)> {
+    fn cached_whole(&self, ino: Ino) -> Option<CachedWhole> {
         let files = self.inner.files.lock().unwrap();
         files
             .get(&ino)?
             .cached
             .clone()
-            .filter(|(key, _)| self.inner.content.contains(key))
+            .filter(|cached| self.inner.content.contains(&cached.key))
     }
 
     fn install_whole(
@@ -279,7 +279,7 @@ impl MountCore {
             .unwrap()
             .entry(ino)
             .or_default()
-            .cached = Some((key, etag));
+            .cached = Some(CachedWhole { key, etag });
         let fh = self.new_fh();
         self.inner.handles.lock().unwrap().insert(
             fh,
@@ -295,7 +295,7 @@ impl MountCore {
     /// whether the kernel's copy is still that version. A different version drops the
     /// kernel's attributes (so the size is re-read) and, by not keeping the cache, its pages.
     pub(crate) fn note_served(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
-        let version = (key.node_id, key.version);
+        let version = ContentKey::whole(key.node_id, key.version);
         let previous = {
             let mut files = self.inner.files.lock().unwrap();
             let state = files.entry(ino).or_default();

@@ -18,7 +18,7 @@ use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::names::{NameCheck, check_new_name, join_errno};
 
-use super::{Handle, MountCore, RecordOnFailure};
+use super::{CachedWhole, Handle, MountCore, RecordOnFailure};
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
@@ -584,7 +584,10 @@ impl MountCore {
         state.dirty = false;
         state.on_server = true;
         state.base_etag = meta.etag.clone();
-        let version = meta.node_id.zip(meta.version);
+        let version = meta
+            .node_id
+            .zip(meta.version)
+            .map(|(node, version)| ContentKey::whole(node, version));
         match state.mode {
             BufferMode::Append { .. } => {
                 state.mode = BufferMode::Append {
@@ -642,7 +645,10 @@ impl MountCore {
                 .unwrap()
                 .entry(state.ino)
                 .or_default()
-                .cached = Some((key, etag.clone()));
+                .cached = Some(CachedWhole {
+                key,
+                etag: etag.clone(),
+            });
         }
     }
 
