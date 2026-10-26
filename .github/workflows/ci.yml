@@ -39,9 +39,6 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-      - name: Docker image
-        run: docker build -t agent-fs:ci .
-
   mount-e2e:
     runs-on: ubuntu-24.04
     needs: check

@@ -22,8 +22,11 @@ trap cleanup EXIT
 runner() { "${compose[@]}" exec -T runner "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# Several services share each image; build each image once, through one service that uses it.
-"${compose[@]}" build mount-a migrate runner
+# Several services share each image, so each image is built through one service. The server
+# and mount images share one Rust build: the mount image builds it, and the server image
+# then reuses its cached layer.
+"${compose[@]}" build mount-a runner
+"${compose[@]}" build migrate
 "${compose[@]}" up -d --no-build --wait
 
 if [[ "${1:-}" == "--bench" ]]; then

@@ -19,14 +19,14 @@ services:
       JAVA_TOOL_OPTIONS: -Xmx192m -XX:MaxMetaspaceSize=128m
 
   migrate:
-    build: { context: ../.., dockerfile: Dockerfile }
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
     command: ["migrate"]
     environment:
       AGENT_FS_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
     depends_on: { postgres: { condition: service_healthy } }
 
   agent-fs:
-    build: { context: ../.., dockerfile: Dockerfile }
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
     environment:
       AGENT_FS_AUTH_MODE: none
       AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
@@ -42,7 +42,7 @@ services:
       s3: { condition: service_started }
 
   mount:
-    build: { context: ../.., dockerfile: docker/mount/Dockerfile }
+    build: { context: ../.., dockerfile: Dockerfile, target: mount }
     command: ["mount", "/shared/fs", "--uid", "1000", "--gid", "1000"]
     environment:
       AGENT_FS_SERVER: http://agent-fs:7070

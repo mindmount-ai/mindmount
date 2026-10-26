@@ -5,7 +5,7 @@ name: agent-fs-mount-e2e
 x-share: &share ${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/e2e
 x-mount: &mount
   image: agent-fs-mount-e2e/mount
-  build: { context: ../.., dockerfile: docker/mount/Dockerfile }
+  build: { context: ../.., dockerfile: Dockerfile, target: mount }
   environment: { AGENT_FS_TENANT: default }
   devices: ["/dev/fuse"]
   cap_add: ["SYS_ADMIN"]
@@ -27,13 +27,13 @@ services:
     environment: { initialBuckets: agent-fs, JAVA_TOOL_OPTIONS: "-Xmx192m -XX:MaxMetaspaceSize=128m" }
   migrate:
     image: agent-fs-mount-e2e/server
-    build: { context: ../.., dockerfile: Dockerfile }
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
     command: ["migrate"]
     environment: { AGENT_FS_MIGRATE_DATABASE_URL: "postgres://postgres:postgres@postgres:5432/agent_fs" }
     depends_on: { postgres: { condition: service_healthy } }
   agent-fs:
     image: agent-fs-mount-e2e/server
-    build: { context: ../.., dockerfile: Dockerfile }
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
     environment:
       AGENT_FS_AUTH_MODE: none
       AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs

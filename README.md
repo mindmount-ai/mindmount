@@ -215,7 +215,7 @@ flip between runs from about 3 ms to about 12.5 ms.
 
 `agent-fs mount` shows a tenant's files (or one subtree of them) as a folder, so programs
 that only know how to read and write files can work on agent-fs. It is Linux only (FUSE)
-and is built with `--features mount` (the `docker/mount/Dockerfile` image does this). It
+and is built with `--features mount` (the `Dockerfile`'s `mount` target does this). It
 needs `/dev/fuse` and `fusermount3` (the `fuse3` package: `fuser` always mounts through
 `fusermount3`, even as root). Never run it on a macOS or Windows host; use a Linux
 container.
