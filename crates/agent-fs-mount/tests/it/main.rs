@@ -1,0 +1,17 @@
+//! The integration tests as one test binary. Each test binary starts its own Postgres
+//! and S3 containers, so one binary per file spent most of the run starting containers.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod append;
+mod dirs;
+mod failures;
+mod lookup;
+mod namespace;
+mod prefetch;
+mod read_large;
+mod read_small;
+mod remote;
+mod workdir;
+mod write;

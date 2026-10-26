@@ -1,0 +1,35 @@
+use crate::common;
+
+use agent_fs_proto::error::ErrorCode;
+use agent_fs_server::error::AppError;
+
+/// Deadlock, serialization failure, lock not available, query cancelled.
+const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", "57014"];
+
+#[tokio::test]
+async fn retryable_database_errors_are_unavailable_with_retry_after() {
+    let pool = common::app_pool().await;
+    for sqlstate in RETRYABLE_SQLSTATES {
+        let error = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DO $$ BEGIN RAISE EXCEPTION 'raised by test' USING ERRCODE = '{sqlstate}'; END $$"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap_err();
+
+        let error = AppError::from(error);
+        assert_eq!(error.code, ErrorCode::Unavailable, "{sqlstate}");
+        assert!(error.retry_after_secs.is_some(), "{sqlstate}");
+        assert!(!error.message.contains("raised by test"), "{sqlstate}");
+    }
+}
+
+#[tokio::test]
+async fn other_database_errors_stay_internal() {
+    let pool = common::app_pool().await;
+    let error = sqlx::query("SELECT 1 / 0")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(AppError::from(error).code, ErrorCode::Internal);
+}
