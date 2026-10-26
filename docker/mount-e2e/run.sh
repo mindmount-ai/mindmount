@@ -22,7 +22,9 @@ trap cleanup EXIT
 runner() { "${compose[@]}" exec -T runner "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-"${compose[@]}" up -d --build --wait
+# Several services share each image; build each image once, through one service that uses it.
+"${compose[@]}" build mount-a migrate runner
+"${compose[@]}" up -d --no-build --wait
 
 if [[ "${1:-}" == "--bench" ]]; then
   shift

@@ -2,8 +2,8 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,id=agent-fs-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=agent-fs-server-target,target=/src/target \
+RUN --mount=type=cache,id=agent-fs-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=agent-fs-server-target,target=/src/target,sharing=locked \
     cargo build --locked --release -p agent-fs-cli \
  && cp target/release/agent-fs /agent-fs
 
