@@ -95,7 +95,13 @@ impl MountCore {
             self.prefetch_for_walk(&path).await;
             self.list_server_folder(&path).await?
         };
+        if self.lists_anything_on_server(&path, &entries) {
+            // The folder holds something on the server now: should another client empty
+            // it later, it vanishes (spec "Folders").
+            self.inner.inodes.lock().unwrap().take_emptied(&path);
+        }
         self.keep_emptied_children(&path, &entries);
+        self.adopt_local_folders_on_server(&path, &entries);
         self.merge_local_children(&path, &mut entries);
         Ok(entries)
     }
@@ -169,9 +175,41 @@ impl MountCore {
                 self.keep_emptied_folder(&child);
                 continue;
             }
-            let on_server = self.inner.meta.lock().unwrap().latest(&child).is_some();
-            if on_server {
+            if self.has_record(&child) {
                 self.inner.inodes.lock().unwrap().take_emptied(&child);
+            }
+        }
+    }
+
+    /// A listed entry whose record was stored was answered after this mount's own changes
+    /// (an outdated answer is not stored), so it is on the server now.
+    fn has_record(&self, path: &FsPath) -> bool {
+        self.inner.meta.lock().unwrap().latest(path).is_some()
+    }
+
+    fn lists_anything_on_server(&self, folder: &FsPath, entries: &[(String, Attr)]) -> bool {
+        entries
+            .iter()
+            .any(|(name, _)| folder.join(name).is_ok_and(|child| self.has_record(&child)))
+    }
+
+    /// A local folder the listing shows as a server folder (another client wrote inside it)
+    /// is listed from the server from now on, so their files show up.
+    fn adopt_local_folders_on_server(&self, folder: &FsPath, entries: &[(String, Attr)]) {
+        let locals = self.inner.inodes.lock().unwrap().local_children(folder);
+        for ino in locals {
+            let Ok(child) = self.path_of(ino) else {
+                continue;
+            };
+            let listed_as_folder = entries
+                .iter()
+                .any(|(name, attr)| name == child.name() && attr.kind == Kind::Dir);
+            if listed_as_folder && self.has_record(&child) {
+                self.inner
+                    .inodes
+                    .lock()
+                    .unwrap()
+                    .mark_folder_on_server(&child);
             }
         }
     }
