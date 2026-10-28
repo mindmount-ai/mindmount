@@ -406,7 +406,12 @@ spec:
 - Server folders are implicit. A folder the mount empties itself (`rm`, `mv` of its last
   entry) stays as an empty folder in that mount only, like one made by `mkdir`: other
   mounts do not see it and a restart forgets it. A folder emptied by another client or
-  mount vanishes, so a process working inside it gets `ENOENT`.
+  mount vanishes, so a process working inside it gets `ENOENT`, unless this mount
+  removed something from it earlier and has not seen it on the server since (then it is
+  kept as well).
+- An empty folder this mount keeps or made with `mkdir` shows only this mount's entries
+  until a listing of its parent shows another client wrote inside it; from then on it
+  is listed from the server.
 
 ## Mount benchmark
 
@@ -432,7 +437,7 @@ the cold read 0.75 s.
 
 | Operation | Spec target | Run 1 | Run 2 (time asserted) | Met |
 |---|---|---|---|---|
-| `ls -l`, 20,000 entries | ≤ 1 s, ≤ 20 list, ≤ 3 stat per started second | 0.85 s, 23 (list 20, stat 3) | 0.81 s, 23 | yes |
+| `ls -l`, 20,000 entries | ≤ 1 s, ≤ 20 list, ≤ 3 stat per started second, nothing else | 0.85 s, 23 (list 20, stat 3) | 0.81 s, 23 | yes |
 | `find`, 5,120 files in 585 folders | ≤ 0.5 s | 0.56 s, 9 (read_batch 6, list 2, stat 1) | 0.53 s, 9 | requests yes, time no (0.57 s before the fixes) |
 | First `grep -r` | ≤ 2 s | 1.58 s, 22 (read_batch 12, list 3, stat 7) | 1.56 s, 26 | yes |
 | Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer | 1.16 s, 20 (read_batch 12, get 0) | 1.14 s, 26 | yes |
@@ -455,7 +460,8 @@ What the request counts rest on:
   expired; that is the walk's length, not a failed read.
 - `ls -l` on 20,000 entries is 20 `list` pages. Its `stat`s revalidate the path walk
   (mount root, benchmark folder, listed folder) each time the 1 s TTL expires, so a slower
-  run sends more of them; the benchmark allows 3 per started second.
+  run sends more of them; the benchmark allows 3 per started second (`3 * (floor(s) + 1)`)
+  and no other kind of request.
 
 The cold 50 MB read still misses its time target. Each change was measured on its own
 (cold read, seconds): before the fixes 0.75; reading only the requested bytes of a

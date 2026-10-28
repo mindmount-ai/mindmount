@@ -377,12 +377,20 @@ uploads happen").
   path it removes or moves away, and when the server then says such a folder is not
   there (lookup, `getattr`, a listing of its parent), it becomes a local empty folder,
   as `mkdir` makes one. No extra request is sent. The note is dropped when the server
-  reports the folder, a file lands inside it, or it is removed or replaced; a folder
-  rename carries the notes below it. A folder emptied by another client or mount still
-  vanishes, and a restart forgets the kept folders.
+  reports the folder (a `stat`, its entry in a listing of its parent, or a listing of
+  the folder itself that shows entries), a file lands inside it, or it is removed or
+  replaced; a folder rename carries the notes below it. A folder emptied by another
+  client or mount vanishes, unless this mount removed something from it earlier and has
+  not seen the folder on the server since; then it is kept too. A restart forgets the
+  kept folders.
+- A local folder (kept, or made by `mkdir`) that a listing of its parent shows as a
+  server folder, because another client wrote inside it, is listed from the server from
+  then on. Until the parent is listed, the folder's own listing shows only this mount's
+  entries (`stat` of another client's file inside it works).
 - `rmdir`: a local empty folder is forgotten; a server folder with files returns
   `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API). A folder that holds
-  a kept empty folder is not empty.
+  a kept empty folder is not empty. `rmdir` of a kept folder costs one `stat` while the
+  mount has not looked it up since emptying it, and no request once it is local.
 - `unlink` is a `DELETE` with `If-Match` of the base ETag.
 - `rm -r` works through `unlink` and `rmdir`.
 
@@ -607,7 +615,7 @@ database, never on a developer's machine.
 
    | Operation | Target |
    |---|---|
-   | `ls -l`, 20,000 entries | ≤ 1 s, ≤ 20 `list`, ≤ 3 `stat` per started second (path revalidation) |
+   | `ls -l`, 20,000 entries | ≤ 1 s, ≤ 20 `list`, ≤ 3 `stat` per started second (path revalidation), nothing else |
    | `find`, 5,120 files in 585 folders | ≤ 0.5 s (estimate; 1.5 s without subtree reads) |
    | First `grep -r`, 5,120 files | ≤ 2 s |
    | Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer |
