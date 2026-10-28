@@ -29,14 +29,17 @@ NO_CONTENT_RETRANSFER = {"get": 0, "range": 0}
 @dataclass(frozen=True)
 class PerStartedSecond:
     """A budget that grows with the measured time: the kernel revalidates attributes again
-    each time its 1 s TTL expires, so a slower run sends more `stat`s for the same work."""
+    each time its 1 s TTL expires, so a slower run sends more `stat`s for the same work.
+    `count` per started second, on top of a fixed `base`."""
     count: int
+    base: int = 0
 
     def at(self, seconds):
-        return self.count * max(1, math.ceil(seconds))
+        return self.base + self.count * (math.floor(seconds) + 1)
 
     def __str__(self):
-        return f"{self.count}/s"
+        per_second = f"{self.count}/s"
+        return f"{self.base}+{per_second}" if self.base else per_second
 
 
 def allowed(most, seconds):
@@ -44,8 +47,14 @@ def allowed(most, seconds):
 
 
 # 20,000 entries are 20 pages of 1,000; each started second, the path walk (mount root,
-# bench folder, listed folder) is revalidated once.
-LS_LONG_LIMITS = {"list": 20, "stat": PerStartedSecond(3)}
+# bench folder, listed folder) is revalidated once. Nothing else may be sent.
+LS_LONG_PAGES = 20
+LS_LONG_REVALIDATIONS = PerStartedSecond(3)
+LS_LONG_LIMITS = {
+    "list": LS_LONG_PAGES,
+    "stat": LS_LONG_REVALIDATIONS,
+    "total": PerStartedSecond(LS_LONG_REVALIDATIONS.count, base=LS_LONG_PAGES),
+}
 
 
 @dataclass
