@@ -31,6 +31,12 @@ impl OwnChange {
         !matches!(self, Self::Wrote { .. })
     }
 
+    /// A server delete or move takes an entry out of the server folders above it; a local
+    /// folder's rename changes nothing there.
+    fn may_empty_folders_above(&self) -> bool {
+        matches!(self, Self::Removed | Self::Moved { .. })
+    }
+
     fn destination(&self) -> Option<&FsPath> {
         match self {
             Self::Moved { to } | Self::MovedLocalFolder { to } => Some(to),
@@ -44,12 +50,24 @@ impl MountCore {
     /// inodes, metadata, the folders above, subtree reads, then the file table. The change is
     /// logged under the metadata lock before published subtree reads are invalidated: a
     /// subtree read installed in between finds it in the log (`SubtreePrefetcher::install`).
+    /// Folders the change may have emptied are noted after their records are dropped, so a
+    /// record from before the change drops the note (`fetch_meta`) only if it was read just
+    /// before that.
     pub(crate) fn apply_own_change(&self, path: &FsPath, change: OwnChange) {
+        let destination = change.destination().cloned();
         let changed: Vec<FsPath> = std::iter::once(path.clone())
-            .chain(change.destination().cloned())
+            .chain(destination.clone())
             .collect();
+        let may_empty_folders = change.may_empty_folders_above();
         let orphaned = self.apply_to_inodes(path, &change);
         self.apply_to_meta(path, change, &changed);
+        if may_empty_folders {
+            self.inner
+                .inodes
+                .lock()
+                .unwrap()
+                .note_emptied_above(path, destination.as_ref());
+        }
         for changed_path in &changed {
             self.inner.prefetcher.invalidate(changed_path);
         }
@@ -91,20 +109,14 @@ impl MountCore {
                 self.attr_of(path, meta);
                 None
             }
-            OwnChange::Removed => {
-                let mut inodes = self.inner.inodes.lock().unwrap();
-                inodes.note_emptied_above(path);
-                inodes.detach(path)
-            }
+            OwnChange::Removed => self.inner.inodes.lock().unwrap().detach(path),
             OwnChange::Moved { to } => {
                 let mut inodes = self.inner.inodes.lock().unwrap();
-                inodes.note_emptied_above(path);
                 // The server now has `to`, so a folder made by `mkdir` above it exists there
                 // too and must be listed from the server (else the moved entry is hidden).
                 inodes.mark_on_server(to);
                 inodes.rename(path, to)
             }
-            // Nothing moved on the server, so no server folder lost an entry.
             OwnChange::MovedLocalFolder { to } => {
                 self.inner.inodes.lock().unwrap().rename(path, to)
             }
