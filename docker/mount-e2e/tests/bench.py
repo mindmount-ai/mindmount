@@ -3,6 +3,7 @@
 BENCH_ASSERT=1 (default) fails on a missed request-count or request-kind target;
 BENCH_ASSERT_TIME=1 also fails on a missed time target (machine-dependent, off by default).
 """
+import math
 import os
 import subprocess
 import sys
@@ -23,6 +24,28 @@ ROOT = f"/bench-{uuid.uuid4().hex[:8]}"
 CACHED_REPEAT_READ = {"get": 0, "range": 0, "stat": 1, "total": 1}
 # A repeat walk reads metadata-only subtree pages; unchanged files open from the cache.
 NO_CONTENT_RETRANSFER = {"get": 0, "range": 0}
+
+
+@dataclass(frozen=True)
+class PerStartedSecond:
+    """A budget that grows with the measured time: the kernel revalidates attributes again
+    each time its 1 s TTL expires, so a slower run sends more `stat`s for the same work."""
+    count: int
+
+    def at(self, seconds):
+        return self.count * max(1, math.ceil(seconds))
+
+    def __str__(self):
+        return f"{self.count}/s"
+
+
+def allowed(most, seconds):
+    return most.at(seconds) if isinstance(most, PerStartedSecond) else most
+
+
+# 20,000 entries are 20 pages of 1,000; each started second, the path walk (mount root,
+# bench folder, listed folder) is revalidated once.
+LS_LONG_LIMITS = {"list": 20, "stat": PerStartedSecond(3)}
 
 
 @dataclass
@@ -52,7 +75,8 @@ def current_request_counts():
 
 
 def measure(name, target_seconds, max_requests, action, limits=None):
-    """Times `action` and counts the mount's requests. `limits` caps single counters."""
+    """Times `action` and counts the mount's requests. `limits` caps single counters, each a
+    number or a `PerStartedSecond` budget."""
     before = current_request_counts()
     started = time.perf_counter()
     action()
@@ -60,7 +84,7 @@ def measure(name, target_seconds, max_requests, action, limits=None):
     used = delta(before, current_request_counts())
     in_time = target_seconds is None or seconds <= target_seconds
     within_requests = (max_requests is None or used["total"] <= max_requests) and all(
-        used[kind] <= most for kind, most in (limits or {}).items()
+        used[kind] <= allowed(most, seconds) for kind, most in (limits or {}).items()
     )
     results.append(BenchResult(name, seconds, used, target_seconds, max_requests, limits, in_time, within_requests))
 
@@ -118,7 +142,7 @@ def report():
 def main():
     seed()
     mounted = f"{MOUNT_B}{ROOT}"
-    measure("ls -l, 20,000 entries", 1.0, 25, lambda: run(f"ls -l {mounted}/big > /dev/null"))
+    measure("ls -l, 20,000 entries", 1.0, None, lambda: run(f"ls -l {mounted}/big > /dev/null"), LS_LONG_LIMITS)
     measure("find, 5,120 files in 585 folders", 0.5, None, lambda: run(f"find {mounted}/tree -type f > /dev/null"))
     time.sleep(PAST_FRESHNESS_SECONDS)
     measure("first grep -r", 2.0, None, lambda: run(f"grep -r NEEDLE {mounted}/tree > /dev/null"))
