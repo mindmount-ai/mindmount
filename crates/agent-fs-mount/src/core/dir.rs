@@ -95,6 +95,7 @@ impl MountCore {
             self.prefetch_for_walk(&path).await;
             self.list_server_folder(&path).await?
         };
+        self.keep_emptied_children(&path, &entries);
         self.merge_local_children(&path, &mut entries);
         Ok(entries)
     }
@@ -155,6 +156,24 @@ impl MountCore {
 
     fn is_status_folder(&self, folder: &FsPath, name: &str) -> bool {
         folder == &self.inner.config.root && name == STATUS_DIR_NAME
+    }
+
+    /// A listing is complete: a folder this mount emptied that is missing from it has
+    /// vanished and is kept as a local folder (spec "Folders"); one listed with a record
+    /// stored is on the server, so its note goes. A listed one without a record was answered
+    /// before this mount's own change, which may have emptied it since: the note stays.
+    fn keep_emptied_children(&self, folder: &FsPath, entries: &[(String, Attr)]) {
+        let noted = self.inner.inodes.lock().unwrap().emptied_children(folder);
+        for child in noted {
+            if !entries.iter().any(|(name, _)| name == child.name()) {
+                self.keep_emptied_folder(&child);
+                continue;
+            }
+            let on_server = self.inner.meta.lock().unwrap().latest(&child).is_some();
+            if on_server {
+                self.inner.inodes.lock().unwrap().take_emptied(&child);
+            }
+        }
     }
 
     fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<(String, Attr)>) {

@@ -6,6 +6,7 @@ mod common;
 
 mod append;
 mod dirs;
+mod emptied_folders;
 mod failures;
 mod lookup;
 mod namespace;

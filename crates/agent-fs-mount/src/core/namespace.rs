@@ -20,7 +20,10 @@ impl MountCore {
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
         let path = parent_path.join(name).map_err(join_errno)?;
-        if self.local_entry(&path).is_some() || self.fetch_meta(&path).await?.is_some() {
+        if self.local_entry(&path).is_some()
+            || self.fetch_meta(&path).await?.is_some()
+            || self.keep_emptied_folder(&path).is_some()
+        {
             return Err(Errno::EEXIST);
         }
         let ino =
@@ -55,14 +58,8 @@ impl MountCore {
             self.inner.inodes.lock().unwrap().remove_local(&path);
             return Ok(());
         }
-        let meta = match self.fetch_meta(&path).await? {
-            Some(meta) => meta,
-            // The last file below an implicit folder was just deleted (`rm -r`).
-            None if known => {
-                self.inner.inodes.lock().unwrap().detach(&path);
-                return Ok(());
-            }
-            None => return Err(Errno::ENOENT),
+        let Some(meta) = self.fetch_meta(&path).await? else {
+            return self.forget_vanished_folder(&path, known);
         };
         if Kind::of(&meta) != Kind::Dir {
             return Err(Errno::ENOTDIR);
@@ -83,6 +80,18 @@ impl MountCore {
         } else {
             Err(Errno::ENOTEMPTY)
         }
+    }
+
+    /// `rmdir` of a folder the server no longer has: one this mount emptied (`rm -r`), or
+    /// one the kernel still knows that was emptied elsewhere, is simply forgotten.
+    fn forget_vanished_folder(&self, path: &FsPath, known: bool) -> Result<(), Errno> {
+        let mut inodes = self.inner.inodes.lock().unwrap();
+        let emptied_here = inodes.take_emptied(path);
+        if !emptied_here && !known {
+            return Err(Errno::ENOENT);
+        }
+        inodes.detach(path);
+        Ok(())
     }
 
     /// Spec "Folders": a `DELETE` with `If-Match` of the base ETag. Concurrency model rule 1:
@@ -113,7 +122,12 @@ impl MountCore {
         if let Some(inode) = &inode {
             self.settle_pending_upload(inode).await?;
         }
-        let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
+        let Some(meta) = self.fetch_meta(&path).await? else {
+            return Err(match self.keep_emptied_folder(&path) {
+                Some(_) => Errno::EISDIR,
+                None => Errno::ENOENT,
+            });
+        };
         if Kind::of(&meta) == Kind::Dir {
             return Err(Errno::EISDIR);
         }
@@ -182,13 +196,17 @@ impl MountCore {
             return Err(Errno::EEXIST);
         }
 
-        let source_kind = match source_origin {
-            Some(Origin::LocalFolder) => Kind::Dir,
-            Some(Origin::PendingCreate) => Kind::File,
-            Some(Origin::Server) | None => {
-                let source = self.fetch_meta(&from).await?.ok_or(Errno::ENOENT)?;
-                Kind::of(&source)
-            }
+        let (source_origin, source_kind) = match source_origin {
+            Some(Origin::LocalFolder) => (source_origin, Kind::Dir),
+            Some(Origin::PendingCreate) => (source_origin, Kind::File),
+            Some(Origin::Server) | None => match self.fetch_meta(&from).await? {
+                Some(source) => (source_origin, Kind::of(&source)),
+                // A folder this mount emptied moves as the local folder it now is.
+                None => {
+                    self.keep_emptied_folder(&from).ok_or(Errno::ENOENT)?;
+                    (Some(Origin::LocalFolder), Kind::Dir)
+                }
+            },
         };
         let (overwrite, target_if_match) = match replace_plan(source_kind, target)? {
             ReplacePlan::KeepTarget => (false, None),
@@ -280,21 +298,31 @@ impl MountCore {
 
     async fn rename_target(&self, to: &FsPath) -> Result<RenameTarget, Errno> {
         if let Some(entry) = self.local_entry(to) {
-            return Ok(match entry.attr.kind {
-                Kind::Dir => RenameTarget::LocalFolder {
-                    empty: !self.inner.inodes.lock().unwrap().has_local_descendants(to),
-                },
-                _ => RenameTarget::LocalFile,
-            });
+            return Ok(self.local_target(to, entry.attr.kind));
         }
-        Ok(match self.fetch_meta(to).await? {
-            None => RenameTarget::Free,
-            Some(meta) if Kind::of(&meta) == Kind::Dir => RenameTarget::Folder,
-            Some(meta) => RenameTarget::File {
+        let Some(meta) = self.fetch_meta(to).await? else {
+            return Ok(match self.keep_emptied_folder(to) {
+                Some(_) => self.local_target(to, Kind::Dir),
+                None => RenameTarget::Free,
+            });
+        };
+        Ok(if Kind::of(&meta) == Kind::Dir {
+            RenameTarget::Folder
+        } else {
+            RenameTarget::File {
                 ino: self.inner.inodes.lock().unwrap().find(to),
                 etag: meta.etag,
-            },
+            }
         })
+    }
+
+    fn local_target(&self, to: &FsPath, kind: Kind) -> RenameTarget {
+        match kind {
+            Kind::Dir => RenameTarget::LocalFolder {
+                empty: !self.inner.inodes.lock().unwrap().has_local_descendants(to),
+            },
+            _ => RenameTarget::LocalFile,
+        }
     }
 }
 

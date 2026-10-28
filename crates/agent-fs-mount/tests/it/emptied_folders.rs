@@ -1,0 +1,195 @@
+//! Spec "Folders": a folder this mount empties itself (unlink, rename) stays, as a folder
+//! that exists only in this mount; one emptied by another client vanishes.
+
+use crate::common;
+
+use std::time::Duration;
+
+use agent_fs_mount::Lookup;
+use agent_fs_mount::attr::{Kind, ROOT_INO};
+use agent_fs_mount::errno::Errno;
+use agent_fs_mount::remote::RequestKind;
+use common::{Harness, p};
+
+/// Longer than the default metadata freshness (1 s): the next lookup asks the server.
+const PAST_FRESHNESS: Duration = Duration::from_millis(1100);
+
+fn is_folder(found: Lookup) -> bool {
+    matches!(found, Lookup::Found(entry) if entry.attr.kind == Kind::Dir)
+}
+
+fn is_missing(found: Lookup) -> bool {
+    matches!(found, Lookup::NotFound { .. })
+}
+
+/// `/d/f` on the server, looked up by the mount, then unlinked by it.
+async fn emptied_by_unlink(h: &Harness) -> u64 {
+    h.put("/d/f", "x").await;
+    let d = h.ino("/d").await;
+    h.ino("/d/f").await;
+    h.core.unlink(d, "f").await.unwrap();
+    d
+}
+
+#[tokio::test]
+async fn a_folder_whose_last_file_this_mount_unlinks_is_still_a_folder() {
+    let h = Harness::new().await;
+    let d = emptied_by_unlink(&h).await;
+    let attr = h.core.getattr(d).await.unwrap().attr;
+    assert_eq!((attr.ino, attr.kind), (d, Kind::Dir));
+    assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert_eq!(h.names_in(d).await, [".", ".."]);
+}
+
+#[tokio::test]
+async fn listing_the_parent_shows_a_folder_this_mount_emptied() {
+    let h = Harness::new().await;
+    h.put("/keep.txt", "x").await;
+    emptied_by_unlink(&h).await;
+    assert_eq!(h.names_in(ROOT_INO).await, [".", "..", "d", "keep.txt"]);
+    assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+}
+
+#[tokio::test]
+async fn a_file_created_in_an_emptied_folder_makes_it_a_server_folder_again() {
+    let h = Harness::new().await;
+    let d = emptied_by_unlink(&h).await;
+    assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    h.write_file("/d/g", b"new").await.unwrap();
+    assert_eq!(h.server_bytes("/d/g").await, b"new");
+    // Listed from the server again: a file added elsewhere shows up.
+    h.put("/d/h", "x").await;
+    assert_eq!(h.names_in(d).await, [".", "..", "g", "h"]);
+}
+
+#[tokio::test]
+async fn rmdir_removes_a_folder_this_mount_emptied() {
+    let h = Harness::new().await;
+    emptied_by_unlink(&h).await;
+    h.core.rmdir(ROOT_INO, "d").await.unwrap();
+    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+
+    // The same after the kernel looked it up again (it is a mount-local folder by then).
+    emptied_by_unlink(&h).await;
+    assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    h.core.rmdir(ROOT_INO, "d").await.unwrap();
+    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+}
+
+#[tokio::test]
+async fn unlinking_the_only_file_deep_down_keeps_every_folder_above_it() {
+    let h = Harness::new().await;
+    h.put("/a/b/c/f", "x").await;
+    let c = h.ino("/a/b/c").await;
+    h.ino("/a/b/c/f").await;
+    h.core.unlink(c, "f").await.unwrap();
+    assert_eq!(h.names_at("/a").await, [".", "..", "b"]);
+    assert_eq!(h.names_at("/a/b").await, [".", "..", "c"]);
+    assert_eq!(h.names_at("/a/b/c").await, [".", ".."]);
+    assert_eq!(h.ino("/a/b/c").await, c);
+}
+
+#[tokio::test]
+async fn renaming_the_only_entry_out_of_a_folder_keeps_the_folder() {
+    let h = Harness::new().await;
+    h.put("/src/f", "x").await;
+    let src = h.ino("/src").await;
+    h.ino("/src/f").await;
+    h.core.rename(src, "f", ROOT_INO, "f", false).await.unwrap();
+    assert!(is_folder(h.core.lookup(ROOT_INO, "src").await.unwrap()));
+    assert_eq!(h.names_in(src).await, [".", ".."]);
+    assert_eq!(h.server_bytes("/f").await, b"x");
+}
+
+#[tokio::test]
+async fn a_folder_emptied_by_another_client_vanishes() {
+    let h = Harness::new().await;
+    h.put("/d/f", "x").await;
+    h.ino("/d/f").await;
+    h.api().delete(&p("/d/f")).await.unwrap();
+    // The other client's delete is invisible until the record expires.
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+}
+
+#[tokio::test]
+async fn a_folder_refilled_elsewhere_is_listed_from_the_server_and_can_vanish_again() {
+    let h = Harness::new().await;
+    let d = emptied_by_unlink(&h).await;
+    h.put("/d/g", "x").await;
+    assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+    assert_eq!(h.names_in(d).await, [".", "..", "g"]);
+    h.api().delete(&p("/d/g")).await.unwrap();
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
+}
+
+#[tokio::test]
+async fn mkdir_of_a_folder_this_mount_emptied_is_eexist() {
+    let h = Harness::new().await;
+    emptied_by_unlink(&h).await;
+    assert_eq!(h.core.mkdir(ROOT_INO, "d").await, Err(Errno::EEXIST));
+}
+
+#[tokio::test]
+async fn unlinking_a_folder_this_mount_emptied_is_eisdir() {
+    let h = Harness::new().await;
+    emptied_by_unlink(&h).await;
+    assert_eq!(h.core.unlink(ROOT_INO, "d").await, Err(Errno::EISDIR));
+}
+
+#[tokio::test]
+async fn a_file_cannot_replace_a_folder_this_mount_emptied() {
+    let h = Harness::new().await;
+    h.put("/other", "x").await;
+    h.ino("/other").await;
+    emptied_by_unlink(&h).await;
+    assert_eq!(
+        h.core.rename(ROOT_INO, "other", ROOT_INO, "d", false).await,
+        Err(Errno::EISDIR)
+    );
+}
+
+#[tokio::test]
+async fn keeping_an_emptied_folder_costs_no_extra_request() {
+    let h = Harness::new().await;
+    h.put("/d/f", "x").await;
+    let d = h.ino("/d").await;
+    h.ino("/d/f").await;
+    let before = h.counts();
+    h.core.unlink(d, "f").await.unwrap();
+    let unlink = h.counts().since(&before);
+    assert_eq!(
+        (unlink.total(), unlink[RequestKind::Delete]),
+        (1, 1),
+        "the delete only"
+    );
+    let before = h.counts();
+    h.core.lookup(ROOT_INO, "d").await.unwrap();
+    let lookup = h.counts().since(&before);
+    assert_eq!(
+        (lookup.total(), lookup[RequestKind::Stat]),
+        (1, 1),
+        "one stat"
+    );
+    let before = h.counts();
+    h.core.lookup(ROOT_INO, "d").await.unwrap();
+    assert_eq!(h.counts().since(&before).total(), 0, "a local folder now");
+}
+
+#[tokio::test]
+async fn an_emptied_folder_keeps_its_parent_non_empty_and_moves_with_it() {
+    let h = Harness::new().await;
+    h.put("/a/b/f", "x").await;
+    let b = h.ino("/a/b").await;
+    h.ino("/a/b/f").await;
+    h.core.unlink(b, "f").await.unwrap();
+    assert_eq!(h.core.rmdir(ROOT_INO, "a").await, Err(Errno::ENOTEMPTY));
+    h.core
+        .rename(ROOT_INO, "a", ROOT_INO, "z", false)
+        .await
+        .unwrap();
+    assert_eq!(h.names_at("/z").await, [".", "..", "b"]);
+    assert_eq!(h.ino("/z/b").await, b);
+    assert!(is_missing(h.core.lookup(ROOT_INO, "a").await.unwrap()));
+}

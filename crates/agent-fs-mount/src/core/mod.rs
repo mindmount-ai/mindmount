@@ -314,7 +314,16 @@ impl MountCore {
 
     /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
     /// An answer older than this mount's own change of the path is asked for again once.
+    /// A folder the server has needs no keeping (`keep_emptied_folder`): server truth wins.
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
+        let meta = self.fetch_record(path).await?;
+        if meta.is_some() {
+            self.inner.inodes.lock().unwrap().take_emptied(path);
+        }
+        Ok(meta)
+    }
+
+    async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
         if let Some(meta) = self.inner.meta.lock().unwrap().fresh(path).cloned() {
             return Ok(Some(meta));
         }
@@ -362,6 +371,20 @@ impl MountCore {
         };
         let size = self.size_override(ino).unwrap_or(0);
         Some(self.entry(self.local_attr(ino, kind, size)))
+    }
+
+    /// Spec "Folders": a folder the server no longer has, emptied by this mount's own unlink
+    /// or rename, is kept as a local folder (as `mkdir` makes one) instead of vanishing.
+    /// `None` for any other path.
+    pub(crate) fn keep_emptied_folder(&self, path: &FsPath) -> Option<Entry> {
+        let ino = {
+            let mut inodes = self.inner.inodes.lock().unwrap();
+            if !inodes.take_emptied(path) {
+                return None;
+            }
+            inodes.add_local(path, Kind::Dir, Origin::LocalFolder)
+        };
+        Some(self.entry(self.local_attr(ino, Kind::Dir, 0)))
     }
 
     /// The size of a file this mount is writing, read without waiting for an upload or load

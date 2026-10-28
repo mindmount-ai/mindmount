@@ -91,14 +91,20 @@ impl MountCore {
                 self.attr_of(path, meta);
                 None
             }
-            OwnChange::Removed => self.inner.inodes.lock().unwrap().detach(path),
+            OwnChange::Removed => {
+                let mut inodes = self.inner.inodes.lock().unwrap();
+                inodes.note_emptied_above(path);
+                inodes.detach(path)
+            }
             OwnChange::Moved { to } => {
                 let mut inodes = self.inner.inodes.lock().unwrap();
+                inodes.note_emptied_above(path);
                 // The server now has `to`, so a folder made by `mkdir` above it exists there
                 // too and must be listed from the server (else the moved entry is hidden).
                 inodes.mark_on_server(to);
                 inodes.rename(path, to)
             }
+            // Nothing moved on the server, so no server folder lost an entry.
             OwnChange::MovedLocalFolder { to } => {
                 self.inner.inodes.lock().unwrap().rename(path, to)
             }

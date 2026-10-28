@@ -27,8 +27,11 @@ impl MountCore {
         if let Some(entry) = self.local_entry(&path) {
             return Ok(Lookup::Found(entry));
         }
-        match self.fetch_meta(&path).await? {
-            Some(meta) => Ok(Lookup::Found(self.entry(self.attr_of(&path, &meta)))),
+        if let Some(meta) = self.fetch_meta(&path).await? {
+            return Ok(Lookup::Found(self.entry(self.attr_of(&path, &meta))));
+        }
+        match self.keep_emptied_folder(&path) {
+            Some(entry) => Ok(Lookup::Found(entry)),
             None => Ok(Lookup::NotFound {
                 cache_for: self.inner.config.negative_ttl,
             }),
@@ -52,8 +55,11 @@ impl MountCore {
         if let Some(entry) = self.local_entry(&path) {
             return Ok(self.entry(self.own_attr(ino, entry.attr)?));
         }
-        let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
-        Ok(self.entry(self.own_attr(ino, self.attr_of(&path, &meta))?))
+        let attr = match self.fetch_meta(&path).await? {
+            Some(meta) => self.attr_of(&path, &meta),
+            None => self.keep_emptied_folder(&path).ok_or(Errno::ENOENT)?.attr,
+        };
+        Ok(self.entry(self.own_attr(ino, attr)?))
     }
 
     /// The root is always a folder, and the kernel refreshes its attributes on every path

@@ -33,6 +33,9 @@ pub struct InodeTable {
     by_ino: HashMap<Ino, Inode>,
     by_path: HashMap<FsPath, Ino>,
     local: BTreeSet<FsPath>,
+    /// Server folders this mount's own unlink or rename may have emptied (spec "Folders"):
+    /// one the server no longer has is kept as a local folder instead of vanishing.
+    emptied_by_this_mount: BTreeSet<FsPath>,
     next: Ino,
 }
 
@@ -42,6 +45,7 @@ impl InodeTable {
             by_ino: HashMap::new(),
             by_path: HashMap::new(),
             local: BTreeSet::new(),
+            emptied_by_this_mount: BTreeSet::new(),
             next: FIRST_DYNAMIC_INO,
         };
         table.by_path.insert(root.clone(), ROOT_INO);
@@ -110,6 +114,7 @@ impl InodeTable {
     /// The path now exists on the server, and so do its local ancestor folders (implicitly).
     pub fn mark_on_server(&mut self, path: &FsPath) {
         for candidate in path.ancestors_and_self() {
+            self.emptied_by_this_mount.remove(&candidate);
             if self.local.remove(&candidate)
                 && let Some(ino) = self.by_path.get(&candidate)
                 && let Some(inode) = self.by_ino.get_mut(ino)
@@ -117,6 +122,37 @@ impl InodeTable {
                 inode.origin = Origin::Server;
             }
         }
+    }
+
+    /// This mount removed `path` from the server (or moved it away): every folder above it,
+    /// up to the mount root, may have lost its last entry.
+    pub fn note_emptied_above(&mut self, path: &FsPath) {
+        let root = &self.by_ino[&ROOT_INO].path;
+        let folders: Vec<FsPath> = path
+            .ancestors()
+            .into_iter()
+            .filter(|folder| folder != root && folder.is_same_or_descendant_of(root))
+            .collect();
+        self.emptied_by_this_mount.extend(folders);
+    }
+
+    #[cfg(test)]
+    fn is_noted_emptied(&self, folder: &FsPath) -> bool {
+        self.emptied_by_this_mount.contains(folder)
+    }
+
+    /// Drops the note on `folder`; returns whether there was one.
+    pub fn take_emptied(&mut self, folder: &FsPath) -> bool {
+        self.emptied_by_this_mount.remove(folder)
+    }
+
+    /// Folders noted as emptied that lie directly inside `parent`.
+    pub fn emptied_children(&self, parent: &FsPath) -> Vec<FsPath> {
+        self.emptied_by_this_mount
+            .iter()
+            .filter(|path| path.parent().as_ref() == Some(parent))
+            .cloned()
+            .collect()
     }
 
     /// Local entries (empty folders, pending creates) directly inside `parent`.
@@ -128,9 +164,11 @@ impl InodeTable {
             .collect()
     }
 
+    /// Local entries, or folders this mount emptied (which it keeps), below `folder`.
     pub fn has_local_descendants(&self, folder: &FsPath) -> bool {
         self.local
             .iter()
+            .chain(&self.emptied_by_this_mount)
             .any(|path| path != folder && path.is_same_or_descendant_of(folder))
     }
 
@@ -142,6 +180,7 @@ impl InodeTable {
             return None;
         }
         let replaced = self.detach_replaced(to, from);
+        self.move_emptied_notes(from, to);
         let moved: Vec<(FsPath, Ino)> = self
             .by_path
             .iter()
@@ -160,6 +199,23 @@ impl InodeTable {
             }
         }
         replaced
+    }
+
+    /// Notes at or below `to` named folders that were just replaced, and `from` itself just
+    /// moved, so it exists; those below `from` now lie below `to`.
+    fn move_emptied_notes(&mut self, from: &FsPath, to: &FsPath) {
+        self.emptied_by_this_mount
+            .retain(|folder| folder != from && !folder.is_same_or_descendant_of(to));
+        let moved: Vec<FsPath> = self
+            .emptied_by_this_mount
+            .iter()
+            .filter(|folder| folder.is_same_or_descendant_of(from))
+            .cloned()
+            .collect();
+        for folder in moved {
+            self.emptied_by_this_mount.remove(&folder);
+            self.emptied_by_this_mount.insert(folder.rebase(from, to));
+        }
     }
 
     /// Detaches `target` and every path below it, except `moving` and what lies below it.
@@ -199,6 +255,7 @@ impl InodeTable {
             self.by_ino.remove(&ino);
         }
         self.local.remove(path);
+        self.emptied_by_this_mount.remove(path);
     }
 }
 
@@ -256,6 +313,63 @@ mod tests {
         assert_eq!(table.find(&p("/d")), Some(dir));
         assert_eq!(table.find(&p("/d/x")), Some(child));
         assert!(!table.get(dir).unwrap().orphaned);
+    }
+
+    #[test]
+    fn notes_cover_every_folder_above_a_removed_path_except_the_root() {
+        let mut table = InodeTable::new(p("/mnt"));
+        table.note_emptied_above(&p("/mnt/a/b/f"));
+        assert!(table.is_noted_emptied(&p("/mnt/a")));
+        assert!(table.is_noted_emptied(&p("/mnt/a/b")));
+        assert!(!table.is_noted_emptied(&p("/mnt")));
+        assert!(!table.is_noted_emptied(&p("/")));
+        assert!(!table.is_noted_emptied(&p("/mnt/a/b/f")));
+        assert_eq!(table.emptied_children(&p("/mnt/a")), vec![p("/mnt/a/b")]);
+    }
+
+    #[test]
+    fn a_file_landing_inside_clears_the_notes_above_it() {
+        let mut table = InodeTable::new(FsPath::root());
+        table.note_emptied_above(&p("/a/b/f"));
+        table.note_emptied_above(&p("/c/f"));
+        table.mark_on_server(&p("/a/b/g"));
+        assert!(!table.is_noted_emptied(&p("/a")));
+        assert!(!table.is_noted_emptied(&p("/a/b")));
+        assert!(table.is_noted_emptied(&p("/c")));
+    }
+
+    #[test]
+    fn a_folder_rename_moves_the_notes_below_it_and_drops_the_replaced_ones() {
+        let mut table = InodeTable::new(FsPath::root());
+        table.ino_for(&p("/d"), Kind::Dir);
+        table.note_emptied_above(&p("/d/x/f"));
+        table.note_emptied_above(&p("/e/y/f"));
+        table.rename(&p("/d"), &p("/e"));
+        assert!(table.is_noted_emptied(&p("/e/x")));
+        assert!(!table.is_noted_emptied(&p("/e")));
+        assert!(!table.is_noted_emptied(&p("/d")));
+        assert!(!table.is_noted_emptied(&p("/d/x")));
+        assert!(!table.is_noted_emptied(&p("/e/y")));
+    }
+
+    #[test]
+    fn removing_a_local_folder_forgets_its_note() {
+        let mut table = InodeTable::new(FsPath::root());
+        table.note_emptied_above(&p("/a/f"));
+        table.add_local(&p("/a"), Kind::Dir, Origin::LocalFolder);
+        table.remove_local(&p("/a"));
+        assert!(!table.is_noted_emptied(&p("/a")));
+    }
+
+    #[test]
+    fn a_folder_with_an_emptied_folder_below_it_is_not_empty() {
+        let mut table = InodeTable::new(FsPath::root());
+        table.note_emptied_above(&p("/a/b/f"));
+        assert!(table.has_local_descendants(&p("/a")));
+        assert!(!table.has_local_descendants(&p("/a/b")));
+        assert!(table.take_emptied(&p("/a/b")));
+        assert!(!table.take_emptied(&p("/a/b")));
+        assert!(!table.has_local_descendants(&p("/a")));
     }
 
     #[test]
