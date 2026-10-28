@@ -412,6 +412,8 @@ spec:
 - An empty folder this mount keeps or made with `mkdir` shows only this mount's entries
   until a listing of its parent shows another client wrote inside it; from then on it
   is listed from the server.
+- Right after `ftruncate`, `stat` can still show the attributes from before it; the new
+  times show once the 1 s attribute cache expires.
 
 ## Mount benchmark
 

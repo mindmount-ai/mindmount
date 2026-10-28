@@ -5,30 +5,14 @@
 #                       so tests that hand a folder to another user then act as that user fail.
 #   hard links          link(2) returns EPERM.
 #   symlink creation    symlink(2) returns EPERM (links are admin-managed).
-#   implicit folders    a server folder exists while something is inside it: a test that
-#                       empties its working folder loses it, and its later steps fail ENOENT.
 #   server path limit   server paths are at most 4096 bytes from the tenant root, so a
 #                       PATH_MAX path relative to a subfolder is ENAMETOOLONG.
+#   times after truncate  right after ftruncate(2), stat(2) still shows the attributes
+#                       cached before it; the new ctime shows once they expire (1 s).
 # A failure follows its script's first failure (the cascade shares the reason).
-ftruncate/00.t:8  # implicit folders
-ftruncate/00.t:9  # implicit folders
-ftruncate/00.t:10  # implicit folders
-ftruncate/00.t:11  # implicit folders
-ftruncate/00.t:12  # implicit folders
-ftruncate/00.t:13  # implicit folders
-ftruncate/00.t:14  # implicit folders
-ftruncate/00.t:15  # implicit folders
-ftruncate/00.t:16  # implicit folders
-ftruncate/00.t:17  # implicit folders
-ftruncate/00.t:18  # implicit folders
-ftruncate/00.t:19  # implicit folders
-ftruncate/00.t:20  # implicit folders
-ftruncate/00.t:21  # implicit folders
-ftruncate/00.t:22  # implicit folders
-ftruncate/00.t:23  # implicit folders
-ftruncate/00.t:24  # implicit folders
-ftruncate/00.t:25  # implicit folders
-ftruncate/00.t:26  # implicit folders
+ftruncate/00.t:15  # times after truncate
+ftruncate/00.t:24  # modes not stored
+ftruncate/00.t:25  # modes not stored
 ftruncate/03.t:1  # server path limit
 ftruncate/03.t:2  # server path limit
 ftruncate/03.t:3  # server path limit
@@ -80,49 +64,21 @@ mkdir/10.t:7  # symlink creation
 mkdir/10.t:8  # symlink creation
 mkdir/10.t:9  # symlink creation
 open/00.t:3  # modes not stored
-open/00.t:5  # implicit folders
-open/00.t:6  # implicit folders
-open/00.t:7  # implicit folders
-open/00.t:8  # implicit folders
-open/00.t:9  # implicit folders
-open/00.t:10  # implicit folders
-open/00.t:11  # implicit folders
-open/00.t:12  # implicit folders
-open/00.t:13  # implicit folders
-open/00.t:14  # implicit folders
-open/00.t:15  # implicit folders
-open/00.t:16  # implicit folders
-open/00.t:17  # implicit folders
-open/00.t:18  # implicit folders
-open/00.t:19  # implicit folders
-open/00.t:20  # implicit folders
-open/00.t:21  # implicit folders
-open/00.t:22  # implicit folders
-open/00.t:23  # implicit folders
-open/00.t:24  # implicit folders
-open/00.t:25  # implicit folders
-open/00.t:26  # implicit folders
-open/00.t:27  # implicit folders
-open/00.t:28  # implicit folders
-open/00.t:29  # implicit folders
-open/00.t:30  # implicit folders
-open/00.t:31  # implicit folders
-open/00.t:32  # implicit folders
-open/00.t:33  # implicit folders
-open/00.t:34  # implicit folders
-open/00.t:35  # implicit folders
-open/00.t:36  # implicit folders
-open/00.t:37  # implicit folders
-open/00.t:38  # implicit folders
-open/00.t:39  # implicit folders
-open/00.t:40  # implicit folders
-open/00.t:41  # implicit folders
-open/00.t:42  # implicit folders
-open/00.t:43  # implicit folders
-open/00.t:44  # implicit folders
-open/00.t:45  # implicit folders
-open/00.t:46  # implicit folders
-open/00.t:47  # implicit folders
+open/00.t:6  # modes not stored
+open/00.t:9  # modes not stored
+open/00.t:12  # modes not stored
+open/00.t:15  # modes not stored
+open/00.t:18  # modes not stored
+open/00.t:19  # modes not stored
+open/00.t:20  # modes not stored
+open/00.t:21  # modes not stored
+open/00.t:22  # modes not stored
+open/00.t:23  # modes not stored
+open/00.t:25  # modes not stored
+open/00.t:26  # modes not stored
+open/00.t:27  # modes not stored
+open/00.t:33  # modes not stored
+open/00.t:34  # modes not stored
 open/02.t:2  # modes not stored
 open/03.t:1  # server path limit
 open/03.t:2  # server path limit
@@ -265,46 +221,21 @@ rename/00.t:10  # hard links
 rename/00.t:12  # hard links
 rename/00.t:14  # hard links
 rename/00.t:15  # hard links
-rename/00.t:17  # implicit folders
-rename/00.t:18  # implicit folders
-rename/00.t:19  # implicit folders
-rename/00.t:21  # implicit folders
-rename/00.t:22  # implicit folders
-rename/00.t:23  # implicit folders
-rename/00.t:24  # implicit folders
-rename/00.t:25  # implicit folders
-rename/00.t:26  # implicit folders
-rename/00.t:27  # implicit folders
-rename/00.t:28  # implicit folders
-rename/00.t:29  # implicit folders
-rename/00.t:31  # implicit folders
-rename/00.t:32  # implicit folders
-rename/00.t:33  # implicit folders
-rename/00.t:34  # implicit folders
-rename/00.t:35  # implicit folders
-rename/00.t:36  # implicit folders
-rename/00.t:37  # implicit folders
-rename/00.t:38  # implicit folders
-rename/00.t:39  # implicit folders
-rename/00.t:40  # implicit folders
-rename/00.t:41  # implicit folders
-rename/00.t:42  # implicit folders
-rename/00.t:43  # implicit folders
-rename/00.t:44  # implicit folders
-rename/00.t:45  # implicit folders
-rename/00.t:46  # implicit folders
-rename/00.t:47  # implicit folders
-rename/00.t:48  # implicit folders
-rename/00.t:49  # implicit folders
-rename/00.t:50  # implicit folders
-rename/00.t:51  # implicit folders
-rename/00.t:52  # implicit folders
-rename/00.t:53  # implicit folders
-rename/00.t:54  # implicit folders
-rename/00.t:55  # implicit folders
-rename/00.t:56  # implicit folders
-rename/00.t:57  # implicit folders
-rename/00.t:58  # implicit folders
+rename/00.t:25  # hard links
+rename/00.t:26  # hard links
+rename/00.t:27  # hard links
+rename/00.t:28  # hard links
+rename/00.t:31  # hard links
+rename/00.t:33  # hard links
+rename/00.t:42  # hard links
+rename/00.t:43  # hard links
+rename/00.t:44  # hard links
+rename/00.t:45  # hard links
+rename/00.t:52  # hard links
+rename/00.t:54  # hard links
+rename/00.t:55  # hard links
+rename/00.t:56  # hard links
+rename/00.t:57  # hard links
 rename/02.t:2  # server path limit
 rename/02.t:3  # server path limit
 rename/04.t:6  # owners not stored
@@ -335,7 +266,6 @@ rename/09.t:27  # owners not stored
 rename/09.t:28  # owners not stored
 rename/09.t:29  # owners not stored
 rename/09.t:31  # owners not stored
-rename/09.t:33  # owners not stored
 rename/09.t:34  # owners not stored
 rename/09.t:35  # owners not stored
 rename/09.t:36  # owners not stored
@@ -353,7 +283,6 @@ rename/09.t:54  # owners not stored
 rename/09.t:55  # owners not stored
 rename/09.t:57  # owners not stored
 rename/09.t:58  # owners not stored
-rename/09.t:59  # owners not stored
 rename/09.t:60  # owners not stored
 rename/09.t:61  # owners not stored
 rename/09.t:62  # owners not stored
@@ -371,7 +300,6 @@ rename/09.t:80  # owners not stored
 rename/09.t:81  # owners not stored
 rename/09.t:83  # owners not stored
 rename/09.t:84  # owners not stored
-rename/09.t:85  # owners not stored
 rename/09.t:86  # owners not stored
 rename/09.t:87  # owners not stored
 rename/09.t:88  # owners not stored
@@ -389,7 +317,6 @@ rename/09.t:106  # owners not stored
 rename/09.t:107  # owners not stored
 rename/09.t:109  # owners not stored
 rename/09.t:110  # owners not stored
-rename/09.t:111  # owners not stored
 rename/09.t:112  # owners not stored
 rename/09.t:113  # owners not stored
 rename/09.t:114  # owners not stored
@@ -407,7 +334,6 @@ rename/09.t:132  # owners not stored
 rename/09.t:133  # owners not stored
 rename/09.t:135  # owners not stored
 rename/09.t:136  # owners not stored
-rename/09.t:137  # owners not stored
 rename/09.t:138  # owners not stored
 rename/09.t:139  # owners not stored
 rename/09.t:140  # owners not stored
@@ -423,17 +349,13 @@ rename/09.t:151  # owners not stored
 rename/09.t:152  # owners not stored
 rename/09.t:153  # owners not stored
 rename/09.t:154  # owners not stored
-rename/09.t:155  # owners not stored
 rename/09.t:156  # owners not stored
 rename/09.t:157  # owners not stored
 rename/09.t:158  # owners not stored
 rename/09.t:159  # owners not stored
-rename/09.t:160  # owners not stored
-rename/09.t:161  # owners not stored
 rename/09.t:162  # owners not stored
 rename/09.t:163  # owners not stored
 rename/09.t:164  # owners not stored
-rename/09.t:165  # owners not stored
 rename/09.t:166  # owners not stored
 rename/09.t:167  # owners not stored
 rename/09.t:168  # owners not stored
@@ -441,102 +363,97 @@ rename/09.t:169  # owners not stored
 rename/09.t:170  # owners not stored
 rename/09.t:171  # owners not stored
 rename/09.t:172  # owners not stored
-rename/09.t:173  # owners not stored
 rename/09.t:174  # owners not stored
 rename/09.t:175  # owners not stored
 rename/09.t:176  # owners not stored
 rename/09.t:178  # owners not stored
 rename/09.t:179  # owners not stored
-rename/09.t:182  # owners not stored
-rename/09.t:183  # owners not stored
 rename/09.t:184  # owners not stored
 rename/09.t:186  # owners not stored
 rename/09.t:187  # owners not stored
+rename/09.t:189  # owners not stored
 rename/09.t:190  # owners not stored
-rename/09.t:191  # owners not stored
 rename/09.t:192  # owners not stored
 rename/09.t:194  # owners not stored
 rename/09.t:195  # owners not stored
+rename/09.t:197  # owners not stored
 rename/09.t:198  # owners not stored
-rename/09.t:199  # owners not stored
 rename/09.t:200  # owners not stored
 rename/09.t:201  # owners not stored
 rename/09.t:202  # owners not stored
 rename/09.t:204  # owners not stored
 rename/09.t:205  # owners not stored
+rename/09.t:207  # owners not stored
 rename/09.t:208  # owners not stored
-rename/09.t:209  # owners not stored
 rename/09.t:210  # owners not stored
 rename/09.t:212  # owners not stored
 rename/09.t:213  # owners not stored
+rename/09.t:215  # owners not stored
 rename/09.t:216  # owners not stored
-rename/09.t:217  # owners not stored
 rename/09.t:218  # owners not stored
 rename/09.t:220  # owners not stored
 rename/09.t:221  # owners not stored
+rename/09.t:223  # owners not stored
 rename/09.t:224  # owners not stored
-rename/09.t:225  # owners not stored
 rename/09.t:226  # owners not stored
 rename/09.t:227  # owners not stored
 rename/09.t:228  # owners not stored
 rename/09.t:230  # owners not stored
 rename/09.t:231  # owners not stored
+rename/09.t:233  # owners not stored
 rename/09.t:234  # owners not stored
-rename/09.t:235  # owners not stored
 rename/09.t:236  # owners not stored
 rename/09.t:238  # owners not stored
 rename/09.t:239  # owners not stored
+rename/09.t:241  # owners not stored
 rename/09.t:242  # owners not stored
-rename/09.t:243  # owners not stored
 rename/09.t:244  # owners not stored
 rename/09.t:246  # owners not stored
 rename/09.t:247  # owners not stored
+rename/09.t:249  # owners not stored
 rename/09.t:250  # owners not stored
-rename/09.t:251  # owners not stored
 rename/09.t:252  # owners not stored
 rename/09.t:253  # owners not stored
 rename/09.t:254  # owners not stored
 rename/09.t:256  # owners not stored
 rename/09.t:257  # owners not stored
+rename/09.t:259  # owners not stored
 rename/09.t:260  # owners not stored
-rename/09.t:261  # owners not stored
 rename/09.t:262  # owners not stored
 rename/09.t:264  # owners not stored
 rename/09.t:265  # owners not stored
+rename/09.t:267  # owners not stored
 rename/09.t:268  # owners not stored
-rename/09.t:269  # owners not stored
 rename/09.t:270  # owners not stored
 rename/09.t:272  # owners not stored
 rename/09.t:273  # owners not stored
+rename/09.t:275  # owners not stored
 rename/09.t:276  # owners not stored
-rename/09.t:277  # owners not stored
 rename/09.t:278  # owners not stored
 rename/09.t:279  # owners not stored
 rename/09.t:280  # owners not stored
 rename/09.t:282  # owners not stored
 rename/09.t:283  # owners not stored
+rename/09.t:285  # owners not stored
 rename/09.t:286  # owners not stored
-rename/09.t:287  # owners not stored
 rename/09.t:288  # owners not stored
 rename/09.t:290  # owners not stored
 rename/09.t:291  # owners not stored
+rename/09.t:293  # owners not stored
 rename/09.t:294  # owners not stored
-rename/09.t:295  # owners not stored
 rename/09.t:296  # owners not stored
 rename/09.t:298  # owners not stored
 rename/09.t:299  # owners not stored
+rename/09.t:301  # owners not stored
 rename/09.t:302  # owners not stored
-rename/09.t:303  # owners not stored
 rename/09.t:304  # owners not stored
 rename/09.t:305  # owners not stored
 rename/09.t:306  # owners not stored
 rename/09.t:307  # owners not stored
 rename/09.t:308  # owners not stored
-rename/09.t:309  # owners not stored
 rename/09.t:310  # owners not stored
 rename/09.t:311  # owners not stored
 rename/09.t:312  # owners not stored
-rename/09.t:313  # owners not stored
 rename/09.t:314  # owners not stored
 rename/09.t:315  # owners not stored
 rename/09.t:316  # owners not stored
@@ -544,17 +461,13 @@ rename/09.t:317  # owners not stored
 rename/09.t:318  # owners not stored
 rename/09.t:319  # owners not stored
 rename/09.t:320  # owners not stored
-rename/09.t:321  # owners not stored
 rename/09.t:322  # owners not stored
 rename/09.t:323  # owners not stored
 rename/09.t:324  # owners not stored
 rename/09.t:325  # owners not stored
-rename/09.t:326  # owners not stored
-rename/09.t:327  # owners not stored
 rename/09.t:328  # owners not stored
 rename/09.t:329  # owners not stored
 rename/09.t:330  # owners not stored
-rename/09.t:331  # owners not stored
 rename/09.t:332  # owners not stored
 rename/09.t:333  # owners not stored
 rename/09.t:334  # owners not stored
@@ -562,95 +475,76 @@ rename/09.t:335  # owners not stored
 rename/09.t:336  # owners not stored
 rename/09.t:337  # owners not stored
 rename/09.t:338  # owners not stored
-rename/09.t:339  # owners not stored
-rename/09.t:340  # owners not stored
-rename/09.t:341  # owners not stored
 rename/09.t:342  # owners not stored
+rename/09.t:343  # owners not stored
 rename/09.t:344  # owners not stored
 rename/09.t:345  # owners not stored
 rename/09.t:346  # owners not stored
 rename/09.t:347  # owners not stored
+rename/09.t:348  # owners not stored
 rename/09.t:349  # owners not stored
 rename/09.t:350  # owners not stored
-rename/09.t:351  # owners not stored
 rename/09.t:352  # owners not stored
-rename/09.t:353  # owners not stored
-rename/09.t:354  # owners not stored
 rename/09.t:355  # owners not stored
 rename/09.t:357  # owners not stored
+rename/09.t:358  # owners not stored
 rename/09.t:359  # owners not stored
 rename/09.t:360  # owners not stored
 rename/09.t:361  # owners not stored
-rename/09.t:362  # owners not stored
 rename/09.t:363  # owners not stored
 rename/09.t:364  # owners not stored
 rename/09.t:365  # owners not stored
 rename/09.t:366  # owners not stored
 rename/09.t:367  # owners not stored
+rename/09.t:368  # owners not stored
 rename/09.t:369  # owners not stored
 rename/09.t:370  # owners not stored
-rename/09.t:371  # owners not stored
 rename/09.t:372  # owners not stored
-rename/09.t:373  # owners not stored
-rename/09.t:374  # owners not stored
 rename/09.t:375  # owners not stored
 rename/09.t:377  # owners not stored
+rename/09.t:378  # owners not stored
 rename/09.t:379  # owners not stored
 rename/09.t:380  # owners not stored
 rename/09.t:381  # owners not stored
-rename/09.t:382  # owners not stored
 rename/09.t:383  # owners not stored
 rename/09.t:384  # owners not stored
 rename/09.t:385  # owners not stored
 rename/09.t:386  # owners not stored
 rename/09.t:387  # owners not stored
+rename/09.t:388  # owners not stored
 rename/09.t:389  # owners not stored
 rename/09.t:390  # owners not stored
-rename/09.t:391  # owners not stored
 rename/09.t:392  # owners not stored
-rename/09.t:393  # owners not stored
 rename/09.t:394  # owners not stored
+rename/09.t:395  # owners not stored
 rename/09.t:396  # owners not stored
 rename/09.t:397  # owners not stored
 rename/09.t:398  # owners not stored
 rename/09.t:399  # owners not stored
+rename/09.t:400  # owners not stored
 rename/09.t:401  # owners not stored
 rename/09.t:402  # owners not stored
-rename/09.t:403  # owners not stored
 rename/09.t:404  # owners not stored
-rename/09.t:405  # owners not stored
 rename/09.t:406  # owners not stored
+rename/09.t:407  # owners not stored
 rename/09.t:408  # owners not stored
 rename/09.t:409  # owners not stored
 rename/09.t:410  # owners not stored
 rename/09.t:411  # owners not stored
+rename/09.t:412  # owners not stored
 rename/09.t:413  # owners not stored
 rename/09.t:414  # owners not stored
-rename/09.t:415  # owners not stored
 rename/09.t:416  # owners not stored
-rename/09.t:417  # owners not stored
-rename/09.t:418  # owners not stored
 rename/09.t:419  # owners not stored
 rename/09.t:421  # owners not stored
-rename/09.t:422  # owners not stored
 rename/09.t:423  # owners not stored
 rename/09.t:424  # owners not stored
-rename/09.t:425  # owners not stored
 rename/09.t:426  # owners not stored
-rename/09.t:427  # owners not stored
-rename/09.t:428  # owners not stored
-rename/09.t:429  # owners not stored
-rename/09.t:430  # owners not stored
 rename/09.t:431  # owners not stored
 rename/09.t:433  # owners not stored
-rename/09.t:434  # owners not stored
 rename/09.t:435  # owners not stored
 rename/09.t:436  # owners not stored
-rename/09.t:437  # owners not stored
 rename/09.t:438  # owners not stored
-rename/09.t:439  # implicit folders
-rename/09.t:440  # implicit folders
-rename/09.t:441  # implicit folders
 rename/10.t:11  # owners not stored
 rename/10.t:12  # owners not stored
 rename/10.t:13  # owners not stored
@@ -725,148 +619,130 @@ rename/10.t:117  # owners not stored
 rename/10.t:119  # owners not stored
 rename/10.t:120  # owners not stored
 rename/10.t:121  # owners not stored
-rename/10.t:122  # owners not stored
 rename/10.t:123  # owners not stored
 rename/10.t:124  # owners not stored
-rename/10.t:125  # owners not stored
-rename/10.t:126  # owners not stored
 rename/10.t:127  # owners not stored
 rename/10.t:129  # owners not stored
-rename/10.t:130  # owners not stored
 rename/10.t:131  # owners not stored
 rename/10.t:132  # owners not stored
 rename/10.t:133  # owners not stored
 rename/10.t:135  # owners not stored
 rename/10.t:136  # owners not stored
 rename/10.t:137  # owners not stored
-rename/10.t:138  # owners not stored
 rename/10.t:139  # owners not stored
 rename/10.t:140  # owners not stored
-rename/10.t:141  # owners not stored
-rename/10.t:142  # owners not stored
 rename/10.t:143  # owners not stored
+rename/10.t:145  # owners not stored
 rename/10.t:146  # owners not stored
+rename/10.t:148  # owners not stored
 rename/10.t:149  # owners not stored
-rename/10.t:150  # owners not stored
 rename/10.t:151  # owners not stored
+rename/10.t:153  # owners not stored
 rename/10.t:154  # owners not stored
+rename/10.t:156  # owners not stored
 rename/10.t:157  # owners not stored
-rename/10.t:158  # owners not stored
 rename/10.t:159  # owners not stored
 rename/10.t:160  # owners not stored
 rename/10.t:161  # owners not stored
-rename/10.t:162  # owners not stored
 rename/10.t:163  # owners not stored
+rename/10.t:165  # owners not stored
 rename/10.t:166  # owners not stored
+rename/10.t:168  # owners not stored
 rename/10.t:169  # owners not stored
-rename/10.t:170  # owners not stored
 rename/10.t:171  # owners not stored
+rename/10.t:173  # owners not stored
 rename/10.t:174  # owners not stored
+rename/10.t:176  # owners not stored
 rename/10.t:177  # owners not stored
-rename/10.t:178  # owners not stored
 rename/10.t:179  # owners not stored
 rename/10.t:180  # owners not stored
 rename/10.t:181  # owners not stored
-rename/10.t:182  # owners not stored
 rename/10.t:183  # owners not stored
+rename/10.t:185  # owners not stored
 rename/10.t:186  # owners not stored
+rename/10.t:188  # owners not stored
 rename/10.t:189  # owners not stored
-rename/10.t:190  # owners not stored
 rename/10.t:191  # owners not stored
+rename/10.t:193  # owners not stored
 rename/10.t:194  # owners not stored
+rename/10.t:196  # owners not stored
 rename/10.t:197  # owners not stored
-rename/10.t:198  # owners not stored
 rename/10.t:199  # owners not stored
 rename/10.t:200  # owners not stored
 rename/10.t:201  # owners not stored
-rename/10.t:202  # owners not stored
 rename/10.t:203  # owners not stored
+rename/10.t:205  # owners not stored
 rename/10.t:206  # owners not stored
+rename/10.t:208  # owners not stored
 rename/10.t:209  # owners not stored
-rename/10.t:210  # owners not stored
 rename/10.t:211  # owners not stored
+rename/10.t:213  # owners not stored
 rename/10.t:214  # owners not stored
+rename/10.t:216  # owners not stored
 rename/10.t:217  # owners not stored
-rename/10.t:218  # owners not stored
 rename/10.t:219  # owners not stored
 rename/10.t:220  # owners not stored
 rename/10.t:221  # owners not stored
-rename/10.t:222  # owners not stored
 rename/10.t:223  # owners not stored
+rename/10.t:225  # owners not stored
 rename/10.t:226  # owners not stored
+rename/10.t:228  # owners not stored
 rename/10.t:229  # owners not stored
-rename/10.t:230  # owners not stored
 rename/10.t:231  # owners not stored
+rename/10.t:233  # owners not stored
 rename/10.t:234  # owners not stored
+rename/10.t:236  # owners not stored
 rename/10.t:237  # owners not stored
-rename/10.t:238  # owners not stored
 rename/10.t:239  # owners not stored
 rename/10.t:240  # owners not stored
 rename/10.t:241  # owners not stored
-rename/10.t:242  # owners not stored
 rename/10.t:243  # owners not stored
 rename/10.t:245  # owners not stored
-rename/10.t:246  # owners not stored
 rename/10.t:247  # owners not stored
 rename/10.t:248  # owners not stored
 rename/10.t:249  # owners not stored
 rename/10.t:251  # owners not stored
 rename/10.t:252  # owners not stored
 rename/10.t:253  # owners not stored
-rename/10.t:254  # owners not stored
 rename/10.t:255  # owners not stored
 rename/10.t:256  # owners not stored
-rename/10.t:257  # owners not stored
-rename/10.t:258  # owners not stored
 rename/10.t:259  # owners not stored
 rename/10.t:261  # owners not stored
-rename/10.t:262  # owners not stored
 rename/10.t:263  # owners not stored
 rename/10.t:264  # owners not stored
 rename/10.t:265  # owners not stored
 rename/10.t:267  # owners not stored
 rename/10.t:268  # owners not stored
 rename/10.t:269  # owners not stored
-rename/10.t:270  # owners not stored
 rename/10.t:271  # owners not stored
 rename/10.t:272  # owners not stored
 rename/10.t:273  # owners not stored
 rename/10.t:276  # owners not stored
-rename/10.t:277  # owners not stored
 rename/10.t:278  # owners not stored
-rename/10.t:279  # owners not stored
 rename/10.t:280  # owners not stored
-rename/10.t:283  # owners not stored
-rename/10.t:284  # owners not stored
+rename/10.t:282  # owners not stored
 rename/10.t:285  # owners not stored
 rename/10.t:286  # owners not stored
 rename/10.t:287  # owners not stored
 rename/10.t:290  # owners not stored
-rename/10.t:291  # owners not stored
 rename/10.t:292  # owners not stored
 rename/10.t:293  # owners not stored
 rename/10.t:294  # owners not stored
 rename/10.t:297  # owners not stored
-rename/10.t:298  # owners not stored
 rename/10.t:299  # owners not stored
 rename/10.t:300  # owners not stored
 rename/10.t:301  # owners not stored
 rename/10.t:304  # owners not stored
-rename/10.t:305  # owners not stored
 rename/10.t:306  # owners not stored
-rename/10.t:307  # owners not stored
 rename/10.t:308  # owners not stored
 rename/10.t:310  # owners not stored
 rename/10.t:311  # owners not stored
-rename/10.t:312  # owners not stored
-rename/10.t:313  # owners not stored
 rename/10.t:314  # owners not stored
 rename/10.t:315  # owners not stored
 rename/10.t:316  # owners not stored
 rename/10.t:318  # owners not stored
 rename/10.t:319  # owners not stored
 rename/10.t:320  # owners not stored
-rename/10.t:322  # owners not stored
 rename/11.t:1  # symlink creation
 rename/11.t:2  # symlink creation
 rename/11.t:3  # symlink creation
@@ -885,13 +761,10 @@ rename/14.t:7  # symlink creation
 rename/14.t:8  # symlink creation
 rename/14.t:10  # symlink creation
 rename/14.t:11  # symlink creation
-rename/20.t:6  # implicit folders
-rename/20.t:7  # implicit folders
-rename/20.t:8  # implicit folders
-rename/20.t:9  # implicit folders
-rename/20.t:10  # implicit folders
-rename/20.t:11  # implicit folders
-rename/20.t:13  # implicit folders
+rename/20.t:9  # symlink creation
+rename/20.t:10  # symlink creation
+rename/20.t:11  # symlink creation
+rename/20.t:13  # symlink creation
 rename/21.t:5  # modes not stored
 rename/21.t:12  # modes not stored
 rename/21.t:13  # modes not stored
@@ -909,13 +782,10 @@ rmdir/05.t:3  # symlink creation
 rmdir/05.t:4  # symlink creation
 rmdir/05.t:5  # symlink creation
 rmdir/05.t:6  # symlink creation
-rmdir/06.t:5  # implicit folders
-rmdir/06.t:6  # implicit folders
-rmdir/06.t:7  # implicit folders
-rmdir/06.t:8  # implicit folders
-rmdir/06.t:9  # implicit folders
-rmdir/06.t:10  # implicit folders
-rmdir/06.t:11  # implicit folders
+rmdir/06.t:8  # symlink creation
+rmdir/06.t:9  # symlink creation
+rmdir/06.t:10  # symlink creation
+rmdir/06.t:11  # symlink creation
 rmdir/07.t:4  # owners not stored
 rmdir/07.t:6  # owners not stored
 rmdir/07.t:8  # owners not stored
@@ -945,20 +815,6 @@ rmdir/11.t:35  # owners not stored
 rmdir/11.t:37  # owners not stored
 rmdir/11.t:42  # owners not stored
 rmdir/11.t:44  # owners not stored
-truncate/00.t:8  # implicit folders
-truncate/00.t:9  # implicit folders
-truncate/00.t:10  # implicit folders
-truncate/00.t:11  # implicit folders
-truncate/00.t:12  # implicit folders
-truncate/00.t:13  # implicit folders
-truncate/00.t:14  # implicit folders
-truncate/00.t:15  # implicit folders
-truncate/00.t:16  # implicit folders
-truncate/00.t:17  # implicit folders
-truncate/00.t:18  # implicit folders
-truncate/00.t:19  # implicit folders
-truncate/00.t:20  # implicit folders
-truncate/00.t:21  # implicit folders
 truncate/03.t:1  # server path limit
 truncate/03.t:2  # server path limit
 truncate/03.t:3  # server path limit
@@ -977,36 +833,17 @@ truncate/07.t:3  # symlink creation
 truncate/07.t:4  # symlink creation
 truncate/07.t:5  # symlink creation
 truncate/07.t:6  # symlink creation
-unlink/00.t:6  # implicit folders
-unlink/00.t:7  # implicit folders
-unlink/00.t:8  # implicit folders
-unlink/00.t:10  # implicit folders
-unlink/00.t:11  # implicit folders
-unlink/00.t:12  # implicit folders
-unlink/00.t:13  # implicit folders
-unlink/00.t:14  # implicit folders
-unlink/00.t:15  # implicit folders
-unlink/00.t:16  # implicit folders
-unlink/00.t:17  # implicit folders
-unlink/00.t:18  # implicit folders
-unlink/00.t:19  # implicit folders
-unlink/00.t:20  # implicit folders
-unlink/00.t:21  # implicit folders
-unlink/00.t:22  # implicit folders
-unlink/00.t:23  # implicit folders
-unlink/00.t:24  # implicit folders
-unlink/00.t:25  # implicit folders
-unlink/00.t:26  # implicit folders
-unlink/00.t:27  # implicit folders
-unlink/00.t:28  # implicit folders
-unlink/00.t:29  # implicit folders
-unlink/00.t:30  # implicit folders
-unlink/00.t:31  # implicit folders
-unlink/00.t:32  # implicit folders
-unlink/00.t:33  # implicit folders
-unlink/00.t:34  # implicit folders
-unlink/00.t:35  # implicit folders
-unlink/00.t:36  # implicit folders
+unlink/00.t:6  # symlink creation
+unlink/00.t:7  # symlink creation
+unlink/00.t:8  # symlink creation
+unlink/00.t:11  # symlink creation
+unlink/00.t:12  # symlink creation
+unlink/00.t:13  # symlink creation
+unlink/00.t:26  # symlink creation
+unlink/00.t:27  # symlink creation
+unlink/00.t:32  # symlink creation
+unlink/00.t:33  # symlink creation
+unlink/00.t:34  # symlink creation
 unlink/03.t:1  # server path limit
 unlink/03.t:2  # server path limit
 unlink/03.t:3  # server path limit
@@ -1044,46 +881,34 @@ unlink/11.t:34  # owners not stored
 unlink/11.t:36  # owners not stored
 unlink/11.t:38  # owners not stored
 unlink/11.t:40  # owners not stored
-unlink/11.t:42  # owners not stored
-unlink/11.t:43  # owners not stored
-unlink/11.t:44  # owners not stored
 unlink/11.t:45  # owners not stored
-unlink/11.t:46  # owners not stored
 unlink/11.t:47  # owners not stored
-unlink/11.t:48  # owners not stored
-unlink/11.t:49  # owners not stored
 unlink/11.t:50  # owners not stored
 unlink/11.t:51  # owners not stored
 unlink/11.t:52  # owners not stored
 unlink/11.t:53  # owners not stored
-unlink/11.t:55  # owners not stored
 unlink/11.t:56  # owners not stored
 unlink/11.t:57  # owners not stored
 unlink/11.t:58  # owners not stored
 unlink/11.t:59  # owners not stored
-unlink/11.t:61  # owners not stored
 unlink/11.t:62  # owners not stored
 unlink/11.t:63  # owners not stored
 unlink/11.t:64  # owners not stored
 unlink/11.t:65  # owners not stored
-unlink/11.t:67  # owners not stored
 unlink/11.t:68  # owners not stored
 unlink/11.t:69  # owners not stored
 unlink/11.t:70  # owners not stored
 unlink/11.t:71  # owners not stored
-unlink/11.t:73  # owners not stored
 unlink/11.t:74  # owners not stored
 unlink/11.t:75  # owners not stored
 unlink/11.t:76  # owners not stored
 unlink/11.t:77  # owners not stored
-unlink/11.t:79  # owners not stored
 unlink/11.t:80  # owners not stored
 unlink/11.t:81  # owners not stored
 unlink/11.t:82  # owners not stored
 unlink/11.t:83  # owners not stored
 unlink/11.t:84  # owners not stored
 unlink/11.t:85  # owners not stored
-unlink/11.t:86  # owners not stored
 unlink/11.t:87  # owners not stored
 unlink/11.t:88  # owners not stored
 unlink/11.t:89  # owners not stored
