@@ -403,6 +403,10 @@ spec:
 - A mount does not tell its processes apart for conflicts: one mount, one actor.
 - A new file created inside a folder while that folder is being renamed can be saved under
   the old folder path (misplaced, not lost).
+- Server folders are implicit. A folder the mount empties itself (`rm`, `mv` of its last
+  entry) stays as an empty folder in that mount only, like one made by `mkdir`: other
+  mounts do not see it and a restart forgets it. A folder emptied by another client or
+  mount vanishes, so a process working inside it gets `ENOENT`.
 
 ## Mount benchmark
 
@@ -428,7 +432,7 @@ the cold read 0.75 s.
 
 | Operation | Spec target | Run 1 | Run 2 (time asserted) | Met |
 |---|---|---|---|---|
-| `ls -l`, 20,000 entries | ≤ 1 s, ≤ 25 requests | 0.85 s, 23 (list 20, stat 3) | 0.81 s, 23 | yes |
+| `ls -l`, 20,000 entries | ≤ 1 s, ≤ 20 list, ≤ 3 stat per started second | 0.85 s, 23 (list 20, stat 3) | 0.81 s, 23 | yes |
 | `find`, 5,120 files in 585 folders | ≤ 0.5 s | 0.56 s, 9 (read_batch 6, list 2, stat 1) | 0.53 s, 9 | requests yes, time no (0.57 s before the fixes) |
 | First `grep -r` | ≤ 2 s | 1.58 s, 22 (read_batch 12, list 3, stat 7) | 1.56 s, 26 | yes |
 | Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer | 1.16 s, 20 (read_batch 12, get 0) | 1.14 s, 26 | yes |
@@ -449,6 +453,9 @@ What the request counts rest on:
 - A `grep -r` that runs longer than the 1 s freshness window reads its subtree a second
   time (12 `read_batch` pages instead of 6) and re-stats the entries whose records
   expired; that is the walk's length, not a failed read.
+- `ls -l` on 20,000 entries is 20 `list` pages. Its `stat`s revalidate the path walk
+  (mount root, benchmark folder, listed folder) each time the 1 s TTL expires, so a slower
+  run sends more of them; the benchmark allows 3 per started second.
 
 The cold 50 MB read still misses its time target. Each change was measured on its own
 (cold read, seconds): before the fixes 0.75; reading only the requested bytes of a

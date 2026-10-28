@@ -372,8 +372,17 @@ uploads happen").
   mount sees it. When a file is created inside, the folder exists on the server and the
   local note is dropped. An empty folder is invisible to other mounts and gone after a
   restart.
+- A folder this mount empties itself (its own `unlink` or `rename` removes the last
+  entry below it) stays, as a local empty folder: the mount notes every folder above a
+  path it removes or moves away, and when the server then says such a folder is not
+  there (lookup, `getattr`, a listing of its parent), it becomes a local empty folder,
+  as `mkdir` makes one. No extra request is sent. The note is dropped when the server
+  reports the folder, a file lands inside it, or it is removed or replaced; a folder
+  rename carries the notes below it. A folder emptied by another client or mount still
+  vanishes, and a restart forgets the kept folders.
 - `rmdir`: a local empty folder is forgotten; a server folder with files returns
-  `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API).
+  `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API). A folder that holds
+  a kept empty folder is not empty.
 - `unlink` is a `DELETE` with `If-Match` of the base ETag.
 - `rm -r` works through `unlink` and `rmdir`.
 
@@ -598,7 +607,7 @@ database, never on a developer's machine.
 
    | Operation | Target |
    |---|---|
-   | `ls -l`, 20,000 entries | ≤ 1 s, ≤ 25 requests |
+   | `ls -l`, 20,000 entries | ≤ 1 s, ≤ 20 `list`, ≤ 3 `stat` per started second (path revalidation) |
    | `find`, 5,120 files in 585 folders | ≤ 0.5 s (estimate; 1.5 s without subtree reads) |
    | First `grep -r`, 5,120 files | ≤ 2 s |
    | Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer |
