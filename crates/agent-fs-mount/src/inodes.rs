@@ -148,6 +148,13 @@ impl InodeTable {
         self.emptied_by_this_mount.remove(folder)
     }
 
+    /// The server has `path`, so it has every folder above it too: none needs keeping.
+    pub fn forget_emptied_up_to(&mut self, path: &FsPath) {
+        for candidate in path.ancestors_and_self() {
+            self.emptied_by_this_mount.remove(&candidate);
+        }
+    }
+
     /// Folders noted as emptied that lie directly inside `parent`.
     pub fn emptied_children(&self, parent: &FsPath) -> Vec<FsPath> {
         self.emptied_by_this_mount
@@ -343,6 +350,16 @@ mod tests {
         assert!(!table.is_noted_emptied(&p("/")));
         assert!(!table.is_noted_emptied(&p("/mnt/a/b/f")));
         assert_eq!(table.emptied_children(&p("/mnt/a")), vec![p("/mnt/a/b")]);
+    }
+
+    #[test]
+    fn a_path_on_the_server_drops_the_notes_on_it_and_above_it() {
+        let mut table = InodeTable::new(FsPath::root());
+        table.note_emptied_above(&p("/a/b/c/f"), None);
+        table.forget_emptied_up_to(&p("/a/b"));
+        assert!(!table.is_noted_emptied(&p("/a")));
+        assert!(!table.is_noted_emptied(&p("/a/b")));
+        assert!(table.is_noted_emptied(&p("/a/b/c")));
     }
 
     #[test]

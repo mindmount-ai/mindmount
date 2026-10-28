@@ -96,9 +96,13 @@ impl MountCore {
             self.list_server_folder(&path).await?
         };
         if self.lists_anything_on_server(&path, &entries) {
-            // The folder holds something on the server now: should another client empty
-            // it later, it vanishes (spec "Folders").
-            self.inner.inodes.lock().unwrap().take_emptied(&path);
+            // The folder, and so every folder above it, holds something on the server now:
+            // should another client empty them later, they vanish (spec "Folders").
+            self.inner
+                .inodes
+                .lock()
+                .unwrap()
+                .forget_emptied_up_to(&path);
         }
         self.keep_emptied_children(&path, &entries);
         self.adopt_local_folders_on_server(&path, &entries);
@@ -176,7 +180,11 @@ impl MountCore {
                 continue;
             }
             if self.has_record(&child) {
-                self.inner.inodes.lock().unwrap().take_emptied(&child);
+                self.inner
+                    .inodes
+                    .lock()
+                    .unwrap()
+                    .forget_emptied_up_to(&child);
             }
         }
     }

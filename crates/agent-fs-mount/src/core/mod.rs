@@ -314,11 +314,12 @@ impl MountCore {
 
     /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
     /// An answer older than this mount's own change of the path is asked for again once.
-    /// A folder the server has needs no keeping (`keep_emptied_folder`): server truth wins.
+    /// A path the server has needs no keeping (`keep_emptied_folder`), nor do the folders
+    /// above it: server truth wins.
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
         let meta = self.fetch_record(path).await?;
         if meta.is_some() {
-            self.inner.inodes.lock().unwrap().take_emptied(path);
+            self.inner.inodes.lock().unwrap().forget_emptied_up_to(path);
         }
         Ok(meta)
     }

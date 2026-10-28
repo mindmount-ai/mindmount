@@ -257,3 +257,18 @@ async fn a_listing_answered_before_this_mount_emptied_the_folder_keeps_the_note(
     h.core.releasedir(listing.await.unwrap().unwrap());
     assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
 }
+
+#[tokio::test]
+async fn a_listing_that_shows_a_folder_on_the_server_drops_the_notes_above_it_too() {
+    let h = Harness::new().await;
+    h.put("/a/b/f", "x").await;
+    h.put("/a/b/g", "x").await;
+    let b = h.ino("/a/b").await;
+    h.ino("/a/b/f").await;
+    h.core.unlink(b, "f").await.unwrap();
+    assert_eq!(h.names_in(b).await, [".", "..", "g"]);
+    h.api().delete(&p("/a/b/g")).await.unwrap();
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert_eq!(h.names_in(ROOT_INO).await, [".", ".."]);
+    assert!(is_missing(h.core.lookup(ROOT_INO, "a").await.unwrap()));
+}
