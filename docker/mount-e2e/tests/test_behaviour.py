@@ -1,11 +1,13 @@
 import ctypes
 import errno
+import json
 import mmap
 import os
 import stat
 import subprocess
 import tempfile
 import time
+import urllib.error
 
 import pytest
 
@@ -17,6 +19,14 @@ MIB = 1024 * 1024
 
 def sh(command):
     return subprocess.run(["sh", "-c", command], check=True, capture_output=True, text=True).stdout
+
+
+def server_holds(path, content):
+    """Whether the server has the file with this content; a file not saved yet is not an error."""
+    try:
+        return get(path) == content
+    except urllib.error.HTTPError:
+        return False
 
 
 def test_statfs_reports_free_space():
@@ -41,15 +51,24 @@ def test_touch_and_truncate(folder):
     put(f"{folder}/keep", "x")
     sh(f"touch {MOUNT_A}{folder}/empty; : > {MOUNT_A}{folder}/keep")
     assert os.stat(f"{MOUNT_A}{folder}/empty").st_size == 0
-    assert get(f"{folder}/empty") == b""
-    assert get(f"{folder}/keep") == b""
+    # The empty save happens at release, which the kernel sends after close() returns.
+    wait_until(lambda: server_holds(f"{folder}/empty", b"") and server_holds(f"{folder}/keep", b""))
 
 
-def test_cat_into_a_new_file_costs_two_uploads(folder):
+def test_echo_over_an_existing_file_records_one_change(folder):
+    put(f"{folder}/f", "one")
+    sh(f"echo two > {MOUNT_A}{folder}/f")
+    wait_until(lambda: server_holds(f"{folder}/f", b"two\n"))
+    _, body = api("GET", f"/v1/changes?path={folder}/f")
+    operations = [change["op"] for change in json.loads(body)["changes"]]
+    assert operations == ["write", "create"]
+
+
+def test_cat_into_a_new_file_costs_one_upload(folder):
     put(f"{folder}/src", "content")
     before = requests_of(MOUNT_A)
     sh(f"cat {MOUNT_A}{folder}/src > {MOUNT_A}{folder}/dst")
-    assert delta(before, requests_of(MOUNT_A))["put"] == 2
+    assert delta(before, requests_of(MOUNT_A))["put"] == 1
     assert get(f"{folder}/dst") == b"content"
 
 

@@ -265,8 +265,11 @@ How it behaves:
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
   problem is listed in `/.agent-fs/errors`. There are no conflict copies.
 - Within one mount, a reader sees writes that are not saved yet.
-- `cat a > b` uploads twice (an empty file, then the content). `>>` sends only the new
-  bytes.
+- `cat a > b` and `echo two > f` upload once. A file changed only by `O_TRUNC`, a plain
+  create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
+  released, just after `close()` returns. A failed save there shows only in
+  `/.agent-fs/errors`, and other mounts and API clients do not see the file until then
+  (not while another descriptor keeps it open). `>>` sends only the new bytes.
 - A save whose response was lost is retried with the same idempotency key on the next
   `close` or `fsync` while another descriptor keeps the file open, so it is never applied
   twice. A `rename` or `unlink` of the file settles it first. After the last close an

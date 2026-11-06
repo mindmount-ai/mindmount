@@ -260,11 +260,18 @@ is used: the folders they touch are listed again, the rest of the read stays usa
 - **When uploads happen:**
   - A file is **dirty** after a write, a plain create, an open with `O_TRUNC`, or a
     `truncate`.
-  - `flush` (each `close`) and `fsync` upload a dirty file, so errors reach `close()`
-    and `fsync()`. `release` never commits; errors there cannot reach the program.
-  - Cost: the shell's `>` closes a duplicate descriptor before the command writes, so
-    `cat a > b` uploads twice (the empty or truncated file, then the content). Other
-    mounts may briefly see the empty file, as with truncate-then-write on a local disk.
+  - `fsync` uploads a dirty file. `flush` (each `close`) uploads a file that had a
+    `write`, so errors reach `close()` and `fsync()`.
+  - A file dirty only from an open with `O_TRUNC`, a plain create or a `truncate` is
+    saved at its last `release`, because the shell's `>` closes a duplicate descriptor
+    before the command writes. So `echo two > f` and `cat a > b` record one change on
+    the server, not two.
+  - Cost: for `touch` or `: > f`, `close()` returns before the save, and a failed save
+    shows only in `/.agent-fs/errors`. Other mounts and API clients see the created or
+    truncated file a moment after `close()`, and not at all while another descriptor
+    keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
+  - `release` still never uploads written data: a mapping written after the last close
+    is discarded and logged.
 - After a successful upload, the new size, ETag and content go into the caches.
 - **Buffers belong to the inode, not the path.**
   - `rename` of a file with open handles updates the inode's path; the next upload goes
