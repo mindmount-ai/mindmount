@@ -13,6 +13,7 @@ mod batch;
 mod blobs;
 mod browse;
 mod client;
+mod client_routes;
 mod concealment;
 mod concurrency;
 mod edit;

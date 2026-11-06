@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::types::ChangeOp;
 
@@ -67,9 +68,45 @@ pub struct ChangesQuery {
     pub limit: Option<usize>,
 }
 
+/// The `?path=` query of the routes that take only a path (`GET /v1/acl`, the `DELETE`s of
+/// `/v1/acl`, `/v1/anchors` and `/v1/links`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeQuery {
+    pub path: String,
+    pub depth: Option<u32>,
+    pub per_dir: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+/// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionsQuery {
+    pub path: Option<String>,
+    pub node_id: Option<Uuid>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_query_leaves_out_unset_limits() {
+        let query = TreeQuery {
+            path: "/a".into(),
+            depth: Some(2),
+            per_dir: None,
+            limit: None,
+        };
+        assert_eq!(
+            serde_urlencoded::to_string(query).unwrap(),
+            "path=%2Fa&depth=2"
+        );
+    }
 
     #[test]
     fn stat_query_encodes_the_path() {

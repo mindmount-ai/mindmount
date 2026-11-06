@@ -1,6 +1,6 @@
 use agent_fs_proto::api::{
-    ReadBatchItem, ReadBatchLine, ReadBatchRequest, WriteBatchItem, WriteBatchRequest,
-    WriteBatchResponse,
+    LookupRequest, LookupResponse, ReadBatchItem, ReadBatchLine, ReadBatchRequest, WriteBatchItem,
+    WriteBatchRequest, WriteBatchResponse,
 };
 use agent_fs_proto::wire::routes;
 use reqwest::Method;
@@ -16,6 +16,11 @@ pub struct ReadBatchPage {
 }
 
 impl Client {
+    pub async fn lookup(&self, request: &LookupRequest) -> Result<LookupResponse> {
+        let builder = self.request(Method::POST, routes::LOOKUP).json(request);
+        self.json(builder, Call::metadata(Retry::Yes)).await
+    }
+
     /// One page, in path order, of a subtree read: `ReadBatchRequest::prefix` with
     /// `include_links_and_anchors`, continued by `cursor` (the previous page's `next_cursor`).
     /// A page that cannot hold even one entry within `max_bytes` fails with `413`.

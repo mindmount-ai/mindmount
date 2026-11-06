@@ -1,12 +1,10 @@
 use agent_fs_proto::api::{ChangesResponse, RestoreRequest, VersionsResponse};
 use agent_fs_proto::types::ChangeOp;
-use agent_fs_proto::wire::ChangesQuery;
+use agent_fs_proto::wire::{ChangesQuery, VersionsQuery};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use serde::Deserialize;
-use uuid::Uuid;
 
 use super::extract::{Mutation, ReadScope, Tenant, parse_query_path};
 use super::responses::entry_response;
@@ -43,13 +41,6 @@ pub async fn changes_handler(
             .clamp(1, MAX_CHANGES_LIMIT),
     };
     Ok(Json(list_changes(&state, tenant, &caller, &filter).await?))
-}
-
-/// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
-#[derive(Deserialize)]
-pub struct VersionsQuery {
-    pub path: Option<String>,
-    pub node_id: Option<Uuid>,
 }
 
 #[utoipa::path(

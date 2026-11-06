@@ -143,7 +143,17 @@ impl Client {
     /// The checked response, for streaming a file with `bytes_stream()`. Returns once the
     /// headers arrive; the body stream is the caller's and is not retried.
     pub async fn read_response(&self, path: &FsPath) -> Result<Response> {
-        let builder = self.request(Method::GET, &file_url(path));
+        self.stream_from(&file_url(path)).await
+    }
+
+    /// The snapshot change `change_id` took of the file now at `path`, as `read_response`.
+    pub async fn read_at(&self, path: &FsPath, change_id: i64) -> Result<Response> {
+        self.stream_from(&format!("{}?at_change={change_id}", file_url(path)))
+            .await
+    }
+
+    async fn stream_from(&self, url: &str) -> Result<Response> {
+        let builder = self.request(Method::GET, url);
         let response = self
             .attempts(builder, Call::stall(Retry::Yes), |response| async move {
                 Ok(response)

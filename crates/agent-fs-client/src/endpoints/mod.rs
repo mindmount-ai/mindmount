@@ -1,5 +1,6 @@
 //! One impl block of `Client` per endpoint family.
 
+mod admin;
 mod batch;
 mod files;
 mod history;

@@ -1,8 +1,8 @@
 use agent_fs_proto::api::{GlobRequest, GlobResponse, GrepRequest, TreeResponse};
+use agent_fs_proto::wire::TreeQuery;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::response::Response;
-use serde::Deserialize;
 
 use super::extract::{ReadScope, Tenant, parse_query_path};
 use super::responses::ndjson;
@@ -11,14 +11,6 @@ use crate::error::AppResult;
 use crate::openapi::error_responses::{BadRequest, NotFound};
 use crate::store::search::{glob, grep};
 use crate::store::tree::tree;
-
-#[derive(Deserialize)]
-pub struct TreeQuery {
-    pub path: String,
-    pub depth: Option<u32>,
-    pub per_dir: Option<usize>,
-    pub limit: Option<usize>,
-}
 
 #[utoipa::path(
     post, path = "/v1/glob",
