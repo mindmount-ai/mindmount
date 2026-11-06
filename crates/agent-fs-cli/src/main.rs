@@ -34,6 +34,8 @@ enum Command {
     /// Apply database migrations. Use an owner role, not the server's role.
     Migrate(commands::MigrateArgs),
     #[command(flatten)]
+    Admin(commands::AdminCommand),
+    #[command(flatten)]
     File(commands::FileCommand),
     #[command(flatten)]
     Search(commands::SearchCommand),
@@ -58,6 +60,7 @@ impl Command {
     fn check_usage(&self) -> Result<(), String> {
         match self {
             Self::File(command) => command.check_usage(),
+            Self::Admin(command) => command.check_usage(),
             _ => Ok(()),
         }
     }
@@ -95,6 +98,7 @@ async fn run(cli: Cli) -> ExitCode {
         Command::File(command) => command.respond(&client, &printer).await,
         Command::Search(command) => command.respond(&client, &printer).await,
         Command::History(command) => command.respond(&client, &printer).await,
+        Command::Admin(command) => command.respond(&client, &printer).await,
         other => return run_local(other, connection).await,
     };
     match result {
@@ -119,7 +123,7 @@ async fn run_local(command: Command, connection: &commands::Connection) -> ExitC
         Command::Token { command } => command.run(connection).await,
         #[cfg(all(feature = "mount", target_os = "linux"))]
         Command::Mount(args) => args.run(connection).await,
-        Command::File(_) | Command::Search(_) | Command::History(_) => {
+        Command::File(_) | Command::Search(_) | Command::History(_) | Command::Admin(_) => {
             unreachable!("API commands are dispatched by `run`")
         }
     };

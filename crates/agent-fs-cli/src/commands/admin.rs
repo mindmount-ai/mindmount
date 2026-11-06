@@ -1,0 +1,264 @@
+//! Administration: links, ACLs, anchors and tenant settings (`fs:admin`, except
+//! `acl readable`).
+
+use std::io::{self, Write};
+
+use agent_fs_client::Client;
+use agent_fs_proto::api::{
+    AclResponse, CreateLinkRequest, PutAnchorRequest, ReadableIdsResponse, SetAclRequest,
+    TenantSettings,
+};
+use agent_fs_proto::path::FsPath;
+use clap::{Subcommand, ValueEnum};
+
+use super::Respond;
+use super::acl_entry::{AclEntryArg, entry_line};
+use super::settings::SettingAssignment;
+use crate::output::{Done, Printer, Text};
+
+#[derive(Subcommand)]
+pub enum AdminCommand {
+    /// Create a link (target first, as Unix ln), or delete one with -d.
+    Ln {
+        /// Let tree, glob and grep descend into the link.
+        #[arg(long, conflicts_with = "delete")]
+        traverse: bool,
+        /// Delete the link at the one path given.
+        #[arg(short = 'd', long = "delete")]
+        delete: bool,
+        /// `<target> <link>`, or `<link>` with -d.
+        #[arg(required = true, num_args = 1..=2)]
+        paths: Vec<FsPath>,
+    },
+    /// Read and change ACLs.
+    Acl {
+        #[command(subcommand)]
+        command: AclCommand,
+    },
+    /// Make a folder an anchor (for snapshots), or remove one.
+    Anchor {
+        #[command(subcommand)]
+        command: AnchorCommand,
+    },
+    /// Tenant settings.
+    Settings {
+        #[command(subcommand)]
+        command: SettingsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum AclCommand {
+    /// Show the ACL that governs a path: its carrier and entries.
+    Get { path: FsPath },
+    /// Replace a path's entries (none: admin only), e.g. user:bob=rw group:eng=r tenant:*=r.
+    Set {
+        path: FsPath,
+        entries: Vec<AclEntryArg>,
+    },
+    /// Remove a path's own entries: it inherits from its parent again.
+    Clear { path: FsPath },
+    /// The ACL carriers you can read.
+    Readable,
+}
+
+#[derive(Subcommand)]
+pub enum AnchorCommand {
+    /// Create or update an anchor.
+    Set {
+        path: FsPath,
+        #[arg(long, value_enum, default_value_t = Snapshots::Inherit)]
+        snapshots: Snapshots,
+    },
+    /// Remove an anchor.
+    Rm { path: FsPath },
+}
+
+#[derive(Subcommand)]
+pub enum SettingsCommand {
+    /// Show the tenant's overrides (unset: the server default applies).
+    Get,
+    /// Change only the named settings; key=default clears an override.
+    Set {
+        #[arg(required = true)]
+        assignments: Vec<SettingAssignment>,
+    },
+}
+
+/// An anchor's snapshot policy for its subtree.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Snapshots {
+    On,
+    Off,
+    Inherit,
+}
+
+impl Snapshots {
+    fn policy(self) -> Option<bool> {
+        match self {
+            Self::On => Some(true),
+            Self::Off => Some(false),
+            Self::Inherit => None,
+        }
+    }
+}
+
+impl AdminCommand {
+    /// Rules clap cannot express. A violation is a usage error (exit 2).
+    pub fn check_usage(&self) -> Result<(), String> {
+        match self {
+            Self::Ln {
+                delete: true,
+                paths,
+                ..
+            } if paths.len() != 1 => Err("ln -d takes the one link to delete".into()),
+            Self::Ln {
+                delete: false,
+                paths,
+                ..
+            } if paths.len() != 2 => Err("ln takes <target> <link>".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Respond for AdminCommand {
+    async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()> {
+        match self {
+            Self::Ln {
+                delete: true,
+                mut paths,
+                ..
+            } => {
+                let link = paths.remove(0);
+                client.delete_link(&link).await?;
+                printer.print(&Done::Unlinked(link))
+            }
+            Self::Ln {
+                traverse, paths, ..
+            } => {
+                let [target, link] = <[FsPath; 2]>::try_from(paths)
+                    .map_err(|_| anyhow::anyhow!("ln takes <target> <link>"))?;
+                let request = CreateLinkRequest {
+                    path: link,
+                    target,
+                    traverse,
+                };
+                printer.print(&client.create_link(&request).await?)
+            }
+            Self::Acl { command } => match command {
+                AclCommand::Get { path } => printer.print(&client.acl(&path).await?),
+                AclCommand::Set { path, entries } => {
+                    let request = SetAclRequest {
+                        path,
+                        entries: entries.into_iter().map(|entry| entry.0).collect(),
+                    };
+                    printer.print(&client.set_acl(&request).await?)
+                }
+                AclCommand::Clear { path } => {
+                    client.clear_acl(&path).await?;
+                    printer.print(&Done::AclCleared(path))
+                }
+                AclCommand::Readable => printer.print(&client.readable_ids().await?),
+            },
+            Self::Anchor { command } => match command {
+                AnchorCommand::Set { path, snapshots } => {
+                    let request = PutAnchorRequest {
+                        path,
+                        snapshots: snapshots.policy(),
+                    };
+                    printer.print(&client.put_anchor(&request).await?)
+                }
+                AnchorCommand::Rm { path } => {
+                    client.delete_anchor(&path).await?;
+                    printer.print(&Done::AnchorRemoved(path))
+                }
+            },
+            Self::Settings { command } => match command {
+                SettingsCommand::Get => printer.print(&client.tenant_settings().await?),
+                SettingsCommand::Set { assignments } => {
+                    // A PUT replaces every setting, so start from the current ones: sending
+                    // only the named keys would reset the rest, and a reset retention can
+                    // let the next pruning delete snapshots.
+                    let mut settings = client.tenant_settings().await?;
+                    for assignment in &assignments {
+                        assignment.apply(&mut settings);
+                    }
+                    printer.print(&client.set_tenant_settings(&settings).await?)
+                }
+            },
+        }
+    }
+}
+
+impl Text for AclResponse {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        let origin = if self.explicit {
+            "explicit"
+        } else {
+            "inherited"
+        };
+        writeln!(out, "carrier\t{}\t{origin}", self.carrier_path)?;
+        for entry in &self.entries {
+            writeln!(out, "{}", entry_line(entry))?;
+        }
+        Ok(())
+    }
+}
+
+impl Text for ReadableIdsResponse {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        if self.all {
+            return writeln!(out, "all");
+        }
+        for id in &self.ids {
+            writeln!(out, "{id}")?;
+        }
+        if let Some(paths) = &self.paths {
+            let shown: Vec<String> = paths.iter().map(ToString::to_string).collect();
+            writeln!(out, "paths\t{}", shown.join(" "))?;
+        }
+        Ok(())
+    }
+}
+
+impl Text for TenantSettings {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        let shown = |value: Option<String>| value.unwrap_or_else(|| "default".into());
+        writeln!(
+            out,
+            "inline_text_max_bytes\t{}",
+            shown(self.inline_text_max_bytes.map(|v| v.to_string()))
+        )?;
+        writeln!(
+            out,
+            "snapshot_retention_days\t{}",
+            shown(self.snapshot_retention_days.map(|v| v.to_string()))
+        )?;
+        writeln!(
+            out,
+            "snapshot_keep_last\t{}",
+            shown(self.snapshot_keep_last.map(|v| v.to_string()))
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acl_get_names_the_carrier_and_lists_entries() {
+        let acl: AclResponse = serde_json::from_value(serde_json::json!({
+            "path": "/s/a.md", "carrier_path": "/s",
+            "carrier_id": "00000000-0000-0000-0000-000000000001", "explicit": false,
+            "entries": [{"principal_type": "user", "principal_id": "bob",
+                         "can_read": true, "can_write": false}]
+        }))
+        .unwrap();
+        assert_eq!(
+            crate::output::tests::printed(false, &acl),
+            "carrier\t/s\tinherited\nuser:bob\tr\n"
+        );
+    }
+}

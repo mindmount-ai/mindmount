@@ -3,14 +3,18 @@ use clap::Args;
 
 use crate::output::Printer;
 
+mod acl_entry;
+mod admin;
 mod cat;
 mod files;
 mod history;
 mod keys;
 mod migrate;
 mod search;
+mod settings;
 mod token;
 
+pub use admin::AdminCommand;
 pub use files::FileCommand;
 pub use history::HistoryCommand;
 pub use keys::KeysCommand;

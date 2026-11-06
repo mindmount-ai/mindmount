@@ -120,10 +120,6 @@ impl std::error::Error for Reported {}
 /// `{"deleted": "/a.txt"}`. The text form is empty, as Unix `rm` prints nothing.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[expect(
-    dead_code,
-    reason = "the link, ACL and anchor commands build the other variants"
-)]
 pub enum Done {
     Deleted(FsPath),
     Unlinked(FsPath),
