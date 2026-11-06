@@ -1,6 +1,6 @@
 # agent-fs CLI: full API coverage
 
-**Status:** design approved by the user on 2026-11-06; spec awaiting review.
+**Status:** design approved by the user on 2026-11-06; revised after a spec review on 2026-11-07 (`cat` reads with `GET`, `read-batch` out of scope, `settings set` merges, usage errors stay clap text).
 
 ## Goal
 
@@ -23,8 +23,10 @@ In scope:
 
 Out of scope:
 
-- `POST /v1/write-batch`: it serves programs writing many files at once; `put` covers a
-  shell.
+- `POST /v1/write-batch` and `POST /v1/read-batch`: bulk routes for programs. `put` and
+  `cat` cover a shell. `read-batch` cannot read a snapshot and returns no content for
+  blob files, so `cat` on top of it would need special cases. A bulk subtree read
+  (`cat -r <prefix>`) can be a later feature.
 - Splitting `agent-fs` into separate server, mount and CLI binaries (a later task).
 - The playground: moving it to the production `mount` image and replacing `curl` in
   `grant.sh`/`lock.sh` with `agent-fs acl` is the next task, built on this one.
@@ -45,9 +47,8 @@ and `--json`.
 | `ls <path>`\* | `GET /v1/list` | All pages, as today. |
 | `stat <path>` | `GET /v1/stat` | The entry's metadata, including its `metadata` JSON. |
 | `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | |
-| `cat <path>`\* | `GET /v1/files/{path}` | Streams the bytes (see "Output"). |
-| `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A snapshot of the file. |
-| `cat <path> <path>...` | `POST /v1/read-batch` | Two or more paths: one request. |
+| `cat <path>...`\* | `GET /v1/files/{path}` | One request per path, in order (see "cat"). |
+| `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A snapshot of the file. Exactly one path: a change id names a version of one file. |
 | `put <local\|-> <path>`\* | `PUT /v1/files/{path}` | |
 | `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replaces `old` once, or every occurrence with `--all`. |
 | `mv [--overwrite] <from> <to>`\* | `POST /v1/move` | |
@@ -81,7 +82,7 @@ All of these need `fs:admin`, except `acl readable`, which needs only `fs:read`.
 | `anchor set <path> [--snapshots on\|off\|inherit]` | `PUT /v1/anchors` | Default `inherit`. |
 | `anchor rm <path>` | `DELETE /v1/anchors` | |
 | `settings get` | `GET /v1/tenant/settings` | |
-| `settings set <key>=<value>...` | `PUT /v1/tenant/settings` | Keys as in `TenantSettings`; an unknown key is a usage error. |
+| `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` | Changes only the named keys (see "settings set"). |
 
 ### ACL entry syntax
 
@@ -94,6 +95,22 @@ Examples: `user:bob=rw`, `group:eng=r`, `tenant:*=rw`. Anything else (`user:=r`,
 `tenant:acme=r`, `user:bob=w`) is rejected before any request, with a message showing
 the expected form. `w` alone is not offered: a write needs read (the server resolves the
 path first), so write-only would only produce `not_found`.
+
+### settings set
+
+A `PUT` of `TenantSettings` replaces every setting: an omitted key reverts to the server
+default. Sending only the named keys would silently reset the others, and resetting
+`snapshot_keep_last` or `snapshot_retention_days` can make the next pruning delete
+snapshots. So `settings set`:
+
+1. reads the current settings (`GET`);
+2. changes only the named keys; `<key>=default` clears that override;
+3. writes the result (`PUT`) and prints it.
+
+Keys are the `TenantSettings` fields. An unknown key or a value that does not parse is a
+usage error, before any request. Two admins changing settings at the same moment can lose
+one change between the `GET` and the `PUT`; the route has no `If-Match`, and settings
+change rarely, so the CLI does not guard against this.
 
 ## Output
 
@@ -126,17 +143,40 @@ Rules:
   so `--json` always prints a JSON document.
 - **Text form:** one record per line, tab-separated fields, as `ls` and `log` print
   today. Existing commands keep their current text output.
-- **Truncated results** (`grep`, `glob`, `tree`, `log`, `read-batch`): the JSON carries the
-  server's `truncated_reason` / `complete` / `next_cursor` fields. The text form prints the
-  records on stdout and one note on stderr, as `grep` and `log` do today.
+- **Truncated results** (`grep`, `glob`, `tree`, `log`): the JSON carries the server's
+  `truncated_reason` / `complete` / `next_cursor` fields. The text form prints the records
+  on stdout and one note on stderr, as `grep` and `log` do today.
+- **`--json` changes only the printing, never the request.** A command sends the same
+  requests with and without it.
 
-### Exceptions
+### cat
 
-- **`cat <path>`** writes the file's bytes in text mode: file content is not a response,
-  and it may be binary. With `--json`, a single `cat` reads through `read-batch` and
-  prints that item (`path`, `meta`, `content`), like the multi-path form.
-- **`grep`** streams NDJSON from the server today. It collects the lines into one value
-  (matches plus the summary) and prints that. Server-side limits bound the size.
+`cat` sends one `GET /v1/files/{path}` per path, in the order given (with `--at`, the
+`at_change` snapshot of its single path).
+
+- **Text mode** streams each file's bytes to stdout, one after the other, as Unix `cat`
+  does. File content is not a response and may be binary, so it bypasses `Output`.
+- **`--json`** prints, per file, what the `GET` itself returned, so every field describes
+  exactly the bytes read:
+
+  ```json
+  {"path": "/notes/plan.txt", "etag": "\"...\"", "media_type": "text/plain",
+   "size_bytes": 11, "content": "first plan\n"}
+  ```
+
+  `etag`, `media_type` and `size_bytes` come from the `ETag`, `Content-Type` and
+  `Content-Length` headers. Content that is not valid UTF-8 is given as `content_base64`
+  in place of `content`. One path prints one object; several paths print an array. The
+  full entry (version, times, author, `metadata`) is `stat`'s job: a second request could
+  describe a different version than the bytes read.
+- **A path that fails** (not found, a folder, no access) prints its error to stderr; the
+  other paths are still printed, and the exit status is 1, as Unix `cat` does. With
+  `--json`, the array holds the files that were read and stderr holds the errors.
+
+### grep
+
+`grep` streams NDJSON from the server today. It collects the lines into one value
+(matches plus the summary) and prints that. Server-side limits bound the size.
 
 ## Errors and exit codes
 
@@ -145,8 +185,10 @@ Rules:
     `not_found: /docs/a.txt`), otherwise the client error's message.
   - `--json`: the server's `ApiError` body when there is one; otherwise
     `{"code": "client_error", "message": "..."}`.
-- Usage errors (bad flags, a bad ACL entry, an unknown settings key) exit with status 2,
-  clap's default.
+- Usage errors (bad flags, a bad ACL entry, an unknown settings key) are found before any
+  request. They print clap's text, also with `--json`, and exit with status 2, clap's
+  default. A caller tells them apart by the exit status; serializing them would mean
+  wrapping clap's error handling for little gain.
 - Writes keep the client's existing retries with backoff and idempotency keys.
 
 ## Client library
@@ -162,7 +204,8 @@ classes):
 - `create_link`, `delete_link`;
 - `tenant_settings`, `set_tenant_settings`.
 
-`stat`, `edit` and `read_batch_page` exist already.
+`stat` and `edit` exist already. `read_at` returns the response like `read_response`
+does, so `cat` can stream it and read its headers.
 
 ## Code layout
 
@@ -183,14 +226,19 @@ classes):
   integration-test binary). It starts a testkit server and runs the built `agent-fs`
   binary:
   - every command once, text and `--json`;
-  - every `--json` output parses as JSON, and errors with `--json` parse too;
-  - exit codes 0, 1, 2;
+  - every `--json` output parses as JSON, and request errors with `--json` parse too;
+  - exit codes 0, 1, and 2 for usage errors (clap text, also with `--json`);
+  - `cat`: two paths print both in order; one missing path prints the other, its error
+    on stderr, and exits 1; `--at` reads the snapshot (text and `--json`); a non-UTF-8
+    file gives `content_base64`; `--at` with two paths is a usage error;
+  - `settings set` of one key keeps the other keys' values; `key=default` clears one;
   - the ACL flow: `acl set /secret` with no entries hides it from a non-admin token,
     `acl set /secret user:bob=r` lets bob read but not write, `acl clear` restores
     inheritance;
-  - `rm -r` deletes a tree in one request; `cat a b` uses `read-batch`.
+  - `rm -r` deletes a tree in one request.
 - **Unit tests:** each `Output` text form, ACL entry parsing (valid and invalid forms),
-  `settings set` key parsing.
+  `settings set` key parsing and merging (`default` clears, others kept), and the `cat`
+  JSON object (`content` versus `content_base64`).
 - The workspace stays green after every task: fmt, clippy with `-D warnings`,
   `cargo test --workspace`, and `docker/dev/linux-check.sh` (the CLI builds with the
   `mount` feature there).
