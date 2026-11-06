@@ -1,0 +1,93 @@
+# The real-mount e2e stack: its own Postgres and s3mock, never a shared dev database.
+# Run through docker/mount-e2e/run.sh, which always ends with `down -v`.
+name: agent-fs-mount-e2e
+
+x-share: &share ${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/e2e
+x-mount: &mount
+  image: agent-fs-mount-e2e/mount
+  build: { context: ../.., dockerfile: Dockerfile, target: mount }
+  environment: { AGENT_FS_TENANT: default }
+  devices: ["/dev/fuse"]
+  cap_add: ["SYS_ADMIN"]
+  security_opt: ["apparmor:unconfined"]
+  stop_grace_period: 30s
+  volumes:
+    - type: bind
+      source: *share
+      target: /share
+      bind: { propagation: rshared, create_host_path: true }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: agent_fs }
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
+  s3:
+    image: adobe/s3mock:4.7.0
+    environment: { initialBuckets: agent-fs, JAVA_TOOL_OPTIONS: "-Xmx192m -XX:MaxMetaspaceSize=128m" }
+  migrate:
+    image: agent-fs-mount-e2e/server
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
+    command: ["migrate"]
+    environment: { AGENT_FS_MIGRATE_DATABASE_URL: "postgres://postgres:postgres@postgres:5432/agent_fs" }
+    depends_on: { postgres: { condition: service_healthy } }
+  agent-fs:
+    image: agent-fs-mount-e2e/server
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
+    environment:
+      AGENT_FS_AUTH_MODE: none
+      AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+      AGENT_FS_BLOBS__BACKEND: s3
+      AGENT_FS_BLOBS__BUCKET: agent-fs
+      AGENT_FS_BLOBS__ENDPOINT: http://s3:9090
+      AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: dev
+      AWS_SECRET_ACCESS_KEY: dev
+      AWS_REGION: us-east-1
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      s3: { condition: service_started }
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.9.0
+    command: ["-host=0.0.0.0", "-config=/toxiproxy.json"]
+    volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
+    depends_on: [agent-fs]
+  mount-a:
+    <<: *mount
+    command: ["--server", "http://toxiproxy:17070", "mount", "/share/a/fs", "--uid", "1000", "--gid", "1000"]
+    healthcheck: { test: ["CMD", "cat", "/share/a/fs/.agent-fs/status"], interval: 2s, retries: 60 }
+    depends_on: [toxiproxy]
+  mount-b:
+    <<: *mount
+    command: ["--server", "http://agent-fs:7070", "mount", "/share/b/fs", "--uid", "1000", "--gid", "1000"]
+    # The benchmark counts mount B's requests. Once healthy, the check runs rarely: each
+    # check walks the mount root, which revalidates it with a `stat` when its 1 s TTL has passed.
+    healthcheck:
+      test: ["CMD", "cat", "/share/b/fs/.agent-fs/status"]
+      start_period: 120s
+      start_interval: 2s
+      interval: 600s
+    depends_on: [agent-fs]
+  mount-ro:
+    <<: *mount
+    command: ["--server", "http://agent-fs:7070", "mount", "/share/ro/fs", "--read-only", "--uid", "1000", "--gid", "1000"]
+    healthcheck: { test: ["CMD", "cat", "/share/ro/fs/.agent-fs/status"], interval: 2s, retries: 60 }
+    depends_on: [agent-fs]
+  runner:
+    build: { context: ., dockerfile: runner.Dockerfile }
+    command: ["sleep", "infinity"]
+    init: true
+    environment:
+      AGENT_FS_URL: http://agent-fs:7070
+      TOXIPROXY_URL: http://toxiproxy:8474
+    volumes:
+      - type: bind
+        source: *share
+        target: /share
+        bind: { propagation: rslave, create_host_path: true }
+      - ./tests:/tests:ro
+      - ./known-pjdfstest-failures.txt:/known-pjdfstest-failures.txt:ro
+    depends_on:
+      mount-a: { condition: service_healthy }
+      mount-b: { condition: service_healthy }
+      mount-ro: { condition: service_healthy }

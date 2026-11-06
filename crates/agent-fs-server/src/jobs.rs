@@ -1,0 +1,315 @@
+//! Background maintenance: snapshot retention and the two blob sweeps (spec "Blob lifecycle",
+//! "Background jobs"). Only the instance holding the leader lock runs them.
+
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Utc};
+use sqlx::pool::PoolConnection;
+use sqlx::{PgConnection, Postgres};
+use tokio::time::MissedTickBehavior;
+use uuid::Uuid;
+
+use crate::app::AppState;
+use crate::blobs::{BlobKey, tenant_blob_prefix};
+use crate::db::Db;
+use crate::error::AppResult;
+
+/// "agentfs1": the session advisory lock that elects the job runner.
+const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
+const SWEEP_BATCH: usize = 1_000;
+const ORPHAN_CHECK_CHUNK: usize = 1_000;
+const SECS_PER_DAY: u64 = 86_400;
+
+/// Locks candidates without waiting: a row a writer is claiming (`claim_blob`) or restore is
+/// touching (`touch_snapshot_blob`) is skipped, not collected.
+pub const LOCK_UNREFERENCED_SQL: &str = "SELECT b.sha256 FROM blobs b
+     WHERE b.tenant_id = $1 AND b.last_used_at < $2
+       AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
+       AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.blob_sha256 = b.sha256)
+     LIMIT $3
+     FOR UPDATE SKIP LOCKED";
+
+/// A fresh statement snapshot re-checks the grace and the references on the locked rows, so a
+/// claim or a reference committed between the scan and the lock keeps the blob.
+pub const DELETE_LOCKED_SQL: &str = "DELETE FROM blobs b
+     WHERE b.tenant_id = $1 AND b.sha256 = ANY($2) AND b.last_used_at < $3
+       AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
+       AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.blob_sha256 = b.sha256)
+     RETURNING b.object_key";
+
+/// Keeps the newest `$3` snapshots of every file; older ones go once created before `$2`.
+/// The change log is the audit trail and is never pruned.
+pub const PRUNE_SNAPSHOTS_SQL: &str = "DELETE FROM snapshots s
+     USING (SELECT change_id,
+                   row_number() OVER (PARTITION BY node_id ORDER BY change_id DESC) AS newest_first
+            FROM snapshots WHERE tenant_id = $1) ranked
+     WHERE s.tenant_id = $1 AND s.change_id = ranked.change_id
+       AND ranked.newest_first > $3 AND s.created_at < $2";
+
+pub const PRUNE_IDEMPOTENCY_SQL: &str =
+    "DELETE FROM idempotency_keys WHERE tenant_id = $1 AND created_at < $2";
+
+/// The lock is held for as long as the returned connection is.
+pub async fn try_lead(db: &Db) -> AppResult<Option<PoolConnection<Postgres>>> {
+    let mut conn = db.pool().acquire().await?;
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(LEADER_LOCK_KEY)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(acquired.then_some(conn))
+}
+
+/// Session locks survive transaction end. If the unlock fails, the connection is closed
+/// instead of going back to the pool still holding the lock.
+pub async fn release_lead(mut conn: PoolConnection<Postgres>) -> AppResult<()> {
+    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(LEADER_LOCK_KEY)
+        .execute(&mut *conn)
+        .await;
+    if let Err(error) = unlocked {
+        if let Err(close_error) = conn.close().await {
+            tracing::warn!(error = %close_error, "could not close the job leader connection");
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// `now() - grace` on the database clock, which also stamps `last_used_at` and `created_at`.
+/// Bound as a parameter, never computed inline (row-level security index rule).
+pub(crate) async fn database_cutoff(
+    conn: &mut PgConnection,
+    grace: Duration,
+) -> AppResult<DateTime<Utc>> {
+    let cutoff = sqlx::query_scalar("SELECT now() - make_interval(secs => $1)")
+        .bind(grace.as_secs_f64())
+        .fetch_one(conn)
+        .await?;
+    Ok(cutoff)
+}
+
+/// Rows first, in one transaction; objects only after the commit. A failed object delete
+/// leaves an orphan for `sweep_orphan_objects`.
+pub async fn sweep_unreferenced_blobs(
+    state: &AppState,
+    tenant: Uuid,
+    grace: Duration,
+) -> AppResult<usize> {
+    let mut swept = 0;
+    loop {
+        let (keys, locked) = delete_unreferenced_batch(state, tenant, grace).await?;
+        swept += keys.len();
+        for key in keys {
+            let key = BlobKey::from_stored(key);
+            if let Err(error) = state.blobs.delete(&key).await {
+                tracing::warn!(%error, key = key.as_str(), "object delete failed; the orphan sweep will retry");
+            }
+        }
+        if locked < SWEEP_BATCH {
+            return Ok(swept);
+        }
+    }
+}
+
+/// Returns the deleted rows' object keys and how many rows were locked.
+async fn delete_unreferenced_batch(
+    state: &AppState,
+    tenant: Uuid,
+    grace: Duration,
+) -> AppResult<(Vec<String>, usize)> {
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let cutoff = database_cutoff(&mut tx, grace).await?;
+    let locked: Vec<Vec<u8>> = sqlx::query_scalar(LOCK_UNREFERENCED_SQL)
+        .bind(tenant)
+        .bind(cutoff)
+        .bind(SWEEP_BATCH as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+    if locked.is_empty() {
+        tx.rollback().await?;
+        return Ok((Vec::new(), 0));
+    }
+    let keys: Vec<String> = sqlx::query_scalar(DELETE_LOCKED_SQL)
+        .bind(tenant)
+        .bind(&locked)
+        .bind(cutoff)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok((keys, locked.len()))
+}
+
+/// Objects under the tenant's blob prefix with no `blobs` row: uploads whose write never
+/// committed, or objects whose delete failed after their row was swept. Returns how many
+/// were deleted; an object whose delete fails is logged and left for the next pass.
+pub async fn sweep_orphan_objects(
+    state: &AppState,
+    tenant: Uuid,
+    grace: Duration,
+) -> AppResult<usize> {
+    let prefix = tenant_blob_prefix(&state.config.blobs.prefix, tenant);
+    let older_than = SystemTime::now()
+        .checked_sub(grace)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let candidates = state.blobs.list_older_than(&prefix, older_than).await?;
+    let mut deleted = 0;
+    for chunk in candidates.chunks(ORPHAN_CHECK_CHUNK) {
+        let keys: Vec<&str> = chunk.iter().map(BlobKey::as_str).collect();
+        let mut tx = state.db.tenant_read_tx(tenant).await?;
+        let known: Vec<String> = sqlx::query_scalar(
+            "SELECT object_key FROM blobs WHERE tenant_id = $1 AND object_key = ANY($2)",
+        )
+        .bind(tenant)
+        .bind(&keys)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.rollback().await?;
+        // Both sides in canonical form: a listing names keys the way object storage does.
+        let known: HashSet<String> = known
+            .into_iter()
+            .map(|key| BlobKey::from_stored(key).canonical())
+            .collect();
+        for key in chunk.iter().filter(|key| !known.contains(&key.canonical())) {
+            match state.blobs.delete(key).await {
+                Ok(()) => deleted += 1,
+                Err(error) => {
+                    tracing::warn!(%error, key = key.as_str(), "orphan delete failed; the next pass will retry");
+                }
+            }
+        }
+    }
+    Ok(deleted)
+}
+
+/// `snapshot_retention_days = 0` keeps only the last `snapshot_keep_last` per file.
+pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
+    let settings = state.settings(tenant).await?;
+    let retention = Duration::from_secs(u64::from(settings.snapshot_retention_days) * SECS_PER_DAY);
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let cutoff = database_cutoff(&mut tx, retention).await?;
+    let pruned = sqlx::query(PRUNE_SNAPSHOTS_SQL)
+        .bind(tenant)
+        .bind(cutoff)
+        .bind(i64::from(settings.snapshot_keep_last))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(pruned)
+}
+
+/// Deletes idempotency results older than `retention`; returns how many.
+pub async fn prune_idempotency_keys(
+    state: &AppState,
+    tenant: Uuid,
+    retention: Duration,
+) -> AppResult<u64> {
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let cutoff = database_cutoff(&mut tx, retention).await?;
+    let pruned = sqlx::query(PRUNE_IDEMPOTENCY_SQL)
+        .bind(tenant)
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(pruned)
+}
+
+/// Every tenant, every job. One tenant's failure is logged and does not stop the others.
+pub async fn run_once(state: &AppState) -> AppResult<()> {
+    let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tenants")
+        .fetch_all(state.db.pool())
+        .await?;
+    for tenant in tenants {
+        if let Err(error) = run_for_tenant(state, tenant).await {
+            tracing::warn!(%error, %tenant, "background jobs failed for a tenant");
+        }
+    }
+    Ok(())
+}
+
+/// Pruning runs first, so blobs it frees are collected once their grace period has passed.
+async fn run_for_tenant(state: &AppState, tenant: Uuid) -> AppResult<()> {
+    let jobs = &state.config.jobs;
+    let pruned = prune_snapshots(state, tenant).await?;
+    let unreferenced_grace = Duration::from_secs(jobs.unreferenced_grace_secs);
+    let swept = sweep_unreferenced_blobs(state, tenant, unreferenced_grace).await?;
+    let orphan_grace = Duration::from_secs(jobs.orphan_grace_secs);
+    let orphans = sweep_orphan_objects(state, tenant, orphan_grace).await?;
+    let idempotency_retention = Duration::from_secs(jobs.idempotency_retention_secs);
+    let keys = prune_idempotency_keys(state, tenant, idempotency_retention).await?;
+    if pruned > 0 || swept > 0 || orphans > 0 || keys > 0 {
+        tracing::info!(%tenant, pruned, swept, orphans, keys, "background jobs");
+    }
+    Ok(())
+}
+
+/// The periodic loop. Only `app::serve` starts it.
+pub fn spawn(state: AppState) {
+    if !state.config.jobs.enabled {
+        return;
+    }
+    tokio::spawn(async move {
+        let period = Duration::from_secs(state.config.jobs.interval_secs);
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            let pass_state = state.clone();
+            lead_pass(&state.db, async move { run_once(&pass_state).await }).await;
+        }
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassOutcome {
+    /// Another instance leads, or the lock could not be tried.
+    NotLeader,
+    Completed,
+    /// The pass failed or panicked; the leader connection was closed.
+    Failed,
+}
+
+/// Runs `pass` if this instance wins the leader lock. The pass runs in its own task, so a
+/// panic ends the pass, not the periodic loop. After a failure or a panic the leader
+/// connection may be in any state, so it is closed (which ends the session and its lock)
+/// instead of going back to the pool.
+pub async fn lead_pass(
+    db: &Db,
+    pass: impl Future<Output = AppResult<()>> + Send + 'static,
+) -> PassOutcome {
+    let leader = match try_lead(db).await {
+        Ok(Some(leader)) => leader,
+        Ok(None) => return PassOutcome::NotLeader,
+        Err(error) => {
+            tracing::warn!(%error, "could not try the job leader lock");
+            return PassOutcome::NotLeader;
+        }
+    };
+    match tokio::spawn(pass).await {
+        Ok(Ok(())) => {
+            if let Err(error) = release_lead(leader).await {
+                tracing::warn!(%error, "failed to release the job leader lock");
+            }
+            PassOutcome::Completed
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "background jobs failed");
+            abandon_lead(leader).await;
+            PassOutcome::Failed
+        }
+        Err(error) => {
+            tracing::error!(%error, "background jobs panicked");
+            abandon_lead(leader).await;
+            PassOutcome::Failed
+        }
+    }
+}
+
+async fn abandon_lead(leader: PoolConnection<Postgres>) {
+    if let Err(error) = leader.close().await {
+        tracing::warn!(%error, "could not close the job leader connection");
+    }
+}

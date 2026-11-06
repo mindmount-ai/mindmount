@@ -1,0 +1,496 @@
+use std::collections::HashMap;
+
+use agent_fs_proto::api::{
+    ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary, ReadBatchTarget,
+};
+use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::NodeKind;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::line_bytes;
+use crate::app::AppState;
+use crate::auth::Caller;
+use crate::config::Limits;
+use crate::error::{AppError, AppResult};
+use crate::store::access::{Access, Need, Perm, check_requested_path};
+use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
+use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
+
+/// Files fetched per query while walking a prefix.
+const PREFIX_PAGE: i64 = 200;
+
+struct Budget {
+    remaining_bytes: usize,
+    remaining_lines: usize,
+    complete: bool,
+}
+
+impl Budget {
+    fn new(limits: &Limits, max_bytes: Option<usize>) -> Self {
+        Self {
+            remaining_bytes: max_bytes
+                .unwrap_or(limits.batch.read_batch_max_bytes)
+                .min(limits.batch.read_batch_max_bytes),
+            remaining_lines: limits.batch.batch_max_paths,
+            complete: true,
+        }
+    }
+
+    /// Stops the batch: the response reports itself incomplete.
+    fn stop(&mut self) {
+        self.complete = false;
+    }
+
+    /// Charges `line` at its serialized size. False once it no longer fits, by bytes or by
+    /// count; the batch then stops. Empty and blob files still cost their whole line, so a
+    /// prefix over many of them cannot grow the response without bound.
+    fn take(&mut self, line: &ReadBatchLine) -> AppResult<bool> {
+        let cost = line_bytes(line)?;
+        if cost > self.remaining_bytes || self.remaining_lines == 0 {
+            self.stop();
+            return Ok(false);
+        }
+        self.remaining_bytes -= cost;
+        self.remaining_lines -= 1;
+        Ok(true)
+    }
+}
+
+/// Reads many files from one snapshot, by `paths` (each item answers for itself) or under a
+/// `prefix`, followed by a summary line. The caller must hold `fs:read`.
+pub async fn read_batch(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &ReadBatchRequest,
+) -> AppResult<Vec<ReadBatchLine>> {
+    let target = request
+        .target()
+        .map_err(|error| AppError::invalid_request(error.to_string()))?;
+    if matches!(target, ReadBatchTarget::Paths(_)) && pages_subtree(request) {
+        return Err(AppError::invalid_request(
+            "cursor and include_links_and_anchors need prefix mode",
+        ));
+    }
+    let limits = &state.config.limits;
+    let mut budget = Budget::new(limits, request.max_bytes);
+    let mut lines = match target {
+        ReadBatchTarget::Paths(paths) => {
+            if paths.len() > limits.batch.batch_max_paths {
+                return Err(AppError::too_large(format!(
+                    "at most {} paths per read-batch",
+                    limits.batch.batch_max_paths
+                )));
+            }
+            read_paths(
+                state,
+                tenant,
+                caller,
+                paths,
+                request.inline_max_bytes,
+                &mut budget,
+            )
+            .await?
+        }
+        ReadBatchTarget::Prefix(prefix) => {
+            read_prefix(state, tenant, caller, request, prefix, &mut budget).await?
+        }
+    };
+    let next_cursor = match (target, budget.complete) {
+        (ReadBatchTarget::Prefix(_), false) => match last_item_path(&lines) {
+            Some(path) => Some(path),
+            // A page that holds nothing cannot move the walk on. Readers from before paging
+            // keep their empty, incomplete answer.
+            None if pages_subtree(request) => {
+                return Err(AppError::too_large(
+                    "max_bytes is too small for the next entry",
+                ));
+            }
+            None => None,
+        },
+        _ => None,
+    };
+    lines.push(ReadBatchLine::Summary(ReadBatchSummary {
+        complete: budget.complete,
+        next_cursor,
+    }));
+    Ok(lines)
+}
+
+/// Whether the request uses the resumable subtree read: a cursor, or links and anchors.
+fn pages_subtree(request: &ReadBatchRequest) -> bool {
+    request.cursor.is_some() || request.include_links_and_anchors
+}
+
+fn last_item_path(lines: &[ReadBatchLine]) -> Option<String> {
+    lines.iter().rev().find_map(|line| match line {
+        ReadBatchLine::Item(item) => Some(item.path.as_str().to_owned()),
+        ReadBatchLine::Summary(_) => None,
+    })
+}
+
+/// Whether inline content of `bytes` goes into the line under the request's cap.
+fn inline_fits(bytes: usize, inline_max: Option<u64>) -> bool {
+    inline_max.is_none_or(|max| bytes as u64 <= max)
+}
+
+fn failed_item(path: &FsPath, code: ErrorCode) -> ReadBatchLine {
+    ReadBatchLine::Item(Box::new(ReadBatchItem {
+        path: path.clone(),
+        meta: None,
+        content: None,
+        error: Some(code),
+    }))
+}
+
+/// The code an item reports for `error`. Item errors travel inside a 200 body, out of the
+/// concealment middleware's reach, so an obstruction is decided here by the same rule. A
+/// server error fails the whole batch.
+async fn item_error_code(
+    conn: &mut PgConnection,
+    access: &mut Access<'_>,
+    error: AppError,
+) -> AppResult<ErrorCode> {
+    if error.is_system_failure() {
+        return Err(error);
+    }
+    let Some(obstruction) = &error.obstruction else {
+        return Ok(error.code);
+    };
+    Ok(access
+        .obstruction_answer(conn, obstruction)
+        .await?
+        .map_or(error.code, |answer| answer.code))
+}
+
+/// One requested path's outcome once the token's paths cover it: a resolution error, or
+/// the route and the file itself, each answered as the single-file read would.
+async fn read_item(
+    conn: &mut PgConnection,
+    access: &mut Access<'_>,
+    resolved: AppResult<Resolved>,
+) -> AppResult<Result<(NodeRow, Perm), ErrorCode>> {
+    let resolved = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => return Ok(Err(item_error_code(conn, access, error).await?)),
+    };
+    match access
+        .check_existing_file(conn, &resolved, Need::Read)
+        .await
+    {
+        Ok(file) => Ok(Ok(file)),
+        Err(error) => Ok(Err(item_error_code(conn, access, error).await?)),
+    }
+}
+
+/// Byte lengths of the inline contents among `ids`; blob files have none.
+async fn inline_lengths(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, usize>> {
+    let rows: Vec<(Uuid, i32)> = sqlx::query_as(
+        "SELECT id, octet_length(content) FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
+    )
+    .bind(tenant)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, length)| (id, usize::try_from(length).unwrap_or(0)))
+        .collect())
+}
+
+/// The inline contents among `ids`.
+async fn inline_contents(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, String>> {
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, content FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
+    )
+    .bind(tenant)
+    .bind(ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// A line the batch would emit next, before its content is fetched.
+enum Candidate<'a> {
+    Failed(FsPath, ErrorCode),
+    Entry {
+        shown: FsPath,
+        node: &'a NodeRow,
+        can_write: bool,
+        /// Byte length of the inline content; `None` for a blob file.
+        content_bytes: Option<usize>,
+    },
+}
+
+impl Candidate<'_> {
+    /// No line is shorter than its raw path and content: JSON only adds framing and escapes.
+    fn min_bytes(&self) -> usize {
+        match self {
+            Self::Failed(path, _) => path.as_str().len(),
+            Self::Entry {
+                shown,
+                content_bytes,
+                ..
+            } => shown.as_str().len() + content_bytes.unwrap_or(0),
+        }
+    }
+
+    fn inline_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Entry {
+                node,
+                content_bytes: Some(_),
+                ..
+            } => Some(node.id),
+            _ => None,
+        }
+    }
+
+    fn into_line(self, contents: &mut HashMap<Uuid, String>) -> ReadBatchLine {
+        match self {
+            Self::Failed(path, code) => failed_item(&path, code),
+            Self::Entry {
+                shown,
+                node,
+                can_write,
+                ..
+            } => ReadBatchLine::Item(Box::new(ReadBatchItem {
+                meta: Some(node.to_entry(&shown, can_write)),
+                path: shown,
+                content: contents.remove(&node.id),
+                error: None,
+            })),
+        }
+    }
+}
+
+/// The lines for `candidates`, in order, while each fits the budget at its serialized size.
+/// Content is fetched, in one query, only for the candidates whose raw size still fits: the
+/// lines past them cannot fit either.
+async fn fill_lines(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    candidates: Vec<Candidate<'_>>,
+    budget: &mut Budget,
+) -> AppResult<Vec<ReadBatchLine>> {
+    let mut room = budget.remaining_bytes;
+    let fitting = candidates
+        .iter()
+        .take_while(|candidate| match room.checked_sub(candidate.min_bytes()) {
+            Some(left) => {
+                room = left;
+                true
+            }
+            None => false,
+        })
+        .count();
+    let ids: Vec<Uuid> = candidates[..fitting]
+        .iter()
+        .filter_map(Candidate::inline_id)
+        .collect();
+    let mut contents = inline_contents(conn, tenant, &ids).await?;
+
+    let total = candidates.len();
+    let mut lines = Vec::with_capacity(fitting);
+    for candidate in candidates.into_iter().take(fitting) {
+        let line = candidate.into_line(&mut contents);
+        if !budget.take(&line)? {
+            return Ok(lines);
+        }
+        lines.push(line);
+    }
+    if fitting < total {
+        budget.stop();
+    }
+    Ok(lines)
+}
+
+async fn read_paths(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    paths: &[FsPath],
+    inline_max: Option<u64>,
+    budget: &mut Budget,
+) -> AppResult<Vec<ReadBatchLine>> {
+    // The token's paths are checked before anything is resolved, so nothing stored on the
+    // way can change an item's answer; only the allowed items are resolved.
+    let allowed: Vec<Result<(), ErrorCode>> = paths
+        .iter()
+        .map(|path| check_requested_path(caller, path).map_err(|error| error.code))
+        .collect();
+    let to_resolve: Vec<FsPath> = paths
+        .iter()
+        .zip(&allowed)
+        .filter(|(_, allowed)| allowed.is_ok())
+        .map(|(path, _)| path.clone())
+        .collect();
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let mut resolved = resolve_each(
+        &mut tx,
+        tenant,
+        &to_resolve,
+        state.config.limits.links.max_link_hops,
+    )
+    .await?
+    .into_iter();
+    let mut access = Access::new(tenant, caller);
+    let mut outcomes = Vec::with_capacity(paths.len());
+    for allowed in allowed {
+        let outcome = match allowed {
+            Err(code) => Err(code),
+            Ok(()) => {
+                let item = resolved
+                    .next()
+                    .ok_or_else(|| AppError::internal("no resolution for an allowed path"))?;
+                read_item(&mut tx, &mut access, item).await?
+            }
+        };
+        outcomes.push(outcome);
+    }
+    let file_ids: Vec<Uuid> = outcomes
+        .iter()
+        .filter_map(|outcome| outcome.as_ref().ok().map(|(node, _)| node.id))
+        .collect();
+    let lengths = inline_lengths(&mut tx, tenant, &file_ids).await?;
+
+    let candidates = paths
+        .iter()
+        .zip(&outcomes)
+        .map(|(path, outcome)| match outcome {
+            Err(code) => Candidate::Failed(path.clone(), *code),
+            Ok((node, perm)) => Candidate::Entry {
+                shown: path.clone(),
+                node,
+                can_write: perm.write,
+                content_bytes: lengths
+                    .get(&node.id)
+                    .copied()
+                    .filter(|bytes| inline_fits(*bytes, inline_max)),
+            },
+        })
+        .collect();
+    let lines = fill_lines(&mut tx, tenant, candidates, budget).await?;
+    tx.commit().await?;
+    Ok(lines)
+}
+
+#[derive(sqlx::FromRow)]
+struct PrefixRow {
+    #[sqlx(flatten)]
+    node: NodeRow,
+    /// Byte length of the inline content; `None` for a blob file and for other nodes.
+    content_bytes: Option<i32>,
+}
+
+/// The node kinds a prefix walk returns: files, or with `include_links_and_anchors` also
+/// links and anchors.
+const FILE_KINDS: [NodeKind; 1] = [NodeKind::File];
+const ALL_KINDS: [NodeKind; 3] = [NodeKind::File, NodeKind::Link, NodeKind::Dir];
+
+/// The physical path a prefix walk continues after: the cursor, which must be a path below
+/// the requested `prefix`, moved onto the prefix's `physical` path.
+fn walk_start(cursor: Option<&str>, prefix: &FsPath, physical: &FsPath) -> AppResult<String> {
+    let Some(raw) = cursor else {
+        return Ok(physical.descendant_bounds().0);
+    };
+    let cursor = FsPath::parse(raw).map_err(AppError::invalid_path)?;
+    if cursor == *prefix || !cursor.is_same_or_descendant_of(prefix) {
+        return Err(AppError::invalid_request(
+            "cursor must be a path under the prefix",
+        ));
+    }
+    Ok(cursor.rebase(prefix, physical).as_str().to_owned())
+}
+
+/// Readable files under `prefix` in byte order, shown under the requested prefix, from after
+/// the request's `cursor`; with `include_links_and_anchors`, also the links whose target is
+/// visible and the readable anchors. Links below the prefix are not followed; those on the
+/// way to it must be readable.
+async fn read_prefix(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &ReadBatchRequest,
+    prefix: &FsPath,
+    budget: &mut Budget,
+) -> AppResult<Vec<ReadBatchLine>> {
+    check_requested_path(caller, prefix)?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let resolved = resolve(
+        &mut tx,
+        tenant,
+        prefix,
+        FollowFinal::Yes,
+        state.config.limits.links.max_link_hops,
+    )
+    .await?;
+    let mut access = Access::new(tenant, caller);
+    access.check_route(&mut tx, &resolved).await?;
+    let mut after = walk_start(request.cursor.as_deref(), prefix, &resolved.physical)?;
+    let (_, upper) = resolved.physical.descendant_bounds();
+    let kinds: &[NodeKind] = if request.include_links_and_anchors {
+        &ALL_KINDS
+    } else {
+        &FILE_KINDS
+    };
+    let readable = access.readable(&mut tx).await?;
+    let mut lines = Vec::new();
+    loop {
+        let page: Vec<PrefixRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes
+             FROM {NODE_FROM}
+             WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = ANY($6)
+               AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
+             ORDER BY n.path LIMIT $5"
+        )))
+        .bind(tenant)
+        .bind(&after)
+        .bind(&upper)
+        .bind(readable.as_deref())
+        .bind(PREFIX_PAGE)
+        .bind(kinds)
+        .fetch_all(&mut *tx)
+        .await?;
+        let Some(last) = page.last() else { break };
+        // Rows left out below (hidden links) still advance the walk; only a short page ends it.
+        after = last.node.path.clone();
+        let full_page = page.len() as i64 == PREFIX_PAGE;
+
+        let mut candidates = Vec::with_capacity(page.len());
+        for row in &page {
+            // The walk returns only readable files and anchors; a link also needs its target.
+            if !access.can_see_target(&mut tx, &row.node).await? {
+                continue;
+            }
+            let can_write = access.perm(&mut tx, row.node.acl_node_id).await?.write;
+            candidates.push(Candidate::Entry {
+                shown: stored_path(&row.node.path)?.rebase(&resolved.physical, prefix),
+                node: &row.node,
+                can_write,
+                content_bytes: row
+                    .content_bytes
+                    .map(|bytes| usize::try_from(bytes).unwrap_or(0))
+                    .filter(|bytes| inline_fits(*bytes, request.inline_max_bytes)),
+            });
+        }
+        lines.extend(fill_lines(&mut tx, tenant, candidates, budget).await?);
+        if !budget.complete || !full_page {
+            break;
+        }
+    }
+    tx.commit().await?;
+    Ok(lines)
+}

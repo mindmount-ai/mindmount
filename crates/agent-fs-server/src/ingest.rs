@@ -1,0 +1,180 @@
+use std::fmt::Display;
+
+use bytes::Bytes;
+use futures::{Stream, StreamExt};
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use crate::blobs::{BlobKey, BlobStore, BlobUpload};
+use crate::error::{AppError, AppResult};
+
+#[derive(Debug)]
+pub enum Stored {
+    Inline(String),
+    Blob(BlobKey),
+}
+
+#[derive(Debug)]
+pub struct Ingested {
+    pub stored: Stored,
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
+pub struct IngestLimits {
+    pub inline_max: usize,
+    pub max_file_bytes: u64,
+    /// The blob store bounds its memory only for writes of at most this size.
+    pub part_bytes: usize,
+    pub key_prefix: String,
+}
+
+struct Progress {
+    hasher: Sha256,
+    size: u64,
+    max_file_bytes: u64,
+}
+
+impl Progress {
+    fn absorb(&mut self, chunk: &[u8]) -> AppResult<()> {
+        self.size += chunk.len() as u64;
+        if self.size > self.max_file_bytes {
+            return Err(AppError::too_large(format!(
+                "file exceeds {} bytes",
+                self.max_file_bytes
+            )));
+        }
+        self.hasher.update(chunk);
+        Ok(())
+    }
+}
+
+/// Valid UTF-8, but PostgreSQL `TEXT` cannot store it, so such content goes to a blob.
+const NUL: u8 = 0;
+
+fn interrupted(error: impl Display) -> AppError {
+    AppError::invalid_request(format!("upload interrupted: {error}"))
+}
+
+fn verify_digest(actual: &[u8; 32], expected: Option<[u8; 32]>) -> AppResult<()> {
+    match expected {
+        Some(expected) if &expected != actual => Err(AppError::invalid_request(
+            "Content-Digest does not match the uploaded content",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Buffers at most `inline_max` bytes. If the body ends within that and is UTF-8 without a
+/// NUL byte, it is stored inline. Otherwise the buffered prefix and the rest of the stream go to object
+/// storage, hashed chunk by chunk. The multipart upload is aborted on every error path, so
+/// a failed ingest leaves no object behind.
+pub async fn ingest<S, E>(
+    mut body: S,
+    blobs: &dyn BlobStore,
+    tenant: Uuid,
+    limits: &IngestLimits,
+    expected_sha256: Option<[u8; 32]>,
+    upload_slots: &Semaphore,
+) -> AppResult<Ingested>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Display,
+{
+    let mut progress = Progress {
+        hasher: Sha256::new(),
+        size: 0,
+        max_file_bytes: limits.max_file_bytes,
+    };
+    let mut head: Vec<u8> = Vec::new();
+    let mut overflow: Option<Bytes> = None;
+
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(interrupted)?;
+        progress.absorb(&chunk)?;
+        if head.len() + chunk.len() > limits.inline_max {
+            overflow = Some(chunk);
+            break;
+        }
+        head.extend_from_slice(&chunk);
+    }
+
+    if overflow.is_none() && !head.contains(&NUL) {
+        match String::from_utf8(head) {
+            Ok(text) => {
+                let sha256: [u8; 32] = progress.hasher.finalize().into();
+                verify_digest(&sha256, expected_sha256)?;
+                return Ok(Ingested {
+                    stored: Stored::Inline(text),
+                    sha256,
+                    size: progress.size,
+                });
+            }
+            Err(not_utf8) => head = not_utf8.into_bytes(),
+        }
+    }
+
+    let _permit = upload_slots
+        .acquire()
+        .await
+        .map_err(|_| AppError::unavailable("server shutting down"))?;
+    let key = BlobKey::for_new_blob(&limits.key_prefix, tenant);
+    let mut upload = blobs.start_upload(&key).await?;
+    let pumped = pump(
+        upload.as_mut(),
+        limits.part_bytes,
+        Bytes::from(head),
+        overflow,
+        &mut body,
+        &mut progress,
+    )
+    .await;
+    let sha256: [u8; 32] = progress.hasher.finalize().into();
+    if let Err(error) = pumped.and_then(|()| verify_digest(&sha256, expected_sha256)) {
+        let _ = upload.abort().await;
+        return Err(error);
+    }
+    upload.finish().await?;
+    Ok(Ingested {
+        stored: Stored::Blob(key),
+        sha256,
+        size: progress.size,
+    })
+}
+
+async fn write_in_parts(
+    upload: &mut dyn BlobUpload,
+    part_bytes: usize,
+    mut chunk: Bytes,
+) -> AppResult<()> {
+    while !chunk.is_empty() {
+        let part = chunk.split_to(part_bytes.min(chunk.len()));
+        upload.write(part).await?;
+    }
+    Ok(())
+}
+
+async fn pump<S, E>(
+    upload: &mut dyn BlobUpload,
+    part_bytes: usize,
+    head: Bytes,
+    overflow: Option<Bytes>,
+    body: &mut S,
+    progress: &mut Progress,
+) -> AppResult<()>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Display,
+{
+    write_in_parts(upload, part_bytes, head).await?;
+    if let Some(chunk) = overflow {
+        write_in_parts(upload, part_bytes, chunk).await?;
+    }
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(interrupted)?;
+        progress.absorb(&chunk)?;
+        write_in_parts(upload, part_bytes, chunk).await?;
+    }
+    Ok(())
+}

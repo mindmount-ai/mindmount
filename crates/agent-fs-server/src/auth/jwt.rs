@@ -1,0 +1,790 @@
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use agent_fs_proto::path::FsPath;
+use anyhow::Context;
+use axum::http::{HeaderMap, header};
+use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
+use reqwest::Url;
+use serde::Deserialize;
+
+use super::{Authenticate, Caller, Scopes, is_valid_tenant_id};
+use crate::config::{AuthConfig, AuthMode, IssuerConfig, IssuerKeys};
+use crate::error::{AppError, AppResult};
+
+const CLOCK_SKEW_SECS: u64 = 60;
+const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const MIN_HS256_SECRET_BYTES: usize = 32;
+const JWKS_REFRESH: Duration = Duration::from_secs(600);
+/// A token naming an unknown key id refetches the JWKS at most this often per issuer, so
+/// forged key ids cannot make the server hammer the issuer.
+const JWKS_ON_DEMAND_INTERVAL: Duration = Duration::from_secs(30);
+const ASYMMETRIC_ALGORITHMS: [Algorithm; 3] =
+    [Algorithm::EdDSA, Algorithm::ES256, Algorithm::RS256];
+
+#[derive(Deserialize)]
+struct Claims {
+    sub: String,
+    tenant: String,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+}
+
+struct VerifyKey {
+    kid: Option<String>,
+    algorithm: Algorithm,
+    key: DecodingKey,
+}
+
+pub struct TrustedIssuer {
+    issuer: String,
+    audience: String,
+    keys: RwLock<Vec<VerifyKey>>,
+    /// Set for a JWKS issuer, whose keys can be refetched when a token names an unknown key.
+    jwks: Option<JwksSource>,
+}
+
+impl TrustedIssuer {
+    pub fn from_public_pem(issuer: String, audience: String, pem: &str) -> anyhow::Result<Self> {
+        let key = pem_key(pem)?;
+        Ok(Self {
+            issuer,
+            audience,
+            keys: RwLock::new(vec![key]),
+            jwks: None,
+        })
+    }
+
+    fn from_hs256_secret(issuer: String, audience: String, secret: &[u8]) -> Self {
+        let key = VerifyKey {
+            kid: None,
+            algorithm: Algorithm::HS256,
+            key: DecodingKey::from_secret(secret),
+        };
+        Self {
+            issuer,
+            audience,
+            keys: RwLock::new(vec![key]),
+            jwks: None,
+        }
+    }
+
+    async fn from_jwks(
+        client: &reqwest::Client,
+        config: &IssuerConfig,
+        url: Url,
+    ) -> anyhow::Result<Self> {
+        let keys = fetch_jwks(client, url.as_str())
+            .await
+            .with_context(|| format!("fetching JWKS for issuer {}", config.issuer))?;
+        Ok(Self {
+            issuer: config.issuer.clone(),
+            audience: config.audience.clone(),
+            keys: RwLock::new(keys),
+            jwks: Some(JwksSource {
+                client: client.clone(),
+                url: url.into(),
+                last_on_demand_fetch: tokio::sync::Mutex::new(None),
+            }),
+        })
+    }
+
+    fn replace_keys(&self, keys: Vec<VerifyKey>) {
+        *self.keys.write().expect("issuer keys lock") = keys;
+    }
+
+    fn knows_kid(&self, kid: &str) -> bool {
+        self.keys
+            .read()
+            .expect("issuer keys lock")
+            .iter()
+            .any(|key| key.kid.as_deref() == Some(kid))
+    }
+
+    /// Keeps the previous keys when the fetch fails or returns none usable.
+    async fn refetch(&self, client: &reqwest::Client, url: &str) -> bool {
+        match fetch_jwks(client, url).await {
+            Ok(fresh) if !fresh.is_empty() => {
+                self.replace_keys(fresh);
+                true
+            }
+            Ok(_) => {
+                tracing::warn!(%url, "JWKS returned no usable keys; keeping previous keys");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%url, %error, "JWKS refresh failed; keeping previous keys");
+                false
+            }
+        }
+    }
+
+    /// Whether this JWKS issuer has `kid` now: another request may have fetched it since the
+    /// token was checked, or the issuer rotated it in and this call refetches. One fetch runs
+    /// at a time per issuer, and callers wait for it rather than being turned away.
+    async fn obtain_kid(&self, kid: &str) -> bool {
+        let Some(source) = &self.jwks else {
+            return false;
+        };
+        if self.knows_kid(kid) {
+            return true;
+        }
+        let mut last_fetch = source.last_on_demand_fetch.lock().await;
+        if self.knows_kid(kid) {
+            return true;
+        }
+        let now = Instant::now();
+        if !on_demand_fetch_due(*last_fetch, now) {
+            return false;
+        }
+        *last_fetch = Some(now);
+        self.refetch(&source.client, &source.url).await && self.knows_kid(kid)
+    }
+}
+
+struct JwksSource {
+    client: reqwest::Client,
+    url: String,
+    /// Held while an on-demand fetch runs, so concurrent callers share it.
+    last_on_demand_fetch: tokio::sync::Mutex<Option<Instant>>,
+}
+
+fn on_demand_fetch_due(last_fetch: Option<Instant>, now: Instant) -> bool {
+    last_fetch.is_none_or(|at| now.saturating_duration_since(at) >= JWKS_ON_DEMAND_INTERVAL)
+}
+
+fn pem_key(pem: &str) -> anyhow::Result<VerifyKey> {
+    let bytes = pem.as_bytes();
+    if let Ok(key) = DecodingKey::from_ed_pem(bytes) {
+        return Ok(VerifyKey {
+            kid: None,
+            algorithm: Algorithm::EdDSA,
+            key,
+        });
+    }
+    if let Ok(key) = DecodingKey::from_ec_pem(bytes) {
+        return Ok(VerifyKey {
+            kid: None,
+            algorithm: Algorithm::ES256,
+            key,
+        });
+    }
+    if let Ok(key) = DecodingKey::from_rsa_pem(bytes) {
+        return Ok(VerifyKey {
+            kid: None,
+            algorithm: Algorithm::RS256,
+            key,
+        });
+    }
+    anyhow::bail!("unsupported public key: expected an Ed25519, P-256, or RSA PEM")
+}
+
+fn jwks_keys(set: &JwkSet) -> Vec<VerifyKey> {
+    set.keys
+        .iter()
+        .filter_map(|jwk| {
+            let algorithm =
+                match (jwk.common.key_algorithm, &jwk.algorithm) {
+                    (Some(KeyAlgorithm::EdDSA), _)
+                    | (None, AlgorithmParameters::OctetKeyPair(_)) => Algorithm::EdDSA,
+                    (Some(KeyAlgorithm::ES256), _)
+                    | (None, AlgorithmParameters::EllipticCurve(_)) => Algorithm::ES256,
+                    (Some(KeyAlgorithm::RS256), _) | (None, AlgorithmParameters::RSA(_)) => {
+                        Algorithm::RS256
+                    }
+                    _ => return None,
+                };
+            let key = DecodingKey::from_jwk(jwk).ok()?;
+            Some(VerifyKey {
+                kid: jwk.common.key_id.clone(),
+                algorithm,
+                key,
+            })
+        })
+        .collect()
+}
+
+async fn fetch_jwks(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<VerifyKey>> {
+    let set: JwkSet = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(jwks_keys(&set))
+}
+
+pub struct JwtAuthenticator {
+    issuers: Vec<Arc<TrustedIssuer>>,
+    allow_hs256: bool,
+}
+
+impl JwtAuthenticator {
+    pub fn new(issuers: Vec<Arc<TrustedIssuer>>, allow_hs256: bool) -> Self {
+        Self {
+            issuers,
+            allow_hs256,
+        }
+    }
+
+    pub async fn from_config(config: &AuthConfig) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !config.issuers.is_empty(),
+            "auth.mode = jwt needs at least one [[auth.issuers]]"
+        );
+        let client = reqwest::Client::builder()
+            .timeout(JWKS_FETCH_TIMEOUT)
+            .build()?;
+        let mut issuers = Vec::new();
+        for issuer in &config.issuers {
+            issuers.push(load_issuer(&client, issuer, config.allow_hs256).await?);
+        }
+        Ok(Self::new(issuers, config.allow_hs256))
+    }
+
+    fn algorithm_allowed(&self, algorithm: Algorithm) -> bool {
+        ASYMMETRIC_ALGORITHMS.contains(&algorithm)
+            || (self.allow_hs256 && algorithm == Algorithm::HS256)
+    }
+
+    fn verify(&self, token: &str) -> Option<Claims> {
+        let header = decode_header(token).ok()?;
+        if !self.algorithm_allowed(header.alg) {
+            return None;
+        }
+        for issuer in &self.issuers {
+            let keys = issuer.keys.read().expect("issuer keys lock");
+            let candidates = keys
+                .iter()
+                .filter(|k| k.algorithm == header.alg)
+                .filter(|k| header.kid.is_none() || k.kid.is_none() || k.kid == header.kid);
+            for candidate in candidates {
+                let mut validation = Validation::new(header.alg);
+                validation.set_issuer(&[&issuer.issuer]);
+                validation.set_audience(&[&issuer.audience]);
+                validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+                validation.leeway = CLOCK_SKEW_SECS;
+                if let Ok(data) = decode::<Claims>(token, &candidate.key, &validation) {
+                    return Some(data.claims);
+                }
+            }
+        }
+        None
+    }
+
+    /// When verification fails for a token naming a key id, each JWKS issuer makes sure it
+    /// has that key (refetching at most once per `JWKS_ON_DEMAND_INTERVAL`), and the token is
+    /// verified again if any issuer has it.
+    async fn verify_with_refresh(&self, token: &str) -> Option<Claims> {
+        if let Some(claims) = self.verify(token) {
+            return Some(claims);
+        }
+        let header = decode_header(token).ok()?;
+        let kid = header.kid.filter(|_| self.algorithm_allowed(header.alg))?;
+        let mut obtained = false;
+        for issuer in &self.issuers {
+            obtained |= issuer.obtain_kid(&kid).await;
+        }
+        if obtained { self.verify(token) } else { None }
+    }
+}
+
+/// Returns an `Arc` because a JWKS issuer is shared with its background refresher.
+async fn load_issuer(
+    client: &reqwest::Client,
+    config: &IssuerConfig,
+    allow_hs256: bool,
+) -> anyhow::Result<Arc<TrustedIssuer>> {
+    match config.keys()? {
+        Some(IssuerKeys::PublicKeyFile(file)) => {
+            let pem = std::fs::read_to_string(file)?;
+            Ok(Arc::new(TrustedIssuer::from_public_pem(
+                config.issuer.clone(),
+                config.audience.clone(),
+                &pem,
+            )?))
+        }
+        Some(IssuerKeys::Jwks(url)) => {
+            let issuer = Arc::new(TrustedIssuer::from_jwks(client, config, url).await?);
+            spawn_jwks_refresh(Arc::clone(&issuer));
+            Ok(issuer)
+        }
+        None => load_hs256_issuer(config, allow_hs256),
+    }
+}
+
+fn load_hs256_issuer(
+    config: &IssuerConfig,
+    allow_hs256: bool,
+) -> anyhow::Result<Arc<TrustedIssuer>> {
+    let (true, Some(env_name)) = (allow_hs256, &config.hs256_secret_env) else {
+        anyhow::bail!(
+            "issuer {} needs public_key_file, jwks_url, or (with allow_hs256) hs256_secret_env",
+            config.issuer
+        );
+    };
+    let secret = read_secret_env(env_name).with_context(|| {
+        format!(
+            "issuer {}: reading hs256_secret_env {env_name}",
+            config.issuer
+        )
+    })?;
+    validate_hs256_secret(&secret)
+        .with_context(|| format!("issuer {}: hs256_secret_env {env_name}", config.issuer))?;
+    Ok(Arc::new(TrustedIssuer::from_hs256_secret(
+        config.issuer.clone(),
+        config.audience.clone(),
+        secret.as_bytes(),
+    )))
+}
+
+/// `VarError::NotUnicode` displays the value, so the error is rebuilt without it.
+fn read_secret_env(name: &str) -> anyhow::Result<String> {
+    std::env::var(name).map_err(|error| match error {
+        std::env::VarError::NotPresent => anyhow::anyhow!("environment variable {name} is not set"),
+        std::env::VarError::NotUnicode(_) => {
+            anyhow::anyhow!("environment variable {name} is not valid UTF-8")
+        }
+    })
+}
+
+fn validate_hs256_secret(secret: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        secret.len() >= MIN_HS256_SECRET_BYTES,
+        "HS256 secret must be at least {MIN_HS256_SECRET_BYTES} bytes"
+    );
+    Ok(())
+}
+
+fn spawn_jwks_refresh(issuer: Arc<TrustedIssuer>) {
+    tokio::spawn(async move {
+        let Some(source) = &issuer.jwks else {
+            return;
+        };
+        let mut interval = tokio::time::interval(JWKS_REFRESH);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            issuer.refetch(&source.client, &source.url).await;
+        }
+    });
+}
+
+fn bearer_token(headers: &HeaderMap) -> AppResult<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or_else(|| AppError::unauthenticated("missing bearer token"))
+}
+
+#[async_trait::async_trait]
+impl Authenticate for JwtAuthenticator {
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
+        let token = bearer_token(headers)?;
+        let claims = self
+            .verify_with_refresh(token)
+            .await
+            .ok_or_else(|| AppError::unauthenticated("invalid or expired token"))?;
+        if !is_valid_tenant_id(&claims.tenant) {
+            return Err(AppError::unauthenticated(
+                "token has an invalid tenant claim",
+            ));
+        }
+        let paths = claims
+            .paths
+            .map(|raw| {
+                raw.iter()
+                    .map(|p| FsPath::parse(p))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()
+            .map_err(|_| AppError::unauthenticated("token has an invalid paths claim"))?;
+        Ok(Caller {
+            tenant: claims.tenant,
+            principal: claims.sub,
+            groups: claims.groups,
+            scopes: Scopes::parse(&claims.scope),
+            paths,
+            root: false,
+        })
+    }
+
+    fn mode(&self) -> AuthMode {
+        AuthMode::Jwt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::{HeaderMap, HeaderValue, header};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    use super::*;
+    use crate::auth::Authenticate;
+    use crate::auth::dev::{TokenRequest, generate_keypair, mint_token};
+
+    const ISSUER: &str = "https://issuer.test";
+    const AUDIENCE: &str = "agent-fs";
+
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    fn request(expires_at: i64) -> TokenRequest {
+        TokenRequest {
+            issuer: ISSUER.into(),
+            audience: AUDIENCE.into(),
+            tenant: "acme".into(),
+            subject: "user_1".into(),
+            groups: vec!["team_a".into()],
+            scope: "fs:read fs:write".into(),
+            paths: Some(vec!["/projects/p-1".into()]),
+            expires_at,
+        }
+    }
+
+    fn bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers
+    }
+
+    fn authenticator(public_pem: &str, audience: &str) -> JwtAuthenticator {
+        let keys =
+            TrustedIssuer::from_public_pem(ISSUER.into(), audience.into(), public_pem).unwrap();
+        JwtAuthenticator::new(vec![Arc::new(keys)], false)
+    }
+
+    #[tokio::test]
+    async fn accepts_a_valid_token() {
+        let keys = generate_keypair();
+        let token = mint_token(&keys.private_pem, &request(now() + 300)).unwrap();
+        let caller = authenticator(&keys.public_pem, AUDIENCE)
+            .authenticate(&bearer(&token))
+            .await
+            .unwrap();
+        assert_eq!(caller.tenant, "acme");
+        assert_eq!(caller.principal, "user_1");
+        assert_eq!(caller.groups, vec!["team_a".to_string()]);
+        assert!(caller.scopes.read && caller.scopes.write && !caller.scopes.admin);
+        assert_eq!(caller.paths.unwrap()[0].as_str(), "/projects/p-1");
+        assert!(!caller.root);
+    }
+
+    #[tokio::test]
+    async fn rejects_expired_wrong_audience_and_missing_tokens() {
+        let keys = generate_keypair();
+        let expired = mint_token(&keys.private_pem, &request(now() - 600)).unwrap();
+        assert!(
+            authenticator(&keys.public_pem, AUDIENCE)
+                .authenticate(&bearer(&expired))
+                .await
+                .is_err()
+        );
+
+        let valid = mint_token(&keys.private_pem, &request(now() + 300)).unwrap();
+        assert!(
+            authenticator(&keys.public_pem, "other")
+                .authenticate(&bearer(&valid))
+                .await
+                .is_err()
+        );
+        assert!(
+            authenticator(&keys.public_pem, AUDIENCE)
+                .authenticate(&HeaderMap::new())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_token_signed_by_another_key() {
+        let signer = generate_keypair();
+        let other = generate_keypair();
+        let token = mint_token(&signer.private_pem, &request(now() + 300)).unwrap();
+        assert!(
+            authenticator(&other.public_pem, AUDIENCE)
+                .authenticate(&bearer(&token))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_alg_none_and_unconfigured_hs256() {
+        let keys = generate_keypair();
+        let claims = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({"iss": ISSUER, "aud": AUDIENCE, "exp": now() + 300,
+                               "sub": "x", "tenant": "t", "scope": "fs:admin"})
+            .to_string(),
+        );
+        let none = format!(
+            "{}.{claims}.",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#)
+        );
+        assert!(
+            authenticator(&keys.public_pem, AUDIENCE)
+                .authenticate(&bearer(&none))
+                .await
+                .is_err()
+        );
+
+        let hs = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &serde_json::json!({"iss": ISSUER, "aud": AUDIENCE, "exp": now() + 300,
+                                "sub": "x", "tenant": "t", "scope": "fs:admin"}),
+            &jsonwebtoken::EncodingKey::from_secret(b"secret"),
+        )
+        .unwrap();
+        assert!(
+            authenticator(&keys.public_pem, AUDIENCE)
+                .authenticate(&bearer(&hs))
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_utf8_hs256_secret_is_rejected_without_echoing_it() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        const ENV_NAME: &str = "AGENT_FS_TEST_NON_UTF8_HS256_SECRET";
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var(ENV_NAME, OsStr::from_bytes(b"do-not-print-me-\xff")) };
+        let config = IssuerConfig {
+            issuer: ISSUER.into(),
+            audience: AUDIENCE.into(),
+            jwks_url: None,
+            public_key_file: None,
+            hs256_secret_env: Some(ENV_NAME.into()),
+        };
+        let error = load_issuer(&reqwest::Client::new(), &config, true)
+            .await
+            .err()
+            .expect("a non-UTF-8 secret is rejected");
+        let message = format!("{error:#} {error:?}");
+        assert!(!message.contains("do-not-print-me"), "{message}");
+        assert!(message.contains("not valid UTF-8"), "{message}");
+    }
+
+    #[test]
+    fn short_or_empty_hs256_secrets_are_rejected() {
+        assert!(validate_hs256_secret("").is_err());
+        assert!(validate_hs256_secret(&"s".repeat(MIN_HS256_SECRET_BYTES - 1)).is_err());
+        assert!(validate_hs256_secret(&"s".repeat(MIN_HS256_SECRET_BYTES)).is_ok());
+    }
+
+    /// A JWKS endpoint whose key set the test replaces, counting how often it is fetched.
+    struct JwksServer {
+        url: String,
+        keys: Arc<std::sync::Mutex<serde_json::Value>>,
+        fetches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl JwksServer {
+        async fn start(keys: serde_json::Value) -> Self {
+            let keys = Arc::new(std::sync::Mutex::new(keys));
+            let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (served_keys, counter) = (Arc::clone(&keys), Arc::clone(&fetches));
+            let app = axum::Router::new().route(
+                "/jwks",
+                axum::routing::get(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let body = served_keys.lock().unwrap().clone();
+                    async move { axum::Json(body) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            Self { url, keys, fetches }
+        }
+
+        fn serve(&self, keys: serde_json::Value) {
+            *self.keys.lock().unwrap() = keys;
+        }
+
+        fn fetches(&self) -> usize {
+            self.fetches.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// An Ed25519 signing key published under `kid`.
+    struct KidKey {
+        kid: &'static str,
+        signing: ed25519_dalek::SigningKey,
+    }
+
+    impl KidKey {
+        fn new(kid: &'static str) -> Self {
+            Self {
+                kid,
+                signing: ed25519_dalek::SigningKey::from_bytes(&rand::random()),
+            }
+        }
+
+        fn jwk(&self) -> serde_json::Value {
+            serde_json::json!({
+                "kty": "OKP", "crv": "Ed25519", "alg": "EdDSA", "use": "sig", "kid": self.kid,
+                "x": URL_SAFE_NO_PAD.encode(self.signing.verifying_key().to_bytes()),
+            })
+        }
+
+        fn token(&self) -> String {
+            use ed25519_dalek::pkcs8::EncodePrivateKey;
+            let der = self.signing.to_pkcs8_der().unwrap();
+            let mut header = jsonwebtoken::Header::new(Algorithm::EdDSA);
+            header.kid = Some(self.kid.to_owned());
+            let claims = serde_json::json!({"iss": ISSUER, "aud": AUDIENCE, "exp": now() + 300,
+                                            "sub": "x", "tenant": "t", "scope": "fs:read"});
+            jsonwebtoken::encode(
+                &header,
+                &claims,
+                &jsonwebtoken::EncodingKey::from_ed_der(der.as_bytes()),
+            )
+            .unwrap()
+        }
+    }
+
+    fn key_set(keys: &[&KidKey]) -> serde_json::Value {
+        serde_json::json!({ "keys": keys.iter().map(|key| key.jwk()).collect::<Vec<_>>() })
+    }
+
+    #[test]
+    fn an_on_demand_fetch_is_due_once_per_interval() {
+        let start = Instant::now();
+        assert!(on_demand_fetch_due(None, start));
+        assert!(!on_demand_fetch_due(Some(start), start));
+        assert!(!on_demand_fetch_due(
+            Some(start),
+            start + JWKS_ON_DEMAND_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(on_demand_fetch_due(
+            Some(start),
+            start + JWKS_ON_DEMAND_INTERVAL
+        ));
+    }
+
+    fn jwks_config(url: &str) -> AuthConfig {
+        AuthConfig {
+            mode: AuthMode::Jwt,
+            issuers: vec![IssuerConfig {
+                issuer: ISSUER.into(),
+                audience: AUDIENCE.into(),
+                jwks_url: Some(url.to_owned()),
+                public_key_file: None,
+                hs256_secret_env: None,
+            }],
+            allow_hs256: false,
+        }
+    }
+
+    /// Requests that arrive together with a rotated-in key share one fetch, and each is
+    /// accepted once the key is there, instead of all but the first being turned away.
+    #[tokio::test]
+    async fn concurrent_requests_with_a_new_kid_share_one_fetch() {
+        let (first, rotated) = (KidKey::new("a"), KidKey::new("b"));
+        let server = JwksServer::start(key_set(&[&first])).await;
+        let authenticator = JwtAuthenticator::from_config(&jwks_config(&server.url))
+            .await
+            .unwrap();
+        server.serve(key_set(&[&first, &rotated]));
+
+        let (one, two, three) = (
+            bearer(&rotated.token()),
+            bearer(&rotated.token()),
+            bearer(&rotated.token()),
+        );
+        let (one, two, three) = tokio::join!(
+            authenticator.authenticate(&one),
+            authenticator.authenticate(&two),
+            authenticator.authenticate(&three),
+        );
+        assert!(one.is_ok() && two.is_ok() && three.is_ok());
+        assert_eq!(
+            server.fetches(),
+            2,
+            "the startup fetch and one shared refetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kid_refetches_the_jwks_at_most_once_per_interval() {
+        let (first, rotated, later) = (KidKey::new("a"), KidKey::new("b"), KidKey::new("c"));
+        let server = JwksServer::start(key_set(&[&first])).await;
+        let authenticator = JwtAuthenticator::from_config(&jwks_config(&server.url))
+            .await
+            .unwrap();
+        assert_eq!(server.fetches(), 1, "the startup fetch");
+        assert!(
+            authenticator
+                .authenticate(&bearer(&first.token()))
+                .await
+                .is_ok()
+        );
+        assert_eq!(server.fetches(), 1, "a known kid needs no fetch");
+
+        server.serve(key_set(&[&first, &rotated]));
+        assert!(
+            authenticator
+                .authenticate(&bearer(&rotated.token()))
+                .await
+                .is_ok(),
+            "a rotated-in key is fetched on demand"
+        );
+        assert_eq!(server.fetches(), 2);
+
+        server.serve(key_set(&[&first, &rotated, &later]));
+        assert!(
+            authenticator
+                .authenticate(&bearer(&later.token()))
+                .await
+                .is_err(),
+            "a second unknown kid within the interval does not refetch"
+        );
+        assert_eq!(server.fetches(), 2);
+        assert!(
+            authenticator
+                .authenticate(&bearer(&first.token()))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_blank_padded_or_oversized_tenant_claim() {
+        let keys = generate_keypair();
+        for tenant in [
+            String::new(),
+            "   ".into(),
+            " acme".into(),
+            "acme ".into(),
+            "t".repeat(256),
+        ] {
+            let mut claims = request(now() + 300);
+            claims.tenant = tenant;
+            let token = mint_token(&keys.private_pem, &claims).unwrap();
+            assert!(
+                authenticator(&keys.public_pem, AUDIENCE)
+                    .authenticate(&bearer(&token))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}

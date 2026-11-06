@@ -1,0 +1,427 @@
+//! The OpenAPI document, Prometheus metrics, and request spans.
+
+mod common;
+
+use agent_fs_proto::wire::TENANT_HEADER;
+use std::sync::{Mutex, OnceLock};
+
+use reqwest::Method;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::{Layer, Registry};
+
+/// Every `/v1` path routed in `api::routes`.
+const EXPECTED_PATHS: [&str; 21] = [
+    "/v1/files/{path}",
+    "/v1/stat",
+    "/v1/list",
+    "/v1/glob",
+    "/v1/grep",
+    "/v1/tree",
+    "/v1/changes",
+    "/v1/versions",
+    "/v1/restore",
+    "/v1/tenant/settings",
+    "/v1/acl",
+    "/v1/acl/readable-ids",
+    "/v1/anchors",
+    "/v1/links",
+    "/v1/edit",
+    "/v1/metadata",
+    "/v1/move",
+    "/v1/delete-folder",
+    "/v1/write-batch",
+    "/v1/read-batch",
+    "/v1/lookup",
+];
+
+/// The method routes in `api::routes`: files GET/HEAD/PUT/DELETE/POST (5), settings GET/PUT (2),
+/// acl GET/PUT/DELETE (3), anchors PUT/DELETE (2), links POST/DELETE (2), and one each for
+/// the other 16 paths.
+const EXPECTED_OPERATIONS: usize = 30;
+
+const OPENAPI_METHODS: [&str; 5] = ["get", "head", "put", "post", "delete"];
+const OPENAPI_PATCH: &str = "patch";
+
+async fn openapi_document(app: &common::TestApp) -> serde_json::Value {
+    app.client
+        .get(app.url("/v1/openapi.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn openapi_lists_every_operation() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let paths = document["paths"].as_object().unwrap();
+    for path in EXPECTED_PATHS {
+        assert!(paths.contains_key(path), "missing {path}");
+    }
+    assert_eq!(paths.len(), EXPECTED_PATHS.len(), "{:?}", paths.keys());
+    let operations: usize = paths
+        .values()
+        .map(|ops| ops.as_object().unwrap().len())
+        .sum();
+    assert_eq!(operations, EXPECTED_OPERATIONS);
+}
+
+fn collect_refs(value: &serde_json::Value, refs: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(reference)) = map.get("$ref") {
+                refs.push(reference.clone());
+            }
+            map.values().for_each(|child| collect_refs(child, refs));
+        }
+        serde_json::Value::Array(items) => items.iter().for_each(|child| collect_refs(child, refs)),
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn openapi_is_version_3_1_and_every_schema_reference_resolves() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    assert!(
+        document["openapi"].as_str().unwrap().starts_with("3.1"),
+        "{}",
+        document["openapi"]
+    );
+    let schemas = document["components"]["schemas"].as_object().unwrap();
+    let mut refs = Vec::new();
+    collect_refs(&document, &mut refs);
+    assert!(!refs.is_empty());
+    for reference in refs {
+        let name = reference
+            .strip_prefix("#/components/schemas/")
+            .unwrap_or_else(|| panic!("unexpected reference {reference}"));
+        assert!(schemas.contains_key(name), "unresolved {reference}");
+    }
+}
+
+/// Each documented operation reaches a handler: the router neither rejects the method (405)
+/// nor falls through to its empty-bodied 404.
+#[tokio::test]
+async fn every_documented_operation_is_routed() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    for (path, operations) in document["paths"].as_object().unwrap() {
+        let url_path = path.replace("{path}", "routed-check.md");
+        for method in operations.as_object().unwrap().keys() {
+            assert!(
+                OPENAPI_METHODS.contains(&method.as_str()) || method == OPENAPI_PATCH,
+                "{method} {path}"
+            );
+            let method = Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
+            let response = app
+                .client
+                .request(method.clone(), app.url(&url_path))
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            assert_ne!(status, 405, "{method} {path}");
+            if status == 404 && method != Method::HEAD {
+                let body = response.text().await.unwrap();
+                assert!(!body.is_empty(), "{method} {path} fell through the router");
+            }
+        }
+    }
+}
+
+const ALL_METHODS: [&str; 6] = ["GET", "HEAD", "PUT", "POST", "DELETE", "PATCH"];
+
+/// Router to document: every path registered in `api::routes` is documented, and every
+/// method a documented path answers is documented (axum serves HEAD with a GET handler).
+#[tokio::test]
+async fn every_routed_operation_is_documented() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let paths = document["paths"].as_object().unwrap();
+
+    let routed: Vec<String> = common::route_blocks()
+        .into_iter()
+        .map(|route| route.path.replace("{*path}", "{path}"))
+        .collect();
+    assert_eq!(routed.len(), EXPECTED_PATHS.len(), "{routed:?}");
+    for path in &routed {
+        assert!(
+            paths.contains_key(path),
+            "{path} is routed but not documented"
+        );
+    }
+
+    for (path, operations) in paths {
+        let documented: Vec<String> = operations
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|method| method.to_uppercase())
+            .collect();
+        let url_path = path.replace("{path}", "routed-check.md");
+        for method in ALL_METHODS {
+            let served_by_get = method == "HEAD" && documented.iter().any(|m| m == "GET");
+            if documented.iter().any(|m| m == method) || served_by_get {
+                continue;
+            }
+            let response = app
+                .client
+                .request(
+                    Method::from_bytes(method.as_bytes()).unwrap(),
+                    app.url(&url_path),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                405,
+                "{method} {path} is routed but not documented"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn metrics_count_requests_by_route() {
+    let app = common::TestApp::spawn().await;
+    app.root().put_text("/m.md", "x").await;
+    let body = app
+        .client
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(body.contains("agent_fs_http_requests_total"), "{body}");
+    assert!(
+        body.contains("agent_fs_http_request_duration_seconds"),
+        "{body}"
+    );
+    assert!(body.contains(r#"route="/v1/files/{*path}""#), "{body}");
+    assert!(
+        !body.contains(r#"route="/v1/files/m.md""#),
+        "raw paths are never labels: {body}"
+    );
+}
+
+/// Metrics are public, so a status must be counted as the caller saw it: a request blocked
+/// by a hidden file counts as 404, never as the 409 that would reveal the file.
+#[tokio::test]
+async fn metrics_count_the_concealed_status() {
+    let app = common::TestApp::spawn().await;
+    app.root().put_text("/vault/s.md", "x").await;
+    app.make_carrier("/vault", &[("user", "bob", true, true)])
+        .await;
+    let response = app
+        .user("alice")
+        .request(Method::DELETE, "/v1/files/vault/s.md/x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 404);
+
+    let body = app
+        .client
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let file_deletes = |status: &str| {
+        format!(
+            r#"agent_fs_http_requests_total{{method="DELETE",route="/v1/files/{{*path}}",status="{status}"}}"#
+        )
+    };
+    assert!(body.contains(&file_deletes("404")), "{body}");
+    assert!(!body.contains(&file_deletes("409")), "{body}");
+}
+
+#[tokio::test]
+async fn metrics_and_openapi_carry_the_request_id() {
+    let app = common::TestApp::spawn().await;
+    for path in ["/metrics", "/v1/openapi.json"] {
+        let response = app.client.get(app.url(path)).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert!(response.headers().contains_key("x-request-id"), "{path}");
+    }
+}
+
+/// `/metrics` is unauthenticated, so no request may add a label value of its own choosing:
+/// an arbitrary method (answered 405, and counted) is labelled `other`.
+#[tokio::test]
+async fn metrics_label_unknown_methods_as_other() {
+    let app = common::TestApp::spawn().await;
+    let invented = Method::from_bytes(b"ZZZINVENTED").unwrap();
+    let response = app
+        .client
+        .request(invented, app.url("/v1/stat?path=/"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 405);
+
+    let body = app
+        .client
+        .get(app.url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!body.contains("ZZZINVENTED"), "{body}");
+    assert!(
+        body.contains(r#"method="other",route="/v1/stat",status="405""#),
+        "{body}"
+    );
+}
+
+/// Every field recorded on any span in this test binary, as (name, value), whether set when
+/// the span opened or recorded later.
+fn recorded_span_fields() -> &'static Mutex<Vec<(String, String)>> {
+    static FIELDS: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    FIELDS.get_or_init(|| {
+        tracing::subscriber::set_global_default(Registry::default().with(SpanFieldRecorder))
+            .expect("install the span recorder");
+        Mutex::new(Vec::new())
+    })
+}
+
+fn recorded_values(field: &str) -> Vec<String> {
+    recorded_span_fields()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name == field)
+        .map(|(_, value)| value.clone())
+        .collect()
+}
+
+struct SpanFieldRecorder;
+
+impl<S: tracing::Subscriber> Layer<S> for SpanFieldRecorder {
+    fn on_new_span(&self, attributes: &Attributes<'_>, _id: &Id, _context: Context<'_, S>) {
+        attributes.record(&mut FieldVisitor);
+    }
+
+    fn on_record(&self, _id: &Id, values: &Record<'_>, _context: Context<'_, S>) {
+        values.record(&mut FieldVisitor);
+    }
+}
+
+struct FieldVisitor;
+
+impl Visit for FieldVisitor {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        recorded_span_fields()
+            .lock()
+            .unwrap()
+            .push((field.name().to_owned(), value.to_owned()));
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        let value = format!("{value:?}").trim_matches('"').to_owned();
+        recorded_span_fields()
+            .lock()
+            .unwrap()
+            .push((field.name().to_owned(), value));
+    }
+}
+
+#[tokio::test]
+async fn request_spans_carry_the_request_id() {
+    recorded_span_fields();
+    let app = common::TestApp::spawn().await;
+
+    let given = app
+        .client
+        .get(app.url("/v1/stat"))
+        .query(&[("path", "/")])
+        .header("x-request-id", "span-req-1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(given.headers()["x-request-id"], "span-req-1");
+
+    let generated = app.client.get(app.url("/health")).send().await.unwrap();
+    let generated_id = generated.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let recorded = recorded_values("request_id");
+    assert!(recorded.contains(&"span-req-1".to_owned()), "{recorded:?}");
+    assert!(recorded.contains(&generated_id), "{recorded:?}");
+}
+
+const MAX_REQUEST_ID_BYTES: usize = 128;
+
+/// Logs and traces name the route template, never the requested file path or query values.
+#[tokio::test]
+async fn request_spans_record_the_route_template_not_the_path() {
+    recorded_span_fields();
+    let app = common::TestApp::spawn().await;
+    app.root().put_text("/span-secret/plan.md", "x").await;
+    let stat = app
+        .client
+        .get(app.url("/v1/stat"))
+        .query(&[("path", "/span-secret/plan.md")])
+        .header(TENANT_HEADER, &app.tenant)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stat.status(), 200);
+
+    let fields = recorded_span_fields().lock().unwrap().clone();
+    assert!(
+        fields
+            .iter()
+            .all(|(_, value)| !value.contains("span-secret")),
+        "{fields:?}"
+    );
+    let routes = recorded_values("route");
+    assert!(
+        routes.contains(&"/v1/files/{*path}".to_owned()),
+        "{routes:?}"
+    );
+    assert!(routes.contains(&"/v1/stat".to_owned()), "{routes:?}");
+}
+
+/// An oversized incoming request id is replaced, so a caller cannot push arbitrary amounts
+/// of text into every log line and error body.
+#[tokio::test]
+async fn an_oversized_request_id_is_replaced() {
+    let app = common::TestApp::spawn().await;
+    let longest = "r".repeat(MAX_REQUEST_ID_BYTES);
+    let kept = app
+        .client
+        .get(app.url("/health"))
+        .header("x-request-id", &longest)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kept.headers()["x-request-id"], longest.as_str());
+
+    let oversized = "r".repeat(MAX_REQUEST_ID_BYTES + 1);
+    let replaced = app
+        .client
+        .get(app.url("/health"))
+        .header("x-request-id", &oversized)
+        .send()
+        .await
+        .unwrap();
+    let id = replaced.headers()["x-request-id"].to_str().unwrap();
+    assert_ne!(id, oversized);
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "{id}");
+}

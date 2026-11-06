@@ -1,0 +1,202 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use agent_fs_proto::path::FsPath;
+use serde::Deserialize;
+
+use crate::names::RejectedNames;
+
+pub const DEFAULT_ATTR_TTL: Duration = Duration::from_secs(1);
+pub const DEFAULT_NEGATIVE_TTL: Duration = Duration::from_secs(1);
+pub const DEFAULT_METADATA_FRESHNESS: Duration = Duration::from_secs(1);
+pub const DEFAULT_CACHE_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_WHOLE_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Range chunks fetched ahead of a sequential reader.
+pub const DEFAULT_READ_AHEAD_CHUNKS: usize = 4;
+pub const DEFAULT_PREFETCH_INLINE_MAX_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_MAX_IN_FLIGHT: usize = 64;
+pub const DEFAULT_SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_secs(20);
+pub const DEFAULT_ERROR_LOG_CAPACITY: usize = 100;
+pub const DEFAULT_RECURSIVE_WINDOW: Duration = Duration::from_secs(2);
+pub const DEFAULT_RECURSIVE_MIN_OPENDIRS: usize = 3;
+/// Subtree reads longer than this many pages are abandoned.
+pub const DEFAULT_SUBTREE_MAX_PAGES: usize = 50;
+/// Uploads up to this size are sent from memory, so the client can retry them.
+pub const IN_MEMORY_UPLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// The server's largest file (spec "Writing": 5 GiB); larger writes fail locally with `EFBIG`.
+pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Everything `MountCore` needs to know. Built by the CLI from flags and an optional TOML file.
+#[derive(Debug, Clone)]
+pub struct MountConfig {
+    /// The server path shown at the mount point.
+    pub root: FsPath,
+    pub read_only: bool,
+    /// Owner shown for every entry (the workload's user).
+    pub uid: u32,
+    pub gid: u32,
+    pub attr_ttl: Duration,
+    pub negative_ttl: Duration,
+    pub metadata_freshness: Duration,
+    /// Parent folder for this mount's own `mount-<random>/` work folder (content cache and
+    /// write buffers). Shared safely by several mounts; never wiped (see "Concurrency model").
+    pub cache_dir: PathBuf,
+    pub cache_capacity_bytes: u64,
+    pub whole_file_max_bytes: u64,
+    pub range_chunk_bytes: u64,
+    /// Chunks fetched ahead of a sequential reader of a large file (0: none).
+    pub read_ahead_chunks: usize,
+    pub prefetch_inline_max_bytes: u64,
+    pub max_in_flight: usize,
+    pub shutdown_flush_deadline: Duration,
+    pub error_log_capacity: usize,
+    pub recursive_window: Duration,
+    pub recursive_min_opendirs: usize,
+    pub subtree_max_pages: usize,
+    pub rejected_names: RejectedNames,
+    /// Shown in the status file (server URL); informational.
+    pub server_label: String,
+    /// Read only to report the token's expiry in the status file.
+    pub token_file: Option<PathBuf>,
+}
+
+impl MountConfig {
+    pub fn new(root: FsPath, cache_dir: PathBuf, uid: u32, gid: u32) -> Self {
+        Self {
+            root,
+            read_only: false,
+            uid,
+            gid,
+            attr_ttl: DEFAULT_ATTR_TTL,
+            negative_ttl: DEFAULT_NEGATIVE_TTL,
+            metadata_freshness: DEFAULT_METADATA_FRESHNESS,
+            cache_dir,
+            cache_capacity_bytes: DEFAULT_CACHE_CAPACITY_BYTES,
+            whole_file_max_bytes: DEFAULT_WHOLE_FILE_MAX_BYTES,
+            range_chunk_bytes: DEFAULT_RANGE_CHUNK_BYTES,
+            read_ahead_chunks: DEFAULT_READ_AHEAD_CHUNKS,
+            prefetch_inline_max_bytes: DEFAULT_PREFETCH_INLINE_MAX_BYTES,
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            shutdown_flush_deadline: DEFAULT_SHUTDOWN_FLUSH_DEADLINE,
+            error_log_capacity: DEFAULT_ERROR_LOG_CAPACITY,
+            recursive_window: DEFAULT_RECURSIVE_WINDOW,
+            recursive_min_opendirs: DEFAULT_RECURSIVE_MIN_OPENDIRS,
+            subtree_max_pages: DEFAULT_SUBTREE_MAX_PAGES,
+            rejected_names: RejectedNames::default(),
+            server_label: String::new(),
+            token_file: None,
+        }
+    }
+
+    /// Applies a TOML `--config` file. Zero TTLs are rejected: TTL 0 made `ls -l` on 20k
+    /// entries take 100k requests in the spike.
+    pub fn apply(&mut self, settings: MountSettings) -> Result<(), String> {
+        if let Some(ms) = settings.attr_ttl_ms {
+            self.attr_ttl = Duration::from_millis(greater_than_zero("attr_ttl_ms", ms)?);
+        }
+        if let Some(ms) = settings.negative_ttl_ms {
+            self.negative_ttl = Duration::from_millis(ms);
+        }
+        if let Some(ms) = settings.metadata_freshness_ms {
+            self.metadata_freshness =
+                Duration::from_millis(greater_than_zero("metadata_freshness_ms", ms)?);
+        }
+        if let Some(bytes) = settings.cache_capacity_bytes {
+            self.cache_capacity_bytes = bytes;
+        }
+        if let Some(bytes) = settings.whole_file_max_bytes {
+            self.whole_file_max_bytes = bytes;
+        }
+        if let Some(bytes) = settings.range_chunk_bytes {
+            self.range_chunk_bytes = greater_than_zero("range_chunk_bytes", bytes)?;
+        }
+        if let Some(chunks) = settings.read_ahead_chunks {
+            self.read_ahead_chunks = chunks;
+        }
+        if let Some(n) = settings.max_in_flight {
+            self.max_in_flight = n.max(1);
+        }
+        if let Some(secs) = settings.shutdown_flush_deadline_secs {
+            self.shutdown_flush_deadline = Duration::from_secs(secs);
+        }
+        if let Some(patterns) = settings.rejected_names {
+            self.rejected_names = RejectedNames::new(&patterns).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn greater_than_zero(setting: &str, value: u64) -> Result<u64, String> {
+    if value == 0 {
+        return Err(format!("{setting} must be greater than 0"));
+    }
+    Ok(value)
+}
+
+/// The optional `--config` TOML file. Every field is optional.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountSettings {
+    pub attr_ttl_ms: Option<u64>,
+    pub negative_ttl_ms: Option<u64>,
+    pub metadata_freshness_ms: Option<u64>,
+    pub cache_capacity_bytes: Option<u64>,
+    pub whole_file_max_bytes: Option<u64>,
+    pub range_chunk_bytes: Option<u64>,
+    pub read_ahead_chunks: Option<usize>,
+    pub max_in_flight: Option<usize>,
+    pub shutdown_flush_deadline_secs: Option<u64>,
+    pub rejected_names: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> MountConfig {
+        MountConfig::new(FsPath::root(), PathBuf::from("/tmp/x"), 1000, 1000)
+    }
+
+    #[test]
+    fn defaults_match_the_spec() {
+        let c = config();
+        assert_eq!(c.attr_ttl, Duration::from_secs(1));
+        assert_eq!(c.negative_ttl, Duration::from_secs(1));
+        assert_eq!(c.cache_capacity_bytes, 1 << 30);
+        assert_eq!(c.whole_file_max_bytes, 8 << 20);
+        assert_eq!(c.range_chunk_bytes, 1 << 20);
+        assert_eq!(c.read_ahead_chunks, 4);
+        assert_eq!(c.max_in_flight, 64);
+        assert_eq!(c.shutdown_flush_deadline, Duration::from_secs(20));
+        assert_eq!(c.error_log_capacity, 100);
+    }
+
+    #[test]
+    fn settings_override_and_reject_zero_ttl() {
+        let mut c = config();
+        c.apply(MountSettings {
+            attr_ttl_ms: Some(500),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(c.attr_ttl, Duration::from_millis(500));
+        assert_eq!(
+            c.apply(MountSettings {
+                attr_ttl_ms: Some(0),
+                ..Default::default()
+            }),
+            Err("attr_ttl_ms must be greater than 0".into())
+        );
+    }
+
+    #[test]
+    fn settings_reject_unknown_keys() {
+        assert!(toml_from_str("attr_ttl = 5").is_err());
+    }
+
+    fn toml_from_str(text: &str) -> Result<MountSettings, String> {
+        // `toml` is a dev-dependency only for this test; the CLI parses the file.
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+}

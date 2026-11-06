@@ -1,0 +1,39 @@
+//! The integration tests as one test binary. Each test binary starts its own Postgres
+//! and S3 containers, so one binary per file spent most of the run starting containers.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod access;
+mod acl;
+mod anchors;
+mod append;
+mod audit;
+mod batch;
+mod blobs;
+mod browse;
+mod client;
+mod concealment;
+mod concurrency;
+mod edit;
+mod errors;
+mod files_delete;
+mod files_read;
+mod files_write;
+mod folders;
+mod health;
+mod history;
+mod idempotency;
+mod ingest;
+mod isolation;
+mod jobs;
+mod links;
+mod locks;
+mod moves;
+mod resolver;
+mod schema;
+mod scopes;
+mod search;
+mod settings;
+mod tenancy;
+mod tree;

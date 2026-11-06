@@ -1,0 +1,74 @@
+# A sidecar mount shared with an unprivileged workload. Run from apps/agent-fs:
+#   docker compose -f docker/mount/compose.example.yml up -d --build
+#   docker compose -f docker/mount/compose.example.yml exec workload ls -l /workspace/fs
+#   docker compose -f docker/mount/compose.example.yml down -v
+name: agent-fs-mount-example
+
+x-share: &share_dir ${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/example
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: agent_fs }
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
+
+  s3:
+    image: adobe/s3mock:4.7.0
+    environment:
+      initialBuckets: agent-fs
+      JAVA_TOOL_OPTIONS: -Xmx192m -XX:MaxMetaspaceSize=128m
+
+  migrate:
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
+    command: ["migrate"]
+    environment:
+      AGENT_FS_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+    depends_on: { postgres: { condition: service_healthy } }
+
+  agent-fs:
+    build: { context: ../.., dockerfile: Dockerfile, target: server }
+    environment:
+      AGENT_FS_AUTH_MODE: none
+      AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+      AGENT_FS_BLOBS__BACKEND: s3
+      AGENT_FS_BLOBS__BUCKET: agent-fs
+      AGENT_FS_BLOBS__ENDPOINT: http://s3:9090
+      AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: dev
+      AWS_SECRET_ACCESS_KEY: dev
+      AWS_REGION: us-east-1
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      s3: { condition: service_started }
+
+  mount:
+    build: { context: ../.., dockerfile: Dockerfile, target: mount }
+    command: ["mount", "/shared/fs", "--uid", "1000", "--gid", "1000"]
+    environment:
+      AGENT_FS_SERVER: http://agent-fs:7070
+      AGENT_FS_TENANT: default
+    devices: ["/dev/fuse"]
+    cap_add: ["SYS_ADMIN"]
+    security_opt: ["apparmor:unconfined"]
+    volumes:
+      - type: bind
+        source: *share_dir
+        target: /shared
+        bind: { propagation: rshared, create_host_path: true }
+    healthcheck:
+      test: ["CMD", "cat", "/shared/fs/.agent-fs/status"]
+      interval: 2s
+      retries: 30
+    stop_grace_period: 30s
+    depends_on: { agent-fs: { condition: service_started } }
+
+  workload:
+    image: debian:bookworm-slim
+    user: "1000:1000"
+    command: ["sleep", "infinity"]
+    volumes:
+      - type: bind
+        source: *share_dir
+        target: /workspace
+        bind: { propagation: rslave, create_host_path: true }
+    depends_on: { mount: { condition: service_healthy } }

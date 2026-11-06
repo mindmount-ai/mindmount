@@ -1,0 +1,266 @@
+#![allow(dead_code)]
+
+pub mod proxy;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_fs_client::{Auth, Client, ClientConfig, RetryPolicy, reqwest};
+use agent_fs_mount::attr::{Ino, ROOT_INO};
+use agent_fs_mount::core::MountCore;
+use agent_fs_mount::errno::Errno;
+use agent_fs_mount::notify::RecordingNotifier;
+use agent_fs_mount::remote::RequestCounts;
+use agent_fs_mount::{Lookup, MountConfig, OpenMode};
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
+use agent_fs_testkit::TestServer;
+
+pub use agent_fs_testkit::p;
+
+pub fn write_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        ..OpenMode::default()
+    }
+}
+
+/// `>>`: append without reading.
+pub fn append_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        append: true,
+        ..OpenMode::default()
+    }
+}
+
+pub fn truncate_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        truncate: true,
+        ..OpenMode::default()
+    }
+}
+
+/// A server, a `MountCore` over it, and helpers that drive the core the way the kernel
+/// would: lookups one name at a time, then open/read/write/flush/release.
+pub struct Harness {
+    pub server: TestServer,
+    pub core: MountCore,
+    pub notifier: Arc<RecordingNotifier>,
+    _cache: tempfile::TempDir,
+}
+
+impl Harness {
+    pub async fn new() -> Self {
+        Self::build(None, |_| {}).await
+    }
+
+    pub async fn with_config(customize: impl FnOnce(&mut MountConfig)) -> Self {
+        Self::build(None, customize).await
+    }
+
+    pub async fn as_user(principal: &str) -> Self {
+        Self::build(Some(principal), |_| {}).await
+    }
+
+    pub async fn build(principal: Option<&str>, customize: impl FnOnce(&mut MountConfig)) -> Self {
+        let server = TestServer::spawn().await;
+        let client = match principal {
+            Some(principal) => server.client_as(principal, &[]),
+            None => server.client(),
+        };
+        Self::over(server, client, customize)
+    }
+
+    /// A second mount over the same server and tenant (two-mount tests).
+    pub fn second_mount(&self) -> Harness {
+        let server = self.server.clone();
+        let client = server.client();
+        Self::over(server, client, |_| {})
+    }
+
+    /// A mount whose requests go through a breakable proxy, with 1 s timeouts and no client
+    /// retries (so the mount's own retry rules are what the test sees).
+    pub async fn behind_proxy() -> (Harness, proxy::Proxy) {
+        let server = TestServer::spawn().await;
+        let proxy = proxy::Proxy::start(&server.base_url).await;
+        let client = Client::with_config(
+            proxy.url.clone(),
+            server.open_auth(None, &[]),
+            no_retry_config(),
+        );
+        (Self::over(server, client, |_| {}), proxy)
+    }
+
+    fn over(server: TestServer, client: Client, customize: impl FnOnce(&mut MountConfig)) -> Self {
+        let cache = tempfile::tempdir().unwrap();
+        let mut config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
+        customize(&mut config);
+        let notifier = Arc::new(RecordingNotifier::default());
+        let core = MountCore::new(config, client, notifier.clone()).unwrap();
+        Self {
+            server,
+            core,
+            notifier,
+            _cache: cache,
+        }
+    }
+
+    /// Root client for seeding and checking through the API.
+    pub fn api(&self) -> Client {
+        self.server.client()
+    }
+
+    pub async fn put(&self, path: &str, content: impl Into<reqwest::Body>) -> EntryMeta {
+        self.api().put(&p(path), content, None).await.unwrap()
+    }
+
+    pub async fn server_bytes(&self, path: &str) -> Vec<u8> {
+        self.api().read(&p(path)).await.unwrap().to_vec()
+    }
+
+    pub fn counts(&self) -> RequestCounts {
+        self.core.request_counts()
+    }
+
+    /// Mount-relative path → inode, looking up one name at a time like the kernel.
+    pub async fn try_ino(&self, path: &str) -> Result<Option<Ino>, Errno> {
+        let mut ino = ROOT_INO;
+        for name in p(path).segments() {
+            match self.core.lookup(ino, name).await? {
+                Lookup::Found(entry) => ino = entry.attr.ino,
+                Lookup::NotFound { .. } => return Ok(None),
+            }
+        }
+        Ok(Some(ino))
+    }
+
+    pub async fn ino(&self, path: &str) -> Ino {
+        self.try_ino(path)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{path} not found"))
+    }
+
+    /// open(O_RDONLY) + read to EOF in 128 KiB requests (the kernel's usual size) + release.
+    pub async fn read_file(&self, path: &str) -> Result<Vec<u8>, Errno> {
+        let ino = self.ino(path).await;
+        let opened = self.core.open(ino, OpenMode::read_only()).await?;
+        let mut out = Vec::new();
+        loop {
+            let chunk = self
+                .core
+                .read(opened.fh, out.len() as u64, 128 * 1024)
+                .await;
+            match chunk {
+                Ok(bytes) if bytes.is_empty() => break,
+                Ok(bytes) => out.extend_from_slice(&bytes),
+                Err(errno) => {
+                    self.core.release(opened.fh).await;
+                    return Err(errno);
+                }
+            }
+        }
+        self.core.release(opened.fh).await;
+        Ok(out)
+    }
+
+    /// The mount's content cache files as (name, disk inode): a rewrite changes the inode.
+    pub fn cached_content_files(&self) -> Vec<(String, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let mut files: Vec<(String, u64)> = std::fs::read_dir(self.core.work_dir().join("content"))
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, entry.metadata().unwrap().ino())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The names `readdir` lists for the folder `ino`.
+    pub async fn names_in(&self, ino: Ino) -> Vec<String> {
+        let fh = self.core.opendir(ino).await.unwrap();
+        let names = self
+            .core
+            .readdir(fh, 0)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.name)
+            .collect();
+        self.core.releasedir(fh);
+        names
+    }
+
+    pub async fn names_at(&self, folder: &str) -> Vec<String> {
+        self.names_in(self.ino(folder).await).await
+    }
+
+    pub async fn status_text(&self) -> String {
+        use agent_fs_mount::attr::STATUS_FILE_INO;
+        let opened = self
+            .core
+            .open(STATUS_FILE_INO, OpenMode::read_only())
+            .await
+            .unwrap();
+        let bytes = self.core.read(opened.fh, 0, 64 * 1024).await.unwrap();
+        self.core.release(opened.fh).await;
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    pub async fn parent_and_name(&self, path: &str) -> (Ino, String) {
+        let path = p(path);
+        let parent = self.ino(path.parent().unwrap().as_str()).await;
+        (parent, path.name().to_owned())
+    }
+
+    /// Python `open(path, "w").write(data)`: create (or truncate), one write, close.
+    pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<(), Errno> {
+        let fh = match self.try_ino(path).await? {
+            Some(ino) => self.core.open(ino, truncate_mode()).await?.fh,
+            None => {
+                let (parent, name) = self.parent_and_name(path).await;
+                self.core.create(parent, &name, write_mode()).await?.1.fh
+            }
+        };
+        let result = async {
+            self.core
+                .write(fh, 0, bytes::Bytes::copy_from_slice(data))
+                .await?;
+            self.core.flush(fh).await
+        }
+        .await;
+        self.core.release(fh).await;
+        result
+    }
+}
+
+/// 1 s timeouts and a single attempt: failures reach the test at once.
+pub fn no_retry_config() -> ClientConfig {
+    ClientConfig {
+        request_timeout: Duration::from_secs(1),
+        connect_timeout: Duration::from_millis(500),
+        stall_timeout: Duration::from_secs(1),
+        min_upload_bytes_per_sec: 1 << 20,
+        retry: RetryPolicy {
+            attempts: 1,
+            delays: vec![],
+        },
+    }
+}
+
+/// A core whose server port refuses connections, with a short timeout and no retries.
+pub fn unreachable_core() -> MountCore {
+    let client = Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config());
+    let cache = std::env::temp_dir().join(format!("agent-fs-mount-{}", uuid::Uuid::new_v4()));
+    MountCore::new(
+        MountConfig::new(FsPath::root(), cache, 1000, 1000),
+        client,
+        Arc::new(RecordingNotifier::default()),
+    )
+    .unwrap()
+}

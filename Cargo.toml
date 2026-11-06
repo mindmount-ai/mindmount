@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+# No debug info in dev builds. On macOS any debug info (even line tables) keeps every object
+# file beside the binary, and each rebuild leaves the old ones behind: target/debug/deps
+# reached 800k files, and the first reqwest client in each test binary scans that directory
+# (~18 s per binary). Panic and assertion messages still carry file:line.
+[profile.dev]
+debug = false

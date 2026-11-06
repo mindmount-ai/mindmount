@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: agent_fs
+    ports: ["5433:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      retries: 30
+
+  s3:
+    image: adobe/s3mock:4.7.0
+    environment:
+      initialBuckets: agent-fs
+      JAVA_TOOL_OPTIONS: -Xmx192m -XX:MaxMetaspaceSize=128m
+    ports: ["9090:9090"]
+
+  migrate:
+    build: .
+    command: ["migrate"]
+    environment:
+      AGENT_FS_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  agent-fs:
+    build: .
+    environment:
+      AGENT_FS_AUTH_MODE: none
+      # Dev only: the compose stack connects as the owner. Production uses a non-owner
+      # login role that is a member of agent_fs_app, so row-level security applies.
+      AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+      AGENT_FS_BLOBS__BACKEND: s3
+      AGENT_FS_BLOBS__BUCKET: agent-fs
+      AGENT_FS_BLOBS__ENDPOINT: http://s3:9090
+      AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: dev
+      AWS_SECRET_ACCESS_KEY: dev
+      AWS_REGION: us-east-1
+    ports: ["7070:7070"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      s3: { condition: service_started }

@@ -1,0 +1,26 @@
+listen_addr = "0.0.0.0:7070"
+database_url = "postgres://agent_fs_server:change-me@localhost:5433/agent_fs"
+
+[auth]
+mode = "jwt"            # or "none" (open mode; also AGENT_FS_AUTH_MODE=none)
+
+# The development issuer: `agent-fs keys generate` writes ./dev-keys, and
+# `agent-fs token mint` signs tokens with this issuer and audience by default.
+[[auth.issuers]]
+issuer = "agent-fs-dev"
+audience = "agent-fs"
+public_key_file = "./dev-keys/issuer.pub"
+
+# A production issuer publishes its keys:
+# [[auth.issuers]]
+# issuer = "https://app.example.com"
+# audience = "agent-fs"
+# jwks_url = "https://app.example.com/.well-known/jwks.json"
+
+[blobs]
+backend = "s3"
+bucket = "agent-fs"
+region = "us-east-1"
+endpoint = "http://localhost:9090"
+force_path_style = true
+# Credentials come from the standard AWS chain (AWS_ACCESS_KEY_ID, IAM role, ...), never this file.

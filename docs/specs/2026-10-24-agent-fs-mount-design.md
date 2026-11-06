@@ -1,0 +1,661 @@
+# agent-fs Mount — Design (spec 3)
+
+**Date:** 2026-10-24
+**Branch:** `worktree-agent-fs` (from `main`)
+**Status:** Draft — awaiting review
+**Builds on:** `docs/superpowers/specs/2026-10-23-agent-fs-server-design.md` (server v1,
+implemented). Ventos integration (sandbox pod, token issuing) is a later, separate project.
+
+## Problem
+
+Agents and the programs they run (`ls`, `cat`, `grep -r`, `find`, editors, Python,
+pandas, openpyxl) work on files through the file system, not through an HTTP API.
+agent-fs stores files behind its API only. A mount makes agent-fs files appear as a
+normal folder, so any program can use them, while the server keeps enforcing
+permissions, history and concurrency.
+
+The mount must feel smooth: listing, reading and saving should cost about what a direct
+API call costs, and never hang a whole sandbox because one request is slow.
+
+## Evidence
+
+A throwaway spike (2026-10-24) mounted the real server with `fuser` inside Docker and
+measured five caching modes. Key numbers (single runs, M4 Pro, Docker Desktop):
+
+| Operation | No caching (TTL 0) | 1 s TTLs + ETag content cache |
+|---|---|---|
+| `ls -l`, 20,000 files | 93 s, 100k requests | 0.6 s, 21 requests (= raw API) |
+| `grep -r`, 5,120 files | 28 s | 7 s cold, 1.5 s warm (no content re-transfer; the spike sent list calls only) |
+| `find`, 585 folders | 5.1 s | 1.5 s (one list call per folder) |
+| Editor-style save | — | 5 requests |
+| 50 MB read | — | ~200 MB/s cold; warm from page cache, 0 requests |
+
+Server round trip: stat 0.8 ms, small `GET` 0.95 ms, list page of 1,000 23.6 ms.
+Server-side `grep` over the same tree: 0.09 s, 1 request.
+
+Findings that shaped this design:
+
+- TTL 0 is unusable; 1 s TTLs with `READDIRPLUS` make `ls -l` as fast as the API.
+- ETags validate cached content, so a repeat `grep -r` re-transfers no content. With
+  subtree reads (below), it sends metadata-only subtree pages.
+- Fetching new content while the kernel kept the old size produced a **torn read**;
+  invalidating the inode when the ETag changes prevents it.
+- Answering "not found" from a cached listing hid a file created by another mount.
+- A single-threaded request loop stalled every process for 20 s when the server hung.
+- A sidecar's mount can be shared with an unprivileged container through mount
+  propagation. A dead sidecar shows an empty folder; a stopped one leaks its mount.
+
+TigerFS (timescale/tigerfs, reviewed as reference) avoids none of the network-mount
+costs and loses correctness in several places: capped unordered listings, no content
+cache, last-writer-wins, appends and partial writes that lose data, new files invisible
+until close, every error as `EIO`, no client timeout. This design avoids each.
+
+## Goals
+
+- `agent-fs mount`: a Linux FUSE mount of one server subtree, as one token sees it.
+- Behaves like a local folder for common tools: shell redirection and append, partial
+  overwrite, `mkstemp` + rename, editor saves, `truncate`, `head`/`tail`, large files.
+- Smooth: 1 s metadata freshness, kernel page cache validated by ETag, no request
+  blocks another, ranged reads for large files.
+- Safe: a save never silently overwrites a change this mount did not see; the server
+  stays the only authority for permissions.
+- Clear failures: precise error numbers, a readable error log inside the mount, a
+  status file for health checks, bounded timeouts.
+- Runs as a sidecar: the agent's container needs no token and no privileges.
+
+## Non-goals
+
+- macOS or Windows mounts. The mount is Linux-only; the core library builds everywhere.
+- A local storage layer. Dependency folders and editor scratch files are rejected, not
+  stored locally (may be revisited after real use).
+- Conflict copies or merging. A losing save is rejected.
+- Executable bits, `chmod`, owners, hard links, symlink creation, extended attributes,
+  special files.
+- Push notifications of remote changes. Freshness comes from short TTLs.
+- The sandbox pod spec, token issuing and rotation. The mount reads a token file; who
+  writes it is the integration's job.
+- Offline operation or queued writes.
+
+## Architecture
+
+```
+apps/agent-fs/crates/
+├── agent-fs-client/   # + conditional writes, ranges, append, timeouts, retries, token file
+├── agent-fs-mount/    # NEW
+│   ├── core/          # all behaviour; async (tokio); no fuser types; builds on macOS
+│   ├── adapter/       # fuser::Filesystem → core; Linux only
+│   └── status/        # virtual /.agent-fs/ folder
+└── agent-fs-cli/      # `agent-fs mount` behind the `mount` cargo feature (Linux)
+```
+
+- **`core`** owns the inode table, metadata and content caches, write buffers, base-ETag
+  rules, local empty folders, rejected-name patterns and the error mapping. Its API
+  mirrors the FUSE operations in plain Rust types (inode numbers and names in;
+  attributes, data or an `Errno` out).
+- **`adapter`** implements `fuser::Filesystem`. Each request is moved onto a tokio task
+  that calls `core` and replies from that task (`fuser` reply objects are `Send`), so a
+  slow request never blocks another. Mount options: `READDIRPLUS` (always),
+  `ATOMIC_O_TRUNC`, `auto_unmount`, `default_permissions`, `allow_other`.
+- **`status`** serves the read-only virtual folder `/.agent-fs/` (see "Status folder").
+
+### Command
+
+```
+agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
+               [--token-file F] [--uid N --gid N] [--config F]
+```
+
+- `--uid`/`--gid`: the owner shown for every entry; set to the workload's user (see
+  "Permissions and modes").
+
+- `--root` (default `/`): the server path shown at the mount point. Several subtrees
+  mean several mounts.
+- `--read-only`: every write returns `EROFS` locally, with no request.
+- `--token-file`: re-read when the file changes, and after a `401` (then the request is
+  retried once). `AGENT_FS_TOKEN` is accepted for tests; auth mode `none` works for dev.
+- Runs in the foreground. On a signal it first lazily detaches the mount (new opens
+  stop; open files still save on close), then uploads every dirty buffer at once within
+  a deadline (default 20 s) and logs any it could not save (an unlinked file's buffer is
+  not a save), then waits a bounded time (5 s) for the FUSE session to end. If processes
+  still hold the mount, it saves (or logs as not saved) the writes they made since, within
+  at most 2 s (less when the earlier steps used the budget), and exits regardless. The
+  whole shutdown takes at most the flush deadline plus 5 s, so the container's stop grace
+  period must be longer than that. An external unmount has already closed every file, so
+  nothing is left to save: written data its own close did not save was discarded and logged
+  at release. On start it lazily unmounts a stale mount at the same mount point.
+
+### Configuration (defaults)
+
+| Setting | Default |
+|---|---|
+| Attribute / entry TTL given to the kernel | 1 s (never 0) |
+| Negative (not found) TTL | 1 s, only after a real `404` |
+| Metadata record freshness | 1 s |
+| Content cache | disk LRU, 1 GiB, in the mount's own folder (see below) |
+| Whole-file fetch threshold | 8 MiB (larger files use ranges) |
+| Range chunk | 1 MiB |
+| Read-ahead (`read_ahead_chunks`) | 4 chunks ahead of a sequential reader |
+| Metadata request timeout | 10 s |
+| Transfer timeouts | downloads: 10 s without progress; uploads: deadline from size and a minimum rate |
+| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s |
+| Requests in flight | 64 |
+| Shutdown flush deadline | 20 s |
+| Rejected names | see "Rejected names" |
+
+**The mount's own folder.** `--cache-dir` (default `/var/cache/agent-fs`) is a parent
+folder that several mounts may share. Each mount creates its own `mount-<random>/`
+folder there, with a marker file it holds an exclusive lock on for its lifetime, and
+keeps its content cache and write buffers only inside it. At start it removes sibling
+folders only when they carry the marker and their lock is free (left by a crashed
+mount); it never removes anything else, and never the parent itself. On a clean exit it
+removes its own folder.
+
+## Read path and caching
+
+### Metadata
+
+- The kernel caches attributes and names for 1 s. `READDIRPLUS` returns attributes
+  with each listed name, so `ls -l` costs one list call per 1,000 entries.
+- "Not found" is cached by the kernel for 1 s only after a real `404`. Timeouts and
+  transport errors return an error and are never cached as absence.
+- Every stat, list and subtree-read result fills a per-inode **metadata record**: kind,
+  size, mtime, ETag, version, `can_write`, node id, link target. Records are fresh for
+  1 s, counted from when their request was sent.
+- **Newest answer wins.** An answer is dropped when the record already held was asked for
+  later, or when this mount changed the path (a save, create, unlink or rename, or a
+  rename of a folder above it) after the request was sent. Otherwise a listing generated
+  before this mount's own save could roll the record back, serve the old version and
+  make the next save a false `ESTALE`. A `stat` outdated this way is sent once more.
+- **Times of a pending change.** While a change waits for its save, `stat` shows the
+  local change's time as `mtime` and `ctime`. After this mount's own save, that version
+  keeps the local time; an exclusive create replies with the server record's times. Other
+  mounts, and this mount after a restart, show the server's `modified_at` for the same
+  version, so `mtime` can differ across mounts and moves once on remount.
+- An unlinked or replaced file that is still open answers `getattr` from its inode (the
+  last attributes reported, with its buffer's size), never by its old path.
+- A listing never answers "not found" for a name that was not looked up.
+- Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
+  at once.
+
+### Content
+
+- **Content cache:** a disk LRU keyed by `(node_id, version)`.
+- **Small files** (≤ 8 MiB) are fetched whole on open:
+  - If a fresh metadata record's ETag matches the cached copy, open sends **no request**
+    and sets `FOPEN_KEEP_CACHE`, so the kernel page cache is reused.
+  - Otherwise open first refreshes the metadata (`stat`). An unchanged ETag serves the
+    cached copy with no content request. A file now larger than 8 MiB switches to ranged
+    reads. A changed, small file is fetched whole, which stores the new copy and
+    invalidates the kernel's cached pages and size for that inode
+    (`notify_inval_inode`), so a reader never sees new bytes cut to an old size. (A
+    conditional `GET` before the size check could download a grown file whole into
+    memory.)
+- **Large files** (> 8 MiB) fetch nothing on open. Reads become `Range` requests in
+  1 MiB chunks, cached per chunk under the same version key. A sequential reader keeps
+  `read_ahead_chunks` (4) chunks fetched ahead of it. Each chunk is fetched once:
+  concurrent reads of it join one request, and it gets at most one read-ahead. A kernel
+  read of a cached chunk reads only the bytes it asks for, and a downloaded chunk is
+  written to the cache off the reader's path. A failed read-ahead is not logged; a read
+  that fails is. `head` and `tail` on a 50 MB file read about 1 MiB.
+  - **Pinned to a version.** The handle records the ETag it was opened at, and every
+    ranged `GET` sends `If-Match` with it, so chunks from different versions never mix.
+    If another writer saved a new version meanwhile, the server returns `412`: the read
+    returns `ESTALE` (seen as `EIO` through the page cache, see "Known limitations") and
+    a line goes to `/.agent-fs/errors`. Re-opening reads the new
+    version. Old versions are not kept readable for open handles.
+- Inline text (≤ 256 KB by default) is always under the threshold, so it is fetched
+  whole in one request. Blob-stored files serve ranges straight from S3.
+
+### Recursive reads
+
+When the access pattern looks recursive (several `opendir` calls under one subtree
+within a short window), the mount reads that subtree with the resumable `read-batch`
+prefix mode (see "Server and client changes"): metadata for everything below, plus
+inline content for small text files. `find` and the first `grep -r` then cost a few
+calls instead of one per folder and one per file. A plain `ls` never prefetches.
+A later read of the same subtree (or a folder inside it) leaves content out
+(metadata-only pages) while the content cache has evicted nothing since the read with
+content: unchanged files open from the cache, changed ones are fetched at open.
+Changes this mount makes while a subtree read is in flight are applied to it before it
+is used: the folders they touch are listed again, the rest of the read stays usable.
+
+### Freshness across mounts
+
+- New and deleted names: immediate (each `opendir` re-lists), except inside a subtree
+  being read recursively, where the snapshot's names may be up to 1 s old.
+- Changed content and attributes: within 1 s. A reader sees either the old or the new
+  version, never a mix.
+- **Within one mount, a reader sees unsaved writes.** While a file has a write buffer in
+  this mount (a new file not uploaded yet, or a file open for writing), every open of it
+  — including a read-only open from another descriptor — reads that buffer, not the
+  server's older copy (or a `404` for a new file).
+
+## Write path and conflicts
+
+### Creating
+
+- **Plain create** (`>` redirection, `open(…, "w")`, editors): the file exists in this
+  mount at once (`stat`, `fchmod` work locally) and is created on the server by its
+  first upload, with `If-None-Match: *`.
+- **Exclusive create** (`O_EXCL`, used by lock files and `mkstemp`): sends an empty `PUT`
+  with `If-None-Match: *` immediately, because exclusivity across mounts needs the
+  server. A `412` returns `EEXIST`.
+- Rejected names return `EPERM`; a read-only mount returns `EROFS`. Both locally.
+
+### Writing
+
+- Each file being written has one **buffer**, a temp file in the sidecar's storage,
+  shared by every handle on that file in this mount.
+- Open for write without `O_TRUNC` loads the current content into the buffer (from the
+  content cache when current), so partial overwrites are correct. With `O_TRUNC` the
+  buffer starts empty.
+- **Loading streams to disk.** Content loaded into a buffer (a partial write, an append
+  handle switching to whole-file, a truncate) arrives as version-pinned 1 MiB ranges
+  written straight into the temp file, so a small edit to a multi-gigabyte file uses
+  bounded memory.
+- **One file, one sequence of changes.** Each file has a per-mount lock held while its
+  buffer is set up or dropped, while it uploads, and during a `rename`, `unlink` or
+  `truncate` of it (a folder rename also waits for the files being written below it).
+  So two concurrent opens share one buffer, an upload never goes to a name that a rename
+  is changing, and an `unlink` racing a new file's first upload deletes the uploaded file
+  rather than leaving it behind. Reads and writes into the buffer do not take this lock.
+- **Append-only handles** (`O_APPEND`, as `>>` uses) do not load the content. They
+  buffer only the new bytes and send them with the server's append operation. A handle
+  that seeks or reads switches to the whole-file path (loading the content first).
+- **When uploads happen:**
+  - A file is **dirty** after a write, a plain create, an open with `O_TRUNC`, or a
+    `truncate`.
+  - `fsync` uploads a dirty file. `flush` (each `close`) uploads a file that had a
+    `write`, so errors reach `close()` and `fsync()`.
+  - A file dirty only from an open with `O_TRUNC`, a plain create or a `truncate` is
+    saved at its last `release`, because the shell's `>` closes a duplicate descriptor
+    before the command writes. So `echo two > f` and `cat a > b` record one change on
+    the server, not two.
+  - Cost: for `touch` or `: > f`, `close()` returns before the save, and a failed save
+    shows only in `/.agent-fs/errors`. Other mounts and API clients see the created or
+    truncated file a moment after `close()`, and not at all while another descriptor
+    keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
+  - `release` still never uploads written data: a mapping written after the last close
+    is discarded and logged, together with any truncate not yet saved.
+- After a successful upload, the new size, ETag and content go into the caches.
+- **Buffers belong to the inode, not the path.**
+  - `rename` of a file with open handles updates the inode's path; the next upload goes
+    to the new path with the same base ETag.
+  - If another mount moved or deleted the file, the conditional upload fails with
+    `ESTALE` instead of recreating it at the old path.
+  - `unlink` of a file with open handles, or a `rename` that replaces it, **orphans** the
+    inode: open handles keep reading and writing the buffer (as on Linux), and its
+    flushes succeed without uploading, so a deleted file is never recreated. `fstat` and
+    `ftruncate` on such a handle answer from the inode and its buffer.
+  - A file or folder moved into a folder made by `mkdir` makes that folder a server
+    folder: it is listed from the server, and `rmdir` of it is `ENOTEMPTY`.
+  - A write through a handle after its `release` (a memory mapping written back after
+    the last close) is discarded and logged once.
+- `truncate` (`setattr` size) goes into an open buffer, or else becomes load, cut and
+  conditional save.
+- Writes beyond the server's max file size (5 GiB) return `EFBIG`.
+
+Request counts:
+
+| Operation | Write requests |
+|---|---|
+| `cat a > b` (b exists) | 2 `PUT`s with `If-Match` (truncated, then content) |
+| `cat a > new` | 2 `PUT`s (empty with `If-None-Match: *`, then content) |
+| `python: open(p, "w").write(s)` | 1 `PUT` (one close) |
+| `printf 'row\n' >> f` | 1 append carrying only the new bytes |
+| Editor-style save (temp file, fsync, rename) | 1 `PUT` + 1 move (+1 empty `PUT` when the temp file is created exclusively, as `mkstemp` does) |
+| `touch new` | 1 `PUT` (empty) |
+
+### The base ETag
+
+Every save is conditional on a **base ETag**:
+
+- If this mount has served the file's content before, the base is the ETag of that
+  content.
+- Otherwise the base is the file's current ETag from its metadata record.
+
+A program that read version 7, while another writer saved version 8, has its save
+rejected. A program that overwrites without reading gets last-writer-wins, which is
+correct when nothing was read.
+
+**Scope of the guarantee:** a save fails if the file changed on the server since *this
+mount* last read its content. The mount does not tell processes apart: one mount is one
+actor, typically one agent in one sandbox. (Per-process tracking is not reliable here:
+the sandbox runs in a separate PID namespace from the sidecar, and saves often come
+from a different descriptor than the read.) If process A read version 7 and process B
+on the same mount later read version 8, A's save succeeds against version 8.
+
+### Rename
+
+- `rename` onto an existing file is a server move with `overwrite: true` and
+  `target_if_match` set to the target's base ETag.
+- `rename` to a name believed free uses `overwrite: false`; if someone created it in the
+  meantime the move fails and the mount returns `ESTALE`.
+- A folder rename is a folder move.
+- Renaming onto a rejected name returns `EPERM`.
+
+### Lost saves
+
+A `412` (or a failed target condition on a move) rejects the save:
+
+- The call returns `ESTALE` ("Stale file handle"): the file changed since this mount saw
+  it; re-read and redo.
+- A line goes to `/.agent-fs/errors` and the log: path, base and current versions, who
+  made the other change and when.
+- The buffer is discarded. Nothing is overwritten, and no copy is kept.
+
+`ESTALE` is returned only from `open` (the file changed between its `stat` and the
+version-pinned load of its content; the kernel retries the open once), read (a
+version-pinned range that changed), write, `fsync`, `close`, `rename`, `unlink` and
+`setattr`, never from lookups. The kernel retries path-based calls (`rename`, `unlink`,
+`truncate`) once on `ESTALE`; the retry fails the same condition, so it costs one extra
+request and changes nothing.
+
+Retries of conditional writes are safe. Every upload, append, delete and move carries
+an `Idempotency-Key` (a random id per operation, reused by its retries). If the first
+attempt succeeded but its response was lost, the retry fails (its precondition no longer
+holds, or the file it deletes or creates is already gone or there) and the server answers
+with the original operation's result instead of that error. The client's
+retries include reading the response body: a connection cut after the headers is
+retried the same way.
+
+**A pending upload keeps its key across flushes.** When an upload's outcome stays
+unknown after the client's retries (timeout, dropped connection, `5xx`), the mount keeps
+its key, and the next `flush` or `fsync` sends under that same key:
+- a whole-file buffer is sent as it is *now*; if the response's SHA-256 differs from what
+  was sent, the server replayed the earlier attempt, so the mount takes that result as
+  the new base and uploads the current buffer once more, with a new key;
+- an append buffer re-sends exactly the bytes the lost append sent (appended bytes never
+  change), then any bytes written since, with a new key.
+A `rename` or `unlink` of the file first settles such an upload (a commit under the
+locks it already holds), because the server replays a key only for the same paths.
+A false `ESTALE` from a lost response is therefore impossible, and later writes are never
+silently dropped by a replay. The retry needs the file to stay open: after the last
+close unsaved written data is discarded and listed in `/.agent-fs/errors` (see "When
+uploads happen").
+
+### Folders
+
+- Folders are implicit on the server: a folder exists while a path under it exists.
+  Explicit folder rows (anchors) carry ACLs and need `fs:admin`, so the mount never
+  creates them.
+- `mkdir` checks the name is free (one `stat`), then creates a **local empty folder** in
+  the mount's memory. Every process on this
+  mount sees it. When a file is created inside, the folder exists on the server and the
+  local note is dropped. An empty folder is invisible to other mounts and gone after a
+  restart.
+- A folder this mount empties itself (its own `unlink` or `rename` removes the last
+  entry below it) stays, as a local empty folder: the mount notes every folder above a
+  path it removes or moves away, and when the server then says such a folder is not
+  there (lookup, `getattr`, a listing of its parent), it becomes a local empty folder,
+  as `mkdir` makes one. No extra request is sent. The note is dropped when the server
+  reports the folder (a `stat`, its entry in a listing of its parent, or a listing of
+  the folder itself that shows entries), a file lands inside it, or it is removed or
+  replaced; a folder rename carries the notes below it. A folder emptied by another
+  client or mount vanishes, unless this mount removed something from it earlier and has
+  not seen the folder on the server since; then it is kept too. A restart forgets the
+  kept folders.
+- A local folder (kept, or made by `mkdir`) that a listing of its parent shows as a
+  server folder, because another client wrote inside it, is listed from the server from
+  then on. Until the parent is listed, the folder's own listing shows only this mount's
+  entries (`stat` of another client's file inside it works).
+- `rmdir`: a local empty folder is forgotten; a server folder with files returns
+  `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API). A folder that holds
+  a kept empty folder is not empty. `rmdir` of a kept folder costs one `stat` while the
+  mount has not looked it up since emptying it, and no request once it is local.
+- `unlink` is a `DELETE` with `If-Match` of the base ETag.
+- `rm -r` works through `unlink` and `rmdir`.
+
+### Links
+
+- Server links appear as **symlinks**, matching the server's `lstat`-style stat.
+  `readlink` returns the target relative to the link's folder when the target is inside
+  the mount root; otherwise the symlink is dangling (choose `--root` to include link
+  targets).
+- `symlink` and `link` (hard links) return `EPERM`: links are admin-managed.
+
+### Permissions and modes
+
+- Files show `rw-r--r--` when `can_write`, else `r--r--r--`; folders `rwxr-xr-x` or
+  `r-xr-xr-x`. No executable files (run scripts through their interpreter).
+- With `default_permissions`, the kernel returns `EACCES` for writes to read-only entries
+  without a request. A server `403` also returns `EACCES`; the server stays the
+  authority.
+- `chmod`, `chown` and timestamp changes succeed and are not stored, so `cp -p` and
+  editors work.
+- **Ownership and access across containers.** The mount uses `allow_other` (allowed for
+  a root mounter; a non-root mounter needs `user_allow_other` in `/etc/fuse.conf`), so
+  the sandbox's user can reach it. Every entry is shown as owned by `--uid`/`--gid`
+  (default: the mount process's user), set to the sandbox's user so
+  `default_permissions` grants it the shown modes. Any user in the sandbox container
+  can use the mount with the token's permissions; this is intended (the sandbox is the
+  actor).
+
+### Rejected names
+
+A configurable pattern list; the defaults:
+
+- Dependency and build folders: `node_modules`, `.venv`, `venv`, `__pycache__`,
+  `.git`, `target`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.cache`.
+- Editor scratch files: `*.swp`, `*.swo`, `*~`, `.#*`, `4913`.
+
+Creating (or renaming onto) a matching name, or anything under a matching folder,
+returns `EPERM` with no request. Existing server entries with such names stay visible
+and usable; patterns only apply to creation. Expected effects: `npm install` and
+`pip install` into the mount fail (install outside the mount); Python skips writing
+bytecode; vim warns once that it cannot create a swap file, then edits and saves
+normally.
+
+## Status folder
+
+`/.agent-fs/` at the mount root is virtual, read-only (`EROFS` on writes), served from
+memory, hidden from listings and `grep -r`. A server entry named `.agent-fs` at the
+mount root is hidden from the mount and cannot be created through it.
+
+- `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
+  e.g. lost saves with both versions. The same lines go to the mount's log. A line that
+  repeats the previous one's operation, path and error within 1 s is dropped.
+- `status`: server reachable, time of last successful request, token expiry, dirty
+  buffer count, cache usage. Health checks read it; if the mount process is dead,
+  reading it fails, unlike an empty folder.
+
+`statfs` (`df`, free-space checks) is answered from memory with a synthetic capacity:
+1 TiB in 4 KiB blocks, all free, 2^32 − 1 free inodes, names up to 255 bytes. The server
+has no fixed capacity, and tools that check free space before writing then go ahead.
+
+## Errors and failures
+
+| Server / transport | Error number |
+|---|---|
+| `404` | `ENOENT` |
+| `403` | `EACCES` |
+| `412` on a save or move | `ESTALE` (+ error line) |
+| `412` on an exclusive create | `EEXIST` |
+| `409`, wrong kind in the way | `ENOTDIR` / `EISDIR` / `EEXIST`, by operation |
+| `400`, invalid name or path | `EINVAL` / `ENAMETOOLONG` |
+| `413` | `EFBIG` |
+| `401` | re-read token, retry once; then `EACCES` (+ error line) |
+| `5xx`, connection error | `EIO` (+ error line) |
+| timeout | `ETIMEDOUT` (+ error line) |
+
+- **Timeouts:** metadata calls 10 s; downloads fail after 10 s without progress; an
+  upload's deadline is computed from its size and a minimum rate (the HTTP client
+  cannot detect a stalled upload).
+- **Interrupts:** `fuser` does not handle `FUSE_INTERRUPT` (it answers `ENOSYS`, and the
+  kernel stops sending interrupts). Ctrl-C on a hung request ends at its timeout (up to
+  about 30 s with retries); `SIGKILL` ends the process at once.
+- **Retries:** GET, stat and list retry on connection errors, `5xx` and `503`, up to 3
+  attempts with backoff. Writes retry only when they carry an `Idempotency-Key` (the
+  mount always sends one), each retry reusing it.
+- **Server down or hung:** calls fail after their timeout. A failed upload keeps its
+  buffer while the file stays open, so a later `fsync` or `close` retries it; after the
+  last close the written data is discarded and listed in `/.agent-fs/errors`. At most 64
+  requests in flight; one slow file never stalls the rest of the mount. While the last
+  request failed within 5 s, a `getattr` of the mount root answers from its last record
+  at once (one refresh runs in the background), so the status files stay quick to
+  reach.
+
+## Known limitations
+
+- The cold 50 MB read measures 0.36–0.43 s (116–141 MB/s), short of the ≥ 150 MB/s
+  target (README "Mount benchmark" has the runs). Range requests no longer gate the
+  reader (four chunks are read ahead); what remains is the kernel's read path: FUSE
+  cannot raise read-ahead above the kernel's offer (128 KiB by default), so a sequential
+  read is about 400 FUSE round trips of 128 KiB. A larger backing-device `read_ahead_kb`
+  or larger FUSE reads (`max_pages`) would be needed; not done in v1.
+
+- A new file created inside a folder while that folder is being renamed can be saved
+  under the old folder path (misplaced, not lost).
+- A large file saved remotely while open: the mount answers the next chunk read with
+  `ESTALE`, but ordinary (page-cached) reads surface it as `EIO`, because the kernel
+  reports any failed page read as `EIO`. `O_DIRECT` reads surface `ESTALE`. Either way no
+  mixed bytes are returned and `/.agent-fs/errors` records the conflict.
+
+## Server and client changes
+
+### Server
+
+1. **`can_write` in `read-batch` metadata.** Stat and list entries already carry it.
+2. **Move target condition.** `POST /v1/move` accepts `target_if_match`. With
+   `overwrite: true` the target is replaced only if its ETag matches; with
+   `overwrite: false` an existing target fails as today. A failed condition returns
+   `412 version_conflict`. Checked inside the move's transaction, under its locks.
+   `target_if_match` without `overwrite: true` is `400`: it would never be checked.
+3. **Append.** `POST /v1/files/{*path}?append` with `If-Match` (required) and the new
+   bytes as the body. Inline text is extended in the database while within the inline
+   limit; otherwise the server writes a new blob (old content streamed from S3, then the
+   new bytes), as for any write. Same audit row, version bump, snapshot and size rules
+   as `PUT`: the result is stored exactly as a `PUT` of the full content would be
+   (inline or blob, text or binary detection). Append costs a full rewrite of the file on
+   the server, so the client sizes its deadline on the resulting size.
+4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after
+   the last path, in path order on the existing index) and `inline_max_bytes` (larger
+   files return metadata only; `0` gives a pure recursive metadata listing; it also
+   applies in paths mode). With `include_links_and_anchors` (default `false`, so existing
+   callers still get files only), links whose target the caller may see and readable
+   anchors appear as entries under the existing concealment rules; an unreadable anchor
+   is left out, and readable content below it still appears. A cut response's summary
+   carries `next_cursor`, the last entry's path; it is absent once the walk is complete.
+   The cursor must lie under the prefix (`400` otherwise). A paging request (one with a
+   cursor or `include_links_and_anchors`) whose `max_bytes` cannot hold the next entry is
+   `413`, since an empty page could not move the walk on. `cursor` and
+   `include_links_and_anchors` are `400` in paths mode.
+5. **`If-Match` on `GET`.** A read (including ranged) with `If-Match` returns `412` when
+   the file's ETag differs. Today only `PUT` and `DELETE` honour it.
+6. **`Idempotency-Key`** on `PUT`, append, `DELETE` and move. The server records the key
+   with the operation's result (status and response body) in its own table
+   (`idempotency_keys`), in the same transaction as the change; `changes` rows cannot
+   rebuild an ETag. Each record also names the operation's kind (`PUT`, append, delete,
+   move; an append is its own kind) and the paths it names. When a keyed request fails
+   the way a retry of a completed operation fails — `412 version_conflict`, `404
+   not_found` (a retried `DELETE` or move) or `409 already_exists` (a retried
+   `If-None-Match: *` create) — and a result recorded within a retention window
+   (default 24 h, pruned by the background jobs) has the same key, the same caller, the
+   same operation kind and the same paths, the server returns that result instead.
+   Before replaying it checks again that the caller can still write every path the
+   operation names; if access was lost, there is no replay and the request's own error
+   stands. Keys are only looked up on that failure path.
+
+Each change gets tenant-isolation, concealment and concurrency tests in the existing
+suites, and OpenAPI entries.
+
+### Client (`agent-fs-client`)
+
+- `put` with `If-Match` / `If-None-Match: *`; conditional `GET` returning not-modified;
+  `Range` reads pinned with `If-Match`; `append`; move with `target_if_match`;
+  `read-batch` prefix stream with cursor; an `Idempotency-Key` on every write, reused
+  by its retries.
+- Per-call timeout and transfer stall timeout; retries with backoff for reads, and for
+  writes only when they carry an idempotency key (the mount always sends one). Deadlines are set per call, not as one global read timeout:
+  metadata calls have a total deadline, content reads must receive their headers within
+  the stall timeout and then each body chunk within it, and an upload of known length
+  gets a deadline from its size and a minimum rate.
+- `Auth` can read a token file and reload it.
+
+The existing CLI commands keep working and gain the timeouts.
+
+### Delivery
+
+- `docker/mount/Dockerfile`: Debian slim with `fuse3`, the `agent-fs` binary built with
+  the `mount` feature.
+- An example compose with the sidecar layout: a named volume, the mount container
+  (`/dev/fuse`, `SYS_ADMIN`), and an unprivileged workload container.
+- README: Kubernetes layout — native sidecar (init container with
+  `restartPolicy: Always`), `mountPropagation: Bidirectional` on the sidecar (requires
+  `privileged: true`) and `HostToContainer` on the workload, a startup probe reading
+  `/.agent-fs/status`, and the stale-mount behaviour after a sidecar restart.
+- Starting from a FUSE file descriptor passed in by a node-level driver (the pattern
+  that removes `privileged`) is checked for feasibility in `fuser`, documented, not
+  built.
+
+## Testing
+
+Real mounts run only in throwaway Linux containers with their own compose project and
+database, never on a developer's machine.
+
+1. **Core tests, no kernel.** `MountCore` in-process against a real server
+   (testcontainers: Postgres + s3mock): inode bookkeeping, cache freshness and
+   invalidation, base-ETag rules, lazy and exclusive create, append handles, the error
+   mapping, rejected names, local empty folders, retries after a lost response for each
+   write kind (upload, append, delete, move), commit-on-flush for create and truncate,
+   write-then-rename-then-close, write-then-unlink-then-close, replacing an open file,
+   a reader seeing unsaved writes (new and existing file), concurrent opens sharing one
+   buffer, a rename or unlink racing a paused upload, a lost response followed by more
+   writes, two mounts sharing a cache folder, bounded memory for a partial write,
+   token reload, the status folder. Run in normal `cargo test`, including on
+   macOS.
+2. **Server and client tests** for each server change, following the existing
+   isolation, concealment and concurrency suites.
+3. **Real-mount e2e** (`docker/mount-e2e/`, own compose project, `/dev/fuse` +
+   `SYS_ADMIN`):
+   - Behaviour: append, partial overwrite, `touch`, `: >`, `cat > new`, `mkstemp` +
+     `fchmod` + `os.replace`, editor-style save, `sed -i`, a vim save, an openpyxl-style
+     truncating write, `head`/`tail` on a 50 MB file (bytes fetched ≈ 1 MiB), 20,000
+     entries listed, folder move, `rm -r`, `mkdir -p` then write, `npm install`
+     rejected, read-only modes, links as symlinks.
+   - Two mounts: changes visible within 1 s with no torn reads; a lost save returns
+     `ESTALE` and is logged; a remote save between two chunk reads of a large file
+     returns `ESTALE` rather than mixed bytes.
+   - Failures through toxiproxy: latency, server stopped, server hung, Ctrl-C on a hung
+     read (ends at its timeout); recovery without remount.
+   - Sidecar layout: shared named volume to an unprivileged workload running as a
+     non-root user (`--uid`/`--gid` set to it), which can read and write; killing the
+     sidecar makes `/.agent-fs/status` fail; a restart clears the stale mount.
+   - `fsx` (random operations against a reference copy) and a `pjdfstest` subset
+     excluding unsupported features (modes, owners, hard links, special files).
+4. **Smoothness benchmark** in the e2e stack:
+
+   | Operation | Target |
+   |---|---|
+   | `ls -l`, 20,000 entries | ≤ 1 s, ≤ 20 `list`, ≤ 3 `stat` per started second (path revalidation), nothing else |
+   | `find`, 5,120 files in 585 folders | ≤ 0.5 s (estimate; 1.5 s without subtree reads) |
+   | First `grep -r`, 5,120 files | ≤ 2 s |
+   | Repeat `grep -r` | ≤ 1.5 s, metadata-only subtree pages, no content re-transfer |
+   | Editor-style save | ≤ 5 requests |
+   | 50 MB read | ≥ 150 MB/s cold; repeat from cache: no content `GET` or range, at most 1 `stat` |
+   | `stat` of a cached entry | 0 requests |
+   | `>>` append to a 15 MB file | 1 request, body = new bytes only |
+
+**CI:** core, server and client tests run in the existing workflow. The e2e suite and
+benchmark run as a separate Linux job on mount, client or server changes (GitHub's
+Ubuntu runners provide `/dev/fuse` and privileged containers).
+
+## Open questions for the plan
+
+- Shared writable `mmap` behaviour without writeback cache: verify with `fsx` mmap
+  operations; if unsupported, document it and exclude those operations.
+- The exact "recursive pattern" heuristic (number of `opendir` calls and window).
+- Whether `fuser` can start from a passed-in FUSE file descriptor.
+
+## Future work
+
+- A local layer for dependency folders and scratch files, if rejecting proves too
+  strict.
+- Change notifications (long-poll on `changes.id`) for sub-second freshness.
+- FUSE passthrough (Linux 6.9+) for cached content.
+- macOS support (FUSE-T or NFS) for local development.
+- Keeping the opened version readable for open handles after a remote save (needs
+  per-reader blob retention).
+- Per-process conflict tracking, if one mount ever serves several independent actors.
+- One upload instead of two for shell redirection (needs a "no more writes" signal
+  FUSE does not provide).

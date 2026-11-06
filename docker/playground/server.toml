@@ -1,0 +1,11 @@
+# The playground server's auth. Everything else comes from AGENT_FS_* variables in
+# compose.yml. AGENT_FS_AUTH_MODE (set from PLAYGROUND_AUTH) overrides the mode.
+[auth]
+mode = "jwt"
+
+# The key pair the `keys` service generates; `agent-fs token mint` uses this issuer and
+# audience by default.
+[[auth.issuers]]
+issuer = "agent-fs-dev"
+audience = "agent-fs"
+public_key_file = "/keys/issuer.pub"

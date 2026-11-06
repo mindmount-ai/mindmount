@@ -1,0 +1,130 @@
+use std::marker::PhantomData;
+use std::time::Duration;
+
+use agent_fs_proto::path::FsPath;
+use futures::future::BoxFuture;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::locks::lock_paths;
+use super::resolver::{FollowFinal, Resolved, resolve};
+use crate::app::AppState;
+use crate::error::{AppError, AppResult};
+
+/// The spec's limit on resolving again when a link or ancestor moved between resolve and lock.
+const MAX_RESOLVE_ATTEMPTS: usize = 3;
+/// Retries back off exponentially from this delay, capped by `MAX_RESOLVE_ATTEMPTS`.
+const RESOLVE_RETRY_BASE_DELAY: Duration = Duration::from_millis(10);
+
+/// The paths a store write locks, and how it resolves and locks them in one transaction.
+pub(crate) trait LockTarget {
+    /// What the write sees once its paths are locked.
+    type Locked;
+
+    /// Resolves, locks, and resolves again. `None` when a physical path changed in between;
+    /// the caller retries in a fresh transaction.
+    async fn resolve_and_lock(
+        &self,
+        conn: &mut PgConnection,
+        tenant: Uuid,
+        max_hops: u8,
+    ) -> AppResult<Option<Self::Locked>>;
+}
+
+/// One path: its physical path exclusive and its ancestors shared.
+pub(crate) struct LockPath<'a> {
+    pub path: &'a FsPath,
+    pub follow: FollowFinal,
+}
+
+impl LockTarget for LockPath<'_> {
+    type Locked = Resolved;
+
+    async fn resolve_and_lock(
+        &self,
+        conn: &mut PgConnection,
+        tenant: Uuid,
+        max_hops: u8,
+    ) -> AppResult<Option<Resolved>> {
+        let first = resolve(conn, tenant, self.path, self.follow, max_hops).await?;
+        lock_paths(
+            conn,
+            tenant,
+            std::slice::from_ref(&first.physical),
+            &first.physical.ancestors(),
+        )
+        .await?;
+        let locked = resolve(conn, tenant, self.path, self.follow, max_hops).await?;
+        Ok((locked.physical == first.physical).then_some(locked))
+    }
+}
+
+/// What a write's body works with: the open transaction and what its target resolved to.
+pub(crate) struct Locked<'c, 'env: 'c, V> {
+    pub tx: &'c mut PgConnection,
+    pub resolved: &'c V,
+    /// Lets the body's future borrow from the caller (`'env`) for as long as it borrows the
+    /// transaction (`'c`).
+    env: PhantomData<&'c &'env ()>,
+}
+
+/// Runs `body` in a tenant transaction that holds the locks of `target`, and commits what it
+/// did. A path that changed before its locks were taken starts over in a fresh transaction,
+/// after a growing pause; `op` names the write in the error when every attempt saw a change.
+/// An error from `body` drops the transaction, which rolls it back.
+pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
+    state: &AppState,
+    tenant: Uuid,
+    target: L,
+    op: &'static str,
+    mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<T>>,
+) -> AppResult<T> {
+    let max_hops = state.config.limits.links.max_link_hops;
+    for attempt in 0..MAX_RESOLVE_ATTEMPTS {
+        wait_before_attempt(attempt).await;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(locked) = target.resolve_and_lock(&mut tx, tenant, max_hops).await? else {
+            tx.rollback().await?;
+            continue;
+        };
+        let outcome = body(Locked {
+            tx: &mut tx,
+            resolved: &locked,
+            env: PhantomData,
+        })
+        .await?;
+        tx.commit().await?;
+        return Ok(outcome);
+    }
+    Err(AppError::unavailable(format!(
+        "the path kept changing during {op}; retry"
+    )))
+}
+
+/// The pause before resolve attempt `attempt`: none before the first, then doubling from
+/// `RESOLVE_RETRY_BASE_DELAY`.
+fn resolve_retry_delay(attempt: usize) -> Duration {
+    match attempt.checked_sub(1) {
+        None => Duration::ZERO,
+        Some(retry) => RESOLVE_RETRY_BASE_DELAY * 2u32.pow(retry as u32),
+    }
+}
+
+async fn wait_before_attempt(attempt: usize) {
+    if attempt > 0 {
+        tokio::time::sleep(resolve_retry_delay(attempt)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_retries_back_off_exponentially() {
+        let delays: Vec<u128> = (0..MAX_RESOLVE_ATTEMPTS)
+            .map(|attempt| resolve_retry_delay(attempt).as_millis())
+            .collect();
+        assert_eq!(delays, vec![0, 10, 20]);
+    }
+}

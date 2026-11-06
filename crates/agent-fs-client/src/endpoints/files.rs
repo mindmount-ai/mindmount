@@ -1,0 +1,240 @@
+use std::ops::Range;
+
+use agent_fs_proto::api::EditRequest;
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::wire::routes;
+use bytes::Bytes;
+use reqwest::{Method, Response, StatusCode};
+use uuid::Uuid;
+
+use crate::error::{ClientError, Result};
+use crate::transport::{Call, Client, IdempotentExt, Retry};
+
+const ANY_ETAG: &str = "*";
+
+/// A conditional read's outcome.
+#[derive(Debug)]
+pub enum Fetched {
+    /// The client's copy (its `If-None-Match` tag) is current.
+    NotModified,
+    Content {
+        bytes: Bytes,
+        etag: String,
+    },
+}
+
+/// The precondition a write carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WriteCondition {
+    #[default]
+    None,
+    /// The file must still be at this ETag.
+    IfMatch(String),
+    /// The file must not exist yet.
+    IfAbsent,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WriteOptions {
+    pub condition: WriteCondition,
+    /// Names the operation, so that a retry after a lost response gets its result.
+    pub idempotency_key: Option<Uuid>,
+    pub media_type: Option<String>,
+    /// The body's length, when the body is a stream: sent as `Content-Length`, and it sets the
+    /// upload deadline.
+    pub content_length: Option<u64>,
+}
+
+impl WriteOptions {
+    fn retry(&self) -> Retry {
+        Retry::when_keyed(self.idempotency_key)
+    }
+
+    fn apply(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let mut builder = match &self.condition {
+            WriteCondition::None => builder,
+            WriteCondition::IfMatch(tag) => builder.header(reqwest::header::IF_MATCH, tag),
+            WriteCondition::IfAbsent => builder.header(reqwest::header::IF_NONE_MATCH, ANY_ETAG),
+        }
+        .idempotent(self.idempotency_key);
+        if let Some(media_type) = &self.media_type {
+            builder = builder.header(reqwest::header::CONTENT_TYPE, media_type);
+        }
+        if let Some(length) = self.content_length {
+            builder = builder.header(reqwest::header::CONTENT_LENGTH, length);
+        }
+        builder
+    }
+}
+
+fn file_url(path: &FsPath) -> String {
+    format!("{}{}", routes::FILES_PREFIX, path.to_url_tail())
+}
+
+/// The `Range` header value for the non-empty `range`; HTTP byte ranges end inclusively.
+fn range_header(range: &Range<u64>) -> String {
+    format!("bytes={}-{}", range.start, range.end - 1)
+}
+
+impl Client {
+    /// Uploads `body`; pass `Body::wrap_stream` to upload without buffering the file.
+    pub async fn put(
+        &self,
+        path: &FsPath,
+        body: impl Into<reqwest::Body>,
+        content_type: Option<&str>,
+    ) -> Result<EntryMeta> {
+        let opts = WriteOptions {
+            media_type: content_type.map(str::to_owned),
+            ..WriteOptions::default()
+        };
+        self.put_with(path, body.into(), &opts).await
+    }
+
+    /// Uploads `body` under `opts`. A streamed body (`Body::wrap_stream`) is sent once; a
+    /// `Bytes` body is retried when the write is keyed.
+    pub async fn put_with(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        opts: &WriteOptions,
+    ) -> Result<EntryMeta> {
+        let length = opts
+            .content_length
+            .or_else(|| body.as_bytes().map(|bytes| bytes.len() as u64));
+        let builder = opts.apply(self.request(Method::PUT, &file_url(path)).body(body));
+        self.json(builder, Call::upload(opts.retry(), length)).await
+    }
+
+    /// Adds `bytes` to the end of the version `if_match` names, a file of `base_size` bytes.
+    /// The server rewrites the whole file, so the deadline covers `base_size + bytes.len()`,
+    /// not just the new bytes.
+    pub async fn append(
+        &self,
+        path: &FsPath,
+        bytes: Bytes,
+        base_size: u64,
+        if_match: &str,
+        idempotency_key: Uuid,
+    ) -> Result<EntryMeta> {
+        let resulting_size = base_size.saturating_add(bytes.len() as u64);
+        let builder = self
+            .request(Method::POST, &format!("{}?append", file_url(path)))
+            .header(reqwest::header::IF_MATCH, if_match)
+            .idempotent(Some(idempotency_key))
+            .body(bytes);
+        let call = Call::upload(Retry::Yes, Some(resulting_size));
+        self.json(builder, call).await
+    }
+
+    pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()> {
+        let builder = opts.apply(self.request(Method::DELETE, &file_url(path)));
+        self.send(builder, Call::metadata(opts.retry()))
+            .await?
+            .checked()?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, path: &FsPath) -> Result<()> {
+        self.delete_with(path, &WriteOptions::default()).await
+    }
+
+    /// The checked response, for streaming a file with `bytes_stream()`. Returns once the
+    /// headers arrive; the body stream is the caller's and is not retried.
+    pub async fn read_response(&self, path: &FsPath) -> Result<Response> {
+        let builder = self.request(Method::GET, &file_url(path));
+        let response = self
+            .attempts(builder, Call::stall(Retry::Yes), |response| async move {
+                Ok(response)
+            })
+            .await?;
+        Self::checked(response).await
+    }
+
+    /// The whole file. Read inside the retry boundary: a body cut off mid-way is retried.
+    pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
+        let builder = self.request(Method::GET, &file_url(path));
+        Ok(self
+            .send(builder, Call::stall(Retry::Yes))
+            .await?
+            .checked()?
+            .body)
+    }
+
+    /// The whole file unless `if_none_match` still names its current version.
+    pub async fn get_if_changed(
+        &self,
+        path: &FsPath,
+        if_none_match: Option<&str>,
+    ) -> Result<Fetched> {
+        let mut builder = self.request(Method::GET, &file_url(path));
+        if let Some(tag) = if_none_match {
+            builder = builder.header(reqwest::header::IF_NONE_MATCH, tag);
+        }
+        // Buffered: a body cut off mid-way is retried.
+        let answer = self.send(builder, Call::stall(Retry::Yes)).await?;
+        if answer.status == StatusCode::NOT_MODIFIED {
+            return Ok(Fetched::NotModified);
+        }
+        let answer = answer.checked()?;
+        let etag = answer
+            .headers
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .ok_or(ClientError::MissingHeader("ETag"))?;
+        Ok(Fetched::Content {
+            bytes: answer.body,
+            etag,
+        })
+    }
+
+    /// Bytes `range` of the version `if_match` names; `412` (`VersionConflict`) once the file
+    /// changed. A range past the end returns the bytes that exist, possibly none; one starting at
+    /// or past the end downloads the whole body to return an empty slice, so callers clamp to the
+    /// size they know.
+    pub async fn read_range(
+        &self,
+        path: &FsPath,
+        range: Range<u64>,
+        if_match: &str,
+    ) -> Result<Bytes> {
+        if range.is_empty() {
+            return Ok(Bytes::new());
+        }
+        let builder = self
+            .request(Method::GET, &file_url(path))
+            .header(reqwest::header::RANGE, range_header(&range))
+            .header(reqwest::header::IF_MATCH, if_match);
+        let answer = self
+            .send(builder, Call::stall(Retry::Yes))
+            .await?
+            .checked()?;
+        let partial = answer.status == StatusCode::PARTIAL_CONTENT;
+        let bytes = answer.body;
+        if partial {
+            return Ok(bytes);
+        }
+        // The server answers a range it cannot satisfy with the whole body.
+        let length = bytes.len() as u64;
+        let start = usize::try_from(range.start.min(length)).unwrap_or(usize::MAX);
+        let end = usize::try_from(range.end.min(length)).unwrap_or(usize::MAX);
+        Ok(bytes.slice(start..end))
+    }
+
+    pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
+        let builder = self.request(Method::POST, routes::EDIT).json(request);
+        self.json(builder, Call::metadata(Retry::No)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_header_names_the_last_byte_inclusively() {
+        assert_eq!(range_header(&(0..10)), "bytes=0-9");
+    }
+}

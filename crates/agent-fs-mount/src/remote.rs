@@ -1,0 +1,564 @@
+use std::fmt;
+use std::future::Future;
+use std::ops::Range;
+#[cfg(any(test, feature = "test-seams"))]
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use agent_fs_client::{
+    Client, ClientError, Fetched, ReadBatchPage, WriteCondition, WriteOptions, reqwest,
+};
+use agent_fs_proto::api::{MoveRequest, ReadBatchRequest};
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::{EntryMeta, ListResponse};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+pub type RemoteResult<T> = Result<T, ClientError>;
+
+/// The server's list page size (spec: list pages of 1,000).
+pub const LIST_PAGE_SIZE: usize = 1000;
+
+/// A server answer. Only `Remote` makes one: the metadata cache stores only these, because
+/// storing a record restarts its freshness, so a record read back from the cache must never
+/// be stored as new.
+#[derive(Debug, Clone)]
+pub struct Fresh<T>(T);
+
+impl<T> Fresh<T> {
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+
+    /// A part of the answer is as fresh as the answer.
+    pub(crate) fn map<U>(self, part: impl FnOnce(T) -> U) -> Fresh<U> {
+        Fresh(part(self.0))
+    }
+
+    /// Test seam: a value standing in for a server answer.
+    #[cfg(test)]
+    pub(crate) fn assumed(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for Fresh<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl Fresh<EntryMeta> {
+    /// The implicit folder at `path` that this answer, for an entry below it, implies exists.
+    pub(crate) fn implied_folder(&self, path: &FsPath, can_write: bool) -> Fresh<EntryMeta> {
+        Fresh(EntryMeta::implicit_dir(path.clone(), can_write))
+    }
+}
+
+impl<T> Fresh<Option<T>> {
+    pub(crate) fn transpose(self) -> Option<Fresh<T>> {
+        self.0.map(Fresh)
+    }
+}
+
+impl<T> IntoIterator for Fresh<Vec<T>> {
+    type Item = Fresh<T>;
+    type IntoIter = std::iter::Map<std::vec::IntoIter<T>, fn(T) -> Fresh<T>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter().map(Fresh as fn(T) -> Fresh<T>)
+    }
+}
+
+/// Declares every kind of server request once: the enum, its order, and its status-file label.
+macro_rules! request_kinds {
+    ($($kind:ident => $label:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum RequestKind {
+            $($kind),*
+        }
+
+        impl RequestKind {
+            /// Every kind, in the status file's order.
+            pub const ALL: [RequestKind; [$($label),*].len()] = [$(RequestKind::$kind),*];
+
+            /// The kind's name in the status file.
+            pub fn label(self) -> &'static str {
+                match self {
+                    $(RequestKind::$kind => $label),*
+                }
+            }
+        }
+    };
+}
+
+request_kinds! {
+    Stat => "stat",
+    List => "list",
+    Get => "get",
+    Range => "range",
+    Put => "put",
+    Append => "append",
+    Delete => "delete",
+    Move => "move",
+    ReadBatch => "read_batch",
+}
+
+const REQUEST_KIND_COUNT: usize = RequestKind::ALL.len();
+
+/// Requests made so far, by kind (`RequestKind` discriminants index the counters).
+#[derive(Debug, Default)]
+struct Counters([AtomicU64; REQUEST_KIND_COUNT]);
+
+impl Counters {
+    fn record(&self, kind: RequestKind) {
+        self.0[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> RequestCounts {
+        RequestCounts(self.0.each_ref().map(|count| count.load(Ordering::Relaxed)))
+    }
+}
+
+/// Request counts by kind, read with `counts[RequestKind::Stat]`.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct RequestCounts([u64; REQUEST_KIND_COUNT]);
+
+impl RequestCounts {
+    pub fn total(&self) -> u64 {
+        self.0.iter().sum()
+    }
+
+    /// Requests made since `earlier`.
+    pub fn since(&self, earlier: &RequestCounts) -> RequestCounts {
+        RequestCounts(std::array::from_fn(|kind| self.0[kind] - earlier.0[kind]))
+    }
+}
+
+impl std::ops::Index<RequestKind> for RequestCounts {
+    type Output = u64;
+
+    fn index(&self, kind: RequestKind) -> &u64 {
+        &self.0[kind as usize]
+    }
+}
+
+/// `stat=1 list=0 … read_batch=0 total=1`: the status file's `requests:` line.
+impl fmt::Display for RequestCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for kind in RequestKind::ALL {
+            write!(f, "{}={} ", kind.label(), self[kind])?;
+        }
+        write!(f, "total={}", self.total())
+    }
+}
+
+impl fmt::Debug for RequestCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(RequestKind::ALL.map(|kind| (kind.label(), self[kind])))
+            .finish()
+    }
+}
+
+/// When the server last answered, and when and how a request last failed. Timestamps are
+/// formatted only when shown.
+#[derive(Debug, Clone, Default)]
+pub struct Health {
+    pub last_success: Option<Moment>,
+    pub last_failure: Option<Failure>,
+}
+
+/// A point in time: monotonic to order events, wall-clock to show them.
+#[derive(Debug, Clone, Copy)]
+pub struct Moment {
+    pub at: Instant,
+    pub wall: DateTime<Utc>,
+}
+
+impl Moment {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            wall: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Failure {
+    pub when: Moment,
+    pub error: String,
+}
+
+impl Health {
+    /// The last request reached the server. False before any request.
+    pub fn reachable(&self) -> bool {
+        match (&self.last_success, &self.last_failure) {
+            (Some(success), Some(failure)) => success.at >= failure.when.at,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// The last request failed to reach the server (not merely "never contacted").
+    pub fn is_known_down(&self) -> bool {
+        self.last_failure.is_some() && !self.reachable()
+    }
+}
+
+/// Where a `Hold` stops a request.
+#[cfg(any(test, feature = "test-seams"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldPoint {
+    /// Before the request is sent (a slow server).
+    BeforeSend,
+    /// After its answer arrived (an answer delayed in transit).
+    AfterAnswer,
+}
+
+/// Test seam: holds requests of one kind until released, so tests can pause a request
+/// mid-operation to check the Concurrency model's interleavings. Only built for tests.
+#[cfg(any(test, feature = "test-seams"))]
+pub struct Hold {
+    kind: RequestKind,
+    point: HoldPoint,
+    open: tokio::sync::watch::Sender<bool>,
+    entered: tokio::sync::Notify,
+}
+
+#[cfg(any(test, feature = "test-seams"))]
+impl Hold {
+    /// Returns once a request is waiting at the hold.
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Lets every held request (and every later one) through.
+    pub fn release(&self) {
+        let _ = self.open.send(true);
+    }
+
+    /// Waits for the release when `hold` stops requests at `point`.
+    async fn pass_if_at(hold: Option<&Hold>, point: HoldPoint) {
+        let Some(hold) = hold.filter(|hold| hold.point == point) else {
+            return;
+        };
+        let mut open = hold.open.subscribe();
+        hold.entered.notify_one();
+        let _ = open.wait_for(|open| *open).await;
+    }
+}
+
+pub struct Remote {
+    client: Client,
+    permits: Semaphore,
+    counters: Counters,
+    health: Mutex<Health>,
+    #[cfg(any(test, feature = "test-seams"))]
+    hold: Mutex<Option<Arc<Hold>>>,
+}
+
+impl Remote {
+    pub fn new(client: Client, max_in_flight: usize) -> Self {
+        Self {
+            client,
+            permits: Semaphore::new(max_in_flight),
+            counters: Counters::default(),
+            health: Mutex::new(Health::default()),
+            #[cfg(any(test, feature = "test-seams"))]
+            hold: Mutex::new(None),
+        }
+    }
+
+    /// Test seam: requests of `kind` wait (holding their in-flight permit, like requests to
+    /// a slow server) until the returned hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn hold(&self, kind: RequestKind) -> Arc<Hold> {
+        self.install_hold(kind, HoldPoint::BeforeSend)
+    }
+
+    /// Test seam: requests of `kind` are sent, and their answers wait until the returned
+    /// hold is released (an answer delayed in transit).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn hold_answers(&self, kind: RequestKind) -> Arc<Hold> {
+        self.install_hold(kind, HoldPoint::AfterAnswer)
+    }
+
+    #[cfg(any(test, feature = "test-seams"))]
+    fn install_hold(&self, kind: RequestKind, point: HoldPoint) -> Arc<Hold> {
+        let (open, _) = tokio::sync::watch::channel(false);
+        let hold = Arc::new(Hold {
+            kind,
+            point,
+            open,
+            entered: tokio::sync::Notify::new(),
+        });
+        *self.hold.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    /// The hold not released yet for requests of `kind`, if any.
+    #[cfg(any(test, feature = "test-seams"))]
+    fn active_hold(&self, kind: RequestKind) -> Option<Arc<Hold>> {
+        self.hold
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|hold| hold.kind == kind && !*hold.open.borrow())
+    }
+
+    async fn call<T>(
+        &self,
+        kind: RequestKind,
+        request: impl Future<Output = RemoteResult<T>>,
+    ) -> RemoteResult<T> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .expect("the semaphore is never closed");
+        self.counters.record(kind);
+        #[cfg(any(test, feature = "test-seams"))]
+        let hold = self.active_hold(kind);
+        #[cfg(any(test, feature = "test-seams"))]
+        Hold::pass_if_at(hold.as_deref(), HoldPoint::BeforeSend).await;
+        let result = request.await;
+        #[cfg(any(test, feature = "test-seams"))]
+        Hold::pass_if_at(hold.as_deref(), HoldPoint::AfterAnswer).await;
+        self.record(&result);
+        result
+    }
+
+    /// Any HTTP answer below 500 proves the server is reachable.
+    fn record<T>(&self, result: &RemoteResult<T>) {
+        let mut health = self.health.lock().unwrap();
+        match result {
+            Ok(_)
+            | Err(ClientError::Api {
+                status: 0..=499, ..
+            }) => health.last_success = Some(Moment::now()),
+            Err(error) => {
+                health.last_failure = Some(Failure {
+                    when: Moment::now(),
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+
+    pub fn counts(&self) -> RequestCounts {
+        self.counters.snapshot()
+    }
+
+    pub fn health(&self) -> Health {
+        self.health.lock().unwrap().clone()
+    }
+
+    pub async fn stat(&self, path: &FsPath) -> RemoteResult<Fresh<EntryMeta>> {
+        self.call(RequestKind::Stat, self.client.stat(path))
+            .await
+            .map(Fresh)
+    }
+
+    pub async fn list_page(
+        &self,
+        path: &FsPath,
+        cursor: Option<&str>,
+    ) -> RemoteResult<Fresh<ListResponse>> {
+        self.call(
+            RequestKind::List,
+            self.client.list(path, cursor, Some(LIST_PAGE_SIZE)),
+        )
+        .await
+        .map(Fresh)
+    }
+
+    pub async fn get_if_changed(
+        &self,
+        path: &FsPath,
+        if_none_match: Option<&str>,
+    ) -> RemoteResult<Fetched> {
+        self.call(
+            RequestKind::Get,
+            self.client.get_if_changed(path, if_none_match),
+        )
+        .await
+    }
+
+    pub async fn read_range(
+        &self,
+        path: &FsPath,
+        range: Range<u64>,
+        if_match: &str,
+    ) -> RemoteResult<Bytes> {
+        self.call(
+            RequestKind::Range,
+            self.client.read_range(path, range, if_match),
+        )
+        .await
+    }
+
+    /// `content_length` must be set for a streamed body (its upload deadline comes from it).
+    pub async fn put(
+        &self,
+        path: &FsPath,
+        body: reqwest::Body,
+        content_length: Option<u64>,
+        condition: WriteCondition,
+        key: Uuid,
+    ) -> RemoteResult<Fresh<EntryMeta>> {
+        let options = WriteOptions {
+            condition,
+            idempotency_key: Some(key),
+            media_type: None,
+            content_length,
+        };
+        self.call(RequestKind::Put, self.client.put_with(path, body, &options))
+            .await
+            .map(Fresh)
+    }
+
+    pub async fn append(
+        &self,
+        path: &FsPath,
+        bytes: Bytes,
+        base_size: u64,
+        if_match: &str,
+        key: Uuid,
+    ) -> RemoteResult<Fresh<EntryMeta>> {
+        self.call(
+            RequestKind::Append,
+            self.client.append(path, bytes, base_size, if_match, key),
+        )
+        .await
+        .map(Fresh)
+    }
+
+    pub async fn delete(
+        &self,
+        path: &FsPath,
+        if_match: Option<String>,
+        key: Uuid,
+    ) -> RemoteResult<()> {
+        let condition = if_match.map_or(WriteCondition::None, WriteCondition::IfMatch);
+        let options = WriteOptions {
+            condition,
+            idempotency_key: Some(key),
+            media_type: None,
+            content_length: None,
+        };
+        self.call(RequestKind::Delete, self.client.delete_with(path, &options))
+            .await
+    }
+
+    pub async fn move_path(
+        &self,
+        from: &FsPath,
+        to: &FsPath,
+        overwrite: bool,
+        target_if_match: Option<String>,
+        key: Uuid,
+    ) -> RemoteResult<()> {
+        let request = MoveRequest {
+            from: from.clone(),
+            to: to.clone(),
+            overwrite,
+            target_if_match,
+        };
+        self.call(
+            RequestKind::Move,
+            self.client.move_with(&request, Some(key)),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn read_batch_page(
+        &self,
+        prefix: &FsPath,
+        cursor: Option<String>,
+        inline_max_bytes: u64,
+    ) -> RemoteResult<Fresh<ReadBatchPage>> {
+        let request = ReadBatchRequest {
+            cursor,
+            inline_max_bytes: Some(inline_max_bytes),
+            include_links_and_anchors: true,
+            ..ReadBatchRequest::prefix(prefix.clone())
+        };
+        self.call(
+            RequestKind::ReadBatch,
+            self.client.read_batch_page(&request),
+        )
+        .await
+        .map(Fresh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn moment_after(earlier: Moment) -> Moment {
+        Moment {
+            at: earlier.at + Duration::from_millis(1),
+            ..earlier
+        }
+    }
+
+    fn failure_at(when: Moment) -> Failure {
+        Failure {
+            when,
+            error: "connection refused".into(),
+        }
+    }
+
+    #[test]
+    fn the_status_line_lists_every_kind_in_order_then_the_total() {
+        let counters = Counters::default();
+        counters.record(RequestKind::Move);
+        counters.record(RequestKind::Move);
+        counters.record(RequestKind::ReadBatch);
+        assert_eq!(
+            counters.snapshot().to_string(),
+            "stat=0 list=0 get=0 range=0 put=0 append=0 delete=0 move=2 read_batch=1 total=3"
+        );
+    }
+
+    #[test]
+    fn counts_since_subtract_kind_by_kind() {
+        let counters = Counters::default();
+        counters.record(RequestKind::Stat);
+        let before = counters.snapshot();
+        counters.record(RequestKind::Stat);
+        counters.record(RequestKind::Put);
+        let since = counters.snapshot().since(&before);
+        assert_eq!((since[RequestKind::Stat], since[RequestKind::Put]), (1, 1));
+        assert_eq!(since.total(), 2);
+    }
+
+    #[test]
+    fn the_latest_outcome_decides_reachability() {
+        let mut health = Health::default();
+        assert!(
+            !health.reachable() && !health.is_known_down(),
+            "never contacted"
+        );
+        let first = Moment::now();
+        health.last_failure = Some(failure_at(first));
+        assert!(health.is_known_down());
+        let second = moment_after(first);
+        health.last_success = Some(second);
+        assert!(health.reachable() && !health.is_known_down());
+        health.last_failure = Some(failure_at(moment_after(second)));
+        assert!(health.is_known_down());
+    }
+}
