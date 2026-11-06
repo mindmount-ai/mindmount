@@ -224,6 +224,12 @@ pub struct WriteState {
     pub base_etag: Option<String>,
     pub handles: u32,
     status: SaveStatus,
+    /// A `write` changed the buffer since the last successful upload. A truncate or a plain
+    /// create does not count: only a written file is saved at every flush.
+    written_since_upload: bool,
+    /// A flush found the file changed only by a truncate or a plain create, and left its
+    /// save to the last release. Cleared by a successful upload and by a later `write`.
+    save_at_release: bool,
     facts: Arc<WriteFacts>,
 }
 
@@ -239,6 +245,8 @@ impl WriteState {
             base_etag,
             handles: 1,
             status: SaveStatus::Clean,
+            written_since_upload: false,
+            save_at_release: false,
             facts: Arc::default(),
         };
         state.publish_size();
@@ -289,7 +297,9 @@ impl WriteState {
         self.mode = BufferMode::Append { base_size };
         let dropped = self.buffer.drop_front(sent_len);
         if !self.buffer.is_empty() {
+            // Only a `write` puts bytes in an append buffer.
             self.mark_dirty();
+            self.written_since_upload = true;
         }
         self.publish_size();
         dropped
@@ -300,6 +310,32 @@ impl WriteState {
         self.mark_clean();
         self.on_server = true;
         self.base_etag = etag;
+        self.written_since_upload = false;
+        self.save_at_release = false;
+    }
+
+    /// Dirty only from a truncate or a plain create, with no upload in flight: a flush may
+    /// leave its save to the last release (spec "When uploads happen").
+    pub fn can_save_at_release(&self) -> bool {
+        self.status == SaveStatus::Dirty && !self.written_since_upload
+    }
+
+    /// The server answered with an older attempt's result, so the buffer is still unsaved.
+    /// It counts as written: the next flush saves it, whatever changed it.
+    pub fn mark_unsaved_after_replay(&mut self) {
+        self.mark_dirty();
+        self.written_since_upload = true;
+    }
+
+    /// A flush left this file's save to the last release.
+    pub fn defer_save_to_release(&mut self) {
+        debug_assert!(self.can_save_at_release());
+        self.save_at_release = true;
+    }
+
+    /// The last release saves this file instead of discarding it.
+    pub fn saves_at_release(&self) -> bool {
+        self.save_at_release && self.is_dirty()
     }
 
     #[cfg(test)]
@@ -379,6 +415,8 @@ impl WriteState {
         };
         self.buffer.write_at(at, data)?;
         self.mark_dirty();
+        self.written_since_upload = true;
+        self.save_at_release = false;
         self.publish_size();
         Ok(())
     }
@@ -530,6 +568,60 @@ mod tests {
         state.write_at(0, b"abc").unwrap();
         assert_eq!(state.status(), SaveStatus::Dirty);
         assert!(state.is_dirty());
+    }
+
+    #[test]
+    fn a_truncate_without_a_write_can_save_at_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.truncate(0).unwrap();
+        assert!(state.can_save_at_release());
+        state.defer_save_to_release();
+        assert!(state.saves_at_release());
+    }
+
+    #[test]
+    fn a_write_after_a_deferred_save_saves_at_the_next_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.truncate(0).unwrap();
+        state.defer_save_to_release();
+        state.write_at(0, b"new").unwrap();
+        assert!(!state.can_save_at_release());
+        assert!(!state.saves_at_release());
+    }
+
+    #[test]
+    fn a_successful_upload_forgets_the_write_and_the_deferred_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.write_at(0, b"abc").unwrap();
+        state.mark_saved(Some("\"n:2\"".into()));
+        state.truncate(1).unwrap();
+        assert!(state.can_save_at_release());
+        state.defer_save_to_release();
+        state.mark_saved(Some("\"n:3\"".into()));
+        assert!(!state.saves_at_release());
+    }
+
+    #[test]
+    fn an_upload_in_flight_is_never_left_to_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.truncate(0).unwrap();
+        state.start_upload(pending());
+        assert!(!state.can_save_at_release());
+    }
+
+    #[test]
+    fn a_replayed_older_upload_saves_at_the_next_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.truncate(0).unwrap();
+        state.mark_saved(Some("\"n:2\"".into()));
+        state.mark_unsaved_after_replay();
+        assert!(state.is_dirty());
+        assert!(!state.can_save_at_release());
     }
 
     #[test]

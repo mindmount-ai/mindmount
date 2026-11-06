@@ -111,6 +111,17 @@ async fn shutdown_saves_dirty_buffers() {
 }
 
 #[tokio::test]
+async fn shutdown_saves_a_file_whose_save_was_left_to_release() {
+    let h = Harness::new().await;
+    let (root, _) = h.parent_and_name("/x").await;
+    let (_, opened) = h.core.create(root, "touched", write_mode()).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    let report = h.core.shutdown(Duration::from_secs(5)).await;
+    assert_eq!((report.saved, report.failed.len()), (1, 0));
+    assert_eq!(h.server_bytes("/touched").await, b"");
+}
+
+#[tokio::test]
 async fn shutdown_reports_what_it_could_not_save_and_keeps_the_buffer() {
     let (h, proxy) = Harness::behind_proxy().await;
     let fh = dirty_file(&h, "stuck.txt", b"stuck").await;

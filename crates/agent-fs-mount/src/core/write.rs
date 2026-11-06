@@ -20,9 +20,12 @@ use crate::names::{NameCheck, check_new_name, join_errno};
 use crate::remote::Fresh;
 
 use super::virtual_node::refuse_virtual;
-use super::{Binding, Handle, MountCore, OwnChange, RecordOnFailure, VirtualNode};
+use super::{
+    Binding, Handle, MountCore, OwnChange, RecordOnFailure, VirtualNode, log_failure_records,
+};
 
 const DISCARDED_AT_RELEASE: &str = "unsaved changes discarded at the last close: no flush or fsync saved them (a failed upload, or writes through a memory mapping after close)";
+const SAVE_AT_RELEASE_FAILED: &str = "the save left to the last close (a truncate or an empty create, no write) failed; the change is discarded";
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
 const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
 const APPEND_WITHOUT_BASE: &str = "append buffer has no base version";
@@ -408,21 +411,36 @@ impl MountCore {
         Ok(data.len() as u32)
     }
 
-    /// Spec "When uploads happen": each `close` uploads a dirty file, so its errors reach
-    /// the program. A flush of a read handle has nothing to save.
+    /// Spec "When uploads happen": each `close` uploads a written file, so its errors reach
+    /// the program. A file changed only by a truncate or a plain create (no `write` since
+    /// its last upload) is saved at its last release instead: the shell's `>` opens the
+    /// file, `dup2`s it and closes the original before the command writes, and saving at
+    /// that close would put an empty version on the server before the real one. A flush of
+    /// a read handle has nothing to save.
     pub async fn flush(&self, fh: u64) -> Result<(), Errno> {
+        self.save_handle(fh, true).await
+    }
+
+    /// Always uploads a dirty file now: a program that asks for durability never has its
+    /// save left to release.
+    pub async fn fsync(&self, fh: u64) -> Result<(), Errno> {
+        self.save_handle(fh, false).await
+    }
+
+    async fn save_handle(&self, fh: u64, may_wait_for_release: bool) -> Result<(), Errno> {
         match self.write_handle_state(fh) {
             Ok((ino, state)) => {
                 let inode = self.lock_inode(ino).await;
-                self.commit(&inode, &mut *state.lock().await).await
+                let mut state = state.lock().await;
+                if may_wait_for_release && state.can_save_at_release() {
+                    state.defer_save_to_release();
+                    return Ok(());
+                }
+                self.commit(&inode, &mut state).await
             }
             Err(_) if self.inner.handles.lock().unwrap().contains_key(&fh) => Ok(()),
             Err(errno) => Err(errno),
         }
-    }
-
-    pub async fn fsync(&self, fh: u64) -> Result<(), Errno> {
-        self.flush(fh).await
     }
 
     pub async fn setattr(
@@ -592,7 +610,7 @@ impl MountCore {
             }
             UploadOutcome::ReplayedOlder(meta) => {
                 self.after_upload(state, path, meta, sent_len, false);
-                state.mark_dirty();
+                state.mark_unsaved_after_replay();
                 Ok(())
             }
             UploadOutcome::Conflict => {
@@ -775,24 +793,31 @@ impl MountCore {
     }
 
     /// Under the InodeLock, so an open for write cannot pick up a state that is being dropped
-    /// (Concurrency model rule 1). Release never uploads (spec "When uploads happen").
+    /// (Concurrency model rule 1). The last release uploads only a save a flush left to it
+    /// (a file changed only by a truncate or a plain create, see `flush`); any other dirty
+    /// buffer is discarded (spec "When uploads happen").
     pub(crate) async fn release_write(&self, ino: Ino, state: Arc<AsyncMutex<WriteState>>) {
-        let _inode = self.lock_inode(ino).await;
+        let inode = self.lock_inode(ino).await;
         let mut guard = state.lock().await;
         guard.handles = guard.handles.saturating_sub(1);
         if guard.handles > 0 {
             return;
         }
-        let binding = self.binding(ino);
-        if let Binding::Live { path, .. } = &binding
+        if let Binding::Live { path, .. } = self.binding(ino)
             && guard.is_dirty()
         {
-            // Its errors could not reach the program any more: always worth a line.
-            self.inner
-                .errors
-                .record("release", path, Errno::EIO, DISCARDED_AT_RELEASE);
+            if guard.saves_at_release() {
+                self.save_at_release(&inode, &mut guard, &path).await;
+            } else {
+                // Its errors could not reach the program any more: always worth a line.
+                self.inner
+                    .errors
+                    .record("release", &path, Errno::EIO, DISCARDED_AT_RELEASE);
+            }
         }
         drop(guard);
+        // After the save: a saved pending create is a server file now, not detached below.
+        let binding = self.binding(ino);
         // Only the state this handle shared: a newer one (after a rejected save, or a create
         // over a name whose file was deleted elsewhere) belongs to other handles.
         let installed = self.inner.files.uninstall_write(ino, &state);
@@ -807,6 +832,18 @@ impl MountCore {
             self.inner.inodes.lock().unwrap().detach(path);
         }
         self.forget_orphaned_file(ino);
+    }
+
+    /// No program is left to see this save's error, so every failure gets one line in the
+    /// error log: the commit's own line when it wrote one, else a `release` line.
+    async fn save_at_release(&self, inode: &InodeGuard, state: &mut WriteState, path: &FsPath) {
+        if let Err(errno) = self.commit(inode, state).await
+            && !log_failure_records(errno)
+        {
+            self.inner
+                .errors
+                .record("release", path, errno, SAVE_AT_RELEASE_FAILED);
+        }
     }
 
     pub(crate) fn write_handle_state(

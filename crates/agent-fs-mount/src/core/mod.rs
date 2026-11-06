@@ -467,14 +467,20 @@ impl MountCore {
 
     /// Records failures worth reading later (spec: errors file and log); returns the errno.
     pub(crate) fn log_failure(&self, op: Op, path: &FsPath, errno: Errno, detail: &str) -> Errno {
-        if matches!(
-            errno,
-            Errno::EIO | Errno::ETIMEDOUT | Errno::ESTALE | Errno::EACCES
-        ) {
+        if log_failure_records(errno) {
             self.inner.errors.record(op.label(), path, errno, detail);
         }
         errno
     }
+}
+
+/// The failures `log_failure` records. The others (`ENOENT`, `EFBIG`, ...) are answers the
+/// program gets and acts on.
+pub(crate) fn log_failure_records(errno: Errno) -> bool {
+    matches!(
+        errno,
+        Errno::EIO | Errno::ETIMEDOUT | Errno::ESTALE | Errno::EACCES
+    )
 }
 
 #[cfg(test)]

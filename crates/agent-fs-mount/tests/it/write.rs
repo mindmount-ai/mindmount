@@ -20,41 +20,91 @@ async fn a_python_style_write_creates_the_file_with_one_upload() {
 }
 
 #[tokio::test]
-async fn shell_redirection_into_a_new_file_uploads_twice() {
+async fn shell_redirection_into_a_new_file_uploads_once() {
     let h = Harness::new().await;
     let (root, name) = h.parent_and_name("/out.txt").await;
     let (_, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
     let before = h.counts();
     h.core.flush(opened.fh).await.unwrap(); // the shell closes the duplicate descriptor
-    assert_eq!(h.server_bytes("/out.txt").await, b"", "created empty first");
+    assert!(
+        h.api().stat(&p("/out.txt")).await.is_err(),
+        "nothing written yet, so nothing saved yet"
+    );
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"data"))
         .await
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
-    assert_eq!(h.counts().since(&before)[RequestKind::Put], 2);
+    assert_eq!(h.counts().since(&before)[RequestKind::Put], 1);
     assert_eq!(h.server_bytes("/out.txt").await, b"data");
 }
 
 #[tokio::test]
-async fn truncating_without_writing_commits_on_flush() {
+async fn shell_redirection_over_an_existing_file_uploads_once() {
+    let h = Harness::new().await;
+    h.put("/f.txt", "old").await;
+    let ino = h.ino("/f.txt").await;
+    let before = h.counts();
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    assert_eq!(h.counts().since(&before)[RequestKind::Put], 1);
+    assert_eq!(h.server_bytes("/f.txt").await, b"new");
+}
+
+#[tokio::test]
+async fn truncating_without_writing_saves_at_release() {
     let h = Harness::new().await;
     h.put("/f.txt", "content").await;
     let ino = h.ino("/f.txt").await;
     let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core.flush(opened.fh).await.unwrap();
+    assert_eq!(h.server_bytes("/f.txt").await, b"content");
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/f.txt").await, b"");
 }
 
 #[tokio::test]
-async fn touch_creates_an_empty_file_on_close() {
+async fn fsync_of_a_truncated_file_saves_at_once() {
+    let h = Harness::new().await;
+    h.put("/f.txt", "content").await;
+    let ino = h.ino("/f.txt").await;
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
+    h.core.fsync(opened.fh).await.unwrap();
+    assert_eq!(h.server_bytes("/f.txt").await, b"");
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn a_deferred_save_that_fails_at_release_is_logged() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/f.txt", "content").await;
+    let ino = h.ino("/f.txt").await;
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    proxy.set(Mode::Refuse);
+    h.core.release(opened.fh).await;
+    proxy.set(Mode::Pass);
+    let log = h.core.error_log_text();
+    assert!(log.contains("save /f.txt EIO"), "{log}");
+    assert_eq!(log.lines().count(), 1, "one line per failure: {log}");
+    assert_eq!(h.server_bytes("/f.txt").await, b"content");
+}
+
+#[tokio::test]
+async fn touch_creates_an_empty_file_at_release() {
     let h = Harness::new().await;
     let (root, name) = h.parent_and_name("/empty").await;
     let (entry, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
     assert_eq!((entry.attr.kind, entry.attr.size), (Kind::File, 0));
     h.core.flush(opened.fh).await.unwrap();
+    assert!(h.api().stat(&p("/empty")).await.is_err());
     h.core.release(opened.fh).await;
     assert_eq!(
         h.api().stat(&p("/empty")).await.unwrap().size_bytes,
