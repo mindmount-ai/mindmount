@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::attr::Ino;
 use crate::buffer::{WriteFacts, WriteState};
@@ -33,6 +34,12 @@ pub(crate) enum KernelCopy {
     Outdated,
 }
 
+/// A version this mount saved, and when its content changed here.
+struct SavedChange {
+    etag: String,
+    changed_at: SystemTime,
+}
+
 #[derive(Default)]
 struct FileState {
     /// ETag of the content this mount last served for the file: the base of a later save.
@@ -41,6 +48,8 @@ struct FileState {
     kernel_version: Option<ContentKey>,
     /// The whole version cached on disk for this inode.
     cached: Option<CachedWhole>,
+    /// The version this mount's own save produced, with the time of the change it saved.
+    saved_change: Option<SavedChange>,
     /// This mount's pending changes to the file, shared by every write handle on it
     /// (Concurrency model rules 1 and 3).
     write: Option<InstalledWrite>,
@@ -92,6 +101,23 @@ impl FileTable {
         let file = files.entry(ino).or_default();
         file.served_etag = etag;
         file.kernel_version = version;
+    }
+
+    /// This mount's save produced version `etag` from a change made at `changed_at`.
+    pub fn remember_saved_change(&self, ino: Ino, etag: String, changed_at: SystemTime) {
+        self.files
+            .lock()
+            .unwrap()
+            .entry(ino)
+            .or_default()
+            .saved_change = Some(SavedChange { etag, changed_at });
+    }
+
+    /// When the content of version `etag` changed, if this mount's own save produced it.
+    pub fn saved_change_at(&self, ino: Ino, etag: Option<&str>) -> Option<SystemTime> {
+        let files = self.files.lock().unwrap();
+        let saved = files.get(&ino)?.saved_change.as_ref()?;
+        (Some(saved.etag.as_str()) == etag).then_some(saved.changed_at)
     }
 
     /// The ETag of the content this mount last served for the file.

@@ -91,6 +91,48 @@ async fn a_truncate_waiting_for_release_reports_the_time_of_the_change() {
 }
 
 #[tokio::test]
+async fn a_create_keeps_its_time_when_its_save_lands_at_release() {
+    let h = Harness::new().await;
+    let (root, name) = h.parent_and_name("/new.txt").await;
+    let (entry, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    let waiting = h.core.getattr(entry.attr.ino).await.unwrap().attr.mtime;
+    assert_eq!(
+        entry.attr.mtime, waiting,
+        "the kernel caches the create's answer"
+    );
+    h.core.release(opened.fh).await;
+    let saved = h.core.getattr(entry.attr.ino).await.unwrap().attr.mtime;
+    assert_eq!(waiting, saved, "our own save is not a change");
+}
+
+#[tokio::test]
+async fn a_truncate_keeps_its_time_when_its_save_lands_at_release() {
+    let h = Harness::new().await;
+    h.put("/f.txt", "content").await;
+    let ino = h.ino("/f.txt").await;
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    let waiting = h.core.getattr(ino).await.unwrap().attr.mtime;
+    h.core.release(opened.fh).await;
+    let saved = h.core.getattr(ino).await.unwrap().attr.mtime;
+    assert_eq!(waiting, saved, "our own save is not a change");
+}
+
+#[tokio::test]
+async fn another_writers_version_shows_its_own_time_after_our_save() {
+    let h = Harness::new().await;
+    h.write_file("/f.txt", b"mine").await.unwrap();
+    let ino = h.ino("/f.txt").await;
+    let ours = h.core.getattr(ino).await.unwrap().attr.mtime;
+    let theirs = h.put("/f.txt", "theirs").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await; // the cached record expires
+    let shown = h.core.getattr(ino).await.unwrap().attr.mtime;
+    assert_eq!(shown, mtime_of(&theirs));
+    assert_ne!(shown, ours);
+}
+
+#[tokio::test]
 async fn fsync_of_a_truncated_file_saves_at_once() {
     let h = Harness::new().await;
     h.put("/f.txt", "content").await;

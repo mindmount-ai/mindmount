@@ -236,7 +236,8 @@ impl MountCore {
             .set_served_etag(ino, state.base_etag.clone());
         let state = self.install_write(&inode, state);
         let fh = self.insert_write_handle(ino, state, mode);
-        let attr = self.local_attr(ino, Kind::File, 0);
+        let mut attr = self.local_attr(ino, Kind::File, 0);
+        self.show_unsaved_write(&mut attr);
         Ok((self.entry(attr), Opened::fresh(fh)))
     }
 
@@ -699,6 +700,7 @@ impl MountCore {
         sent_len: u64,
         buffer_is_this_version: bool,
     ) {
+        let changed_at = state.facts().unsaved_change_at();
         state.mark_saved(meta.etag.clone());
         let version = meta
             .node_id
@@ -720,6 +722,11 @@ impl MountCore {
             self.inner
                 .files
                 .note_saved_from_kernel(state.ino, meta.etag.clone(), version);
+            if let (Some(etag), Some(changed_at)) = (meta.etag.clone(), changed_at) {
+                self.inner
+                    .files
+                    .remember_saved_change(state.ino, etag, changed_at);
+            }
         } else {
             self.inner
                 .files
