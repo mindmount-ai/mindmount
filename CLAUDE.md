@@ -1,0 +1,87 @@
+# agent-fs
+
+A multi-tenant file service for AI agents: an axum HTTP server over Postgres and S3, and a FUSE
+mount (`fuser`) that presents it as a folder. User docs: `README.md`. Designs: `docs/specs/`.
+Implementation plans (historical record; older ones say "run from `apps/agent-fs`", which is now
+the repo root): `docs/plans/`.
+
+## Crates
+
+| Crate | Role |
+|---|---|
+| `agent-fs-proto` | Shared wire types and route constants |
+| `agent-fs-server` | The HTTP API: auth, ACLs, RLS, audit, snapshots, grep/glob |
+| `agent-fs-client` | HTTP client used by the CLI and the mount |
+| `agent-fs-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
+| `agent-fs-cli` | The `agent-fs` binary (`serve`, `migrate`, `keys`, `token`, `mount` behind the `mount` feature) |
+| `agent-fs-testkit` | Postgres and S3 containers for tests (testcontainers) |
+
+## Commands (from the repo root)
+
+```bash
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace                       # needs Docker (testcontainers)
+docker/dev/linux-check.sh                    # Linux-only mount code: clippy --features mount + adapter/runner/CLI tests
+docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~15 min)
+cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # server benchmark
+docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
+```
+
+Local ports: main stack Postgres 5433, playground Postgres 5555, the e2e stack publishes none.
+
+## Rules
+
+- **Never mount the file system on the macOS host.** Mount code runs only in Linux containers:
+  `linux-check.sh` for lint and unit tests, `mount-e2e/run.sh` for real mounts, the playground for
+  manual tries. Build Linux code in Docker, not natively on the Mac.
+- **Docker hygiene.** Use throwaway compose projects with their own database, never a shared one.
+  Never run a global `docker system prune` / `volume prune`; remove by project (`down -v`) or by id.
+- **Waiting on long commands.** Use a background run and wait for its completion notice, or
+  `kill -0 <pid>`. Never `until ! pgrep -f "<cmd>"` (it matches its own command line and never
+  exits). Never run two `cargo test` at once.
+- **Git.** Never push, merge or open a PR without the user's go-ahead. Follow-up work goes on the
+  checked-out branch. Stage files by explicit path, never `git add -A` with unrelated local edits
+  around. Commit messages: `type(scope): what changed` in plain words, ending with the
+  `Co-Authored-By` line Claude Code provides.
+- **Check before changing.** If existing code already does what is asked, say so and ask before
+  editing.
+- **Standalone.** No Ventos names (org, user, conversation) in code. Tenant, principal and groups
+  are opaque strings. Ventos-specific notes live only in `docs/ventos-integration.md`.
+
+## Conventions
+
+- Clean code: names reveal intent, functions do one thing, early returns, named constants instead
+  of magic values, KISS and YAGNI. Comments only for a non-obvious why.
+- Doc comments state the rule and its reason (see `crates/agent-fs-mount/src/core/write.rs`).
+  Match the surrounding code's style and density.
+- Integration tests are **one `tests/it` binary per crate** (modules under `tests/it/`). Add tests
+  as modules there, not as new test binaries: each binary costs link time and container start-up.
+  Separate binaries exist only for `mount/write_memory`, `server/openapi`, `server/query_plans`
+  and `server/bench`.
+- Mount behaviour changes need: a core test in `crates/agent-fs-mount/tests/it/`, an e2e test in
+  `docker/mount-e2e/tests/` when the kernel path matters, and the spec
+  (`docs/specs/2026-10-24-agent-fs-mount-design.md`) and README "Mount" section updated.
+- `docker/mount-e2e/known-pjdfstest-failures.txt` is the expected-failures baseline. A change that
+  fixes or adds a failure updates it, each line with its reason from the header list. Prefer
+  fixing the behaviour over adding a baseline line.
+- Server schema changes are new files in `migrations/` (`000N_description.sql`); never edit an
+  applied migration.
+- Retries use exponential backoff with a cap. No credentials in code or logs.
+- The user prefers small choices made and stated as defaults rather than asked as questions; ask
+  only for decisions that are truly theirs.
+
+## Gotchas learned the hard way
+
+- **macOS test slowness:** dev builds carry no debug info on purpose (see `Cargo.toml`). With debug
+  info, `target/debug/deps` collected ~800k stale object files and every test binary's first
+  `reqwest` client spent ~18 s scanning it. If tests get slow again, check that directory first.
+- **FUSE close semantics:** `flush` runs on every `close` (including a `dup2`'d descriptor),
+  `release` only on the last one. bash's `>` does open, dup2, close before the command writes;
+  that is why an unwritten file is saved at release (see the spec, "When uploads happen").
+- **pjdfstest `create` uses `O_CREAT|O_EXCL`**, which takes the mount's exclusive-create path; its
+  reply times must equal what `getattr` reports later, or ctime checks flake.
+- **The mount panics with "No CA certificates were loaded"** on a box without `ca-certificates`
+  (known, unfixed).
+- **testkit container start can flake** under load (S3 readiness has a bounded wait; container
+  start itself has no retry yet).
