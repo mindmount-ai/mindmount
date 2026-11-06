@@ -1,0 +1,90 @@
+# A hands-on playground: the agent-fs server with its own Postgres and S3, plus a plain
+# Ubuntu box to install the mount into and play with (walkthrough: README.md). From apps/agent-fs:
+#   docker compose -f docker/playground/compose.yml up -d --build --wait
+#   docker compose -f docker/playground/compose.yml exec ubuntu bash
+#   docker compose -f docker/playground/compose.yml exec postgres psql -U postgres -d agent_fs
+#   docker compose -f docker/playground/compose.yml down -v
+# The binary and the key pair live in docker/playground/.data on the host; delete it for a new key.
+# The server checks JWTs; PLAYGROUND_AUTH=none (on `up`) switches it to open mode.
+name: agent-fs-playground
+
+x-server-build: &server-build
+  build: { context: ../.., dockerfile: Dockerfile, target: server }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "127.0.0.1:5555:5432"
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: agent_fs }
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
+    volumes: ["./queries.sql:/playground/queries.sql:ro"]
+
+  s3:
+    image: adobe/s3mock:4.7.0
+    environment:
+      initialBuckets: agent-fs
+      JAVA_TOOL_OPTIONS: -Xmx192m -XX:MaxMetaspaceSize=128m
+
+  migrate:
+    <<: *server-build
+    command: ["migrate"]
+    environment:
+      AGENT_FS_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+    depends_on: { postgres: { condition: service_healthy } }
+
+  # The token issuer's key pair, generated once into .data/keys on the host.
+  keys:
+    <<: *server-build
+    entrypoint: ["sh", "-c", "[ -f /keys/issuer.pub ] || agent-fs keys generate --out /keys"]
+    command: []
+    volumes: ["./.data/keys:/keys"]
+
+  agent-fs:
+    <<: *server-build
+    command: ["serve", "--config", "/etc/agent-fs/server.toml"]
+    environment:
+      AGENT_FS_AUTH_MODE: ${PLAYGROUND_AUTH:-jwt}
+      AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+      AGENT_FS_BLOBS__BACKEND: s3
+      AGENT_FS_BLOBS__BUCKET: agent-fs
+      AGENT_FS_BLOBS__ENDPOINT: http://s3:9090
+      AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: dev
+      AWS_SECRET_ACCESS_KEY: dev
+      AWS_REGION: us-east-1
+    volumes:
+      - ./server.toml:/etc/agent-fs/server.toml:ro
+      - ./.data/keys:/keys:ro
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      keys: { condition: service_completed_successfully }
+      s3: { condition: service_started }
+
+  # Builds the mount binary and leaves it in .data/bin on the host, so the Ubuntu box can
+  # install it like any downloaded binary.
+  mount-binary:
+    build: { context: ../.., dockerfile: Dockerfile, target: mount }
+    entrypoint: ["cp", "/usr/local/bin/agent-fs", "/out/agent-fs"]
+    command: []
+    volumes: ["./.data/bin:/out"]
+
+  ubuntu:
+    image: ubuntu:24.04
+    command: ["sleep", "infinity"]
+    init: true
+    environment:
+      AGENT_FS_SERVER: http://agent-fs:7070
+      PATH: /playground/scripts:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    # What FUSE needs inside a container.
+    devices: ["/dev/fuse"]
+    cap_add: ["SYS_ADMIN"]
+    security_opt: ["apparmor:unconfined"]
+    volumes:
+      - ./.data/bin:/opt/agent-fs:ro
+      - ./scripts:/playground/scripts:ro
+      # The private key, so this box can mint tokens. Only the issuer would hold it in real use.
+      - ./.data/keys:/keys:ro
+    depends_on:
+      agent-fs: { condition: service_started }
+      mount-binary: { condition: service_completed_successfully }
