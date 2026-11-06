@@ -77,8 +77,78 @@ agent-fs ls /docs                      # the CLI reads AGENT_FS_TOKEN
 ```
 
 A new tenant's root carries no ACL entries, so only `fs:admin` tokens can use it until an
-admin grants access (`PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs`
+admin grants access (`agent-fs acl set`, or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs`
 is not installed.
+
+## CLI
+
+The `agent-fs` binary talks to the server at `--server` / `AGENT_FS_SERVER` (default
+`http://localhost:7070`) and authenticates with `--token` / `AGENT_FS_TOKEN`. Against a
+server in open mode (no token), `--tenant` / `AGENT_FS_TENANT` names the tenant. It covers
+the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `keys`,
+`token` and `mount` are separate and do not take `--json`.
+
+**Files and folders**
+
+| Command | Route | Meaning |
+|---|---|---|
+| `ls <path>` | `GET /v1/list` | List a folder (all pages). |
+| `stat <path>` | `GET /v1/stat` | An entry's metadata, including its `metadata` JSON. |
+| `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | Walk a folder breadth-first. |
+| `cat <path>...` | `GET /v1/files/{path}` | Print files to stdout, in order. |
+| `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A snapshot of one file. |
+| `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. |
+| `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replace text once, or everywhere with `--all`. |
+| `mv [--overwrite] <from> <to>` | `POST /v1/move` | Move or rename. |
+| `rm <path>` | `DELETE /v1/files/{path}` | Delete one file. |
+| `rm -r <path>` | `POST /v1/delete-folder` | Delete a folder and everything under it. |
+| `meta set <path> <json> [--if-version <v>]` | `PATCH /v1/metadata` | Set metadata; read it with `stat`. |
+| `lookup (--id <uuid> \| --key <external key>)...` | `POST /v1/lookup` | Find entries by node id or external key. |
+
+**Search and history**
+
+| Command | Route | Meaning |
+|---|---|---|
+| `grep [-i] [-F] [-l] [-c] [--include <glob>] <pattern> <path>` | `POST /v1/grep` | Search file contents. |
+| `glob <pattern> <path>` | `POST /v1/glob` | Find paths by glob. |
+| `log [-r] [-n <limit>] <path>` | `GET /v1/changes` | The change log. |
+| `versions <path>` | `GET /v1/versions` | A file's snapshots, newest first. |
+| `restore <change_id> [--to <path>] [--if-version <v>]` | `POST /v1/restore` | Write a snapshot back. |
+
+**Administration** (needs `fs:admin`, except `acl readable`, which needs `fs:read`)
+
+| Command | Route | Meaning |
+|---|---|---|
+| `ln [--traverse] <target> <link>` | `POST /v1/links` | Create a link (target first, as Unix `ln`). |
+| `ln -d <link>` | `DELETE /v1/links` | Delete a link. |
+| `acl get <path>` | `GET /v1/acl` | The ACL carrier, whether it is explicit, and its entries. |
+| `acl set <path> [<entry>...]` | `PUT /v1/acl` | Replace the path's entries; none means admin only. |
+| `acl clear <path>` | `DELETE /v1/acl` | The path inherits its parent's ACL again. |
+| `acl readable` | `GET /v1/acl/readable-ids` | The ACL carriers the caller can read. |
+| `anchor set <path> [--snapshots on\|off\|inherit]` | `PUT /v1/anchors` | Make a folder an anchor (default `inherit`). |
+| `anchor rm <path>` | `DELETE /v1/anchors` | Remove an anchor. |
+| `settings get` | `GET /v1/tenant/settings` | Tenant settings. |
+| `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` | Change only the named keys; `key=default` clears one. |
+
+`settings set` reads the current settings and writes them back with only the named keys
+changed, because the route replaces every setting.
+
+An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id>` or
+`tenant:*`, the access is `r` or `rw`. For example `user:bob=rw`, `group:eng=r`,
+`tenant:*=rw`. Anything else is a usage error before any request.
+
+`--json` prints the server's response shape (see `/v1/openapi.json`) as one JSON
+document and a newline. `cat --json` prints `{path, etag, media_type, size_bytes,
+content | content_base64}` per file (`content_base64` when the bytes are not UTF-8);
+several paths print an array. Commands whose route returns nothing print
+`{"deleted": path}`, `{"unlinked": path}`, `{"acl_cleared": path}` or
+`{"anchor_removed": path}`.
+
+Exit status: 0 on success, 1 on a request or I/O error, 2 on a usage error (clap's text,
+also with `--json`). Errors go to stderr: `<code>: <message>` for a server error (for
+example `not_found: /docs/a.txt`), `error: <message>` for a client error. With `--json`,
+a request error is the server's error body, or `{"code": "client_error", "message": ...}`.
+`cat` of several paths prints the ones it can read and exits 1 if any failed.
 
 ## Concepts
 

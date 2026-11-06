@@ -1,6 +1,6 @@
 # agent-fs CLI: full API coverage
 
-**Status:** design approved by the user on 2026-11-06; revised after a spec review on 2026-11-07 (`cat` reads with `GET`, `read-batch` out of scope, `settings set` merges, usage errors stay clap text).
+**Status:** design approved by the user on 2026-11-06; revised after a spec review on 2026-11-07 (`cat` reads with `GET`, `read-batch` out of scope, `settings set` merges, usage errors stay clap text); implemented 2026-11-07 (plan docs/plans/2026-11-07-agent-fs-cli-full-api.md).
 
 ## Goal
 
@@ -164,8 +164,8 @@ Rules:
    "size_bytes": 11, "content": "first plan\n"}
   ```
 
-  `etag`, `media_type` and `size_bytes` come from the `ETag`, `Content-Type` and
-  `Content-Length` headers. Content that is not valid UTF-8 is given as `content_base64`
+  `etag` and `media_type` come from the `ETag` and `Content-Type` headers; `size_bytes`
+  is the number of bytes read. Content that is not valid UTF-8 is given as `content_base64`
   in place of `content`. One path prints one object; several paths print an array. The
   full entry (version, times, author, `metadata`) is `stat`'s job: a second request could
   describe a different version than the bytes read.
@@ -182,7 +182,7 @@ Rules:
 
 - An error goes to stderr and the process exits with status 1.
   - Text: `<code>: <message>` for a server error (for example
-    `not_found: /docs/a.txt`), otherwise the client error's message.
+    `not_found: /docs/a.txt`), otherwise `error: <message>`.
   - `--json`: the server's `ApiError` body when there is one; otherwise
     `{"code": "client_error", "message": "..."}`.
 - Usage errors (bad flags, a bad ACL entry, an unknown settings key) are found before any
