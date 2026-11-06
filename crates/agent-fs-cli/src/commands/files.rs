@@ -1,10 +1,14 @@
 use std::io::{self, Write};
 
-use agent_fs_client::Client;
 use agent_fs_client::reqwest::Body;
-use agent_fs_proto::api::MoveResponse;
+use agent_fs_client::{Client, Uuid};
+use agent_fs_proto::api::{
+    DeleteFolderResponse, EditRequest, LookupRequest, LookupResponse, MoveResponse,
+    SetMetadataRequest, TreeResponse,
+};
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::ListResponse;
+use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
+use agent_fs_proto::wire::TreeQuery;
 use clap::Subcommand;
 use tokio_util::io::ReaderStream;
 
@@ -32,8 +36,71 @@ pub enum FileCommand {
         #[arg(long)]
         overwrite: bool,
     },
-    /// Delete a file.
-    Rm { path: FsPath },
+    /// Show an entry's metadata.
+    Stat { path: FsPath },
+    /// Walk a folder breadth-first.
+    Tree {
+        path: FsPath,
+        /// How many levels to descend.
+        #[arg(short = 'L')]
+        depth: Option<u32>,
+        /// Children listed per folder before it is cut.
+        #[arg(long)]
+        per_dir: Option<usize>,
+        /// Entries in total.
+        #[arg(short = 'n')]
+        limit: Option<usize>,
+    },
+    /// Replace text in a file: once, or every occurrence with --all.
+    Edit {
+        path: FsPath,
+        #[arg(long)]
+        old: String,
+        #[arg(long)]
+        new: String,
+        #[arg(long = "all")]
+        replace_all: bool,
+        /// Edit only while the file is at this version.
+        #[arg(long)]
+        if_version: Option<i64>,
+    },
+    /// Delete a file, or a folder and everything under it with -r.
+    Rm {
+        path: FsPath,
+        #[arg(short = 'r')]
+        recursive: bool,
+    },
+    /// Set an entry's metadata JSON (read it with `stat`).
+    Meta {
+        #[command(subcommand)]
+        command: MetaCommand,
+    },
+    /// Find entries by node id or external key.
+    #[command(group(clap::ArgGroup::new("by").required(true).multiple(true).args(["ids", "keys"])))]
+    Lookup {
+        #[arg(long = "id")]
+        ids: Vec<Uuid>,
+        #[arg(long = "key")]
+        keys: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MetaCommand {
+    /// Replace the metadata JSON.
+    Set {
+        path: FsPath,
+        /// Named `metadata`, not `json`: an argument id equal to the global `--json` flag's
+        /// makes clap panic on access.
+        #[arg(value_parser = parse_json, value_name = "JSON")]
+        metadata: serde_json::Value,
+        #[arg(long)]
+        if_version: Option<i64>,
+    },
+}
+
+fn parse_json(raw: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str(raw).map_err(|error| format!("not JSON: {error}"))
 }
 
 impl Respond for FileCommand {
@@ -60,9 +127,69 @@ impl Respond for FileCommand {
                 to,
                 overwrite,
             } => printer.print(&client.move_path(&from, &to, overwrite).await?),
-            Self::Rm { path } => {
+            Self::Stat { path } => printer.print(&client.stat(&path).await?),
+            Self::Tree {
+                path,
+                depth,
+                per_dir,
+                limit,
+            } => {
+                let query = TreeQuery {
+                    path: path.as_str().to_owned(),
+                    depth,
+                    per_dir,
+                    limit,
+                };
+                printer.print(&client.tree(&query).await?)
+            }
+            Self::Edit {
+                path,
+                old,
+                new,
+                replace_all,
+                if_version,
+            } => {
+                let request = EditRequest {
+                    path,
+                    old,
+                    new,
+                    replace_all,
+                    if_version,
+                };
+                printer.print(&Written(client.edit(&request).await?))
+            }
+            Self::Rm {
+                path,
+                recursive: false,
+            } => {
                 client.delete(&path).await?;
                 printer.print(&Done::Deleted(path))
+            }
+            Self::Rm {
+                path,
+                recursive: true,
+            } => printer.print(&client.delete_folder(&path).await?),
+            Self::Meta {
+                command:
+                    MetaCommand::Set {
+                        path,
+                        metadata,
+                        if_version,
+                    },
+            } => {
+                let request = SetMetadataRequest {
+                    path,
+                    metadata,
+                    if_version,
+                };
+                printer.print(&Written(client.set_metadata(&request).await?))
+            }
+            Self::Lookup { ids, keys } => {
+                let request = LookupRequest {
+                    node_ids: (!ids.is_empty()).then_some(ids),
+                    external_keys: (!keys.is_empty()).then_some(keys),
+                };
+                printer.print(&client.lookup(&request).await?)
             }
         }
     }
@@ -96,9 +223,78 @@ impl Text for MoveResponse {
     }
 }
 
+impl Text for EntryMeta {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "path\t{}", self.path)?;
+        writeln!(out, "kind\t{}", self.kind.as_str())?;
+        let optional: [(&str, Option<String>); 12] = [
+            ("size_bytes", self.size_bytes.map(|v| v.to_string())),
+            ("version", self.version.map(|v| v.to_string())),
+            ("etag", self.etag.clone()),
+            ("media_type", self.media_type.clone()),
+            ("content_sha256", self.content_sha256.clone()),
+            ("created_at", self.created_at.map(|t| t.to_rfc3339())),
+            ("created_by", self.created_by.clone()),
+            ("modified_at", self.modified_at.map(|t| t.to_rfc3339())),
+            ("modified_by", self.modified_by.clone()),
+            ("node_id", self.node_id.map(|id| id.to_string())),
+            (
+                "link_target",
+                self.link_target.as_ref().map(ToString::to_string),
+            ),
+            ("metadata", self.metadata.as_ref().map(ToString::to_string)),
+        ];
+        for (name, value) in optional {
+            if let Some(value) = value {
+                writeln!(out, "{name}\t{value}")?;
+            }
+        }
+        writeln!(out, "implicit\t{}", self.implicit)?;
+        writeln!(out, "can_write\t{}", self.can_write)
+    }
+}
+
+const TREE_INDENT: &str = "  ";
+
+impl Text for TreeResponse {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        for entry in &self.entries {
+            let indent = TREE_INDENT.repeat(entry.depth.saturating_sub(1) as usize);
+            let name = entry.path.name();
+            match (&entry.link_target, entry.kind) {
+                (Some(target), _) => writeln!(out, "{indent}{name} -> {target}")?,
+                (None, NodeKind::Dir) => writeln!(out, "{indent}{name}/")?,
+                (None, _) => writeln!(out, "{indent}{name}")?,
+            }
+        }
+        for folder in &self.more {
+            eprintln!("{folder}: more entries than --per-dir");
+        }
+        if let Some(reason) = self.truncated_reason {
+            eprintln!("results truncated: {reason:?}");
+        }
+        Ok(())
+    }
+}
+
+impl Text for DeleteFolderResponse {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        writeln!(out, "deleted {} file(s)", self.deleted)
+    }
+}
+
+impl Text for LookupResponse {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        for entry in &self.entries {
+            let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
+            writeln!(out, "{}\t{size}\t{}", entry.kind.as_str(), entry.path)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use agent_fs_proto::types::{EntryMeta, NodeKind};
     use clap::Parser;
 
     use super::*;
@@ -123,6 +319,35 @@ mod tests {
         assert_eq!(
             crate::output::tests::printed(false, &listing),
             "file\t3\ta.md\ndir\t-\tsub\n"
+        );
+    }
+
+    #[test]
+    fn stat_prints_one_field_per_line_and_skips_unset_ones() {
+        let mut entry = EntryMeta::implicit_dir(FsPath::parse("/d").unwrap(), true);
+        entry.implicit = false;
+        let text = crate::output::tests::printed(false, &entry);
+        assert!(text.starts_with("path\t/d\nkind\tdir\n"), "{text}");
+        assert!(!text.contains("version"), "{text}");
+    }
+
+    #[test]
+    fn tree_indents_by_depth_and_marks_folders() {
+        let tree: TreeResponse = serde_json::from_value(serde_json::json!({
+            "entries": [
+                {"path": "/t/a.md", "kind": "file", "implicit": false, "depth": 1,
+                 "link_target": null, "size_bytes": 1},
+                {"path": "/t/sub", "kind": "dir", "implicit": true, "depth": 1,
+                 "link_target": null, "size_bytes": null},
+                {"path": "/t/sub/b.md", "kind": "file", "implicit": false, "depth": 2,
+                 "link_target": null, "size_bytes": 1}
+            ],
+            "more": [], "complete": true, "truncated_reason": null
+        }))
+        .unwrap();
+        assert_eq!(
+            crate::output::tests::printed(false, &tree),
+            "a.md\nsub/\n  b.md\n"
         );
     }
 }

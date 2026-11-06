@@ -2,4 +2,5 @@
 
 mod basics;
 mod cat;
+mod files;
 mod harness;
