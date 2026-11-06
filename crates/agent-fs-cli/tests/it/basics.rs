@@ -1,0 +1,74 @@
+//! The commands that existed before `--json`, and the exit codes.
+
+use crate::harness::Fs;
+
+#[tokio::test]
+async fn put_ls_cat_mv_rm_keep_their_text_output() {
+    let fs = Fs::open().await;
+    let put = fs.run_stdin(&["put", "-", "/d/a.md"], b"hello").await.ok();
+    assert_eq!(put.stdout, "/d/a.md (version 1)\n");
+    let ls = fs.run(&["ls", "/d"]).await.ok();
+    assert_eq!(ls.stdout, "file\t5\ta.md\n");
+    assert_eq!(fs.run(&["cat", "/d/a.md"]).await.ok().stdout, "hello");
+    let moved = fs.run(&["mv", "/d/a.md", "/d/b.md"]).await.ok();
+    assert_eq!(moved.stdout, "moved 1 node(s)\n");
+    let removed = fs.run(&["rm", "/d/b.md"]).await.ok();
+    assert_eq!(removed.stdout, "");
+}
+
+#[tokio::test]
+async fn every_existing_command_prints_json_with_the_flag() {
+    let fs = Fs::open().await;
+    let put = fs
+        .run_stdin(&["--json", "put", "-", "/j/a.md"], b"needle")
+        .await
+        .ok();
+    assert_eq!(put.json()["path"], "/j/a.md");
+    assert_eq!(
+        fs.run(&["--json", "ls", "/j"]).await.ok().json()["entries"][0]["name"],
+        "a.md"
+    );
+    let grep = fs
+        .run(&["--json", "grep", "needle", "/j"])
+        .await
+        .ok()
+        .json();
+    assert!(
+        grep.as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line["type"] == "match")
+    );
+    let glob = fs.run(&["--json", "glob", "*.md", "/j"]).await.ok().json();
+    assert_eq!(glob["paths"][0], "/j/a.md");
+    let log = fs.run(&["--json", "log", "/j/a.md"]).await.ok().json();
+    assert_eq!(log["changes"][0]["op"], "create");
+    let moved = fs
+        .run(&["--json", "mv", "/j/a.md", "/j/b.md"])
+        .await
+        .ok()
+        .json();
+    assert_eq!(moved["moved"], 1);
+    let removed = fs.run(&["--json", "rm", "/j/b.md"]).await.ok().json();
+    assert_eq!(removed, serde_json::json!({"deleted": "/j/b.md"}));
+}
+
+#[tokio::test]
+async fn a_request_error_exits_1_with_the_server_code() {
+    let fs = Fs::open().await;
+    let text = fs.run(&["rm", "/missing.md"]).await;
+    assert_eq!(text.code, 1);
+    assert!(text.stderr.starts_with("not_found: "), "{}", text.stderr);
+    let json = fs.run(&["--json", "rm", "/missing.md"]).await;
+    assert_eq!(json.code, 1);
+    let error: serde_json::Value = serde_json::from_str(json.stderr.trim()).unwrap();
+    assert_eq!(error["code"], "not_found");
+}
+
+#[tokio::test]
+async fn a_usage_error_exits_2_with_clap_text_even_with_json() {
+    let fs = Fs::open().await;
+    let ran = fs.run(&["--json", "ls", "relative"]).await;
+    assert_eq!(ran.code, 2);
+    assert!(serde_json::from_str::<serde_json::Value>(&ran.stderr).is_err());
+}

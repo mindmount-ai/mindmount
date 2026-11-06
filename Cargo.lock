@@ -10,6 +10,7 @@ dependencies = [
  "agent-fs-mount",
  "agent-fs-proto",
  "agent-fs-server",
+ "agent-fs-testkit",
  "anyhow",
  "aws-config",
  "aws-sdk-s3",
@@ -25,6 +26,7 @@ dependencies = [
  "tokio-util",
  "toml 1.1.8+spec-1.1.0",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

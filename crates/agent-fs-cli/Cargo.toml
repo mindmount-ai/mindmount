@@ -33,4 +33,6 @@ path = "src/main.rs"
 mount = ["dep:agent-fs-mount", "dep:toml"]
 
 [dev-dependencies]
+agent-fs-testkit = { path = "../agent-fs-testkit" }
 tempfile = "3.27.0"
+uuid = { version = "1.29.0", features = ["v4"] }
