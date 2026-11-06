@@ -3,6 +3,7 @@ use clap::Args;
 
 use crate::output::Printer;
 
+mod cat;
 mod files;
 mod history;
 mod keys;

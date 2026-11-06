@@ -41,7 +41,6 @@ impl Printer {
         Self { json }
     }
 
-    #[expect(dead_code, reason = "`cat` reads it once it prints JSON (Task 5)")]
     pub fn is_json(&self) -> bool {
         self.json
     }

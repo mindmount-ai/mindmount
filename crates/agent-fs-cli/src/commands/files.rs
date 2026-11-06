@@ -6,7 +6,6 @@ use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::ListResponse;
 use clap::Subcommand;
-use futures::StreamExt;
 use tokio_util::io::ReaderStream;
 
 use super::{Respond, STDIN_MARKER};
@@ -16,8 +15,14 @@ use crate::output::{Done, Printer, Text, Written};
 pub enum FileCommand {
     /// List a folder.
     Ls { path: FsPath },
-    /// Print a file to stdout.
-    Cat { path: FsPath },
+    /// Print files to stdout, one after the other ("--at" reads a snapshot of one file).
+    Cat {
+        #[arg(required = true)]
+        paths: Vec<FsPath>,
+        /// A change id from `versions`: print the snapshot that change took.
+        #[arg(long)]
+        at: Option<i64>,
+    },
     /// Upload a local file ("-" for stdin).
     Put { local: String, remote: FsPath },
     /// Move or rename.
@@ -41,14 +46,7 @@ impl Respond for FileCommand {
                     next_cursor: None,
                 })
             }
-            Self::Cat { path } => {
-                let mut stream = client.read_response(&path).await?.bytes_stream();
-                let mut out = io::stdout().lock();
-                while let Some(chunk) = stream.next().await {
-                    out.write_all(&chunk?)?;
-                }
-                Ok(())
-            }
+            Self::Cat { paths, at } => super::cat::cat(client, printer, paths, at).await,
             Self::Put { local, remote } => {
                 let body = if local == STDIN_MARKER {
                     Body::wrap_stream(ReaderStream::new(tokio::io::stdin()))
@@ -66,6 +64,18 @@ impl Respond for FileCommand {
                 client.delete(&path).await?;
                 printer.print(&Done::Deleted(path))
             }
+        }
+    }
+}
+
+impl FileCommand {
+    /// Rules clap cannot express. A violation is a usage error (exit 2).
+    pub fn check_usage(&self) -> Result<(), String> {
+        match self {
+            Self::Cat { paths, at: Some(_) } if paths.len() > 1 => {
+                Err("--at takes one path: a change id names a version of one file".into())
+            }
+            _ => Ok(()),
         }
     }
 }

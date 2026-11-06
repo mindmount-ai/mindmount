@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_fs_server::config::Config;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use commands::{Respond, Run};
 use output::{Printer, Reported};
 
@@ -54,6 +54,15 @@ enum Command {
     Mount(mount::MountArgs),
 }
 
+impl Command {
+    fn check_usage(&self) -> Result<(), String> {
+        match self {
+            Self::File(command) => command.check_usage(),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let tracer_provider = match agent_fs_server::telemetry::init_tracing() {
@@ -64,6 +73,11 @@ async fn main() -> ExitCode {
         }
     };
     let cli = Cli::parse();
+    if let Err(message) = cli.command.check_usage() {
+        Cli::command()
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .exit();
+    }
     let code = run(cli).await;
     if let Some(provider) = tracer_provider
         && let Err(error) = provider.shutdown()
