@@ -250,6 +250,24 @@ async fn an_exclusive_create_exists_on_the_server_at_once() {
 }
 
 #[tokio::test]
+async fn an_exclusive_create_answers_with_the_times_getattr_reports() {
+    let h = Harness::new().await;
+    let (root, _) = h.parent_and_name("/x").await;
+    let mode = OpenMode {
+        write: true,
+        exclusive: true,
+        ..OpenMode::default()
+    };
+    let (entry, opened) = h.core.create(root, "made", mode).await.unwrap();
+    let later = h.core.getattr(entry.attr.ino).await.unwrap().attr;
+    assert_eq!(
+        entry.attr.mtime, later.mtime,
+        "the kernel caches the create's answer"
+    );
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
 async fn getattr_reports_the_size_being_written() {
     let h = Harness::new().await;
     let (root, name) = h.parent_and_name("/grow.txt").await;

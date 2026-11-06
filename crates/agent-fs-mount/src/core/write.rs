@@ -200,7 +200,7 @@ impl MountCore {
         let path = parent_path.join(name).map_err(join_errno)?;
 
         let mut state = WriteState::new(0, self.new_buffer(&path)?, None);
-        let ino = if mode.exclusive {
+        let (ino, server_record) = if mode.exclusive {
             let meta = self
                 .inner
                 .remote
@@ -216,16 +216,19 @@ impl MountCore {
                     self.remote_failure(Op::ExclusiveCreate, &path, &error, RecordOnFailure::Keep)
                 })?;
             state.base_etag = meta.etag.clone();
+            let record = meta.clone().into_inner();
             self.apply_own_change(&path, OwnChange::Created { meta });
-            self.inner.inodes.lock().unwrap().ino_for(&path, Kind::File)
+            let ino = self.inner.inodes.lock().unwrap().ino_for(&path, Kind::File);
+            (ino, Some(record))
         } else {
             state.mark_dirty();
             state.on_server = false;
-            self.inner
-                .inodes
-                .lock()
-                .unwrap()
-                .add_local(&path, Kind::File, Origin::PendingCreate)
+            let ino = self.inner.inodes.lock().unwrap().add_local(
+                &path,
+                Kind::File,
+                Origin::PendingCreate,
+            );
+            (ino, None)
         };
         state.ino = ino;
         // Installing a write state happens under the file's InodeLock (Concurrency model
@@ -236,8 +239,15 @@ impl MountCore {
             .set_served_etag(ino, state.base_etag.clone());
         let state = self.install_write(&inode, state);
         let fh = self.insert_write_handle(ino, state, mode);
-        let mut attr = self.local_attr(ino, Kind::File, 0);
-        self.show_unsaved_write(&mut attr);
+        // The kernel caches this answer: it carries the times later `getattr`s report.
+        let attr = match server_record {
+            Some(record) => self.attr_of(&path, &record),
+            None => {
+                let mut attr = self.local_attr(ino, Kind::File, 0);
+                self.show_unsaved_write(&mut attr);
+                attr
+            }
+        };
         Ok((self.entry(attr), Opened::fresh(fh)))
     }
 
