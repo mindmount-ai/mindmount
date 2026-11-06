@@ -393,7 +393,8 @@ spec:
 ```
 
 - The sandbox has no token and no privileges.
-- Whoever writes the token file is the integration's job.
+- Whoever writes the token file is the integration's job. For Ventos sandboxes, see the
+  planned token exchange in [docs/ventos-integration.md](docs/ventos-integration.md).
 - After a sidecar restart the mount lazily unmounts the stale mount and mounts again.
 - gVisor and Kata runtimes may not propagate mounts; verify per runtime.
 - A node-level driver could hand the sidecar an open `/dev/fuse` descriptor (`fuser`'s
