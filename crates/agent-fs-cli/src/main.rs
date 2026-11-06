@@ -1,19 +1,25 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use agent_fs_server::config::Config;
 use clap::{Parser, Subcommand};
-use commands::Run;
+use commands::{Respond, Run};
+use output::{Printer, Reported};
 
 mod commands;
 mod lifecycle;
 #[cfg(all(feature = "mount", target_os = "linux"))]
 mod mount;
+mod output;
 
 #[derive(Parser)]
 #[command(name = "agent-fs", about = "Multi-tenant file service for agents")]
 struct Cli {
     #[command(flatten)]
     connection: commands::Connection,
+    /// Print API results as JSON (the server's response shape) instead of text.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -29,6 +35,10 @@ enum Command {
     Migrate(commands::MigrateArgs),
     #[command(flatten)]
     File(commands::FileCommand),
+    #[command(flatten)]
+    Search(commands::SearchCommand),
+    #[command(flatten)]
+    History(commands::HistoryCommand),
     /// Development key pairs.
     Keys {
         #[command(subcommand)]
@@ -45,30 +55,66 @@ enum Command {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let tracer_provider = agent_fs_server::telemetry::init_tracing()?;
+async fn main() -> ExitCode {
+    let tracer_provider = match agent_fs_server::telemetry::init_tracing() {
+        Ok(provider) => provider,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            return ExitCode::FAILURE;
+        }
+    };
     let cli = Cli::parse();
-    let result = run(cli).await;
+    let code = run(cli).await;
     if let Some(provider) = tracer_provider
         && let Err(error) = provider.shutdown()
     {
         tracing::warn!(%error, "could not flush traces on exit");
     }
-    result
+    code
 }
 
-async fn run(cli: Cli) -> anyhow::Result<()> {
+async fn run(cli: Cli) -> ExitCode {
     let connection = &cli.connection;
-    match cli.command {
+    let printer = Printer::new(cli.json);
+    let client = connection.client();
+    let result = match cli.command {
+        Command::File(command) => command.respond(&client, &printer).await,
+        Command::Search(command) => command.respond(&client, &printer).await,
+        Command::History(command) => command.respond(&client, &printer).await,
+        other => return run_local(other, connection).await,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            if !error.is::<Reported>() {
+                printer.error(&error);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The commands that do not talk to the file API: errors print as before (`Error: ...`).
+async fn run_local(command: Command, connection: &commands::Connection) -> ExitCode {
+    let result = match command {
         Command::Serve { config } => {
-            agent_fs_server::app::serve(Config::load(config.as_deref())?).await
+            async { agent_fs_server::app::serve(Config::load(config.as_deref())?).await }.await
         }
         Command::Migrate(args) => args.run(connection).await,
-        Command::File(command) => command.run(connection).await,
         Command::Keys { command } => command.run(connection).await,
         Command::Token { command } => command.run(connection).await,
         #[cfg(all(feature = "mount", target_os = "linux"))]
         Command::Mount(args) => args.run(connection).await,
+        Command::File(_) | Command::Search(_) | Command::History(_) => {
+            unreachable!("API commands are dispatched by `run`")
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
     }
 }
 
