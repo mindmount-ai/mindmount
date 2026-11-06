@@ -279,9 +279,7 @@ impl MountCore {
             .as_ref()
             .map(|target| link_text(path, target, &self.inner.config.root));
         let mut attr = Attr::from_meta(ino, meta, text.as_deref(), self.owner());
-        if let Some(size) = self.size_override(ino) {
-            attr.size = size;
-        }
+        self.show_unsaved_write(&mut attr);
         self.inner.inodes.lock().unwrap().remember_attr(attr);
         attr
     }
@@ -296,9 +294,7 @@ impl MountCore {
         };
         let mut attr = last.unwrap_or_else(|| self.local_attr(ino, kind, 0));
         attr.ino = ino;
-        if let Some(size) = self.size_override(ino) {
-            attr.size = size;
-        }
+        self.show_unsaved_write(&mut attr);
         Ok(attr)
     }
 
@@ -370,8 +366,9 @@ impl MountCore {
             }
             (ino, inode.kind)
         };
-        let size = self.size_override(ino).unwrap_or(0);
-        Some(self.entry(self.local_attr(ino, kind, size)))
+        let mut attr = self.local_attr(ino, kind, 0);
+        self.show_unsaved_write(&mut attr);
+        Some(self.entry(attr))
     }
 
     /// Spec "Folders": a folder the server no longer has, emptied by this mount's own unlink
@@ -388,13 +385,17 @@ impl MountCore {
         Some(self.entry(self.local_attr(ino, Kind::Dir, 0)))
     }
 
-    /// The size of a file this mount is writing, read without waiting for an upload or load
-    /// that holds the state's lock.
-    pub(crate) fn size_override(&self, ino: Ino) -> Option<u64> {
-        self.inner
-            .files
-            .live_write(ino)
-            .map(|write| write.facts.size())
+    /// A file this mount is writing shows its buffer: its size, and while a change waits
+    /// for its save, that change's time as mtime (the server's describes the version being
+    /// replaced). Read without waiting for an upload or load that holds the state's lock.
+    pub(crate) fn show_unsaved_write(&self, attr: &mut Attr) {
+        let Some(write) = self.inner.files.live_write(attr.ino) else {
+            return;
+        };
+        attr.size = write.facts.size();
+        if let Some(changed_at) = write.facts.unsaved_change_at() {
+            attr.mtime = changed_at;
+        }
     }
 
     /// The file's write state, unless its last save was rejected: a lost state is kept only

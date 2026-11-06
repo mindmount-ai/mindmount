@@ -4,6 +4,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_fs_client::reqwest;
 use bytes::Bytes;
@@ -200,11 +201,36 @@ pub enum SaveStatus {
 pub struct WriteFacts {
     size: AtomicU64,
     lost: AtomicBool,
+    /// Nanoseconds since the epoch of the last change no upload has saved yet; 0 when the
+    /// server holds every change.
+    unsaved_change_nanos: AtomicU64,
 }
 
 impl WriteFacts {
     pub fn size(&self) -> u64 {
         self.size.load(Ordering::Acquire)
+    }
+
+    /// When the buffer last changed, while that change is not on the server: the file's
+    /// mtime until its save, since the server's times describe the version it replaces.
+    pub fn unsaved_change_at(&self) -> Option<SystemTime> {
+        match self.unsaved_change_nanos.load(Ordering::Acquire) {
+            0 => None,
+            nanos => Some(UNIX_EPOCH + Duration::from_nanos(nanos)),
+        }
+    }
+
+    fn note_change_now(&self) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            });
+        self.unsaved_change_nanos.store(nanos, Ordering::Release);
+    }
+
+    fn note_saved(&self) {
+        self.unsaved_change_nanos.store(0, Ordering::Release);
     }
 
     pub fn is_lost(&self) -> bool {
@@ -378,11 +404,13 @@ impl WriteState {
         if self.status == SaveStatus::Clean {
             self.status = SaveStatus::Dirty;
         }
+        self.facts.note_change_now();
     }
 
     /// Nothing is left to upload.
     pub fn mark_clean(&mut self) {
         self.status = SaveStatus::Clean;
+        self.facts.note_saved();
     }
 
     /// An upload of the dirty buffer is being sent with `pending`'s key: until its answer

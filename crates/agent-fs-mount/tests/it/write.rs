@@ -2,7 +2,7 @@ use crate::common;
 
 use std::time::Duration;
 
-use agent_fs_mount::attr::{ERRORS_FILE_INO, Kind, STATUS_FILE_INO};
+use agent_fs_mount::attr::{ERRORS_FILE_INO, Kind, STATUS_FILE_INO, mtime_of};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{OpenMode, SetAttr};
@@ -68,6 +68,26 @@ async fn truncating_without_writing_saves_at_release() {
     assert_eq!(h.server_bytes("/f.txt").await, b"content");
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/f.txt").await, b"");
+}
+
+#[tokio::test]
+async fn a_truncate_waiting_for_release_reports_the_time_of_the_change() {
+    let h = Harness::new().await;
+    let saved = h.put("/f.txt", "content").await;
+    let server_mtime = mtime_of(&saved);
+    let ino = h.ino("/f.txt").await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    let pending = h.core.getattr(ino).await.unwrap().attr;
+    assert!(
+        pending.mtime > server_mtime,
+        "{pending:?} vs {server_mtime:?}"
+    );
+    assert_eq!(pending.size, 0);
+    h.core.release(opened.fh).await;
+    let after = h.core.getattr(ino).await.unwrap().attr;
+    assert!(after.mtime > server_mtime, "{after:?} vs {server_mtime:?}");
 }
 
 #[tokio::test]
