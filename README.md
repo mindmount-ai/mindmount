@@ -260,11 +260,16 @@ How it behaves:
   since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
   reads. The conflict is listed in `/.agent-fs/errors`; opening the file again reads the
   new version.
-- Writes are saved on `close` and `fsync` only, conditional on the version this mount
+- Written data is saved on `close` and `fsync`. A file only created or truncated is saved
+  at its last release (see below). Saves are conditional on the version this mount
   last read or saved for the file (else the version current when it was opened for
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
   problem is listed in `/.agent-fs/errors`. There are no conflict copies.
 - Within one mount, a reader sees writes that are not saved yet.
+- The `mtime` and `ctime` of a change that waits for its save are the local change time.
+  This mount keeps that time for the version it saved. Other mounts, and this mount after
+  a restart, show the server's time, so `mtime` can differ across mounts and moves once
+  on remount.
 - `cat a > b` and `echo two > f` upload once. A file changed only by `O_TRUNC`, a plain
   create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
   released, just after `close()` returns. A failed save there shows only in
@@ -272,8 +277,8 @@ How it behaves:
   (not while another descriptor keeps it open). `>>` sends only the new bytes.
 - A save whose response was lost is retried with the same idempotency key on the next
   `close` or `fsync` while another descriptor keeps the file open, so it is never applied
-  twice. A `rename` or `unlink` of the file settles it first. After the last close an
-  unsaved buffer is discarded and listed in `/.agent-fs/errors`.
+  twice. A `rename` or `unlink` of the file settles it first. After the last close
+  unsaved written data is discarded and listed in `/.agent-fs/errors`.
 - Empty folders exist only in the mount until a file is written inside them.
 - Links appear as symlinks. They cannot be created through the mount.
 - There are no executable bits: run scripts with their interpreter.
@@ -305,7 +310,7 @@ within `shutdown_flush_deadline_secs` and logs any it could not save, then waits
 5 s for the FUSE session to end. If processes still hold the mount, it saves (or logs as
 not saved) the writes they made since, within at most 2 s, and exits regardless. The
 whole shutdown takes at most `shutdown_flush_deadline_secs` plus 5 s. If someone
-unmounts it instead, every file was already closed: a buffer its own close did not save
+unmounts it instead, every file was already closed: written data its own close did not save
 was discarded and listed in `/.agent-fs/errors`, so there is nothing left to save and the
 mount exits.
 

@@ -295,8 +295,8 @@ def test_writes_through_a_shared_mapping_are_saved_on_close_or_msync(folder, clo
 
 
 def test_a_mapping_written_after_close_without_msync_is_logged_when_discarded(folder):
-    # Documented limitation: uploads happen on flush/fsync only, and a write through a
-    # mapping after the last close is followed by no flush, only by release.
+    # Documented limitation: written data is uploaded on flush/fsync only, and a write
+    # through a mapping after the last close is followed by no flush, only by release.
     put(f"{folder}/mapped", b"a" * MAPPED_SIZE)
     edit_through_a_shared_mapping(f"{MOUNT_A}{folder}/mapped", close_first=True, msync=False)
     wait_until(lambda: f"{folder}/mapped" in errors_of(MOUNT_A))

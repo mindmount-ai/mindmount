@@ -851,8 +851,9 @@ impl MountCore {
         self.forget_orphaned_file(ino);
     }
 
-    /// No program is left to see this save's error, so every failure gets one line in the
-    /// error log: the commit's own line when it wrote one, else a `release` line.
+    /// No program is left to see this save's error, so every failure gets at least one line
+    /// in the error log: the commit's own line when it wrote one, else a `release` line (a
+    /// buffer failure on the local disk logs two).
     async fn save_at_release(&self, inode: &InodeGuard, state: &mut WriteState, path: &FsPath) {
         if let Err(errno) = self.commit(inode, state).await
             && !log_failure_records(errno)

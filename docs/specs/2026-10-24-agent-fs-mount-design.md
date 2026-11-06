@@ -121,7 +121,7 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
   at most 2 s (less when the earlier steps used the budget), and exits regardless. The
   whole shutdown takes at most the flush deadline plus 5 s, so the container's stop grace
   period must be longer than that. An external unmount has already closed every file, so
-  nothing is left to save: a buffer its own close did not save was discarded and logged
+  nothing is left to save: written data its own close did not save was discarded and logged
   at release. On start it lazily unmounts a stale mount at the same mount point.
 
 ### Configuration (defaults)
@@ -166,6 +166,11 @@ removes its own folder.
   rename of a folder above it) after the request was sent. Otherwise a listing generated
   before this mount's own save could roll the record back, serve the old version and
   make the next save a false `ESTALE`. A `stat` outdated this way is sent once more.
+- **Times of a pending change.** While a change waits for its save, `stat` shows the
+  local change's time as `mtime` and `ctime`. After this mount's own save, that version
+  keeps the local time; an exclusive create replies with the server record's times. Other
+  mounts, and this mount after a restart, show the server's `modified_at` for the same
+  version, so `mtime` can differ across mounts and moves once on remount.
 - An unlinked or replaced file that is still open answers `getattr` from its inode (the
   last attributes reported, with its buffer's size), never by its old path.
 - A listing never answers "not found" for a name that was not looked up.
@@ -271,7 +276,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     truncated file a moment after `close()`, and not at all while another descriptor
     keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
   - `release` still never uploads written data: a mapping written after the last close
-    is discarded and logged.
+    is discarded and logged, together with any truncate not yet saved.
 - After a successful upload, the new size, ETag and content go into the caches.
 - **Buffers belong to the inode, not the path.**
   - `rename` of a file with open handles updates the inode's path; the next upload goes
@@ -366,7 +371,7 @@ A `rename` or `unlink` of the file first settles such an upload (a commit under 
 locks it already holds), because the server replays a key only for the same paths.
 A false `ESTALE` from a lost response is therefore impossible, and later writes are never
 silently dropped by a replay. The retry needs the file to stay open: after the last
-close an unsaved buffer is discarded and listed in `/.agent-fs/errors` (see "When
+close unsaved written data is discarded and listed in `/.agent-fs/errors` (see "When
 uploads happen").
 
 ### Folders
@@ -484,7 +489,7 @@ has no fixed capacity, and tools that check free space before writing then go ah
   mount always sends one), each retry reusing it.
 - **Server down or hung:** calls fail after their timeout. A failed upload keeps its
   buffer while the file stays open, so a later `fsync` or `close` retries it; after the
-  last close the buffer is discarded and listed in `/.agent-fs/errors`. At most 64
+  last close the written data is discarded and listed in `/.agent-fs/errors`. At most 64
   requests in flight; one slow file never stalls the rest of the mount. While the last
   request failed within 5 s, a `getattr` of the mount root answers from its last record
   at once (one refresh runs in the background), so the status files stay quick to
