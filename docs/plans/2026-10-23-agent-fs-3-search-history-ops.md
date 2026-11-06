@@ -17,7 +17,7 @@
 
 **Tech Stack:** As Plans 1–2, plus `globset`, `regex`, `regex-syntax`, `utoipa`, `metrics` with `metrics-exporter-prometheus`, `opentelemetry-otlp` with `tracing-opentelemetry`, and `aws-sdk-s3` (CLI only, for the lifecycle rule).
 
-**Spec:** `docs/superpowers/specs/2026-10-23-agent-fs-server-design.md`
+**Spec:** `docs/specs/2026-10-23-agent-fs-server-design.md`
 
 **Prerequisites:** Plans 1 and 2 are complete. This plan uses:
 - `Db::tenant_read_tx` (`REPEATABLE READ, READ ONLY`) for every read path;

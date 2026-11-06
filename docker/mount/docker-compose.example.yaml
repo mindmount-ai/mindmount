@@ -1,7 +1,7 @@
-# A sidecar mount shared with an unprivileged workload. Run from apps/agent-fs:
-#   docker compose -f docker/mount/compose.example.yml up -d --build
-#   docker compose -f docker/mount/compose.example.yml exec workload ls -l /workspace/fs
-#   docker compose -f docker/mount/compose.example.yml down -v
+# A sidecar mount shared with an unprivileged workload. Run from the repo root:
+#   docker compose -f docker/mount/docker-compose.example.yaml up -d --build
+#   docker compose -f docker/mount/docker-compose.example.yaml exec workload ls -l /workspace/fs
+#   docker compose -f docker/mount/docker-compose.example.yaml down -v
 name: agent-fs-mount-example
 
 x-share: &share_dir ${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/example

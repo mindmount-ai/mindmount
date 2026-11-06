@@ -26,10 +26,10 @@ ranged reads), never silently overwrites a change it did not see, and runs as a 
 commit `d3beed6f5f15c204a8af3df2f518241931a42e94`) and fsx (fleetfs `fuse-xfstests`, tag
 `fleetfs-xfs-v2026.03.20`).
 
-**Spec:** `docs/superpowers/specs/2026-10-24-agent-fs-mount-design.md` (everything except the
+**Spec:** `docs/specs/2026-10-24-agent-fs-mount-design.md` (everything except the
 "Server and client changes" section, which Plan 4 builds).
 
-**Prerequisites:** Plan 4 (`docs/superpowers/plans/2026-10-24-agent-fs-4-mount-server-client.md`)
+**Prerequisites:** Plan 4 (`docs/plans/2026-10-24-agent-fs-4-mount-server-client.md`)
 is complete. This plan consumes exactly these client items (binding contract; Plan 4's
 "Produces for Plan 5" section is the authority if it records a deviation):
 

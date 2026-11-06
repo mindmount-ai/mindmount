@@ -1,5 +1,5 @@
 # The playground server's auth. Everything else comes from AGENT_FS_* variables in
-# compose.yml. AGENT_FS_AUTH_MODE (set from PLAYGROUND_AUTH) overrides the mode.
+# docker-compose.yaml. AGENT_FS_AUTH_MODE (set from PLAYGROUND_AUTH) overrides the mode.
 [auth]
 mode = "jwt"
 

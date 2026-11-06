@@ -3,7 +3,7 @@
 **Date:** 2026-10-24
 **Branch:** `worktree-agent-fs` (from `main`)
 **Status:** Draft — awaiting review
-**Builds on:** `docs/superpowers/specs/2026-10-23-agent-fs-server-design.md` (server v1,
+**Builds on:** `docs/specs/2026-10-23-agent-fs-server-design.md` (server v1,
 implemented). Ventos integration (sandbox pod, token issuing) is a later, separate project.
 
 ## Problem

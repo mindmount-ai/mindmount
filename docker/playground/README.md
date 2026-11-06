@@ -1,11 +1,11 @@
 # agent-fs playground
 
 The agent-fs server with its own Postgres and S3, and a plain Ubuntu 24.04 box to install
-the mount into. Nothing is mounted on your machine. Run everything from `apps/agent-fs`.
+the mount into. Nothing is mounted on your machine. Run everything from the repo root.
 
 | File | Mounted at | What it does |
 |---|---|---|
-| `compose.yml` | | The stack. `PLAYGROUND_AUTH=none` on `up` switches the server to open mode. |
+| `docker-compose.yaml` | | The stack. `PLAYGROUND_AUTH=none` on `up` switches the server to open mode. |
 | `server.toml` | `agent-fs:/etc/agent-fs/server.toml` | Trusts JWTs signed with the playground key. |
 | `scripts/*.sh` | `ubuntu:/playground/scripts` (on `PATH`) | Install, tokens, mounts and permissions. |
 | `queries.sql` | `postgres:/playground/queries.sql` | Named queries for watching the tables. |
@@ -20,9 +20,9 @@ Two host folders under `.data/` (git-ignored) are shared with the containers:
 ## Start
 
 ```bash
-docker compose -f docker/playground/compose.yml up -d --build --wait
-docker compose -f docker/playground/compose.yml exec ubuntu bash               # terminal 1
-docker compose -f docker/playground/compose.yml exec postgres psql -U postgres -d agent_fs   # terminal 2
+docker compose -f docker/playground/docker-compose.yaml up -d --build --wait
+docker compose -f docker/playground/docker-compose.yaml exec ubuntu bash               # terminal 1
+docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d agent_fs   # terminal 2
 ```
 
 ## In Ubuntu (terminal 1)
@@ -59,10 +59,10 @@ unmount.sh bob               # SIGTERM: saves pending writes, then detaches
 
 ## Troubleshooting
 
-Run from `apps/agent-fs`, with a shorthand for the compose command:
+Run from the repo root, with a shorthand for the compose command:
 
 ```bash
-alias pg='docker compose -f docker/playground/compose.yml'
+alias pg='docker compose -f docker/playground/docker-compose.yaml'
 ```
 
 First look:
@@ -80,7 +80,7 @@ pg exec ubuntu tail -50 /var/log/agent-fs-<user>.log
 |---|---|---|
 | No tables in psql | Only `postgres` was started, so `migrate` never ran (`pg logs migrate` is empty) | `pg up -d --build --wait` (starts everything; migrate runs before the server) |
 | `psql localhost:5555` refused | The playground is not running, or the port is taken | `pg ps -a`; `lsof -nP -iTCP:5555 -sTCP:LISTEN`. Ports are `HOST:CONTAINER` (`127.0.0.1:5555:5432`); a port change needs `pg up -d` to recreate the container |
-| psql connects but shows a different database | You reached the main stack (`docker-compose.yml`, port 5433) | The playground is 5555, the main stack 5433; Ventos's own Postgres is 5432 |
+| psql connects but shows a different database | You reached the main stack (`docker-compose.yaml`, port 5433) | The playground is 5555, the main stack 5433; Ventos's own Postgres is 5432 |
 | `\i /playground/queries.sql` not found | That path exists only inside the container | From the Mac: `\i docker/playground/queries.sql` |
 | `curl agent-fs:7070` fails from the Mac | The playground server publishes no port | Call it from the Ubuntu box (`$AGENT_FS_SERVER`), or add `ports: ["127.0.0.1:7071:7070"]` |
 | Mount panics: "No CA certificates were loaded" | `ca-certificates` missing in the Ubuntu box | `install-mount.sh` (installs it); a known product issue |
@@ -104,6 +104,6 @@ pg down -v && rm -r docker/playground/.data && pg up -d --build --wait
 ## Stop
 
 ```bash
-docker compose -f docker/playground/compose.yml down -v    # deletes the database and S3 data
+docker compose -f docker/playground/docker-compose.yaml down -v    # deletes the database and S3 data
 rm -r docker/playground/.data                               # optional: a new key on the next start
 ```

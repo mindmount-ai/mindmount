@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (`crates/agent-fs-mount`), tokio tests with the in-process `Harness` (`crates/agent-fs-mount/tests/common`), Python e2e (`docker/mount-e2e`).
 
-**Spec:** `docs/superpowers/specs/2026-10-24-agent-fs-mount-design.md`, section "When uploads happen" (line ~260). This plan changes that section; the ruling is the user's approval in conversation on 2026-11-06 of the "save at release" pitch.
+**Spec:** `docs/specs/2026-10-24-agent-fs-mount-design.md`, section "When uploads happen" (line ~260). This plan changes that section; the ruling is the user's approval in conversation on 2026-11-06 of the "save at release" pitch.
 
 ## Global Constraints
 
@@ -82,7 +82,7 @@
 
 **Files:**
 - Modify: `docker/mount-e2e/tests/test_behaviour.py`
-- Modify: `docs/superpowers/specs/2026-10-24-agent-fs-mount-design.md` ("When uploads happen")
+- Modify: `docs/specs/2026-10-24-agent-fs-mount-design.md` ("When uploads happen")
 - Modify: `README.md` (Mount section: where it describes when saves happen, and "Mount limitations" if it mentions the double upload)
 
 **Interfaces:**
@@ -107,7 +107,7 @@
 - [ ] **Step 4: Commit**
 
   ```bash
-  git add docker/mount-e2e/tests/test_behaviour.py docs/superpowers/specs/2026-10-24-agent-fs-mount-design.md
+  git add docker/mount-e2e/tests/test_behaviour.py docs/specs/2026-10-24-agent-fs-mount-design.md
   # README.md already holds an unrelated uncommitted hunk (a link to docs/ventos-integration.md
   # in the Kubernetes section). Stage only this change's hunks: interactive `git add -p` is not
   # available, so write those hunks to a patch file and stage them with `git apply --cached`.

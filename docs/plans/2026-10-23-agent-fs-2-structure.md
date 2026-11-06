@@ -13,9 +13,9 @@ ACL changes and moves repoint `acl_node_id` with single range updates, so invari
 
 **Tech Stack:** As Plan 1: Rust, axum, sqlx, object_store, testcontainers.
 
-**Spec:** `docs/superpowers/specs/2026-10-23-agent-fs-server-design.md`
+**Spec:** `docs/specs/2026-10-23-agent-fs-server-design.md`
 
-**Prerequisite:** Plan 1 (`docs/superpowers/plans/2026-10-23-agent-fs-1-foundation.md`) is complete. This plan relies on:
+**Prerequisite:** Plan 1 (`docs/plans/2026-10-23-agent-fs-1-foundation.md`) is complete. This plan relies on:
 - `FsPath`, `EntryMeta`, `etag`;
 - `AppError`, `AppState`, `Caller`;
 - `resolve`, `resolve_and_lock`, `lock_paths`, `check`, `check_traversed_links`, `carrier_perm`, `paths_allow`, `readable_carrier_ids`;

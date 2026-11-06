@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # The real-mount suite. Every mount lives in a container; nothing is mounted on the host.
-# Usage (from apps/agent-fs): docker/mount-e2e/run.sh [--bench] [pytest args]
+# Usage (from the repo root): docker/mount-e2e/run.sh [--bench] [pytest args]
 # --bench runs the smoothness benchmark first. It fails on a missed request-count or
 # request-kind target (BENCH_ASSERT=0: report only). Time targets depend on the machine and
 # fail the run only with BENCH_ASSERT_TIME=1; otherwise a time miss is reported as `slow`.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 export AGENT_FS_SHARE_DIR="${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}"
-compose=(docker compose -f "$here/compose.yml")
+compose=(docker compose -f "$here/docker-compose.yaml")
 # A signalled mount saves within its flush deadline (20 s), then waits at most 5 s for
 # processes still using it; the late save pass shares that 5 s, so the whole shutdown takes
 # at most 25 s and must be gone before the 30 s stop grace period.

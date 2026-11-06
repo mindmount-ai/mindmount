@@ -60,7 +60,7 @@ so the server logs that row-level security is bypassed; production does not (see
 `agent-fs.example.toml` trusts the development issuer `agent-fs-dev` with the key in
 `./dev-keys`, which is what `agent-fs token mint` signs for by default (issuer
 `agent-fs-dev`, audience `agent-fs`; override with `--issuer` and `--audience`). From
-`apps/agent-fs`:
+the repo root:
 
 ```bash
 docker compose up -d postgres s3
@@ -336,13 +336,13 @@ A TTL of 0 is refused: it turned `ls -l` on 20,000 entries into 100,000 requests
 
 ## Running the mount as a sidecar
 
-[`docker/mount/compose.example.yml`](docker/mount/compose.example.yml) runs the server, a
+[`docker/mount/docker-compose.example.yaml`](docker/mount/docker-compose.example.yaml) runs the server, a
 mount container and an unprivileged workload that sees the mounted files:
 
 ```bash
-docker compose -f docker/mount/compose.example.yml up -d --build
-docker compose -f docker/mount/compose.example.yml exec workload ls -l /workspace/fs
-docker compose -f docker/mount/compose.example.yml down -v
+docker compose -f docker/mount/docker-compose.example.yaml up -d --build
+docker compose -f docker/mount/docker-compose.example.yaml exec workload ls -l /workspace/fs
+docker compose -f docker/mount/docker-compose.example.yaml down -v
 ```
 
 - The mount container gets `/dev/fuse`, `SYS_ADMIN` and, on hosts with AppArmor,

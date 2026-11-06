@@ -20,7 +20,7 @@
 
 **Tech Stack:** As Plans 1–3 (Rust 2024, axum 0.8, sqlx 0.9, reqwest 0.13, testcontainers-modules 0.15). The client adds `tokio` (`time`) and `uuid`.
 
-**Spec:** `docs/superpowers/specs/2026-10-24-agent-fs-mount-design.md` (section "Server and client changes"). The server spec, `docs/superpowers/specs/2026-10-23-agent-fs-server-design.md`, still governs everything this plan does not change.
+**Spec:** `docs/specs/2026-10-24-agent-fs-mount-design.md` (section "Server and client changes"). The server spec, `docs/specs/2026-10-23-agent-fs-server-design.md`, still governs everything this plan does not change.
 
 **Prerequisites:** Plans 1–3 are complete (HEAD `78d4c5ea` or later). This plan uses:
 - `files::{commit_write, write_locked, delete_file, check_existing_file, check_precondition, locked_version, read_inline_content, blob_object_key, delete_orphaned_upload, WriteRequest, WriteOutcome, Precondition}`;

@@ -11,7 +11,7 @@
 
 **Tech Stack:** Rust 2024 (stable; async closures available), axum, sqlx/Postgres, reqwest, fuser 0.18, utoipa, figment, clap, pytest (e2e).
 
-**Spec:** `docs/superpowers/specs/2026-10-25-agent-fs-clean-code-refactor-design.md`. Its item numbers (1–34) are cited per task. The evidence for each item (file:line, current shape) is in `docs/superpowers/specs/2026-10-25-agent-fs-clean-code-review.md`. Read the matching section before changing code: line numbers there are from `cc09117c` and may have shifted.
+**Spec:** `docs/specs/2026-10-25-agent-fs-clean-code-refactor-design.md`. Its item numbers (1–34) are cited per task. The evidence for each item (file:line, current shape) is in `docs/specs/2026-10-25-agent-fs-clean-code-review.md`. Read the matching section before changing code: line numbers there are from `cc09117c` and may have shifted.
 
 ## Global Constraints
 

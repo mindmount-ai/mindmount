@@ -1,9 +1,9 @@
 # A hands-on playground: the agent-fs server with its own Postgres and S3, plus a plain
-# Ubuntu box to install the mount into and play with (walkthrough: README.md). From apps/agent-fs:
-#   docker compose -f docker/playground/compose.yml up -d --build --wait
-#   docker compose -f docker/playground/compose.yml exec ubuntu bash
-#   docker compose -f docker/playground/compose.yml exec postgres psql -U postgres -d agent_fs
-#   docker compose -f docker/playground/compose.yml down -v
+# Ubuntu box to install the mount into and play with (walkthrough: README.md). From the repo root:
+#   docker compose -f docker/playground/docker-compose.yaml up -d --build --wait
+#   docker compose -f docker/playground/docker-compose.yaml exec ubuntu bash
+#   docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d agent_fs
+#   docker compose -f docker/playground/docker-compose.yaml down -v
 # The binary and the key pair live in docker/playground/.data on the host; delete it for a new key.
 # The server checks JWTs; PLAYGROUND_AUTH=none (on `up`) switches it to open mode.
 name: agent-fs-playground

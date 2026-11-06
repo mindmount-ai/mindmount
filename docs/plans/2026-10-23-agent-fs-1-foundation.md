@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust (edition 2024), tokio, axum 0.8, sqlx (Postgres), object_store (S3), jsonwebtoken, figment, tower-http, testcontainers (Postgres 16, `adobe/s3mock:4.7.0`), reqwest (tests).
 
-**Spec:** `docs/superpowers/specs/2026-10-23-agent-fs-server-design.md`
+**Spec:** `docs/specs/2026-10-23-agent-fs-server-design.md`
 
 **This plan is 1 of 3:**
 - **Plan 1 (this one):** workspace, schema, auth, tenancy, resolver, access, blobs, `PUT`/`GET`/`HEAD`/`DELETE` files, `stat`, `list`.

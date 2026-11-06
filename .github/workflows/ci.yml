@@ -1,19 +1,17 @@
-name: agent-fs
+name: ci
 
 on:
+  pull_request:
   push:
-    paths:
-      - "apps/agent-fs/**"
-      - ".github/workflows/agent-fs.yml"
-    branches-ignore:
-      - main
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
     runs-on: ubuntu-24.04-arm
-    defaults:
-      run:
-        working-directory: apps/agent-fs
     steps:
       - uses: actions/checkout@v6
 
@@ -22,8 +20,6 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/agent-fs
 
       - name: Format
         run: cargo fmt --all --check
@@ -43,12 +39,10 @@ jobs:
     runs-on: ubuntu-24.04
     needs: check
     timeout-minutes: 45
-    defaults:
-      run:
-        working-directory: apps/agent-fs
     steps:
       - uses: actions/checkout@v6
-      - name: Real-mount e2e and benchmark (Docker)
+      # The benchmark adds minutes, so it runs only on main.
+      - name: Real-mount e2e (Docker)
         env:
           AGENT_FS_SHARE_DIR: /tmp/agent-fs-share
-        run: docker/mount-e2e/run.sh --bench
+        run: docker/mount-e2e/run.sh ${{ github.ref == 'refs/heads/main' && '--bench' || '' }}
