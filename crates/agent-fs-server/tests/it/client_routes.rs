@@ -3,11 +3,15 @@
 use crate::common;
 
 use agent_fs_client::{Auth, Client};
-use agent_fs_proto::api::{LookupRequest, PrincipalType};
+use agent_fs_proto::api::{
+    AclEntry, CreateLinkRequest, LookupRequest, PrincipalType, PutAnchorRequest, RestoreRequest,
+    SetAclRequest, SetMetadataRequest, TenantSettings,
+};
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::types::NodeKind;
 use agent_fs_proto::wire::TreeQuery;
 use common::{TestApp, p};
+use futures::StreamExt;
 
 fn root(app: &TestApp) -> Client {
     Client::new(app.base_url.clone(), Auth::open(app.tenant.clone()))
@@ -109,4 +113,162 @@ async fn tenant_settings_start_with_no_overrides() {
     let app = TestApp::spawn().await;
     let settings = root(&app).tenant_settings().await.unwrap();
     assert_eq!(settings, agent_fs_proto::api::TenantSettings::default());
+}
+
+async fn snapshotted(fs: &Client, folder: &str) {
+    fs.put_anchor(&PutAnchorRequest {
+        path: p(folder),
+        snapshots: Some(true),
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn restore_brings_back_an_old_version_that_read_at_also_serves() {
+    let app = TestApp::spawn().await;
+    let fs = root(&app);
+    snapshotted(&fs, "/n").await;
+    fs.put(&p("/n/plan.md"), "first", None).await.unwrap();
+    fs.put(&p("/n/plan.md"), "second", None).await.unwrap();
+    let versions = fs.versions(&p("/n/plan.md")).await.unwrap();
+    let oldest = versions.versions.last().unwrap().change_id;
+
+    let mut old = Vec::new();
+    let mut stream = fs
+        .read_at(&p("/n/plan.md"), oldest)
+        .await
+        .unwrap()
+        .bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        old.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(old, b"first");
+
+    let restored = fs
+        .restore(&RestoreRequest {
+            change_id: oldest,
+            path: None,
+            if_version: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.path, p("/n/plan.md"));
+    assert_eq!(fs.read(&p("/n/plan.md")).await.unwrap(), "first");
+}
+
+#[tokio::test]
+async fn delete_folder_counts_the_files() {
+    let app = TestApp::spawn().await;
+    let fs = root(&app);
+    fs.put(&p("/d/a.md"), "a", None).await.unwrap();
+    fs.put(&p("/d/e/b.md"), "b", None).await.unwrap();
+    let deleted = fs.delete_folder(&p("/d")).await.unwrap();
+    assert_eq!(deleted.deleted, 2);
+    assert!(fs.list_all(&p("/")).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn set_metadata_shows_in_stat() {
+    let app = TestApp::spawn().await;
+    let fs = root(&app);
+    fs.put(&p("/m.md"), "x", None).await.unwrap();
+    let request = SetMetadataRequest {
+        path: p("/m.md"),
+        metadata: serde_json::json!({"owner": "bob"}),
+        if_version: None,
+    };
+    fs.set_metadata(&request).await.unwrap();
+    let meta = fs.stat(&p("/m.md")).await.unwrap().metadata.unwrap();
+    assert_eq!(meta["owner"], "bob");
+}
+
+#[tokio::test]
+async fn set_acl_then_clear_acl_returns_to_inheritance() {
+    let app = TestApp::spawn().await;
+    let fs = root(&app);
+    fs.put(&p("/s/a.md"), "x", None).await.unwrap();
+    let set = fs
+        .set_acl(&SetAclRequest {
+            path: p("/s"),
+            entries: vec![AclEntry {
+                principal_type: PrincipalType::User,
+                principal_id: "bob".into(),
+                can_read: true,
+                can_write: false,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(set.explicit);
+    assert_eq!(set.carrier_path, p("/s"));
+    let bob = user(&app, "bob");
+    assert_eq!(bob.read(&p("/s/a.md")).await.unwrap(), "x");
+    let refused = bob.put(&p("/s/a.md"), "y", None).await.unwrap_err();
+    assert_eq!(refused.code(), Some(ErrorCode::Forbidden), "{refused:?}");
+
+    fs.clear_acl(&p("/s")).await.unwrap();
+    assert_eq!(fs.acl(&p("/s/a.md")).await.unwrap().carrier_path, p("/"));
+}
+
+#[tokio::test]
+async fn anchors_and_links_round_trip() {
+    let app = TestApp::spawn().await;
+    let fs = root(&app);
+    fs.put(&p("/target/a.md"), "x", None).await.unwrap();
+    let anchor = fs
+        .put_anchor(&PutAnchorRequest {
+            path: p("/kept"),
+            snapshots: None,
+        })
+        .await
+        .unwrap();
+    assert!(!anchor.implicit);
+    let link = fs
+        .create_link(&CreateLinkRequest {
+            path: p("/shortcut"),
+            target: p("/target"),
+            traverse: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(link.link_target, Some(p("/target")));
+    assert_eq!(fs.read(&p("/shortcut/a.md")).await.unwrap(), "x");
+
+    fs.delete_link(&p("/shortcut")).await.unwrap();
+    fs.delete_anchor(&p("/kept")).await.unwrap();
+    let names: Vec<String> = fs
+        .list_all(&p("/"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(names, ["target"]);
+}
+
+#[tokio::test]
+async fn admin_writes_need_admin() {
+    let app = TestApp::spawn().await;
+    let bob = user(&app, "bob");
+    let error = bob
+        .put_anchor(&PutAnchorRequest {
+            path: p("/a"),
+            snapshots: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Forbidden), "{error:?}");
+}
+
+#[tokio::test]
+async fn set_tenant_settings_replaces_and_returns_them() {
+    let app = TestApp::spawn().await;
+    let fs = root(&app);
+    let wanted = TenantSettings {
+        snapshot_keep_last: Some(5),
+        ..TenantSettings::default()
+    };
+    assert_eq!(fs.set_tenant_settings(&wanted).await.unwrap(), wanted);
+    assert_eq!(fs.tenant_settings().await.unwrap(), wanted);
 }

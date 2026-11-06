@@ -1,5 +1,6 @@
-use agent_fs_proto::api::{ChangesResponse, VersionsResponse};
+use agent_fs_proto::api::{ChangesResponse, RestoreRequest, VersionsResponse};
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::routes;
 use agent_fs_proto::wire::{ChangesQuery, VersionsQuery};
 use reqwest::Method;
@@ -36,5 +37,11 @@ impl Client {
         };
         let builder = self.request(Method::GET, routes::CHANGES).query(&query);
         self.json(builder, Call::metadata(Retry::Yes)).await
+    }
+
+    /// Writes a snapshot back (`change_id`), to its file's path or `request.path`.
+    pub async fn restore(&self, request: &RestoreRequest) -> Result<EntryMeta> {
+        let builder = self.request(Method::POST, routes::RESTORE).json(request);
+        self.json(builder, Call::metadata(Retry::No)).await
     }
 }

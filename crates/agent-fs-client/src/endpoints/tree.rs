@@ -1,4 +1,6 @@
-use agent_fs_proto::api::{MoveRequest, MoveResponse};
+use agent_fs_proto::api::{
+    DeleteFolderRequest, DeleteFolderResponse, MoveRequest, MoveResponse, SetMetadataRequest,
+};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use agent_fs_proto::wire::routes;
@@ -72,5 +74,19 @@ impl Client {
             target_if_match: None,
         };
         self.move_with(&request, None).await
+    }
+
+    /// Deletes the folder and everything under it in one request.
+    pub async fn delete_folder(&self, path: &FsPath) -> Result<DeleteFolderResponse> {
+        let request = DeleteFolderRequest { path: path.clone() };
+        let builder = self
+            .request(Method::POST, routes::DELETE_FOLDER)
+            .json(&request);
+        self.json(builder, Call::metadata(Retry::No)).await
+    }
+
+    pub async fn set_metadata(&self, request: &SetMetadataRequest) -> Result<EntryMeta> {
+        let builder = self.request(Method::PATCH, routes::METADATA).json(request);
+        self.json(builder, Call::metadata(Retry::No)).await
     }
 }
