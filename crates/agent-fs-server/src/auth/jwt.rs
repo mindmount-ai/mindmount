@@ -431,6 +431,8 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     use super::*;
+    use agent_fs_proto::error::ErrorCode;
+
     use crate::auth::Authenticate;
     use crate::auth::dev::{TokenRequest, generate_keypair, mint_token};
 
@@ -469,6 +471,21 @@ mod tests {
         JwtAuthenticator::new(vec![Arc::new(keys)], false)
     }
 
+    /// The message of a token that fails verification; distinct from the missing-token and
+    /// claim messages, so each assert names the check that refused.
+    const INVALID_TOKEN: &str = "invalid or expired token";
+
+    /// Every JWT rejection is `unauthenticated` (a 401), never a retryable or internal error.
+    /// Returns its message.
+    async fn rejection(auth: &JwtAuthenticator, headers: &HeaderMap) -> String {
+        let error = auth
+            .authenticate(headers)
+            .await
+            .expect_err("the request is rejected");
+        assert_eq!(error.code, ErrorCode::Unauthenticated, "{error}");
+        error.message
+    }
+
     #[tokio::test]
     async fn accepts_a_valid_token() {
         let keys = generate_keypair();
@@ -489,25 +506,27 @@ mod tests {
     async fn rejects_expired_wrong_audience_and_missing_tokens() {
         let keys = generate_keypair();
         let expired = mint_token(&keys.private_pem, &request(now() - 600)).unwrap();
-        assert!(
-            authenticator(&keys.public_pem, AUDIENCE)
-                .authenticate(&bearer(&expired))
-                .await
-                .is_err()
+        assert_eq!(
+            rejection(
+                &authenticator(&keys.public_pem, AUDIENCE),
+                &bearer(&expired)
+            )
+            .await,
+            INVALID_TOKEN
         );
 
         let valid = mint_token(&keys.private_pem, &request(now() + 300)).unwrap();
-        assert!(
-            authenticator(&keys.public_pem, "other")
-                .authenticate(&bearer(&valid))
-                .await
-                .is_err()
+        assert_eq!(
+            rejection(&authenticator(&keys.public_pem, "other"), &bearer(&valid)).await,
+            INVALID_TOKEN
         );
-        assert!(
-            authenticator(&keys.public_pem, AUDIENCE)
-                .authenticate(&HeaderMap::new())
-                .await
-                .is_err()
+        assert_eq!(
+            rejection(
+                &authenticator(&keys.public_pem, AUDIENCE),
+                &HeaderMap::new()
+            )
+            .await,
+            "missing bearer token"
         );
     }
 
@@ -526,7 +545,7 @@ mod tests {
         let keys = generate_keypair();
         let auth = authenticator(&keys.public_pem, AUDIENCE);
         let future = token_not_before(&keys.private_pem, now() + 600);
-        assert!(auth.authenticate(&bearer(&future)).await.is_err());
+        assert_eq!(rejection(&auth, &bearer(&future)).await, INVALID_TOKEN);
         let within_skew = token_not_before(&keys.private_pem, now() + 30);
         assert!(auth.authenticate(&bearer(&within_skew)).await.is_ok());
         let past = token_not_before(&keys.private_pem, now() - 30);
@@ -538,11 +557,9 @@ mod tests {
         let signer = generate_keypair();
         let other = generate_keypair();
         let token = mint_token(&signer.private_pem, &request(now() + 300)).unwrap();
-        assert!(
-            authenticator(&other.public_pem, AUDIENCE)
-                .authenticate(&bearer(&token))
-                .await
-                .is_err()
+        assert_eq!(
+            rejection(&authenticator(&other.public_pem, AUDIENCE), &bearer(&token)).await,
+            INVALID_TOKEN
         );
     }
 
@@ -558,11 +575,9 @@ mod tests {
             "{}.{claims}.",
             URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#)
         );
-        assert!(
-            authenticator(&keys.public_pem, AUDIENCE)
-                .authenticate(&bearer(&none))
-                .await
-                .is_err()
+        assert_eq!(
+            rejection(&authenticator(&keys.public_pem, AUDIENCE), &bearer(&none)).await,
+            INVALID_TOKEN
         );
 
         let hs = jsonwebtoken::encode(
@@ -572,11 +587,9 @@ mod tests {
             &jsonwebtoken::EncodingKey::from_secret(b"secret"),
         )
         .unwrap();
-        assert!(
-            authenticator(&keys.public_pem, AUDIENCE)
-                .authenticate(&bearer(&hs))
-                .await
-                .is_err()
+        assert_eq!(
+            rejection(&authenticator(&keys.public_pem, AUDIENCE), &bearer(&hs)).await,
+            INVALID_TOKEN
         );
     }
 
@@ -773,11 +786,9 @@ mod tests {
         assert_eq!(server.fetches(), 2);
 
         server.serve(key_set(&[&first, &rotated, &later]));
-        assert!(
-            authenticator
-                .authenticate(&bearer(&later.token()))
-                .await
-                .is_err(),
+        assert_eq!(
+            rejection(&authenticator, &bearer(&later.token())).await,
+            INVALID_TOKEN,
             "a second unknown kid within the interval does not refetch"
         );
         assert_eq!(server.fetches(), 2);
@@ -802,11 +813,9 @@ mod tests {
             let mut claims = request(now() + 300);
             claims.tenant = tenant;
             let token = mint_token(&keys.private_pem, &claims).unwrap();
-            assert!(
-                authenticator(&keys.public_pem, AUDIENCE)
-                    .authenticate(&bearer(&token))
-                    .await
-                    .is_err()
+            assert_eq!(
+                rejection(&authenticator(&keys.public_pem, AUDIENCE), &bearer(&token)).await,
+                "token has an invalid tenant claim"
             );
         }
     }
