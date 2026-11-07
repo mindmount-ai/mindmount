@@ -185,25 +185,6 @@ impl Limits {
         self.tenant_defaults.validate()?;
         self.database.validate()
     }
-
-    /// The keys `validate` requires to be positive.
-    #[cfg(test)]
-    fn positive_keys(&self) -> Vec<&'static str> {
-        [
-            self.upload.positive_limits().as_slice(),
-            self.batch.positive_limits().as_slice(),
-            self.listing.positive_limits().as_slice(),
-            self.search.positive_limits().as_slice(),
-            self.links.positive_limits().as_slice(),
-            self.metadata.positive_limits().as_slice(),
-            self.tenant_defaults.positive_limits().as_slice(),
-            self.database.positive_limits().as_slice(),
-        ]
-        .concat()
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect()
-    }
 }
 
 /// A limit's key and its value widened to `u64`.
@@ -763,8 +744,32 @@ mod tests {
 
     #[test]
     fn limits_that_must_be_positive_are_validated() {
-        let positive = Limits::default().positive_keys();
-        for limit in positive {
+        // A literal list, not the groups' own `positive_limits()`: a limit left out of its
+        // group's list must fail here.
+        const POSITIVE: [&str; 21] = [
+            "max_file_bytes",
+            "upload_part_bytes",
+            "upload_parts_in_flight",
+            "large_upload_concurrency",
+            "presign_ttl_secs",
+            "write_batch_max_items",
+            "write_batch_max_bytes",
+            "read_batch_max_bytes",
+            "batch_max_paths",
+            "list_max",
+            "tree_max_depth",
+            "tree_max_entries",
+            "search_max_scopes",
+            "glob_max",
+            "grep_max",
+            "regex_size_limit",
+            "grep_max_scan_bytes",
+            "metadata_max_bytes",
+            "snapshot_keep_last",
+            "max_inline_text_setting",
+            "db_max_connections",
+        ];
+        for limit in POSITIVE {
             Jail::expect_with(|jail| {
                 jail.create_file("agent-fs.toml", MINIMAL)?;
                 jail.set_env(format!("AGENT_FS_LIMITS__{}", limit.to_uppercase()), "0");
