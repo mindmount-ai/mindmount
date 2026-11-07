@@ -1,12 +1,13 @@
 use crate::common;
 
 use agent_fs_mount::attr::{Kind, ROOT_INO, STATUS_DIR_INO};
+use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_proto::api::WriteBatchItem;
-use common::{Harness, p};
+use common::{Harness, p, write_mode};
 
 #[tokio::test]
-async fn lists_every_entry_in_name_order_across_pages() {
+async fn lists_every_entry_in_name_order_across_pages_and_fills_their_records() {
     let h = Harness::new().await;
     let items: Vec<WriteBatchItem> = (0..2500)
         .map(|i| WriteBatchItem {
@@ -107,4 +108,93 @@ async fn a_listing_answered_before_this_mounts_save_never_rolls_the_file_back() 
     assert_eq!(h.read_file("/d/f.txt").await.unwrap(), b"two");
     h.write_file("/d/f.txt", b"three").await.unwrap();
     assert_eq!(h.server_bytes("/d/f.txt").await, b"three");
+}
+
+#[tokio::test]
+async fn local_names_sort_in_among_server_names() {
+    let h = Harness::new().await;
+    h.put("/d/a", "x").await;
+    h.put("/d/c", "x").await;
+    let d = h.ino("/d").await;
+    h.core.create(d, "b", write_mode()).await.unwrap(); // not flushed: only in this mount
+    assert_eq!(h.names_in(d).await, [".", "..", "a", "b", "c"]);
+}
+
+#[tokio::test]
+async fn a_server_name_wins_over_a_local_entry_of_the_same_name() {
+    let h = Harness::new().await;
+    h.put("/d/other", "x").await;
+    let d = h.ino("/d").await;
+    h.core.mkdir(d, "a").await.unwrap(); // a folder only this mount has
+    h.put("/d/a", "xyz").await; // another client saves a file under the same name
+    let fh = h.core.opendir(d).await.unwrap();
+    let items = h.core.readdir(fh, 0).unwrap();
+    h.core.releasedir(fh);
+    let listed_a: Vec<(Kind, u64)> = items
+        .iter()
+        .filter(|item| item.name == "a")
+        .map(|item| (item.attr.kind, item.attr.size))
+        .collect();
+    assert_eq!(
+        listed_a,
+        [(Kind::File, 3)],
+        "one entry: the server's record, not the local folder"
+    );
+}
+
+#[tokio::test]
+async fn a_local_folder_lists_only_local_children_without_asking_the_server() {
+    let h = Harness::new().await;
+    let folder = h.core.mkdir(ROOT_INO, "new").await.unwrap().attr.ino;
+    h.core.create(folder, "file", write_mode()).await.unwrap();
+    h.core.mkdir(folder, "sub").await.unwrap();
+    let before = h.counts();
+    let fh = h.core.opendir(folder).await.unwrap();
+    let items = h.core.readdir(fh, 0).unwrap();
+    h.core.releasedir(fh);
+    let seen: Vec<(&str, Kind)> = items
+        .iter()
+        .map(|item| (item.name.as_str(), item.attr.kind))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (".", Kind::Dir),
+            ("..", Kind::Dir),
+            ("file", Kind::File),
+            ("sub", Kind::Dir)
+        ]
+    );
+    assert_eq!(h.counts().since(&before).total(), 0);
+}
+
+#[tokio::test]
+async fn readdir_each_stops_when_the_reply_is_full() {
+    let h = Harness::new().await;
+    for name in ["a", "b", "c"] {
+        h.put(&format!("/d/{name}"), "x").await;
+    }
+    let fh = h.core.opendir(h.ino("/d").await).await.unwrap();
+    let mut seen = Vec::new();
+    h.core
+        .readdir_each(fh, 1, |item| {
+            seen.push(item.name.clone());
+            seen.len() == 2
+        })
+        .unwrap();
+    assert_eq!(seen, ["..", "a"]);
+    assert_eq!(
+        h.core.readdir_each(fh + 1, 0, |_| false).unwrap_err(),
+        Errno::EBADF
+    );
+}
+
+#[tokio::test]
+async fn opendir_on_a_file_is_not_a_directory() {
+    let h = Harness::new().await;
+    h.put("/f", "x").await;
+    let file = h.ino("/f").await;
+    let before = h.counts();
+    assert_eq!(h.core.opendir(file).await.unwrap_err(), Errno::ENOTDIR);
+    assert_eq!(h.counts().since(&before).total(), 0);
 }
