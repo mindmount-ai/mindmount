@@ -35,6 +35,11 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # `cargo test --workspace` builds the CLI without the mount feature, so the mount
+      # command's own tests run only here.
+      - name: Test (mount feature)
+        run: cargo test -p agent-fs-cli --features mount --bin agent-fs
+
   mount-e2e:
     runs-on: ubuntu-24.04
     needs: check
