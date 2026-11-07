@@ -3,7 +3,7 @@ use crate::common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_fs_client::{Auth, Client};
+use agent_fs_client::{Auth, Client, ClientError};
 use agent_fs_mount::attr::ROOT_INO;
 use agent_fs_mount::remote::{Remote, RequestKind};
 use agent_fs_testkit::TestServer;
@@ -16,7 +16,10 @@ async fn counts_requests_and_records_health() {
     let remote = Remote::new(server.client(), 8);
 
     remote.stat(&p("/a.txt")).await.unwrap();
-    assert!(remote.stat(&p("/missing")).await.is_err());
+    assert!(matches!(
+        remote.stat(&p("/missing")).await,
+        Err(ClientError::Api { status: 404, .. })
+    ));
     remote.list_page(&p("/"), None).await.unwrap();
 
     let counts = remote.counts();
@@ -40,13 +43,20 @@ async fn an_unreachable_server_is_reported_and_fails_fast() {
     let client = Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config());
     let remote = Remote::new(client, 8);
     let started = Instant::now();
-    assert!(remote.stat(&p("/a")).await.is_err());
+    let refused = remote.stat(&p("/a")).await;
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(!remote.health().reachable());
+    assert!(
+        matches!(refused, Err(ClientError::Http(_))),
+        "a refused connection: {refused:?}"
+    );
+    assert!(remote.health().is_known_down());
 }
 
 #[tokio::test]
 async fn releases_its_permit_after_every_request() {
+    /// Ten local stats finish well within this; a request that kept its permit blocks the
+    /// others past it.
+    const ALL_REQUESTS_FINISH: Duration = Duration::from_secs(5);
     // One permit, ten concurrent requests (some failing): they only all finish if each request,
     // successful or not, gives its permit back.
     let server = TestServer::spawn().await;
@@ -65,9 +75,14 @@ async fn releases_its_permit_after_every_request() {
             })
         })
         .collect();
-    for task in tasks {
-        task.await.unwrap();
-    }
+    let all_finish = async {
+        for task in tasks {
+            task.await.unwrap();
+        }
+    };
+    tokio::time::timeout(ALL_REQUESTS_FINISH, all_finish)
+        .await
+        .expect("a request kept its permit");
     assert_eq!(remote.counts()[RequestKind::Stat], 10);
 }
 

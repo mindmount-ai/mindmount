@@ -61,7 +61,10 @@ async fn a_stopped_server_fails_fast_and_the_mount_recovers() {
     assert!(h.status_text().await.contains("reachable: no"));
     assert!(h.core.error_log_text().contains("stat /a EIO"));
     proxy.set(Mode::Pass);
-    assert!(h.core.lookup(ROOT_INO, "a").await.is_ok());
+    assert!(matches!(
+        h.core.lookup(ROOT_INO, "a").await,
+        Ok(Lookup::Found(_))
+    ));
     assert!(h.status_text().await.contains("reachable: yes"));
 }
 
@@ -80,7 +83,7 @@ async fn a_hung_server_times_out_without_blocking_other_requests() {
     proxy.set(Mode::Pass);
     let started = Instant::now();
     assert!(
-        h.core.lookup(ROOT_INO, "b").await.is_ok(),
+        matches!(h.core.lookup(ROOT_INO, "b").await, Ok(Lookup::Found(_))),
         "a new connection is not hung"
     );
     assert!(started.elapsed() < Duration::from_millis(500));
