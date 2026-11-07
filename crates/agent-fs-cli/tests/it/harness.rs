@@ -1,44 +1,13 @@
-#![allow(dead_code)]
-
 use std::process::Stdio;
 
-use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
-use agent_fs_server::config::{AuthConfig, AuthMode, IssuerConfig};
-use agent_fs_testkit::TestServer;
+use agent_fs_testkit::{JwtIssuer, TestServer};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-
-const ISSUER: &str = "agent-fs-cli-test";
-const AUDIENCE: &str = "agent-fs-cli-test";
-const TOKEN_TTL_SECS: i64 = 3600;
-pub const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
-pub const USER_SCOPE: &str = "fs:read fs:write";
 
 /// The CLI pointed at one test server, as one caller.
 pub struct Fs {
     pub server: TestServer,
     token: Option<String>,
-}
-
-/// Signs tokens the server of `Fs::jwt` trusts.
-pub struct Issuer {
-    private_pem: String,
-}
-
-impl Issuer {
-    pub fn token(&self, tenant: &str, subject: &str, scope: &str) -> String {
-        let request = TokenRequest {
-            issuer: ISSUER.to_owned(),
-            audience: AUDIENCE.to_owned(),
-            tenant: tenant.to_owned(),
-            subject: subject.to_owned(),
-            groups: Vec::new(),
-            scope: scope.to_owned(),
-            paths: None,
-            expires_at: chrono::Utc::now().timestamp() + TOKEN_TTL_SECS,
-        };
-        mint_token(&self.private_pem, &request).expect("mint token")
-    }
 }
 
 /// One finished run of the binary.
@@ -74,36 +43,14 @@ impl Fs {
         }
     }
 
-    pub async fn jwt() -> (Self, Issuer) {
-        let keys = generate_keypair();
-        let public_key_file =
-            std::env::temp_dir().join(format!("agent-fs-cli-test-{}.pem", uuid::Uuid::new_v4()));
-        std::fs::write(&public_key_file, &keys.public_pem).expect("write public key");
-        let server = TestServer::spawn_with(|config| {
-            config.auth = AuthConfig {
-                mode: AuthMode::Jwt,
-                issuers: vec![IssuerConfig {
-                    issuer: ISSUER.to_owned(),
-                    audience: AUDIENCE.to_owned(),
-                    jwks_url: None,
-                    public_key_file: Some(public_key_file.clone()),
-                    hs256_secret_env: None,
-                }],
-                allow_hs256: false,
-            };
-        })
-        .await;
-        let _ = std::fs::remove_file(&public_key_file);
+    /// A server in JWT mode, and the issuer whose tokens it accepts (see `as_token`).
+    pub async fn jwt() -> (Self, JwtIssuer) {
+        let (server, issuer) = TestServer::spawn_jwt().await;
         let fs = Self {
             server,
             token: None,
         };
-        (
-            fs,
-            Issuer {
-                private_pem: keys.private_pem,
-            },
-        )
+        (fs, issuer)
     }
 
     pub fn as_token(&self, token: String) -> Self {

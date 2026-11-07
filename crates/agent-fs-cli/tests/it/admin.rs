@@ -1,11 +1,13 @@
-use crate::harness::{ADMIN_SCOPE, Fs, USER_SCOPE};
+use agent_fs_testkit::{ADMIN_SCOPES, READ_WRITE_SCOPES};
+
+use crate::harness::Fs;
 
 #[tokio::test]
 async fn acl_lock_grant_and_clear_as_seen_by_a_user() {
     let (server, issuer) = Fs::jwt().await;
     let tenant = server.server.tenant.clone();
-    let admin = server.as_token(issuer.token(&tenant, "admin", ADMIN_SCOPE));
-    let bob = server.as_token(issuer.token(&tenant, "bob", USER_SCOPE));
+    let admin = server.as_token(issuer.token(&tenant, "admin", ADMIN_SCOPES, None));
+    let bob = server.as_token(issuer.token(&tenant, "bob", READ_WRITE_SCOPES, None));
     admin
         .run_stdin(&["put", "-", "/secret/plan.md"], b"plan")
         .await
