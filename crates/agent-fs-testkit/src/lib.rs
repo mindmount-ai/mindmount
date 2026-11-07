@@ -10,13 +10,12 @@ use agent_fs_proto::api::{
     AclEntry, CreateLinkRequest, PrincipalType, PutAnchorRequest, SetAclRequest,
 };
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::wire::TENANT_HEADER;
-use agent_fs_proto::wire::routes::{ACL, ANCHORS, LINKS};
 use agent_fs_server::app::{AppState, build_state, serve_on};
+use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use agent_fs_server::config::{
-    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, JobsConfig, Limits,
+    AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, IssuerConfig,
+    JobsConfig, Limits,
 };
-use reqwest::StatusCode;
 use sqlx::PgPool;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
@@ -255,30 +254,6 @@ impl TestServer {
         }
     }
 
-    async fn admin(
-        &self,
-        method: reqwest::Method,
-        route: &str,
-        body: serde_json::Value,
-        expected_status: u16,
-    ) {
-        let request = format!("{method} {route} {body}");
-        let response = reqwest::Client::new()
-            .request(method, format!("{}{route}", self.base_url))
-            .header(TENANT_HEADER, &self.tenant)
-            .json(&body)
-            .send()
-            .await
-            .unwrap_or_else(|error| panic!("{request}: {error}"));
-        let status = response.status();
-        assert_eq!(
-            status.as_u16(),
-            expected_status,
-            "{request}: {}",
-            response.text().await.unwrap()
-        );
-    }
-
     /// `entries`: (principal type, id, can_read, can_write).
     pub async fn set_acl(&self, path: &str, entries: &[(PrincipalType, &str, bool, bool)]) {
         let request = SetAclRequest {
@@ -293,13 +268,10 @@ impl TestServer {
                 })
                 .collect(),
         };
-        self.admin(
-            reqwest::Method::PUT,
-            ACL,
-            serde_json::to_value(request).unwrap(),
-            StatusCode::OK.as_u16(),
-        )
-        .await;
+        self.client()
+            .set_acl(&request)
+            .await
+            .unwrap_or_else(|error| panic!("set_acl {path}: {error}"));
     }
 
     /// Makes `path` readable and writable by `user` only.
@@ -316,26 +288,127 @@ impl TestServer {
             target: p(target),
             traverse,
         };
-        self.admin(
-            reqwest::Method::POST,
-            LINKS,
-            serde_json::to_value(request).unwrap(),
-            StatusCode::CREATED.as_u16(),
-        )
-        .await;
+        self.client()
+            .create_link(&request)
+            .await
+            .unwrap_or_else(|error| panic!("link {path} -> {target}: {error}"));
     }
 
-    pub async fn anchor(&self, path: &str) {
+    /// Anchors `path` as root; `snapshots` as in `PutAnchorRequest` (`None` inherits).
+    pub async fn anchor(&self, path: &str, snapshots: Option<bool>) {
         let request = PutAnchorRequest {
             path: p(path),
-            snapshots: None,
+            snapshots,
         };
-        self.admin(
-            reqwest::Method::PUT,
-            ANCHORS,
-            serde_json::to_value(request).unwrap(),
-            StatusCode::OK.as_u16(),
+        self.client()
+            .put_anchor(&request)
+            .await
+            .unwrap_or_else(|error| panic!("anchor {path}: {error}"));
+    }
+}
+
+pub const ADMIN_SCOPES: &str = "fs:read fs:write fs:admin";
+pub const READ_WRITE_SCOPES: &str = "fs:read fs:write";
+
+const JWT_ISSUER: &str = "agent-fs-test-issuer";
+const JWT_AUDIENCE: &str = "agent-fs-test";
+const JWT_TTL_SECS: i64 = 3600;
+const JWT_ADMIN_SUBJECT: &str = "setup";
+
+/// Signs tokens that a server spawned with `TestServer::spawn_jwt` accepts.
+pub struct JwtIssuer {
+    private_pem: String,
+}
+
+impl JwtIssuer {
+    pub fn token(
+        &self,
+        tenant: &str,
+        subject: &str,
+        scope: &str,
+        paths: Option<&[&str]>,
+    ) -> String {
+        self.token_expiring_at(tenant, subject, scope, paths, unix_now() + JWT_TTL_SECS)
+    }
+
+    /// A token that expired an hour ago, signed like a valid one.
+    pub fn expired_token(&self, tenant: &str, subject: &str, scope: &str) -> String {
+        self.token_expiring_at(tenant, subject, scope, None, unix_now() - JWT_TTL_SECS)
+    }
+
+    /// An unrestricted admin token, for setting data up in JWT mode.
+    pub fn admin_token(&self, tenant: &str) -> String {
+        self.token(tenant, JWT_ADMIN_SUBJECT, ADMIN_SCOPES, None)
+    }
+
+    fn token_expiring_at(
+        &self,
+        tenant: &str,
+        subject: &str,
+        scope: &str,
+        paths: Option<&[&str]>,
+        expires_at: i64,
+    ) -> String {
+        mint_token(
+            &self.private_pem,
+            &TokenRequest {
+                issuer: JWT_ISSUER.to_owned(),
+                audience: JWT_AUDIENCE.to_owned(),
+                tenant: tenant.to_owned(),
+                subject: subject.to_owned(),
+                groups: Vec::new(),
+                scope: scope.to_owned(),
+                paths: paths.map(|paths| paths.iter().map(|p| (*p).to_owned()).collect()),
+                expires_at,
+            },
         )
+        .expect("mint token")
+    }
+}
+
+fn unix_now() -> i64 {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after 1970");
+    i64::try_from(elapsed.as_secs()).expect("seconds fit in i64")
+}
+
+/// A file removed when dropped, so a panicking test leaves nothing behind.
+struct RemovedOnDrop(std::path::PathBuf);
+
+impl Drop for RemovedOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+impl TestServer {
+    /// A server in JWT mode with a fresh signing key, and the issuer whose tokens it accepts.
+    pub async fn spawn_jwt() -> (Self, JwtIssuer) {
+        let keys = generate_keypair();
+        let public_key = RemovedOnDrop(
+            std::env::temp_dir().join(format!("agent-fs-test-{}.pem", Uuid::new_v4())),
+        );
+        std::fs::write(&public_key.0, &keys.public_pem).expect("write public key");
+        let server = Self::spawn_with(|config| {
+            config.auth = AuthConfig {
+                mode: AuthMode::Jwt,
+                issuers: vec![IssuerConfig {
+                    issuer: JWT_ISSUER.to_owned(),
+                    audience: JWT_AUDIENCE.to_owned(),
+                    jwks_url: None,
+                    public_key_file: Some(public_key.0.clone()),
+                    hs256_secret_env: None,
+                }],
+                allow_hs256: false,
+            };
+        })
         .await;
+        (
+            server,
+            JwtIssuer {
+                private_pem: keys.private_pem,
+            },
+        )
     }
 }

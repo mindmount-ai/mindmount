@@ -138,7 +138,6 @@ dependencies = [
  "agent-fs-proto",
  "agent-fs-server",
  "reqwest",
- "serde_json",
  "sqlx",
  "testcontainers-modules",
  "tokio",
