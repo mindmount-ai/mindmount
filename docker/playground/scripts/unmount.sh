@@ -4,7 +4,11 @@
 set -euo pipefail
 
 user="${1:?usage: unmount.sh <user>}"
-pkill -TERM -f "^agent-fs mount /mnt/$user( |$)" || { echo "no mount at /mnt/$user"; exit 1; }
+pid_file="/run/agent-fs-$user.pid"
+# The pid file comes from mount.sh; the image has no pkill.
+[[ -f "$pid_file" ]] && kill -TERM "$(cat "$pid_file")" 2>/dev/null \
+  || { echo "no mount at /mnt/$user"; exit 1; }
+rm -f "$pid_file"
 for _ in $(seq 150); do
   mountpoint -q "/mnt/$user" || { echo "unmounted /mnt/$user"; exit 0; }
   sleep 0.2

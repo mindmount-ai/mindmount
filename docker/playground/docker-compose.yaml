@@ -1,14 +1,17 @@
-# A hands-on playground: the agent-fs server with its own Postgres and S3, plus a plain
-# Ubuntu box to install the mount into and play with (walkthrough: README.md). From the repo root:
-#   docker compose -f docker/playground/docker-compose.yaml up -d --build --wait
-#   docker compose -f docker/playground/docker-compose.yaml exec ubuntu bash
+# A hands-on playground: the agent-fs server with its own Postgres and S3, plus a box running
+# the production mount image to mount and play in (walkthrough: README.md). From the repo root:
+#   docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # first time
+#   docker compose -f docker/playground/docker-compose.yaml up -d --wait           # later, offline
+#   docker compose -f docker/playground/docker-compose.yaml exec box bash
 #   docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d agent_fs
 #   docker compose -f docker/playground/docker-compose.yaml down -v
-# The binary and the key pair live in docker/playground/.data on the host; delete it for a new key.
+# The key pair lives in docker/playground/.data on the host; delete it for a new key.
 # The server checks JWTs; PLAYGROUND_AUTH=none (on `up`) switches it to open mode.
 name: agent-fs-playground
 
+# The images are tagged so a start after the first build needs no build and no download.
 x-server-build: &server-build
+  image: agent-fs-playground/server
   build: { context: ../.., dockerfile: Dockerfile, target: server }
 
 services:
@@ -61,17 +64,12 @@ services:
       keys: { condition: service_completed_successfully }
       s3: { condition: service_started }
 
-  # Builds the mount binary and leaves it in .data/bin on the host, so the Ubuntu box can
-  # install it like any downloaded binary.
-  mount-binary:
+  # The production mount image, kept running so you can exec in and mount as any user.
+  box:
+    image: agent-fs-playground/mount
     build: { context: ../.., dockerfile: Dockerfile, target: mount }
-    entrypoint: ["cp", "/usr/local/bin/agent-fs", "/out/agent-fs"]
+    entrypoint: ["sleep", "infinity"]
     command: []
-    volumes: ["./.data/bin:/out"]
-
-  ubuntu:
-    image: ubuntu:24.04
-    command: ["sleep", "infinity"]
     init: true
     environment:
       AGENT_FS_SERVER: http://agent-fs:7070
@@ -81,10 +79,8 @@ services:
     cap_add: ["SYS_ADMIN"]
     security_opt: ["apparmor:unconfined"]
     volumes:
-      - ./.data/bin:/opt/agent-fs:ro
       - ./scripts:/playground/scripts:ro
       # The private key, so this box can mint tokens. Only the issuer would hold it in real use.
       - ./.data/keys:/keys:ro
     depends_on:
       agent-fs: { condition: service_started }
-      mount-binary: { condition: service_completed_successfully }

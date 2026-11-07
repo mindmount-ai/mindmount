@@ -9,6 +9,7 @@ user="${1:?usage: mount.sh <user> [extra mount flags...]}"
 shift
 mountpoint="/mnt/$user"
 log="/var/log/agent-fs-$user.log"
+pid_file="/run/agent-fs-$user.pid"
 token_file="/root/tokens/$user.jwt"
 
 auth=()
@@ -19,6 +20,7 @@ else
 fi
 
 agent-fs mount "$mountpoint" "${auth[@]}" "$@" > "$log" 2>&1 &
+echo $! > "$pid_file"
 for _ in $(seq 50); do
   if cat "$mountpoint/.agent-fs/status" >/dev/null 2>&1; then
     echo "mounted at $mountpoint (log: $log)"
