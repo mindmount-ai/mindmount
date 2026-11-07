@@ -42,6 +42,15 @@ pub fn truncate_mode() -> OpenMode {
     }
 }
 
+/// `O_CREAT|O_EXCL`: the create claims the name on the server at once.
+pub fn exclusive_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        exclusive: true,
+        ..OpenMode::default()
+    }
+}
+
 /// A server, a `MountCore` over it, and helpers that drive the core the way the kernel
 /// would: lookups one name at a time, then open/read/write/flush/release.
 pub struct Harness {

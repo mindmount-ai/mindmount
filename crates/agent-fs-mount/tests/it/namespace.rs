@@ -7,7 +7,7 @@ use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Lookup, OpenMode, SetAttr};
 use bytes::Bytes;
-use common::{Harness, p, write_mode};
+use common::{Harness, p, truncate_mode, write_mode};
 
 /// Editor-style save: write a temp file next to the target, then rename it over the target.
 async fn editor_save(h: &Harness, path: &str, content: &[u8]) -> Result<(), Errno> {
@@ -67,18 +67,7 @@ async fn a_folder_rename_moves_the_subtree_and_open_files_follow() {
     let h = Harness::new().await;
     h.put("/d/a.txt", "old").await;
     let ino = h.ino("/d/a.txt").await;
-    let opened = h
-        .core
-        .open(
-            ino,
-            OpenMode {
-                write: true,
-                truncate: true,
-                ..OpenMode::default()
-            },
-        )
-        .await
-        .unwrap();
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"new"))
         .await
@@ -235,18 +224,7 @@ async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_
     let h = Harness::new().await;
     h.put("/draft.txt", "v1").await;
     let ino = h.ino("/draft.txt").await;
-    let opened = h
-        .core
-        .open(
-            ino,
-            OpenMode {
-                write: true,
-                truncate: true,
-                ..OpenMode::default()
-            },
-        )
-        .await
-        .unwrap();
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"v2"))
         .await
@@ -286,18 +264,7 @@ async fn a_folder_rename_waits_for_an_upload_inside_it() {
     let h = Harness::new().await;
     h.put("/d/a.txt", "old").await;
     let ino = h.ino("/d/a.txt").await;
-    let opened = h
-        .core
-        .open(
-            ino,
-            OpenMode {
-                write: true,
-                truncate: true,
-                ..OpenMode::default()
-            },
-        )
-        .await
-        .unwrap();
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"new"))
         .await

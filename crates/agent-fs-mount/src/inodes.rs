@@ -286,11 +286,9 @@ impl InodeTable {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use agent_fs_testkit::p;
 
-    fn p(raw: &str) -> FsPath {
-        FsPath::parse(raw).unwrap()
-    }
+    use super::*;
 
     #[test]
     fn inodes_are_stable_per_path() {

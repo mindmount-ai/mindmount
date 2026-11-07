@@ -234,11 +234,9 @@ pub fn link_text(link: &FsPath, target: &FsPath, root: &FsPath) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use agent_fs_testkit::p;
 
-    fn p(raw: &str) -> FsPath {
-        FsPath::parse(raw).unwrap()
-    }
+    use super::*;
 
     #[test]
     fn link_text_is_relative_inside_the_root() {

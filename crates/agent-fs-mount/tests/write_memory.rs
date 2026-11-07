@@ -5,9 +5,8 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent_fs_mount::OpenMode;
 use bytes::Bytes;
-use common::Harness;
+use common::{Harness, write_mode};
 
 struct Counting;
 
@@ -44,17 +43,7 @@ async fn a_partial_write_to_a_large_file_keeps_memory_bounded() {
     let ino = h.ino("/huge.bin").await;
     let baseline = CURRENT.load(Ordering::Relaxed);
     PEAK.store(baseline, Ordering::Relaxed);
-    let opened = h
-        .core
-        .open(
-            ino,
-            OpenMode {
-                write: true,
-                ..OpenMode::default()
-            },
-        )
-        .await
-        .unwrap();
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
     h.core
         .write(opened.fh, 10, Bytes::from_static(b"patch"))
         .await

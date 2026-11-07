@@ -136,13 +136,11 @@ impl OwnChangeLog {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_testkit::p;
+
     use super::*;
 
     const SUBTREE_WINDOW: Duration = Duration::from_secs(1);
-
-    fn p(raw: &str) -> FsPath {
-        FsPath::parse(raw).unwrap()
-    }
 
     fn changes(log: &OwnChangeLog, since: Instant) -> Vec<String> {
         let mut paths: Vec<String> = log

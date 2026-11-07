@@ -8,7 +8,7 @@ use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{OpenMode, SetAttr};
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, append_mode, p, truncate_mode, write_mode};
+use common::{Harness, append_mode, exclusive_mode, p, truncate_mode, write_mode};
 
 #[tokio::test]
 async fn a_python_style_write_creates_the_file_with_one_upload() {
@@ -224,13 +224,11 @@ async fn an_exclusive_create_of_a_taken_name_is_eexist() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
     h.put("/lock", "held").await; // another mount took it after our lookup said "absent"
-    let mode = OpenMode {
-        write: true,
-        exclusive: true,
-        ..OpenMode::default()
-    };
     assert_eq!(
-        h.core.create(root, "lock", mode).await.unwrap_err(),
+        h.core
+            .create(root, "lock", exclusive_mode())
+            .await
+            .unwrap_err(),
         Errno::EEXIST
     );
 }
@@ -239,12 +237,11 @@ async fn an_exclusive_create_of_a_taken_name_is_eexist() {
 async fn an_exclusive_create_exists_on_the_server_at_once() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
-    let mode = OpenMode {
-        write: true,
-        exclusive: true,
-        ..OpenMode::default()
-    };
-    let (_, opened) = h.core.create(root, "tmpfile", mode).await.unwrap();
+    let (_, opened) = h
+        .core
+        .create(root, "tmpfile", exclusive_mode())
+        .await
+        .unwrap();
     assert!(h.api().stat(&p("/tmpfile")).await.is_ok());
     h.core.release(opened.fh).await;
 }
@@ -253,12 +250,7 @@ async fn an_exclusive_create_exists_on_the_server_at_once() {
 async fn an_exclusive_create_answers_with_the_times_getattr_reports() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
-    let mode = OpenMode {
-        write: true,
-        exclusive: true,
-        ..OpenMode::default()
-    };
-    let (entry, opened) = h.core.create(root, "made", mode).await.unwrap();
+    let (entry, opened) = h.core.create(root, "made", exclusive_mode()).await.unwrap();
     let later = h.core.getattr(entry.attr.ino).await.unwrap().attr;
     assert_eq!(
         entry.attr.mtime, later.mtime,

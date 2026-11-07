@@ -111,11 +111,9 @@ pub fn join_errno(error: agent_fs_proto::path::PathError) -> crate::errno::Errno
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use agent_fs_testkit::p;
 
-    fn p(raw: &str) -> FsPath {
-        FsPath::parse(raw).unwrap()
-    }
+    use super::*;
 
     fn check(root: &str, parent: &str, name: &str) -> NameCheck {
         check_new_name(&RejectedNames::default(), &p(root), &p(parent), name)
