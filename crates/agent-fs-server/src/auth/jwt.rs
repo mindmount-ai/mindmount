@@ -270,6 +270,7 @@ impl JwtAuthenticator {
                 validation.set_audience(&[&issuer.audience]);
                 validation.set_required_spec_claims(&["exp", "iss", "aud"]);
                 validation.leeway = CLOCK_SKEW_SECS;
+                validation.validate_nbf = true;
                 if let Ok(data) = decode::<Claims>(token, &candidate.key, &validation) {
                     return Some(data.claims);
                 }
@@ -508,6 +509,28 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A token signed like `mint_token`'s, with a `nbf` claim (which `mint_token` never sets).
+    fn token_not_before(private_pem: &str, not_before: i64) -> String {
+        let claims = serde_json::json!({
+            "iss": ISSUER, "aud": AUDIENCE, "exp": now() + 3600, "nbf": not_before,
+            "sub": "user_1", "tenant": "acme", "scope": "fs:read",
+        });
+        let key = jsonwebtoken::EncodingKey::from_ed_pem(private_pem.as_bytes()).unwrap();
+        jsonwebtoken::encode(&jsonwebtoken::Header::new(Algorithm::EdDSA), &claims, &key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn rejects_a_token_that_is_not_valid_yet() {
+        let keys = generate_keypair();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        let future = token_not_before(&keys.private_pem, now() + 600);
+        assert!(auth.authenticate(&bearer(&future)).await.is_err());
+        let within_skew = token_not_before(&keys.private_pem, now() + 30);
+        assert!(auth.authenticate(&bearer(&within_skew)).await.is_ok());
+        let past = token_not_before(&keys.private_pem, now() - 30);
+        assert!(auth.authenticate(&bearer(&past)).await.is_ok());
     }
 
     #[tokio::test]

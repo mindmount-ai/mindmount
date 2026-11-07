@@ -155,7 +155,8 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 
 **Validation rules:**
 
-- Signature, `iss`, `aud` and `exp` are required, with 60 s of clock skew allowed.
+- Signature, `iss`, `aud` and `exp` are required, with 60 s of clock skew allowed. `nbf`,
+  when present, is checked with the same skew.
 - Allowed algorithms: EdDSA, ES256, RS256. `none` is always rejected. HS256 is accepted
   only when explicitly configured.
 - Keys rotate by `kid` through the key set. Revocation relies on short lifetimes
