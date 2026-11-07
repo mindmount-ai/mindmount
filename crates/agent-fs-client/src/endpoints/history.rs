@@ -36,7 +36,7 @@ impl Client {
             limit,
         };
         let builder = self.request(Method::GET, routes::CHANGES).query(&query);
-        self.json(builder, Call::metadata(Retry::Yes)).await
+        self.json(builder, Call::search(Retry::Yes)).await
     }
 
     /// Writes a snapshot back (`change_id`), to its file's path or `request.path`.

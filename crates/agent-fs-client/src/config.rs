@@ -1,6 +1,9 @@
 use std::time::Duration;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Above the server's default 10 s search budget, so a search that runs out of budget
+/// returns its truncated result instead of timing out here.
+const DEFAULT_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// An upload of known length may take `request_timeout` plus its length at this rate.
@@ -33,6 +36,9 @@ impl Default for RetryPolicy {
 pub struct ClientConfig {
     /// Total deadline of a metadata call (stat, list, delete, move).
     pub request_timeout: Duration,
+    /// Total deadline of a search (glob, tree, changes). Must exceed the server's
+    /// `search_time_budget_ms`.
+    pub search_timeout: Duration,
     pub connect_timeout: Duration,
     /// A response that delivers no bytes for this long fails.
     pub stall_timeout: Duration,
@@ -45,6 +51,7 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            search_timeout: DEFAULT_SEARCH_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             stall_timeout: DEFAULT_STALL_TIMEOUT,
             min_upload_bytes_per_sec: DEFAULT_MIN_UPLOAD_BYTES_PER_SEC,

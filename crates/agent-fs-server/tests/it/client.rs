@@ -36,6 +36,7 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
     let config = ClientConfig {
         request_timeout: Duration::from_millis(200),
         stall_timeout: Duration::from_millis(200),
+        search_timeout: Duration::from_millis(200),
         retry: RetryPolicy {
             attempts: 1,
             delays: vec![],
@@ -325,6 +326,31 @@ async fn a_slow_metadata_call_times_out() {
     let error = fs.stat(&p("/a")).await.unwrap_err();
     assert!(matches!(error, ClientError::Timeout), "{error:?}");
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn a_search_outlives_the_metadata_deadline() {
+    let app = Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        axum::Json(serde_json::json!({"paths": [], "complete": true, "truncated_reason": null}))
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(100),
+        search_timeout: Duration::from_secs(2),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config);
+    let glob = fs
+        .glob(&GlobRequest {
+            path: p("/"),
+            pattern: "*".into(),
+            limit: None,
+        })
+        .await;
+    assert!(glob.is_ok(), "{glob:?}");
 }
 
 fn token_path() -> std::path::PathBuf {
