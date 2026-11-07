@@ -34,16 +34,6 @@ async fn batch(app: &TestApp, items: Vec<WriteBatchItem>) -> reqwest::Response {
     batch_as(app.root(), items).await
 }
 
-async fn error_of(response: reqwest::Response) -> (u16, String, Option<u64>) {
-    let status = response.status().as_u16();
-    let body: serde_json::Value = response.json().await.unwrap();
-    (
-        status,
-        body["code"].as_str().unwrap().to_owned(),
-        body["item_index"].as_u64(),
-    )
-}
-
 async fn stat(app: &TestApp, path: &str) -> EntryMeta {
     app.root().stat(path).await.json().await.unwrap()
 }
@@ -97,12 +87,9 @@ async fn any_failing_item_rolls_back_everything() {
     app.root().put_text("/x.md", "x").await;
     let mut stale = item("/x.md", "y");
     stale.if_version = Some(9);
-    let (status, code, index) =
-        error_of(batch(&app, vec![item("/new.md", "n"), stale]).await).await;
-    assert_eq!(
-        (status, code.as_str(), index),
-        (412, "version_conflict", Some(1))
-    );
+    let response = batch(&app, vec![item("/new.md", "n"), stale]).await;
+    let error = common::assert_refused(response, 412, ErrorCode::VersionConflict).await;
+    assert_eq!(error.item_index, Some(1));
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/new.md'").await,
         0
@@ -112,21 +99,19 @@ async fn any_failing_item_rolls_back_everything() {
 #[tokio::test]
 async fn validation_errors_name_the_item() {
     let app = TestApp::spawn().await;
-    let (_, code, index) =
-        error_of(batch(&app, vec![item("/a.md", "x"), item("/a.md/b.md", "y")]).await).await;
-    assert_eq!((code.as_str(), index), ("is_a_directory", Some(0)));
-    let (_, code, index) =
-        error_of(batch(&app, vec![item("/d.md", "x"), item("/d.md", "y")]).await).await;
-    assert_eq!((code.as_str(), index), ("invalid_request", Some(1)));
+    let response = batch(&app, vec![item("/a.md", "x"), item("/a.md/b.md", "y")]).await;
+    let error = common::assert_refused(response, 409, ErrorCode::IsADirectory).await;
+    assert_eq!(error.item_index, Some(0));
+    let response = batch(&app, vec![item("/d.md", "x"), item("/d.md", "y")]).await;
+    let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
+    assert_eq!(error.item_index, Some(1));
     let huge = "x".repeat(300 * 1024);
-    let (status, _, index) = error_of(batch(&app, vec![item("/big.md", &huge)]).await).await;
-    assert_eq!((status, index), (413, Some(0)));
-    let (status, code, index) =
-        error_of(batch(&app, vec![item("/ok.md", "x"), item("/nul.md", "a\0b")]).await).await;
-    assert_eq!(
-        (status, code.as_str(), index),
-        (400, "invalid_request", Some(1))
-    );
+    let response = batch(&app, vec![item("/big.md", &huge)]).await;
+    let error = common::assert_refused(response, 413, ErrorCode::TooLarge).await;
+    assert_eq!(error.item_index, Some(0));
+    let response = batch(&app, vec![item("/ok.md", "x"), item("/nul.md", "a\0b")]).await;
+    let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
+    assert_eq!(error.item_index, Some(1));
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE kind = 'file'").await,
         0
@@ -143,29 +128,24 @@ async fn external_keys_and_metadata_are_validated_per_item() {
     let mut array_metadata = item("/k.md", "x");
     array_metadata.metadata = Some(serde_json::json!([1, 2]));
     for invalid in [empty_key, long_key, array_metadata] {
-        let (status, code, index) =
-            error_of(batch(&app, vec![item("/ok.md", "x"), invalid]).await).await;
-        assert_eq!(
-            (status, code.as_str(), index),
-            (400, "invalid_request", Some(1))
-        );
+        let response = batch(&app, vec![item("/ok.md", "x"), invalid]).await;
+        let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
+        assert_eq!(error.item_index, Some(1));
     }
     let mut big_metadata = item("/k.md", "x");
     big_metadata.metadata = Some(serde_json::json!({"k": "v".repeat(8 * 1024)}));
-    let (status, _, index) = error_of(batch(&app, vec![big_metadata]).await).await;
-    assert_eq!((status, index), (413, Some(0)));
+    let response = batch(&app, vec![big_metadata]).await;
+    let error = common::assert_refused(response, 413, ErrorCode::TooLarge).await;
+    assert_eq!(error.item_index, Some(0));
 }
 
 #[tokio::test]
 async fn resolution_errors_name_the_item() {
     let app = TestApp::spawn().await;
     app.root().put_text("/f.md", "x").await;
-    let (status, code, index) =
-        error_of(batch(&app, vec![item("/ok.md", "x"), item("/f.md/x.md", "y")]).await).await;
-    assert_eq!(
-        (status, code.as_str(), index),
-        (409, "not_a_directory", Some(1))
-    );
+    let response = batch(&app, vec![item("/ok.md", "x"), item("/f.md/x.md", "y")]).await;
+    let error = common::assert_refused(response, 409, ErrorCode::NotADirectory).await;
+    assert_eq!(error.item_index, Some(1));
 }
 
 #[tokio::test]
@@ -174,15 +154,13 @@ async fn a_hidden_file_ancestor_is_not_found_at_the_item() {
     app.root().put_text("/p/f.md", "x").await;
     app.db_make_carrier("/p/f.md", &[("user", "bob", true, true)])
         .await;
-    let (status, code, index) = error_of(
-        batch_as(
-            app.user("alice"),
-            vec![item("/ok.md", "x"), item("/p/f.md/x", "y")],
-        )
-        .await,
+    let response = batch_as(
+        app.user("alice"),
+        vec![item("/ok.md", "x"), item("/p/f.md/x", "y")],
     )
     .await;
-    assert_eq!((status, code.as_str(), index), (404, "not_found", Some(1)));
+    let error = common::assert_refused(response, 404, ErrorCode::NotFound).await;
+    assert_eq!(error.item_index, Some(1));
 }
 
 #[tokio::test]
@@ -191,18 +169,15 @@ async fn hidden_content_below_a_new_path_is_not_found_at_the_item() {
     app.root().put_text("/d.md/x", "x").await;
     app.db_make_carrier("/d.md/x", &[("user", "bob", true, true)])
         .await;
-    let (status, code, index) = error_of(
-        batch_as(
-            app.user("alice"),
-            vec![item("/ok.md", "x"), item("/d.md", "y")],
-        )
-        .await,
+    let response = batch_as(
+        app.user("alice"),
+        vec![item("/ok.md", "x"), item("/d.md", "y")],
     )
     .await;
-    assert_eq!((status, code.as_str(), index), (404, "not_found", Some(1)));
-    let (status, code, _) =
-        error_of(batch_as(app.user("bob"), vec![item("/d.md", "y")]).await).await;
-    assert_eq!((status, code.as_str()), (409, "is_a_directory"));
+    let error = common::assert_refused(response, 404, ErrorCode::NotFound).await;
+    assert_eq!(error.item_index, Some(1));
+    let response = batch_as(app.user("bob"), vec![item("/d.md", "y")]).await;
+    common::assert_refused(response, 409, ErrorCode::IsADirectory).await;
 }
 
 #[tokio::test]
@@ -212,13 +187,14 @@ async fn folders_answer_like_a_put_does() {
     app.db_insert_anchor("/anchored").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, false)])
         .await;
-    for (folder, actor, expected) in [
-        ("/anchored", app.root(), 409),
-        ("/vault", app.user("bob"), 409),
-        ("/vault", app.user("alice"), 404),
+    for (folder, actor, status, code) in [
+        ("/anchored", app.root(), 409, ErrorCode::IsADirectory),
+        ("/vault", app.user("bob"), 409, ErrorCode::IsADirectory),
+        ("/vault", app.user("alice"), 404, ErrorCode::NotFound),
     ] {
-        let (status, _, index) = error_of(batch_as(actor, vec![item(folder, "x")]).await).await;
-        assert_eq!((status, index), (expected, Some(0)), "{folder}");
+        let response = batch_as(actor, vec![item(folder, "x")]).await;
+        let error = common::assert_refused(response, status, code).await;
+        assert_eq!(error.item_index, Some(0), "{folder}");
     }
 }
 
@@ -241,18 +217,13 @@ async fn items_that_nest_through_a_link_are_rejected() {
         .unwrap();
     assert!(created.status().is_success());
 
-    let (status, code, index) = error_of(
-        batch(
-            &app,
-            vec![item("/alias/new", "a"), item("/target/new/child", "b")],
-        )
-        .await,
+    let response = batch(
+        &app,
+        vec![item("/alias/new", "a"), item("/target/new/child", "b")],
     )
     .await;
-    assert_eq!(
-        (status, code.as_str(), index),
-        (409, "is_a_directory", Some(0))
-    );
+    let error = common::assert_refused(response, 409, ErrorCode::IsADirectory).await;
+    assert_eq!(error.item_index, Some(0));
     assert_eq!(
         count(
             &app,
@@ -262,18 +233,13 @@ async fn items_that_nest_through_a_link_are_rejected() {
         0
     );
 
-    let (status, code, index) = error_of(
-        batch(
-            &app,
-            vec![item("/alias/same.md", "a"), item("/target/same.md", "b")],
-        )
-        .await,
+    let response = batch(
+        &app,
+        vec![item("/alias/same.md", "a"), item("/target/same.md", "b")],
     )
     .await;
-    assert_eq!(
-        (status, code.as_str(), index),
-        (400, "invalid_request", Some(1))
-    );
+    let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
+    assert_eq!(error.item_index, Some(1));
 }
 
 #[tokio::test]
@@ -309,11 +275,8 @@ async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
         commit_later
     );
 
-    let (status, code, index) = error_of(response).await;
-    assert_eq!(
-        (status, code.as_str(), index),
-        (409, "external_key_conflict", Some(1))
-    );
+    let error = common::assert_refused(response, 409, ErrorCode::ExternalKeyConflict).await;
+    assert_eq!(error.item_index, Some(1));
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path LIKE '/kb/%'").await,
         0
@@ -330,11 +293,9 @@ async fn external_keys_upsert_only_at_the_same_path() {
     assert_eq!(batch(&app, vec![first]).await.status(), 200);
     let mut moved = item("/kb/renamed.md", "v3");
     moved.external_key = Some("src:1".into());
-    let (status, code, index) = error_of(batch(&app, vec![moved]).await).await;
-    assert_eq!(
-        (status, code.as_str(), index),
-        (409, "external_key_conflict", Some(0))
-    );
+    let response = batch(&app, vec![moved]).await;
+    let error = common::assert_refused(response, 409, ErrorCode::ExternalKeyConflict).await;
+    assert_eq!(error.item_index, Some(0));
 }
 
 #[tokio::test]
@@ -394,19 +355,13 @@ async fn a_hidden_link_does_not_write_or_reveal_its_target() {
         .await;
 
     for path in ["/private/alias/f.md", "/private/file-alias.md"] {
-        let (status, code, index) = error_of(
-            batch_as(
-                app.user("alice"),
-                vec![item("/ok.md", "x"), item(path, "overwritten")],
-            )
-            .await,
+        let response = batch_as(
+            app.user("alice"),
+            vec![item("/ok.md", "x"), item(path, "overwritten")],
         )
         .await;
-        assert_eq!(
-            (status, code.as_str(), index),
-            (404, "not_found", Some(1)),
-            "{path}"
-        );
+        let error = common::assert_refused(response, 404, ErrorCode::NotFound).await;
+        assert_eq!(error.item_index, Some(1), "{path}");
     }
     assert_eq!(stat(&app, "/shared/f.md").await.version, Some(1));
     assert_eq!(
@@ -444,12 +399,9 @@ async fn tokens_keep_their_paths_restriction_on_batches() {
             .send()
     };
     for refused in ["/b.md", "/a/out/t.md", "/b.md/x"] {
-        let (status, code, index) = error_of(attempt(refused).await.unwrap()).await;
-        assert_eq!(
-            (status, code.as_str(), index),
-            (403, "forbidden", Some(1)),
-            "{refused}"
-        );
+        let response = attempt(refused).await.unwrap();
+        let error = common::assert_refused(response, 403, ErrorCode::Forbidden).await;
+        assert_eq!(error.item_index, Some(1), "{refused}");
     }
     assert_eq!(attempt("/a/f.md").await.unwrap().status(), 200);
     let untouched: EntryMeta = app
@@ -500,8 +452,7 @@ async fn an_edit_body_above_the_default_json_limit_reaches_the_app() {
         .send()
         .await
         .unwrap();
-    let (status, code, _) = error_of(response).await;
-    assert_eq!((status, code.as_str()), (400, "invalid_request"));
+    common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
 }
 
 fn paths_request(paths: &[&str]) -> ReadBatchRequest {
@@ -736,10 +687,10 @@ async fn read_batch_rejects_ambiguous_and_oversized_requests() {
         inline_max_bytes: None,
         include_links_and_anchors: false,
     };
-    for (request, expected) in [
-        (both, 400),
-        (neither, 400),
-        (paths_request(&["/a", "/b", "/c"]), 413),
+    for (request, status, code) in [
+        (both, 400, ErrorCode::InvalidRequest),
+        (neither, 400, ErrorCode::InvalidRequest),
+        (paths_request(&["/a", "/b", "/c"]), 413, ErrorCode::TooLarge),
     ] {
         let response = app
             .root()
@@ -748,7 +699,7 @@ async fn read_batch_rejects_ambiguous_and_oversized_requests() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), expected);
+        common::assert_refused(response, status, code).await;
     }
 }
 
@@ -770,11 +721,8 @@ async fn prefix_through_an_unreadable_link_is_not_found() {
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        response.status(),
-        404,
-        "alice can read /shared but not the link that leads there"
-    );
+    // Alice can read /shared but not the link that leads there.
+    common::assert_refused(response, 404, ErrorCode::NotFound).await;
     let lines = read_batch(app.user("bob"), &request).await;
     assert_eq!(shown_paths(&lines), ["/private/alias/doc.md"]);
 }
@@ -908,9 +856,13 @@ async fn read_batch_keeps_the_tokens_paths_restriction() {
         "a hidden link to a target outside the paths is not_found, not forbidden"
     );
 
-    for (prefix, expected) in [("/b.md", 403), ("/a/out", 403), ("/private/hidden", 404)] {
+    for (prefix, status, code) in [
+        ("/b.md", 403, ErrorCode::Forbidden),
+        ("/a/out", 403, ErrorCode::Forbidden),
+        ("/private/hidden", 404, ErrorCode::NotFound),
+    ] {
         let response = post(prefix_request(prefix, None)).await.unwrap();
-        assert_eq!(response.status(), expected, "{prefix}");
+        common::assert_refused(response, status, code).await;
     }
     let lines = read_batch_lines(post(prefix_request("/a", None)).await.unwrap()).await;
     assert_eq!(shown_paths(&lines), ["/a/f.md"]);
@@ -1065,7 +1017,7 @@ async fn lookup_rejects_too_many_ids_and_keys() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 413);
+    common::assert_refused(response, 413, ErrorCode::TooLarge).await;
 
     for key in [String::new(), "k".repeat(513)] {
         let request = LookupRequest {
@@ -1079,8 +1031,7 @@ async fn lookup_rejects_too_many_ids_and_keys() {
             .send()
             .await
             .unwrap();
-        let (status, code, _) = error_of(response).await;
-        assert_eq!((status, code.as_str()), (400, "invalid_request"));
+        common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
     }
 }
 
@@ -1287,7 +1238,11 @@ async fn a_subtree_read_reports_write_access() {
 async fn a_subtree_cursor_must_lie_under_the_prefix() {
     let app = TestApp::spawn().await;
     app.root().put_text("/a/f.md", "x").await;
-    for cursor in ["/b/f.md", "/a", "not a path"] {
+    for (cursor, code) in [
+        ("/b/f.md", ErrorCode::InvalidRequest),
+        ("/a", ErrorCode::InvalidRequest),
+        ("not a path", ErrorCode::InvalidPath),
+    ] {
         let response = app
             .root()
             .request(Method::POST, "/v1/read-batch")
@@ -1295,7 +1250,7 @@ async fn a_subtree_cursor_must_lie_under_the_prefix() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 400, "{cursor}");
+        common::assert_refused(response, 400, code).await;
     }
     let mut by_paths = paths_request(&["/a/f.md"]);
     by_paths.cursor = Some("/a/f.md".into());
@@ -1309,7 +1264,7 @@ async fn a_subtree_cursor_must_lie_under_the_prefix() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 400);
+        common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
     }
 }
 

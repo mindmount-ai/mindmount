@@ -6,6 +6,7 @@ use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use agent_fs_server::app::serve_on;
 use agent_fs_server::auth::{Authenticate, Caller};
@@ -50,6 +51,86 @@ async fn status_as(actor: &Actor<'_>, route: Route, path: &str) -> reqwest::Resp
     builder.send().await.unwrap()
 }
 
+/// Nothing is stored at or above it, so every route except PUT refuses it as missing.
+const MISSING: &str = "/nothing/x";
+/// Stands for the requested path when refusals of two different paths are compared.
+const REQUESTED: &str = "<requested path>";
+
+/// A refusal reduced to what may not depend on what is stored: the request id differs per
+/// request, and a `path` naming the requested path is replaced by a marker.
+fn comparable(
+    error: ApiError,
+    requested: &str,
+) -> (ErrorCode, String, Option<String>, Option<usize>) {
+    let path = error.path.map(|path| {
+        if path == requested {
+            REQUESTED.to_owned()
+        } else {
+            path
+        }
+    });
+    (error.code, error.message, path, error.item_index)
+}
+
+/// `common::assert_refused`, except that a HEAD answer has no body, so only its status is
+/// checked.
+async fn assert_refused_on(
+    route: Route,
+    response: reqwest::Response,
+    status: u16,
+    code: ErrorCode,
+) {
+    if matches!(route, Route::Head) {
+        assert_eq!(response.status(), status, "{route:?}");
+        return;
+    }
+    common::assert_refused(response, status, code).await;
+}
+
+/// Asserts that `route` refuses `hidden` exactly as it refuses `missing`: the same status and
+/// body but for the request id and the requested path. A HEAD answer has no body, so only its
+/// statuses are compared.
+async fn assert_refused_like(
+    route: Route,
+    (hidden, hidden_path): (reqwest::Response, &str),
+    (missing, missing_path): (reqwest::Response, &str),
+    status: u16,
+    code: ErrorCode,
+) {
+    if matches!(route, Route::Head) {
+        assert_eq!(hidden.status(), status, "{route:?} {hidden_path}");
+        assert_eq!(missing.status(), status, "{route:?} {missing_path}");
+        return;
+    }
+    let hidden = common::assert_refused(hidden, status, code).await;
+    let missing = common::assert_refused(missing, status, code).await;
+    assert_eq!(
+        comparable(hidden, hidden_path),
+        comparable(missing, missing_path),
+        "{route:?}"
+    );
+}
+
+/// Asserts that `actor` gets, at `hidden_path`, the answer for a path where nothing is
+/// stored. PUT creates a missing path, so there the refusal is checked on its own.
+async fn assert_hidden(actor: &Actor<'_>, route: Route, hidden_path: &str) {
+    let hidden = status_as(actor, route, hidden_path).await;
+    if matches!(route, Route::Put) {
+        let error = common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
+        assert_eq!(error.path.as_deref(), Some(hidden_path), "{route:?}");
+        return;
+    }
+    let missing = status_as(actor, route, MISSING).await;
+    assert_refused_like(
+        route,
+        (hidden, hidden_path),
+        (missing, MISSING),
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
@@ -59,10 +140,16 @@ async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
     let actor = app.with_token(&token);
 
     for route in ALL_ROUTES {
-        let blocked_by_file = status_as(&actor, route, "/b/x").await.status();
-        let missing = status_as(&actor, route, "/c/x").await.status();
-        assert_eq!(blocked_by_file, missing, "{route:?}");
-        assert_eq!(missing, 403, "{route:?}");
+        let blocked_by_file = status_as(&actor, route, "/b/x").await;
+        let missing = status_as(&actor, route, "/c/x").await;
+        assert_refused_like(
+            route,
+            (blocked_by_file, "/b/x"),
+            (missing, "/c/x"),
+            403,
+            ErrorCode::Forbidden,
+        )
+        .await;
     }
 }
 
@@ -77,10 +164,16 @@ async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_noth
     let actor = app.with_token(&token);
 
     for route in ALL_ROUTES {
-        let blocked_by_file = status_as(&actor, route, "/me/l/f.md/x").await.status();
-        let missing = status_as(&actor, route, "/me/l/g.md/x").await.status();
-        assert_eq!(blocked_by_file, missing, "{route:?}");
-        assert_eq!(missing, 403, "{route:?}");
+        let blocked_by_file = status_as(&actor, route, "/me/l/f.md/x").await;
+        let missing = status_as(&actor, route, "/me/l/g.md/x").await;
+        assert_refused_like(
+            route,
+            (blocked_by_file, "/me/l/f.md/x"),
+            (missing, "/me/l/g.md/x"),
+            403,
+            ErrorCode::Forbidden,
+        )
+        .await;
     }
 }
 
@@ -112,15 +205,14 @@ async fn an_unreadable_anchor_answers_exactly_like_an_implicit_folder() {
                 assert_eq!(body["path"], folder, "{route:?} {folder}");
             }
         }
-        let hidden = status_as(&alice, route, "/vault").await;
-        assert_eq!(hidden.status(), 404, "{route:?}");
+        assert_hidden(&alice, route, "/vault").await;
     }
     for route in [Route::Stat, Route::List] {
         for folder in ["/team", "/team/projects"] {
             let response = status_as(&alice, route, folder).await;
             assert_eq!(response.status(), 200, "{route:?} {folder}");
         }
-        assert_eq!(status_as(&alice, route, "/vault").await.status(), 404);
+        assert_hidden(&alice, route, "/vault").await;
     }
 }
 
@@ -174,10 +266,9 @@ async fn a_link_loop_behind_an_unreadable_link_is_not_found() {
     .await;
 
     for route in ALL_ROUTES {
-        let hidden = status_as(&app.user("alice"), route, "/private/loop/x").await;
-        assert_eq!(hidden.status(), 404, "{route:?}");
+        assert_hidden(&app.user("alice"), route, "/private/loop/x").await;
         let visible = status_as(&app.user("bob"), route, "/private/loop/x").await;
-        assert_eq!(visible.status(), 409, "{route:?}");
+        assert_refused_on(route, visible, 409, ErrorCode::LinkLoop).await;
     }
 }
 
@@ -192,8 +283,7 @@ async fn a_hidden_link_to_a_readable_file_neither_reads_nor_deletes_it() {
     let alice = app.user("alice");
 
     for route in [Route::Get, Route::Head, Route::Delete] {
-        let hidden = status_as(&alice, route, "/private/alias/f.md").await;
-        assert_eq!(hidden.status(), 404, "{route:?}");
+        assert_hidden(&alice, route, "/private/alias/f.md").await;
     }
     assert_eq!(alice.get_file("/shared/f.md").await.status(), 200);
 }
@@ -209,8 +299,7 @@ async fn a_hidden_file_in_the_way_answers_not_found() {
         .await;
 
     for route in [Route::Get, Route::Delete, Route::Stat] {
-        let hidden = status_as(&app.user("alice"), route, "/vault/s.md/x").await;
-        assert_eq!(hidden.status(), 404, "{route:?}");
+        assert_hidden(&app.user("alice"), route, "/vault/s.md/x").await;
         let visible = status_as(&app.user("bob"), route, "/vault/s.md/x").await;
         assert_eq!(visible.status(), 409, "{route:?}");
         let body: serde_json::Value = visible.json().await.unwrap();
@@ -265,6 +354,6 @@ async fn an_obstructed_request_authenticates_once() {
 
     let hidden = status_as(&counted.user("alice"), Route::Get, "/vault/s.md/x").await;
 
-    assert_eq!(hidden.status(), 404);
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

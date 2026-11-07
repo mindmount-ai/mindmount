@@ -1,6 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{EditRequest, SetMetadataRequest, TenantSettings};
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
@@ -44,30 +45,30 @@ async fn replaces_exactly_one_occurrence() {
 async fn ambiguity_absence_and_stale_versions_fail() {
     let app = TestApp::spawn().await;
     app.root().put_text("/a.md", "x y x").await;
-    assert_eq!(
-        send(app.root(), &edit("/a.md", "x", "z", false, None))
-            .await
-            .status(),
-        400
-    );
-    assert_eq!(
-        send(app.root(), &edit("/a.md", "nope", "z", false, None))
-            .await
-            .status(),
-        400
-    );
-    assert_eq!(
-        send(app.root(), &edit("/a.md", "", "z", false, None))
-            .await
-            .status(),
-        400
-    );
-    assert_eq!(
-        send(app.root(), &edit("/a.md", "y", "z", false, Some(99)))
-            .await
-            .status(),
-        412
-    );
+    common::assert_refused(
+        send(app.root(), &edit("/a.md", "x", "z", false, None)).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        send(app.root(), &edit("/a.md", "nope", "z", false, None)).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        send(app.root(), &edit("/a.md", "", "z", false, None)).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        send(app.root(), &edit("/a.md", "y", "z", false, Some(99))).await,
+        412,
+        ErrorCode::VersionConflict,
+    )
+    .await;
     assert_eq!(
         send(app.root(), &edit("/a.md", "x", "z", true, Some(1)))
             .await
@@ -85,7 +86,7 @@ async fn new_text_may_not_contain_nul() {
     let app = TestApp::spawn().await;
     app.root().put_text("/a.md", "abc").await;
     let response = send(app.root(), &edit("/a.md", "b", "x\0y", false, None)).await;
-    assert_eq!(response.status(), 400);
+    common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
     assert_eq!(
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "abc"
@@ -144,12 +145,12 @@ async fn binary_files_cannot_be_edited() {
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        send(app.root(), &edit("/b.bin", "x", "y", false, None))
-            .await
-            .status(),
-        400
-    );
+    common::assert_refused(
+        send(app.root(), &edit("/b.bin", "x", "y", false, None)).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -161,14 +162,15 @@ async fn folders_answer_like_a_read_does() {
     app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
 
+    // Root sees all three as folders.
     for folder in ["/d", "/anchored", "/vault"] {
         let response = send(app.root(), &edit(folder, "x", "y", false, None)).await;
-        assert_eq!(response.status(), 409, "{folder} is a visible folder");
+        common::assert_refused(response, 409, ErrorCode::IsADirectory).await;
     }
     let hidden = send(app.user("alice"), &edit("/vault", "x", "y", false, None)).await;
     let missing = send(app.user("alice"), &edit("/nothing", "x", "y", false, None)).await;
-    assert_eq!(hidden.status(), 404);
-    assert_eq!(missing.status(), 404);
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
+    common::assert_refused(missing, 404, ErrorCode::NotFound).await;
 }
 
 #[tokio::test]
@@ -176,7 +178,7 @@ async fn an_edit_that_would_grow_past_the_cap_is_rejected_before_allocating() {
     let app = TestApp::spawn_with(|config| config.limits.upload.edit_blob_max_bytes = 1_000).await;
     app.root().put_text("/a.md", &"a".repeat(600)).await;
     let response = send(app.root(), &edit("/a.md", "a", "bb", true, None)).await;
-    assert_eq!(response.status(), 413);
+    common::assert_refused(response, 413, ErrorCode::TooLarge).await;
     assert_eq!(
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "a".repeat(600),
@@ -217,7 +219,7 @@ async fn a_hidden_link_neither_edits_nor_reveals_its_target() {
     for path in ["/private/alias/f.md", "/private/file-alias.md"] {
         let body = edit(path, "keep", "lose", false, None);
         let response = send(app.user("alice"), &body).await;
-        assert_eq!(response.status(), 404, "{path}");
+        common::assert_refused(response, 404, ErrorCode::NotFound).await;
     }
     assert_eq!(
         app.root()
@@ -258,7 +260,7 @@ async fn tokens_keep_their_paths_restriction_on_edits() {
     };
     for refused in ["/b.md", "/a/out/t.md", "/b.md/x"] {
         let response = attempt(refused).await.unwrap();
-        assert_eq!(response.status(), 403, "{refused}");
+        common::assert_refused(response, 403, ErrorCode::Forbidden).await;
     }
     assert_eq!(attempt("/a/f.md").await.unwrap().status(), 200);
     let untouched = app
@@ -312,7 +314,12 @@ async fn metadata_patch_replaces_bumps_version_and_audits() {
         1
     );
 
-    assert_eq!(patch_metadata(app.root(), &body).await.status(), 412);
+    common::assert_refused(
+        patch_metadata(app.root(), &body).await,
+        412,
+        ErrorCode::VersionConflict,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -325,14 +332,24 @@ async fn metadata_must_be_an_object_within_the_size_limit() {
         serde_json::json!(null),
     ] {
         let body = set_metadata("/m.md", not_an_object, None);
-        assert_eq!(patch_metadata(app.root(), &body).await.status(), 400);
+        common::assert_refused(
+            patch_metadata(app.root(), &body).await,
+            400,
+            ErrorCode::InvalidRequest,
+        )
+        .await;
     }
     let huge = set_metadata(
         "/m.md",
         serde_json::json!({"blob": "x".repeat(100_000)}),
         None,
     );
-    assert_eq!(patch_metadata(app.root(), &huge).await.status(), 413);
+    common::assert_refused(
+        patch_metadata(app.root(), &huge).await,
+        413,
+        ErrorCode::TooLarge,
+    )
+    .await;
     assert_eq!(
         stat(&app, "/m.md").await.version,
         Some(1),
@@ -362,12 +379,12 @@ async fn metadata_patch_on_folders_answers_like_a_read_does() {
     for folder in ["/d", "/anchored", "/vault"] {
         let body = set_metadata(folder, serde_json::json!({}), None);
         let response = patch_metadata(app.root(), &body).await;
-        assert_eq!(response.status(), 409, "{folder}");
+        common::assert_refused(response, 409, ErrorCode::IsADirectory).await;
     }
     for path in ["/vault", "/nothing"] {
         let body = set_metadata(path, serde_json::json!({}), None);
         let response = patch_metadata(app.user("alice"), &body).await;
-        assert_eq!(response.status(), 404, "{path}");
+        common::assert_refused(response, 404, ErrorCode::NotFound).await;
     }
 }
 
@@ -384,7 +401,7 @@ async fn a_hidden_link_does_not_patch_or_reveal_its_target() {
     for path in ["/private/alias/f.md", "/private/file-alias.md"] {
         let body = set_metadata(path, serde_json::json!({"k": 1}), None);
         let response = patch_metadata(app.user("alice"), &body).await;
-        assert_eq!(response.status(), 404, "{path}");
+        common::assert_refused(response, 404, ErrorCode::NotFound).await;
     }
     assert_eq!(stat(&app, "/shared/f.md").await.version, Some(1));
 }
@@ -417,7 +434,7 @@ async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
     };
     for refused in ["/b.md", "/a/out/t.md", "/b.md/x"] {
         let response = attempt(refused).await.unwrap();
-        assert_eq!(response.status(), 403, "{refused}");
+        common::assert_refused(response, 403, ErrorCode::Forbidden).await;
     }
     assert_eq!(attempt("/a/f.md").await.unwrap().status(), 200);
     let untouched: EntryMeta = app

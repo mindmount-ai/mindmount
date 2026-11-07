@@ -1,5 +1,6 @@
 use crate::common;
 
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
 
 use agent_fs_proto::types::EntryMeta;
@@ -56,7 +57,7 @@ async fn preconditions_are_enforced() {
         .send()
         .await
         .unwrap();
-    assert_eq!(create_only.status(), 412);
+    common::assert_refused(create_only, 412, ErrorCode::VersionConflict).await;
     let stale = app
         .root()
         .request(Method::PUT, &Actor::file_url("/a.md"))
@@ -65,7 +66,7 @@ async fn preconditions_are_enforced() {
         .send()
         .await
         .unwrap();
-    assert_eq!(stale.status(), 412);
+    common::assert_refused(stale, 412, ErrorCode::VersionConflict).await;
 }
 
 #[tokio::test]
@@ -94,11 +95,8 @@ async fn structural_errors_do_not_reveal_unreadable_files() {
     app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
         .await;
     let hidden = app.user("alice").put_text("/secret.md/x.md", "x").await;
-    assert_eq!(
-        hidden.status(),
-        404,
-        "alice must not learn that /secret.md is a file"
-    );
+    // Alice must not learn that /secret.md is a file.
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let visible = app.user("bob").put_text("/secret.md/x.md", "x").await;
     assert_eq!(
         visible.json::<serde_json::Value>().await.unwrap()["code"],
@@ -113,11 +111,8 @@ async fn implicit_folders_with_only_unreadable_contents_are_not_revealed() {
     app.db_make_carrier("/d/hidden.md", &[("user", "bob", true, true)])
         .await;
     let hidden = app.user("alice").put_text("/d", "x").await;
-    assert_eq!(
-        hidden.status(),
-        404,
-        "alice must not learn that /d has contents"
-    );
+    // Alice must not learn that /d has contents.
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let visible = app.user("bob").put_text("/d", "x").await;
     assert_eq!(
         visible.json::<serde_json::Value>().await.unwrap()["code"],
@@ -164,13 +159,12 @@ async fn acl_is_enforced_and_files_keep_their_own_acl() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    assert_eq!(
-        app.user("alice")
-            .put_text("/private/x.md", "x")
-            .await
-            .status(),
-        404
-    );
+    common::assert_refused(
+        app.user("alice").put_text("/private/x.md", "x").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 
     app.root().put_text("/secret.md", "v1").await;
     app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
@@ -187,13 +181,12 @@ async fn acl_is_enforced_and_files_keep_their_own_acl() {
         .await,
         1
     );
-    assert_eq!(
-        app.user("alice")
-            .put_text("/secret.md", "v3")
-            .await
-            .status(),
-        404
-    );
+    common::assert_refused(
+        app.user("alice").put_text("/secret.md", "v3").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -371,11 +364,8 @@ async fn structural_errors_through_an_unreadable_link_are_not_revealed() {
     link_to_shared_file(&app).await;
 
     let hidden = app.user("alice").put_text("/me/l/f.md/x", "x").await;
-    assert_eq!(
-        hidden.status(),
-        404,
-        "alice can read /shared/f.md but not the link that leads to it"
-    );
+    // Alice can read /shared/f.md but not the link that leads to it.
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let visible = app.user("bob").put_text("/me/l/f.md/x", "x").await;
     assert_eq!(
         visible.json::<serde_json::Value>().await.unwrap()["code"],

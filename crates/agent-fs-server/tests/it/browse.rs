@@ -1,5 +1,6 @@
 use crate::common;
 
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use agent_fs_proto::wire::ListQuery;
@@ -140,8 +141,18 @@ async fn hides_unreadable_content_and_shows_folders_on_the_way_to_readable_conte
     assert!(!readable_anchor.implicit);
     assert!(readable_anchor.node_id.is_some());
     assert!(readable_anchor.can_write);
-    assert_eq!(browse(&alice, "/v1/stat", "/private").await.status(), 404);
-    assert_eq!(browse(&alice, "/v1/list", "/private").await.status(), 404);
+    common::assert_refused(
+        browse(&alice, "/v1/stat", "/private").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        browse(&alice, "/v1/list", "/private").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -278,11 +289,8 @@ async fn listing_through_an_unreadable_link_is_not_found() {
         vec!["doc.md"]
     );
     let hidden = browse(&alice, "/v1/list", "/private/alias").await;
-    assert_eq!(
-        hidden.status(),
-        404,
-        "a link alice cannot read must not work, even to readable content"
-    );
+    // A link alice cannot read must not work, even to readable content.
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
 }
 
 #[tokio::test]
@@ -330,8 +338,18 @@ async fn stat_reports_files_implicit_folders_and_missing_paths() {
     assert!(file.can_write);
     let folder: EntryMeta = browse(&root, "/v1/stat", "/s").await.json().await.unwrap();
     assert!(folder.implicit);
-    assert_eq!(browse(&root, "/v1/stat", "/nope").await.status(), 404);
-    assert_eq!(browse(&root, "/v1/list", "/nope").await.status(), 404);
+    common::assert_refused(
+        browse(&root, "/v1/stat", "/nope").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        browse(&root, "/v1/list", "/nope").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 /// `/shared` is unreadable to alice except for `/shared/d`, so only the descendant fallback
@@ -358,9 +376,8 @@ async fn a_hidden_link_never_reveals_a_folder_with_readable_content() {
 
     for route in ["/v1/list", "/v1/stat"] {
         let hidden = browse(&alice, route, "/hid/l").await;
-        assert_eq!(hidden.status(), 404, "{route}");
-        let body: serde_json::Value = hidden.json().await.unwrap();
-        assert_eq!(body["path"], "/hid/l", "{route}");
+        let error = common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
+        assert_eq!(error.path.as_deref(), Some("/hid/l"), "{route}");
 
         let visible = browse(&alice, route, "/pub/l").await;
         assert_eq!(visible.status(), 200, "{route}");
@@ -377,9 +394,8 @@ async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
 
     for route in ["/v1/list", "/v1/stat"] {
         let hidden = browse(&app.with_token(&narrow), route, "/hid/l").await;
-        assert_eq!(hidden.status(), 404, "{route}");
-        let body: serde_json::Value = hidden.json().await.unwrap();
-        assert_eq!(body["path"], "/hid/l", "{route}");
+        let error = common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
+        assert_eq!(error.path.as_deref(), Some("/hid/l"), "{route}");
 
         let visible = browse(&app.with_token(&wide), route, "/pub/l").await;
         assert_eq!(visible.status(), 200, "{route}");

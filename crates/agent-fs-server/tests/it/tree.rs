@@ -1,6 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{CreateLinkRequest, TreeResponse, TruncatedReason};
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use common::{ADMIN_SCOPES, Actor, TestApp, p};
 use reqwest::Method;
@@ -14,15 +15,13 @@ fn tree_query(path: &str, depth: u32, per_dir: usize, limit: usize) -> [(&'stati
     ]
 }
 
-async fn tree_status(actor: Actor<'_>, path: &str) -> u16 {
+async fn tree_response(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
         .request(Method::GET, "/v1/tree")
         .query(&[("path", path)])
         .send()
         .await
         .unwrap()
-        .status()
-        .as_u16()
 }
 
 async fn tree(
@@ -154,9 +153,13 @@ async fn a_tree_root_answers_in_the_concealment_order() {
     app.restrict("/private", "bob").await;
     app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
-    assert_eq!(tree_status(alice(), "/vault/secret.md").await, 404);
-    assert_eq!(tree_status(alice(), "/kb/mine.md").await, 409);
-    assert_eq!(tree_status(alice(), "/private/to-file").await, 404);
+    for (path, status, code) in [
+        ("/vault/secret.md", 404, ErrorCode::NotFound),
+        ("/kb/mine.md", 409, ErrorCode::NotADirectory),
+        ("/private/to-file", 404, ErrorCode::NotFound),
+    ] {
+        common::assert_refused(tree_response(alice(), path).await, status, code).await;
+    }
 }
 
 /// `/team` is an anchor alice cannot read, with readable content below it: the link to it
@@ -261,5 +264,5 @@ async fn links_to_targets_outside_the_token_paths_are_not_listed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(outside.status(), 403);
+    common::assert_refused(outside, 403, ErrorCode::Forbidden).await;
 }

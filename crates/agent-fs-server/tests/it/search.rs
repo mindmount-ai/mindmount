@@ -4,23 +4,23 @@ use agent_fs_proto::api::{
     CreateLinkRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
     TruncatedReason,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p};
 use reqwest::Method;
 
-async fn glob_status(actor: Actor<'_>, path: &str, pattern: &str) -> u16 {
+async fn glob_response(actor: Actor<'_>, path: &str, pattern: &str) -> reqwest::Response {
     let body = GlobRequest {
         path: p(path),
         pattern: pattern.into(),
         limit: None,
     };
-    let response = actor
+    actor
         .request(Method::POST, "/v1/glob")
         .json(&body)
         .send()
         .await
-        .unwrap();
-    response.status().as_u16()
+        .unwrap()
 }
 
 async fn glob(actor: Actor<'_>, path: &str, pattern: &str, limit: Option<usize>) -> GlobResponse {
@@ -123,10 +123,12 @@ async fn an_unreadable_link_is_not_searchable_even_when_its_target_is_readable()
     app.root().put_text("/private/own.md", "x").await;
     app.restrict("/private", "bob").await;
     app.link("/private/alias", "/shared", true).await;
-    assert_eq!(
-        glob_status(app.user("alice"), "/private/alias", "**/*.md").await,
-        404
-    );
+    common::assert_refused(
+        glob_response(app.user("alice"), "/private/alias", "**/*.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(
         strs(
             &glob(app.user("alice"), "/shared", "**/*.md", None)
@@ -164,9 +166,13 @@ async fn a_search_root_that_is_a_file_answers_by_visibility() {
     app.restrict("/private", "bob").await;
     app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
-    assert_eq!(glob_status(alice(), "/vault/secret.md", "*").await, 404);
-    assert_eq!(glob_status(alice(), "/kb/mine.md", "*").await, 409);
-    assert_eq!(glob_status(alice(), "/private/to-file", "*").await, 404);
+    for (path, status, code) in [
+        ("/vault/secret.md", 404, ErrorCode::NotFound),
+        ("/kb/mine.md", 409, ErrorCode::NotADirectory),
+        ("/private/to-file", 404, ErrorCode::NotFound),
+    ] {
+        common::assert_refused(glob_response(alice(), path, "*").await, status, code).await;
+    }
 }
 
 /// Hidden scopes are neither searched nor counted, so they can't push visible ones out or
@@ -350,11 +356,10 @@ async fn a_paths_token_sees_no_scope_outside_its_paths_nor_reached_through_one()
     let found: GlobResponse = response.json().await.unwrap();
     assert_eq!(strs(&found.paths), vec!["/me/f.md", "/me/z/h.md"]);
 
-    assert_eq!(glob_with_token(&app, &narrow, "/a").await.status(), 403);
-    assert_eq!(
-        glob_with_token(&app, &narrow, "/me/out").await.status(),
-        403
-    );
+    for outside in ["/a", "/me/out"] {
+        let response = glob_with_token(&app, &narrow, outside).await;
+        common::assert_refused(response, 403, ErrorCode::Forbidden).await;
+    }
 }
 
 fn grep_request(path: &str, pattern: &str) -> GrepRequest {
@@ -376,23 +381,17 @@ fn parse_ndjson(body: &str) -> Vec<GrepLine> {
         .collect()
 }
 
-async fn grep_status(actor: Actor<'_>, request: &GrepRequest) -> u16 {
-    let response = actor
+async fn grep_response(actor: Actor<'_>, request: &GrepRequest) -> reqwest::Response {
+    actor
         .request(Method::POST, "/v1/grep")
         .json(request)
         .send()
         .await
-        .unwrap();
-    response.status().as_u16()
+        .unwrap()
 }
 
 async fn grep(actor: Actor<'_>, request: &GrepRequest) -> Vec<GrepLine> {
-    let response = actor
-        .request(Method::POST, "/v1/grep")
-        .json(request)
-        .send()
-        .await
-        .unwrap();
+    let response = grep_response(actor, request).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
         response.headers()["content-type"],
@@ -560,10 +559,12 @@ async fn grep_truncates_at_the_limit_and_rejects_bad_regex() {
     exact.limit = Some(10);
     assert_eq!(summary(&grep(app.root(), &exact).await), (true, None, 0));
 
-    assert_eq!(
-        grep_status(app.root(), &grep_request("/kb", "(unclosed")).await,
-        400
-    );
+    common::assert_refused(
+        grep_response(app.root(), &grep_request("/kb", "(unclosed")).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -637,9 +638,13 @@ async fn a_grep_root_that_is_a_file_answers_by_visibility() {
     app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
     let at = |path: &str| grep_request(path, "x");
-    assert_eq!(grep_status(alice(), &at("/vault/secret.md")).await, 404);
-    assert_eq!(grep_status(alice(), &at("/kb/mine.md")).await, 409);
-    assert_eq!(grep_status(alice(), &at("/private/to-file")).await, 404);
+    for (path, status, code) in [
+        ("/vault/secret.md", 404, ErrorCode::NotFound),
+        ("/kb/mine.md", 409, ErrorCode::NotADirectory),
+        ("/private/to-file", 404, ErrorCode::NotFound),
+    ] {
+        common::assert_refused(grep_response(alice(), &at(path)).await, status, code).await;
+    }
 }
 
 #[tokio::test]
@@ -683,8 +688,10 @@ async fn a_paths_token_greps_nothing_outside_its_paths() {
     let found = parse_ndjson(&response.text().await.unwrap());
     assert_eq!(matched_paths(&found), vec!["/me/f.md", "/me/z/h.md"]);
 
-    assert_eq!(grep_with_token("/a").await.unwrap().status(), 403);
-    assert_eq!(grep_with_token("/me/out").await.unwrap().status(), 403);
+    for outside in ["/a", "/me/out"] {
+        let response = grep_with_token(outside).await.unwrap();
+        common::assert_refused(response, 403, ErrorCode::Forbidden).await;
+    }
 }
 
 #[tokio::test]
