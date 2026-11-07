@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use agent_fs_proto::types::etag;
 use agent_fs_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
-use common::{Actor, TestApp, routed_operations};
+use common::{Actor, READ_WRITE_SCOPES, TestApp, routed_operations};
 use reqwest::{Method, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -16,7 +16,6 @@ use uuid::Uuid;
 const SUBJECT: &str = "agent";
 const READ_ONLY: &str = "fs:read";
 const WRITE_ONLY: &str = "fs:write";
-const READ_WRITE: &str = "fs:read fs:write";
 const FILES_ROUTE: &str = "/v1/files/{*path}";
 const FILE_PATH: &str = "/a/f.md";
 /// `%2F` inside a segment is not a valid path.
@@ -136,17 +135,17 @@ fn read_cases() -> Vec<ScopeCase> {
 
 fn admin_cases() -> Vec<ScopeCase> {
     vec![
-        ScopeCase::new(Method::GET, "/v1/tenant/settings", READ_WRITE),
-        ScopeCase::new(Method::PUT, "/v1/tenant/settings", READ_WRITE).json(json!({})),
-        ScopeCase::new(Method::GET, "/v1/acl", READ_WRITE).query(PATH_QUERY),
-        ScopeCase::new(Method::PUT, "/v1/acl", READ_WRITE)
+        ScopeCase::new(Method::GET, "/v1/tenant/settings", READ_WRITE_SCOPES),
+        ScopeCase::new(Method::PUT, "/v1/tenant/settings", READ_WRITE_SCOPES).json(json!({})),
+        ScopeCase::new(Method::GET, "/v1/acl", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::PUT, "/v1/acl", READ_WRITE_SCOPES)
             .json(json!({"path": "/a", "entries": []})),
-        ScopeCase::new(Method::DELETE, "/v1/acl", READ_WRITE).query(PATH_QUERY),
-        ScopeCase::new(Method::PUT, "/v1/anchors", READ_WRITE).json(json!({"path": "/a"})),
-        ScopeCase::new(Method::DELETE, "/v1/anchors", READ_WRITE).query(PATH_QUERY),
-        ScopeCase::new(Method::POST, "/v1/links", READ_WRITE)
+        ScopeCase::new(Method::DELETE, "/v1/acl", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::PUT, "/v1/anchors", READ_WRITE_SCOPES).json(json!({"path": "/a"})),
+        ScopeCase::new(Method::DELETE, "/v1/anchors", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::POST, "/v1/links", READ_WRITE_SCOPES)
             .json(json!({"path": "/l", "target": "/a"})),
-        ScopeCase::new(Method::DELETE, "/v1/links", READ_WRITE).query(&[("path", "/l")]),
+        ScopeCase::new(Method::DELETE, "/v1/links", READ_WRITE_SCOPES).query(&[("path", "/l")]),
     ]
 }
 

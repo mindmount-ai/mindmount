@@ -3,10 +3,8 @@ use crate::common;
 use agent_fs_proto::api::{AclEntry, PrincipalType, PutAnchorRequest, SetAclRequest};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use common::{JwtIssuer, TestApp, assert_carrier_invariant, count};
+use common::{ADMIN_SCOPES, JwtIssuer, TestApp, assert_carrier_invariant, count};
 use reqwest::Method;
-
-const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
 
 fn anchor_body(path: &str, snapshots: Option<bool>) -> PutAnchorRequest {
     PutAnchorRequest {
@@ -230,11 +228,11 @@ async fn anchor_status_with_token(
 #[tokio::test]
 async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
+    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     app.db_insert_anchor("/secret").await;
     app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/secret'")
         .await;
-    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
+    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     let written = app
         .client
         .put(app.url("/v1/files/secret/f.md"))

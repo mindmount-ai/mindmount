@@ -4,10 +4,8 @@ use agent_fs_proto::api::{
     AclEntry, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, PutAnchorRequest,
     SetAclRequest,
 };
-use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count, p};
+use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, p};
 use reqwest::{Method, StatusCode};
-
-const WRITER_SCOPE: &str = "fs:read fs:write";
 
 async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
@@ -248,8 +246,8 @@ async fn hidden_targets_answer_not_found() {
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", WRITER_SCOPE, Some(&["/a"]));
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/in/f.md", "/b/g.md", "/outside/sub/t.md"] {
         let written = app
             .client

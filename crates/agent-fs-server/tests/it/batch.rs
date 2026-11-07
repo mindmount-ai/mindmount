@@ -7,10 +7,8 @@ use agent_fs_proto::api::{
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-use common::{Actor, JwtIssuer, TestApp, count};
+use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
 use reqwest::Method;
-
-const WRITER_SCOPE: &str = "fs:read fs:write";
 
 fn item(path: &str, content: &str) -> WriteBatchItem {
     WriteBatchItem {
@@ -435,8 +433,8 @@ async fn a_hidden_link_does_not_write_or_reveal_its_target() {
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_batches() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", WRITER_SCOPE, Some(&["/a"]));
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
         let written = app
             .client
@@ -874,7 +872,7 @@ async fn folders_with_only_unreadable_content_are_not_found() {
 #[tokio::test]
 async fn read_batch_keeps_the_tokens_paths_restriction() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", "fs:read", Some(&["/a", "/private"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md", "/private/own.md"] {
         let written = app
@@ -1023,7 +1021,7 @@ async fn lookup_hides_links_that_are_or_lead_somewhere_hidden() {
 #[tokio::test]
 async fn lookup_keeps_the_tokens_paths_restriction() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", "fs:read", Some(&["/a"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
         let written = app
@@ -1104,7 +1102,7 @@ async fn lookup_rejects_too_many_ids_and_keys() {
 #[tokio::test]
 async fn read_batch_checks_the_token_paths_on_folder_items() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
     for file in ["/a/d/f.md", "/b/f.md"] {
         let written = app
             .client

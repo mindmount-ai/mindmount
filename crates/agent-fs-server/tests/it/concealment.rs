@@ -12,10 +12,8 @@ use agent_fs_server::auth::{Authenticate, Caller};
 use agent_fs_server::config::AuthMode;
 use agent_fs_server::error::AppResult;
 use axum::http::HeaderMap;
-use common::{Actor, JwtIssuer, TestApp, TestServer};
+use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, TestServer};
 use reqwest::Method;
-
-const READ_WRITE: &str = "fs:read fs:write";
 
 #[derive(Debug, Clone, Copy)]
 enum Route {
@@ -93,7 +91,7 @@ async fn add_dir(app: &TestApp, path: &str) {
 #[tokio::test]
 async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let token = issuer.token(&app.tenant, "alice", READ_WRITE, Some(&["/a"]));
+    let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/a"]));
     add_file(&app, "/b").await;
 
     for route in ALL_ROUTES {
@@ -107,7 +105,7 @@ async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
 #[tokio::test]
 async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_nothing_there() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let token = issuer.token(&app.tenant, "alice", READ_WRITE, Some(&["/me"]));
+    let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/me"]));
     add_dir(&app, "/shared").await;
     add_file(&app, "/shared/f.md").await;
     app.db_insert_link("/me/l", "/shared", true).await;

@@ -4,10 +4,8 @@ use agent_fs_proto::api::{
     AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest,
 };
 use agent_fs_proto::path::FsPath;
-use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
+use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
 use reqwest::Method;
-
-const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
 
 fn user(id: &str, write: bool) -> AclEntry {
     AclEntry {
@@ -372,7 +370,7 @@ async fn hidden_links_do_not_change_the_answer() {
         "nothing changed"
     );
 
-    let admin = app.user("ops").scope(ADMIN_SCOPE);
+    let admin = app.user("ops").scope(ADMIN_SCOPES);
     assert_eq!(
         set_acl_as(&admin, "/hidden/l", vec![user("carol", true)])
             .await
@@ -421,8 +419,8 @@ async fn put_with_token(app: &TestApp, token: &str, path: &str) {
 #[tokio::test]
 async fn admin_tokens_keep_their_paths_restriction() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
+    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     put_with_token(&app, &unrestricted, "/a/in.md").await;
     put_with_token(&app, &unrestricted, "/secret/f.md").await;
     app.db_insert_anchor("/secret").await;
@@ -504,7 +502,7 @@ fn sorted(mut ids: Vec<uuid::Uuid>) -> Vec<uuid::Uuid> {
 #[tokio::test]
 async fn readable_ids_respect_the_token_paths() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
+    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     for (path, entries) in [
         ("/a", vec![user("reader", false)]),
         ("/a/sub", vec![user("reader", false)]),
@@ -526,7 +524,7 @@ async fn readable_ids_respect_the_token_paths() {
     }
     let in_scope = sorted(vec![ids["/"], ids["/a"], ids["/a/sub"]]);
 
-    let scoped_admin = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
+    let scoped_admin = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     let admin = readable_ids_with_token(&app, &scoped_admin).await;
     assert!(!admin.all);
     assert_eq!(sorted(admin.ids), in_scope);

@@ -1,10 +1,10 @@
 use crate::common;
 
 use agent_fs_proto::api::{MoveRequest, MoveResponse};
-use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count, etag_of, p};
+use common::{
+    Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p,
+};
 use reqwest::Method;
-
-const WRITER_SCOPE: &str = "fs:read fs:write";
 
 fn move_body(from: &str, to: &str, overwrite: bool) -> MoveRequest {
     MoveRequest {
@@ -415,8 +415,8 @@ async fn move_with_token(app: &TestApp, token: &str, from: &str, to: &str) -> re
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_moves() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", WRITER_SCOPE, Some(&["/a"]));
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/f.md", "/a/g.md", "/b.md", "/outside/t.md"] {
         let written = app
             .client

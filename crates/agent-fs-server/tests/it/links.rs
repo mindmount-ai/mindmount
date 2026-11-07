@@ -4,10 +4,8 @@ use agent_fs_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse};
 use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
-use common::{Actor, JwtIssuer, TestApp, count};
+use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count};
 use reqwest::Method;
-
-const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
 
 fn link_body(path: &str, target: &str, traverse: bool) -> CreateLinkRequest {
     CreateLinkRequest {
@@ -244,8 +242,8 @@ async fn status_with_token(
 #[tokio::test]
 async fn admin_tokens_keep_their_paths_restriction_on_links() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
+    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     for file in ["/secret/f.md", "/a/t.md", "/b"] {
         let written = app
             .client
@@ -363,7 +361,7 @@ async fn stat_on_a_link_follows_the_visibility_rules() {
 #[tokio::test]
 async fn stat_hides_links_whose_target_is_outside_the_token_paths() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
+    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     for file in ["/secret/f.md", "/a/t.md"] {
         app.client
             .put(app.url(&Actor::file_url(file)))
@@ -376,7 +374,7 @@ async fn stat_hides_links_whose_target_is_outside_the_token_paths() {
     app.db_insert_anchor("/secret").await;
     app.db_insert_link("/a/out", "/secret", true).await;
     app.db_insert_link("/a/in", "/a/t.md", false).await;
-    let scoped = issuer.token(&app.tenant, "alice", ADMIN_SCOPE, Some(&["/a"]));
+    let scoped = issuer.token(&app.tenant, "alice", ADMIN_SCOPES, Some(&["/a"]));
     let stat_status = |path: &'static str| {
         app.client
             .get(app.url("/v1/stat"))

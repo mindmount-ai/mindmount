@@ -3,10 +3,8 @@ use crate::common;
 use agent_fs_proto::api::{EditRequest, PutAnchorRequest, SetMetadataRequest, TenantSettings};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use common::{Actor, JwtIssuer, TestApp, count};
+use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
 use reqwest::Method;
-
-const WRITER_SCOPE: &str = "fs:read fs:write";
 
 fn edit(
     path: &str,
@@ -249,8 +247,8 @@ async fn a_hidden_link_neither_edits_nor_reveals_its_target() {
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_edits() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", WRITER_SCOPE, Some(&["/a"]));
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
         let written = app
             .client
@@ -416,8 +414,8 @@ async fn a_hidden_link_does_not_patch_or_reveal_its_target() {
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", WRITER_SCOPE, Some(&["/a"]));
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
         let written = app
             .client
