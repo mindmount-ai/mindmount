@@ -253,7 +253,7 @@ async fn edit(app: &TestApp, old: &str, new: &str, if_version: Option<i64>) -> u
 #[tokio::test]
 async fn concurrent_edits_with_a_version_have_exactly_one_winner() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/e.md", "draft").await;
+    app.root().seed_text("/e.md", "draft").await;
     let edits = (0..WRITERS).map(|i| {
         let new = format!("final-{i}");
         let app = &app;
@@ -276,7 +276,7 @@ async fn concurrent_edits_with_a_version_have_exactly_one_winner() {
 async fn concurrent_edits_lose_no_update() {
     let app = TestApp::spawn().await;
     let original: Vec<String> = (0..WRITERS).map(|i| format!("line-{i}")).collect();
-    app.root().put_text("/e.md", &original.join("\n")).await;
+    app.root().seed_text("/e.md", &original.join("\n")).await;
     let edits = original.iter().map(|line| {
         let app = &app;
         async move { edit(app, line, &format!("{line}-edited"), None).await }
@@ -297,7 +297,7 @@ async fn concurrent_edits_lose_no_update() {
 async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
-        app.root().put_text("/src/seed.md", "x").await;
+        app.root().seed_text("/src/seed.md", "x").await;
         let mv = move_as_root(&app, "/src", "/dst");
         let writes = put_all(&app, numbered("/src/w"));
         let (moved, written) = if writes_first {
@@ -340,7 +340,7 @@ async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
 async fn writes_through_a_link_follow_its_target_when_it_moves() {
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
-        app.root().put_text("/projects/p-1/seed.md", "x").await;
+        app.root().seed_text("/projects/p-1/seed.md", "x").await;
         app.link("/me/p-1", "/projects/p-1", true).await;
         let mv = move_as_root(&app, "/projects/p-1", "/archive/p-1");
         let writes = put_all(&app, numbered("/me/p-1/x"));
@@ -386,7 +386,7 @@ async fn writes_through_a_link_follow_its_target_when_it_moves() {
 async fn acl_changes_during_writes_keep_invariant_six() {
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
-        app.root().put_text("/team/seed.md", "x").await;
+        app.root().seed_text("/team/seed.md", "x").await;
         let body = SetAclRequest {
             path: p("/team"),
             entries: vec![AclEntry {
@@ -634,7 +634,7 @@ async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
 async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
-    app.root().put_text("/kept/other.md", "another file").await;
+    app.root().seed_text("/kept/other.md", "another file").await;
 
     let mut held = hold_path_lock(&app, "/kept/r.bin").await;
     let swap_while_parked = async {
@@ -762,7 +762,7 @@ async fn write_if_match(app: &TestApp, etag: String) -> u16 {
 async fn a_conditional_replace_and_a_write_to_its_target_have_one_winner_in_either_order() {
     for move_first in [false, true] {
         let app = TestApp::spawn().await;
-        app.root().put_text("/tmp.md", "moved").await;
+        app.root().seed_text("/tmp.md", "moved").await;
         let etag = etag_of(&app.root().put_text("/t.md", "v0").await);
         let (moved, written) = if move_first {
             queued_in_order(

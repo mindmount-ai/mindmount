@@ -20,7 +20,7 @@ async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
 async fn deletes_everything_under_the_folder() {
     let app = TestApp::spawn().await;
     for f in ["/d/a.md", "/d/b/c.md", "/keep.md"] {
-        app.root().put_text(f, "x").await;
+        app.root().seed_text(f, "x").await;
     }
     let response = delete_folder(app.user("alice"), "/d").await;
     assert_eq!(response.status(), 200);
@@ -59,8 +59,8 @@ async fn deletes_everything_under_the_folder() {
 #[tokio::test]
 async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/d/a.md", "x").await;
-    app.root().put_text("/real/r.md", "x").await;
+    app.root().seed_text("/d/a.md", "x").await;
+    app.root().seed_text("/real/r.md", "x").await;
     app.anchor("/d/kept", Some(true)).await;
     app.link("/d/ref", "/real", false).await;
 
@@ -95,8 +95,8 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
         1
     );
 
-    app.root().put_text("/e/a.md", "x").await;
-    app.root().put_text("/e/ro/b.md", "x").await;
+    app.root().seed_text("/e/a.md", "x").await;
+    app.root().seed_text("/e/ro/b.md", "x").await;
     let acl = SetAclRequest {
         path: p("/e/ro"),
         entries: vec![AclEntry {
@@ -130,7 +130,7 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
 #[tokio::test]
 async fn outside_links_into_the_folder_are_unlinked() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/t.md", "x").await;
+    app.root().seed_text("/projects/p-1/t.md", "x").await;
     app.link("/team-root/p-1", "/projects/p-1", true).await;
     app.link("/team-root/t.md", "/projects/p-1/t.md", false)
         .await;
@@ -158,8 +158,8 @@ async fn outside_links_into_the_folder_are_unlinked() {
 #[tokio::test]
 async fn invalid_targets() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f.md", "x").await;
-    app.root().put_text("/real/r.md", "x").await;
+    app.root().seed_text("/f.md", "x").await;
+    app.root().seed_text("/real/r.md", "x").await;
     app.link("/ref", "/real", false).await;
     common::assert_refused(
         delete_folder(app.root(), "/").await,
@@ -195,13 +195,13 @@ async fn invalid_targets() {
 async fn hidden_targets_answer_not_found() {
     let app = TestApp::spawn().await;
     let bob_only = [("user", "bob", true, true)];
-    app.root().put_text("/secret.md", "x").await;
+    app.root().seed_text("/secret.md", "x").await;
     app.db_make_carrier("/secret.md", &bob_only).await;
-    app.root().put_text("/implicit/inner/f.md", "x").await;
+    app.root().seed_text("/implicit/inner/f.md", "x").await;
     app.db_make_carrier("/implicit/inner", &bob_only).await;
-    app.root().put_text("/anchored/f.md", "x").await;
+    app.root().seed_text("/anchored/f.md", "x").await;
     app.db_make_carrier("/anchored", &bob_only).await;
-    app.root().put_text("/target/sub/t.md", "x").await;
+    app.root().seed_text("/target/sub/t.md", "x").await;
     app.db_insert_anchor("/target").await;
     app.db_insert_link("/hidden-dir/ref", "/target", true).await;
     app.db_make_carrier("/hidden-dir", &bob_only).await;

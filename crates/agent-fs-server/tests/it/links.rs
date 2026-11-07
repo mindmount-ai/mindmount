@@ -48,7 +48,7 @@ async fn target_path_of(app: &TestApp, path: &str) -> String {
 #[tokio::test]
 async fn folder_link_creates_an_anchor_and_reads_through() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/t.md", "hello").await;
+    app.root().seed_text("/projects/p-1/t.md", "hello").await;
     let created = link(&app, "/team-root/p-1", "/projects/p-1", true).await;
     assert_eq!(created.status(), 201);
     let entry: EntryMeta = created.json().await.unwrap();
@@ -96,7 +96,7 @@ async fn folder_link_creates_an_anchor_and_reads_through() {
 #[tokio::test]
 async fn link_to_a_link_is_flattened() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/real/f.md", "x").await;
+    app.root().seed_text("/real/f.md", "x").await;
     link(&app, "/a", "/real", false).await;
     assert_eq!(link(&app, "/b", "/a", false).await.status(), 201);
     assert_eq!(target_path_of(&app, "/b").await, "/real");
@@ -105,7 +105,7 @@ async fn link_to_a_link_is_flattened() {
 #[tokio::test]
 async fn invalid_links_are_rejected() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a/f.md", "x").await;
+    app.root().seed_text("/a/f.md", "x").await;
     // target is an ancestor
     common::assert_refused(
         link(&app, "/a/sub/l", "/a", false).await,
@@ -119,7 +119,7 @@ async fn invalid_links_are_rejected() {
         ErrorCode::NotFound,
     )
     .await;
-    app.root().put_text("/taken.md", "x").await;
+    app.root().seed_text("/taken.md", "x").await;
     common::assert_refused(
         link(&app, "/taken.md", "/a", false).await,
         409,
@@ -138,7 +138,7 @@ async fn invalid_links_are_rejected() {
 #[tokio::test]
 async fn concurrent_links_to_one_implicit_folder_share_one_anchor() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
     let (first, second) = tokio::join!(
         link(&app, "/l1", "/shared", false),
         link(&app, "/l2", "/shared", false)
@@ -161,7 +161,7 @@ async fn concurrent_links_to_one_implicit_folder_share_one_anchor() {
 #[tokio::test]
 async fn deleting_a_link_keeps_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/real.md", "x").await;
+    app.root().seed_text("/real.md", "x").await;
     link(&app, "/alias.md", "/real.md", false).await;
     assert_eq!(unlink(&app.root(), "/alias.md").await.status(), 204);
     common::assert_refused(
@@ -196,7 +196,7 @@ async fn deleting_a_link_keeps_the_target() {
 #[tokio::test]
 async fn links_through_a_hidden_link_need_admin_and_land_on_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.db_insert_anchor("/team").await;
     app.db_make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
@@ -317,7 +317,7 @@ async fn admin_tokens_keep_their_paths_restriction_on_links() {
 #[tokio::test]
 async fn stat_reports_the_link_itself_and_follows_links_below_it() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/t.md", "abc").await;
+    app.root().seed_text("/projects/p-1/t.md", "abc").await;
     link(&app, "/team-root/p-1", "/projects/p-1", true).await;
     link(&app, "/alias.md", "/projects/p-1/t.md", false).await;
     let root = app.root();
@@ -341,8 +341,8 @@ async fn stat_reports_the_link_itself_and_follows_links_below_it() {
 #[tokio::test]
 async fn stat_on_a_link_follows_the_visibility_rules() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/open/f.md", "x").await;
-    app.root().put_text("/vault/s.md", "x").await;
+    app.root().seed_text("/open/f.md", "x").await;
+    app.root().seed_text("/vault/s.md", "x").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
     app.db_make_carrier("/hidden", &[("user", "bob", true, true)])
@@ -426,8 +426,8 @@ async fn lookup_paths(actor: &Actor<'_>, ids: Vec<uuid::Uuid>) -> Vec<String> {
 /// `/team` is an anchor alice cannot read, with readable content below it; `/vault` is an
 /// anchor she cannot read with nothing readable below it. Both are linked from `/pub`.
 async fn links_to_unreadable_anchors(app: &TestApp) -> Vec<uuid::Uuid> {
-    app.root().put_text("/team/shared/f.md", "x").await;
-    app.root().put_text("/vault/v.md", "x").await;
+    app.root().seed_text("/team/shared/f.md", "x").await;
+    app.root().seed_text("/vault/v.md", "x").await;
     app.db_make_carrier("/team", &[("user", "bob", true, true)])
         .await;
     app.db_make_carrier("/team/shared", &[("user", "alice", true, false)])

@@ -49,7 +49,7 @@ fn paths(tree: &TreeResponse) -> Vec<&str> {
 async fn walks_breadth_first_with_depth_and_caps() {
     let app = TestApp::spawn().await;
     for f in ["/t/a.md", "/t/d/b.md", "/t/d/e/c.md", "/t/z.md"] {
-        app.root().put_text(f, "x").await;
+        app.root().seed_text(f, "x").await;
     }
     let shallow = tree(app.root(), "/t", 1, 20, 500).await;
     assert_eq!(paths(&shallow), vec!["/t/a.md", "/t/d", "/t/z.md"]);
@@ -74,9 +74,9 @@ async fn walks_breadth_first_with_depth_and_caps() {
 #[tokio::test]
 async fn descends_only_into_traversable_readable_links() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/t.md", "x").await;
-    app.root().put_text("/accounts/acme/info.md", "x").await;
-    app.root().put_text("/projects/p-2/t.md", "x").await;
+    app.root().seed_text("/projects/p-1/t.md", "x").await;
+    app.root().seed_text("/accounts/acme/info.md", "x").await;
+    app.root().seed_text("/projects/p-2/t.md", "x").await;
     app.restrict("/projects/p-2", "bob").await;
     app.link("/me/p-1", "/projects/p-1", true).await;
     app.link("/me/acme", "/accounts/acme", false).await;
@@ -93,8 +93,8 @@ async fn descends_only_into_traversable_readable_links() {
 #[tokio::test]
 async fn link_cycles_are_walked_once() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a/f.md", "x").await;
-    app.root().put_text("/b/g.md", "x").await;
+    app.root().seed_text("/a/f.md", "x").await;
+    app.root().seed_text("/b/g.md", "x").await;
     app.link("/a/to-b", "/b", true).await;
     app.link("/b/to-a", "/a", true).await;
     assert_eq!(
@@ -107,7 +107,7 @@ async fn link_cycles_are_walked_once() {
 async fn a_folder_sorts_before_siblings_whose_names_extend_it() {
     let app = TestApp::spawn().await;
     for f in ["/n/notes/a.md", "/n/notes-old.md", "/n/notes.md"] {
-        app.root().put_text(f, "x").await;
+        app.root().seed_text(f, "x").await;
     }
     assert_eq!(
         paths(&tree(app.root(), "/n", 1, 1, 500).await),
@@ -122,9 +122,9 @@ async fn a_folder_sorts_before_siblings_whose_names_extend_it() {
 #[tokio::test]
 async fn a_hidden_link_inside_the_walked_folder_is_neither_shown_nor_followed() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
-    app.root().put_text("/kb/sec/own.md", "x").await;
-    app.root().put_text("/kb/open.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/kb/sec/own.md", "x").await;
+    app.root().seed_text("/kb/open.md", "x").await;
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/shared", true).await;
     assert_eq!(
@@ -146,9 +146,9 @@ async fn a_hidden_link_inside_the_walked_folder_is_neither_shown_nor_followed() 
 #[tokio::test]
 async fn a_tree_root_answers_in_the_concealment_order() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/mine.md", "x").await;
-    app.root().put_text("/vault/secret.md", "x").await;
-    app.root().put_text("/private/own.md", "x").await;
+    app.root().seed_text("/kb/mine.md", "x").await;
+    app.root().seed_text("/vault/secret.md", "x").await;
+    app.root().seed_text("/private/own.md", "x").await;
     app.restrict("/vault", "bob").await;
     app.restrict("/private", "bob").await;
     app.link("/private/to-file", "/kb/mine.md", true).await;
@@ -167,8 +167,8 @@ async fn a_tree_root_answers_in_the_concealment_order() {
 #[tokio::test]
 async fn stat_list_and_tree_agree_on_a_link_to_an_unreadable_anchor() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/shared/f.md", "x").await;
-    app.root().put_text("/vault/v.md", "x").await;
+    app.root().seed_text("/team/shared/f.md", "x").await;
+    app.root().seed_text("/vault/v.md", "x").await;
     app.db_make_carrier("/team", &[("user", "bob", true, true)])
         .await;
     app.db_make_carrier("/team/shared", &[("user", "alice", true, false)])
@@ -216,7 +216,7 @@ async fn a_spent_time_budget_returns_a_partial_tree() {
         config.limits.search.search_time_budget = std::time::Duration::ZERO
     })
     .await;
-    app.root().put_text("/kb/a.md", "x").await;
+    app.root().seed_text("/kb/a.md", "x").await;
     let walked = tree(app.root(), "/kb", 3, 20, 500).await;
     assert!(walked.entries.is_empty());
     assert!(!walked.is_complete());

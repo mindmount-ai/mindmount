@@ -148,7 +148,7 @@ async fn append_needs_a_current_if_match() {
         .await
         .unwrap();
     common::assert_refused(create_only, 400, ErrorCode::InvalidRequest).await;
-    app.root().put_text("/f.md", "changed").await;
+    app.root().seed_text("/f.md", "changed").await;
     common::assert_refused(
         append(&app.root(), "/f.md", Some(&etag), "b").await,
         412,
@@ -167,7 +167,7 @@ async fn append_answers_like_a_read_for_what_is_not_a_writable_file() {
         ErrorCode::NotFound,
     )
     .await;
-    app.root().put_text("/dir/f.md", "a").await;
+    app.root().seed_text("/dir/f.md", "a").await;
     common::assert_refused(
         append(&app.root(), "/dir", Some(tag), "b").await,
         409,

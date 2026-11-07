@@ -45,8 +45,8 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) {
 #[tokio::test]
 async fn file_and_folder_logs_newest_first_including_moves() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f/a.md", "one").await;
-    app.root().put_text("/f/a.md", "two").await;
+    app.root().seed_text("/f/a.md", "one").await;
+    app.root().seed_text("/f/a.md", "two").await;
     let edit = EditRequest {
         path: p("/f/a.md"),
         old: "two".into(),
@@ -90,8 +90,8 @@ async fn changes_with_op_filter(app: &TestApp, op: &str) -> reqwest::Response {
 #[tokio::test]
 async fn the_op_filter_returns_only_that_operation() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f/a.md", "one").await;
-    app.root().put_text("/f/a.md", "two").await;
+    app.root().seed_text("/f/a.md", "one").await;
+    app.root().seed_text("/f/a.md", "two").await;
     move_as_root(&app, "/f/a.md", "/f/b.md").await;
 
     let response = changes_with_op_filter(&app, "move").await;
@@ -110,7 +110,7 @@ async fn an_unknown_op_filter_is_rejected_as_a_bad_request() {
 #[tokio::test]
 async fn revoking_access_hides_history_even_through_a_new_carrier() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     assert_eq!(
         changes(app.user("alice"), "/team", true)
             .await
@@ -136,7 +136,7 @@ async fn revoking_access_hides_history_even_through_a_new_carrier() {
 async fn rows_whose_recorded_carrier_is_gone_are_admin_only() {
     let app = TestApp::spawn().await;
     app.restrict("/team", "alice").await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     assert_eq!(
         ops(&changes(app.user("alice"), "/team", true).await),
         vec!["create"]
@@ -162,7 +162,7 @@ async fn rows_whose_recorded_carrier_is_gone_are_admin_only() {
 #[tokio::test]
 async fn moves_out_of_a_restricted_folder_are_redacted() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
     let log = changes(app.user("alice"), "/pub", true).await;
@@ -175,7 +175,7 @@ async fn moves_out_of_a_restricted_folder_are_redacted() {
 #[tokio::test]
 async fn moves_into_a_restricted_folder_show_the_departure_only() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/pub/y.md", "y").await;
+    app.root().seed_text("/pub/y.md", "y").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/pub/y.md", "/team/y.md").await;
     let log = changes(app.user("alice"), "/pub", true).await;
@@ -203,7 +203,7 @@ fn moves(log: &ChangesResponse) -> usize {
 #[tokio::test]
 async fn a_hidden_destination_does_not_select_the_move() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/pub/y.md", "y").await;
+    app.root().seed_text("/pub/y.md", "y").await;
     app.restrict("/team", "bob").await;
     let body = MoveRequest {
         from: p("/pub/y.md"),
@@ -249,7 +249,7 @@ async fn a_hidden_destination_does_not_select_the_move() {
 #[tokio::test]
 async fn a_hidden_origin_does_not_select_the_move() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
     assert_eq!(moves(&changes(app.user("alice"), "/team", true).await), 0);
@@ -264,7 +264,7 @@ async fn a_hidden_origin_does_not_select_the_move() {
 async fn acl_rows_are_admin_only_and_pages_chain() {
     let app = TestApp::spawn().await;
     for i in 0..5 {
-        app.root().put_text(&format!("/d/f{i}.md"), "x").await;
+        app.root().seed_text(&format!("/d/f{i}.md"), "x").await;
     }
     app.restrict("/d", "alice").await;
     assert!(!ops(&changes(app.user("alice"), "/d", true).await).contains(&"acl"));
@@ -304,7 +304,7 @@ async fn acl_rows_are_admin_only_and_pages_chain() {
 #[tokio::test]
 async fn a_hidden_link_does_not_reveal_its_targets_history() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/shared", true).await;
 
@@ -327,7 +327,7 @@ async fn a_hidden_link_does_not_reveal_its_targets_history() {
 #[tokio::test]
 async fn link_rows_hide_targets_the_caller_cannot_read() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/secret/plan.md", "x").await;
+    app.root().seed_text("/secret/plan.md", "x").await;
     app.restrict("/secret", "bob").await;
     app.link("/me/s", "/secret", false).await;
 
@@ -503,7 +503,7 @@ async fn the_change_log_query_is_bounded_by_the_time_budget() {
         config.limits.search.search_time_budget = std::time::Duration::from_millis(1)
     })
     .await;
-    app.root().put_text("/big/seed.md", "x").await;
+    app.root().seed_text("/big/seed.md", "x").await;
     app.owner_sql(&format!(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
          SELECT $1, gen_random_uuid(), gen_random_uuid(), 'write', '/big/f' || i,
@@ -559,8 +559,8 @@ fn snapshot_url(path: &str, change_id: i64) -> String {
 async fn lists_versions_and_reads_a_snapshot() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
-    app.root().put_text("/kept/a.md", "v1").await;
-    app.root().put_text("/kept/a.md", "v2").await;
+    app.root().seed_text("/kept/a.md", "v1").await;
+    app.root().seed_text("/kept/a.md", "v2").await;
     let listed = versions_at(app.root(), "/kept/a.md").await;
     assert_eq!(listed.versions.len(), 2);
     let first = listed.versions.last().unwrap().change_id;
@@ -591,10 +591,10 @@ async fn lists_versions_and_reads_a_snapshot() {
 async fn snapshots_of_a_previous_file_at_the_same_path_are_not_served() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
-    app.root().put_text("/kept/a.md", "old file").await;
+    app.root().seed_text("/kept/a.md", "old file").await;
     let old_change = versions_at(app.root(), "/kept/a.md").await.versions[0].change_id;
     app.root().delete_file("/kept/a.md").await;
-    app.root().put_text("/kept/a.md", "new file").await;
+    app.root().seed_text("/kept/a.md", "new file").await;
     let response = app
         .root()
         .request(Method::GET, &snapshot_url("/kept/a.md", old_change))
@@ -659,8 +659,8 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
 async fn restore_checks_versions_and_snapshot_visibility() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
-    app.root().put_text("/kept/a.md", "v1").await;
-    app.root().put_text("/kept/a.md", "v2").await;
+    app.root().seed_text("/kept/a.md", "v1").await;
+    app.root().seed_text("/kept/a.md", "v2").await;
     let first = versions_at(app.root(), "/kept/a.md")
         .await
         .versions
@@ -696,8 +696,8 @@ async fn restore_checks_versions_and_snapshot_visibility() {
 async fn snapshot_reads_honour_if_none_match_and_ranges() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
-    app.root().put_text("/kept/a.md", "v1").await;
-    app.root().put_text("/kept/a.md", "v2").await;
+    app.root().seed_text("/kept/a.md", "v1").await;
+    app.root().seed_text("/kept/a.md", "v2").await;
     let first = versions_at(app.root(), "/kept/a.md")
         .await
         .versions
@@ -730,7 +730,7 @@ async fn snapshot_reads_honour_if_none_match_and_ranges() {
 async fn versions_of_a_folder_answer_is_a_directory() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
-    app.root().put_text("/kept/a.md", "v1").await;
+    app.root().seed_text("/kept/a.md", "v1").await;
     let folder = versions(app.root(), &[("path", "/kept".to_owned())]).await;
     common::assert_refused(folder, 409, ErrorCode::IsADirectory).await;
 }
@@ -739,7 +739,7 @@ async fn versions_of_a_folder_answer_is_a_directory() {
 async fn a_hidden_link_does_not_reach_versions_snapshots_or_restore() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
-    app.root().put_text("/kept/a.md", "v1").await;
+    app.root().seed_text("/kept/a.md", "v1").await;
     let change_id = versions_at(app.root(), "/kept/a.md").await.versions[0].change_id;
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/kept", true).await;
@@ -1062,10 +1062,10 @@ async fn blob_snapshots_are_served_and_restored_from_their_blob() {
     assert!(saved.status().is_success());
     app.anchor("/kept", Some(true)).await;
     app.root()
-        .put_text("/kept/long.md", "the first long version")
+        .seed_text("/kept/long.md", "the first long version")
         .await;
     app.root()
-        .put_text("/kept/long.md", "the second long version")
+        .seed_text("/kept/long.md", "the second long version")
         .await;
     let first = versions_at(app.root(), "/kept/long.md")
         .await

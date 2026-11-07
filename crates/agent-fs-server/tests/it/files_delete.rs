@@ -8,7 +8,7 @@ use reqwest::Method;
 #[tokio::test]
 async fn deletes_a_file_and_audits_it() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "x").await;
+    app.root().seed_text("/a.md", "x").await;
     assert_eq!(app.root().delete_file("/a.md").await.status(), 204);
     common::assert_refused(app.root().get_file("/a.md").await, 404, ErrorCode::NotFound).await;
     assert_eq!(
@@ -24,7 +24,7 @@ async fn deletes_a_file_and_audits_it() {
 #[tokio::test]
 async fn stale_if_match_is_rejected() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "x").await;
+    app.root().seed_text("/a.md", "x").await;
     let response = app
         .root()
         .request(Method::DELETE, &Actor::file_url("/a.md"))
@@ -47,7 +47,7 @@ async fn deleting_folders_links_and_link_targets() {
     )
     .await;
 
-    app.root().put_text("/real.md", "x").await;
+    app.root().seed_text("/real.md", "x").await;
     app.db_insert_link("/alias.md", "/real.md", false).await;
     common::assert_refused(
         app.root().delete_file("/alias.md").await,
@@ -74,7 +74,7 @@ async fn deleting_folders_links_and_link_targets() {
 #[tokio::test]
 async fn deleting_through_a_folder_link_removes_the_target_file() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/conv/c1/t.md", "x").await;
+    app.root().seed_text("/conv/c1/t.md", "x").await;
     app.db_make_carrier("/conv/c1", &[("tenant", "*", true, true)])
         .await;
     app.db_insert_link("/me/c1", "/conv/c1", true).await;
@@ -99,7 +99,7 @@ async fn missing_and_hidden_paths_answer_not_found() {
     )
     .await;
 
-    app.root().put_text("/secret/x.md", "x").await;
+    app.root().seed_text("/secret/x.md", "x").await;
     app.db_make_carrier("/secret", &[("user", "bob", true, true)])
         .await;
     common::assert_refused(
@@ -116,7 +116,7 @@ async fn missing_and_hidden_paths_answer_not_found() {
     .await;
     assert_eq!(app.root().get_file("/secret/x.md").await.status(), 200);
 
-    app.root().put_text("/folder/y.md", "y").await;
+    app.root().seed_text("/folder/y.md", "y").await;
     common::assert_refused(
         app.root().delete_file("/folder").await,
         409,

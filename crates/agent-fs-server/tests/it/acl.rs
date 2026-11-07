@@ -55,7 +55,7 @@ async fn get_acl(app: &TestApp, path: &str) -> AclResponse {
 #[tokio::test]
 async fn restricting_a_folder_hides_existing_files_immediately() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 200);
 
     assert_eq!(
@@ -78,8 +78,8 @@ async fn restricting_a_folder_hides_existing_files_immediately() {
 #[tokio::test]
 async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritance() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
-    app.root().put_text("/team/sub/y.md", "y").await;
+    app.root().seed_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/sub/y.md", "y").await;
     set_acl(&app, "/team", vec![user("bob", true)]).await;
     set_acl(&app, "/team/sub", vec![user("alice", true)]).await;
     set_acl(&app, "/team", vec![user("carol", true)]).await;
@@ -155,7 +155,7 @@ async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritanc
 #[tokio::test]
 async fn file_level_acl_survives_overwrites_and_root_cannot_be_removed() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/secret.md", "x").await;
+    app.root().seed_text("/secret.md", "x").await;
     set_acl(&app, "/secret.md", vec![user("bob", false)]).await;
     common::assert_refused(
         app.user("alice").get_file("/secret.md").await,
@@ -170,7 +170,7 @@ async fn file_level_acl_survives_overwrites_and_root_cannot_be_removed() {
     )
     .await;
 
-    app.root().put_text("/secret.md", "z").await;
+    app.root().seed_text("/secret.md", "z").await;
     // overwriting a file that is its own carrier keeps its ACL
     common::assert_refused(
         app.user("alice").get_file("/secret.md").await,
@@ -323,7 +323,7 @@ async fn readable_ids_endpoint() {
 #[tokio::test]
 async fn acl_through_a_link_applies_to_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.db_insert_anchor("/team").await;
     app.db_insert_link("/shortcut", "/team", true).await;
 
@@ -349,7 +349,7 @@ async fn acl_through_a_link_applies_to_the_target() {
 #[tokio::test]
 async fn hidden_links_do_not_change_the_answer() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.db_make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
     app.db_insert_anchor("/team").await;

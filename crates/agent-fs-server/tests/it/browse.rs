@@ -49,7 +49,7 @@ fn names(listing: &ListResponse) -> Vec<String> {
 async fn lists_files_and_implicit_folders_in_byte_order() {
     let app = TestApp::spawn().await;
     for path in ["/b.md", "/a/x.md", "/a/y/z.md", "/a.txt", "/C.md"] {
-        app.root().put_text(path, "x").await;
+        app.root().seed_text(path, "x").await;
     }
     let root = list(&app.root(), "/", None, 100).await;
     assert_eq!(names(&root), vec!["C.md", "a", "a.txt", "b.md"]);
@@ -65,8 +65,8 @@ async fn lists_files_and_implicit_folders_in_byte_order() {
 #[tokio::test]
 async fn anchor_with_children_is_listed_once() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/p/a/inner.md", "x").await;
-    app.root().put_text("/p/a.txt", "x").await;
+    app.root().seed_text("/p/a/inner.md", "x").await;
+    app.root().seed_text("/p/a.txt", "x").await;
     app.db_make_carrier("/p/a", &[("tenant", "*", true, true)])
         .await;
     let listing = list(&app.root(), "/p", None, 100).await;
@@ -78,9 +78,9 @@ async fn anchor_with_children_is_listed_once() {
 async fn paginates_without_duplicates() {
     let app = TestApp::spawn().await;
     for i in 0..5 {
-        app.root().put_text(&format!("/d/f{i}.md"), "x").await;
+        app.root().seed_text(&format!("/d/f{i}.md"), "x").await;
     }
-    app.root().put_text("/d/f2/deeper.md", "x").await;
+    app.root().seed_text("/d/f2/deeper.md", "x").await;
     let mut seen = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -100,8 +100,8 @@ async fn paginates_without_duplicates() {
 #[tokio::test]
 async fn hides_unreadable_content_and_shows_folders_on_the_way_to_readable_content() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/private/s.md", "x").await;
-    app.root().put_text("/team/projects/p1/t.md", "x").await;
+    app.root().seed_text("/private/s.md", "x").await;
+    app.root().seed_text("/team/projects/p1/t.md", "x").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_make_carrier("/team", &[]).await;
@@ -158,8 +158,8 @@ async fn hides_unreadable_content_and_shows_folders_on_the_way_to_readable_conte
 #[tokio::test]
 async fn links_are_listed_only_when_the_target_is_readable() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p1/t.md", "x").await;
-    app.root().put_text("/projects/p2/t.md", "x").await;
+    app.root().seed_text("/projects/p1/t.md", "x").await;
+    app.root().seed_text("/projects/p2/t.md", "x").await;
     app.db_make_carrier("/projects/p1", &[("user", "alice", true, true)])
         .await;
     app.db_make_carrier("/projects/p2", &[("user", "bob", true, true)])
@@ -210,7 +210,7 @@ async fn folders_that_prefix_a_sibling_name_are_never_skipped() {
         "/n/notes-4.md",
         "/n/notes.md",
     ] {
-        app.root().put_text(path, "x").await;
+        app.root().seed_text(path, "x").await;
     }
     let expected = vec![
         "notes",
@@ -229,7 +229,7 @@ async fn folders_that_prefix_a_sibling_name_are_never_skipped() {
     }
 
     for path in ["/s/a!", "/s/a#", "/s/a$", "/s/a%", "/s/a/x"] {
-        app.root().put_text(path, "x").await;
+        app.root().seed_text(path, "x").await;
     }
     assert_eq!(
         all_pages(&app.root(), "/s", 1).await,
@@ -244,7 +244,7 @@ async fn folders_that_prefix_a_sibling_name_are_never_skipped() {
         "/q/z1",
         "/q/z2",
     ] {
-        app.root().put_text(path, "x").await;
+        app.root().seed_text(path, "x").await;
     }
     assert_eq!(
         all_pages(&app.root(), "/q", 1).await,
@@ -257,7 +257,7 @@ async fn folders_that_prefix_a_sibling_name_are_never_skipped() {
         "/h/notes-2.md",
         "/h/notes.md",
     ] {
-        app.root().put_text(path, "x").await;
+        app.root().seed_text(path, "x").await;
     }
     app.db_make_carrier("/h/notes", &[("user", "bob", true, true)])
         .await;
@@ -278,7 +278,7 @@ async fn link_folder(app: &TestApp, link: &str, target: &str) {
 #[tokio::test]
 async fn listing_through_an_unreadable_link_is_not_found() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     link_folder(&app, "/private/alias", "/shared").await;
@@ -296,8 +296,8 @@ async fn listing_through_an_unreadable_link_is_not_found() {
 #[tokio::test]
 async fn links_to_targets_outside_the_token_paths_are_not_listed() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/me/target/a.md", "x").await;
-    app.root().put_text("/projects/p1/t.md", "x").await;
+    app.root().seed_text("/me/target/a.md", "x").await;
+    app.root().seed_text("/projects/p1/t.md", "x").await;
     link_folder(&app, "/me/in", "/me/target").await;
     link_folder(&app, "/me/out", "/projects/p1").await;
 
@@ -327,7 +327,7 @@ async fn links_to_targets_outside_the_token_paths_are_not_listed() {
 #[tokio::test]
 async fn stat_reports_files_implicit_folders_and_missing_paths() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/s/f.md", "abc").await;
+    app.root().seed_text("/s/f.md", "abc").await;
     let root = app.root();
     let file: EntryMeta = browse(&root, "/v1/stat", "/s/f.md")
         .await

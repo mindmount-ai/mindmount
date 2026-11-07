@@ -181,8 +181,8 @@ async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_noth
 /// nearest carrier is `/team`, and `/team/projects/p1` is readable to her. `/vault` is an
 /// anchor alice cannot read with nothing readable below it.
 async fn unreadable_anchors(app: &TestApp) {
-    app.root().put_text("/team/projects/p1/t.md", "x").await;
-    app.root().put_text("/vault/s.md", "x").await;
+    app.root().seed_text("/team/projects/p1/t.md", "x").await;
+    app.root().seed_text("/vault/s.md", "x").await;
     app.db_make_carrier("/team", &[]).await;
     app.db_make_carrier("/team/projects/p1", &[("user", "alice", true, true)])
         .await;
@@ -220,7 +220,7 @@ async fn an_unreadable_anchor_answers_exactly_like_an_implicit_folder() {
 async fn a_listed_unreadable_anchor_is_not_writable() {
     let app = TestApp::spawn().await;
     unreadable_anchors(&app).await;
-    app.root().put_text("/plain/p1/t.md", "x").await;
+    app.root().seed_text("/plain/p1/t.md", "x").await;
     app.db_make_carrier("/plain/p1", &[("user", "alice", true, true)])
         .await;
     let alice = app.user("alice");
@@ -294,7 +294,7 @@ async fn a_hidden_link_to_a_readable_file_neither_reads_nor_deletes_it() {
 #[tokio::test]
 async fn a_hidden_file_in_the_way_answers_not_found() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/vault/s.md", "x").await;
+    app.root().seed_text("/vault/s.md", "x").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
 
@@ -347,7 +347,7 @@ async fn with_counting_authenticator(app: &TestApp) -> (TestApp, Arc<AtomicUsize
 #[tokio::test]
 async fn an_obstructed_request_authenticates_once() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/vault/s.md", "x").await;
+    app.root().seed_text("/vault/s.md", "x").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
     let (counted, calls) = with_counting_authenticator(&app).await;

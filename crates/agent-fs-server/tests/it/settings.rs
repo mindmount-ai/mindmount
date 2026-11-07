@@ -40,7 +40,9 @@ async fn admin_sets_inline_limit_and_writes_follow_it() {
     assert_eq!(response.status(), 200);
     assert_eq!(stored_settings(&app).await.inline_text_max_bytes, Some(10));
 
-    app.root().put_text("/long.md", "more than ten bytes").await;
+    app.root()
+        .seed_text("/long.md", "more than ten bytes")
+        .await;
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let is_blob: bool =

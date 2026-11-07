@@ -30,7 +30,7 @@ async fn send(actor: Actor<'_>, body: &EditRequest) -> reqwest::Response {
 #[tokio::test]
 async fn replaces_exactly_one_occurrence() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "alpha beta gamma").await;
+    app.root().seed_text("/a.md", "alpha beta gamma").await;
     let response = send(app.root(), &edit("/a.md", "beta", "BETA", false, None)).await;
     assert_eq!(response.status(), 200);
     assert!(response.headers().contains_key("etag"));
@@ -44,7 +44,7 @@ async fn replaces_exactly_one_occurrence() {
 #[tokio::test]
 async fn ambiguity_absence_and_stale_versions_fail() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "x y x").await;
+    app.root().seed_text("/a.md", "x y x").await;
     common::assert_refused(
         send(app.root(), &edit("/a.md", "x", "z", false, None)).await,
         400,
@@ -84,7 +84,7 @@ async fn ambiguity_absence_and_stale_versions_fail() {
 #[tokio::test]
 async fn new_text_may_not_contain_nul() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "abc").await;
+    app.root().seed_text("/a.md", "abc").await;
     let response = send(app.root(), &edit("/a.md", "b", "x\0y", false, None)).await;
     common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
     assert_eq!(
@@ -108,7 +108,7 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
         .unwrap();
     app.anchor("/kept", Some(true)).await;
     app.root()
-        .put_text("/kept/long.md", "a fairly long line of text")
+        .seed_text("/kept/long.md", "a fairly long line of text")
         .await;
 
     assert_eq!(
@@ -156,8 +156,8 @@ async fn binary_files_cannot_be_edited() {
 #[tokio::test]
 async fn folders_answer_like_a_read_does() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/d/x.md", "x").await;
-    app.root().put_text("/vault/s.md", "x").await;
+    app.root().seed_text("/d/x.md", "x").await;
+    app.root().seed_text("/vault/s.md", "x").await;
     app.db_insert_anchor("/anchored").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
@@ -176,7 +176,7 @@ async fn folders_answer_like_a_read_does() {
 #[tokio::test]
 async fn an_edit_that_would_grow_past_the_cap_is_rejected_before_allocating() {
     let app = TestApp::spawn_with(|config| config.limits.upload.edit_blob_max_bytes = 1_000).await;
-    app.root().put_text("/a.md", &"a".repeat(600)).await;
+    app.root().seed_text("/a.md", &"a".repeat(600)).await;
     let response = send(app.root(), &edit("/a.md", "a", "bb", true, None)).await;
     common::assert_refused(response, 413, ErrorCode::TooLarge).await;
     assert_eq!(
@@ -196,7 +196,7 @@ async fn an_edit_that_would_grow_past_the_cap_is_rejected_before_allocating() {
 #[tokio::test]
 async fn an_edit_follows_a_link_like_a_write() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/real.md", "one two").await;
+    app.root().seed_text("/real.md", "one two").await;
     app.db_insert_link("/alias.md", "/real.md", false).await;
     let response = send(app.root(), &edit("/alias.md", "two", "2", false, None)).await;
     assert_eq!(response.status(), 200);
@@ -209,7 +209,7 @@ async fn an_edit_follows_a_link_like_a_write() {
 #[tokio::test]
 async fn a_hidden_link_neither_edits_nor_reveals_its_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/f.md", "keep me").await;
+    app.root().seed_text("/shared/f.md", "keep me").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
@@ -301,7 +301,7 @@ async fn stat(app: &TestApp, path: &str) -> EntryMeta {
 #[tokio::test]
 async fn metadata_patch_replaces_bumps_version_and_audits() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/m.md", "x").await;
+    app.root().seed_text("/m.md", "x").await;
     let body = set_metadata("/m.md", serde_json::json!({"tags": ["a"]}), Some(1));
     let response = patch_metadata(app.root(), &body).await;
     assert_eq!(response.status(), 200);
@@ -325,7 +325,7 @@ async fn metadata_patch_replaces_bumps_version_and_audits() {
 #[tokio::test]
 async fn metadata_must_be_an_object_within_the_size_limit() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/m.md", "x").await;
+    app.root().seed_text("/m.md", "x").await;
     for not_an_object in [
         serde_json::json!([1]),
         serde_json::json!("text"),
@@ -360,7 +360,7 @@ async fn metadata_must_be_an_object_within_the_size_limit() {
 #[tokio::test]
 async fn metadata_patch_through_a_link_changes_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/m.md", "x").await;
+    app.root().seed_text("/m.md", "x").await;
     app.db_insert_link("/alias.md", "/m.md", false).await;
     let body = set_metadata("/alias.md", serde_json::json!({"k": 1}), None);
     assert_eq!(patch_metadata(app.root(), &body).await.status(), 200);
@@ -370,8 +370,8 @@ async fn metadata_patch_through_a_link_changes_the_target() {
 #[tokio::test]
 async fn metadata_patch_on_folders_answers_like_a_read_does() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/d/x.md", "x").await;
-    app.root().put_text("/vault/s.md", "x").await;
+    app.root().seed_text("/d/x.md", "x").await;
+    app.root().seed_text("/vault/s.md", "x").await;
     app.db_insert_anchor("/anchored").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
@@ -391,7 +391,7 @@ async fn metadata_patch_on_folders_answers_like_a_read_does() {
 #[tokio::test]
 async fn a_hidden_link_does_not_patch_or_reveal_its_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/f.md", "keep me").await;
+    app.root().seed_text("/shared/f.md", "keep me").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;

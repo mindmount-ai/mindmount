@@ -165,7 +165,7 @@ async fn retention_keeps_the_last_n_snapshots() {
         .await
         .unwrap();
     for i in 0..5 {
-        app.root().put_text("/kept/a.md", &format!("v{i}")).await;
+        app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
     }
     let changes_before = count(&app, "SELECT count(*) FROM changes").await;
     let tenant = app.tenant_uuid().await;
@@ -195,7 +195,7 @@ async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
         .await
         .unwrap();
     for i in 0..3 {
-        app.root().put_text("/kept/a.md", &format!("v{i}")).await;
+        app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
     }
     let tenant = app.tenant_uuid().await;
     assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 0);

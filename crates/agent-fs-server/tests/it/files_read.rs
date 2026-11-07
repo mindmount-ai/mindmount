@@ -32,7 +32,7 @@ async fn reads_inline_text_with_headers() {
 #[tokio::test]
 async fn serves_ranges_for_inline_and_blob_files() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "hello world").await;
+    app.root().seed_text("/a.md", "hello world").await;
     let partial = app
         .root()
         .request(Method::GET, &Actor::file_url("/a.md"))
@@ -76,7 +76,7 @@ async fn presigned_redirect_only_for_blobs() {
         .send()
         .await
         .unwrap();
-    app.root().put_text("/a.md", "inline body").await;
+    app.root().seed_text("/a.md", "inline body").await;
     let no_redirect = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -103,7 +103,7 @@ async fn presigned_redirect_only_for_blobs() {
 #[tokio::test]
 async fn head_returns_headers_without_body() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "hello").await;
+    app.root().seed_text("/a.md", "hello").await;
     let response = app
         .root()
         .request(Method::HEAD, &Actor::file_url("/a.md"))
@@ -128,7 +128,7 @@ async fn missing_folder_and_unreadable_paths() {
         .await;
     let folder = app.root().get_file("/dir").await;
     common::assert_refused(folder, 409, ErrorCode::IsADirectory).await;
-    app.root().put_text("/dir/x.md", "x").await;
+    app.root().seed_text("/dir/x.md", "x").await;
     common::assert_refused(
         app.user("alice").get_file("/dir/x.md").await,
         404,
@@ -144,8 +144,8 @@ async fn implicit_folders_are_a_directory_only_to_callers_who_can_see_below_them
         .await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.root().put_text("/shared/sub/x.md", "x").await;
-    app.root().put_text("/private/sub/x.md", "x").await;
+    app.root().seed_text("/shared/sub/x.md", "x").await;
+    app.root().seed_text("/private/sub/x.md", "x").await;
 
     let visible = app.user("alice").get_file("/shared/sub").await;
     common::assert_refused(visible, 409, ErrorCode::IsADirectory).await;
@@ -179,7 +179,7 @@ async fn small_content_with_nul_round_trips() {
 #[tokio::test]
 async fn reads_through_a_file_link() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/real.md", "target").await;
+    app.root().seed_text("/real.md", "target").await;
     app.db_insert_link("/alias.md", "/real.md", false).await;
     assert_eq!(
         app.root().get_file("/alias.md").await.text().await.unwrap(),
@@ -275,7 +275,7 @@ async fn if_match_on_a_read_serves_only_the_version_it_names() {
     assert_eq!(ranged.status(), 206);
     assert_eq!(ranged.text().await.unwrap(), "234");
 
-    app.root().put_text("/r.md", "changed").await;
+    app.root().seed_text("/r.md", "changed").await;
     for headers in [
         vec![("if-match", etag.as_str())],
         vec![("if-match", etag.as_str()), ("range", "bytes=0-1")],
@@ -296,7 +296,7 @@ async fn if_match_on_a_missing_or_hidden_file_answers_like_without_it() {
     let missing = read_with(&app, Method::GET, "/nope.md", &[("if-match", stale)]).await;
     common::assert_refused(missing, 404, ErrorCode::NotFound).await;
 
-    app.root().put_text("/private/s.md", "x").await;
+    app.root().seed_text("/private/s.md", "x").await;
     app.restrict("/private", "bob").await;
     let hidden = app
         .user("alice")

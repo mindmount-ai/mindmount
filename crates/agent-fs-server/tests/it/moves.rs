@@ -30,7 +30,7 @@ async fn text(actor: &Actor<'_>, path: &str) -> String {
 #[tokio::test]
 async fn renames_a_file_with_audit() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "x").await;
+    app.root().seed_text("/a.md", "x").await;
     let response = mv(&app, "/a.md", "/b/c.md", false).await;
     assert_eq!(response.status(), 200);
     let moved: MoveResponse = response.json().await.unwrap();
@@ -56,7 +56,7 @@ async fn renames_a_file_with_audit() {
 async fn folder_move_keeps_inner_carriers_and_rehomes_inherited_acls() {
     let app = TestApp::spawn().await;
     for file in ["/src/a.md", "/src/sub/b.md", "/src/locked/c.md"] {
-        app.root().put_text(file, "x").await;
+        app.root().seed_text(file, "x").await;
     }
     app.db_make_carrier("/src/locked", &[("user", "bob", true, true)])
         .await;
@@ -103,9 +103,9 @@ async fn folder_move_keeps_inner_carriers_and_rehomes_inherited_acls() {
 #[tokio::test]
 async fn rejects_bad_moves() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a/x.md", "x").await;
-    app.root().put_text("/b.md", "x").await;
-    app.root().put_text("/c.md", "y").await;
+    app.root().seed_text("/a/x.md", "x").await;
+    app.root().seed_text("/b.md", "x").await;
+    app.root().seed_text("/c.md", "y").await;
     common::assert_refused(
         mv(&app, "/a", "/a/inside", false).await,
         400,
@@ -159,8 +159,8 @@ async fn rejects_bad_moves() {
 #[tokio::test]
 async fn all_or_nothing_when_part_of_the_subtree_is_read_only() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/src/ok.md", "x").await;
-    app.root().put_text("/src/ro/r.md", "x").await;
+    app.root().seed_text("/src/ok.md", "x").await;
+    app.root().seed_text("/src/ro/r.md", "x").await;
     app.db_make_carrier("/src/ro", &[("user", "alice", true, false)])
         .await;
     let response = move_as(&app.user("alice"), "/src", "/dst", false).await;
@@ -174,7 +174,7 @@ async fn all_or_nothing_when_part_of_the_subtree_is_read_only() {
 #[tokio::test]
 async fn links_follow_moved_targets_and_cannot_end_inside_them() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/t.md", "hi").await;
+    app.root().seed_text("/projects/p-1/t.md", "hi").await;
     app.link("/team-root/p-1", "/projects/p-1", true).await;
     assert_eq!(
         mv(&app, "/projects/p-1", "/archive/p-1", false)
@@ -210,8 +210,8 @@ async fn links_follow_moved_targets_and_cannot_end_inside_them() {
 #[tokio::test]
 async fn overwriting_a_file_that_is_its_own_carrier_inherits_the_destination_folder() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "new").await;
-    app.root().put_text("/dst/f.md", "old").await;
+    app.root().seed_text("/a.md", "new").await;
+    app.root().seed_text("/dst/f.md", "old").await;
     app.db_make_carrier("/dst", &[("user", "carol", true, true)])
         .await;
     app.db_make_carrier("/dst/f.md", &[("user", "bob", true, true)])
@@ -240,7 +240,7 @@ async fn overwriting_a_file_that_is_its_own_carrier_inherits_the_destination_fol
 async fn rejects_a_move_whose_rebased_paths_get_too_long() {
     let app = TestApp::spawn().await;
     let deep = format!("/a{}", format!("/{}", "x".repeat(250)).repeat(15));
-    app.root().put_text(&format!("{deep}/f.md"), "x").await;
+    app.root().seed_text(&format!("{deep}/f.md"), "x").await;
     let destination = format!("/{}/{}", "y".repeat(250), "z".repeat(250));
     let response = mv(&app, "/a", &destination, false).await;
     common::assert_refused(response, 400, ErrorCode::InvalidPath).await;
@@ -254,8 +254,8 @@ async fn rejects_a_move_whose_rebased_paths_get_too_long() {
 #[tokio::test]
 async fn a_writer_moves_a_folder_that_contains_a_link() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/real/doc.md", "hi").await;
-    app.root().put_text("/work/notes.md", "x").await;
+    app.root().seed_text("/real/doc.md", "hi").await;
+    app.root().seed_text("/work/notes.md", "x").await;
     app.link("/work/ref", "/real", false).await;
 
     let response = move_as(&app.user("alice"), "/work", "/archive/work", false).await;
@@ -271,16 +271,16 @@ async fn a_writer_moves_a_folder_that_contains_a_link() {
 async fn hidden_sources_and_destinations_answer_not_found() {
     let app = TestApp::spawn().await;
     let bob_only = [("user", "bob", true, true)];
-    app.root().put_text("/mine.md", "x").await;
-    app.root().put_text("/implicit/inner/f.md", "x").await;
+    app.root().seed_text("/mine.md", "x").await;
+    app.root().seed_text("/implicit/inner/f.md", "x").await;
     app.db_make_carrier("/implicit/inner", &bob_only).await;
-    app.root().put_text("/anchored/f.md", "x").await;
+    app.root().seed_text("/anchored/f.md", "x").await;
     app.db_make_carrier("/anchored", &bob_only).await;
-    app.root().put_text("/target/t.md", "x").await;
+    app.root().seed_text("/target/t.md", "x").await;
     app.db_insert_anchor("/target").await;
     app.db_insert_link("/hidden-dir/ref", "/target", true).await;
     app.db_make_carrier("/hidden-dir", &bob_only).await;
-    app.root().put_text("/secret.md", "x").await;
+    app.root().seed_text("/secret.md", "x").await;
     app.db_make_carrier("/secret.md", &bob_only).await;
     let alice = app.user("alice");
 
@@ -340,7 +340,7 @@ async fn hidden_sources_and_destinations_answer_not_found() {
 #[tokio::test]
 async fn a_link_inside_its_hidden_target_answers_not_found() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/open/f.md", "x").await;
+    app.root().seed_text("/projects/p-1/open/f.md", "x").await;
     app.link("/team-root/p-1", "/projects/p-1", true).await;
     app.db_make_carrier("/projects/p-1", &[("user", "bob", true, true)])
         .await;
@@ -374,8 +374,8 @@ async fn a_link_inside_its_hidden_target_answers_not_found() {
 #[tokio::test]
 async fn overwrite_needs_write_access_on_the_carrier_the_file_ends_up_with() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "new").await;
-    app.root().put_text("/dst/f.md", "old").await;
+    app.root().seed_text("/a.md", "new").await;
+    app.root().seed_text("/dst/f.md", "old").await;
     app.db_make_carrier("/dst", &[("user", "carol", true, true)])
         .await;
     app.db_make_carrier("/dst/f.md", &[("user", "alice", true, true)])
@@ -402,9 +402,9 @@ async fn overwrite_needs_write_access_on_the_carrier_the_file_ends_up_with() {
 #[tokio::test]
 async fn a_read_only_destination_refuses_moves() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/mine.md", "x").await;
-    app.root().put_text("/src/a.md", "x").await;
-    app.root().put_text("/ro/f.md", "old").await;
+    app.root().seed_text("/mine.md", "x").await;
+    app.root().seed_text("/src/a.md", "x").await;
+    app.root().seed_text("/ro/f.md", "old").await;
     app.db_make_carrier("/ro", &[("user", "alice", true, false)])
         .await;
     let alice = app.user("alice");
@@ -508,7 +508,7 @@ async fn conditional_move(
 #[tokio::test]
 async fn a_matching_target_condition_replaces_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/tmp.md", "new").await;
+    app.root().seed_text("/tmp.md", "new").await;
     let target = etag_of(&app.root().put_text("/doc.md", "old").await);
     let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(&target)).await;
     assert_eq!(moved.status(), 200);
@@ -518,9 +518,9 @@ async fn a_matching_target_condition_replaces_the_target() {
 #[tokio::test]
 async fn a_stale_target_condition_is_412_and_moves_nothing() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/tmp.md", "new").await;
+    app.root().seed_text("/tmp.md", "new").await;
     let target = etag_of(&app.root().put_text("/doc.md", "old").await);
-    app.root().put_text("/doc.md", "someone else").await;
+    app.root().seed_text("/doc.md", "someone else").await;
     let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(&target)).await;
     common::assert_refused(moved, 412, ErrorCode::VersionConflict).await;
     assert_eq!(text(&app.root(), "/doc.md").await, "someone else");
@@ -530,7 +530,7 @@ async fn a_stale_target_condition_is_412_and_moves_nothing() {
 #[tokio::test]
 async fn a_target_condition_on_a_free_destination_is_412() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/tmp.md", "new").await;
+    app.root().seed_text("/tmp.md", "new").await;
     let tag = "\"00000000-0000-0000-0000-000000000000:1\"";
     let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(tag)).await;
     common::assert_refused(moved, 412, ErrorCode::VersionConflict).await;
@@ -539,7 +539,7 @@ async fn a_target_condition_on_a_free_destination_is_412() {
 #[tokio::test]
 async fn a_target_condition_needs_overwrite_and_a_valid_tag() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/tmp.md", "new").await;
+    app.root().seed_text("/tmp.md", "new").await;
     let target = etag_of(&app.root().put_text("/doc.md", "old").await);
     let without_overwrite =
         conditional_move(app.root(), "/tmp.md", "/doc.md", false, Some(&target)).await;
@@ -551,7 +551,7 @@ async fn a_target_condition_needs_overwrite_and_a_valid_tag() {
 #[tokio::test]
 async fn a_target_condition_on_a_hidden_destination_answers_like_without_it() {
     let app = TestApp::spawn().await;
-    app.user("alice").put_text("/mine/tmp.md", "new").await;
+    app.user("alice").seed_text("/mine/tmp.md", "new").await;
     let hidden = etag_of(&app.root().put_text("/private/doc.md", "old").await);
     app.restrict("/private", "bob").await;
     let plain = conditional_move(

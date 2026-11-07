@@ -99,8 +99,8 @@ async fn a_retried_unconditional_put_replays_the_first_result() {
 #[tokio::test]
 async fn a_retried_overwriting_move_replays_the_move() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/src.md", "new").await;
-    app.root().put_text("/dst.md", "old").await;
+    app.root().seed_text("/src.md", "new").await;
+    app.root().seed_text("/dst.md", "old").await;
     let key = Uuid::new_v4();
     let first = move_with(&app.root(), "/src.md", "/dst.md", true, key).await;
     assert_eq!(first.status(), 200);
@@ -208,8 +208,8 @@ async fn a_retried_delete_replays_204() {
 #[tokio::test]
 async fn a_retried_conditional_overwriting_move_replays_the_move() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/src.md", "new").await;
-    app.root().put_text("/dst.md", "old").await;
+    app.root().seed_text("/src.md", "new").await;
+    app.root().seed_text("/dst.md", "old").await;
     let target_etag = etag_of(&app.root().get_file("/dst.md").await);
     let body = MoveRequest {
         from: p("/src.md"),
@@ -312,7 +312,7 @@ async fn another_principal_or_tenant_never_replays_a_key() {
     .await;
 
     let other = TestApp::spawn().await;
-    other.root().put_text("/k.md", "v1").await;
+    other.root().seed_text("/k.md", "v1").await;
     common::assert_refused(
         put_if_match(&other.root(), "/k.md", &base, "v2", key).await,
         412,
@@ -344,7 +344,7 @@ async fn a_replay_never_answers_for_a_delete_the_caller_can_no_longer_see() {
     let app = TestApp::spawn().await;
     let alice = app.user("alice");
     let etag = etag_of(&alice.put_text("/private/d.md", "x").await);
-    app.root().put_text("/private/other.md", "x").await;
+    app.root().seed_text("/private/other.md", "x").await;
     let key = Uuid::new_v4();
     assert_eq!(
         delete_if_match(&alice, "/private/d.md", &etag, key)
@@ -365,7 +365,7 @@ async fn a_replay_never_answers_for_a_delete_the_caller_can_no_longer_see() {
 async fn a_replay_never_answers_for_a_move_the_caller_can_no_longer_see() {
     let app = TestApp::spawn().await;
     let alice = app.user("alice");
-    alice.put_text("/private/a.md", "x").await;
+    alice.seed_text("/private/a.md", "x").await;
     let key = Uuid::new_v4();
     assert_eq!(
         move_keyed(&alice, "/private/a.md", "/private/b.md", key)

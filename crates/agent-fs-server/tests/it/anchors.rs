@@ -44,9 +44,9 @@ async fn snapshot_policy_is_inherited_and_overridable() {
     assert!(!created.json::<EntryMeta>().await.unwrap().implicit);
     put_anchor(&app, "/notes/raw", Some(false)).await;
 
-    app.root().put_text("/notes/a.md", "x").await;
-    app.root().put_text("/notes/raw/b.md", "x").await;
-    app.root().put_text("/elsewhere.md", "x").await;
+    app.root().seed_text("/notes/a.md", "x").await;
+    app.root().seed_text("/notes/raw/b.md", "x").await;
+    app.root().seed_text("/elsewhere.md", "x").await;
     assert_eq!(snapshot_count(&app).await, 1);
     assert_carrier_invariant(&app).await;
 }
@@ -54,7 +54,7 @@ async fn snapshot_policy_is_inherited_and_overridable() {
 #[tokio::test]
 async fn deleting_a_carrier_anchor_restores_inheritance() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     let acl = SetAclRequest {
         path: FsPath::parse("/team").unwrap(),
         entries: vec![AclEntry {
@@ -145,7 +145,7 @@ async fn anchor_changes_write_policy_audit_rows() {
 #[tokio::test]
 async fn invalid_anchor_operations() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f.md", "x").await;
+    app.root().seed_text("/f.md", "x").await;
     common::assert_refused(
         put_anchor(&app, "/f.md", None).await,
         400,
@@ -192,7 +192,7 @@ async fn an_anchor_with_links_cannot_be_deleted() {
 #[tokio::test]
 async fn anchor_changes_through_a_link_apply_to_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.db_insert_anchor("/team").await;
     app.db_make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
@@ -228,7 +228,7 @@ async fn anchor_changes_through_a_link_apply_to_the_target() {
         .await,
         1
     );
-    app.root().put_text("/team/y.md", "y").await;
+    app.root().seed_text("/team/y.md", "y").await;
     assert_eq!(snapshot_count(&app).await, 1);
     assert_carrier_invariant(&app).await;
 }

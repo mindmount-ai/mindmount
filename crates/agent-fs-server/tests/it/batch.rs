@@ -41,7 +41,7 @@ async fn stat(app: &TestApp, path: &str) -> EntryMeta {
 #[tokio::test]
 async fn creates_and_updates_in_one_transaction() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/existing.md", "old").await;
+    app.root().seed_text("/kb/existing.md", "old").await;
     let response = batch(
         &app,
         vec![
@@ -84,7 +84,7 @@ async fn creates_and_updates_in_one_transaction() {
 #[tokio::test]
 async fn any_failing_item_rolls_back_everything() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/x.md", "x").await;
+    app.root().seed_text("/x.md", "x").await;
     let mut stale = item("/x.md", "y");
     stale.if_version = Some(9);
     let response = batch(&app, vec![item("/new.md", "n"), stale]).await;
@@ -142,7 +142,7 @@ async fn external_keys_and_metadata_are_validated_per_item() {
 #[tokio::test]
 async fn resolution_errors_name_the_item() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f.md", "x").await;
+    app.root().seed_text("/f.md", "x").await;
     let response = batch(&app, vec![item("/ok.md", "x"), item("/f.md/x.md", "y")]).await;
     let error = common::assert_refused(response, 409, ErrorCode::NotADirectory).await;
     assert_eq!(error.item_index, Some(1));
@@ -151,7 +151,7 @@ async fn resolution_errors_name_the_item() {
 #[tokio::test]
 async fn a_hidden_file_ancestor_is_not_found_at_the_item() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/p/f.md", "x").await;
+    app.root().seed_text("/p/f.md", "x").await;
     app.db_make_carrier("/p/f.md", &[("user", "bob", true, true)])
         .await;
     let response = batch_as(
@@ -166,7 +166,7 @@ async fn a_hidden_file_ancestor_is_not_found_at_the_item() {
 #[tokio::test]
 async fn hidden_content_below_a_new_path_is_not_found_at_the_item() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/d.md/x", "x").await;
+    app.root().seed_text("/d.md/x", "x").await;
     app.db_make_carrier("/d.md/x", &[("user", "bob", true, true)])
         .await;
     let response = batch_as(
@@ -183,7 +183,7 @@ async fn hidden_content_below_a_new_path_is_not_found_at_the_item() {
 #[tokio::test]
 async fn folders_answer_like_a_put_does() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/vault/s.md", "x").await;
+    app.root().seed_text("/vault/s.md", "x").await;
     app.db_insert_anchor("/anchored").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, false)])
         .await;
@@ -202,7 +202,7 @@ async fn folders_answer_like_a_put_does() {
 async fn items_that_nest_through_a_link_are_rejected() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/target").await;
-    app.root().put_text("/target/existing.md", "x").await;
+    app.root().seed_text("/target/existing.md", "x").await;
     let link = CreateLinkRequest {
         path: FsPath::parse("/alias").unwrap(),
         target: FsPath::parse("/target").unwrap(),
@@ -245,7 +245,7 @@ async fn items_that_nest_through_a_link_are_rejected() {
 #[tokio::test]
 async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/seed.md", "x").await;
+    app.root().seed_text("/seed.md", "x").await;
     let tenant = app.tenant_uuid().await;
 
     // A concurrent writer inserts the key without committing: the batch's precheck cannot see
@@ -302,7 +302,7 @@ async fn external_keys_upsert_only_at_the_same_path() {
 async fn acl_links_and_snapshots_apply_per_item() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/projects/p-1").await;
-    app.root().put_text("/projects/p-1/t.md", "x").await;
+    app.root().seed_text("/projects/p-1/t.md", "x").await;
     let link = CreateLinkRequest {
         path: FsPath::parse("/team-root/p-1").unwrap(),
         target: FsPath::parse("/projects/p-1").unwrap(),
@@ -347,7 +347,7 @@ async fn acl_links_and_snapshots_apply_per_item() {
 async fn a_hidden_link_does_not_write_or_reveal_its_target() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/shared").await;
-    app.root().put_text("/shared/f.md", "keep me").await;
+    app.root().seed_text("/shared/f.md", "keep me").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
@@ -439,7 +439,7 @@ async fn handles_a_large_batch() {
 #[tokio::test]
 async fn an_edit_body_above_the_default_json_limit_reaches_the_app() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/e.md", "small").await;
+    app.root().seed_text("/e.md", "small").await;
     let body = serde_json::json!({
         "path": "/e.md",
         "old": "missing",
@@ -551,8 +551,8 @@ fn is_complete(lines: &[ReadBatchLine]) -> bool {
 #[tokio::test]
 async fn read_batch_by_paths_reports_per_item_errors() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "alpha").await;
-    app.root().put_text("/d/x.md", "x").await;
+    app.root().seed_text("/a.md", "alpha").await;
+    app.root().seed_text("/d/x.md", "x").await;
     app.root()
         .request(Method::PUT, &Actor::file_url("/b.bin"))
         .body(vec![0xff_u8; 10])
@@ -592,10 +592,10 @@ async fn read_batch_by_prefix_hides_unreadable_files_and_respects_the_budget() {
     let app = TestApp::spawn().await;
     for i in 0..5 {
         app.root()
-            .put_text(&format!("/kb/f{i}.md"), "0123456789")
+            .seed_text(&format!("/kb/f{i}.md"), "0123456789")
             .await;
     }
-    app.root().put_text("/kb/secret/s.md", "hidden").await;
+    app.root().seed_text("/kb/secret/s.md", "hidden").await;
     app.db_make_carrier("/kb/secret", &[("user", "bob", true, true)])
         .await;
 
@@ -706,8 +706,8 @@ async fn read_batch_rejects_ambiguous_and_oversized_requests() {
 #[tokio::test]
 async fn prefix_through_an_unreadable_link_is_not_found() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
-    app.root().put_text("/private/own.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/private/own.md", "x").await;
     app.db_insert_anchor("/shared").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
@@ -730,8 +730,8 @@ async fn prefix_through_an_unreadable_link_is_not_found() {
 #[tokio::test]
 async fn prefix_mode_does_not_descend_into_links() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/own.md", "x").await;
-    app.root().put_text("/other/far.md", "x").await;
+    app.root().seed_text("/kb/own.md", "x").await;
+    app.root().seed_text("/other/far.md", "x").await;
     app.db_insert_anchor("/other").await;
     app.db_insert_link("/kb/alias", "/other", true).await;
     let lines = read_batch(app.root(), &prefix_request("/kb", None)).await;
@@ -742,7 +742,7 @@ async fn prefix_mode_does_not_descend_into_links() {
 async fn a_hidden_link_is_not_found_in_paths_mode() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/shared").await;
-    app.root().put_text("/shared/f.md", "secret target").await;
+    app.root().seed_text("/shared/f.md", "secret target").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
@@ -766,7 +766,7 @@ async fn a_hidden_link_is_not_found_in_paths_mode() {
 #[tokio::test]
 async fn item_errors_do_not_reveal_unreadable_files() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/private/secret.md", "x").await;
+    app.root().seed_text("/private/secret.md", "x").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
 
@@ -784,10 +784,10 @@ async fn item_errors_do_not_reveal_unreadable_files() {
 #[tokio::test]
 async fn folders_with_only_unreadable_content_are_not_found() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/private/s.md", "x").await;
+    app.root().seed_text("/private/s.md", "x").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.root().put_text("/implicit/s.md", "x").await;
+    app.root().seed_text("/implicit/s.md", "x").await;
     app.db_make_carrier("/implicit/s.md", &[("user", "bob", true, true)])
         .await;
 
@@ -934,8 +934,8 @@ async fn lookup_by_id_and_external_key_filters_unreadable() {
 #[tokio::test]
 async fn lookup_hides_links_that_are_or_lead_somewhere_hidden() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/f.md", "x").await;
-    app.root().put_text("/vault/v.md", "x").await;
+    app.root().seed_text("/shared/f.md", "x").await;
+    app.root().seed_text("/vault/v.md", "x").await;
     app.db_insert_anchor("/shared").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
@@ -1101,7 +1101,7 @@ async fn a_subtree_read_pages_through_everything_once_in_order() {
     let mut expected = Vec::new();
     for i in 0..25 {
         let path = format!("/t/{:02}/f.md", i);
-        app.root().put_text(&path, "x").await;
+        app.root().seed_text(&path, "x").await;
         expected.push(path);
     }
     let mut seen = Vec::new();
@@ -1125,8 +1125,8 @@ async fn a_subtree_read_pages_through_everything_once_in_order() {
 #[tokio::test]
 async fn a_subtree_read_caps_inline_content() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/c/small.md", "abc").await;
-    app.root().put_text("/c/large.md", &"z".repeat(100)).await;
+    app.root().seed_text("/c/small.md", "abc").await;
+    app.root().seed_text("/c/large.md", &"z".repeat(100)).await;
     let lines = read_batch(app.root(), &subtree_request("/c", None, Some(10))).await;
     let items: Vec<_> = lines
         .iter()
@@ -1154,8 +1154,8 @@ async fn a_subtree_read_caps_inline_content() {
 #[tokio::test]
 async fn the_inline_cap_applies_in_paths_mode_too() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/c/small.md", "abc").await;
-    app.root().put_text("/c/large.md", &"z".repeat(100)).await;
+    app.root().seed_text("/c/small.md", "abc").await;
+    app.root().seed_text("/c/large.md", &"z".repeat(100)).await;
     let mut request = paths_request(&["/c/small.md", "/c/large.md"]);
     request.inline_max_bytes = Some(10);
     let contents: Vec<Option<String>> = read_batch(app.root(), &request)
@@ -1172,12 +1172,12 @@ async fn the_inline_cap_applies_in_paths_mode_too() {
 #[tokio::test]
 async fn a_subtree_read_returns_visible_links_and_readable_anchors() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/own.md", "x").await;
+    app.root().seed_text("/kb/own.md", "x").await;
     app.db_insert_anchor("/kb/empty").await;
-    app.root().put_text("/other/far.md", "x").await;
+    app.root().seed_text("/other/far.md", "x").await;
     app.db_insert_anchor("/other").await;
     app.db_insert_link("/kb/alias", "/other", true).await;
-    app.root().put_text("/secret/s.md", "x").await;
+    app.root().seed_text("/secret/s.md", "x").await;
     app.restrict("/secret", "bob").await;
     app.db_insert_link("/kb/hidden-alias", "/secret", true)
         .await;
@@ -1204,7 +1204,7 @@ async fn a_subtree_read_returns_visible_links_and_readable_anchors() {
 #[tokio::test]
 async fn a_subtree_read_skips_unreadable_anchors_but_not_readable_content_below() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/u/hidden/inner/f.md", "x").await;
+    app.root().seed_text("/u/hidden/inner/f.md", "x").await;
     app.db_make_carrier("/u/hidden", &[("user", "bob", true, false)])
         .await;
     app.db_make_carrier("/u/hidden/inner", &[("user", "alice", true, false)])
@@ -1219,7 +1219,7 @@ async fn a_subtree_read_skips_unreadable_anchors_but_not_readable_content_below(
 #[tokio::test]
 async fn a_subtree_read_reports_write_access() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/ro/f.md", "x").await;
+    app.root().seed_text("/ro/f.md", "x").await;
     app.db_make_carrier("/ro", &[("user", "alice", true, false)])
         .await;
     let lines = read_batch(app.user("alice"), &subtree_request("/ro", None, None)).await;
@@ -1237,7 +1237,7 @@ async fn a_subtree_read_reports_write_access() {
 #[tokio::test]
 async fn a_subtree_cursor_must_lie_under_the_prefix() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a/f.md", "x").await;
+    app.root().seed_text("/a/f.md", "x").await;
     for (cursor, code) in [
         ("/b/f.md", ErrorCode::InvalidRequest),
         ("/a", ErrorCode::InvalidRequest),
@@ -1272,7 +1272,7 @@ async fn a_subtree_cursor_must_lie_under_the_prefix() {
 async fn a_subtree_cursor_resumes_after_a_path_that_is_gone() {
     let app = TestApp::spawn().await;
     for name in ["a", "b", "c"] {
-        app.root().put_text(&format!("/r/{name}.md"), "x").await;
+        app.root().seed_text(&format!("/r/{name}.md"), "x").await;
     }
     app.root().delete_file("/r/b.md").await;
     let lines = read_batch(app.root(), &subtree_request("/r", Some("/r/b.md"), None)).await;
@@ -1285,7 +1285,7 @@ async fn a_subtree_cursor_resumes_after_a_path_that_is_gone() {
 async fn a_subtree_read_through_a_link_pages_with_shown_paths() {
     let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 2).await;
     for name in ["a", "b", "c"] {
-        app.root().put_text(&format!("/real/{name}.md"), "x").await;
+        app.root().seed_text(&format!("/real/{name}.md"), "x").await;
     }
     app.db_insert_anchor("/real").await;
     app.db_insert_link("/via", "/real", true).await;
@@ -1301,7 +1301,7 @@ async fn a_subtree_read_through_a_link_pages_with_shown_paths() {
 #[tokio::test]
 async fn a_subtree_read_too_small_for_one_entry_is_413() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a/f.md", "x").await;
+    app.root().seed_text("/a/f.md", "x").await;
     let mut request = subtree_request("/a", None, None);
     request.max_bytes = Some(5);
     let response = app
@@ -1364,7 +1364,7 @@ async fn a_subtree_read_leaves_out_links_whose_target_is_outside_the_token_paths
 async fn paging_a_subtree_under_concurrent_writes_stays_ordered_without_duplicates() {
     let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 7).await;
     for i in 0..40 {
-        app.root().put_text(&format!("/live/{i:03}.md"), "x").await;
+        app.root().seed_text(&format!("/live/{i:03}.md"), "x").await;
     }
     let writer = async {
         for i in 0..40 {

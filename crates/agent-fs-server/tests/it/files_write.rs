@@ -48,7 +48,7 @@ async fn creates_then_updates_with_versions_and_audit() {
 #[tokio::test]
 async fn preconditions_are_enforced() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "x").await;
+    app.root().seed_text("/a.md", "x").await;
     let create_only = app
         .root()
         .request(Method::PUT, &Actor::file_url("/a.md"))
@@ -72,7 +72,7 @@ async fn preconditions_are_enforced() {
 #[tokio::test]
 async fn structural_conflicts() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f.md", "x").await;
+    app.root().seed_text("/f.md", "x").await;
     let under_file = app.root().put_text("/f.md/child.md", "x").await;
     assert_eq!(under_file.status(), 409);
     assert_eq!(
@@ -80,7 +80,7 @@ async fn structural_conflicts() {
         "not_a_directory"
     );
 
-    app.root().put_text("/dir/inner.md", "x").await;
+    app.root().seed_text("/dir/inner.md", "x").await;
     let over_folder = app.root().put_text("/dir", "x").await;
     assert_eq!(
         over_folder.json::<serde_json::Value>().await.unwrap()["code"],
@@ -91,7 +91,7 @@ async fn structural_conflicts() {
 #[tokio::test]
 async fn structural_errors_do_not_reveal_unreadable_files() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/secret.md", "x").await;
+    app.root().seed_text("/secret.md", "x").await;
     app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
         .await;
     let hidden = app.user("alice").put_text("/secret.md/x.md", "x").await;
@@ -107,7 +107,7 @@ async fn structural_errors_do_not_reveal_unreadable_files() {
 #[tokio::test]
 async fn implicit_folders_with_only_unreadable_contents_are_not_revealed() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/d/hidden.md", "x").await;
+    app.root().seed_text("/d/hidden.md", "x").await;
     app.db_make_carrier("/d/hidden.md", &[("user", "bob", true, true)])
         .await;
     let hidden = app.user("alice").put_text("/d", "x").await;
@@ -166,7 +166,7 @@ async fn acl_is_enforced_and_files_keep_their_own_acl() {
     )
     .await;
 
-    app.root().put_text("/secret.md", "v1").await;
+    app.root().seed_text("/secret.md", "v1").await;
     app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
         .await;
     assert_eq!(
@@ -222,8 +222,8 @@ async fn snapshots_only_where_enabled() {
         .await;
     app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/kept'")
         .await;
-    app.root().put_text("/kept/a.md", "x").await;
-    app.root().put_text("/other/b.md", "x").await;
+    app.root().seed_text("/kept/a.md", "x").await;
+    app.root().seed_text("/other/b.md", "x").await;
     assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 1);
 }
 
@@ -331,7 +331,7 @@ async fn a_concurrent_external_key_claim_is_a_conflict() {
 #[tokio::test]
 async fn writes_through_a_folder_link_land_at_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/seed.md", "x").await;
+    app.root().seed_text("/projects/p-1/seed.md", "x").await;
     app.db_insert_anchor("/projects/p-1").await;
     app.db_insert_link("/me/p-1", "/projects/p-1", true).await;
     assert_eq!(
