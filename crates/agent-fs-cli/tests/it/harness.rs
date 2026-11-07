@@ -51,7 +51,7 @@ pub struct Ran {
 
 impl Ran {
     /// Asserts exit status 0.
-    pub fn ok(self) -> Self {
+    pub fn assert_success(self) -> Self {
         assert_eq!(
             self.code, 0,
             "stderr: {}\nstdout: {}",

@@ -42,17 +42,21 @@ async fn every_command_runs_in_text_and_json() {
     let fs = Fs::open().await;
     fs.run(&["anchor", "set", "/w", "--snapshots", "on"])
         .await
-        .ok();
+        .assert_success();
     fs.run_stdin(&["put", "-", "/w/a.md"], b"needle one\n")
         .await
-        .ok();
+        .assert_success();
     let put = fs
         .run_stdin(&["--json", "put", "-", "/w/a.md"], b"needle two\n")
         .await
-        .ok()
+        .assert_success()
         .json();
     let node_id = put["node_id"].as_str().unwrap().to_owned();
-    let versions = fs.run(&["--json", "versions", "/w/a.md"]).await.ok().json();
+    let versions = fs
+        .run(&["--json", "versions", "/w/a.md"])
+        .await
+        .assert_success()
+        .json();
     let oldest = versions["versions"].as_array().unwrap().last().unwrap()["change_id"].to_string();
 
     use TextOut::{Empty, Records};
@@ -118,12 +122,15 @@ async fn every_command_runs_in_text_and_json() {
         }
     }
 
-    let restored = fs.run(&["cat", "/w/restored-text.md"]).await.ok();
+    let restored = fs
+        .run(&["cat", "/w/restored-text.md"])
+        .await
+        .assert_success();
     assert_eq!(
         restored.stdout, "needle one\n",
         "restore --to wrote the snapshot"
     );
-    fs.run(&["anchor", "set", "/w/kept"]).await.ok();
+    fs.run(&["anchor", "set", "/w/kept"]).await.assert_success();
     assert!(
         snapshot_count(&fs, "/w/kept/f.md").await > 0,
         "an anchor without --snapshots inherits /w's \"on\""
@@ -133,16 +140,26 @@ async fn every_command_runs_in_text_and_json() {
 
 /// Writes `path` twice and counts its snapshots.
 async fn snapshot_count(fs: &Fs, path: &str) -> usize {
-    fs.run_stdin(&["put", "-", path], b"1").await.ok();
-    fs.run_stdin(&["put", "-", path], b"2").await.ok();
-    let versions = fs.run(&["--json", "versions", path]).await.ok().json();
+    fs.run_stdin(&["put", "-", path], b"1")
+        .await
+        .assert_success();
+    fs.run_stdin(&["put", "-", path], b"2")
+        .await
+        .assert_success();
+    let versions = fs
+        .run(&["--json", "versions", path])
+        .await
+        .assert_success()
+        .json();
     versions["versions"].as_array().unwrap().len()
 }
 
 #[tokio::test]
 async fn an_if_version_mismatch_is_the_servers_conflict() {
     let fs = Fs::open().await;
-    fs.run_stdin(&["put", "-", "/c.md"], b"a").await.ok();
+    fs.run_stdin(&["put", "-", "/c.md"], b"a")
+        .await
+        .assert_success();
     let args = [
         "edit",
         "/c.md",
@@ -164,7 +181,7 @@ async fn an_if_version_mismatch_is_the_servers_conflict() {
     assert_eq!(json.code, 1);
     let error: serde_json::Value = serde_json::from_str(&json.stderr).unwrap();
     assert_eq!(error["code"], "version_conflict");
-    assert_eq!(fs.run(&["cat", "/c.md"]).await.ok().stdout, "a");
+    assert_eq!(fs.run(&["cat", "/c.md"]).await.assert_success().stdout, "a");
 }
 
 #[tokio::test]

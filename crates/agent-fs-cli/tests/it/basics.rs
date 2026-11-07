@@ -5,14 +5,20 @@ use crate::harness::Fs;
 #[tokio::test]
 async fn put_ls_cat_mv_rm_keep_their_text_output() {
     let fs = Fs::open().await;
-    let put = fs.run_stdin(&["put", "-", "/d/a.md"], b"hello").await.ok();
+    let put = fs
+        .run_stdin(&["put", "-", "/d/a.md"], b"hello")
+        .await
+        .assert_success();
     assert_eq!(put.stdout, "/d/a.md (version 1)\n");
-    let ls = fs.run(&["ls", "/d"]).await.ok();
+    let ls = fs.run(&["ls", "/d"]).await.assert_success();
     assert_eq!(ls.stdout, "file\t5\ta.md\n");
-    assert_eq!(fs.run(&["cat", "/d/a.md"]).await.ok().stdout, "hello");
-    let moved = fs.run(&["mv", "/d/a.md", "/d/b.md"]).await.ok();
+    assert_eq!(
+        fs.run(&["cat", "/d/a.md"]).await.assert_success().stdout,
+        "hello"
+    );
+    let moved = fs.run(&["mv", "/d/a.md", "/d/b.md"]).await.assert_success();
     assert_eq!(moved.stdout, "moved 1 node(s)\n");
-    let removed = fs.run(&["rm", "/d/b.md"]).await.ok();
+    let removed = fs.run(&["rm", "/d/b.md"]).await.assert_success();
     assert_eq!(removed.stdout, "");
 }
 
@@ -22,16 +28,19 @@ async fn every_existing_command_prints_json_with_the_flag() {
     let put = fs
         .run_stdin(&["--json", "put", "-", "/j/a.md"], b"needle")
         .await
-        .ok();
+        .assert_success();
     assert_eq!(put.json()["path"], "/j/a.md");
     assert_eq!(
-        fs.run(&["--json", "ls", "/j"]).await.ok().json()["entries"][0]["name"],
+        fs.run(&["--json", "ls", "/j"])
+            .await
+            .assert_success()
+            .json()["entries"][0]["name"],
         "a.md"
     );
     let grep = fs
         .run(&["--json", "grep", "needle", "/j"])
         .await
-        .ok()
+        .assert_success()
         .json();
     assert!(
         grep.as_array()
@@ -39,17 +48,29 @@ async fn every_existing_command_prints_json_with_the_flag() {
             .iter()
             .any(|line| line["type"] == "match")
     );
-    let glob = fs.run(&["--json", "glob", "*.md", "/j"]).await.ok().json();
+    let glob = fs
+        .run(&["--json", "glob", "*.md", "/j"])
+        .await
+        .assert_success()
+        .json();
     assert_eq!(glob["paths"][0], "/j/a.md");
-    let log = fs.run(&["--json", "log", "/j/a.md"]).await.ok().json();
+    let log = fs
+        .run(&["--json", "log", "/j/a.md"])
+        .await
+        .assert_success()
+        .json();
     assert_eq!(log["changes"][0]["op"], "create");
     let moved = fs
         .run(&["--json", "mv", "/j/a.md", "/j/b.md"])
         .await
-        .ok()
+        .assert_success()
         .json();
     assert_eq!(moved["moved"], 1);
-    let removed = fs.run(&["--json", "rm", "/j/b.md"]).await.ok().json();
+    let removed = fs
+        .run(&["--json", "rm", "/j/b.md"])
+        .await
+        .assert_success()
+        .json();
     assert_eq!(removed, serde_json::json!({"deleted": "/j/b.md"}));
 }
 
