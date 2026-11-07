@@ -93,12 +93,13 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> ExitCode {
     let connection = &cli.connection;
     let printer = Printer::new(cli.json);
-    let client = connection.client();
+    // Each API arm builds its own client, so a local command never builds one: building
+    // one needs CA certificates, which a box that only runs `serve` or `migrate` may lack.
     let result = match cli.command {
-        Command::File(command) => command.respond(&client, &printer).await,
-        Command::Search(command) => command.respond(&client, &printer).await,
-        Command::History(command) => command.respond(&client, &printer).await,
-        Command::Admin(command) => command.respond(&client, &printer).await,
+        Command::File(command) => command.respond(&connection.client(), &printer).await,
+        Command::Search(command) => command.respond(&connection.client(), &printer).await,
+        Command::History(command) => command.respond(&connection.client(), &printer).await,
+        Command::Admin(command) => command.respond(&connection.client(), &printer).await,
         other => return run_local(other, connection).await,
     };
     match result {

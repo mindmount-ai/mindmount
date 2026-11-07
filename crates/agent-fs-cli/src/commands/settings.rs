@@ -5,9 +5,9 @@ use std::str::FromStr;
 use agent_fs_proto::api::TenantSettings;
 
 /// The value that clears an override, so the server default applies again.
-const DEFAULT_VALUE: &str = "default";
+pub const DEFAULT_VALUE: &str = "default";
 
-/// One `key=value` of `settings set`, parsed and range-checked before any request.
+/// One `key=value` of `settings set`, parsed before any request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingAssignment {
     InlineTextMaxBytes(Option<usize>),

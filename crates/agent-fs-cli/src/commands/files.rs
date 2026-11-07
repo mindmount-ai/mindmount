@@ -9,6 +9,7 @@ use agent_fs_proto::api::{
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use agent_fs_proto::wire::TreeQuery;
+use anyhow::Context;
 use clap::Subcommand;
 use tokio_util::io::ReaderStream;
 
@@ -118,7 +119,10 @@ impl Respond for FileCommand {
                 let body = if local == STDIN_MARKER {
                     Body::wrap_stream(ReaderStream::new(tokio::io::stdin()))
                 } else {
-                    Body::wrap_stream(ReaderStream::new(tokio::fs::File::open(&local).await?))
+                    let file = tokio::fs::File::open(&local)
+                        .await
+                        .with_context(|| format!("cannot open local file {local}"))?;
+                    Body::wrap_stream(ReaderStream::new(file))
                 };
                 printer.print(&Written(client.put(&remote, body, None).await?))
             }

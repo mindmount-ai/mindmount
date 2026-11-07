@@ -77,8 +77,8 @@ agent-fs ls /docs                      # the CLI reads AGENT_FS_TOKEN
 ```
 
 A new tenant's root carries no ACL entries, so only `fs:admin` tokens can use it until an
-admin grants access (`agent-fs acl set`, or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs`
-is not installed.
+admin grants access (`agent-fs acl set`, or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --`
+where `agent-fs` is not installed.
 
 ## CLI
 
@@ -86,7 +86,7 @@ The `agent-fs` binary talks to the server at `--server` / `AGENT_FS_SERVER` (def
 `http://localhost:7070`) and authenticates with `--token` / `AGENT_FS_TOKEN`. Against a
 server in open mode (no token), `--tenant` / `AGENT_FS_TENANT` names the tenant. It covers
 the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `keys`,
-`token` and `mount` are separate and do not take `--json`.
+`token` and `mount` are separate and ignore the global `--json`.
 
 **Files and folders**
 
@@ -142,7 +142,10 @@ document and a newline. `cat --json` prints `{path, etag, media_type, size_bytes
 content | content_base64}` per file (`content_base64` when the bytes are not UTF-8);
 several paths print an array. Commands whose route returns nothing print
 `{"deleted": path}`, `{"unlinked": path}`, `{"acl_cleared": path}` or
-`{"anchor_removed": path}`.
+`{"anchor_removed": path}`. So `rm --json` prints `{"deleted": "<path>"}`, while
+`rm -r --json` prints the server's `{"deleted": <count>}`. The server streams `grep` as
+NDJSON; `grep --json` collects those records into one array (a CLI construct), each
+`{"type": "match" | "file" | "summary", ...}`, the summary last.
 
 Exit status: 0 on success, 1 on a request or I/O error, 2 on a usage error (clap's text,
 also with `--json`). Errors go to stderr: `<code>: <message>` for a server error (for

@@ -13,7 +13,7 @@ use clap::{Subcommand, ValueEnum};
 
 use super::Respond;
 use super::acl_entry::{AclEntryArg, entry_line};
-use super::settings::SettingAssignment;
+use super::settings::{DEFAULT_VALUE, SettingAssignment};
 use crate::output::{Done, Printer, Text};
 
 #[derive(Subcommand)]
@@ -214,9 +214,8 @@ impl Text for ReadableIdsResponse {
         for id in &self.ids {
             writeln!(out, "{id}")?;
         }
-        if let Some(paths) = &self.paths {
-            let shown: Vec<String> = paths.iter().map(ToString::to_string).collect();
-            writeln!(out, "paths\t{}", shown.join(" "))?;
+        for path in self.paths.iter().flatten() {
+            writeln!(out, "path\t{path}")?;
         }
         Ok(())
     }
@@ -224,7 +223,7 @@ impl Text for ReadableIdsResponse {
 
 impl Text for TenantSettings {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
-        let shown = |value: Option<String>| value.unwrap_or_else(|| "default".into());
+        let shown = |value: Option<String>| value.unwrap_or_else(|| DEFAULT_VALUE.into());
         writeln!(
             out,
             "inline_text_max_bytes\t{}",
@@ -259,6 +258,20 @@ mod tests {
         assert_eq!(
             crate::output::tests::printed(false, &acl),
             "carrier\t/s\tinherited\nuser:bob\tr\n"
+        );
+    }
+
+    #[test]
+    fn acl_readable_prints_one_record_per_line() {
+        let readable: ReadableIdsResponse = serde_json::from_value(serde_json::json!({
+            "all": false,
+            "ids": ["00000000-0000-0000-0000-000000000001"],
+            "paths": ["/a b", "/c"]
+        }))
+        .unwrap();
+        assert_eq!(
+            crate::output::tests::printed(false, &readable),
+            "00000000-0000-0000-0000-000000000001\npath\t/a b\npath\t/c\n"
         );
     }
 }

@@ -106,10 +106,18 @@ pub async fn cat(
                 continue;
             }
         };
-        if printer.is_json() {
-            read.push(CatFile::read(path, response).await?);
+        // A body that fails mid-read is a failing path like any other; in text mode the
+        // bytes already streamed stay on stdout, as with Unix `cat`.
+        let body = if printer.is_json() {
+            CatFile::read(path, response)
+                .await
+                .map(|file| read.push(file))
         } else {
-            stream_to_stdout(response).await?;
+            stream_to_stdout(response).await
+        };
+        if let Err(error) = body {
+            printer.error(&error);
+            failed = true;
         }
     }
     if printer.is_json() {
