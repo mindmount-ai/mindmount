@@ -63,9 +63,9 @@ async fn folder_move_keeps_inner_carriers_and_rehomes_inherited_acls() {
     for file in ["/src/a.md", "/src/sub/b.md", "/src/locked/c.md"] {
         app.root().put_text(file, "x").await;
     }
-    app.make_carrier("/src/locked", &[("user", "bob", true, true)])
+    app.db_make_carrier("/src/locked", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/dst", &[("user", "carol", true, true)])
+    app.db_make_carrier("/dst", &[("user", "carol", true, true)])
         .await;
     let response = mv(&app, "/src", "/dst/moved", false).await;
     assert_eq!(response.status(), 200);
@@ -138,7 +138,7 @@ async fn all_or_nothing_when_part_of_the_subtree_is_read_only() {
     let app = TestApp::spawn().await;
     app.root().put_text("/src/ok.md", "x").await;
     app.root().put_text("/src/ro/r.md", "x").await;
-    app.make_carrier("/src/ro", &[("user", "alice", true, false)])
+    app.db_make_carrier("/src/ro", &[("user", "alice", true, false)])
         .await;
     let response = move_as(&app.user("alice"), "/src", "/dst", false).await;
     assert_eq!(response.status(), 403);
@@ -189,9 +189,9 @@ async fn overwriting_a_file_that_is_its_own_carrier_inherits_the_destination_fol
     let app = TestApp::spawn().await;
     app.root().put_text("/a.md", "new").await;
     app.root().put_text("/dst/f.md", "old").await;
-    app.make_carrier("/dst", &[("user", "carol", true, true)])
+    app.db_make_carrier("/dst", &[("user", "carol", true, true)])
         .await;
-    app.make_carrier("/dst/f.md", &[("user", "bob", true, true)])
+    app.db_make_carrier("/dst/f.md", &[("user", "bob", true, true)])
         .await;
     assert_eq!(mv(&app, "/a.md", "/dst/f.md", true).await.status(), 200);
     assert_eq!(text(&app.user("carol"), "/dst/f.md").await, "new");
@@ -248,15 +248,15 @@ async fn hidden_sources_and_destinations_answer_not_found() {
     let bob_only = [("user", "bob", true, true)];
     app.root().put_text("/mine.md", "x").await;
     app.root().put_text("/implicit/inner/f.md", "x").await;
-    app.make_carrier("/implicit/inner", &bob_only).await;
+    app.db_make_carrier("/implicit/inner", &bob_only).await;
     app.root().put_text("/anchored/f.md", "x").await;
-    app.make_carrier("/anchored", &bob_only).await;
+    app.db_make_carrier("/anchored", &bob_only).await;
     app.root().put_text("/target/t.md", "x").await;
     app.db_insert_anchor("/target").await;
     app.db_insert_link("/hidden-dir/ref", "/target", true).await;
-    app.make_carrier("/hidden-dir", &bob_only).await;
+    app.db_make_carrier("/hidden-dir", &bob_only).await;
     app.root().put_text("/secret.md", "x").await;
-    app.make_carrier("/secret.md", &bob_only).await;
+    app.db_make_carrier("/secret.md", &bob_only).await;
     let alice = app.user("alice");
 
     let cases = [
@@ -314,9 +314,9 @@ async fn a_link_inside_its_hidden_target_answers_not_found() {
     let app = TestApp::spawn().await;
     app.root().put_text("/projects/p-1/open/f.md", "x").await;
     app.link("/team-root/p-1", "/projects/p-1", true).await;
-    app.make_carrier("/projects/p-1", &[("user", "bob", true, true)])
+    app.db_make_carrier("/projects/p-1", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/projects/p-1/open", &[("user", "alice", true, true)])
+    app.db_make_carrier("/projects/p-1/open", &[("user", "alice", true, true)])
         .await;
 
     let alice = app.user("alice");
@@ -348,9 +348,9 @@ async fn overwrite_needs_write_access_on_the_carrier_the_file_ends_up_with() {
     let app = TestApp::spawn().await;
     app.root().put_text("/a.md", "new").await;
     app.root().put_text("/dst/f.md", "old").await;
-    app.make_carrier("/dst", &[("user", "carol", true, true)])
+    app.db_make_carrier("/dst", &[("user", "carol", true, true)])
         .await;
-    app.make_carrier("/dst/f.md", &[("user", "alice", true, true)])
+    app.db_make_carrier("/dst/f.md", &[("user", "alice", true, true)])
         .await;
     assert_eq!(
         move_as(&app.user("alice"), "/a.md", "/dst/f.md", true)
@@ -377,7 +377,7 @@ async fn a_read_only_destination_refuses_moves() {
     app.root().put_text("/mine.md", "x").await;
     app.root().put_text("/src/a.md", "x").await;
     app.root().put_text("/ro/f.md", "old").await;
-    app.make_carrier("/ro", &[("user", "alice", true, false)])
+    app.db_make_carrier("/ro", &[("user", "alice", true, false)])
         .await;
     let alice = app.user("alice");
     assert_eq!(

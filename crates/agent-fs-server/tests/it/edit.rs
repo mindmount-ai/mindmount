@@ -172,7 +172,7 @@ async fn folders_answer_like_a_read_does() {
     app.root().put_text("/d/x.md", "x").await;
     app.root().put_text("/vault/s.md", "x").await;
     app.db_insert_anchor("/anchored").await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
 
     for folder in ["/d", "/anchored", "/vault"] {
@@ -222,7 +222,7 @@ async fn an_edit_follows_a_link_like_a_write() {
 async fn a_hidden_link_neither_edits_nor_reveals_its_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/shared/f.md", "keep me").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
     app.db_insert_link("/private/file-alias.md", "/shared/f.md", false)
@@ -378,7 +378,7 @@ async fn metadata_patch_on_folders_answers_like_a_read_does() {
     app.root().put_text("/d/x.md", "x").await;
     app.root().put_text("/vault/s.md", "x").await;
     app.db_insert_anchor("/anchored").await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
 
     for folder in ["/d", "/anchored", "/vault"] {
@@ -397,7 +397,7 @@ async fn metadata_patch_on_folders_answers_like_a_read_does() {
 async fn a_hidden_link_does_not_patch_or_reveal_its_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/shared/f.md", "keep me").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
     app.db_insert_link("/private/file-alias.md", "/shared/f.md", false)

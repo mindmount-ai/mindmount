@@ -124,10 +124,10 @@ async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_noth
 async fn unreadable_anchors(app: &TestApp) {
     app.root().put_text("/team/projects/p1/t.md", "x").await;
     app.root().put_text("/vault/s.md", "x").await;
-    app.make_carrier("/team", &[]).await;
-    app.make_carrier("/team/projects/p1", &[("user", "alice", true, true)])
+    app.db_make_carrier("/team", &[]).await;
+    app.db_make_carrier("/team/projects/p1", &[("user", "alice", true, true)])
         .await;
-    app.make_carrier("/vault", &[]).await;
+    app.db_make_carrier("/vault", &[]).await;
 }
 
 #[tokio::test]
@@ -163,7 +163,7 @@ async fn a_listed_unreadable_anchor_is_not_writable() {
     let app = TestApp::spawn().await;
     unreadable_anchors(&app).await;
     app.root().put_text("/plain/p1/t.md", "x").await;
-    app.make_carrier("/plain/p1", &[("user", "alice", true, true)])
+    app.db_make_carrier("/plain/p1", &[("user", "alice", true, true)])
         .await;
     let alice = app.user("alice");
 
@@ -197,9 +197,9 @@ async fn a_listed_unreadable_anchor_is_not_writable() {
 #[tokio::test]
 async fn a_link_loop_behind_an_unreadable_link_is_not_found() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/private/loop", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private/loop", &[("user", "bob", true, true)])
         .await;
     app.owner_sql(
         "UPDATE nodes SET kind = 'link', traverse = true, target_id = id
@@ -220,7 +220,7 @@ async fn a_hidden_link_to_a_readable_file_neither_reads_nor_deletes_it() {
     let app = TestApp::spawn().await;
     add_dir(&app, "/shared").await;
     add_file(&app, "/shared/f.md").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
     let alice = app.user("alice");
@@ -239,7 +239,7 @@ async fn a_hidden_link_to_a_readable_file_neither_reads_nor_deletes_it() {
 async fn a_hidden_file_in_the_way_answers_not_found() {
     let app = TestApp::spawn().await;
     app.root().put_text("/vault/s.md", "x").await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
 
     for route in [Route::Get, Route::Delete, Route::Stat] {
@@ -293,7 +293,7 @@ async fn with_counting_authenticator(app: &TestApp) -> (TestApp, Arc<AtomicUsize
 async fn an_obstructed_request_authenticates_once() {
     let app = TestApp::spawn().await;
     app.root().put_text("/vault/s.md", "x").await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
     let (counted, calls) = with_counting_authenticator(&app).await;
 

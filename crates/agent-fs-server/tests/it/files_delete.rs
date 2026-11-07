@@ -36,7 +36,7 @@ async fn stale_if_match_is_rejected() {
 #[tokio::test]
 async fn folders_links_and_permissions() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/dir", &[("tenant", "*", true, true)])
+    app.db_make_carrier("/dir", &[("tenant", "*", true, true)])
         .await;
     assert_eq!(app.root().delete_file("/dir").await.status(), 409);
 
@@ -71,7 +71,7 @@ async fn folders_links_and_permissions() {
 async fn deleting_through_a_folder_link_removes_the_target_file() {
     let app = TestApp::spawn().await;
     app.root().put_text("/conv/c1/t.md", "x").await;
-    app.make_carrier("/conv/c1", &[("tenant", "*", true, true)])
+    app.db_make_carrier("/conv/c1", &[("tenant", "*", true, true)])
         .await;
     app.db_insert_link("/me/c1", "/conv/c1", true).await;
     assert_eq!(app.root().delete_file("/me/c1/t.md").await.status(), 204);
@@ -91,7 +91,7 @@ async fn missing_and_hidden_paths_answer_not_found() {
     assert_eq!(app.root().delete_file("/nope.md").await.status(), 404);
 
     app.root().put_text("/secret/x.md", "x").await;
-    app.make_carrier("/secret", &[("user", "bob", true, true)])
+    app.db_make_carrier("/secret", &[("user", "bob", true, true)])
         .await;
     assert_eq!(
         app.user("alice").delete_file("/secret/x.md").await.status(),

@@ -193,15 +193,15 @@ async fn hidden_targets_answer_not_found() {
     let app = TestApp::spawn().await;
     let bob_only = [("user", "bob", true, true)];
     app.root().put_text("/secret.md", "x").await;
-    app.make_carrier("/secret.md", &bob_only).await;
+    app.db_make_carrier("/secret.md", &bob_only).await;
     app.root().put_text("/implicit/inner/f.md", "x").await;
-    app.make_carrier("/implicit/inner", &bob_only).await;
+    app.db_make_carrier("/implicit/inner", &bob_only).await;
     app.root().put_text("/anchored/f.md", "x").await;
-    app.make_carrier("/anchored", &bob_only).await;
+    app.db_make_carrier("/anchored", &bob_only).await;
     app.root().put_text("/target/sub/t.md", "x").await;
     app.db_insert_anchor("/target").await;
     app.db_insert_link("/hidden-dir/ref", "/target", true).await;
-    app.make_carrier("/hidden-dir", &bob_only).await;
+    app.db_make_carrier("/hidden-dir", &bob_only).await;
     let alice = || app.user("alice");
 
     let cases = [

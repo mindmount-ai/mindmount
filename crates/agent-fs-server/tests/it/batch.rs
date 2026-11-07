@@ -180,7 +180,7 @@ async fn resolution_errors_name_the_item() {
 async fn a_hidden_file_ancestor_is_not_found_at_the_item() {
     let app = TestApp::spawn().await;
     app.root().put_text("/p/f.md", "x").await;
-    app.make_carrier("/p/f.md", &[("user", "bob", true, true)])
+    app.db_make_carrier("/p/f.md", &[("user", "bob", true, true)])
         .await;
     let (status, code, index) = error_of(
         batch_as(
@@ -197,7 +197,7 @@ async fn a_hidden_file_ancestor_is_not_found_at_the_item() {
 async fn hidden_content_below_a_new_path_is_not_found_at_the_item() {
     let app = TestApp::spawn().await;
     app.root().put_text("/d.md/x", "x").await;
-    app.make_carrier("/d.md/x", &[("user", "bob", true, true)])
+    app.db_make_carrier("/d.md/x", &[("user", "bob", true, true)])
         .await;
     let (status, code, index) = error_of(
         batch_as(
@@ -218,7 +218,7 @@ async fn folders_answer_like_a_put_does() {
     let app = TestApp::spawn().await;
     app.root().put_text("/vault/s.md", "x").await;
     app.db_insert_anchor("/anchored").await;
-    app.make_carrier("/vault", &[("user", "bob", true, false)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, false)])
         .await;
     for (folder, actor, expected) in [
         ("/anchored", app.root(), 409),
@@ -402,7 +402,7 @@ async fn a_hidden_link_does_not_write_or_reveal_its_target() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/shared").await;
     app.root().put_text("/shared/f.md", "keep me").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
     app.db_insert_link("/private/file-alias.md", "/shared/f.md", false)
@@ -660,7 +660,7 @@ async fn read_batch_by_prefix_hides_unreadable_files_and_respects_the_budget() {
             .await;
     }
     app.root().put_text("/kb/secret/s.md", "hidden").await;
-    app.make_carrier("/kb/secret", &[("user", "bob", true, true)])
+    app.db_make_carrier("/kb/secret", &[("user", "bob", true, true)])
         .await;
 
     let lines = read_batch(app.user("alice"), &prefix_request("/kb", None)).await;
@@ -773,7 +773,7 @@ async fn prefix_through_an_unreadable_link_is_not_found() {
     app.root().put_text("/shared/doc.md", "x").await;
     app.root().put_text("/private/own.md", "x").await;
     app.db_insert_anchor("/shared").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", false).await;
 
@@ -810,7 +810,7 @@ async fn a_hidden_link_is_not_found_in_paths_mode() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/shared").await;
     app.root().put_text("/shared/f.md", "secret target").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
     app.db_insert_link("/private/file-alias.md", "/shared/f.md", false)
@@ -834,7 +834,7 @@ async fn a_hidden_link_is_not_found_in_paths_mode() {
 async fn item_errors_do_not_reveal_unreadable_files() {
     let app = TestApp::spawn().await;
     app.root().put_text("/private/secret.md", "x").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
 
     let request = paths_request(&["/private/secret.md/x"]);
@@ -852,10 +852,10 @@ async fn item_errors_do_not_reveal_unreadable_files() {
 async fn folders_with_only_unreadable_content_are_not_found() {
     let app = TestApp::spawn().await;
     app.root().put_text("/private/s.md", "x").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.root().put_text("/implicit/s.md", "x").await;
-    app.make_carrier("/implicit/s.md", &[("user", "bob", true, true)])
+    app.db_make_carrier("/implicit/s.md", &[("user", "bob", true, true)])
         .await;
 
     let request = paths_request(&["/private", "/implicit"]);
@@ -887,7 +887,7 @@ async fn read_batch_keeps_the_tokens_paths_restriction() {
     }
     app.db_insert_anchor("/outside").await;
     app.db_insert_link("/a/out", "/outside", true).await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/hidden", "/outside", true)
         .await;
@@ -974,7 +974,7 @@ async fn lookup_by_id_and_external_key_filters_unreadable() {
         .json()
         .await
         .unwrap();
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
 
     let request = LookupRequest {
@@ -1000,9 +1000,9 @@ async fn lookup_hides_links_that_are_or_lead_somewhere_hidden() {
     app.root().put_text("/shared/f.md", "x").await;
     app.root().put_text("/vault/v.md", "x").await;
     app.db_insert_anchor("/shared").await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;
     app.db_insert_link("/open-to-vault", "/vault", true).await;
@@ -1269,9 +1269,9 @@ async fn a_subtree_read_returns_visible_links_and_readable_anchors() {
 async fn a_subtree_read_skips_unreadable_anchors_but_not_readable_content_below() {
     let app = TestApp::spawn().await;
     app.root().put_text("/u/hidden/inner/f.md", "x").await;
-    app.make_carrier("/u/hidden", &[("user", "bob", true, false)])
+    app.db_make_carrier("/u/hidden", &[("user", "bob", true, false)])
         .await;
-    app.make_carrier("/u/hidden/inner", &[("user", "alice", true, false)])
+    app.db_make_carrier("/u/hidden/inner", &[("user", "alice", true, false)])
         .await;
     let lines = read_batch(app.user("alice"), &subtree_request("/u", None, None)).await;
     assert_eq!(
@@ -1284,7 +1284,7 @@ async fn a_subtree_read_skips_unreadable_anchors_but_not_readable_content_below(
 async fn a_subtree_read_reports_write_access() {
     let app = TestApp::spawn().await;
     app.root().put_text("/ro/f.md", "x").await;
-    app.make_carrier("/ro", &[("user", "alice", true, false)])
+    app.db_make_carrier("/ro", &[("user", "alice", true, false)])
         .await;
     let lines = read_batch(app.user("alice"), &subtree_request("/ro", None, None)).await;
     match &lines[0] {

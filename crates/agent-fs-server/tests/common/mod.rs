@@ -138,7 +138,7 @@ impl TestApp {
     ///
     /// This writes the rows directly because tests need carriers the API refuses: under a
     /// file, over an existing file, with a read-only grant and no write.
-    pub async fn make_carrier(&self, path: &str, entries: &[(&str, &str, bool, bool)]) {
+    pub async fn db_make_carrier(&self, path: &str, entries: &[(&str, &str, bool, bool)]) {
         let tenant = self.tenant_uuid().await;
         let pool = self.owner_pool().await;
         let fs_path = FsPath::parse(path).unwrap();

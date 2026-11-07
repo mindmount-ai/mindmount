@@ -220,7 +220,7 @@ async fn metrics_count_requests_by_route() {
 async fn metrics_count_the_concealed_status() {
     let app = common::TestApp::spawn().await;
     app.root().put_text("/vault/s.md", "x").await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
     let response = app
         .user("alice")

@@ -66,7 +66,7 @@ async fn anchor_with_children_is_listed_once() {
     let app = TestApp::spawn().await;
     app.root().put_text("/p/a/inner.md", "x").await;
     app.root().put_text("/p/a.txt", "x").await;
-    app.make_carrier("/p/a", &[("tenant", "*", true, true)])
+    app.db_make_carrier("/p/a", &[("tenant", "*", true, true)])
         .await;
     let listing = list(&app.root(), "/p", None, 100).await;
     assert_eq!(names(&listing), vec!["a", "a.txt"]);
@@ -101,10 +101,10 @@ async fn hides_unreadable_content_and_shows_folders_on_the_way_to_readable_conte
     let app = TestApp::spawn().await;
     app.root().put_text("/private/s.md", "x").await;
     app.root().put_text("/team/projects/p1/t.md", "x").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/team", &[]).await;
-    app.make_carrier("/team/projects/p1", &[("user", "alice", true, true)])
+    app.db_make_carrier("/team", &[]).await;
+    app.db_make_carrier("/team/projects/p1", &[("user", "alice", true, true)])
         .await;
 
     let alice = app.user("alice");
@@ -149,9 +149,9 @@ async fn links_are_listed_only_when_the_target_is_readable() {
     let app = TestApp::spawn().await;
     app.root().put_text("/projects/p1/t.md", "x").await;
     app.root().put_text("/projects/p2/t.md", "x").await;
-    app.make_carrier("/projects/p1", &[("user", "alice", true, true)])
+    app.db_make_carrier("/projects/p1", &[("user", "alice", true, true)])
         .await;
-    app.make_carrier("/projects/p2", &[("user", "bob", true, true)])
+    app.db_make_carrier("/projects/p2", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/me/p1", "/projects/p1", true).await;
     app.db_insert_link("/me/p2", "/projects/p2", true).await;
@@ -248,7 +248,7 @@ async fn folders_that_prefix_a_sibling_name_are_never_skipped() {
     ] {
         app.root().put_text(path, "x").await;
     }
-    app.make_carrier("/h/notes", &[("user", "bob", true, true)])
+    app.db_make_carrier("/h/notes", &[("user", "bob", true, true)])
         .await;
     for limit in 1..=2 {
         assert_eq!(
@@ -273,7 +273,7 @@ async fn link_folder(app: &TestApp, link: &str, target: &str) {
 async fn listing_through_an_unreadable_link_is_not_found() {
     let app = TestApp::spawn().await;
     app.root().put_text("/shared/doc.md", "x").await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     link_folder(&app, "/private/alias", "/shared").await;
 
@@ -347,13 +347,13 @@ async fn hidden_and_visible_links_to_a_partly_shared_folder(app: &TestApp) {
          SELECT $1, '/shared/d/f.md', 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
     )
     .await;
-    app.make_carrier("/shared", &[("user", "bob", true, true)])
+    app.db_make_carrier("/shared", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/shared/d", &[("user", "alice", true, false)])
+    app.db_make_carrier("/shared/d", &[("user", "alice", true, false)])
         .await;
-    app.make_carrier("/hid", &[("user", "bob", true, true)])
+    app.db_make_carrier("/hid", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/pub", &[("user", "alice", true, false)])
+    app.db_make_carrier("/pub", &[("user", "alice", true, false)])
         .await;
     app.db_insert_link("/hid/l", "/shared", true).await;
     app.db_insert_link("/pub/l", "/shared", true).await;

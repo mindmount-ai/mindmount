@@ -166,13 +166,13 @@ async fn stat_list_and_tree_agree_on_a_link_to_an_unreadable_anchor() {
     let app = TestApp::spawn().await;
     app.root().put_text("/team/shared/f.md", "x").await;
     app.root().put_text("/vault/v.md", "x").await;
-    app.make_carrier("/team", &[("user", "bob", true, true)])
+    app.db_make_carrier("/team", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/team/shared", &[("user", "alice", true, false)])
+    app.db_make_carrier("/team/shared", &[("user", "alice", true, false)])
         .await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/pub", &[("user", "alice", true, true)])
+    app.db_make_carrier("/pub", &[("user", "alice", true, true)])
         .await;
     app.link("/pub/team", "/team", true).await;
     app.link("/pub/vault", "/vault", true).await;

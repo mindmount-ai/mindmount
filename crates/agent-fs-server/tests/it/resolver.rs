@@ -87,7 +87,7 @@ async fn file_ancestor_behind_a_link_carries_the_link_carrier_too() {
     add_dir(&app, "/conv/c1").await;
     add_file(&app, "/conv/c1/notes.md").await;
     add_link(&app, "/l", "/conv/c1").await;
-    app.make_carrier("/conv/c1", &[("group", "team_a", true, true)])
+    app.db_make_carrier("/conv/c1", &[("group", "team_a", true, true)])
         .await;
     let tenant = app.tenant_uuid().await;
     let root = node_id(&app, "/").await;
@@ -174,7 +174,7 @@ async fn self_referencing_link_is_a_loop() {
 #[tokio::test]
 async fn nearest_carrier_and_snapshot_policy_win() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/team", &[("group", "team_a", true, true)])
+    app.db_make_carrier("/team", &[("group", "team_a", true, true)])
         .await;
     let team = node_id(&app, "/team").await;
     app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/team'")

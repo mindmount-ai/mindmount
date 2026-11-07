@@ -119,7 +119,7 @@ async fn head_returns_headers_without_body() {
 async fn missing_folder_and_unreadable_paths() {
     let app = TestApp::spawn().await;
     assert_eq!(app.root().get_file("/missing.md").await.status(), 404);
-    app.make_carrier("/dir", &[("user", "bob", true, true)])
+    app.db_make_carrier("/dir", &[("user", "bob", true, true)])
         .await;
     let folder = app.root().get_file("/dir").await;
     assert_eq!(folder.status(), 409);
@@ -130,9 +130,9 @@ async fn missing_folder_and_unreadable_paths() {
 #[tokio::test]
 async fn implicit_folders_are_a_directory_only_to_callers_who_can_see_below_them() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/shared", &[("user", "alice", true, false)])
+    app.db_make_carrier("/shared", &[("user", "alice", true, false)])
         .await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.root().put_text("/shared/sub/x.md", "x").await;
     app.root().put_text("/private/sub/x.md", "x").await;
@@ -194,9 +194,9 @@ async fn link_to_shared(app: &TestApp, carrier_path: &str) {
 
 /// `/shared/sub` is implicit and has a descendant alice can read.
 async fn share_folder_with_alice(app: &TestApp) {
-    app.make_carrier("/shared", &[("user", "alice", true, false)])
+    app.db_make_carrier("/shared", &[("user", "alice", true, false)])
         .await;
-    app.make_carrier("/shared/sub/d", &[("user", "alice", true, false)])
+    app.db_make_carrier("/shared/sub/d", &[("user", "alice", true, false)])
         .await;
 }
 
@@ -204,9 +204,9 @@ async fn share_folder_with_alice(app: &TestApp) {
 async fn a_hidden_link_never_reveals_a_folder_behind_it() {
     let app = TestApp::spawn().await;
     share_folder_with_alice(&app).await;
-    app.make_carrier("/hid", &[("user", "bob", true, true)])
+    app.db_make_carrier("/hid", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/pub", &[("user", "alice", true, false)])
+    app.db_make_carrier("/pub", &[("user", "alice", true, false)])
         .await;
     link_to_shared(&app, "/hid").await;
     link_to_shared(&app, "/pub").await;
@@ -226,9 +226,9 @@ async fn a_hidden_link_never_reveals_a_folder_behind_it() {
 async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
     let (app, issuer) = TestApp::spawn_jwt().await;
     share_folder_with_alice(&app).await;
-    app.make_carrier("/hid", &[("user", "bob", true, true)])
+    app.db_make_carrier("/hid", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/pub", &[("user", "alice", true, false)])
+    app.db_make_carrier("/pub", &[("user", "alice", true, false)])
         .await;
     link_to_shared(&app, "/hid").await;
     link_to_shared(&app, "/pub").await;

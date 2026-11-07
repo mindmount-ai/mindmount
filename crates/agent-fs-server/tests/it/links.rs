@@ -192,7 +192,7 @@ async fn links_through_a_hidden_link_need_admin_and_land_on_the_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/team/x.md", "x").await;
     app.db_insert_anchor("/team").await;
-    app.make_carrier("/hidden", &[("user", "bob", true, true)])
+    app.db_make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/hidden/l", "/team", true).await;
 
@@ -334,9 +334,9 @@ async fn stat_on_a_link_follows_the_visibility_rules() {
     let app = TestApp::spawn().await;
     app.root().put_text("/open/f.md", "x").await;
     app.root().put_text("/vault/s.md", "x").await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/hidden", &[("user", "bob", true, true)])
+    app.db_make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
     link(&app, "/hidden/l", "/open/f.md", false).await;
     link(&app, "/to-vault", "/vault/s.md", false).await;
@@ -429,13 +429,13 @@ async fn lookup_paths(actor: &Actor<'_>, ids: Vec<uuid::Uuid>) -> Vec<String> {
 async fn links_to_unreadable_anchors(app: &TestApp) -> Vec<uuid::Uuid> {
     app.root().put_text("/team/shared/f.md", "x").await;
     app.root().put_text("/vault/v.md", "x").await;
-    app.make_carrier("/team", &[("user", "bob", true, true)])
+    app.db_make_carrier("/team", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/team/shared", &[("user", "alice", true, false)])
+    app.db_make_carrier("/team/shared", &[("user", "alice", true, false)])
         .await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
+    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/pub", &[("user", "alice", true, true)])
+    app.db_make_carrier("/pub", &[("user", "alice", true, true)])
         .await;
     let mut ids = Vec::new();
     for (path, target) in [("/pub/team", "/team"), ("/pub/vault", "/vault")] {

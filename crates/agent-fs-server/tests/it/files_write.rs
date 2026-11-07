@@ -92,7 +92,7 @@ async fn structural_conflicts() {
 async fn structural_errors_do_not_reveal_unreadable_files() {
     let app = TestApp::spawn().await;
     app.root().put_text("/secret.md", "x").await;
-    app.make_carrier("/secret.md", &[("user", "bob", true, true)])
+    app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
         .await;
     let hidden = app.user("alice").put_text("/secret.md/x.md", "x").await;
     assert_eq!(
@@ -111,7 +111,7 @@ async fn structural_errors_do_not_reveal_unreadable_files() {
 async fn implicit_folders_with_only_unreadable_contents_are_not_revealed() {
     let app = TestApp::spawn().await;
     app.root().put_text("/d/hidden.md", "x").await;
-    app.make_carrier("/d/hidden.md", &[("user", "bob", true, true)])
+    app.db_make_carrier("/d/hidden.md", &[("user", "bob", true, true)])
         .await;
     let hidden = app.user("alice").put_text("/d", "x").await;
     assert_eq!(
@@ -163,7 +163,7 @@ async fn url_paths_are_decoded_exactly_once() {
 #[tokio::test]
 async fn acl_is_enforced_and_files_keep_their_own_acl() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     assert_eq!(
         app.user("alice")
@@ -182,7 +182,7 @@ async fn acl_is_enforced_and_files_keep_their_own_acl() {
     );
 
     app.root().put_text("/secret.md", "v1").await;
-    app.make_carrier("/secret.md", &[("user", "bob", true, true)])
+    app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
         .await;
     assert_eq!(
         app.user("bob").put_text("/secret.md", "v2").await.status(),
@@ -234,7 +234,7 @@ async fn binary_content_is_stored_once_per_hash() {
 #[tokio::test]
 async fn snapshots_only_where_enabled() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/kept", &[("tenant", "*", true, true)])
+    app.db_make_carrier("/kept", &[("tenant", "*", true, true)])
         .await;
     app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/kept'")
         .await;
@@ -413,7 +413,7 @@ async fn link_to_shared_file(app: &TestApp, link_carrier: Option<&str>) {
 #[tokio::test]
 async fn structural_errors_through_an_unreadable_link_are_not_revealed() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/me", &[("user", "bob", true, true)])
+    app.db_make_carrier("/me", &[("user", "bob", true, true)])
         .await;
     link_to_shared_file(&app, Some("/me")).await;
 

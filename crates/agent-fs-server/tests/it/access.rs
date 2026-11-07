@@ -68,7 +68,7 @@ async fn default_root_acl_lets_tenant_members_read_and_write() {
 #[tokio::test]
 async fn explicit_carrier_replaces_inherited_entries() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     let alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
     let bob = caller(&app, "bob", &[], READ_WRITE_SCOPES);
@@ -85,7 +85,7 @@ async fn explicit_carrier_replaces_inherited_entries() {
 #[tokio::test]
 async fn group_read_only_grant_forbids_writes() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/team", &[("group", "team_a", true, false)])
+    app.db_make_carrier("/team", &[("group", "team_a", true, false)])
         .await;
     let carol = caller(&app, "carol", &["team_a"], READ_WRITE_SCOPES);
     assert_eq!(
@@ -101,7 +101,7 @@ async fn group_read_only_grant_forbids_writes() {
 #[tokio::test]
 async fn carrier_without_entries_is_admin_only() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/system", &[]).await;
+    app.db_make_carrier("/system", &[]).await;
     let alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
     let admin = caller(&app, "ops", &[], "fs:admin");
     assert_eq!(
@@ -154,7 +154,7 @@ async fn empty_paths_restriction_allows_nothing() {
 #[tokio::test]
 async fn principal_named_root_gets_no_root_powers() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     let impostor = caller(&app, "root", &[], READ_WRITE_SCOPES);
     assert_eq!(
@@ -172,7 +172,7 @@ async fn principal_named_root_gets_no_root_powers() {
 #[tokio::test]
 async fn unreadable_link_hides_a_readable_target() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     add_shared_dir(&app).await;
     add_link_to_shared(&app, "/private/alias", "/private").await;
@@ -190,7 +190,7 @@ async fn unreadable_link_hides_a_readable_target() {
 #[tokio::test]
 async fn hidden_link_resolving_outside_paths_is_not_found_not_forbidden() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     add_shared_dir(&app).await;
     add_link_to_shared(&app, "/private/alias", "/private").await;
@@ -213,9 +213,9 @@ async fn hidden_link_resolving_outside_paths_is_not_found_not_forbidden() {
 #[tokio::test]
 async fn readable_ids_list_root_and_group_carriers() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/team", &[("group", "team_a", true, false)])
+    app.db_make_carrier("/team", &[("group", "team_a", true, false)])
         .await;
-    app.make_carrier("/other", &[("user", "zed", true, true)])
+    app.db_make_carrier("/other", &[("user", "zed", true, true)])
         .await;
     let tenant = app.tenant_uuid().await;
     let carol = caller(&app, "carol", &["team_a"], READ_WRITE_SCOPES);

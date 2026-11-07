@@ -171,7 +171,7 @@ async fn anchor_changes_through_a_link_apply_to_the_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/team/x.md", "x").await;
     app.db_insert_anchor("/team").await;
-    app.make_carrier("/hidden", &[("user", "bob", true, true)])
+    app.db_make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/hidden/l", "/team", true).await;
 
