@@ -3,14 +3,14 @@
 pub mod proxy;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_fs_client::{Auth, Client, ClientConfig, ClientError, RetryPolicy, reqwest};
 use agent_fs_mount::attr::{Ino, ROOT_INO};
 use agent_fs_mount::core::MountCore;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::notify::RecordingNotifier;
-use agent_fs_mount::remote::RequestCounts;
+use agent_fs_mount::remote::{RequestCounts, RequestKind};
 use agent_fs_mount::{Lookup, MountConfig, OpenMode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
@@ -53,6 +53,21 @@ pub fn exclusive_mode() -> OpenMode {
 
 /// A server, a `MountCore` over it, and helpers that drive the core the way the kernel
 /// would: lookups one name at a time, then open/read/write/flush/release.
+/// How long `wait_until` waits before it fails the test.
+const WAIT_LIMIT: Duration = Duration::from_secs(5);
+/// How often `wait_until` checks again.
+const WAIT_POLL: Duration = Duration::from_millis(10);
+
+/// Waits until `ready` holds. Fails the test, naming `what`, if it does not hold within
+/// `WAIT_LIMIT`.
+pub async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(WAIT_POLL).await;
+    }
+}
+
 pub struct Harness {
     pub server: TestServer,
     pub core: MountCore,
@@ -139,6 +154,16 @@ impl Harness {
 
     pub fn counts(&self) -> RequestCounts {
         self.core.request_counts()
+    }
+
+    /// Waits until at least `ranges` ranged GETs were sent since `before` and no chunk fetch
+    /// is in flight: the read-ahead those reads started has finished.
+    pub async fn wait_for_read_ahead(&self, before: &RequestCounts, ranges: u64) {
+        wait_until("the read-ahead", || {
+            self.counts().since(before)[RequestKind::Range] >= ranges
+                && self.core.chunk_fetches_in_flight() == 0
+        })
+        .await;
     }
 
     /// Mount-relative path → inode, looking up one name at a time like the kernel.

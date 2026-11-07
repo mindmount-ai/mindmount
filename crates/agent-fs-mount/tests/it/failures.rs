@@ -177,17 +177,13 @@ async fn shutdown_saves_every_dirty_buffer_at_once() {
     let hold = h.core.hold_requests(RequestKind::Put);
     let core = h.core.clone();
     let shutdown = tokio::spawn(async move { core.shutdown(Duration::from_secs(10)).await });
-    let both_sent = async {
-        while h.counts()[RequestKind::Put] < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let concurrent = tokio::time::timeout(Duration::from_secs(2), both_sent)
-        .await
-        .is_ok();
+    common::wait_until(
+        "both saves in flight at once (one slow save must not hold up the others)",
+        || h.counts()[RequestKind::Put] >= 2,
+    )
+    .await;
     hold.release();
     let report = shutdown.await.unwrap();
-    assert!(concurrent, "one slow save must not hold up the others");
     assert_eq!((report.saved, report.failed.len()), (2, 0));
 }
 

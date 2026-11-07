@@ -1,6 +1,6 @@
 use crate::common;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use agent_fs_mount::attr::{ERRORS_FILE_INO, Kind, STATUS_FILE_INO, mtime_of};
 use agent_fs_mount::errno::Errno;
@@ -76,7 +76,10 @@ async fn a_truncate_waiting_for_release_reports_the_time_of_the_change() {
     let saved = h.put("/f.txt", "content").await;
     let server_mtime = mtime_of(&saved);
     let ino = h.ino("/f.txt").await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    common::wait_until("the clock to pass the server's mtime", || {
+        SystemTime::now() > server_mtime
+    })
+    .await;
     let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core.flush(opened.fh).await.unwrap();
     let pending = h.core.getattr(ino).await.unwrap().attr;
