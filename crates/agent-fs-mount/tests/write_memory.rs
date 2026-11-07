@@ -1,5 +1,6 @@
 //! Its own test binary: it measures the whole process's heap with a counting allocator.
 
+#[allow(dead_code)] // this binary uses only a few of the shared helpers
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};

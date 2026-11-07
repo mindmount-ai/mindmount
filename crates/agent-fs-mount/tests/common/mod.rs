@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub mod proxy;
 
 use std::sync::Arc;
@@ -317,14 +315,24 @@ pub fn no_retry_config() -> ClientConfig {
     }
 }
 
-/// A core whose server port refuses connections, with a short timeout and no retries.
-pub fn unreachable_core() -> MountCore {
+/// A core whose server port refuses connections, with a short timeout and no retries. Its
+/// cache folder is removed when this is dropped.
+pub struct UnreachableCore {
+    pub core: MountCore,
+    _cache: tempfile::TempDir,
+}
+
+pub fn unreachable_core() -> UnreachableCore {
     let client = Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config());
-    let cache = std::env::temp_dir().join(format!("agent-fs-mount-{}", uuid::Uuid::new_v4()));
-    MountCore::new(
-        MountConfig::new(FsPath::root(), cache, 1000, 1000),
+    let cache = tempfile::tempdir().unwrap();
+    let core = MountCore::new(
+        MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000),
         client,
         Arc::new(RecordingNotifier::default()),
     )
-    .unwrap()
+    .unwrap();
+    UnreachableCore {
+        core,
+        _cache: cache,
+    }
 }

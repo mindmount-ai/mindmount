@@ -275,7 +275,7 @@ async fn the_root_keeps_answering_at_once_long_after_the_failure() {
 
 #[tokio::test]
 async fn the_root_is_a_folder_while_the_server_was_never_reached() {
-    let core = common::unreachable_core();
-    let root = core.getattr(ROOT_INO).await.unwrap();
+    let unreachable = common::unreachable_core();
+    let root = unreachable.core.getattr(ROOT_INO).await.unwrap();
     assert_eq!(root.attr.kind, Kind::Dir);
 }
