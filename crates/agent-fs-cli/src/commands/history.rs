@@ -94,3 +94,84 @@ impl Text for VersionsResponse {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_client::Uuid;
+    use agent_fs_proto::api::{ChangeEntry, VersionEntry};
+    use agent_fs_proto::types::ChangeOp;
+    use chrono::{DateTime, Utc};
+
+    use super::*;
+    use crate::output::tests::printed;
+
+    const AT: &str = "2026-01-02T03:04:05Z";
+    /// `AT` as `to_rfc3339` prints it.
+    const AT_PRINTED: &str = "2026-01-02T03:04:05+00:00";
+
+    fn at() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(AT)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// A change by `actor`; `path: None` is a change the caller may not see.
+    fn change(actor: &str, op: ChangeOp, path: Option<&str>) -> ChangeEntry {
+        ChangeEntry {
+            id: 1,
+            operation_id: Uuid::nil(),
+            node_id: Uuid::nil(),
+            op,
+            path: path.map(|raw| FsPath::parse(raw).unwrap()),
+            old_path: None,
+            redacted: path.is_none(),
+            content_sha256: None,
+            size_bytes: None,
+            actor: actor.to_owned(),
+            context: None,
+            created_at: at(),
+            has_snapshot: false,
+        }
+    }
+
+    fn version(change_id: i64, op: ChangeOp, size_bytes: i64) -> VersionEntry {
+        VersionEntry {
+            change_id,
+            op,
+            created_at: at(),
+            actor: "ann".to_owned(),
+            size_bytes,
+            content_sha256: "abc".to_owned(),
+        }
+    }
+
+    #[test]
+    fn log_prints_time_actor_op_and_path_or_redacted() {
+        let log = ChangesResponse {
+            changes: vec![
+                change("ann", ChangeOp::Write, Some("/w/a.md")),
+                change("bob", ChangeOp::Delete, None),
+            ],
+            next_cursor: None,
+        };
+        assert_eq!(
+            printed(false, &log),
+            format!("{AT_PRINTED}\tann\twrite\t/w/a.md\n{AT_PRINTED}\tbob\tdelete\t<redacted>\n")
+        );
+    }
+
+    #[test]
+    fn versions_print_change_op_time_actor_and_size() {
+        let versions = VersionsResponse {
+            node_id: Uuid::nil(),
+            versions: vec![
+                version(42, ChangeOp::Write, 5),
+                version(7, ChangeOp::Create, 3),
+            ],
+        };
+        assert_eq!(
+            printed(false, &versions),
+            format!("42\twrite\t{AT_PRINTED}\tann\t5\n7\tcreate\t{AT_PRINTED}\tann\t3\n")
+        );
+    }
+}
