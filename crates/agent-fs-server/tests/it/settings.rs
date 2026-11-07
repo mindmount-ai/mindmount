@@ -126,18 +126,30 @@ async fn unset_settings_read_back_as_null_and_a_put_replaces_them() {
 }
 
 #[tokio::test]
-async fn tenant_settings_follow_the_scope_not_the_token_paths() {
+async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
     let (app, issuer) = TestApp::spawn_jwt().await;
-    let admin = issuer.token(&app.tenant, "admin", "fs:admin", Some(&["/a"]));
-    let response = app
+    let limited = issuer.token(&app.tenant, "admin", "fs:admin", Some(&["/a"]));
+    let put = |token: String| {
+        app.client
+            .put(app.url("/v1/tenant/settings"))
+            .bearer_auth(token)
+            .json(&inline_limit(10))
+            .send()
+    };
+    assert_eq!(put(limited.clone()).await.unwrap().status(), 403);
+    let get = app
         .client
-        .put(app.url("/v1/tenant/settings"))
-        .bearer_auth(&admin)
-        .json(&inline_limit(10))
+        .get(app.url("/v1/tenant/settings"))
+        .bearer_auth(&limited)
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(get.status(), 403);
+
+    let whole_tenant = issuer.token(&app.tenant, "admin", "fs:admin", Some(&["/"]));
+    assert_eq!(put(whole_tenant).await.unwrap().status(), 200);
+    let unrestricted = issuer.token(&app.tenant, "admin", "fs:admin", None);
+    assert_eq!(put(unrestricted).await.unwrap().status(), 200);
 
     let reader = issuer.token(&app.tenant, "reader", "fs:read", None);
     let denied = app

@@ -151,11 +151,12 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 |---|---|
 | `fs:read` | Read operations, subject to the ACL |
 | `fs:write` | Write operations, subject to the ACL. Use it together with `fs:read`: writes resolve and check the path first, so a token without `fs:read` gets `not_found` on every path. |
-| `fs:admin` | Manage links, anchors, ACL entries, snapshot settings and tenant settings. Bypasses the ACL, but not the token's `paths` restriction. |
+| `fs:admin` | Manage links, anchors, ACL entries, snapshot settings and tenant settings. Bypasses the ACL, but not the token's `paths` restriction. Tenant settings apply to every path, so they need a token whose `paths` cover `/` (or no `paths`). |
 
 **Validation rules:**
 
-- Signature, `iss`, `aud` and `exp` are required, with 60 s of clock skew allowed.
+- Signature, `iss`, `aud` and `exp` are required, with 60 s of clock skew allowed. `nbf`,
+  when present, is checked with the same skew.
 - Allowed algorithms: EdDSA, ES256, RS256. `none` is always rejected. HS256 is accepted
   only when explicitly configured.
 - Keys rotate by `kid` through the key set. Revocation relies on short lifetimes

@@ -101,3 +101,16 @@ fn an_unremovable_leftover_does_not_block_a_new_mount() {
     fs::set_permissions(stale.join("inner"), fs::Permissions::from_mode(0o755)).unwrap();
     assert!(mount.is_ok(), "{:?}", mount.err());
 }
+
+#[test]
+fn a_mounts_folder_is_private_to_its_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    let mount = MountDir::create(parent.path()).unwrap();
+    let mode = fs::metadata(mount.path()).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o700,
+        "cached tenant content is not for other users"
+    );
+}

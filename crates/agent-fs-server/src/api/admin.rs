@@ -2,6 +2,7 @@ use agent_fs_proto::api::{
     AclResponse, CreateLinkRequest, PutAnchorRequest, ReadableIdsResponse, SetAclRequest,
     TenantSettings,
 };
+use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -12,6 +13,7 @@ use super::extract::{
     AdminMutation, AdminScope, Mutation, PathQuery, ReadScope, Tenant, parse_query_path,
 };
 use crate::app::AppState;
+use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{BadRequest, Conflict, Forbidden, NotFound};
 use crate::store::access::check_requested_path;
@@ -22,6 +24,12 @@ use crate::store::node::SnapshotPolicy;
 use crate::store::settings as tenant_settings;
 use crate::tenancy;
 
+/// Settings apply to every path, so they address the root: a token limited to some `paths`
+/// may not read or change them (spec, scope table: `fs:admin` never bypasses `paths`).
+fn check_whole_tenant(caller: &Caller) -> AppResult<()> {
+    check_requested_path(caller, &FsPath::root())
+}
+
 #[utoipa::path(
     get, path = "/v1/tenant/settings",
     responses((status = 200, body = agent_fs_proto::api::TenantSettings), Forbidden),
@@ -29,8 +37,9 @@ use crate::tenancy;
 )]
 pub async fn get_settings(
     State(state): State<AppState>,
-    AdminScope(Tenant { id: tenant, .. }): AdminScope,
+    AdminScope(Tenant { id: tenant, caller }): AdminScope,
 ) -> AppResult<Json<TenantSettings>> {
+    check_whole_tenant(&caller)?;
     Ok(Json(tenant_settings::get(&state.db, tenant).await?))
 }
 
@@ -42,9 +51,10 @@ pub async fn get_settings(
 )]
 pub async fn put_settings(
     State(state): State<AppState>,
-    AdminScope(Tenant { id: tenant, .. }): AdminScope,
+    AdminScope(Tenant { id: tenant, caller }): AdminScope,
     body: Result<Json<TenantSettings>, JsonRejection>,
 ) -> AppResult<Json<TenantSettings>> {
+    check_whole_tenant(&caller)?;
     let Json(settings) = body.map_err(|rejection| {
         AppError::invalid_request(format!("invalid settings: {}", rejection.body_text()))
     })?;

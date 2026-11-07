@@ -1,5 +1,6 @@
 use std::fs::{DirEntry, File, OpenOptions};
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 /// Every mount's own folder is `<cache_dir>/mount-<random>`.
@@ -8,6 +9,9 @@ pub const MOUNT_DIR_PREFIX: &str = "mount-";
 pub const MOUNT_DIR_MARKER: &str = ".agent-fs-mount";
 /// A mount's folder is built under this name, then renamed to its `mount-` name.
 const STAGING_PREFIX: &str = ".creating-";
+/// A mount's folder holds cached tenant content and unsaved writes: its owner only. The
+/// shared parent keeps the umask, since mounts of other users may share it.
+const MOUNT_DIR_MODE: u32 = 0o700;
 
 /// This mount's own folder under the shared cache folder (plan "Concurrency model" rule 5).
 /// Holds an exclusive lock on its marker for the mount's lifetime; removes itself on drop.
@@ -26,7 +30,9 @@ impl MountDir {
         // see a marked folder before its marker is locked. The lock survives the rename.
         let id = uuid::Uuid::new_v4().simple().to_string();
         let staging = parent.join(format!("{STAGING_PREFIX}{id}"));
-        std::fs::create_dir(&staging)?;
+        std::fs::DirBuilder::new()
+            .mode(MOUNT_DIR_MODE)
+            .create(&staging)?;
         let path = parent.join(format!("{MOUNT_DIR_PREFIX}{id}"));
         match lock_and_publish(&staging, &path) {
             Ok(lock) => Ok(Self { path, _lock: lock }),

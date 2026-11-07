@@ -43,19 +43,27 @@ impl Precondition {
             )))
         };
         match (self, existing) {
+            (Self::None, _) | (Self::CreateOnly, None) => Ok(()),
             (Self::CreateOnly, Some(_)) => Err(AppError::version_conflict(format!(
                 "{subject} already exists"
             ))),
             (Self::IfMatch { .. } | Self::IfVersion(_), None) => Err(AppError::version_conflict(
                 format!("{subject} does not exist"),
             )),
-            (Self::IfMatch { node_id, version }, Some((id, current)))
-                if node_id != id || version != current =>
-            {
-                changed()
+            (Self::IfMatch { node_id, version }, Some((id, current))) => {
+                if node_id == id && version == current {
+                    Ok(())
+                } else {
+                    changed()
+                }
             }
-            (Self::IfVersion(expected), Some((_, current))) if expected != current => changed(),
-            _ => Ok(()),
+            (Self::IfVersion(expected), Some((_, current))) => {
+                if expected == current {
+                    Ok(())
+                } else {
+                    changed()
+                }
+            }
         }
     }
 }

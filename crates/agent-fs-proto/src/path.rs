@@ -197,6 +197,16 @@ impl FsPath {
         FsPath(format!("{base}{rest}"))
     }
 
+    /// `rebase`, refused when the result would exceed `MAX_PATH_BYTES`. A short path reached
+    /// through a link to a deep folder can rebase past the limit.
+    pub fn try_rebase(&self, from: &FsPath, to: &FsPath) -> Result<FsPath, PathError> {
+        let rebased = self.rebase(from, to);
+        if rebased.0.len() > MAX_PATH_BYTES {
+            return Err(PathError::TooLong);
+        }
+        Ok(rebased)
+    }
+
     /// Appends a relative path ("a/b/c.md"); `None` if any segment is invalid.
     pub fn join_relative(&self, relative: &str) -> Option<FsPath> {
         if relative.is_empty() {
@@ -251,6 +261,17 @@ mod tests {
 
     fn p(raw: &str) -> FsPath {
         FsPath::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn try_rebase_refuses_a_result_over_the_limit() {
+        // Segments are capped at 255 bytes, so a deep path is many short segments (4,020 bytes).
+        let deep = p(&format!("/{}", vec!["d".repeat(200); 20].join("/")));
+        assert_eq!(p("/l/abc").try_rebase(&p("/l"), &p("/z")), Ok(p("/z/abc")));
+        assert_eq!(
+            p(&format!("/l/{}", "n".repeat(100))).try_rebase(&p("/l"), &deep),
+            Err(PathError::TooLong)
+        );
     }
 
     #[test]

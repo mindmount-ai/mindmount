@@ -43,6 +43,8 @@ impl Retry {
 pub(crate) enum Deadline {
     /// The whole attempt within `request_timeout`.
     Metadata,
+    /// The whole attempt within `search_timeout`.
+    Search,
     /// The whole attempt within `request_timeout` plus `length` at the minimum upload rate;
     /// unbounded when the length is unknown.
     Upload { length: Option<u64> },
@@ -62,6 +64,13 @@ impl Call {
         Self {
             retry,
             deadline: Deadline::Metadata,
+        }
+    }
+
+    pub(crate) fn search(retry: Retry) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Search,
         }
     }
 
@@ -205,6 +214,7 @@ impl Client {
     fn total_timeout(&self, deadline: Deadline) -> Option<Duration> {
         match deadline {
             Deadline::Metadata => Some(self.config.request_timeout),
+            Deadline::Search => Some(self.config.search_timeout),
             Deadline::Upload { length } => {
                 let rate = self.config.min_upload_bytes_per_sec.max(1);
                 length
@@ -218,7 +228,7 @@ impl Client {
     fn header_deadline(&self, deadline: Deadline) -> Option<Duration> {
         match deadline {
             Deadline::Stall => Some(self.config.stall_timeout),
-            Deadline::Metadata | Deadline::Upload { .. } => None,
+            Deadline::Metadata | Deadline::Search | Deadline::Upload { .. } => None,
         }
     }
 

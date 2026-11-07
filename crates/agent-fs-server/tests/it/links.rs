@@ -1,6 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse};
+use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use common::{Actor, JwtIssuer, TestApp, count};
@@ -474,5 +475,36 @@ async fn stat_list_and_lookup_agree_on_links_to_unreadable_anchors() {
     assert_eq!(
         lookup_paths(&app.root(), ids).await,
         ["/pub/team", "/pub/vault"]
+    );
+}
+
+/// Twenty 200-byte segments: 4,020 bytes, short enough to hold a file, too deep for a
+/// 250-byte name below it.
+fn deep_folder() -> String {
+    format!("/{}", vec!["d".repeat(200); 20].join("/"))
+}
+
+#[tokio::test]
+async fn a_write_through_a_link_cannot_store_a_path_over_the_limit() {
+    let app = TestApp::spawn().await;
+    let deep = deep_folder();
+    let seeded = app.root().put_text(&format!("{deep}/seed.md"), "x").await;
+    assert!(seeded.status().is_success(), "{}", seeded.status());
+    assert_eq!(link(&app, "/l", &deep, true).await.status(), 201);
+
+    let written = app
+        .root()
+        .put_text(&format!("/l/{}", "n".repeat(250)), "x")
+        .await;
+    assert_eq!(written.status(), 400);
+    let error: ApiError = written.json().await.unwrap();
+    assert_eq!(error.code, ErrorCode::InvalidPath);
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM nodes WHERE octet_length(path) > 4096"
+        )
+        .await,
+        0
     );
 }

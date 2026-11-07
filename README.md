@@ -67,7 +67,8 @@ docker compose up -d postgres s3
 agent-fs migrate --database-url postgres://postgres:postgres@localhost:5433/agent_fs
 docker compose exec postgres psql -U postgres -d agent_fs \
   -c "CREATE ROLE agent_fs_server LOGIN PASSWORD 'change-me' IN ROLE agent_fs_app"
-agent-fs keys generate --out ./dev-keys
+agent-fs keys generate --out ./dev-keys   # refuses to replace an existing pair without --force;
+                                          # issuer.key is readable by its owner only
 AWS_ACCESS_KEY_ID=dev AWS_SECRET_ACCESS_KEY=dev agent-fs serve --config agent-fs.example.toml &
 
 export AGENT_FS_TOKEN=$(agent-fs token mint --key ./dev-keys/issuer.key \
@@ -131,7 +132,8 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` | Change only the named keys; `key=default` clears one. |
 
 `settings set` reads the current settings and writes them back with only the named keys
-changed, because the route replaces every setting.
+changed, because the route replaces every setting. Tenant settings need an `fs:admin` token without
+`paths`, or with `/` among them.
 
 An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id>` or
 `tenant:*`, the access is `r` or `rw`. For example `user:bob=rw`, `group:eng=r`,
@@ -399,7 +401,7 @@ Unknown keys are an error.
 | `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted (must be above 0) |
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
-| `range_chunk_bytes` | `1048576` | Size of a ranged read (must be above 0) |
+| `range_chunk_bytes` | `1048576` | Size of a ranged read (above 0, at most 67108864) |
 | `read_ahead_chunks` | `4` | Chunks fetched ahead of a sequential reader of a large file (0: none) |
 | `max_in_flight` | `64` | Requests to the server at the same time |
 | `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |

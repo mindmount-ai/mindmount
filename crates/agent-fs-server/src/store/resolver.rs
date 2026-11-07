@@ -187,7 +187,9 @@ pub async fn resolve(
         let mut rows = chain_rows(conn, tenant, &physical).await?;
         match evaluate_chain(requested, &physical, &traversed_links, &rows, follow_final)? {
             ChainOutcome::Follow { link, target } => {
-                physical = physical.rebase(&link.link_path, &target);
+                physical = physical
+                    .try_rebase(&link.link_path, &target)
+                    .map_err(AppError::invalid_path)?;
                 traversed_links.push(link);
             }
             ChainOutcome::Done {
