@@ -3,5 +3,6 @@
 mod admin;
 mod basics;
 mod cat;
+mod every_command;
 mod files;
 mod harness;

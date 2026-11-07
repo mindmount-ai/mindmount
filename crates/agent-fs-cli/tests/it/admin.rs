@@ -42,11 +42,19 @@ async fn acl_lock_grant_and_clear_as_seen_by_a_user() {
         .ok()
         .json();
     assert_eq!(inherited["carrier_path"], "/");
+    bob.run_stdin(&["put", "-", "/secret/plan.md"], b"bob's")
+        .await
+        .ok();
     assert_eq!(
         bob.run(&["acl", "get", "/secret"]).await.code,
         1,
         "acl get needs fs:admin"
     );
+    let forbidden = bob.run(&["--json", "acl", "get", "/secret"]).await;
+    assert_eq!(forbidden.code, 1);
+    let error: serde_json::Value = serde_json::from_str(&forbidden.stderr)
+        .unwrap_or_else(|error| panic!("stderr is not JSON ({error}): {}", forbidden.stderr));
+    assert_eq!(error["code"], "forbidden");
     assert_eq!(
         bob.run(&["acl", "readable"]).await.code,
         0,
