@@ -2,10 +2,10 @@ use crate::common;
 
 use std::time::Duration;
 
-use agent_fs_mount::OpenMode;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
-use common::Harness;
+use agent_fs_mount::{MountConfig, OpenMode};
+use common::{Harness, PAST_FRESHNESS, short_freshness};
 
 const MIB: usize = 1024 * 1024;
 const CHUNK: u64 = 256 * 1024;
@@ -16,12 +16,13 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
 }
 
+fn large_config(c: &mut MountConfig) {
+    c.whole_file_max_bytes = MIB as u64;
+    c.range_chunk_bytes = CHUNK;
+}
+
 async fn large_harness() -> Harness {
-    Harness::with_config(|c| {
-        c.whole_file_max_bytes = MIB as u64;
-        c.range_chunk_bytes = CHUNK;
-    })
-    .await
+    Harness::with_config(large_config).await
 }
 
 #[tokio::test]
@@ -158,7 +159,11 @@ async fn a_failed_read_ahead_nobody_reads_is_not_an_error() {
 
 #[tokio::test]
 async fn a_remote_save_between_chunks_fails_the_read_instead_of_mixing_versions() {
-    let h = large_harness().await;
+    let h = Harness::with_config(|c| {
+        large_config(c);
+        short_freshness(c);
+    })
+    .await;
     h.put("/big.bin", pattern(4 * MIB, 3)).await;
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
@@ -170,7 +175,7 @@ async fn a_remote_save_between_chunks_fails_the_read_instead_of_mixing_versions(
     );
     assert!(h.core.error_log_text().contains("ESTALE"));
     h.core.release(opened.fh).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     assert_eq!(h.read_file("/big.bin").await.unwrap(), pattern(4 * MIB, 4));
 }
 

@@ -7,7 +7,7 @@ use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, append_mode, p, write_mode};
+use common::{Harness, PAST_FRESHNESS, append_mode, p, write_mode};
 
 fn csv(rows: usize) -> Vec<u8> {
     (0..rows)
@@ -96,11 +96,11 @@ async fn appends_after_an_fsync_continue_from_the_new_version() {
 
 #[tokio::test]
 async fn an_append_to_a_file_changed_elsewhere_is_rejected() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/log.txt", "a\n").await;
     h.read_file("/log.txt").await.unwrap();
     h.put("/log.txt", "rewritten\n").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     assert_eq!(
         append_line(&h, "/log.txt", b"b\n").await,
         Err(Errno::ESTALE)

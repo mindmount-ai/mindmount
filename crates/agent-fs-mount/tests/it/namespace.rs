@@ -7,7 +7,7 @@ use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Lookup, OpenMode, SetAttr};
 use bytes::Bytes;
-use common::{Harness, p, truncate_mode, write_mode};
+use common::{Harness, PAST_FRESHNESS, p, truncate_mode, write_mode};
 
 /// Editor-style save: write a temp file next to the target, then rename it over the target.
 async fn editor_save(h: &Harness, path: &str, content: &[u8]) -> Result<(), Errno> {
@@ -37,11 +37,11 @@ async fn an_editor_save_is_one_upload_and_one_move() {
 
 #[tokio::test]
 async fn replacing_a_target_changed_elsewhere_is_rejected() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/doc.md", "v1").await;
     h.read_file("/doc.md").await.unwrap();
     h.put("/doc.md", "v2 from elsewhere").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     assert_eq!(
         editor_save(&h, "/doc.md", b"my edit").await,
         Err(Errno::ESTALE)
@@ -123,11 +123,11 @@ async fn replacing_an_open_file_orphans_it() {
 
 #[tokio::test]
 async fn unlinking_a_file_changed_elsewhere_is_rejected() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/f.txt", "v1").await;
     h.read_file("/f.txt").await.unwrap();
     h.put("/f.txt", "v2").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     h.ino("/f.txt").await;
     assert_eq!(h.core.unlink(ROOT_INO, "f.txt").await, Err(Errno::ESTALE));
     assert_eq!(h.server_bytes("/f.txt").await, b"v2");
@@ -612,7 +612,7 @@ async fn a_folder_moved_into_a_new_folder_is_listed_there() {
 
 #[tokio::test]
 async fn getattr_of_an_unlinked_open_file_answers_from_its_buffer() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/f.txt", "abc").await;
     let ino = h.ino("/f.txt").await;
     let opened = h.core.open(ino, write_mode()).await.unwrap();
@@ -621,7 +621,7 @@ async fn getattr_of_an_unlinked_open_file_answers_from_its_buffer() {
         .await
         .unwrap();
     h.core.unlink(ROOT_INO, "f.txt").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let before = h.counts();
     let attr = h.core.getattr(ino).await.unwrap().attr;
     assert_eq!((attr.ino, attr.size), (ino, 7));

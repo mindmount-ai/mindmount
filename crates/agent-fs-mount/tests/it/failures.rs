@@ -8,7 +8,7 @@ use agent_fs_mount::names::STATUS_DIR_NAME;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Kind, Lookup};
 use common::proxy::Mode;
-use common::{Harness, write_mode};
+use common::{Harness, PAST_FRESHNESS, short_freshness, write_mode};
 
 /// A new file `name` in the mount root holding `content`, not uploaded yet.
 async fn dirty_file(h: &Harness, name: &str, content: &'static [u8]) -> u64 {
@@ -202,12 +202,9 @@ async fn the_status_file_shows_the_token_expiry() {
     );
 }
 
-/// Past the metadata freshness window (1 s by default), so the next `getattr` asks again.
-const PAST_FRESHNESS: Duration = Duration::from_millis(1100);
-
 #[tokio::test]
 async fn the_root_and_the_status_file_stay_reachable_while_the_server_is_down() {
-    let (h, proxy) = Harness::behind_proxy().await;
+    let (h, proxy) = Harness::behind_proxy_with(short_freshness).await;
     h.put("/a", "x").await;
     let before = h.core.getattr(ROOT_INO).await.unwrap();
     let a = h.ino("/a").await;
@@ -238,7 +235,7 @@ async fn the_root_and_the_status_file_stay_reachable_while_the_server_is_down() 
 
 #[tokio::test]
 async fn the_root_answers_at_once_while_the_server_is_known_to_be_down() {
-    let (h, proxy) = Harness::behind_proxy().await;
+    let (h, proxy) = Harness::behind_proxy_with(short_freshness).await;
     h.put("/a", "x").await;
     h.core.getattr(ROOT_INO).await.unwrap();
     proxy.set(Mode::Hang);
@@ -260,7 +257,7 @@ const LONG_AFTER_FAILURE: Duration = Duration::from_millis(5500);
 
 #[tokio::test]
 async fn the_root_keeps_answering_at_once_long_after_the_failure() {
-    let (h, proxy) = Harness::behind_proxy().await;
+    let (h, proxy) = Harness::behind_proxy_with(short_freshness).await;
     h.put("/a", "x").await;
     h.core.getattr(ROOT_INO).await.unwrap();
     proxy.set(Mode::Hang);

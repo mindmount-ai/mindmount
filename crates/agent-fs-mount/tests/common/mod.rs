@@ -51,6 +51,16 @@ pub fn exclusive_mode() -> OpenMode {
     }
 }
 
+/// A metadata freshness window short enough to wait past cheaply (the default is 1 s).
+pub const SHORT_FRESHNESS: Duration = Duration::from_millis(250);
+/// Past `SHORT_FRESHNESS` with room for a loaded box: the next lookup or getattr asks again.
+pub const PAST_FRESHNESS: Duration = Duration::from_millis(500);
+
+/// Gives the mount `SHORT_FRESHNESS`, for tests that wait for a record to expire.
+pub fn short_freshness(config: &mut MountConfig) {
+    config.metadata_freshness = SHORT_FRESHNESS;
+}
+
 /// How long `wait_until` waits before it fails the test.
 const WAIT_LIMIT: Duration = Duration::from_secs(5);
 /// How often `wait_until` checks again.
@@ -84,6 +94,10 @@ impl Harness {
         Self::build(None, customize).await
     }
 
+    pub async fn with_short_freshness() -> Self {
+        Self::with_config(short_freshness).await
+    }
+
     pub async fn as_user(principal: &str) -> Self {
         Self::build(Some(principal), |_| {}).await
     }
@@ -107,6 +121,13 @@ impl Harness {
     /// A mount whose requests go through a breakable proxy, with 1 s timeouts and no client
     /// retries (so the mount's own retry rules are what the test sees).
     pub async fn behind_proxy() -> (Harness, proxy::Proxy) {
+        Self::behind_proxy_with(|_| {}).await
+    }
+
+    /// `behind_proxy` with the mount's config adjusted by `customize`.
+    pub async fn behind_proxy_with(
+        customize: impl FnOnce(&mut MountConfig),
+    ) -> (Harness, proxy::Proxy) {
         let server = TestServer::spawn().await;
         let proxy = proxy::Proxy::start(&server.base_url).await;
         let client = Client::with_config(
@@ -114,7 +135,7 @@ impl Harness {
             server.open_auth(None, &[]),
             no_retry_config(),
         );
-        (Self::over(server, client, |_| {}), proxy)
+        (Self::over(server, client, customize), proxy)
     }
 
     fn over(server: TestServer, client: Client, customize: impl FnOnce(&mut MountConfig)) -> Self {

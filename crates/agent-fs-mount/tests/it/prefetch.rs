@@ -8,7 +8,7 @@ use agent_fs_mount::OpenMode;
 use agent_fs_mount::attr::{Ino, Kind};
 use agent_fs_mount::remote::{Hold, RequestKind};
 use agent_fs_proto::api::WriteBatchItem;
-use common::{Harness, exclusive_mode, p, truncate_mode, write_mode};
+use common::{Harness, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mode};
 use tokio::task::JoinHandle;
 
 /// 4 × 4 × 4 folders with 2 small text files each (128 files, 84 folders).
@@ -243,13 +243,10 @@ async fn this_mounts_own_changes_show_up_inside_a_walk() {
 
 #[tokio::test]
 async fn a_walk_longer_than_the_freshness_window_reads_the_subtree_again() {
-    let h = Harness::with_config(|config| {
-        config.metadata_freshness = std::time::Duration::from_millis(200);
-    })
-    .await;
+    let h = Harness::with_short_freshness().await;
     seed_tree(&h).await;
     start_walk(&h).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let before = h.counts();
     h.names_at(DEEP_FOLDER).await;
     let used = h.counts().since(&before);

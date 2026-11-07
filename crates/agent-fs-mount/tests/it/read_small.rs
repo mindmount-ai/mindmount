@@ -1,12 +1,10 @@
 use crate::common;
 
-use std::time::Duration;
-
 use agent_fs_mount::OpenMode;
 use agent_fs_mount::attr::STATUS_FILE_INO;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
-use common::{Harness, p};
+use common::{Harness, PAST_FRESHNESS, p, short_freshness};
 
 #[tokio::test]
 async fn reads_a_small_file() {
@@ -30,10 +28,10 @@ async fn a_second_open_within_freshness_sends_no_request_and_keeps_the_page_cach
 
 #[tokio::test]
 async fn after_freshness_a_lookup_refreshes_the_record_so_open_sends_no_request() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/a.txt", "hello").await;
     h.read_file("/a.txt").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let ino = h.ino("/a.txt").await; // lookup refreshes the record (1 stat)
     let before = h.counts();
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
@@ -48,12 +46,12 @@ async fn after_freshness_a_lookup_refreshes_the_record_so_open_sends_no_request(
 
 #[tokio::test]
 async fn a_stale_record_at_open_costs_one_stat_and_reuses_the_cached_copy() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/a.txt", "hello").await;
     let ino = h.ino("/a.txt").await;
     h.read_file("/a.txt").await.unwrap();
     let cached = h.cached_content_files();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let before = h.counts();
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let spent = h.counts().since(&before);
@@ -82,13 +80,17 @@ async fn a_stale_record_at_open_costs_one_stat_and_reuses_the_cached_copy() {
 #[tokio::test]
 async fn a_cached_file_grown_past_the_whole_file_limit_downloads_no_body_at_open() {
     const WHOLE_FILE_MAX_BYTES: u64 = 16;
-    let h = Harness::with_config(|config| config.whole_file_max_bytes = WHOLE_FILE_MAX_BYTES).await;
+    let h = Harness::with_config(|config| {
+        config.whole_file_max_bytes = WHOLE_FILE_MAX_BYTES;
+        short_freshness(config);
+    })
+    .await;
     h.put("/a.txt", "small").await;
     let ino = h.ino("/a.txt").await;
     h.read_file("/a.txt").await.unwrap();
     h.put("/a.txt", "x".repeat(4 * WHOLE_FILE_MAX_BYTES as usize))
         .await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let before = h.counts();
     let opened = h.core.open(ino, OpenMode::read_only()).await;
     let spent = h.counts().since(&before);
@@ -143,12 +145,12 @@ async fn a_first_open_that_fetches_a_newer_version_drops_the_kernels_size() {
 
 #[tokio::test]
 async fn a_remote_change_drops_the_kernel_copy_and_reads_whole_new_content() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/a.txt", "old").await;
     let ino = h.ino("/a.txt").await;
     h.read_file("/a.txt").await.unwrap();
     h.put("/a.txt", "a much longer new version").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     assert!(!opened.keep_cache);
     assert!(
