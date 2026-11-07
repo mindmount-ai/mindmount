@@ -4,6 +4,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{MoveRequest, MoveResponse};
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use common::{Actor, TestApp, count, etag_of, p};
@@ -126,12 +127,12 @@ async fn a_delete_key_reused_for_another_path_or_operation_is_refused() {
     );
 
     let other_delete = delete_if_match(&app.root(), "/b.md", &b, key).await;
-    assert_eq!(other_delete.status(), 412);
+    common::assert_refused(other_delete, 412, ErrorCode::VersionConflict).await;
     assert_eq!(app.root().get_file("/b.md").await.status(), 200);
 
     let put = put_keyed(&app.root(), "/a.md", "y", key).await;
-    assert_eq!(put.status(), 412);
-    assert_eq!(app.root().get_file("/a.md").await.status(), 404);
+    common::assert_refused(put, 412, ErrorCode::VersionConflict).await;
+    common::assert_refused(app.root().get_file("/a.md").await, 404, ErrorCode::NotFound).await;
 }
 
 #[tokio::test]
@@ -201,7 +202,7 @@ async fn a_retried_delete_replays_204() {
         .send()
         .await
         .unwrap();
-    assert_eq!(without_key.status(), 404);
+    common::assert_refused(without_key, 404, ErrorCode::NotFound).await;
 }
 
 #[tokio::test]
@@ -280,11 +281,16 @@ async fn a_key_reused_for_another_path_is_refused_without_a_replay() {
     .send()
     .await
     .unwrap();
-    assert_eq!(elsewhere.status(), 412);
-    assert_eq!(app.root().get_file("/open.md").await.status(), 404);
+    common::assert_refused(elsewhere, 412, ErrorCode::VersionConflict).await;
+    common::assert_refused(
+        app.root().get_file("/open.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 
     let moved = move_keyed(&alice, "/open.md", "/moved.md", key).await;
-    assert_eq!(moved.status(), 404);
+    common::assert_refused(moved, 404, ErrorCode::NotFound).await;
 }
 
 #[tokio::test]
@@ -298,21 +304,21 @@ async fn another_principal_or_tenant_never_replays_a_key() {
             .status(),
         200
     );
-    assert_eq!(
-        put_if_match(&app.user("bob"), "/k.md", &base, "v2", key)
-            .await
-            .status(),
-        412
-    );
+    common::assert_refused(
+        put_if_match(&app.user("bob"), "/k.md", &base, "v2", key).await,
+        412,
+        ErrorCode::VersionConflict,
+    )
+    .await;
 
     let other = TestApp::spawn().await;
     other.root().put_text("/k.md", "v1").await;
-    assert_eq!(
-        put_if_match(&other.root(), "/k.md", &base, "v2", key)
-            .await
-            .status(),
-        412
-    );
+    common::assert_refused(
+        put_if_match(&other.root(), "/k.md", &base, "v2", key).await,
+        412,
+        ErrorCode::VersionConflict,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -329,8 +335,8 @@ async fn a_replay_never_answers_for_a_put_the_caller_can_no_longer_see() {
     );
     app.restrict("/private", "bob").await;
     let retry = put_if_match(&alice, "/private/k.md", &base, "v2", key).await;
-    assert_eq!(retry.status(), 404);
     assert!(retry.headers().get("etag").is_none());
+    common::assert_refused(retry, 404, ErrorCode::NotFound).await;
 }
 
 #[tokio::test]
@@ -347,12 +353,12 @@ async fn a_replay_never_answers_for_a_delete_the_caller_can_no_longer_see() {
         204
     );
     app.restrict("/private", "bob").await;
-    assert_eq!(
-        delete_if_match(&alice, "/private/d.md", &etag, key)
-            .await
-            .status(),
-        404
-    );
+    common::assert_refused(
+        delete_if_match(&alice, "/private/d.md", &etag, key).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -368,12 +374,12 @@ async fn a_replay_never_answers_for_a_move_the_caller_can_no_longer_see() {
         200
     );
     app.restrict("/private", "bob").await;
-    assert_eq!(
-        move_keyed(&alice, "/private/a.md", "/private/b.md", key)
-            .await
-            .status(),
-        404
-    );
+    common::assert_refused(
+        move_keyed(&alice, "/private/a.md", "/private/b.md", key).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -386,12 +392,12 @@ async fn an_expired_key_is_not_replayed() {
         "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
     )
     .await;
-    assert_eq!(
-        put_if_match(&app.root(), "/k.md", &base, "v2", key)
-            .await
-            .status(),
-        412
-    );
+    common::assert_refused(
+        put_if_match(&app.root(), "/k.md", &base, "v2", key).await,
+        412,
+        ErrorCode::VersionConflict,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -405,5 +411,5 @@ async fn a_malformed_key_is_rejected() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 400);
+    common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
 }

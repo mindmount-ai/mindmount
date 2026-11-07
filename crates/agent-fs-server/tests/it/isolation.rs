@@ -15,6 +15,7 @@ use agent_fs_proto::api::{
     ReadableIdsResponse, RestoreRequest, SetAclRequest, SetMetadataRequest, TenantSettings,
     TreeResponse, VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use reqwest::{Method, RequestBuilder, Response};
@@ -56,6 +57,10 @@ impl Probe<'_> {
     fn file(&self, method: Method, fs_path: &str) -> RequestBuilder {
         self.request(method, "/v1/files/{*path}", &Actor::file_url(fs_path))
     }
+}
+
+async fn sent(request: RequestBuilder) -> Response {
+    request.send().await.unwrap()
 }
 
 async fn status_of(request: RequestBuilder) -> u16 {
@@ -195,37 +200,48 @@ async fn changes_of(probe: &Probe<'_>) -> ChangesResponse {
 /// is empty, so each one must answer as if A's data did not exist.
 async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     for path in [SECRET_PATH, "/me/kept/secret.md"] {
-        assert_eq!(
-            status_of(b.file(Method::GET, path)).await,
+        // GET {path}
+        common::assert_refused(
+            sent(b.file(Method::GET, path)).await,
             404,
-            "GET {path}"
-        );
+            ErrorCode::NotFound,
+        )
+        .await;
         assert_eq!(
             status_of(b.file(Method::HEAD, path)).await,
             404,
             "HEAD {path}"
         );
-        assert_eq!(
-            status_of(b.file(Method::GET, path).header("if-match", "*")).await,
+        // GET {path} with If-Match
+        common::assert_refused(
+            sent(b.file(Method::GET, path).header("if-match", "*")).await,
             404,
-            "GET {path} with If-Match"
-        );
+            ErrorCode::NotFound,
+        )
+        .await;
     }
     let snapshot = b.request(
         Method::GET,
         "/v1/files/{*path}",
         &format!("{}?at_change={}", Actor::file_url(SECRET_PATH), a.change_id),
     );
-    assert_eq!(status_of(snapshot).await, 404, "a snapshot of A's change");
+    // a snapshot of A's change
+    common::assert_refused(sent(snapshot).await, 404, ErrorCode::NotFound).await;
     let presigned = b.request(
         Method::GET,
         "/v1/files/{*path}",
         &format!("{}?redirect=presigned", Actor::file_url(BLOB_PATH)),
     );
     let presigned = presigned.send().await.unwrap();
-    assert_eq!(presigned.status(), 404, "no presigned URL for A's blob");
     assert!(presigned.headers().get("location").is_none());
-    assert_eq!(status_of(b.file(Method::DELETE, SECRET_PATH)).await, 404);
+    // no presigned URL for A's blob
+    common::assert_refused(presigned, 404, ErrorCode::NotFound).await;
+    common::assert_refused(
+        sent(b.file(Method::DELETE, SECRET_PATH)).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     let append = b
         .request(
             Method::POST,
@@ -234,12 +250,13 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         )
         .header("if-match", a.secret.etag.clone().unwrap())
         .body("x");
-    assert_eq!(status_of(append).await, 404, "append to A's file");
+    // append to A's file
+    common::assert_refused(sent(append).await, 404, ErrorCode::NotFound).await;
 
     let stat = b
         .request(Method::GET, "/v1/stat", "/v1/stat")
         .query(&[("path", SECRET_PATH)]);
-    assert_eq!(status_of(stat).await, 404);
+    common::assert_refused(sent(stat).await, 404, ErrorCode::NotFound).await;
     let root: ListResponse = json_of(
         b.request(Method::GET, "/v1/list", "/v1/list")
             .query(&[("path", "/")]),
@@ -249,7 +266,7 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     let kept = b
         .request(Method::GET, "/v1/list", "/v1/list")
         .query(&[("path", "/kept")]);
-    assert_eq!(status_of(kept).await, 404);
+    common::assert_refused(sent(kept).await, 404, ErrorCode::NotFound).await;
     let tree: TreeResponse = json_of(
         b.request(Method::GET, "/v1/tree", "/v1/tree")
             .query(&[("path", "/")]),
@@ -378,11 +395,11 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     let versions_by_path = b
         .request(Method::GET, "/v1/versions", "/v1/versions")
         .query(&[("path", SECRET_PATH)]);
-    assert_eq!(status_of(versions_by_path).await, 404);
+    common::assert_refused(sent(versions_by_path).await, 404, ErrorCode::NotFound).await;
     let versions_by_node = b
         .request(Method::GET, "/v1/versions", "/v1/versions")
         .query(&[("node_id", a.secret.node_id.unwrap().to_string())]);
-    assert_eq!(status_of(versions_by_node).await, 404);
+    common::assert_refused(sent(versions_by_node).await, 404, ErrorCode::NotFound).await;
     for path in [Some(p("/stolen.md")), None] {
         let restore = RestoreRequest {
             change_id: a.change_id,
@@ -392,7 +409,7 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         let restored = b
             .request(Method::POST, "/v1/restore", "/v1/restore")
             .json(&restore);
-        assert_eq!(status_of(restored).await, 404);
+        common::assert_refused(sent(restored).await, 404, ErrorCode::NotFound).await;
     }
 
     let edit = EditRequest {
@@ -402,10 +419,12 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
         replace_all: false,
         if_version: None,
     };
-    assert_eq!(
-        status_of(b.request(Method::POST, "/v1/edit", "/v1/edit").json(&edit)).await,
-        404
-    );
+    common::assert_refused(
+        sent(b.request(Method::POST, "/v1/edit", "/v1/edit").json(&edit)).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     let metadata = SetMetadataRequest {
         path: p(SECRET_PATH),
         metadata: serde_json::json!({"stolen": true}),
@@ -414,17 +433,19 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     let patched = b
         .request(Method::PATCH, "/v1/metadata", "/v1/metadata")
         .json(&metadata);
-    assert_eq!(status_of(patched).await, 404);
+    common::assert_refused(sent(patched).await, 404, ErrorCode::NotFound).await;
     let moved = MoveRequest {
         from: p("/kept"),
         to: p("/taken"),
         overwrite: false,
         target_if_match: None,
     };
-    assert_eq!(
-        status_of(b.request(Method::POST, "/v1/move", "/v1/move").json(&moved)).await,
-        404
-    );
+    common::assert_refused(
+        sent(b.request(Method::POST, "/v1/move", "/v1/move").json(&moved)).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     let conditional = MoveRequest {
         from: p("/kept/secret.md"),
         to: p(SECRET_PATH),
@@ -436,20 +457,22 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
                 .expect("the seeded secret has an ETag"),
         ),
     };
-    assert_eq!(
-        status_of(
+    // a conditional replace of A's file
+    common::assert_refused(
+        sent(
             b.request(Method::POST, "/v1/move", "/v1/move")
-                .json(&conditional)
+                .json(&conditional),
         )
         .await,
         404,
-        "a conditional replace of A's file"
-    );
+        ErrorCode::NotFound,
+    )
+    .await;
     let folder = DeleteFolderRequest { path: p("/kept") };
     let deleted = b
         .request(Method::POST, "/v1/delete-folder", "/v1/delete-folder")
         .json(&folder);
-    assert_eq!(status_of(deleted).await, 404);
+    common::assert_refused(sent(deleted).await, 404, ErrorCode::NotFound).await;
 
     let cross_link = CreateLinkRequest {
         path: p("/into-a"),
@@ -459,23 +482,28 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     let linked = b
         .request(Method::POST, "/v1/links", "/v1/links")
         .json(&cross_link);
-    assert_eq!(
-        status_of(linked).await,
-        404,
-        "a link target never resolves in another tenant"
-    );
+    // a link target never resolves in another tenant
+    common::assert_refused(sent(linked).await, 404, ErrorCode::NotFound).await;
     let unlinked = b
         .request(Method::DELETE, "/v1/links", "/v1/links")
         .query(&[("path", LINK_PATH)]);
-    assert_eq!(status_of(unlinked).await, 404);
+    common::assert_refused(sent(unlinked).await, 404, ErrorCode::NotFound).await;
     for route in ["/v1/anchors", "/v1/acl"] {
         let removed = |path: &str| {
             b.request(Method::DELETE, route, route)
                 .query(&[("path", path)])
         };
+        let kept =
+            common::assert_refused(sent(removed("/kept")).await, 400, ErrorCode::InvalidRequest)
+                .await;
+        let never = common::assert_refused(
+            sent(removed(NEVER_EXISTED)).await,
+            400,
+            ErrorCode::InvalidRequest,
+        )
+        .await;
         assert_eq!(
-            status_of(removed("/kept")).await,
-            status_of(removed(NEVER_EXISTED)).await,
+            kept.message, never.message,
             "DELETE {route} answers as for a path B never had"
         );
     }
@@ -672,11 +700,8 @@ async fn probe_names_b_now_owns(
         before.change_id
     );
     let stolen = b.request(Method::GET, "/v1/files/{*path}", &snapshot_url);
-    assert_eq!(
-        status_of(stolen).await,
-        404,
-        "A's change id is no snapshot of B's file"
-    );
+    // A's change id is no snapshot of B's file
+    common::assert_refused(sent(stolen).await, 404, ErrorCode::NotFound).await;
     let own = a
         .request(Method::GET, "/v1/files/{*path}", &snapshot_url)
         .send()
@@ -779,7 +804,7 @@ async fn jwt_tenant_cannot_be_overridden_by_headers() {
         .send()
         .await
         .unwrap();
-    assert_eq!(sneaky.status(), 404);
+    common::assert_refused(sneaky, 404, ErrorCode::NotFound).await;
     let unauthenticated = app
         .client
         .get(app.url(&Actor::file_url("/x.md")))
@@ -787,5 +812,5 @@ async fn jwt_tenant_cannot_be_overridden_by_headers() {
         .send()
         .await
         .unwrap();
-    assert_eq!(unauthenticated.status(), 401);
+    common::assert_refused(unauthenticated, 401, ErrorCode::Unauthenticated).await;
 }

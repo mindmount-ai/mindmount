@@ -15,6 +15,7 @@ use agent_fs_proto::api::{
     AclEntry, EditRequest, MoveRequest, PrincipalType, RestoreRequest, SetAclRequest,
     VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
@@ -163,6 +164,13 @@ fn numbered(prefix: &str) -> Vec<String> {
         .collect()
 }
 
+/// The status and, for a refusal, the error body's `code`.
+async fn status_and_code(response: reqwest::Response) -> (u16, Option<String>) {
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap();
+    (status, body["code"].as_str().map(str::to_owned))
+}
+
 #[tokio::test]
 async fn file_and_folder_creation_race_has_one_winner() {
     let app = TestApp::spawn().await;
@@ -173,13 +181,18 @@ async fn file_and_folder_creation_race_has_one_winner() {
             let child = format!("{parent}/child.md");
             let (as_file, as_folder) =
                 tokio::join!(file.put_text(&parent, "x"), folder.put_text(&child, "x"));
-            (as_file.status().as_u16(), as_folder.status().as_u16())
+            (
+                status_and_code(as_file).await,
+                status_and_code(as_folder).await,
+            )
         }
     });
     for (as_file, as_folder) in join_all(pairs).await {
-        let mut statuses = [as_file, as_folder];
-        statuses.sort_unstable();
-        assert_eq!(statuses, [201, 409], "file {as_file}, folder {as_folder}");
+        match (&as_file, &as_folder) {
+            ((201, _), (409, Some(code))) => assert_eq!(code, "not_a_directory"),
+            ((409, Some(code)), (201, _)) => assert_eq!(code, "is_a_directory"),
+            _ => panic!("file {as_file:?}, folder {as_folder:?}"),
+        }
     }
     assert_no_file_ancestors(&app).await;
 }
@@ -405,11 +418,13 @@ async fn acl_changes_during_writes_keep_invariant_six() {
         assert!(written.iter().all(|s| *s == 201), "{written:?}");
         assert_carrier_invariant(&app).await;
         for path in numbered("/team/f") {
-            assert_eq!(
-                app.user("alice").get_file(&path).await.status(),
+            // {path}
+            common::assert_refused(
+                app.user("alice").get_file(&path).await,
                 404,
-                "{path}"
-            );
+                ErrorCode::NotFound,
+            )
+            .await;
             assert_eq!(
                 app.user("bob").get_file(&path).await.status(),
                 200,
@@ -495,7 +510,7 @@ async fn blob_only_in_a_snapshot(app: &TestApp) -> i64 {
     versions.versions.last().unwrap().change_id
 }
 
-async fn restore_in_place(app: &TestApp, change_id: i64) -> u16 {
+async fn restore_in_place(app: &TestApp, change_id: i64) -> reqwest::Response {
     let body = RestoreRequest {
         change_id,
         path: None,
@@ -507,8 +522,6 @@ async fn restore_in_place(app: &TestApp, change_id: i64) -> u16 {
         .send()
         .await
         .unwrap()
-        .status()
-        .as_u16()
 }
 
 /// Restore reads the snapshot first and writes in a second transaction. Holding the file's
@@ -537,7 +550,7 @@ async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
         swept, 0,
         "the blob restore touched is inside the grace period"
     );
-    assert_eq!(restored, 200);
+    assert_eq!(restored.status(), 200);
     let body = app
         .root()
         .get_file("/kept/r.bin")
@@ -601,7 +614,8 @@ async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
     };
     let (restored, swept) = tokio::join!(restore_in_place(&app, change_id), finish_sweep);
     assert_eq!(swept, 1);
-    assert_eq!(restored, 404, "the snapshot was pruned under the restore");
+    // the snapshot was pruned under the restore
+    common::assert_refused(restored, 404, ErrorCode::NotFound).await;
     let body = app
         .root()
         .get_file("/kept/r.bin")
@@ -639,7 +653,7 @@ async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
         held.commit().await.unwrap();
     };
     let (restored, ()) = tokio::join!(restore_in_place(&app, change_id), swap_while_parked);
-    assert_eq!(restored, 412);
+    common::assert_refused(restored, 412, ErrorCode::VersionConflict).await;
     let body = app
         .root()
         .get_file("/kept/r.bin")

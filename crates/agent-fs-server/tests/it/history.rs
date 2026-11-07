@@ -4,8 +4,10 @@ use agent_fs_proto::api::{
     AclEntry, ChangesResponse, CreateLinkRequest, EditRequest, MoveRequest, PrincipalType,
     PutAnchorRequest, RestoreRequest, SetAclRequest, TenantSettings, VersionsResponse,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::types::{ChangeOp, EntryMeta};
 use agent_fs_proto::wire::CONTEXT_HEADER;
+use agent_fs_server::store::access::OUTSIDE_PATHS;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count, p};
@@ -313,7 +315,7 @@ async fn a_hidden_link_does_not_reveal_its_targets_history() {
         .send()
         .await
         .unwrap();
-    assert_eq!(hidden.status(), 404);
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let through_link = changes(app.user("bob"), "/kb/sec/alias", true).await;
     assert_eq!(
         through_link.changes[0].path.as_ref().unwrap().as_str(),
@@ -380,9 +382,11 @@ async fn the_token_paths_fence_the_requested_and_the_physical_path() {
 
     let fenced = jwt.token(&app.tenant, "agent", ADMIN_SCOPES, Some(&["/work"]));
     let outside = changes_as(&app, &fenced, &[("path", "/private")]).await;
-    assert_eq!(outside.status(), 403);
+    let refused = common::assert_refused(outside, 403, ErrorCode::Forbidden).await;
+    assert_eq!(refused.message, OUTSIDE_PATHS);
     let through_link = changes_as(&app, &fenced, &[("path", "/work/alias")]).await;
-    assert_eq!(through_link.status(), 403);
+    let refused = common::assert_refused(through_link, 403, ErrorCode::Forbidden).await;
+    assert_eq!(refused.message, OUTSIDE_PATHS);
 
     let log: ChangesResponse =
         changes_as(&app, &fenced, &[("path", "/work"), ("recursive", "true")])
@@ -597,7 +601,7 @@ async fn snapshots_of_a_previous_file_at_the_same_path_are_not_served() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 404);
+    common::assert_refused(response, 404, ErrorCode::NotFound).await;
 }
 
 #[tokio::test]
@@ -631,7 +635,7 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
         },
     )
     .await;
-    assert_eq!(no_path.status(), 400);
+    common::assert_refused(no_path, 400, ErrorCode::InvalidRequest).await;
     let restored = restore(
         app.root(),
         &RestoreRequest {
@@ -670,11 +674,11 @@ async fn restore_checks_versions_and_snapshot_visibility() {
     };
 
     let stale = restore(app.root(), &restore_first(None, Some(1))).await;
-    assert_eq!(stale.status(), 412);
+    common::assert_refused(stale, 412, ErrorCode::VersionConflict).await;
 
     app.restrict("/kept", "bob").await;
     let hidden = restore(app.user("alice"), &restore_first(Some("/mine.md"), None)).await;
-    assert_eq!(hidden.status(), 404);
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let ok = restore(app.root(), &restore_first(None, Some(2))).await;
     assert_eq!(ok.status(), 200);
     assert_eq!(
@@ -728,7 +732,7 @@ async fn versions_of_a_folder_answer_is_a_directory() {
     app.anchor("/kept", Some(true)).await;
     app.root().put_text("/kept/a.md", "v1").await;
     let folder = versions(app.root(), &[("path", "/kept".to_owned())]).await;
-    assert_eq!(folder.status(), 409);
+    common::assert_refused(folder, 409, ErrorCode::IsADirectory).await;
 }
 
 #[tokio::test]
@@ -742,19 +746,19 @@ async fn a_hidden_link_does_not_reach_versions_snapshots_or_restore() {
 
     let alice = || app.user("alice");
     let listed = versions(alice(), &[("path", "/kb/sec/alias/a.md".to_owned())]).await;
-    assert_eq!(listed.status(), 404);
+    common::assert_refused(listed, 404, ErrorCode::NotFound).await;
     let snapshot = alice()
         .request(Method::GET, &snapshot_url("/kb/sec/alias/a.md", change_id))
         .send()
         .await
         .unwrap();
-    assert_eq!(snapshot.status(), 404);
+    common::assert_refused(snapshot, 404, ErrorCode::NotFound).await;
     let body = RestoreRequest {
         change_id,
         path: Some(p("/kb/sec/alias/copy.md")),
         if_version: None,
     };
-    assert_eq!(restore(alice(), &body).await.status(), 404);
+    common::assert_refused(restore(alice(), &body).await, 404, ErrorCode::NotFound).await;
 
     let through_link = versions_at(app.user("bob"), "/kb/sec/alias/a.md").await;
     assert_eq!(through_link.versions.len(), 1);
@@ -805,7 +809,12 @@ async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
     assert_eq!(deleted.status(), 204);
 
     for (node, change_id) in [(&live, live_change), (&gone, gone_change)] {
-        assert_eq!(versions_of(&fenced, node).await.unwrap().status(), 404);
+        common::assert_refused(
+            versions_of(&fenced, node).await.unwrap(),
+            404,
+            ErrorCode::NotFound,
+        )
+        .await;
         let body = RestoreRequest {
             change_id,
             path: Some(p("/kept/allowed/copy.md")),
@@ -817,7 +826,7 @@ async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
             .send()
             .await
             .unwrap();
-        assert_eq!(restored.status(), 404);
+        common::assert_refused(restored, 404, ErrorCode::NotFound).await;
     }
     let outside_read = app
         .bearer(
@@ -828,7 +837,8 @@ async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
         .send()
         .await
         .unwrap();
-    assert_eq!(outside_read.status(), 403);
+    let refused = common::assert_refused(outside_read, 403, ErrorCode::Forbidden).await;
+    assert_eq!(refused.message, OUTSIDE_PATHS);
 
     let own = app
         .bearer(&fenced, Method::GET, "/v1/versions")
@@ -934,6 +944,7 @@ async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
     }
     assert_eq!(answers[0], answers[1]);
     assert_eq!(answers[0].0, 400);
+    assert_eq!(answers[0].1, "invalid_request");
 
     // The snapshot taken inside the token's paths stays reachable by node id after the
     // file moved outside them.
@@ -955,11 +966,8 @@ async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
     );
 }
 
-async fn versions_status_by_node(actor: Actor<'_>, node_id: uuid::Uuid) -> u16 {
-    versions(actor, &[("node_id", node_id.to_string())])
-        .await
-        .status()
-        .as_u16()
+async fn versions_by_node(actor: Actor<'_>, node_id: uuid::Uuid) -> reqwest::Response {
+    versions(actor, &[("node_id", node_id.to_string())]).await
 }
 
 async fn node_id_of(app: &TestApp, path: &str, body: &str) -> uuid::Uuid {
@@ -990,10 +998,18 @@ async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
     );
 
     for node in [moved_in, live, deleted, uuid::Uuid::new_v4()] {
-        assert_eq!(versions_status_by_node(app.user("alice"), node).await, 404);
+        common::assert_refused(
+            versions_by_node(app.user("alice"), node).await,
+            404,
+            ErrorCode::NotFound,
+        )
+        .await;
     }
-    assert_eq!(versions_status_by_node(app.user("bob"), live).await, 200);
-    assert_eq!(versions_status_by_node(app.user("bob"), deleted).await, 200);
+    assert_eq!(versions_by_node(app.user("bob"), live).await.status(), 200);
+    assert_eq!(
+        versions_by_node(app.user("bob"), deleted).await.status(),
+        200
+    );
 }
 
 /// A snapshot whose recorded carrier no longer exists is visible to `fs:admin` only.
@@ -1007,7 +1023,10 @@ async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
         app.root().delete_file("/kept/team/x.md").await.status(),
         204
     );
-    assert_eq!(versions_status_by_node(app.user("alice"), node).await, 200);
+    assert_eq!(
+        versions_by_node(app.user("alice"), node).await.status(),
+        200
+    );
 
     let removed = app
         .root()
@@ -1017,8 +1036,13 @@ async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
         .await
         .unwrap();
     assert_eq!(removed.status(), 204);
-    assert_eq!(versions_status_by_node(app.user("alice"), node).await, 404);
-    assert_eq!(versions_status_by_node(app.root(), node).await, 200);
+    common::assert_refused(
+        versions_by_node(app.user("alice"), node).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    assert_eq!(versions_by_node(app.root(), node).await.status(), 200);
 }
 
 #[tokio::test]
