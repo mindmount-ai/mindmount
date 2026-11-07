@@ -216,6 +216,14 @@ async fn api_errors_carry_the_server_error_body() {
 
 type Responder = Arc<dyn Fn(usize, &HeaderMap) -> (StatusCode, String) + Send + Sync>;
 
+/// Serves `app` on a local port and returns its URL.
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
 /// A local server that records each request's `authorization` header and answers the
 /// n-th request (0-based) with `respond(n, headers)`. Returns its URL and the recorded headers.
 async fn stub(
@@ -241,9 +249,7 @@ async fn stub(
             respond(index, &headers)
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = serve(app).await;
     (url, seen)
 }
 
@@ -314,9 +320,7 @@ async fn a_slow_metadata_call_times_out() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         "late"
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = serve(app).await;
     let config = ClientConfig {
         request_timeout: Duration::from_millis(100),
         ..fast_config(1)
@@ -334,9 +338,7 @@ async fn a_search_outlives_the_metadata_deadline() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         axum::Json(serde_json::json!({"paths": [], "complete": true, "truncated_reason": null}))
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = serve(app).await;
     let config = ClientConfig {
         request_timeout: Duration::from_millis(100),
         search_timeout: Duration::from_secs(2),
@@ -353,8 +355,19 @@ async fn a_search_outlives_the_metadata_deadline() {
     assert!(glob.is_ok(), "{glob:?}");
 }
 
-fn token_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("agent-fs-token-{}", uuid::Uuid::new_v4()))
+/// A token file path in the temp dir. The file is removed on drop, also when the test fails.
+struct TokenFile(std::path::PathBuf);
+
+impl TokenFile {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("agent-fs-token-{}", uuid::Uuid::new_v4())))
+    }
+}
+
+impl Drop for TokenFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn at_second(seconds_after_epoch: u64) -> std::time::SystemTime {
@@ -376,7 +389,8 @@ fn write_with_mtime(file: &std::path::Path, content: &str, modified: std::time::
 #[tokio::test]
 async fn a_changed_token_file_is_read_again() {
     let (app, issuer) = TestApp::spawn_jwt().await;
-    let file = token_path();
+    let token_file = TokenFile::new();
+    let file = token_file.0.clone();
     let valid = issuer.token(&app.tenant, "agent", ADMIN_SCOPES, None);
     std::fs::write(&file, &valid).unwrap();
     let fs = Client::new(app.base_url.clone(), Auth::TokenFile(file.clone()));
@@ -387,7 +401,6 @@ async fn a_changed_token_file_is_read_again() {
 
     write_with_mtime(&file, &format!("{valid}\n"), at_second(2));
     fs.stat(&p("/")).await.unwrap();
-    std::fs::remove_file(&file).unwrap();
 }
 
 #[tokio::test]
@@ -400,7 +413,8 @@ async fn a_401_reads_the_token_file_again_and_retries_once() {
             },
         )
         .await;
-    let file = token_path();
+    let token_file = TokenFile::new();
+    let file = token_file.0.clone();
     std::fs::write(&file, "old").unwrap();
     let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
     let fs = Client::with_config(url, Auth::TokenFile(file.clone()), fast_config(1));
@@ -415,7 +429,6 @@ async fn a_401_reads_the_token_file_again_and_retries_once() {
         *seen.lock().unwrap(),
         ["Bearer old", "Bearer old", "Bearer old", "Bearer new"]
     );
-    std::fs::remove_file(&file).unwrap();
 }
 
 /// How a broken connection fails after sending the response headers.
@@ -499,9 +512,7 @@ async fn an_upload_may_take_longer_than_the_stall_timeout_to_be_answered() {
             true,
         ))
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = serve(app).await;
     let config = ClientConfig {
         stall_timeout: Duration::from_millis(200),
         ..fast_config(1)
@@ -669,9 +680,7 @@ async fn lossy_proxy(upstream: String, method: Method, loss: Loss) -> (String, A
             answer
         }
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let url = serve(app).await;
     (url, lost)
 }
 
