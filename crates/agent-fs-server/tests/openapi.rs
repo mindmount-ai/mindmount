@@ -1,5 +1,6 @@
 //! The OpenAPI document, Prometheus metrics, and request spans.
 
+#[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
 
 use agent_fs_proto::wire::TENANT_HEADER;

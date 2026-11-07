@@ -1,33 +1,33 @@
-#![allow(dead_code)]
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Deref;
 
+use agent_fs_proto::path::FsPath;
 use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
+use agent_fs_server::config::Config;
+use reqwest::Method;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tokio::sync::OnceCell;
+use uuid::Uuid;
 
-pub use agent_fs_testkit::{TestServer, env, p};
+#[allow(unused_imports)] // each test binary uses a different part of the re-exports
+pub use agent_fs_testkit::{ADMIN_SCOPES, JwtIssuer, READ_WRITE_SCOPES, TestServer, env, p};
+
+/// Owner SQL runs one statement or one transaction at a time.
+const OWNER_POOL_MAX_CONNECTIONS: u32 = 1;
 
 pub async fn app_pool() -> PgPool {
     PgPool::connect(&env().app_db_url).await.expect("app pool")
 }
-
-/// A pool as the table owner, which bypasses row-level security.
-async fn owner_pool() -> PgPool {
-    PgPool::connect(&env().admin_db_url)
-        .await
-        .expect("owner pool")
-}
-
-use agent_fs_proto::path::FsPath;
-use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
-use agent_fs_server::config::{AuthConfig, AuthMode, Config, IssuerConfig};
-use reqwest::Method;
-use std::ops::Deref;
-use uuid::Uuid;
 
 /// A `TestServer` plus a plain HTTP client; the server's fields and helpers are reachable
 /// through `Deref`.
 pub struct TestApp {
     pub server: TestServer,
     pub client: reqwest::Client,
+    /// Connected on first use as the table owner, which bypasses row-level security. One per
+    /// app, not per process: a connection dies with the test runtime that opened it.
+    owner_pool: OnceCell<PgPool>,
 }
 
 impl Deref for TestApp {
@@ -44,9 +44,22 @@ impl TestApp {
     }
 
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
+        Self::from_server(TestServer::spawn_with(customize).await)
+    }
+
+    /// A TestApp in JWT mode with a fresh signing key. The open-mode `root()` and `user()`
+    /// actors do not authenticate here: set data up through an admin token or the `db_*`
+    /// helpers.
+    pub async fn spawn_jwt() -> (Self, JwtIssuer) {
+        let (server, issuer) = TestServer::spawn_jwt().await;
+        (Self::from_server(server), issuer)
+    }
+
+    pub fn from_server(server: TestServer) -> Self {
         Self {
-            server: TestServer::spawn_with(customize).await,
+            server,
             client: reqwest::Client::new(),
+            owner_pool: OnceCell::new(),
         }
     }
 
@@ -73,6 +86,13 @@ impl TestApp {
         }
     }
 
+    /// A request authenticated with `token` (JWT mode, see `spawn_jwt`).
+    pub fn bearer(&self, token: &str, method: Method, url_path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, self.url(url_path))
+            .bearer_auth(token)
+    }
+
     pub async fn tenant_uuid(&self) -> Uuid {
         self.state
             .tenants
@@ -81,27 +101,36 @@ impl TestApp {
             .unwrap()
     }
 
+    async fn owner_pool(&self) -> &PgPool {
+        self.owner_pool
+            .get_or_init(|| async {
+                PgPoolOptions::new()
+                    .max_connections(OWNER_POOL_MAX_CONNECTIONS)
+                    .connect(&env().admin_db_url)
+                    .await
+                    .expect("owner pool")
+            })
+            .await
+    }
+
     /// Runs `sql` as the table owner, which bypasses row-level security. `$1` is this test's
     /// tenant UUID.
     pub async fn owner_sql(&self, sql: &str) {
         let tenant = self.tenant_uuid().await;
-        let pool = owner_pool().await;
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
-            .execute(&pool)
+            .execute(self.owner_pool().await)
             .await
             .unwrap();
-        pool.close().await;
     }
 
     /// Owner SQL without parameters (`ANALYZE`, DDL).
+    #[allow(dead_code)] // used by the query_plans and bench binaries
     pub async fn owner_raw(&self, sql: &'static str) {
-        let pool = owner_pool().await;
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-            .execute(&pool)
+            .execute(self.owner_pool().await)
             .await
             .unwrap();
-        pool.close().await;
     }
 
     /// Makes `path` an ACL carrier with `entries` and repoints inheriting descendants,
@@ -111,7 +140,7 @@ impl TestApp {
     /// file, over an existing file, with a read-only grant and no write.
     pub async fn make_carrier(&self, path: &str, entries: &[(&str, &str, bool, bool)]) {
         let tenant = self.tenant_uuid().await;
-        let pool = owner_pool().await;
+        let pool = self.owner_pool().await;
         let fs_path = FsPath::parse(path).unwrap();
         let (lower, upper) = fs_path.descendant_bounds();
         let ancestors: Vec<String> = fs_path
@@ -195,11 +224,8 @@ impl TestApp {
             .unwrap();
         }
         tx.commit().await.unwrap();
-        pool.close().await;
     }
-}
 
-impl TestApp {
     /// A link at `path` to the node at `target`, inheriting the carrier of its nearest
     /// existing ancestor. Written directly, so the target's anchor must already exist.
     pub async fn db_insert_link(&self, path: &str, target: &str, traverse: bool) {
@@ -209,7 +235,7 @@ impl TestApp {
             .iter()
             .map(|ancestor| ancestor.as_str().to_owned())
             .collect();
-        let pool = owner_pool().await;
+        let pool = self.owner_pool().await;
         sqlx::query(
             "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
              SELECT $1, $2, 'link', t.id, $3,
@@ -223,111 +249,25 @@ impl TestApp {
         .bind(traverse)
         .bind(&ancestors)
         .bind(target)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
-        pool.close().await;
     }
 
     /// A dir anchor under the root that inherits the root's carrier, so that links can target
     /// it.
     pub async fn db_insert_anchor(&self, path: &str) {
         let tenant = self.tenant_uuid().await;
-        let pool = owner_pool().await;
+        let pool = self.owner_pool().await;
         sqlx::query(
             "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
              SELECT $1, $2, 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
         )
         .bind(tenant)
         .bind(path)
-        .execute(&pool)
+        .execute(pool)
         .await
         .unwrap();
-        pool.close().await;
-    }
-}
-
-const JWT_ISSUER: &str = "agent-fs-test-issuer";
-const JWT_AUDIENCE: &str = "agent-fs-test";
-const JWT_TTL_SECS: i64 = 3600;
-
-/// Signs tokens that a TestApp spawned with `spawn_jwt` accepts.
-pub struct JwtIssuer {
-    private_pem: String,
-}
-
-impl JwtIssuer {
-    pub fn token(
-        &self,
-        tenant: &str,
-        subject: &str,
-        scope: &str,
-        paths: Option<&[&str]>,
-    ) -> String {
-        let expires_at = chrono::Utc::now().timestamp() + JWT_TTL_SECS;
-        self.token_expiring_at(tenant, subject, scope, paths, expires_at)
-    }
-
-    /// A token that expired an hour ago, signed like a valid one.
-    pub fn expired_token(&self, tenant: &str, subject: &str, scope: &str) -> String {
-        let expires_at = chrono::Utc::now().timestamp() - JWT_TTL_SECS;
-        self.token_expiring_at(tenant, subject, scope, None, expires_at)
-    }
-
-    fn token_expiring_at(
-        &self,
-        tenant: &str,
-        subject: &str,
-        scope: &str,
-        paths: Option<&[&str]>,
-        expires_at: i64,
-    ) -> String {
-        mint_token(
-            &self.private_pem,
-            &TokenRequest {
-                issuer: JWT_ISSUER.to_owned(),
-                audience: JWT_AUDIENCE.to_owned(),
-                tenant: tenant.to_owned(),
-                subject: subject.to_owned(),
-                groups: Vec::new(),
-                scope: scope.to_owned(),
-                paths: paths.map(|paths| paths.iter().map(|p| (*p).to_owned()).collect()),
-                expires_at,
-            },
-        )
-        .expect("mint token")
-    }
-}
-
-impl TestApp {
-    /// A TestApp in JWT mode with a fresh signing key. Set up data with `owner_sql` and
-    /// `make_carrier`; the open-mode `Actor` helpers do not authenticate here.
-    pub async fn spawn_jwt() -> (Self, JwtIssuer) {
-        let keys = generate_keypair();
-        let public_key_file =
-            std::env::temp_dir().join(format!("agent-fs-test-{}.pem", Uuid::new_v4()));
-        std::fs::write(&public_key_file, &keys.public_pem).expect("write public key");
-        let app = Self::spawn_with(|config| {
-            config.auth = AuthConfig {
-                mode: AuthMode::Jwt,
-                issuers: vec![IssuerConfig {
-                    issuer: JWT_ISSUER.to_owned(),
-                    audience: JWT_AUDIENCE.to_owned(),
-                    jwks_url: None,
-                    public_key_file: Some(public_key_file.clone()),
-                    hs256_secret_env: None,
-                }],
-                allow_hs256: false,
-            };
-        })
-        .await;
-        let _ = std::fs::remove_file(&public_key_file);
-        (
-            app,
-            JwtIssuer {
-                private_pem: keys.private_pem,
-            },
-        )
     }
 }
 
@@ -339,6 +279,7 @@ pub struct Actor<'a> {
 }
 
 impl Actor<'_> {
+    #[allow(dead_code)] // no test sets groups through an open-mode actor yet
     pub fn groups(mut self, groups: &str) -> Self {
         self.groups = Some(groups.to_owned());
         self
@@ -419,7 +360,7 @@ pub async fn assert_carrier_invariant(app: &TestApp) {
         .fetch_all(&mut *tx)
         .await
         .unwrap();
-    let carriers: std::collections::HashMap<&str, Uuid> = rows
+    let carriers: HashMap<&str, Uuid> = rows
         .iter()
         .filter(|(id, _, carrier)| id == carrier)
         .map(|(id, path, _)| (path.as_str(), *id))
@@ -439,19 +380,9 @@ pub async fn assert_carrier_invariant(app: &TestApp) {
     }
 }
 
-pub const ADMIN_SCOPES: &str = "fs:read fs:write fs:admin";
-
-impl TestApp {
-    /// A request authenticated with `token` (JWT mode, see `spawn_jwt`).
-    pub fn bearer(&self, token: &str, method: Method, url_path: &str) -> reqwest::RequestBuilder {
-        self.client
-            .request(method, self.url(url_path))
-            .bearer_auth(token)
-    }
-}
-
 /// Inserts `count` neighbour tenants in the same hash partition as `$1`, each with a root
 /// node. Hash partitions are shared by many tenants, so a tenant under test needs neighbours.
+#[allow(dead_code)] // used by the query_plans and bench binaries
 pub fn neighbour_roots_sql(count: i64) -> String {
     format!(
         "WITH remainder AS (
@@ -480,7 +411,7 @@ pub struct RouteBlock {
 
 pub fn route_blocks() -> Vec<RouteBlock> {
     let constant = regex::Regex::new(r#"pub const ([A-Z_]+): &str = "(/[^"]+)";"#).unwrap();
-    let paths: std::collections::BTreeMap<_, _> = constant
+    let paths: BTreeMap<_, _> = constant
         .captures_iter(ROUTE_CONSTANTS_SOURCE)
         .map(|captures| (captures[1].to_owned(), captures[2].to_owned()))
         .collect();
@@ -502,9 +433,9 @@ pub fn route_blocks() -> Vec<RouteBlock> {
 }
 
 /// `METHOD /route` for every method route registered in `api::routes`.
-pub fn routed_operations() -> std::collections::BTreeSet<String> {
+pub fn routed_operations() -> BTreeSet<String> {
     let method_call = regex::Regex::new(r"(?:^|[\s(.])(get|head|put|post|delete|patch)\(").unwrap();
-    let mut operations = std::collections::BTreeSet::new();
+    let mut operations = BTreeSet::new();
     for route in route_blocks() {
         for method in method_call.captures_iter(route.methods_source) {
             operations.insert(format!("{} {}", method[1].to_uppercase(), route.path));

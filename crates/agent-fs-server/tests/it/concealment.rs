@@ -282,14 +282,11 @@ async fn with_counting_authenticator(app: &TestApp) -> (TestApp, Arc<AtomicUsize
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(serve_on(listener, state.clone()));
-    let counted = TestApp {
-        server: TestServer {
-            base_url,
-            tenant: app.tenant.clone(),
-            state,
-        },
-        client: reqwest::Client::new(),
-    };
+    let counted = TestApp::from_server(TestServer {
+        base_url,
+        tenant: app.tenant.clone(),
+        state,
+    });
     (counted, calls)
 }
 
