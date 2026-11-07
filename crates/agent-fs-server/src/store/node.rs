@@ -127,10 +127,6 @@ fn link_target(row: &PgRow) -> sqlx::Result<Option<LinkTarget>> {
 }
 
 impl NodeRow {
-    pub fn fs_path(&self) -> FsPath {
-        FsPath::parse(&self.path).expect("stored paths are valid")
-    }
-
     pub fn is_carrier(&self) -> bool {
         self.acl_node_id == self.id
     }
