@@ -2,7 +2,7 @@ use crate::common;
 
 use agent_fs_proto::api::{CreateLinkRequest, TreeResponse, TruncatedReason};
 use agent_fs_proto::error::ErrorCode;
-use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
+use agent_fs_proto::types::NodeKind;
 use common::{ADMIN_SCOPES, Actor, TestApp, p};
 use reqwest::Method;
 
@@ -160,54 +160,6 @@ async fn a_tree_root_answers_in_the_concealment_order() {
     ] {
         common::assert_refused(tree_response(alice(), path).await, status, code).await;
     }
-}
-
-/// `/team` is an anchor alice cannot read, with readable content below it: the link to it
-/// shows the same in `stat`, `list` of its parent, and `tree`.
-#[tokio::test]
-async fn stat_list_and_tree_agree_on_a_link_to_an_unreadable_anchor() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/team/shared/f.md", "x").await;
-    app.root().seed_text("/vault/v.md", "x").await;
-    app.db_make_carrier("/team", &[("user", "bob", true, true)])
-        .await;
-    app.db_make_carrier("/team/shared", &[("user", "alice", true, false)])
-        .await;
-    app.db_make_carrier("/vault", &[("user", "bob", true, true)])
-        .await;
-    app.db_make_carrier("/pub", &[("user", "alice", true, true)])
-        .await;
-    app.link("/pub/team", "/team", true).await;
-    app.link("/pub/vault", "/vault", true).await;
-    let alice = || app.user("alice");
-
-    let stat = |path: &'static str| {
-        alice()
-            .request(Method::GET, "/v1/stat")
-            .query(&[("path", path)])
-            .send()
-    };
-    let team: EntryMeta = stat("/pub/team").await.unwrap().json().await.unwrap();
-    assert_eq!(team.kind, NodeKind::Link);
-    assert_eq!(stat("/pub/vault").await.unwrap().status(), 404);
-    let listed: ListResponse = alice()
-        .request(Method::GET, "/v1/list")
-        .query(&[("path", "/pub")])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let listed: Vec<&str> = listed.entries.iter().map(|e| e.path.as_str()).collect();
-    assert_eq!(listed, vec!["/pub/team"]);
-
-    let walked = tree(alice(), "/pub", 3, 20, 500).await;
-    assert_eq!(
-        paths(&walked),
-        vec!["/pub/team", "/pub/team/shared", "/pub/team/shared/f.md"]
-    );
-    assert_eq!(walked.entries[0].kind, NodeKind::Link);
 }
 
 #[tokio::test]

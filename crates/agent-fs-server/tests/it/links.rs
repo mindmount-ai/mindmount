@@ -1,6 +1,6 @@
 use crate::common;
 
-use agent_fs_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse};
+use agent_fs_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse, TreeResponse};
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
@@ -444,10 +444,12 @@ async fn links_to_unreadable_anchors(app: &TestApp) -> Vec<uuid::Uuid> {
     ids
 }
 
+/// `/team` is readable to alice only through `/team/shared`, `/vault` not at all. Stat, list,
+/// tree and lookup all show the link to the first and hide the link to the second.
 #[tokio::test]
-async fn stat_shows_a_link_to_a_folder_visible_only_through_its_content() {
+async fn stat_list_tree_and_lookup_agree_on_links_to_unreadable_anchors() {
     let app = TestApp::spawn().await;
-    links_to_unreadable_anchors(&app).await;
+    let ids = links_to_unreadable_anchors(&app).await;
     let alice = app.user("alice");
 
     let shown: EntryMeta = alice.stat("/pub/team").await.json().await.unwrap();
@@ -456,18 +458,25 @@ async fn stat_shows_a_link_to_a_folder_visible_only_through_its_content() {
         !shown.can_write,
         "nothing about the target's own node is shown"
     );
-    assert_eq!(alice.stat("/pub/vault").await.status(), 404);
-}
-
-#[tokio::test]
-async fn stat_list_and_lookup_agree_on_links_to_unreadable_anchors() {
-    let app = TestApp::spawn().await;
-    let ids = links_to_unreadable_anchors(&app).await;
-    let alice = app.user("alice");
-
-    assert_eq!(alice.stat("/pub/team").await.status(), 200);
-    assert_eq!(alice.stat("/pub/vault").await.status(), 404);
+    common::assert_refused(alice.stat("/pub/vault").await, 404, ErrorCode::NotFound).await;
     assert_eq!(list_paths(&alice, "/pub").await, ["/pub/team"]);
+
+    let walked: TreeResponse = alice
+        .request(Method::GET, "/v1/tree")
+        .query(&[("path", "/pub"), ("depth", "3")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let walked_paths: Vec<&str> = walked.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        walked_paths,
+        ["/pub/team", "/pub/team/shared", "/pub/team/shared/f.md"]
+    );
+    assert_eq!(walked.entries[0].kind, NodeKind::Link);
+
     assert_eq!(lookup_paths(&alice, ids.clone()).await, ["/pub/team"]);
     assert_eq!(
         lookup_paths(&app.root(), ids).await,
