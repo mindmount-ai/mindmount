@@ -1,6 +1,8 @@
 use crate::common;
 
 use agent_fs_proto::api::TenantSettings;
+use agent_fs_proto::error::ErrorCode;
+use agent_fs_server::store::access::OUTSIDE_PATHS;
 use common::TestApp;
 use reqwest::Method;
 
@@ -38,7 +40,9 @@ async fn admin_sets_inline_limit_and_writes_follow_it() {
     assert_eq!(response.status(), 200);
     assert_eq!(stored_settings(&app).await.inline_text_max_bytes, Some(10));
 
-    app.root().put_text("/long.md", "more than ten bytes").await;
+    app.root()
+        .seed_text("/long.md", "more than ten bytes")
+        .await;
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let is_blob: bool =
@@ -50,23 +54,8 @@ async fn admin_sets_inline_limit_and_writes_follow_it() {
 }
 
 #[tokio::test]
-async fn settings_need_admin_and_valid_values() {
+async fn settings_need_valid_values() {
     let app = TestApp::spawn().await;
-    let forbidden = app
-        .user("alice")
-        .request(Method::PUT, "/v1/tenant/settings")
-        .json(&inline_limit(10))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden.status(), 403);
-    let forbidden_read = app
-        .user("alice")
-        .request(Method::GET, "/v1/tenant/settings")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden_read.status(), 403);
 
     let invalid_values = [
         inline_limit(OVER_MAX_INLINE_SETTING),
@@ -83,7 +72,7 @@ async fn settings_need_admin_and_valid_values() {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 400, "{invalid:?}");
+        common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
     }
 
     let typo = app
@@ -93,9 +82,8 @@ async fn settings_need_admin_and_valid_values() {
         .send()
         .await
         .unwrap();
-    assert_eq!(typo.status(), 400, "a PUT replaces every setting");
-    let body: serde_json::Value = typo.json().await.unwrap();
-    assert_eq!(body["code"], "invalid_request");
+    // a PUT replaces every setting
+    common::assert_refused(typo, 400, ErrorCode::InvalidRequest).await;
     assert_eq!(stored_settings(&app).await, TenantSettings::default());
 }
 
@@ -129,35 +117,27 @@ async fn unset_settings_read_back_as_null_and_a_put_replaces_them() {
 async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
     let (app, issuer) = TestApp::spawn_jwt().await;
     let limited = issuer.token(&app.tenant, "admin", "fs:admin", Some(&["/a"]));
-    let put = |token: String| {
-        app.client
-            .put(app.url("/v1/tenant/settings"))
-            .bearer_auth(token)
+    let put = |token: &str| {
+        app.with_token(token)
+            .request(Method::PUT, "/v1/tenant/settings")
             .json(&inline_limit(10))
             .send()
     };
-    assert_eq!(put(limited.clone()).await.unwrap().status(), 403);
+    // The token holds fs:admin, so the scope check passes: the paths check refuses.
+    let refused =
+        common::assert_refused(put(&limited).await.unwrap(), 403, ErrorCode::Forbidden).await;
+    assert_eq!(refused.message, OUTSIDE_PATHS);
     let get = app
-        .client
-        .get(app.url("/v1/tenant/settings"))
-        .bearer_auth(&limited)
+        .with_token(&limited)
+        .request(Method::GET, "/v1/tenant/settings")
         .send()
         .await
         .unwrap();
-    assert_eq!(get.status(), 403);
+    let refused = common::assert_refused(get, 403, ErrorCode::Forbidden).await;
+    assert_eq!(refused.message, OUTSIDE_PATHS);
 
     let whole_tenant = issuer.token(&app.tenant, "admin", "fs:admin", Some(&["/"]));
-    assert_eq!(put(whole_tenant).await.unwrap().status(), 200);
+    assert_eq!(put(&whole_tenant).await.unwrap().status(), 200);
     let unrestricted = issuer.token(&app.tenant, "admin", "fs:admin", None);
-    assert_eq!(put(unrestricted).await.unwrap().status(), 200);
-
-    let reader = issuer.token(&app.tenant, "reader", "fs:read", None);
-    let denied = app
-        .client
-        .get(app.url("/v1/tenant/settings"))
-        .bearer_auth(&reader)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), 403);
+    assert_eq!(put(&unrestricted).await.unwrap().status(), 200);
 }

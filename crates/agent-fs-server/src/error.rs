@@ -260,8 +260,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn obstruction_travels_as_a_response_extension_and_is_not_serialized() {
+    #[tokio::test]
+    async fn obstruction_travels_as_a_response_extension_and_is_not_serialized() {
         let sent = obstruction_at("/a/b");
         let response = AppError::not_a_directory("/a/b/c")
             .obstructed_by(sent.clone())
@@ -271,6 +271,18 @@ mod tests {
         assert_eq!(obstruction.link_carriers, sent.link_carriers);
         assert_eq!(obstruction.node_carrier, sent.node_carrier);
         assert_eq!(obstruction.path, path("/a/b"));
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let fields: Vec<&str> = body
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(fields, ["code", "message", "path", "request_id"], "{body}");
     }
 
     #[test]

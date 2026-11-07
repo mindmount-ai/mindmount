@@ -83,20 +83,18 @@ mod tests {
 
     #[test]
     fn mint_rejects_a_ttl_that_does_not_fit_a_u32() {
-        let too_long = (u64::from(u32::MAX) + 1).to_string();
-        assert!(
-            Cli::try_parse_from([
-                "agent-fs", "token", "mint", "--key", "k", "--tenant", "t", "--sub", "s", "--ttl",
-                &too_long,
+        let too_long = format!("--ttl={}", u64::from(u32::MAX) + 1);
+        for ttl in [too_long.as_str(), "--ttl=-1"] {
+            let refused = Cli::try_parse_from([
+                "agent-fs", "token", "mint", "--key", "k", "--tenant", "t", "--sub", "s", ttl,
             ])
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "agent-fs", "token", "mint", "--key", "k", "--tenant", "t", "--sub", "s", "--ttl",
-                "-1",
-            ])
-            .is_err()
-        );
+            .err()
+            .unwrap_or_else(|| panic!("{ttl} was accepted"));
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{ttl}"
+            );
+        }
     }
 }

@@ -1,13 +1,11 @@
 use crate::common;
 
 use agent_fs_proto::api::{
-    AclEntry, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, PutAnchorRequest,
-    SetAclRequest,
+    AclEntry, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, SetAclRequest,
 };
-use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count, p};
-use reqwest::{Method, StatusCode};
-
-const WRITER_SCOPE: &str = "fs:read fs:write";
+use agent_fs_proto::error::ErrorCode;
+use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, p};
+use reqwest::Method;
 
 async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
@@ -18,22 +16,11 @@ async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
         .unwrap()
 }
 
-async fn delete_folder_with_token(app: &TestApp, token: &str, path: &str) -> StatusCode {
-    app.client
-        .post(app.url("/v1/delete-folder"))
-        .bearer_auth(token)
-        .json(&DeleteFolderRequest { path: p(path) })
-        .send()
-        .await
-        .unwrap()
-        .status()
-}
-
 #[tokio::test]
 async fn deletes_everything_under_the_folder() {
     let app = TestApp::spawn().await;
     for f in ["/d/a.md", "/d/b/c.md", "/keep.md"] {
-        app.root().put_text(f, "x").await;
+        app.root().seed_text(f, "x").await;
     }
     let response = delete_folder(app.user("alice"), "/d").await;
     assert_eq!(response.status(), 200);
@@ -72,20 +59,9 @@ async fn deletes_everything_under_the_folder() {
 #[tokio::test]
 async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/d/a.md", "x").await;
-    app.root().put_text("/real/r.md", "x").await;
-    let anchor = PutAnchorRequest {
-        path: p("/d/kept"),
-        snapshots: Some(true),
-    };
-    let anchored = app
-        .root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert!(anchored.status().is_success());
+    app.root().seed_text("/d/a.md", "x").await;
+    app.root().seed_text("/real/r.md", "x").await;
+    app.anchor("/d/kept", Some(true)).await;
     app.link("/d/ref", "/real", false).await;
 
     assert_eq!(delete_folder(app.user("alice"), "/d").await.status(), 200);
@@ -119,8 +95,8 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
         1
     );
 
-    app.root().put_text("/e/a.md", "x").await;
-    app.root().put_text("/e/ro/b.md", "x").await;
+    app.root().seed_text("/e/a.md", "x").await;
+    app.root().seed_text("/e/ro/b.md", "x").await;
     let acl = SetAclRequest {
         path: p("/e/ro"),
         entries: vec![AclEntry {
@@ -138,7 +114,12 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
         .await
         .unwrap();
     assert!(set.status().is_success());
-    assert_eq!(delete_folder(app.user("alice"), "/e").await.status(), 403);
+    common::assert_refused(
+        delete_folder(app.user("alice"), "/e").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/e/a.md'").await,
         1
@@ -149,7 +130,7 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
 #[tokio::test]
 async fn outside_links_into_the_folder_are_unlinked() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/t.md", "x").await;
+    app.root().seed_text("/projects/p-1/t.md", "x").await;
     app.link("/team-root/p-1", "/projects/p-1", true).await;
     app.link("/team-root/t.md", "/projects/p-1/t.md", false)
         .await;
@@ -177,13 +158,33 @@ async fn outside_links_into_the_folder_are_unlinked() {
 #[tokio::test]
 async fn invalid_targets() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f.md", "x").await;
-    app.root().put_text("/real/r.md", "x").await;
+    app.root().seed_text("/f.md", "x").await;
+    app.root().seed_text("/real/r.md", "x").await;
     app.link("/ref", "/real", false).await;
-    assert_eq!(delete_folder(app.root(), "/").await.status(), 400);
-    assert_eq!(delete_folder(app.root(), "/f.md").await.status(), 400);
-    assert_eq!(delete_folder(app.root(), "/ref").await.status(), 400);
-    assert_eq!(delete_folder(app.root(), "/missing").await.status(), 404);
+    common::assert_refused(
+        delete_folder(app.root(), "/").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_folder(app.root(), "/f.md").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_folder(app.root(), "/ref").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_folder(app.root(), "/missing").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE kind <> 'dir'").await,
         3
@@ -194,16 +195,16 @@ async fn invalid_targets() {
 async fn hidden_targets_answer_not_found() {
     let app = TestApp::spawn().await;
     let bob_only = [("user", "bob", true, true)];
-    app.root().put_text("/secret.md", "x").await;
-    app.make_carrier("/secret.md", &bob_only).await;
-    app.root().put_text("/implicit/inner/f.md", "x").await;
-    app.make_carrier("/implicit/inner", &bob_only).await;
-    app.root().put_text("/anchored/f.md", "x").await;
-    app.make_carrier("/anchored", &bob_only).await;
-    app.root().put_text("/target/sub/t.md", "x").await;
+    app.root().seed_text("/secret.md", "x").await;
+    app.db_make_carrier("/secret.md", &bob_only).await;
+    app.root().seed_text("/implicit/inner/f.md", "x").await;
+    app.db_make_carrier("/implicit/inner", &bob_only).await;
+    app.root().seed_text("/anchored/f.md", "x").await;
+    app.db_make_carrier("/anchored", &bob_only).await;
+    app.root().seed_text("/target/sub/t.md", "x").await;
     app.db_insert_anchor("/target").await;
     app.db_insert_link("/hidden-dir/ref", "/target", true).await;
-    app.make_carrier("/hidden-dir", &bob_only).await;
+    app.db_make_carrier("/hidden-dir", &bob_only).await;
     let alice = || app.user("alice");
 
     let cases = [
@@ -213,8 +214,8 @@ async fn hidden_targets_answer_not_found() {
         ("/hidden-dir/ref", "a hidden link"),
         ("/hidden-dir/ref/sub", "a folder through a hidden link"),
     ];
-    for (path, case) in cases {
-        assert_eq!(delete_folder(alice(), path).await.status(), 404, "{case}");
+    for (path, _case) in cases {
+        common::assert_refused(delete_folder(alice(), path).await, 404, ErrorCode::NotFound).await;
     }
     assert_eq!(
         count(
@@ -224,11 +225,18 @@ async fn hidden_targets_answer_not_found() {
         .await,
         0
     );
-    assert_eq!(delete_folder(app.root(), "/secret.md").await.status(), 400);
-    assert_eq!(
-        delete_folder(app.root(), "/hidden-dir/ref").await.status(),
-        400
-    );
+    common::assert_refused(
+        delete_folder(app.root(), "/secret.md").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_folder(app.root(), "/hidden-dir/ref").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
     assert_eq!(
         delete_folder(app.root(), "/hidden-dir/ref/sub")
             .await
@@ -248,8 +256,8 @@ async fn hidden_targets_answer_not_found() {
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", WRITER_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", WRITER_SCOPE, Some(&["/a"]));
+    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
     for file in ["/a/in/f.md", "/b/g.md", "/outside/sub/t.md"] {
         let written = app
             .client
@@ -268,18 +276,24 @@ async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
         ("/b", "a folder outside paths"),
         ("/a/out/sub", "a folder through a link out of paths"),
     ];
-    for (path, case) in refused {
-        assert_eq!(
-            delete_folder_with_token(&app, &scoped, path).await,
+    for (path, _case) in refused {
+        common::assert_refused(
+            delete_folder(app.with_token(&scoped), path).await,
             403,
-            "{case}"
-        );
+            ErrorCode::Forbidden,
+        )
+        .await;
     }
     assert_eq!(
         count(&app, "SELECT count(*) FROM changes WHERE op = 'delete'").await,
         0
     );
-    assert_eq!(delete_folder_with_token(&app, &scoped, "/a/in").await, 200);
+    assert_eq!(
+        delete_folder(app.with_token(&scoped), "/a/in")
+            .await
+            .status(),
+        200
+    );
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/a/in/f.md'").await,
         0

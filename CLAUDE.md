@@ -46,8 +46,6 @@ Local ports: main stack Postgres 5433, playground Postgres 5555, the e2e stack p
   `Co-Authored-By` line Claude Code provides.
 - **Check before changing.** If existing code already does what is asked, say so and ask before
   editing.
-- **Standalone.** No Ventos names (org, user, conversation) in code. Tenant, principal and groups
-  are opaque strings. Ventos-specific notes live only in `docs/ventos-integration.md`.
 
 ## Conventions
 

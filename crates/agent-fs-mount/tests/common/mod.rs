@@ -1,16 +1,14 @@
-#![allow(dead_code)]
-
 pub mod proxy;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use agent_fs_client::{Auth, Client, ClientConfig, RetryPolicy, reqwest};
+use agent_fs_client::{Auth, Client, ClientConfig, ClientError, RetryPolicy, reqwest};
 use agent_fs_mount::attr::{Ino, ROOT_INO};
 use agent_fs_mount::core::MountCore;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::notify::RecordingNotifier;
-use agent_fs_mount::remote::RequestCounts;
+use agent_fs_mount::remote::{RequestCounts, RequestKind};
 use agent_fs_mount::{Lookup, MountConfig, OpenMode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
@@ -42,6 +40,40 @@ pub fn truncate_mode() -> OpenMode {
     }
 }
 
+/// `O_CREAT|O_EXCL`: the create claims the name on the server at once.
+pub fn exclusive_mode() -> OpenMode {
+    OpenMode {
+        write: true,
+        exclusive: true,
+        ..OpenMode::default()
+    }
+}
+
+/// A metadata freshness window short enough to wait past cheaply (the default is 1 s).
+pub const SHORT_FRESHNESS: Duration = Duration::from_millis(250);
+/// Past `SHORT_FRESHNESS` with room for a loaded box: the next lookup or getattr asks again.
+pub const PAST_FRESHNESS: Duration = Duration::from_millis(500);
+
+/// Gives the mount `SHORT_FRESHNESS`, for tests that wait for a record to expire.
+pub fn short_freshness(config: &mut MountConfig) {
+    config.metadata_freshness = SHORT_FRESHNESS;
+}
+
+/// How long `wait_until` waits before it fails the test.
+const WAIT_LIMIT: Duration = Duration::from_secs(5);
+/// How often `wait_until` checks again.
+const WAIT_POLL: Duration = Duration::from_millis(10);
+
+/// Waits until `ready` holds. Fails the test, naming `what`, if it does not hold within
+/// `WAIT_LIMIT`.
+pub async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(WAIT_POLL).await;
+    }
+}
+
 /// A server, a `MountCore` over it, and helpers that drive the core the way the kernel
 /// would: lookups one name at a time, then open/read/write/flush/release.
 pub struct Harness {
@@ -58,6 +90,10 @@ impl Harness {
 
     pub async fn with_config(customize: impl FnOnce(&mut MountConfig)) -> Self {
         Self::build(None, customize).await
+    }
+
+    pub async fn with_short_freshness() -> Self {
+        Self::with_config(short_freshness).await
     }
 
     pub async fn as_user(principal: &str) -> Self {
@@ -83,6 +119,13 @@ impl Harness {
     /// A mount whose requests go through a breakable proxy, with 1 s timeouts and no client
     /// retries (so the mount's own retry rules are what the test sees).
     pub async fn behind_proxy() -> (Harness, proxy::Proxy) {
+        Self::behind_proxy_with(|_| {}).await
+    }
+
+    /// `behind_proxy` with the mount's config adjusted by `customize`.
+    pub async fn behind_proxy_with(
+        customize: impl FnOnce(&mut MountConfig),
+    ) -> (Harness, proxy::Proxy) {
         let server = TestServer::spawn().await;
         let proxy = proxy::Proxy::start(&server.base_url).await;
         let client = Client::with_config(
@@ -90,7 +133,7 @@ impl Harness {
             server.open_auth(None, &[]),
             no_retry_config(),
         );
-        (Self::over(server, client, |_| {}), proxy)
+        (Self::over(server, client, customize), proxy)
     }
 
     fn over(server: TestServer, client: Client, customize: impl FnOnce(&mut MountConfig)) -> Self {
@@ -120,8 +163,26 @@ impl Harness {
         self.api().read(&p(path)).await.unwrap().to_vec()
     }
 
+    /// Whether the server has nothing at `path`: a 404, not any other failure.
+    pub async fn server_lacks(&self, path: &str) -> bool {
+        matches!(
+            self.api().stat(&p(path)).await,
+            Err(ClientError::Api { status: 404, .. })
+        )
+    }
+
     pub fn counts(&self) -> RequestCounts {
         self.core.request_counts()
+    }
+
+    /// Waits until at least `ranges` ranged GETs were sent since `before` and no chunk fetch
+    /// is in flight: the read-ahead those reads started has finished.
+    pub async fn wait_for_read_ahead(&self, before: &RequestCounts, ranges: u64) {
+        wait_until("the read-ahead", || {
+            self.counts().since(before)[RequestKind::Range] >= ranges
+                && self.core.chunk_fetches_in_flight() == 0
+        })
+        .await;
     }
 
     /// Mount-relative path → inode, looking up one name at a time like the kernel.
@@ -254,14 +315,24 @@ pub fn no_retry_config() -> ClientConfig {
     }
 }
 
-/// A core whose server port refuses connections, with a short timeout and no retries.
-pub fn unreachable_core() -> MountCore {
+/// A core whose server port refuses connections, with a short timeout and no retries. Its
+/// cache folder is removed when this is dropped.
+pub struct UnreachableCore {
+    pub core: MountCore,
+    _cache: tempfile::TempDir,
+}
+
+pub fn unreachable_core() -> UnreachableCore {
     let client = Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config());
-    let cache = std::env::temp_dir().join(format!("agent-fs-mount-{}", uuid::Uuid::new_v4()));
-    MountCore::new(
-        MountConfig::new(FsPath::root(), cache, 1000, 1000),
+    let cache = tempfile::tempdir().unwrap();
+    let core = MountCore::new(
+        MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000),
         client,
         Arc::new(RecordingNotifier::default()),
     )
-    .unwrap()
+    .unwrap();
+    UnreachableCore {
+        core,
+        _cache: cache,
+    }
 }

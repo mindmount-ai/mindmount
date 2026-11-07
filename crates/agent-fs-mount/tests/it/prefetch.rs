@@ -8,7 +8,7 @@ use agent_fs_mount::OpenMode;
 use agent_fs_mount::attr::{Ino, Kind};
 use agent_fs_mount::remote::{Hold, RequestKind};
 use agent_fs_proto::api::WriteBatchItem;
-use common::{Harness, p};
+use common::{Harness, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mode};
 use tokio::task::JoinHandle;
 
 /// 4 × 4 × 4 folders with 2 small text files each (128 files, 84 folders).
@@ -145,18 +145,7 @@ async fn a_file_this_mount_is_writing_is_read_from_its_buffer_not_the_snapshot()
     seed_tree(&h).await;
     start_walk(&h).await;
     let file = h.ino(&format!("{DEEP_FOLDER}/f0.txt")).await;
-    let writer = h
-        .core
-        .open(
-            file,
-            OpenMode {
-                write: true,
-                truncate: true,
-                ..OpenMode::default()
-            },
-        )
-        .await
-        .unwrap();
+    let writer = h.core.open(file, truncate_mode()).await.unwrap();
     h.core.write(writer.fh, 0, "mine".into()).await.unwrap();
 
     let reader = h.core.open(file, OpenMode::read_only()).await.unwrap();
@@ -230,12 +219,11 @@ async fn an_exclusive_create_inside_a_walk_shows_in_the_next_listing() {
     seed_tree(&h).await;
     start_walk(&h).await;
     let folder = h.ino(DEEP_FOLDER).await;
-    let exclusive = OpenMode {
-        write: true,
-        exclusive: true,
-        ..OpenMode::default()
-    };
-    let (_, created) = h.core.create(folder, "tmp1234", exclusive).await.unwrap();
+    let (_, created) = h
+        .core
+        .create(folder, "tmp1234", exclusive_mode())
+        .await
+        .unwrap();
     assert_eq!(
         h.names_at(DEEP_FOLDER).await,
         [".", "..", "f0.txt", "f1.txt", "tmp1234"]
@@ -255,13 +243,10 @@ async fn this_mounts_own_changes_show_up_inside_a_walk() {
 
 #[tokio::test]
 async fn a_walk_longer_than_the_freshness_window_reads_the_subtree_again() {
-    let h = Harness::with_config(|config| {
-        config.metadata_freshness = std::time::Duration::from_millis(200);
-    })
-    .await;
+    let h = Harness::with_short_freshness().await;
     seed_tree(&h).await;
     start_walk(&h).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let before = h.counts();
     h.names_at(DEEP_FOLDER).await;
     let used = h.counts().since(&before);
@@ -307,20 +292,15 @@ async fn a_flush_inside_a_walk_shows_in_the_next_listing() {
     start_walk(&h).await;
     let folder = h.ino(DEEP_FOLDER).await;
     let existing = h.ino(&format!("{DEEP_FOLDER}/f0.txt")).await;
-    let truncate = OpenMode {
-        write: true,
-        truncate: true,
-        ..OpenMode::default()
-    };
-    let rewrite = h.core.open(existing, truncate).await.unwrap();
+    let rewrite = h.core.open(existing, truncate_mode()).await.unwrap();
     h.core.write(rewrite.fh, 0, "six!!!".into()).await.unwrap();
     h.core.flush(rewrite.fh).await.unwrap();
     h.core.release(rewrite.fh).await;
-    let write_only = OpenMode {
-        write: true,
-        ..OpenMode::default()
-    };
-    let (_, created) = h.core.create(folder, "new.txt", write_only).await.unwrap();
+    let (_, created) = h
+        .core
+        .create(folder, "new.txt", write_mode())
+        .await
+        .unwrap();
     h.core.write(created.fh, 0, "abc".into()).await.unwrap();
     h.core.flush(created.fh).await.unwrap();
     h.core.release(created.fh).await;

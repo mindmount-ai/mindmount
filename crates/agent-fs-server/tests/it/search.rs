@@ -4,23 +4,23 @@ use agent_fs_proto::api::{
     CreateLinkRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
     TruncatedReason,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p};
 use reqwest::Method;
 
-async fn glob_status(actor: Actor<'_>, path: &str, pattern: &str) -> u16 {
+async fn glob_response(actor: Actor<'_>, path: &str, pattern: &str) -> reqwest::Response {
     let body = GlobRequest {
         path: p(path),
         pattern: pattern.into(),
         limit: None,
     };
-    let response = actor
+    actor
         .request(Method::POST, "/v1/glob")
         .json(&body)
         .send()
         .await
-        .unwrap();
-    response.status().as_u16()
+        .unwrap()
 }
 
 async fn glob(actor: Actor<'_>, path: &str, pattern: &str, limit: Option<usize>) -> GlobResponse {
@@ -53,7 +53,7 @@ async fn globs_with_star_and_double_star() {
         "/kb/x/y/d.md",
         "/other/e.md",
     ] {
-        app.root().put_text(f, "x").await;
+        app.root().seed_text(f, "x").await;
     }
     assert_eq!(
         strs(&glob(app.root(), "/kb", "*.md", None).await.paths),
@@ -76,9 +76,9 @@ async fn globs_with_star_and_double_star() {
 #[tokio::test]
 async fn follows_only_traversable_readable_links_with_virtual_paths() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/t.md", "x").await;
-    app.root().put_text("/projects/p-2/t.md", "x").await;
-    app.root().put_text("/accounts/acme/info.md", "x").await;
+    app.root().seed_text("/projects/p-1/t.md", "x").await;
+    app.root().seed_text("/projects/p-2/t.md", "x").await;
+    app.root().seed_text("/accounts/acme/info.md", "x").await;
     app.restrict("/projects/p-2", "bob").await;
     app.link("/me/p-1", "/projects/p-1", true).await;
     app.link("/me/p-2", "/projects/p-2", true).await;
@@ -91,8 +91,8 @@ async fn follows_only_traversable_readable_links_with_virtual_paths() {
 #[tokio::test]
 async fn link_cycles_terminate() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a/f.md", "x").await;
-    app.root().put_text("/b/g.md", "x").await;
+    app.root().seed_text("/a/f.md", "x").await;
+    app.root().seed_text("/b/g.md", "x").await;
     app.link("/a/to-b", "/b", true).await;
     app.link("/b/to-a", "/a", true).await;
     let found = glob(app.root(), "/a", "**/*.md", None).await;
@@ -103,9 +103,9 @@ async fn link_cycles_terminate() {
 async fn hides_unreadable_files_and_reports_truncation() {
     let app = TestApp::spawn().await;
     for i in 0..5 {
-        app.root().put_text(&format!("/kb/f{i}.md"), "x").await;
+        app.root().seed_text(&format!("/kb/f{i}.md"), "x").await;
     }
-    app.root().put_text("/kb/secret/s.md", "x").await;
+    app.root().seed_text("/kb/secret/s.md", "x").await;
     app.restrict("/kb/secret", "bob").await;
     let found = glob(app.user("alice"), "/kb", "**/*.md", Some(3)).await;
     assert_eq!(
@@ -119,14 +119,16 @@ async fn hides_unreadable_files_and_reports_truncation() {
 #[tokio::test]
 async fn an_unreadable_link_is_not_searchable_even_when_its_target_is_readable() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
-    app.root().put_text("/private/own.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/private/own.md", "x").await;
     app.restrict("/private", "bob").await;
     app.link("/private/alias", "/shared", true).await;
-    assert_eq!(
-        glob_status(app.user("alice"), "/private/alias", "**/*.md").await,
-        404
-    );
+    common::assert_refused(
+        glob_response(app.user("alice"), "/private/alias", "**/*.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(
         strs(
             &glob(app.user("alice"), "/shared", "**/*.md", None)
@@ -140,9 +142,9 @@ async fn an_unreadable_link_is_not_searchable_even_when_its_target_is_readable()
 #[tokio::test]
 async fn a_hidden_link_inside_the_searched_folder_is_not_followed() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
-    app.root().put_text("/kb/sec/own.md", "x").await;
-    app.root().put_text("/kb/open.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/kb/sec/own.md", "x").await;
+    app.root().seed_text("/kb/open.md", "x").await;
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/shared", true).await;
     let found = glob(app.user("alice"), "/kb", "**/*.md", None).await;
@@ -157,16 +159,20 @@ async fn a_hidden_link_inside_the_searched_folder_is_not_followed() {
 #[tokio::test]
 async fn a_search_root_that_is_a_file_answers_by_visibility() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/mine.md", "x").await;
-    app.root().put_text("/vault/secret.md", "x").await;
-    app.root().put_text("/private/own.md", "x").await;
+    app.root().seed_text("/kb/mine.md", "x").await;
+    app.root().seed_text("/vault/secret.md", "x").await;
+    app.root().seed_text("/private/own.md", "x").await;
     app.restrict("/vault", "bob").await;
     app.restrict("/private", "bob").await;
     app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
-    assert_eq!(glob_status(alice(), "/vault/secret.md", "*").await, 404);
-    assert_eq!(glob_status(alice(), "/kb/mine.md", "*").await, 409);
-    assert_eq!(glob_status(alice(), "/private/to-file", "*").await, 404);
+    for (path, status, code) in [
+        ("/vault/secret.md", 404, ErrorCode::NotFound),
+        ("/kb/mine.md", 409, ErrorCode::NotADirectory),
+        ("/private/to-file", 404, ErrorCode::NotFound),
+    ] {
+        common::assert_refused(glob_response(alice(), path, "*").await, status, code).await;
+    }
 }
 
 /// Hidden scopes are neither searched nor counted, so they can't push visible ones out or
@@ -174,15 +180,17 @@ async fn a_search_root_that_is_a_file_answers_by_visibility() {
 #[tokio::test]
 async fn hidden_scopes_do_not_count_against_the_scope_limit() {
     let app = TestApp::spawn_with(|config| config.limits.search.search_max_scopes = 3).await;
-    app.root().put_text("/kb/own.md", "x").await;
+    app.root().seed_text("/kb/own.md", "x").await;
     for i in 0..4 {
-        app.root().put_text(&format!("/vault/v{i}/s.md"), "x").await;
+        app.root()
+            .seed_text(&format!("/vault/v{i}/s.md"), "x")
+            .await;
         app.restrict(&format!("/vault/v{i}"), "bob").await;
         app.link(&format!("/kb/a-hidden-{i}"), &format!("/vault/v{i}"), true)
             .await;
     }
     for i in 0..2 {
-        app.root().put_text(&format!("/pub/p{i}/t.md"), "x").await;
+        app.root().seed_text(&format!("/pub/p{i}/t.md"), "x").await;
         app.link(&format!("/kb/z-open-{i}"), &format!("/pub/p{i}"), true)
             .await;
     }
@@ -199,14 +207,16 @@ async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
     use agent_fs_server::auth::{Caller, Scopes};
 
     let app = TestApp::spawn_with(|config| config.limits.search.search_max_scopes = 3).await;
-    app.root().put_text("/me/own.md", "x").await;
+    app.root().seed_text("/me/own.md", "x").await;
     for i in 0..4 {
-        app.root().put_text(&format!("/out/o{i}/s.md"), "x").await;
+        app.root().seed_text(&format!("/out/o{i}/s.md"), "x").await;
         app.link(&format!("/me/a-out-{i}"), &format!("/out/o{i}"), true)
             .await;
     }
     for i in 0..2 {
-        app.root().put_text(&format!("/me/in/p{i}/t.md"), "x").await;
+        app.root()
+            .seed_text(&format!("/me/in/p{i}/t.md"), "x")
+            .await;
         app.link(&format!("/me/z-in-{i}"), &format!("/me/in/p{i}"), true)
             .await;
     }
@@ -251,8 +261,8 @@ fn link_path_at_the_length_limit() -> String {
 #[tokio::test]
 async fn scopes_cut_by_the_query_limit_mark_the_search_partial() {
     let app = TestApp::spawn_with(|config| config.limits.search.search_max_scopes = 2).await;
-    app.root().put_text("/t/x.md", "x").await;
-    app.root().put_text("/u/y.md", "x").await;
+    app.root().seed_text("/t/x.md", "x").await;
+    app.root().seed_text("/u/y.md", "x").await;
     let long_link = link_path_at_the_length_limit();
     assert_eq!(long_link.len(), 4_094);
     app.link(&long_link, "/t", true).await;
@@ -271,7 +281,7 @@ async fn a_spent_time_budget_returns_partial_results() {
         config.limits.search.search_time_budget = std::time::Duration::ZERO
     })
     .await;
-    app.root().put_text("/kb/a.md", "x").await;
+    app.root().seed_text("/kb/a.md", "x").await;
     let found = glob(app.root(), "/kb", "**/*.md", None).await;
     assert!(!found.is_complete());
     assert_eq!(found.truncated_reason, Some(TruncatedReason::Time));
@@ -298,19 +308,6 @@ async fn a_statement_timeout_counts_as_an_exhausted_budget() {
     let slept = sqlx::query("SELECT pg_sleep(1)").execute(&mut *tx).await;
     assert!(within_budget(slept).unwrap().is_none());
     tx.rollback().await.unwrap();
-}
-
-async fn put_with_token(app: &TestApp, token: &str, path: &str, body: &str) {
-    let response = app
-        .client
-        .put(app.url(&Actor::file_url(path)))
-        .bearer_auth(token)
-        .header("content-type", "text/markdown")
-        .body(body.to_owned())
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "{path}");
 }
 
 async fn link_with_token(app: &TestApp, token: &str, path: &str, target: &str) {
@@ -350,9 +347,9 @@ async fn glob_with_token(app: &TestApp, token: &str, path: &str) -> reqwest::Res
 #[tokio::test]
 async fn a_paths_token_sees_no_scope_outside_its_paths_nor_reached_through_one() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let admin = issuer.token(&app.tenant, "setup", ADMIN_SCOPES, None);
+    let admin = issuer.admin_token(&app.tenant);
     for file in ["/me/f.md", "/me/z/h.md", "/a/g.md"] {
-        put_with_token(&app, &admin, file, "x").await;
+        app.with_token(&admin).seed_text(file, "x").await;
     }
     link_with_token(&app, &admin, "/me/out", "/a").await;
     link_with_token(&app, &admin, "/a/back", "/me/z").await;
@@ -363,11 +360,10 @@ async fn a_paths_token_sees_no_scope_outside_its_paths_nor_reached_through_one()
     let found: GlobResponse = response.json().await.unwrap();
     assert_eq!(strs(&found.paths), vec!["/me/f.md", "/me/z/h.md"]);
 
-    assert_eq!(glob_with_token(&app, &narrow, "/a").await.status(), 403);
-    assert_eq!(
-        glob_with_token(&app, &narrow, "/me/out").await.status(),
-        403
-    );
+    for outside in ["/a", "/me/out"] {
+        let response = glob_with_token(&app, &narrow, outside).await;
+        common::assert_refused(response, 403, ErrorCode::Forbidden).await;
+    }
 }
 
 fn grep_request(path: &str, pattern: &str) -> GrepRequest {
@@ -389,23 +385,17 @@ fn parse_ndjson(body: &str) -> Vec<GrepLine> {
         .collect()
 }
 
-async fn grep_status(actor: Actor<'_>, request: &GrepRequest) -> u16 {
-    let response = actor
+async fn grep_response(actor: Actor<'_>, request: &GrepRequest) -> reqwest::Response {
+    actor
         .request(Method::POST, "/v1/grep")
         .json(request)
         .send()
         .await
-        .unwrap();
-    response.status().as_u16()
+        .unwrap()
 }
 
 async fn grep(actor: Actor<'_>, request: &GrepRequest) -> Vec<GrepLine> {
-    let response = actor
-        .request(Method::POST, "/v1/grep")
-        .json(request)
-        .send()
-        .await
-        .unwrap();
+    let response = grep_response(actor, request).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
         response.headers()["content-type"],
@@ -460,9 +450,9 @@ fn files_scanned(lines: &[GrepLine]) -> u64 {
 async fn finds_lines_with_numbers_literal_and_regex() {
     let app = TestApp::spawn().await;
     app.root()
-        .put_text("/kb/a.md", "intro\nerror: 42 failed\nok")
+        .seed_text("/kb/a.md", "intro\nerror: 42 failed\nok")
         .await;
-    app.root().put_text("/kb/b.md", "year 2024\nnothing").await;
+    app.root().seed_text("/kb/b.md", "year 2024\nnothing").await;
     let literal = grep(app.root(), &grep_request("/kb", "error: [0-9]+")).await;
     assert_eq!(
         matches(&literal),
@@ -482,9 +472,9 @@ async fn finds_lines_with_numbers_literal_and_regex() {
 async fn honours_flags_outputs_and_context() {
     let app = TestApp::spawn().await;
     app.root()
-        .put_text("/kb/a.md", "one\nHELLO a.b\nthree\nhello axb")
+        .seed_text("/kb/a.md", "one\nHELLO a.b\nthree\nhello axb")
         .await;
-    app.root().put_text("/kb/c.txt", "hello").await;
+    app.root().seed_text("/kb/c.txt", "hello").await;
 
     let mut ci = grep_request("/kb", "hello");
     ci.case_insensitive = true;
@@ -526,10 +516,10 @@ async fn honours_flags_outputs_and_context() {
 async fn grep_follows_traversable_links_and_skips_blobs_and_hidden_files() {
     let app = TestApp::spawn().await;
     app.root()
-        .put_text("/projects/p-1/t.md", "pricing tiers")
+        .seed_text("/projects/p-1/t.md", "pricing tiers")
         .await;
     app.root()
-        .put_text("/projects/secret/s.md", "pricing secret")
+        .seed_text("/projects/secret/s.md", "pricing secret")
         .await;
     app.restrict("/projects/secret", "bob").await;
     app.link("/me/p-1", "/projects/p-1", true).await;
@@ -561,7 +551,7 @@ async fn grep_follows_traversable_links_and_skips_blobs_and_hidden_files() {
 async fn grep_truncates_at_the_limit_and_rejects_bad_regex() {
     let app = TestApp::spawn().await;
     app.root()
-        .put_text("/kb/many.md", &"hit\n".repeat(10))
+        .seed_text("/kb/many.md", &"hit\n".repeat(10))
         .await;
     let mut limited = grep_request("/kb", "hit");
     limited.limit = Some(3);
@@ -573,16 +563,20 @@ async fn grep_truncates_at_the_limit_and_rejects_bad_regex() {
     exact.limit = Some(10);
     assert_eq!(summary(&grep(app.root(), &exact).await), (true, None, 0));
 
-    assert_eq!(
-        grep_status(app.root(), &grep_request("/kb", "(unclosed")).await,
-        400
-    );
+    common::assert_refused(
+        grep_response(app.root(), &grep_request("/kb", "(unclosed")).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn case_insensitive_prefilter_keeps_unicode_folds_onto_ascii() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/kelvin.md", "\u{212A}iss me").await;
+    app.root()
+        .seed_text("/kb/kelvin.md", "\u{212A}iss me")
+        .await;
     let mut ci = grep_request("/kb", "kiss");
     ci.case_insensitive = true;
     assert_eq!(
@@ -595,7 +589,7 @@ async fn case_insensitive_prefilter_keeps_unicode_folds_onto_ascii() {
 async fn a_long_matching_line_is_cut_to_a_bounded_size() {
     let app = TestApp::spawn().await;
     let long_line = format!("needle {}", "x".repeat(20_000));
-    app.root().put_text("/kb/long.md", &long_line).await;
+    app.root().seed_text("/kb/long.md", &long_line).await;
     let found = matches(&grep(app.root(), &grep_request("/kb", "needle")).await);
     assert_eq!(found.len(), 1);
     let line = &found[0].2;
@@ -610,7 +604,7 @@ async fn grep_stops_at_the_response_byte_budget() {
     let app = TestApp::spawn_with(|config| config.limits.batch.read_batch_max_bytes = BUDGET).await;
     let text = format!("needle {}\n", "y".repeat(1_000)).repeat(3);
     for i in 0..10 {
-        app.root().put_text(&format!("/kb/f{i}.md"), &text).await;
+        app.root().seed_text(&format!("/kb/f{i}.md"), &text).await;
     }
     let response = app
         .root()
@@ -633,7 +627,7 @@ async fn grep_with_a_spent_time_budget_returns_a_partial_summary() {
         config.limits.search.search_time_budget = std::time::Duration::ZERO
     })
     .await;
-    app.root().put_text("/kb/a.md", "needle").await;
+    app.root().seed_text("/kb/a.md", "needle").await;
     let found = grep(app.root(), &grep_request("/kb", "needle")).await;
     assert_eq!(found.len(), 1, "summary only");
     assert_eq!(summary(&found), (false, Some(TruncatedReason::Time), 0));
@@ -642,25 +636,31 @@ async fn grep_with_a_spent_time_budget_returns_a_partial_summary() {
 #[tokio::test]
 async fn a_grep_root_that_is_a_file_answers_by_visibility() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/mine.md", "x").await;
-    app.root().put_text("/vault/secret.md", "x").await;
-    app.root().put_text("/private/own.md", "x").await;
+    app.root().seed_text("/kb/mine.md", "x").await;
+    app.root().seed_text("/vault/secret.md", "x").await;
+    app.root().seed_text("/private/own.md", "x").await;
     app.restrict("/vault", "bob").await;
     app.restrict("/private", "bob").await;
     app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
     let at = |path: &str| grep_request(path, "x");
-    assert_eq!(grep_status(alice(), &at("/vault/secret.md")).await, 404);
-    assert_eq!(grep_status(alice(), &at("/kb/mine.md")).await, 409);
-    assert_eq!(grep_status(alice(), &at("/private/to-file")).await, 404);
+    for (path, status, code) in [
+        ("/vault/secret.md", 404, ErrorCode::NotFound),
+        ("/kb/mine.md", 409, ErrorCode::NotADirectory),
+        ("/private/to-file", 404, ErrorCode::NotFound),
+    ] {
+        common::assert_refused(grep_response(alice(), &at(path)).await, status, code).await;
+    }
 }
 
 #[tokio::test]
 async fn grep_does_not_follow_a_hidden_link_inside_the_searched_folder() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "needle shared").await;
-    app.root().put_text("/kb/sec/own.md", "needle own").await;
-    app.root().put_text("/kb/open.md", "needle open").await;
+    app.root()
+        .seed_text("/shared/doc.md", "needle shared")
+        .await;
+    app.root().seed_text("/kb/sec/own.md", "needle own").await;
+    app.root().seed_text("/kb/open.md", "needle open").await;
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/shared", true).await;
     let as_alice = grep(app.user("alice"), &grep_request("/kb", "needle")).await;
@@ -676,9 +676,9 @@ async fn grep_does_not_follow_a_hidden_link_inside_the_searched_folder() {
 #[tokio::test]
 async fn a_paths_token_greps_nothing_outside_its_paths() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let admin = issuer.token(&app.tenant, "setup", ADMIN_SCOPES, None);
+    let admin = issuer.admin_token(&app.tenant);
     for file in ["/me/f.md", "/me/z/h.md", "/a/g.md"] {
-        put_with_token(&app, &admin, file, "needle").await;
+        app.with_token(&admin).seed_text(file, "needle").await;
     }
     link_with_token(&app, &admin, "/me/out", "/a").await;
     link_with_token(&app, &admin, "/a/back", "/me/z").await;
@@ -696,14 +696,16 @@ async fn a_paths_token_greps_nothing_outside_its_paths() {
     let found = parse_ndjson(&response.text().await.unwrap());
     assert_eq!(matched_paths(&found), vec!["/me/f.md", "/me/z/h.md"]);
 
-    assert_eq!(grep_with_token("/a").await.unwrap().status(), 403);
-    assert_eq!(grep_with_token("/me/out").await.unwrap().status(), 403);
+    for outside in ["/a", "/me/out"] {
+        let response = grep_with_token(outside).await.unwrap();
+        common::assert_refused(response, 403, ErrorCode::Forbidden).await;
+    }
 }
 
 #[tokio::test]
 async fn a_nul_in_the_pattern_searches_without_a_prefilter() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/a.md", "abcd").await;
+    app.root().seed_text("/kb/a.md", "abcd").await;
     let escaped = grep(app.root(), &grep_request("/kb", r"ab\x00cd")).await;
     assert!(matches(&escaped).is_empty());
     assert_eq!(summary(&escaped), (true, None, 0));

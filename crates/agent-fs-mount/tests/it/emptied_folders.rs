@@ -3,16 +3,11 @@
 
 use crate::common;
 
-use std::time::Duration;
-
 use agent_fs_mount::Lookup;
 use agent_fs_mount::attr::{Kind, ROOT_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
-use common::{Harness, p};
-
-/// Longer than the default metadata freshness (1 s): the next lookup asks the server.
-const PAST_FRESHNESS: Duration = Duration::from_millis(1100);
+use common::{Harness, PAST_FRESHNESS, p};
 
 fn is_folder(found: Lookup) -> bool {
     matches!(found, Lookup::Found(entry) if entry.attr.kind == Kind::Dir)
@@ -112,7 +107,7 @@ async fn renaming_the_only_entry_out_of_a_folder_keeps_the_folder() {
 
 #[tokio::test]
 async fn a_folder_emptied_by_another_client_vanishes() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/d/f", "x").await;
     h.ino("/d/f").await;
     h.api().delete(&p("/d/f")).await.unwrap();
@@ -123,7 +118,7 @@ async fn a_folder_emptied_by_another_client_vanishes() {
 
 #[tokio::test]
 async fn a_folder_refilled_elsewhere_is_listed_from_the_server_and_can_vanish_again() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     let d = emptied_by_unlink(&h).await;
     h.put("/d/g", "x").await;
     assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
@@ -216,7 +211,7 @@ async fn an_emptied_folder_keeps_its_parent_non_empty_and_moves_with_it() {
 
 #[tokio::test]
 async fn a_folder_listed_with_other_entries_vanishes_once_another_client_empties_it() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/d/f", "x").await;
     h.put("/d/g", "x").await;
     let d = h.ino("/d").await;
@@ -231,7 +226,7 @@ async fn a_folder_listed_with_other_entries_vanishes_once_another_client_empties
 
 #[tokio::test]
 async fn a_kept_folder_another_client_writes_in_is_listed_from_the_server_again() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     let d = emptied_by_unlink(&h).await;
     assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
     h.put("/d/x", "x").await;
@@ -260,7 +255,7 @@ async fn a_listing_answered_before_this_mount_emptied_the_folder_keeps_the_note(
 
 #[tokio::test]
 async fn a_listing_that_shows_a_folder_on_the_server_drops_the_notes_above_it_too() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/a/b/f", "x").await;
     h.put("/a/b/g", "x").await;
     let b = h.ino("/a/b").await;

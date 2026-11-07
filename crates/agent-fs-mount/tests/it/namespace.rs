@@ -7,7 +7,7 @@ use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Lookup, OpenMode, SetAttr};
 use bytes::Bytes;
-use common::{Harness, p, write_mode};
+use common::{Harness, PAST_FRESHNESS, p, truncate_mode, write_mode};
 
 /// Editor-style save: write a temp file next to the target, then rename it over the target.
 async fn editor_save(h: &Harness, path: &str, content: &[u8]) -> Result<(), Errno> {
@@ -32,16 +32,16 @@ async fn an_editor_save_is_one_upload_and_one_move() {
         "spec: an editor-style save costs at most 5 requests ({used:?})"
     );
     assert_eq!(h.server_bytes("/doc.md").await, b"v2");
-    assert!(h.api().stat(&p("/doc.md.tmp")).await.is_err());
+    assert!(h.server_lacks("/doc.md.tmp").await);
 }
 
 #[tokio::test]
 async fn replacing_a_target_changed_elsewhere_is_rejected() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/doc.md", "v1").await;
     h.read_file("/doc.md").await.unwrap();
     h.put("/doc.md", "v2 from elsewhere").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     assert_eq!(
         editor_save(&h, "/doc.md", b"my edit").await,
         Err(Errno::ESTALE)
@@ -67,18 +67,7 @@ async fn a_folder_rename_moves_the_subtree_and_open_files_follow() {
     let h = Harness::new().await;
     h.put("/d/a.txt", "old").await;
     let ino = h.ino("/d/a.txt").await;
-    let opened = h
-        .core
-        .open(
-            ino,
-            OpenMode {
-                write: true,
-                truncate: true,
-                ..OpenMode::default()
-            },
-        )
-        .await
-        .unwrap();
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"new"))
         .await
@@ -90,7 +79,7 @@ async fn a_folder_rename_moves_the_subtree_and_open_files_follow() {
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/e/a.txt").await, b"new");
-    assert!(h.api().stat(&p("/d/a.txt")).await.is_err());
+    assert!(h.server_lacks("/d/a.txt").await);
 }
 
 #[tokio::test]
@@ -111,7 +100,7 @@ async fn unlinking_an_open_file_never_recreates_it() {
     );
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
-    assert!(h.api().stat(&p("/f.txt")).await.is_err());
+    assert!(h.server_lacks("/f.txt").await);
 }
 
 #[tokio::test]
@@ -134,11 +123,11 @@ async fn replacing_an_open_file_orphans_it() {
 
 #[tokio::test]
 async fn unlinking_a_file_changed_elsewhere_is_rejected() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/f.txt", "v1").await;
     h.read_file("/f.txt").await.unwrap();
     h.put("/f.txt", "v2").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     h.ino("/f.txt").await;
     assert_eq!(h.core.unlink(ROOT_INO, "f.txt").await, Err(Errno::ESTALE));
     assert_eq!(h.server_bytes("/f.txt").await, b"v2");
@@ -193,7 +182,7 @@ async fn rmdir_follows_the_folder_rules() {
     h.core.unlink(full, "a").await.unwrap();
     h.core.rmdir(ROOT_INO, "full").await.unwrap();
     // An empty anchor is managed through the API.
-    h.server.anchor("/anchor").await;
+    h.server.anchor("/anchor", None).await;
     h.ino("/anchor").await;
     assert_eq!(h.core.rmdir(ROOT_INO, "anchor").await, Err(Errno::EPERM));
 }
@@ -230,23 +219,12 @@ async fn a_read_only_mount_refuses_namespace_changes() {
 
 // Concurrency model rule 1: name changes wait for an upload of the same file.
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_name() {
     let h = Harness::new().await;
     h.put("/draft.txt", "v1").await;
     let ino = h.ino("/draft.txt").await;
-    let opened = h
-        .core
-        .open(
-            ino,
-            OpenMode {
-                write: true,
-                truncate: true,
-                ..OpenMode::default()
-            },
-        )
-        .await
-        .unwrap();
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"v2"))
         .await
@@ -276,28 +254,17 @@ async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/final.txt").await, b"v2");
     assert!(
-        h.api().stat(&p("/draft.txt")).await.is_err(),
+        h.server_lacks("/draft.txt").await,
         "nothing left at the old name"
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_folder_rename_waits_for_an_upload_inside_it() {
     let h = Harness::new().await;
     h.put("/d/a.txt", "old").await;
     let ino = h.ino("/d/a.txt").await;
-    let opened = h
-        .core
-        .open(
-            ino,
-            OpenMode {
-                write: true,
-                truncate: true,
-                ..OpenMode::default()
-            },
-        )
-        .await
-        .unwrap();
+    let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core
         .write(opened.fh, 0, Bytes::from_static(b"new"))
         .await
@@ -323,10 +290,10 @@ async fn a_folder_rename_waits_for_an_upload_inside_it() {
     rename.await.unwrap().unwrap();
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/e/a.txt").await, b"new");
-    assert!(h.api().stat(&p("/d/a.txt")).await.is_err());
+    assert!(h.server_lacks("/d/a.txt").await);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
@@ -356,7 +323,7 @@ async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server(
     unlink.await.unwrap().unwrap();
     h.core.release(opened.fh).await;
     assert!(
-        h.api().stat(&p("/temp.txt")).await.is_err(),
+        h.server_lacks("/temp.txt").await,
         "the uploaded file was deleted after all"
     );
     assert!(matches!(
@@ -520,7 +487,7 @@ async fn renaming_a_new_file_still_open_uploads_it_then_moves_it() {
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/new.txt").await, b"unflushed");
-    assert!(h.api().stat(&p("/new.tmp")).await.is_err());
+    assert!(h.server_lacks("/new.tmp").await);
 }
 
 #[tokio::test]
@@ -645,7 +612,7 @@ async fn a_folder_moved_into_a_new_folder_is_listed_there() {
 
 #[tokio::test]
 async fn getattr_of_an_unlinked_open_file_answers_from_its_buffer() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/f.txt", "abc").await;
     let ino = h.ino("/f.txt").await;
     let opened = h.core.open(ino, write_mode()).await.unwrap();
@@ -654,7 +621,7 @@ async fn getattr_of_an_unlinked_open_file_answers_from_its_buffer() {
         .await
         .unwrap();
     h.core.unlink(ROOT_INO, "f.txt").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let before = h.counts();
     let attr = h.core.getattr(ino).await.unwrap().attr;
     assert_eq!((attr.ino, attr.size), (ino, 7));
@@ -692,5 +659,5 @@ async fn truncating_an_unlinked_open_file_cuts_its_buffer() {
         .attr;
     assert_eq!((attr.ino, attr.size), (ino, 2));
     h.core.release(opened.fh).await;
-    assert!(h.api().stat(&p("/f.txt")).await.is_err());
+    assert!(h.server_lacks("/f.txt").await);
 }

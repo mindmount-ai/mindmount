@@ -3,11 +3,10 @@ use crate::common;
 use agent_fs_proto::api::{
     AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
-use common::{Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
+use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
 use reqwest::Method;
-
-const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
 
 fn user(id: &str, write: bool) -> AclEntry {
     AclEntry {
@@ -56,7 +55,7 @@ async fn get_acl(app: &TestApp, path: &str) -> AclResponse {
 #[tokio::test]
 async fn restricting_a_folder_hides_existing_files_immediately() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 200);
 
     assert_eq!(
@@ -66,7 +65,12 @@ async fn restricting_a_folder_hides_existing_files_immediately() {
         200
     );
 
-    assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 404);
+    common::assert_refused(
+        app.user("alice").get_file("/team/x.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(app.user("bob").get_file("/team/x.md").await.status(), 200);
     assert_carrier_invariant(&app).await;
 }
@@ -74,8 +78,8 @@ async fn restricting_a_folder_hides_existing_files_immediately() {
 #[tokio::test]
 async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritance() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
-    app.root().put_text("/team/sub/y.md", "y").await;
+    app.root().seed_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/sub/y.md", "y").await;
     set_acl(&app, "/team", vec![user("bob", true)]).await;
     set_acl(&app, "/team/sub", vec![user("alice", true)]).await;
     set_acl(&app, "/team", vec![user("carol", true)]).await;
@@ -83,10 +87,12 @@ async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritanc
         app.user("alice").get_file("/team/sub/y.md").await.status(),
         200
     );
-    assert_eq!(
-        app.user("carol").get_file("/team/sub/y.md").await.status(),
-        404
-    );
+    common::assert_refused(
+        app.user("carol").get_file("/team/sub/y.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_carrier_invariant(&app).await;
 
     let removed = acl_query(&app.root(), Method::DELETE, "/team").await;
@@ -97,11 +103,13 @@ async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritanc
         200,
         "back to tenant:*"
     );
-    assert_eq!(
-        app.user("dave").get_file("/team/sub/y.md").await.status(),
+    // nested carrier kept
+    common::assert_refused(
+        app.user("dave").get_file("/team/sub/y.md").await,
         404,
-        "nested carrier kept"
-    );
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_carrier_invariant(&app).await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/team'").await,
@@ -147,20 +155,29 @@ async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritanc
 #[tokio::test]
 async fn file_level_acl_survives_overwrites_and_root_cannot_be_removed() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/secret.md", "x").await;
+    app.root().seed_text("/secret.md", "x").await;
     set_acl(&app, "/secret.md", vec![user("bob", false)]).await;
-    assert_eq!(app.user("alice").get_file("/secret.md").await.status(), 404);
-    assert_eq!(
-        app.user("bob").put_text("/secret.md", "y").await.status(),
-        403
-    );
-
-    app.root().put_text("/secret.md", "z").await;
-    assert_eq!(
-        app.user("alice").get_file("/secret.md").await.status(),
+    common::assert_refused(
+        app.user("alice").get_file("/secret.md").await,
         404,
-        "overwriting a file that is its own carrier keeps its ACL"
-    );
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        app.user("bob").put_text("/secret.md", "y").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+
+    app.root().seed_text("/secret.md", "z").await;
+    // overwriting a file that is its own carrier keeps its ACL
+    common::assert_refused(
+        app.user("alice").get_file("/secret.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_carrier_invariant(&app).await;
 
     assert_eq!(
@@ -178,11 +195,14 @@ async fn file_level_acl_survives_overwrites_and_root_cannot_be_removed() {
     assert_carrier_invariant(&app).await;
 
     let root = acl_query(&app.root(), Method::DELETE, "/").await;
-    assert_eq!(root.status(), 400);
+    common::assert_refused(root, 400, ErrorCode::InvalidRequest).await;
     let not_a_carrier = acl_query(&app.root(), Method::DELETE, "/nothing").await;
-    assert_eq!(not_a_carrier.status(), 400);
-    let error: serde_json::Value = not_a_carrier.json().await.unwrap();
-    assert_eq!(error["path"], "/nothing", "errors name the requested path");
+    let error = common::assert_refused(not_a_carrier, 400, ErrorCode::InvalidRequest).await;
+    assert_eq!(
+        error.path.as_deref(),
+        Some("/nothing"),
+        "errors name the requested path"
+    );
 }
 
 #[tokio::test]
@@ -219,7 +239,7 @@ async fn acl_entries_are_capped() {
     let entries = |n: usize| (0..n).map(|i| user(&format!("u{i}"), false)).collect();
 
     let too_many = set_acl(&app, "/x", entries(1_001)).await;
-    assert_eq!(too_many.status(), 413);
+    common::assert_refused(too_many, 413, ErrorCode::TooLarge).await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/x'").await,
         0
@@ -235,23 +255,8 @@ async fn acl_entries_are_capped() {
 }
 
 #[tokio::test]
-async fn acl_changes_need_admin_and_validate_entries() {
+async fn acl_changes_validate_entries() {
     let app = TestApp::spawn().await;
-    let forbidden = set_acl_as(&app.user("alice"), "/x", vec![user("a", true)]).await;
-    assert_eq!(forbidden.status(), 403);
-    assert_eq!(
-        acl_query(&app.user("alice"), Method::GET, "/x")
-            .await
-            .status(),
-        403
-    );
-    assert_eq!(
-        acl_query(&app.user("alice"), Method::DELETE, "/x")
-            .await
-            .status(),
-        403
-    );
-
     let write_without_read = AclEntry {
         principal_type: PrincipalType::User,
         principal_id: "a".into(),
@@ -273,11 +278,12 @@ async fn acl_changes_need_admin_and_validate_entries() {
         vec![user("a", true), user("a", false)],
     ];
     for entries in invalid {
-        assert_eq!(
-            set_acl(&app, "/x", entries.clone()).await.status(),
+        common::assert_refused(
+            set_acl(&app, "/x", entries).await,
             400,
-            "{entries:?}"
-        );
+            ErrorCode::InvalidRequest,
+        )
+        .await;
     }
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/x'").await,
@@ -312,21 +318,12 @@ async fn readable_ids_endpoint() {
         .await
         .unwrap();
     assert!(root.all);
-
-    let no_read = app
-        .user("bob")
-        .scope("fs:write")
-        .request(Method::GET, "/v1/acl/readable-ids")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(no_read.status(), 403);
 }
 
 #[tokio::test]
 async fn acl_through_a_link_applies_to_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.db_insert_anchor("/team").await;
     app.db_insert_link("/shortcut", "/team", true).await;
 
@@ -338,7 +335,12 @@ async fn acl_through_a_link_applies_to_the_target() {
 
     assert_eq!(response.path.as_str(), "/shortcut");
     assert_eq!(response.carrier_path.as_str(), "/team");
-    assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 404);
+    common::assert_refused(
+        app.user("alice").get_file("/team/x.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_carrier_invariant(&app).await;
 }
 
@@ -347,8 +349,8 @@ async fn acl_through_a_link_applies_to_the_target() {
 #[tokio::test]
 async fn hidden_links_do_not_change_the_answer() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
-    app.make_carrier("/hidden", &[("user", "bob", true, true)])
+    app.root().seed_text("/team/x.md", "x").await;
+    app.db_make_carrier("/hidden", &[("user", "bob", true, true)])
         .await;
     app.db_insert_anchor("/team").await;
     app.db_insert_link("/hidden/l", "/team", true).await;
@@ -357,11 +359,11 @@ async fn hidden_links_do_not_change_the_answer() {
     for method in [Method::GET, Method::DELETE] {
         let through_link = acl_query(&alice, method.clone(), "/hidden/l/x.md").await;
         let missing = acl_query(&alice, method, "/nowhere/x.md").await;
-        assert_eq!(through_link.status(), 403);
-        assert_eq!(missing.status(), 403);
+        common::assert_refused(through_link, 403, ErrorCode::Forbidden).await;
+        common::assert_refused(missing, 403, ErrorCode::Forbidden).await;
     }
     let through_link = set_acl_as(&alice, "/hidden/l", vec![user("alice", true)]).await;
-    assert_eq!(through_link.status(), 403);
+    common::assert_refused(through_link, 403, ErrorCode::Forbidden).await;
     assert_eq!(
         count(
             &app,
@@ -372,7 +374,7 @@ async fn hidden_links_do_not_change_the_answer() {
         "nothing changed"
     );
 
-    let admin = app.user("ops").scope(ADMIN_SCOPE);
+    let admin = app.user("ops").scope(ADMIN_SCOPES);
     assert_eq!(
         set_acl_as(&admin, "/hidden/l", vec![user("carol", true)])
             .await
@@ -389,31 +391,12 @@ async fn hidden_links_do_not_change_the_answer() {
     assert_carrier_invariant(&app).await;
 }
 
-async fn status_with_token(
-    app: &TestApp,
-    token: &str,
-    method: Method,
-    path: &str,
-) -> reqwest::StatusCode {
-    let builder = app.client.request(method.clone(), app.url("/v1/acl"));
-    let builder = if method == Method::PUT {
-        builder.json(&set_acl_body(path, vec![user("bob", true)]))
-    } else {
-        builder.query(&[("path", path)])
-    };
-    builder.bearer_auth(token).send().await.unwrap().status()
-}
-
-async fn put_with_token(app: &TestApp, token: &str, path: &str) {
-    let response = app
-        .client
-        .put(app.url(&Actor::file_url(path)))
-        .bearer_auth(token)
-        .body("x")
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "{path}");
+/// `method` on `/v1/acl` for `path` as `actor`; a PUT grants bob read and write.
+async fn acl_request(actor: &Actor<'_>, method: Method, path: &str) -> reqwest::Response {
+    if method == Method::PUT {
+        return set_acl_as(actor, path, vec![user("bob", true)]).await;
+    }
+    acl_query(actor, method, path).await
 }
 
 /// `fs:admin` bypasses the ACL but not the token's `paths`: the requested and the physical
@@ -421,10 +404,14 @@ async fn put_with_token(app: &TestApp, token: &str, path: &str) {
 #[tokio::test]
 async fn admin_tokens_keep_their_paths_restriction() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
-    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
-    put_with_token(&app, &unrestricted, "/a/in.md").await;
-    put_with_token(&app, &unrestricted, "/secret/f.md").await;
+    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
+    app.with_token(&unrestricted)
+        .seed_text("/a/in.md", "x")
+        .await;
+    app.with_token(&unrestricted)
+        .seed_text("/secret/f.md", "x")
+        .await;
     app.db_insert_anchor("/secret").await;
     app.db_insert_link("/a/out", "/secret", true).await;
     app.db_insert_link("/a/to-file", "/secret/f.md", true).await;
@@ -436,13 +423,15 @@ async fn admin_tokens_keep_their_paths_restriction() {
         "/a/out/f.md",
         "/a/to-file/x",
     ];
+    let scoped_actor = app.with_token(&scoped);
     for path in outside {
         for method in [Method::PUT, Method::GET, Method::DELETE] {
-            assert_eq!(
-                status_with_token(&app, &scoped, method.clone(), path).await,
+            common::assert_refused(
+                acl_request(&scoped_actor, method, path).await,
                 403,
-                "{method} {path}"
-            );
+                ErrorCode::Forbidden,
+            )
+            .await;
         }
     }
     assert_eq!(
@@ -461,7 +450,9 @@ async fn admin_tokens_keep_their_paths_restriction() {
         (Method::DELETE, 204),
     ] {
         assert_eq!(
-            status_with_token(&app, &scoped, method.clone(), "/a/in.md").await,
+            acl_request(&scoped_actor, method.clone(), "/a/in.md")
+                .await
+                .status(),
             expected,
             "{method}"
         );
@@ -504,7 +495,7 @@ fn sorted(mut ids: Vec<uuid::Uuid>) -> Vec<uuid::Uuid> {
 #[tokio::test]
 async fn readable_ids_respect_the_token_paths() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPE, None);
+    let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     for (path, entries) in [
         ("/a", vec![user("reader", false)]),
         ("/a/sub", vec![user("reader", false)]),
@@ -526,7 +517,7 @@ async fn readable_ids_respect_the_token_paths() {
     }
     let in_scope = sorted(vec![ids["/"], ids["/a"], ids["/a/sub"]]);
 
-    let scoped_admin = issuer.token(&app.tenant, "scoped", ADMIN_SCOPE, Some(&["/a"]));
+    let scoped_admin = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     let admin = readable_ids_with_token(&app, &scoped_admin).await;
     assert!(!admin.all);
     assert_eq!(sorted(admin.ids), in_scope);

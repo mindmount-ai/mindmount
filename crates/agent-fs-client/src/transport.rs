@@ -380,6 +380,8 @@ fn parse_ndjson<T: DeserializeOwned>(text: &str) -> Result<Vec<T>> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use agent_fs_proto::api::GrepLine;
 
     use super::*;
@@ -414,5 +416,54 @@ mod tests {
         };
         let pauses: Vec<_> = policy.backoff().take(2).collect();
         assert_eq!(pauses, [Duration::ZERO; 2]);
+    }
+
+    /// The headers `request` puts on a request for `auth`, sorted by name. A token file's
+    /// header is set per attempt by `AuthState`, not here.
+    fn sent_headers(auth: Auth) -> Vec<(String, String)> {
+        let request = Client::new("http://x", auth)
+            .request(Method::GET, "/")
+            .build()
+            .unwrap();
+        let mut headers: Vec<_> = request
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()))
+            .collect();
+        headers.sort();
+        headers
+    }
+
+    #[test]
+    fn each_auth_mode_sends_its_headers() {
+        let cases = [
+            ("open as root", Auth::open("t"), vec![(TENANT_HEADER, "t")]),
+            (
+                "open as a principal in groups",
+                Auth::open("t").as_principal("ann").with_groups(["a", "b"]),
+                vec![
+                    (GROUPS_HEADER, "a,b"),
+                    (PRINCIPAL_HEADER, "ann"),
+                    (TENANT_HEADER, "t"),
+                ],
+            ),
+            (
+                "bearer",
+                Auth::Bearer("tok".into()),
+                vec![("authorization", "Bearer tok")],
+            ),
+            (
+                "token file",
+                Auth::TokenFile(PathBuf::from("/no/such/token")),
+                vec![],
+            ),
+        ];
+        for (name, auth, expected) in cases {
+            let expected: Vec<(String, String)> = expected
+                .into_iter()
+                .map(|(header, value)| (header.to_owned(), value.to_owned()))
+                .collect();
+            assert_eq!(sent_headers(auth), expected, "{name}");
+        }
     }
 }

@@ -181,24 +181,10 @@ fn insert_implicit_folders(
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_testkit::p;
+
     use super::*;
-
-    fn p(raw: &str) -> FsPath {
-        FsPath::parse(raw).unwrap()
-    }
-
-    fn file(path: &str) -> Fresh<ReadBatchItem> {
-        let path = p(path);
-        let mut meta = EntryMeta::implicit_dir(path.clone(), true);
-        meta.kind = NodeKind::File;
-        meta.implicit = false;
-        Fresh::assumed(ReadBatchItem {
-            path,
-            meta: Some(meta),
-            content: None,
-            error: None,
-        })
-    }
+    use crate::test_support::file_item;
 
     #[test]
     fn a_walk_into_one_folder_triggers_after_three_opendirs() {
@@ -231,9 +217,9 @@ mod tests {
             p("/tree"),
             true,
             vec![
-                file("/tree/b/x.txt"),
-                file("/tree/a/y/z.txt"),
-                file("/tree/top.txt"),
+                file_item("/tree/b/x.txt"),
+                file_item("/tree/a/y/z.txt"),
+                file_item("/tree/top.txt"),
             ],
             Instant::now(),
         );

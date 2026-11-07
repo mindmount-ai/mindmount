@@ -244,7 +244,11 @@ impl Text for TenantSettings {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_proto::types::EntryMeta;
+    use serde_json::json;
+
     use super::*;
+    use crate::output::tests::{ID_1, assert_json_round_trip, entry_wire};
 
     #[test]
     fn acl_get_names_the_carrier_and_lists_entries() {
@@ -272,6 +276,38 @@ mod tests {
         assert_eq!(
             crate::output::tests::printed(false, &readable),
             "00000000-0000-0000-0000-000000000001\npath\t/a b\npath\t/c\n"
+        );
+    }
+
+    #[test]
+    fn admin_commands_keep_their_json_contract() {
+        let mut link = entry_wire();
+        link["kind"] = json!("link");
+        link["link_target"] = json!("/target");
+        link["traverse"] = json!(false);
+        assert_json_round_trip::<EntryMeta>("ln", link);
+        let mut anchor = entry_wire();
+        anchor["kind"] = json!("dir");
+        assert_json_round_trip::<EntryMeta>("anchor set", anchor);
+        assert_json_round_trip::<AclResponse>(
+            "acl get, acl set",
+            json!({
+                "path": "/s/a.md", "carrier_path": "/s", "carrier_id": ID_1, "explicit": false,
+                "entries": [{"principal_type": "group", "principal_id": "eng",
+                             "can_read": true, "can_write": true}]
+            }),
+        );
+        assert_json_round_trip::<ReadableIdsResponse>(
+            "acl readable",
+            json!({"all": false, "ids": [ID_1], "paths": ["/a"]}),
+        );
+        assert_json_round_trip::<TenantSettings>(
+            "settings get, settings set",
+            json!({
+                "inline_text_max_bytes": 1024,
+                "snapshot_retention_days": 30,
+                "snapshot_keep_last": 5
+            }),
         );
     }
 }

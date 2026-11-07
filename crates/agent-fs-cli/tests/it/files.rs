@@ -3,15 +3,21 @@ use crate::harness::Fs;
 #[tokio::test]
 async fn stat_and_meta_set() {
     let fs = Fs::open().await;
-    fs.run_stdin(&["put", "-", "/a.md"], b"x").await.ok();
+    fs.run_stdin(&["put", "-", "/a.md"], b"x")
+        .await
+        .assert_success();
     let set = fs
         .run(&["meta", "set", "/a.md", r#"{"owner":"bob"}"#])
         .await
-        .ok();
+        .assert_success();
     assert!(set.stdout.starts_with("/a.md (version"), "{}", set.stdout);
-    let text = fs.run(&["stat", "/a.md"]).await.ok().stdout;
+    let text = fs.run(&["stat", "/a.md"]).await.assert_success().stdout;
     assert!(text.contains("metadata\t{\"owner\":\"bob\"}"), "{text}");
-    let json = fs.run(&["--json", "stat", "/a.md"]).await.ok().json();
+    let json = fs
+        .run(&["--json", "stat", "/a.md"])
+        .await
+        .assert_success()
+        .json();
     assert_eq!(json["metadata"]["owner"], "bob");
     assert_eq!(fs.run(&["meta", "set", "/a.md", "not json"]).await.code, 2);
 }
@@ -19,16 +25,20 @@ async fn stat_and_meta_set() {
 #[tokio::test]
 async fn tree_text_and_json() {
     let fs = Fs::open().await;
-    fs.run_stdin(&["put", "-", "/t/a.md"], b"a").await.ok();
-    fs.run_stdin(&["put", "-", "/t/sub/b.md"], b"b").await.ok();
+    fs.run_stdin(&["put", "-", "/t/a.md"], b"a")
+        .await
+        .assert_success();
+    fs.run_stdin(&["put", "-", "/t/sub/b.md"], b"b")
+        .await
+        .assert_success();
     assert_eq!(
-        fs.run(&["tree", "/t"]).await.ok().stdout,
+        fs.run(&["tree", "/t"]).await.assert_success().stdout,
         "a.md\nsub/\n  b.md\n"
     );
     let json = fs
         .run(&["--json", "tree", "-L", "1", "/t"])
         .await
-        .ok()
+        .assert_success()
         .json();
     assert_eq!(json["entries"].as_array().unwrap().len(), 2);
 }
@@ -36,28 +46,37 @@ async fn tree_text_and_json() {
 #[tokio::test]
 async fn rm_r_deletes_a_folder_in_one_request() {
     let fs = Fs::open().await;
-    fs.run_stdin(&["put", "-", "/d/a.md"], b"a").await.ok();
-    fs.run_stdin(&["put", "-", "/d/e/b.md"], b"b").await.ok();
+    fs.run_stdin(&["put", "-", "/d/a.md"], b"a")
+        .await
+        .assert_success();
+    fs.run_stdin(&["put", "-", "/d/e/b.md"], b"b")
+        .await
+        .assert_success();
     assert_eq!(
         fs.run(&["rm", "/d"]).await.code,
         1,
         "plain rm refuses a folder"
     );
     assert_eq!(
-        fs.run(&["rm", "-r", "/d"]).await.ok().stdout,
+        fs.run(&["rm", "-r", "/d"]).await.assert_success().stdout,
         "deleted 2 file(s)\n"
     );
-    assert_eq!(fs.run(&["ls", "/"]).await.ok().stdout, "");
+    assert_eq!(fs.run(&["ls", "/"]).await.assert_success().stdout, "");
 }
 
 #[tokio::test]
 async fn edit_replaces_text() {
     let fs = Fs::open().await;
-    fs.run_stdin(&["put", "-", "/e.md"], b"a a").await.ok();
+    fs.run_stdin(&["put", "-", "/e.md"], b"a a")
+        .await
+        .assert_success();
     fs.run(&["edit", "/e.md", "--old", "a", "--new", "b", "--all"])
         .await
-        .ok();
-    assert_eq!(fs.run(&["cat", "/e.md"]).await.ok().stdout, "b b");
+        .assert_success();
+    assert_eq!(
+        fs.run(&["cat", "/e.md"]).await.assert_success().stdout,
+        "b b"
+    );
 }
 
 #[tokio::test]
@@ -66,10 +85,14 @@ async fn lookup_by_id() {
     let put = fs
         .run_stdin(&["--json", "put", "-", "/l.md"], b"x")
         .await
-        .ok()
+        .assert_success()
         .json();
     let id = put["node_id"].as_str().unwrap().to_owned();
-    let found = fs.run(&["lookup", "--id", &id]).await.ok().stdout;
+    let found = fs
+        .run(&["lookup", "--id", &id])
+        .await
+        .assert_success()
+        .stdout;
     assert_eq!(found, "file\t1\t/l.md\n");
     assert_eq!(
         fs.run(&["lookup"]).await.code,
@@ -81,28 +104,34 @@ async fn lookup_by_id() {
 #[tokio::test]
 async fn versions_and_restore() {
     let fs = Fs::open().await;
-    fs.server
-        .client()
-        .put_anchor(&agent_fs_proto::api::PutAnchorRequest {
-            path: agent_fs_testkit::p("/n"),
-            snapshots: Some(true),
-        })
+    fs.run(&["anchor", "set", "/n", "--snapshots", "on"])
         .await
-        .unwrap();
-    fs.run_stdin(&["put", "-", "/n/p.md"], b"first").await.ok();
-    fs.run_stdin(&["put", "-", "/n/p.md"], b"second").await.ok();
-    let versions = fs.run(&["--json", "versions", "/n/p.md"]).await.ok().json();
+        .assert_success();
+    fs.run_stdin(&["put", "-", "/n/p.md"], b"first")
+        .await
+        .assert_success();
+    fs.run_stdin(&["put", "-", "/n/p.md"], b"second")
+        .await
+        .assert_success();
+    let versions = fs
+        .run(&["--json", "versions", "/n/p.md"])
+        .await
+        .assert_success()
+        .json();
     let all = versions["versions"].as_array().unwrap();
     let oldest = all.last().unwrap()["change_id"].to_string();
     assert_eq!(
         fs.run(&["versions", "/n/p.md"])
             .await
-            .ok()
+            .assert_success()
             .stdout
             .lines()
             .count(),
         all.len()
     );
-    fs.run(&["restore", &oldest]).await.ok();
-    assert_eq!(fs.run(&["cat", "/n/p.md"]).await.ok().stdout, "first");
+    fs.run(&["restore", &oldest]).await.assert_success();
+    assert_eq!(
+        fs.run(&["cat", "/n/p.md"]).await.assert_success().stdout,
+        "first"
+    );
 }

@@ -8,32 +8,6 @@ use uuid::Uuid;
 
 const HOPS: u8 = 8;
 
-async fn add_dir(app: &TestApp, path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '{path}', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'"
-    ))
-    .await;
-}
-
-async fn add_file(app: &TestApp, path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         SELECT $1, '{path}', 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'"
-    ))
-    .await;
-}
-
-async fn add_link(app: &TestApp, path: &str, target: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '{path}', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '{target}'), true,
-                acl_node_id, 't', 't'
-         FROM nodes WHERE tenant_id = $1 AND path = '/'"
-    ))
-    .await;
-}
-
 async fn node_id(app: &TestApp, path: &str) -> Uuid {
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
@@ -63,7 +37,7 @@ async fn plain_path_resolves_to_itself_with_root_carrier() {
 #[tokio::test]
 async fn file_ancestor_is_not_a_directory() {
     let app = TestApp::spawn().await;
-    add_file(&app, "/a.md").await;
+    app.db_insert_file("/a.md").await;
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let error = resolve(&mut tx, tenant, &p("/a.md/x"), FollowFinal::Yes, HOPS)
@@ -84,10 +58,10 @@ async fn file_ancestor_is_not_a_directory() {
 #[tokio::test]
 async fn file_ancestor_behind_a_link_carries_the_link_carrier_too() {
     let app = TestApp::spawn().await;
-    add_dir(&app, "/conv/c1").await;
-    add_file(&app, "/conv/c1/notes.md").await;
-    add_link(&app, "/l", "/conv/c1").await;
-    app.make_carrier("/conv/c1", &[("group", "team_a", true, true)])
+    app.db_insert_anchor("/conv/c1").await;
+    app.db_insert_file("/conv/c1/notes.md").await;
+    app.db_insert_link("/l", "/conv/c1", true).await;
+    app.db_make_carrier("/conv/c1", &[("group", "team_a", true, true)])
         .await;
     let tenant = app.tenant_uuid().await;
     let root = node_id(&app, "/").await;
@@ -112,9 +86,10 @@ async fn file_ancestor_behind_a_link_carries_the_link_carrier_too() {
 #[tokio::test]
 async fn folder_link_rewrites_to_the_target() {
     let app = TestApp::spawn().await;
-    add_dir(&app, "/conv/c1").await;
-    add_link(&app, "/personal/alice/c1", "/conv/c1").await;
-    add_file(&app, "/conv/c1/notes.md").await;
+    app.db_insert_anchor("/conv/c1").await;
+    app.db_insert_link("/personal/alice/c1", "/conv/c1", true)
+        .await;
+    app.db_insert_file("/conv/c1/notes.md").await;
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let resolved = resolve(
@@ -138,8 +113,8 @@ async fn folder_link_rewrites_to_the_target() {
 #[tokio::test]
 async fn final_link_is_returned_when_not_followed() {
     let app = TestApp::spawn().await;
-    add_dir(&app, "/conv/c1").await;
-    add_link(&app, "/l", "/conv/c1").await;
+    app.db_insert_anchor("/conv/c1").await;
+    app.db_insert_link("/l", "/conv/c1", true).await;
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let resolved = resolve(&mut tx, tenant, &p("/l"), FollowFinal::No, HOPS)
@@ -155,7 +130,7 @@ async fn final_link_is_returned_when_not_followed() {
 #[tokio::test]
 async fn self_referencing_link_is_a_loop() {
     let app = TestApp::spawn().await;
-    add_dir(&app, "/loop").await;
+    app.db_insert_anchor("/loop").await;
     app.owner_sql(
         "UPDATE nodes SET kind = 'link', traverse = true, target_id = id WHERE tenant_id = $1 AND path = '/loop'",
     )
@@ -174,12 +149,12 @@ async fn self_referencing_link_is_a_loop() {
 #[tokio::test]
 async fn nearest_carrier_and_snapshot_policy_win() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/team", &[("group", "team_a", true, true)])
+    app.db_make_carrier("/team", &[("group", "team_a", true, true)])
         .await;
     let team = node_id(&app, "/team").await;
     app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/team'")
         .await;
-    add_dir(&app, "/team/raw").await;
+    app.db_insert_anchor("/team/raw").await;
     app.owner_sql("UPDATE nodes SET snapshots = false WHERE tenant_id = $1 AND path = '/team/raw'")
         .await;
 
@@ -205,9 +180,9 @@ async fn nearest_carrier_and_snapshot_policy_win() {
 #[tokio::test]
 async fn batch_resolution_matches_single_resolution() {
     let app = TestApp::spawn().await;
-    add_dir(&app, "/projects/p-1").await;
-    add_link(&app, "/l", "/projects/p-1").await;
-    add_file(&app, "/projects/p-1/notes.md").await;
+    app.db_insert_anchor("/projects/p-1").await;
+    app.db_insert_link("/l", "/projects/p-1", true).await;
+    app.db_insert_file("/projects/p-1/notes.md").await;
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let paths = [
@@ -240,8 +215,8 @@ async fn batch_resolution_matches_single_resolution() {
 #[tokio::test]
 async fn batch_resolution_errors_keep_their_obstruction_and_name_the_item() {
     let app = TestApp::spawn().await;
-    add_file(&app, "/a.md").await;
-    add_dir(&app, "/loop").await;
+    app.db_insert_file("/a.md").await;
+    app.db_insert_anchor("/loop").await;
     app.owner_sql(
         "UPDATE nodes SET kind = 'link', traverse = true, target_id = id WHERE tenant_id = $1 AND path = '/loop'",
     )

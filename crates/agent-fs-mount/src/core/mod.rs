@@ -491,20 +491,11 @@ pub(crate) fn log_failure_records(errno: Errno) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use agent_fs_client::Auth;
+    use agent_fs_testkit::p;
 
-    use crate::notify::RecordingNotifier;
+    use crate::test_support::offline_core;
 
     use super::*;
-
-    /// No request is sent: `remote_failure` only maps, invalidates and logs.
-    const UNUSED_SERVER: &str = "http://127.0.0.1:9";
-
-    fn core(cache: &tempfile::TempDir) -> MountCore {
-        let config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
-        let client = Client::new(UNUSED_SERVER, Auth::Bearer("unused".to_owned()));
-        MountCore::new(config, client, Arc::new(RecordingNotifier::default())).unwrap()
-    }
 
     fn stale() -> ClientError {
         ClientError::Api {
@@ -523,8 +514,8 @@ mod tests {
     /// Whether the path's record survives a failed `Load` under `record`.
     fn record_survives(error: ClientError, record: RecordOnFailure) -> bool {
         let cache = tempfile::tempdir().unwrap();
-        let core = core(&cache);
-        let path = FsPath::parse("/f").unwrap();
+        let core = offline_core(&cache);
+        let path = p("/f");
         let meta = Fresh::assumed(EntryMeta::implicit_dir(path.clone(), true));
         core.inner
             .meta
@@ -562,7 +553,7 @@ mod tests {
     async fn an_unknown_inode_is_enoent_not_the_status_file() {
         const NEVER_HANDED_OUT: Ino = 9_999;
         let cache = tempfile::tempdir().unwrap();
-        let core = core(&cache);
+        let core = offline_core(&cache);
         assert_eq!(core.getattr(NEVER_HANDED_OUT).await, Err(Errno::ENOENT));
         assert_eq!(
             core.open(NEVER_HANDED_OUT, crate::attr::OpenMode::read_only())

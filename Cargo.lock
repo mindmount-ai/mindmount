@@ -26,7 +26,6 @@ dependencies = [
  "tokio-util",
  "toml 1.1.8+spec-1.1.0",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -138,7 +137,6 @@ dependencies = [
  "agent-fs-proto",
  "agent-fs-server",
  "reqwest",
- "serde_json",
  "sqlx",
  "testcontainers-modules",
  "tokio",

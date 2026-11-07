@@ -8,7 +8,7 @@ use agent_fs_mount::names::STATUS_DIR_NAME;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Kind, Lookup};
 use common::proxy::Mode;
-use common::{Harness, write_mode};
+use common::{Harness, PAST_FRESHNESS, short_freshness, write_mode};
 
 /// A new file `name` in the mount root holding `content`, not uploaded yet.
 async fn dirty_file(h: &Harness, name: &str, content: &'static [u8]) -> u64 {
@@ -61,7 +61,10 @@ async fn a_stopped_server_fails_fast_and_the_mount_recovers() {
     assert!(h.status_text().await.contains("reachable: no"));
     assert!(h.core.error_log_text().contains("stat /a EIO"));
     proxy.set(Mode::Pass);
-    assert!(h.core.lookup(ROOT_INO, "a").await.is_ok());
+    assert!(matches!(
+        h.core.lookup(ROOT_INO, "a").await,
+        Ok(Lookup::Found(_))
+    ));
     assert!(h.status_text().await.contains("reachable: yes"));
 }
 
@@ -80,7 +83,7 @@ async fn a_hung_server_times_out_without_blocking_other_requests() {
     proxy.set(Mode::Pass);
     let started = Instant::now();
     assert!(
-        h.core.lookup(ROOT_INO, "b").await.is_ok(),
+        matches!(h.core.lookup(ROOT_INO, "b").await, Ok(Lookup::Found(_))),
         "a new connection is not hung"
     );
     assert!(started.elapsed() < Duration::from_millis(500));
@@ -163,10 +166,10 @@ async fn shutdown_does_not_count_an_unlinked_files_buffer_as_saved() {
     h.core.unlink(ROOT_INO, "gone.txt").await.unwrap();
     let report = h.core.shutdown(Duration::from_secs(5)).await;
     assert_eq!((report.saved, report.failed.len()), (0, 0));
-    assert!(h.api().stat(&common::p("/gone.txt")).await.is_err());
+    assert!(h.server_lacks("/gone.txt").await);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_saves_every_dirty_buffer_at_once() {
     let h = Harness::new().await;
     dirty_file(&h, "one.txt", b"1").await;
@@ -174,17 +177,13 @@ async fn shutdown_saves_every_dirty_buffer_at_once() {
     let hold = h.core.hold_requests(RequestKind::Put);
     let core = h.core.clone();
     let shutdown = tokio::spawn(async move { core.shutdown(Duration::from_secs(10)).await });
-    let both_sent = async {
-        while h.counts()[RequestKind::Put] < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    let concurrent = tokio::time::timeout(Duration::from_secs(2), both_sent)
-        .await
-        .is_ok();
+    common::wait_until(
+        "both saves in flight at once (one slow save must not hold up the others)",
+        || h.counts()[RequestKind::Put] >= 2,
+    )
+    .await;
     hold.release();
     let report = shutdown.await.unwrap();
-    assert!(concurrent, "one slow save must not hold up the others");
     assert_eq!((report.saved, report.failed.len()), (2, 0));
 }
 
@@ -203,12 +202,9 @@ async fn the_status_file_shows_the_token_expiry() {
     );
 }
 
-/// Past the metadata freshness window (1 s by default), so the next `getattr` asks again.
-const PAST_FRESHNESS: Duration = Duration::from_millis(1100);
-
 #[tokio::test]
 async fn the_root_and_the_status_file_stay_reachable_while_the_server_is_down() {
-    let (h, proxy) = Harness::behind_proxy().await;
+    let (h, proxy) = Harness::behind_proxy_with(short_freshness).await;
     h.put("/a", "x").await;
     let before = h.core.getattr(ROOT_INO).await.unwrap();
     let a = h.ino("/a").await;
@@ -239,7 +235,7 @@ async fn the_root_and_the_status_file_stay_reachable_while_the_server_is_down() 
 
 #[tokio::test]
 async fn the_root_answers_at_once_while_the_server_is_known_to_be_down() {
-    let (h, proxy) = Harness::behind_proxy().await;
+    let (h, proxy) = Harness::behind_proxy_with(short_freshness).await;
     h.put("/a", "x").await;
     h.core.getattr(ROOT_INO).await.unwrap();
     proxy.set(Mode::Hang);
@@ -261,7 +257,7 @@ const LONG_AFTER_FAILURE: Duration = Duration::from_millis(5500);
 
 #[tokio::test]
 async fn the_root_keeps_answering_at_once_long_after_the_failure() {
-    let (h, proxy) = Harness::behind_proxy().await;
+    let (h, proxy) = Harness::behind_proxy_with(short_freshness).await;
     h.put("/a", "x").await;
     h.core.getattr(ROOT_INO).await.unwrap();
     proxy.set(Mode::Hang);
@@ -279,7 +275,7 @@ async fn the_root_keeps_answering_at_once_long_after_the_failure() {
 
 #[tokio::test]
 async fn the_root_is_a_folder_while_the_server_was_never_reached() {
-    let core = common::unreachable_core();
-    let root = core.getattr(ROOT_INO).await.unwrap();
+    let unreachable = common::unreachable_core();
+    let root = unreachable.core.getattr(ROOT_INO).await.unwrap();
     assert_eq!(root.attr.kind, Kind::Dir);
 }

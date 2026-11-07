@@ -84,7 +84,7 @@ async fn only_a_real_404_reports_absence() {
     );
     let unreachable = unreachable_core();
     assert!(matches!(
-        unreachable.lookup(ROOT_INO, "a").await,
+        unreachable.core.lookup(ROOT_INO, "a").await,
         Err(Errno::EIO | Errno::ETIMEDOUT)
     ));
 }

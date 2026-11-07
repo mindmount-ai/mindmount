@@ -54,15 +54,13 @@ impl Binding {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_testkit::p;
+
     use crate::attr::{Kind, ROOT_INO, STATUS_FILE_INO};
 
     use super::*;
 
     const NEVER_HANDED_OUT: Ino = 9_999;
-
-    fn p(raw: &str) -> FsPath {
-        FsPath::parse(raw).unwrap()
-    }
 
     #[test]
     fn a_named_inode_is_live_with_its_path_and_origin() {

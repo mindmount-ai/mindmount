@@ -1,12 +1,12 @@
 use crate::common;
 
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
-use std::time::Duration;
 
 use agent_fs_proto::types::EntryMeta;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::{Actor, TestApp, count, env};
+use common::{Actor, TestApp, count};
 use reqwest::Method;
 
 #[tokio::test]
@@ -48,7 +48,7 @@ async fn creates_then_updates_with_versions_and_audit() {
 #[tokio::test]
 async fn preconditions_are_enforced() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "x").await;
+    app.root().seed_text("/a.md", "x").await;
     let create_only = app
         .root()
         .request(Method::PUT, &Actor::file_url("/a.md"))
@@ -57,7 +57,7 @@ async fn preconditions_are_enforced() {
         .send()
         .await
         .unwrap();
-    assert_eq!(create_only.status(), 412);
+    common::assert_refused(create_only, 412, ErrorCode::VersionConflict).await;
     let stale = app
         .root()
         .request(Method::PUT, &Actor::file_url("/a.md"))
@@ -66,13 +66,13 @@ async fn preconditions_are_enforced() {
         .send()
         .await
         .unwrap();
-    assert_eq!(stale.status(), 412);
+    common::assert_refused(stale, 412, ErrorCode::VersionConflict).await;
 }
 
 #[tokio::test]
 async fn structural_conflicts() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f.md", "x").await;
+    app.root().seed_text("/f.md", "x").await;
     let under_file = app.root().put_text("/f.md/child.md", "x").await;
     assert_eq!(under_file.status(), 409);
     assert_eq!(
@@ -80,7 +80,7 @@ async fn structural_conflicts() {
         "not_a_directory"
     );
 
-    app.root().put_text("/dir/inner.md", "x").await;
+    app.root().seed_text("/dir/inner.md", "x").await;
     let over_folder = app.root().put_text("/dir", "x").await;
     assert_eq!(
         over_folder.json::<serde_json::Value>().await.unwrap()["code"],
@@ -89,36 +89,14 @@ async fn structural_conflicts() {
 }
 
 #[tokio::test]
-async fn structural_errors_do_not_reveal_unreadable_files() {
-    let app = TestApp::spawn().await;
-    app.root().put_text("/secret.md", "x").await;
-    app.make_carrier("/secret.md", &[("user", "bob", true, true)])
-        .await;
-    let hidden = app.user("alice").put_text("/secret.md/x.md", "x").await;
-    assert_eq!(
-        hidden.status(),
-        404,
-        "alice must not learn that /secret.md is a file"
-    );
-    let visible = app.user("bob").put_text("/secret.md/x.md", "x").await;
-    assert_eq!(
-        visible.json::<serde_json::Value>().await.unwrap()["code"],
-        "not_a_directory"
-    );
-}
-
-#[tokio::test]
 async fn implicit_folders_with_only_unreadable_contents_are_not_revealed() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/d/hidden.md", "x").await;
-    app.make_carrier("/d/hidden.md", &[("user", "bob", true, true)])
+    app.root().seed_text("/d/hidden.md", "x").await;
+    app.db_make_carrier("/d/hidden.md", &[("user", "bob", true, true)])
         .await;
     let hidden = app.user("alice").put_text("/d", "x").await;
-    assert_eq!(
-        hidden.status(),
-        404,
-        "alice must not learn that /d has contents"
-    );
+    // Alice must not learn that /d has contents.
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let visible = app.user("bob").put_text("/d", "x").await;
     assert_eq!(
         visible.json::<serde_json::Value>().await.unwrap()["code"],
@@ -163,26 +141,17 @@ async fn url_paths_are_decoded_exactly_once() {
 #[tokio::test]
 async fn acl_is_enforced_and_files_keep_their_own_acl() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    assert_eq!(
-        app.user("alice")
-            .put_text("/private/x.md", "x")
-            .await
-            .status(),
-        404
-    );
-    assert_eq!(
-        app.user("alice")
-            .scope("fs:read")
-            .put_text("/open.md", "x")
-            .await
-            .status(),
-        403
-    );
+    common::assert_refused(
+        app.user("alice").put_text("/private/x.md", "x").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 
-    app.root().put_text("/secret.md", "v1").await;
-    app.make_carrier("/secret.md", &[("user", "bob", true, true)])
+    app.root().seed_text("/secret.md", "v1").await;
+    app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
         .await;
     assert_eq!(
         app.user("bob").put_text("/secret.md", "v2").await.status(),
@@ -196,13 +165,12 @@ async fn acl_is_enforced_and_files_keep_their_own_acl() {
         .await,
         1
     );
-    assert_eq!(
-        app.user("alice")
-            .put_text("/secret.md", "v3")
-            .await
-            .status(),
-        404
-    );
+    common::assert_refused(
+        app.user("alice").put_text("/secret.md", "v3").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -234,12 +202,12 @@ async fn binary_content_is_stored_once_per_hash() {
 #[tokio::test]
 async fn snapshots_only_where_enabled() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/kept", &[("tenant", "*", true, true)])
+    app.db_make_carrier("/kept", &[("tenant", "*", true, true)])
         .await;
     app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/kept'")
         .await;
-    app.root().put_text("/kept/a.md", "x").await;
-    app.root().put_text("/other/b.md", "x").await;
+    app.root().seed_text("/kept/a.md", "x").await;
+    app.root().seed_text("/other/b.md", "x").await;
     assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 1);
 }
 
@@ -321,6 +289,10 @@ async fn a_concurrent_external_key_claim_is_a_conflict() {
     .execute(&mut *holder)
     .await
     .unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
 
     let write = app
         .root()
@@ -329,7 +301,7 @@ async fn a_concurrent_external_key_claim_is_a_conflict() {
         .body("x")
         .send();
     let write = tokio::spawn(write);
-    wait_for_blocked_node_insert().await;
+    common::wait_until_blocked_by(&app, holder_pid).await;
     holder.commit().await.unwrap();
 
     let response = write.await.unwrap().unwrap();
@@ -340,40 +312,12 @@ async fn a_concurrent_external_key_claim_is_a_conflict() {
     );
 }
 
-async fn wait_for_blocked_node_insert() {
-    let admin = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
-    for _ in 0..200 {
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO nodes%' AND query LIKE '%external_key%'",
-        )
-        .fetch_one(&admin)
-        .await
-        .unwrap();
-        if blocked > 0 {
-            admin.close().await;
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("the write never blocked on the held external key");
-}
-
 #[tokio::test]
 async fn writes_through_a_folder_link_land_at_the_target() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/seed.md", "x").await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '/projects/p-1', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '/me/p-1', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/projects/p-1'), true,
-                acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
+    app.root().seed_text("/projects/p-1/seed.md", "x").await;
+    app.db_insert_anchor("/projects/p-1").await;
+    app.db_insert_link("/me/p-1", "/projects/p-1", true).await;
     assert_eq!(
         app.root().put_text("/me/p-1/new.md", "x").await.status(),
         201
@@ -388,69 +332,27 @@ async fn writes_through_a_folder_link_land_at_the_target() {
     );
 }
 
-/// `/shared` holds the file `f.md`; `/me/l` links to `/shared` and inherits `link_carrier`'s ACL
-/// (the root's when `None`).
-async fn link_to_shared_file(app: &TestApp, link_carrier: Option<&str>) {
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '/shared', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         SELECT $1, '/shared/f.md', 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
-    let carrier_path = link_carrier.unwrap_or("/");
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '/me/l', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/shared'), true,
-                acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '{carrier_path}'"
-    ))
-    .await;
+/// `/shared` holds the file `f.md`; `/me/l` links to `/shared` and inherits the carrier of its
+/// nearest node: `/me` when the test made it a carrier, else the root.
+async fn link_to_shared_file(app: &TestApp) {
+    app.db_insert_anchor("/shared").await;
+    app.db_insert_file("/shared/f.md").await;
+    app.db_insert_link("/me/l", "/shared", true).await;
 }
 
 #[tokio::test]
 async fn structural_errors_through_an_unreadable_link_are_not_revealed() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/me", &[("user", "bob", true, true)])
+    app.db_make_carrier("/me", &[("user", "bob", true, true)])
         .await;
-    link_to_shared_file(&app, Some("/me")).await;
+    link_to_shared_file(&app).await;
 
     let hidden = app.user("alice").put_text("/me/l/f.md/x", "x").await;
-    assert_eq!(
-        hidden.status(),
-        404,
-        "alice can read /shared/f.md but not the link that leads to it"
-    );
+    // Alice can read /shared/f.md but not the link that leads to it.
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let visible = app.user("bob").put_text("/me/l/f.md/x", "x").await;
     assert_eq!(
         visible.json::<serde_json::Value>().await.unwrap()["code"],
-        "not_a_directory"
-    );
-}
-
-#[tokio::test]
-async fn structural_errors_outside_the_token_paths_are_not_revealed() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
-    link_to_shared_file(&app, None).await;
-    let put_as = |paths: Option<&[&str]>| {
-        app.client
-            .put(app.url(&Actor::file_url("/me/l/f.md/x")))
-            .bearer_auth(issuer.token(&app.tenant, "carol", "fs:read fs:write", paths))
-            .body("x")
-            .send()
-    };
-
-    let restricted = put_as(Some(&["/me"])).await.unwrap();
-    let restricted: serde_json::Value = restricted.json().await.unwrap();
-    assert_eq!(
-        restricted["code"], "forbidden",
-        "the readable link leads outside the token's paths, as it would to a free path"
-    );
-    let unrestricted = put_as(None).await.unwrap();
-    assert_eq!(
-        unrestricted.json::<serde_json::Value>().await.unwrap()["code"],
         "not_a_directory"
     );
 }

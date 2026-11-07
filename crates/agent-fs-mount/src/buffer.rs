@@ -505,6 +505,135 @@ mod tests {
         );
     }
 
+    /// One step of `the_buffer_matches_a_byte_vector_model`. `WriteAt` and `AppendFrom` carry
+    /// a length; their bytes come from `pattern`.
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        WriteAt(u64, usize),
+        SetLen(u64),
+        DropFront(u64),
+        AppendFrom(usize),
+        ReadAt(u64, u32),
+    }
+
+    fn pattern(len: usize, seed: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i + seed) % 251) as u8).collect()
+    }
+
+    #[test]
+    fn the_buffer_matches_a_byte_vector_model() {
+        const MIB: usize = COPY_CHUNK_BYTES;
+        let cases: [(&str, &[Step]); 12] = [
+            ("a write into an empty buffer", &[Step::WriteAt(0, 10)]),
+            (
+                "a write past the end leaves a zero gap",
+                &[Step::WriteAt(0, 4), Step::WriteAt(10, 3)],
+            ),
+            (
+                "an overwrite inside keeps the rest",
+                &[Step::WriteAt(0, 8), Step::WriteAt(2, 3)],
+            ),
+            (
+                "set_len shrinks, then grows with zeros",
+                &[Step::WriteAt(0, 10), Step::SetLen(4), Step::SetLen(12)],
+            ),
+            (
+                "drop_front inside the first chunk",
+                &[Step::WriteAt(0, 100), Step::DropFront(30)],
+            ),
+            (
+                "drop_front across chunk boundaries",
+                &[
+                    Step::WriteAt(0, 3 * MIB + 17),
+                    Step::DropFront(MIB as u64 + 5),
+                ],
+            ),
+            (
+                "drop_front of more than the length empties it",
+                &[Step::WriteAt(0, 10), Step::DropFront(20)],
+            ),
+            (
+                "a write after drop_front lands at the shifted offset",
+                &[
+                    Step::WriteAt(0, 10),
+                    Step::DropFront(4),
+                    Step::WriteAt(6, 3),
+                ],
+            ),
+            (
+                "append_from a buffer longer than two chunks",
+                &[Step::WriteAt(0, 5), Step::AppendFrom(2 * MIB + 3)],
+            ),
+            (
+                "append_from an empty buffer changes nothing",
+                &[Step::WriteAt(0, 5), Step::AppendFrom(0)],
+            ),
+            (
+                "read_at is clamped at the end and empty past it",
+                &[
+                    Step::WriteAt(0, 10),
+                    Step::ReadAt(8, 10),
+                    Step::ReadAt(10, 4),
+                    Step::ReadAt(20, 4),
+                ],
+            ),
+            (
+                "read_at across a chunk boundary",
+                &[Step::WriteAt(0, MIB + 10), Step::ReadAt(MIB as u64 - 5, 20)],
+            ),
+        ];
+        for (description, steps) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+            let mut model: Vec<u8> = Vec::new();
+            for (index, &step) in steps.iter().enumerate() {
+                let at = format!("{description}, step {index}: {step:?}");
+                match step {
+                    Step::WriteAt(offset, len) => {
+                        let data = pattern(len, index);
+                        buffer.write_at(offset, &data).unwrap();
+                        let (start, end) = (offset as usize, offset as usize + len);
+                        if model.len() < end {
+                            model.resize(end, 0);
+                        }
+                        model[start..end].copy_from_slice(&data);
+                    }
+                    Step::SetLen(len) => {
+                        buffer.set_len(len).unwrap();
+                        model.resize(len as usize, 0);
+                    }
+                    Step::DropFront(count) => {
+                        buffer.drop_front(count).unwrap();
+                        let cut = (count as usize).min(model.len());
+                        model = model.split_off(cut);
+                    }
+                    Step::AppendFrom(len) => {
+                        let data = pattern(len, index);
+                        let mut other = WriteBuffer::new(dir.path()).unwrap();
+                        other.write_at(0, &data).unwrap();
+                        buffer.append_from(&other).unwrap();
+                        model.extend_from_slice(&data);
+                    }
+                    Step::ReadAt(offset, size) => {
+                        let start = (offset as usize).min(model.len());
+                        let end = (offset as usize + size as usize).min(model.len());
+                        assert_eq!(
+                            &buffer.read_at(offset, size).unwrap()[..],
+                            &model[start..end],
+                            "{at}"
+                        );
+                    }
+                }
+                assert_eq!(buffer.len(), model.len() as u64, "length after {at}");
+                // Compared with `==`, not `assert_eq!`: a failure would print megabytes.
+                assert!(
+                    buffer.read_all().unwrap()[..] == model[..],
+                    "content after {at}"
+                );
+            }
+        }
+    }
+
     fn buffer_holding(dir: &tempfile::TempDir, len: usize) -> (WriteBuffer, Vec<u8>) {
         let mut buffer = WriteBuffer::new(dir.path()).unwrap();
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();

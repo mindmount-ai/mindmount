@@ -2,9 +2,9 @@ use crate::common;
 
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-use agent_fs_proto::api::{PutAnchorRequest, TenantSettings};
+use agent_fs_proto::api::TenantSettings;
 use agent_fs_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
 };
@@ -18,7 +18,7 @@ use agent_fs_server::store::blob_rows::claim_blob;
 use agent_fs_server::store::history::touch_snapshot_blob;
 use async_trait::async_trait;
 use bytes::Bytes;
-use common::{Actor, TestApp, count, p};
+use common::{Actor, TestApp, count};
 use reqwest::Method;
 use sqlx::Postgres;
 use sqlx::pool::PoolConnection;
@@ -52,21 +52,6 @@ async fn object_exists(app: &TestApp, key: &str) -> bool {
         .await
         .unwrap()
         .is_some()
-}
-
-async fn enable_snapshots(app: &TestApp, path: &str) {
-    let anchor = PutAnchorRequest {
-        path: p(path),
-        snapshots: Some(true),
-    };
-    let response = app
-        .root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "{}", response.status());
 }
 
 #[tokio::test]
@@ -167,7 +152,7 @@ async fn orphan_objects_without_rows_are_deleted() {
 #[tokio::test]
 async fn retention_keeps_the_last_n_snapshots() {
     let app = TestApp::spawn().await;
-    enable_snapshots(&app, "/kept").await;
+    app.anchor("/kept", Some(true)).await;
     let settings = TenantSettings {
         inline_text_max_bytes: None,
         snapshot_retention_days: Some(0),
@@ -180,7 +165,7 @@ async fn retention_keeps_the_last_n_snapshots() {
         .await
         .unwrap();
     for i in 0..5 {
-        app.root().put_text("/kept/a.md", &format!("v{i}")).await;
+        app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
     }
     let changes_before = count(&app, "SELECT count(*) FROM changes").await;
     let tenant = app.tenant_uuid().await;
@@ -197,7 +182,7 @@ async fn retention_keeps_the_last_n_snapshots() {
 #[tokio::test]
 async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
     let app = TestApp::spawn().await;
-    enable_snapshots(&app, "/kept").await;
+    app.anchor("/kept", Some(true)).await;
     let settings = TenantSettings {
         inline_text_max_bytes: None,
         snapshot_retention_days: Some(1),
@@ -210,7 +195,7 @@ async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
         .await
         .unwrap();
     for i in 0..3 {
-        app.root().put_text("/kept/a.md", &format!("v{i}")).await;
+        app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
     }
     let tenant = app.tenant_uuid().await;
     assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 0);
@@ -227,7 +212,7 @@ async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
 #[tokio::test]
 async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     let app = TestApp::spawn().await;
-    enable_snapshots(&app, "/kept").await;
+    app.anchor("/kept", Some(true)).await;
     put_blob(&app, "/kept/r.bin", 5).await;
     put_blob(&app, "/kept/r.bin", 6).await;
     let tenant = app.tenant_uuid().await;
@@ -275,25 +260,16 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
 
 /// The leader lock key is global to the database, so tests that take it run one at a time.
 static LEADER_LOCK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const LEAD_WAIT_LIMIT: Duration = Duration::from_secs(10);
-const LEAD_POLL: Duration = Duration::from_millis(20);
 
 /// The leader lock, taken through `other_instance`, once it is free. A separate pool stands
 /// for another instance: a pooled connection that still held the session lock would get it
 /// again (session advisory locks are reentrant). A closed connection's lock is released when
 /// its backend exits, which can trail the close by a moment.
 async fn wait_to_lead(other_instance: &Db) -> PoolConnection<Postgres> {
-    let started = Instant::now();
-    loop {
-        if let Some(leader) = try_lead(other_instance).await.unwrap() {
-            return leader;
-        }
-        assert!(
-            started.elapsed() < LEAD_WAIT_LIMIT,
-            "the leader lock was never released"
-        );
-        tokio::time::sleep(LEAD_POLL).await;
-    }
+    common::wait_until("the leader lock to be released", async || {
+        try_lead(other_instance).await.unwrap()
+    })
+    .await
 }
 
 fn panicking_pass() -> AppResult<()> {

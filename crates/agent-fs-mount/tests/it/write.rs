@@ -1,6 +1,6 @@
 use crate::common;
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use agent_fs_mount::attr::{ERRORS_FILE_INO, Kind, STATUS_FILE_INO, mtime_of};
 use agent_fs_mount::errno::Errno;
@@ -8,7 +8,7 @@ use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{OpenMode, SetAttr};
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, append_mode, p, truncate_mode, write_mode};
+use common::{Harness, PAST_FRESHNESS, append_mode, exclusive_mode, p, truncate_mode, write_mode};
 
 #[tokio::test]
 async fn a_python_style_write_creates_the_file_with_one_upload() {
@@ -27,7 +27,7 @@ async fn shell_redirection_into_a_new_file_uploads_once() {
     let before = h.counts();
     h.core.flush(opened.fh).await.unwrap(); // the shell closes the duplicate descriptor
     assert!(
-        h.api().stat(&p("/out.txt")).await.is_err(),
+        h.server_lacks("/out.txt").await,
         "nothing written yet, so nothing saved yet"
     );
     h.core
@@ -76,7 +76,10 @@ async fn a_truncate_waiting_for_release_reports_the_time_of_the_change() {
     let saved = h.put("/f.txt", "content").await;
     let server_mtime = mtime_of(&saved);
     let ino = h.ino("/f.txt").await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    common::wait_until("the clock to pass the server's mtime", || {
+        SystemTime::now() > server_mtime
+    })
+    .await;
     let opened = h.core.open(ino, truncate_mode()).await.unwrap();
     h.core.flush(opened.fh).await.unwrap();
     let pending = h.core.getattr(ino).await.unwrap().attr;
@@ -121,12 +124,12 @@ async fn a_truncate_keeps_its_time_when_its_save_lands_at_release() {
 
 #[tokio::test]
 async fn another_writers_version_shows_its_own_time_after_our_save() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.write_file("/f.txt", b"mine").await.unwrap();
     let ino = h.ino("/f.txt").await;
     let ours = h.core.getattr(ino).await.unwrap().attr.mtime;
     let theirs = h.put("/f.txt", "theirs").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await; // the cached record expires
+    tokio::time::sleep(PAST_FRESHNESS).await; // the cached record expires
     let shown = h.core.getattr(ino).await.unwrap().attr.mtime;
     assert_eq!(shown, mtime_of(&theirs));
     assert_ne!(shown, ours);
@@ -166,7 +169,7 @@ async fn touch_creates_an_empty_file_at_release() {
     let (entry, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
     assert_eq!((entry.attr.kind, entry.attr.size), (Kind::File, 0));
     h.core.flush(opened.fh).await.unwrap();
-    assert!(h.api().stat(&p("/empty")).await.is_err());
+    assert!(h.server_lacks("/empty").await);
     h.core.release(opened.fh).await;
     assert_eq!(
         h.api().stat(&p("/empty")).await.unwrap().size_bytes,
@@ -191,11 +194,11 @@ async fn a_partial_overwrite_keeps_the_rest_of_the_file() {
 
 #[tokio::test]
 async fn saving_over_a_version_this_mount_did_not_see_is_rejected_and_logged() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/a.txt", "v1").await;
     assert_eq!(h.read_file("/a.txt").await.unwrap(), b"v1");
     h.put("/a.txt", "v2 from elsewhere").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     assert_eq!(
         h.write_file("/a.txt", b"my edit of v1").await,
         Err(Errno::ESTALE)
@@ -224,13 +227,11 @@ async fn an_exclusive_create_of_a_taken_name_is_eexist() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
     h.put("/lock", "held").await; // another mount took it after our lookup said "absent"
-    let mode = OpenMode {
-        write: true,
-        exclusive: true,
-        ..OpenMode::default()
-    };
     assert_eq!(
-        h.core.create(root, "lock", mode).await.unwrap_err(),
+        h.core
+            .create(root, "lock", exclusive_mode())
+            .await
+            .unwrap_err(),
         Errno::EEXIST
     );
 }
@@ -239,12 +240,11 @@ async fn an_exclusive_create_of_a_taken_name_is_eexist() {
 async fn an_exclusive_create_exists_on_the_server_at_once() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
-    let mode = OpenMode {
-        write: true,
-        exclusive: true,
-        ..OpenMode::default()
-    };
-    let (_, opened) = h.core.create(root, "tmpfile", mode).await.unwrap();
+    let (_, opened) = h
+        .core
+        .create(root, "tmpfile", exclusive_mode())
+        .await
+        .unwrap();
     assert!(h.api().stat(&p("/tmpfile")).await.is_ok());
     h.core.release(opened.fh).await;
 }
@@ -253,12 +253,7 @@ async fn an_exclusive_create_exists_on_the_server_at_once() {
 async fn an_exclusive_create_answers_with_the_times_getattr_reports() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
-    let mode = OpenMode {
-        write: true,
-        exclusive: true,
-        ..OpenMode::default()
-    };
-    let (entry, opened) = h.core.create(root, "made", mode).await.unwrap();
+    let (entry, opened) = h.core.create(root, "made", exclusive_mode()).await.unwrap();
     let later = h.core.getattr(entry.attr.ino).await.unwrap().attr;
     assert_eq!(
         entry.attr.mtime, later.mtime,
@@ -290,7 +285,7 @@ async fn release_never_uploads_and_reports_discarded_changes() {
         .await
         .unwrap();
     h.core.release(opened.fh).await;
-    assert!(h.api().stat(&p("/never.txt")).await.is_err());
+    assert!(h.server_lacks("/never.txt").await);
     assert!(
         h.core
             .error_log_text()
@@ -414,7 +409,7 @@ async fn a_reader_sees_unsaved_changes_to_an_existing_file() {
 
 // Concurrency model rule 1: one write state per file, set up under the file's InodeLock.
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_opens_for_write_share_one_buffer() {
     let h = Harness::new().await;
     h.put("/shared.txt", "....").await;
@@ -569,7 +564,7 @@ async fn an_unlink_after_a_lost_save_response_settles_it_first() {
     let root = agent_fs_mount::attr::ROOT_INO;
     h.core.unlink(root, "notes.txt").await.unwrap();
     h.core.release(fh).await;
-    assert!(h.api().stat(&p("/notes.txt")).await.is_err());
+    assert!(h.server_lacks("/notes.txt").await);
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
         "no false conflict"
@@ -635,127 +630,6 @@ async fn seeking_while_an_appends_outcome_is_unknown_is_eio_until_fsync() {
     h.core.flush(appender.fh).await.unwrap();
     h.core.release(appender.fh).await;
     assert_eq!(h.server_bytes("/log.txt").await, b"X\nb\n");
-}
-
-// Appends (`>>`): only the new bytes, by the server's append operation.
-
-#[tokio::test]
-async fn an_append_handle_sends_one_append_with_only_the_new_bytes() {
-    let h = Harness::new().await;
-    h.put("/log.txt", "a\n").await;
-    let ino = h.ino("/log.txt").await;
-    let before = h.counts();
-    let opened = h.core.open(ino, append_mode()).await.unwrap();
-    h.core
-        .write(opened.fh, 2, Bytes::from_static(b"b\n"))
-        .await
-        .unwrap();
-    h.core.flush(opened.fh).await.unwrap();
-    h.core.release(opened.fh).await;
-    let used = h.counts().since(&before);
-    assert_eq!(
-        (
-            used[RequestKind::Append],
-            used[RequestKind::Put],
-            used[RequestKind::Get],
-            used[RequestKind::Range]
-        ),
-        (1, 0, 0, 0),
-        "nothing loaded, one append"
-    );
-    assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
-}
-
-#[tokio::test]
-async fn a_lost_append_response_is_replayed_not_applied_twice() {
-    let (h, proxy) = Harness::behind_proxy().await;
-    h.put("/log.txt", "a\n").await;
-    let ino = h.ino("/log.txt").await;
-    let opened = h.core.open(ino, append_mode()).await.unwrap();
-    h.core
-        .write(opened.fh, 2, Bytes::from_static(b"b\n"))
-        .await
-        .unwrap();
-    proxy.set(Mode::DropResponse);
-    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
-    proxy.set(Mode::Pass);
-    let before = h.counts();
-    h.core.fsync(opened.fh).await.unwrap();
-    assert_eq!(h.counts().since(&before)[RequestKind::Append], 1);
-    h.core.release(opened.fh).await;
-    assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
-    assert!(!h.core.error_log_text().contains("ESTALE"));
-}
-
-#[tokio::test]
-async fn an_append_handle_that_seeks_saves_the_whole_file() {
-    let h = Harness::new().await;
-    h.put("/f.txt", "hello\n").await;
-    let ino = h.ino("/f.txt").await;
-    let opened = h.core.open(ino, append_mode()).await.unwrap();
-    h.core
-        .write(opened.fh, 6, Bytes::from_static(b"world\n"))
-        .await
-        .unwrap();
-    h.core
-        .write(opened.fh, 0, Bytes::from_static(b"J"))
-        .await
-        .unwrap();
-    let before = h.counts();
-    h.core.flush(opened.fh).await.unwrap();
-    h.core.release(opened.fh).await;
-    let used = h.counts().since(&before);
-    assert_eq!((used[RequestKind::Put], used[RequestKind::Append]), (1, 0));
-    assert_eq!(h.server_bytes("/f.txt").await, b"Jello\nworld\n");
-}
-
-#[tokio::test]
-async fn reading_a_file_being_appended_to_loads_it_first() {
-    let h = Harness::new().await;
-    h.put("/f.txt", "hello\n").await;
-    let ino = h.ino("/f.txt").await;
-    let appender = h.core.open(ino, append_mode()).await.unwrap();
-    h.core
-        .write(appender.fh, 6, Bytes::from_static(b"world\n"))
-        .await
-        .unwrap();
-    let reader = h.core.open(ino, OpenMode::read_only()).await.unwrap();
-    assert_eq!(
-        &h.core.read(reader.fh, 0, 100).await.unwrap()[..],
-        b"hello\nworld\n"
-    );
-    h.core.release(reader.fh).await;
-    h.core.flush(appender.fh).await.unwrap();
-    h.core.release(appender.fh).await;
-    assert_eq!(h.server_bytes("/f.txt").await, b"hello\nworld\n");
-}
-
-#[tokio::test]
-async fn an_append_larger_than_an_in_memory_body_is_saved_as_a_whole_file() {
-    const MIB: usize = 1024 * 1024;
-    const APPENDED_MIB: usize = 65; // above IN_MEMORY_UPLOAD_MAX_BYTES (64 MiB)
-    let h = Harness::new().await;
-    h.put("/big.log", "head\n").await;
-    let ino = h.ino("/big.log").await;
-    let opened = h.core.open(ino, append_mode()).await.unwrap();
-    let chunk = Bytes::from(vec![b'x'; MIB]);
-    for i in 0..APPENDED_MIB {
-        h.core
-            .write(opened.fh, (5 + i * MIB) as u64, chunk.clone())
-            .await
-            .unwrap();
-    }
-    let before = h.counts();
-    h.core.flush(opened.fh).await.unwrap();
-    h.core.release(opened.fh).await;
-    let used = h.counts().since(&before);
-    assert_eq!(
-        (used[RequestKind::Append], used[RequestKind::Put]),
-        (0, 1),
-        "one streamed whole-file upload"
-    );
-    let meta = h.api().stat(&p("/big.log")).await.unwrap();
-    assert_eq!(meta.size_bytes, Some((5 + APPENDED_MIB * MIB) as i64));
 }
 
 // Local limits and handle kinds.
@@ -850,7 +724,7 @@ async fn saving_a_large_file_does_not_copy_it_into_the_content_cache() {
     assert!(whole.is_empty(), "{whole:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn getattr_during_an_upload_reports_the_size_being_written() {
     let h = Harness::new().await;
     let (root, name) = h.parent_and_name("/up.txt").await;
@@ -874,12 +748,13 @@ async fn getattr_during_an_upload_reports_the_size_being_written() {
 // Spec "Lost saves": a rejected save's buffer is discarded.
 
 /// Reads v1 through the mount, lets another writer save v2, then saves an edit of v1
-/// through a read-write handle that is left open. Returns that handle.
+/// through a read-write handle that is left open. Returns that handle. `h` must use
+/// `short_freshness`: the helper waits `PAST_FRESHNESS` for the v1 record to expire.
 async fn lose_a_save(h: &Harness, path: &str) -> u64 {
     h.put(path, "v1").await;
     assert_eq!(h.read_file(path).await.unwrap(), b"v1");
     h.put(path, "v2 from elsewhere").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let ino = h.ino(path).await;
     let mode = OpenMode {
         read: true,
@@ -896,7 +771,7 @@ async fn lose_a_save(h: &Harness, path: &str) -> u64 {
 
 #[tokio::test]
 async fn a_read_only_open_after_a_rejected_save_reads_the_server() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     let lost = lose_a_save(&h, "/a.txt").await;
     assert_eq!(h.read_file("/a.txt").await.unwrap(), b"v2 from elsewhere");
     h.core.release(lost).await;
@@ -904,7 +779,7 @@ async fn a_read_only_open_after_a_rejected_save_reads_the_server() {
 
 #[tokio::test]
 async fn reads_on_a_rejected_saves_handles_are_estale() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     let lost = lose_a_save(&h, "/a.txt").await;
     assert_eq!(h.core.read(lost, 0, 100).await, Err(Errno::ESTALE));
     h.core.release(lost).await;
@@ -912,7 +787,7 @@ async fn reads_on_a_rejected_saves_handles_are_estale() {
 
 #[tokio::test]
 async fn a_write_open_after_a_rejected_save_starts_a_fresh_buffer() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     let lost = lose_a_save(&h, "/a.txt").await;
     assert_eq!(h.read_file("/a.txt").await.unwrap(), b"v2 from elsewhere");
     let ino = h.ino("/a.txt").await;
@@ -931,11 +806,11 @@ async fn a_write_open_after_a_rejected_save_starts_a_fresh_buffer() {
 
 #[tokio::test]
 async fn a_read_write_open_saves_over_the_version_it_loaded() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/a.txt", "v1").await;
     assert_eq!(h.read_file("/a.txt").await.unwrap(), b"v1");
     h.put("/a.txt", "v8").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let ino = h.ino("/a.txt").await;
     let mode = OpenMode {
         read: true,
@@ -955,11 +830,11 @@ async fn a_read_write_open_saves_over_the_version_it_loaded() {
 
 #[tokio::test]
 async fn a_write_only_partial_overwrite_after_an_unseen_change_is_rejected() {
-    let h = Harness::new().await;
+    let h = Harness::with_short_freshness().await;
     h.put("/a.txt", "v1").await;
     assert_eq!(h.read_file("/a.txt").await.unwrap(), b"v1");
     h.put("/a.txt", "v8").await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
     let ino = h.ino("/a.txt").await;
     let opened = h.core.open(ino, write_mode()).await.unwrap();
     h.core

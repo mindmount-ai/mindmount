@@ -1,7 +1,8 @@
 use crate::common;
 
 use agent_fs_proto::api::{CreateLinkRequest, TreeResponse, TruncatedReason};
-use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
+use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::types::NodeKind;
 use common::{ADMIN_SCOPES, Actor, TestApp, p};
 use reqwest::Method;
 
@@ -14,15 +15,13 @@ fn tree_query(path: &str, depth: u32, per_dir: usize, limit: usize) -> [(&'stati
     ]
 }
 
-async fn tree_status(actor: Actor<'_>, path: &str) -> u16 {
+async fn tree_response(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
         .request(Method::GET, "/v1/tree")
         .query(&[("path", path)])
         .send()
         .await
         .unwrap()
-        .status()
-        .as_u16()
 }
 
 async fn tree(
@@ -50,7 +49,7 @@ fn paths(tree: &TreeResponse) -> Vec<&str> {
 async fn walks_breadth_first_with_depth_and_caps() {
     let app = TestApp::spawn().await;
     for f in ["/t/a.md", "/t/d/b.md", "/t/d/e/c.md", "/t/z.md"] {
-        app.root().put_text(f, "x").await;
+        app.root().seed_text(f, "x").await;
     }
     let shallow = tree(app.root(), "/t", 1, 20, 500).await;
     assert_eq!(paths(&shallow), vec!["/t/a.md", "/t/d", "/t/z.md"]);
@@ -75,9 +74,9 @@ async fn walks_breadth_first_with_depth_and_caps() {
 #[tokio::test]
 async fn descends_only_into_traversable_readable_links() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/projects/p-1/t.md", "x").await;
-    app.root().put_text("/accounts/acme/info.md", "x").await;
-    app.root().put_text("/projects/p-2/t.md", "x").await;
+    app.root().seed_text("/projects/p-1/t.md", "x").await;
+    app.root().seed_text("/accounts/acme/info.md", "x").await;
+    app.root().seed_text("/projects/p-2/t.md", "x").await;
     app.restrict("/projects/p-2", "bob").await;
     app.link("/me/p-1", "/projects/p-1", true).await;
     app.link("/me/acme", "/accounts/acme", false).await;
@@ -94,8 +93,8 @@ async fn descends_only_into_traversable_readable_links() {
 #[tokio::test]
 async fn link_cycles_are_walked_once() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a/f.md", "x").await;
-    app.root().put_text("/b/g.md", "x").await;
+    app.root().seed_text("/a/f.md", "x").await;
+    app.root().seed_text("/b/g.md", "x").await;
     app.link("/a/to-b", "/b", true).await;
     app.link("/b/to-a", "/a", true).await;
     assert_eq!(
@@ -108,7 +107,7 @@ async fn link_cycles_are_walked_once() {
 async fn a_folder_sorts_before_siblings_whose_names_extend_it() {
     let app = TestApp::spawn().await;
     for f in ["/n/notes/a.md", "/n/notes-old.md", "/n/notes.md"] {
-        app.root().put_text(f, "x").await;
+        app.root().seed_text(f, "x").await;
     }
     assert_eq!(
         paths(&tree(app.root(), "/n", 1, 1, 500).await),
@@ -123,9 +122,9 @@ async fn a_folder_sorts_before_siblings_whose_names_extend_it() {
 #[tokio::test]
 async fn a_hidden_link_inside_the_walked_folder_is_neither_shown_nor_followed() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
-    app.root().put_text("/kb/sec/own.md", "x").await;
-    app.root().put_text("/kb/open.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/kb/sec/own.md", "x").await;
+    app.root().seed_text("/kb/open.md", "x").await;
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/shared", true).await;
     assert_eq!(
@@ -147,64 +146,20 @@ async fn a_hidden_link_inside_the_walked_folder_is_neither_shown_nor_followed() 
 #[tokio::test]
 async fn a_tree_root_answers_in_the_concealment_order() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/kb/mine.md", "x").await;
-    app.root().put_text("/vault/secret.md", "x").await;
-    app.root().put_text("/private/own.md", "x").await;
+    app.root().seed_text("/kb/mine.md", "x").await;
+    app.root().seed_text("/vault/secret.md", "x").await;
+    app.root().seed_text("/private/own.md", "x").await;
     app.restrict("/vault", "bob").await;
     app.restrict("/private", "bob").await;
     app.link("/private/to-file", "/kb/mine.md", true).await;
     let alice = || app.user("alice");
-    assert_eq!(tree_status(alice(), "/vault/secret.md").await, 404);
-    assert_eq!(tree_status(alice(), "/kb/mine.md").await, 409);
-    assert_eq!(tree_status(alice(), "/private/to-file").await, 404);
-}
-
-/// `/team` is an anchor alice cannot read, with readable content below it: the link to it
-/// shows the same in `stat`, `list` of its parent, and `tree`.
-#[tokio::test]
-async fn stat_list_and_tree_agree_on_a_link_to_an_unreadable_anchor() {
-    let app = TestApp::spawn().await;
-    app.root().put_text("/team/shared/f.md", "x").await;
-    app.root().put_text("/vault/v.md", "x").await;
-    app.make_carrier("/team", &[("user", "bob", true, true)])
-        .await;
-    app.make_carrier("/team/shared", &[("user", "alice", true, false)])
-        .await;
-    app.make_carrier("/vault", &[("user", "bob", true, true)])
-        .await;
-    app.make_carrier("/pub", &[("user", "alice", true, true)])
-        .await;
-    app.link("/pub/team", "/team", true).await;
-    app.link("/pub/vault", "/vault", true).await;
-    let alice = || app.user("alice");
-
-    let stat = |path: &'static str| {
-        alice()
-            .request(Method::GET, "/v1/stat")
-            .query(&[("path", path)])
-            .send()
-    };
-    let team: EntryMeta = stat("/pub/team").await.unwrap().json().await.unwrap();
-    assert_eq!(team.kind, NodeKind::Link);
-    assert_eq!(stat("/pub/vault").await.unwrap().status(), 404);
-    let listed: ListResponse = alice()
-        .request(Method::GET, "/v1/list")
-        .query(&[("path", "/pub")])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let listed: Vec<&str> = listed.entries.iter().map(|e| e.path.as_str()).collect();
-    assert_eq!(listed, vec!["/pub/team"]);
-
-    let walked = tree(alice(), "/pub", 3, 20, 500).await;
-    assert_eq!(
-        paths(&walked),
-        vec!["/pub/team", "/pub/team/shared", "/pub/team/shared/f.md"]
-    );
-    assert_eq!(walked.entries[0].kind, NodeKind::Link);
+    for (path, status, code) in [
+        ("/vault/secret.md", 404, ErrorCode::NotFound),
+        ("/kb/mine.md", 409, ErrorCode::NotADirectory),
+        ("/private/to-file", 404, ErrorCode::NotFound),
+    ] {
+        common::assert_refused(tree_response(alice(), path).await, status, code).await;
+    }
 }
 
 #[tokio::test]
@@ -213,7 +168,7 @@ async fn a_spent_time_budget_returns_a_partial_tree() {
         config.limits.search.search_time_budget = std::time::Duration::ZERO
     })
     .await;
-    app.root().put_text("/kb/a.md", "x").await;
+    app.root().seed_text("/kb/a.md", "x").await;
     let walked = tree(app.root(), "/kb", 3, 20, 500).await;
     assert!(walked.entries.is_empty());
     assert!(!walked.is_complete());
@@ -223,24 +178,17 @@ async fn a_spent_time_budget_returns_a_partial_tree() {
 #[tokio::test]
 async fn links_to_targets_outside_the_token_paths_are_not_listed() {
     let (app, jwt) = TestApp::spawn_jwt().await;
-    let admin = jwt.token(&app.tenant, "setup", ADMIN_SCOPES, None);
+    let admin = app.with_token(&jwt.admin_token(&app.tenant));
     for f in ["/private/plan.md", "/work/notes.md"] {
-        let response = app
-            .bearer(&admin, Method::PUT, &Actor::file_url(f))
-            .header("content-type", "text/markdown")
-            .body("x")
-            .send()
-            .await
-            .unwrap();
-        assert!(response.status().is_success(), "{f}");
+        admin.seed_text(f, "x").await;
     }
     let body = CreateLinkRequest {
         path: p("/work/private"),
         target: p("/private"),
         traverse: true,
     };
-    let created = app
-        .bearer(&admin, Method::POST, "/v1/links")
+    let created = admin
+        .request(Method::POST, "/v1/links")
         .json(&body)
         .send()
         .await
@@ -268,5 +216,5 @@ async fn links_to_targets_outside_the_token_paths_are_not_listed() {
         .send()
         .await
         .unwrap();
-    assert_eq!(outside.status(), 403);
+    common::assert_refused(outside, 403, ErrorCode::Forbidden).await;
 }

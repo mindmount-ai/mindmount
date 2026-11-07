@@ -305,41 +305,16 @@ impl MountCore {
 
 #[cfg(test)]
 mod tests {
-    use agent_fs_client::{Auth, Client};
-    use agent_fs_proto::types::EntryMeta;
+    use agent_fs_testkit::p;
 
     use super::*;
-    use crate::config::MountConfig;
     use crate::core::OwnChange;
-    use crate::notify::RecordingNotifier;
-    use crate::remote::Fresh;
-
-    /// No request is sent: these tests only install and read subtree reads.
-    const UNUSED_SERVER: &str = "http://127.0.0.1:9";
-
-    fn core(cache: &tempfile::TempDir) -> MountCore {
-        let config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
-        let client = Client::new(UNUSED_SERVER, Auth::Bearer("unused".to_owned()));
-        MountCore::new(config, client, Arc::new(RecordingNotifier::default())).unwrap()
-    }
-
-    fn file_item(path: &str) -> Fresh<ReadBatchItem> {
-        let path = FsPath::parse(path).unwrap();
-        let mut meta = EntryMeta::implicit_dir(path.clone(), true);
-        meta.kind = agent_fs_proto::types::NodeKind::File;
-        meta.implicit = false;
-        Fresh::assumed(ReadBatchItem {
-            path,
-            meta: Some(meta),
-            content: None,
-            error: None,
-        })
-    }
+    use crate::test_support::{file_item, offline_core};
 
     /// A subtree read of `/tree` sent at `taken`, holding `/tree/a/x` and `/tree/b/y`.
     fn tree_read(taken: Instant) -> SubtreeSnapshot {
         let items = vec![file_item("/tree/a/x"), file_item("/tree/b/y")];
-        SubtreeSnapshot::build(FsPath::parse("/tree").unwrap(), true, items, taken)
+        SubtreeSnapshot::build(p("/tree"), true, items, taken)
     }
 
     fn install(core: &MountCore, snapshot: SubtreeSnapshot) {
@@ -349,37 +324,29 @@ mod tests {
     #[tokio::test]
     async fn a_change_logged_before_a_read_is_installed_is_applied_to_it() {
         let cache = tempfile::tempdir().unwrap();
-        let core = core(&cache);
+        let core = offline_core(&cache);
         let taken = Instant::now();
-        core.apply_own_change(&FsPath::parse("/tree/a/x").unwrap(), OwnChange::Removed);
+        core.apply_own_change(&p("/tree/a/x"), OwnChange::Removed);
         install(&core, tree_read(taken));
-        let tree = FsPath::parse("/tree").unwrap();
+        let tree = p("/tree");
         let snapshot = core
             .inner
             .prefetcher
             .fresh_snapshot(&tree)
             .expect("published");
-        assert!(
-            snapshot
-                .children(&FsPath::parse("/tree/a").unwrap())
-                .is_none()
-        );
-        assert!(
-            snapshot
-                .children(&FsPath::parse("/tree/b").unwrap())
-                .is_some()
-        );
+        assert!(snapshot.children(&p("/tree/a")).is_none());
+        assert!(snapshot.children(&p("/tree/b")).is_some());
     }
 
     #[tokio::test]
     async fn a_read_older_than_a_change_above_its_root_is_not_published() {
         let cache = tempfile::tempdir().unwrap();
-        let core = core(&cache);
+        let core = offline_core(&cache);
         let taken = Instant::now();
-        let to = FsPath::parse("/moved").unwrap();
-        core.apply_own_change(&FsPath::parse("/tree").unwrap(), OwnChange::Moved { to });
+        let to = p("/moved");
+        core.apply_own_change(&p("/tree"), OwnChange::Moved { to });
         install(&core, tree_read(taken));
-        let tree = FsPath::parse("/tree").unwrap();
+        let tree = p("/tree");
         assert!(core.inner.prefetcher.fresh_snapshot(&tree).is_none());
     }
 }

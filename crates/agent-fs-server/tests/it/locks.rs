@@ -2,7 +2,6 @@ use crate::common;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
 
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
@@ -82,8 +81,6 @@ async fn the_same_path_in_two_tenants_does_not_conflict() {
 
 const ORDERED_PATHS: usize = 300;
 const BLOCKED_AT: usize = 150;
-const WAIT_FOR_BLOCK: Duration = Duration::from_secs(10);
-const POLL: Duration = Duration::from_millis(10);
 
 /// The advisory locks `pid` holds (`true`) or waits for (`false`), by 64-bit key.
 async fn advisory_locks_of(db: &Db, pid: i32) -> HashMap<i64, bool> {
@@ -147,18 +144,11 @@ async fn one_statement_takes_the_locks_in_path_order() {
         writer
     });
 
-    let started = Instant::now();
-    let held = loop {
+    let held = common::wait_until("the writer to block", async || {
         let held = advisory_locks_of(&db, writer_pid).await;
-        if held.values().any(|granted| !granted) {
-            break held;
-        }
-        assert!(
-            started.elapsed() < WAIT_FOR_BLOCK,
-            "the writer never blocked"
-        );
-        tokio::time::sleep(POLL).await;
-    };
+        held.values().any(|granted| !granted).then_some(held)
+    })
+    .await;
     for (position, path) in sorted.iter().enumerate() {
         let state = held.get(&key_of(&db, tenant, path).await).copied();
         let expected = match position.cmp(&BLOCKED_AT) {

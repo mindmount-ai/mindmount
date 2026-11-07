@@ -1,5 +1,7 @@
 use crate::common;
 
+use agent_fs_proto::error::ErrorCode;
+
 #[tokio::test]
 async fn health_reports_auth_mode_and_request_id() {
     let app = common::TestApp::spawn().await;
@@ -22,11 +24,8 @@ async fn public_routes_ignore_a_bad_bearer_token_in_jwt_mode() {
         .send()
         .await
         .unwrap();
-    assert_eq!(
-        rejected.status(),
-        401,
-        "the expired token is rejected elsewhere"
-    );
+    // the expired token is rejected elsewhere
+    common::assert_refused(rejected, 401, ErrorCode::Unauthenticated).await;
     let answer = |path: &'static str, token: Option<&str>| {
         let mut request = app.client.get(app.url(path));
         if let Some(token) = token {

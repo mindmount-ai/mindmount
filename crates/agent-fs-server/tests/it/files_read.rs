@@ -32,7 +32,7 @@ async fn reads_inline_text_with_headers() {
 #[tokio::test]
 async fn serves_ranges_for_inline_and_blob_files() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "hello world").await;
+    app.root().seed_text("/a.md", "hello world").await;
     let partial = app
         .root()
         .request(Method::GET, &Actor::file_url("/a.md"))
@@ -76,7 +76,7 @@ async fn presigned_redirect_only_for_blobs() {
         .send()
         .await
         .unwrap();
-    app.root().put_text("/a.md", "inline body").await;
+    app.root().seed_text("/a.md", "inline body").await;
     let no_redirect = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -103,7 +103,7 @@ async fn presigned_redirect_only_for_blobs() {
 #[tokio::test]
 async fn head_returns_headers_without_body() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/a.md", "hello").await;
+    app.root().seed_text("/a.md", "hello").await;
     let response = app
         .root()
         .request(Method::HEAD, &Actor::file_url("/a.md"))
@@ -118,29 +118,39 @@ async fn head_returns_headers_without_body() {
 #[tokio::test]
 async fn missing_folder_and_unreadable_paths() {
     let app = TestApp::spawn().await;
-    assert_eq!(app.root().get_file("/missing.md").await.status(), 404);
-    app.make_carrier("/dir", &[("user", "bob", true, true)])
+    common::assert_refused(
+        app.root().get_file("/missing.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    app.db_make_carrier("/dir", &[("user", "bob", true, true)])
         .await;
     let folder = app.root().get_file("/dir").await;
-    assert_eq!(folder.status(), 409);
-    app.root().put_text("/dir/x.md", "x").await;
-    assert_eq!(app.user("alice").get_file("/dir/x.md").await.status(), 404);
+    common::assert_refused(folder, 409, ErrorCode::IsADirectory).await;
+    app.root().seed_text("/dir/x.md", "x").await;
+    common::assert_refused(
+        app.user("alice").get_file("/dir/x.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn implicit_folders_are_a_directory_only_to_callers_who_can_see_below_them() {
     let app = TestApp::spawn().await;
-    app.make_carrier("/shared", &[("user", "alice", true, false)])
+    app.db_make_carrier("/shared", &[("user", "alice", true, false)])
         .await;
-    app.make_carrier("/private", &[("user", "bob", true, true)])
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    app.root().put_text("/shared/sub/x.md", "x").await;
-    app.root().put_text("/private/sub/x.md", "x").await;
+    app.root().seed_text("/shared/sub/x.md", "x").await;
+    app.root().seed_text("/private/sub/x.md", "x").await;
 
     let visible = app.user("alice").get_file("/shared/sub").await;
-    assert_eq!(visible.status(), 409);
+    common::assert_refused(visible, 409, ErrorCode::IsADirectory).await;
     let hidden = app.user("alice").get_file("/private/sub").await;
-    assert_eq!(hidden.status(), 404);
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let head = app
         .user("alice")
         .request(Method::HEAD, &Actor::file_url("/shared/sub"))
@@ -169,13 +179,8 @@ async fn small_content_with_nul_round_trips() {
 #[tokio::test]
 async fn reads_through_a_file_link() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/real.md", "target").await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '/alias.md', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/real.md'), false,
-                acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
+    app.root().seed_text("/real.md", "target").await;
+    app.db_insert_link("/alias.md", "/real.md", false).await;
     assert_eq!(
         app.root().get_file("/alias.md").await.text().await.unwrap(),
         "target"
@@ -184,19 +189,15 @@ async fn reads_through_a_file_link() {
 
 /// A folder link `<carrier_path>/l` to `/shared`, inheriting the carrier at `carrier_path`.
 async fn link_to_shared(app: &TestApp, carrier_path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '{carrier_path}/l', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/shared'),
-                true, id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '{carrier_path}'"
-    ))
-    .await;
+    app.db_insert_link(&format!("{carrier_path}/l"), "/shared", true)
+        .await;
 }
 
 /// `/shared/sub` is implicit and has a descendant alice can read.
 async fn share_folder_with_alice(app: &TestApp) {
-    app.make_carrier("/shared", &[("user", "alice", true, false)])
+    app.db_make_carrier("/shared", &[("user", "alice", true, false)])
         .await;
-    app.make_carrier("/shared/sub/d", &[("user", "alice", true, false)])
+    app.db_make_carrier("/shared/sub/d", &[("user", "alice", true, false)])
         .await;
 }
 
@@ -204,31 +205,29 @@ async fn share_folder_with_alice(app: &TestApp) {
 async fn a_hidden_link_never_reveals_a_folder_behind_it() {
     let app = TestApp::spawn().await;
     share_folder_with_alice(&app).await;
-    app.make_carrier("/hid", &[("user", "bob", true, true)])
+    app.db_make_carrier("/hid", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/pub", &[("user", "alice", true, false)])
+    app.db_make_carrier("/pub", &[("user", "alice", true, false)])
         .await;
     link_to_shared(&app, "/hid").await;
     link_to_shared(&app, "/pub").await;
 
     let hidden = app.user("alice").get_file("/hid/l/sub").await;
-    assert_eq!(hidden.status(), 404);
-    let body: serde_json::Value = hidden.json().await.unwrap();
-    assert_eq!(body["path"], "/hid/l/sub");
+    let error = common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
+    assert_eq!(error.path.as_deref(), Some("/hid/l/sub"));
 
     let visible = app.user("alice").get_file("/pub/l/sub").await;
-    assert_eq!(visible.status(), 409);
-    let body: serde_json::Value = visible.json().await.unwrap();
-    assert_eq!(body["path"], "/pub/l/sub");
+    let error = common::assert_refused(visible, 409, ErrorCode::IsADirectory).await;
+    assert_eq!(error.path.as_deref(), Some("/pub/l/sub"));
 }
 
 #[tokio::test]
 async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
     let (app, issuer) = TestApp::spawn_jwt().await;
     share_folder_with_alice(&app).await;
-    app.make_carrier("/hid", &[("user", "bob", true, true)])
+    app.db_make_carrier("/hid", &[("user", "bob", true, true)])
         .await;
-    app.make_carrier("/pub", &[("user", "alice", true, false)])
+    app.db_make_carrier("/pub", &[("user", "alice", true, false)])
         .await;
     link_to_shared(&app, "/hid").await;
     link_to_shared(&app, "/pub").await;
@@ -239,9 +238,9 @@ async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
     };
 
     let narrow = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/hid"]));
-    assert_eq!(get(narrow, "/hid/l/sub").await.status(), 404);
+    common::assert_refused(get(narrow, "/hid/l/sub").await, 404, ErrorCode::NotFound).await;
     let wide = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/pub", "/shared"]));
-    assert_eq!(get(wide, "/pub/l/sub").await.status(), 409);
+    common::assert_refused(get(wide, "/pub/l/sub").await, 409, ErrorCode::IsADirectory).await;
 }
 
 async fn read_with(
@@ -276,7 +275,7 @@ async fn if_match_on_a_read_serves_only_the_version_it_names() {
     assert_eq!(ranged.status(), 206);
     assert_eq!(ranged.text().await.unwrap(), "234");
 
-    app.root().put_text("/r.md", "changed").await;
+    app.root().seed_text("/r.md", "changed").await;
     for headers in [
         vec![("if-match", etag.as_str())],
         vec![("if-match", etag.as_str()), ("range", "bytes=0-1")],
@@ -295,9 +294,9 @@ async fn if_match_on_a_missing_or_hidden_file_answers_like_without_it() {
     let app = TestApp::spawn().await;
     let stale = "\"00000000-0000-0000-0000-000000000000:1\"";
     let missing = read_with(&app, Method::GET, "/nope.md", &[("if-match", stale)]).await;
-    assert_eq!(missing.status(), 404);
+    common::assert_refused(missing, 404, ErrorCode::NotFound).await;
 
-    app.root().put_text("/private/s.md", "x").await;
+    app.root().seed_text("/private/s.md", "x").await;
     app.restrict("/private", "bob").await;
     let hidden = app
         .user("alice")
@@ -306,5 +305,5 @@ async fn if_match_on_a_missing_or_hidden_file_answers_like_without_it() {
         .send()
         .await
         .unwrap();
-    assert_eq!(hidden.status(), 404);
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
 }

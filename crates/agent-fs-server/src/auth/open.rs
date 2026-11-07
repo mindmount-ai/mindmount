@@ -56,6 +56,7 @@ impl Authenticate for OpenAuthenticator {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_proto::error::ErrorCode;
     use axum::http::{HeaderMap, HeaderValue};
 
     use super::*;
@@ -103,8 +104,13 @@ mod tests {
         for name in [GROUPS_HEADER, SCOPE_HEADER] {
             let mut headers = HeaderMap::new();
             headers.insert(name, HeaderValue::from_static("fs:admin"));
-            assert!(
-                OpenAuthenticator.authenticate(&headers).await.is_err(),
+            let error = OpenAuthenticator
+                .authenticate(&headers)
+                .await
+                .expect_err("rejected");
+            assert_eq!(
+                error.code,
+                ErrorCode::InvalidRequest,
                 "{name} without principal"
             );
         }
@@ -121,7 +127,11 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(TENANT_HEADER, HeaderValue::from_str(tenant).unwrap());
-            assert!(OpenAuthenticator.authenticate(&headers).await.is_err());
+            let error = OpenAuthenticator
+                .authenticate(&headers)
+                .await
+                .expect_err("rejected");
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "{tenant:?}");
         }
     }
 }

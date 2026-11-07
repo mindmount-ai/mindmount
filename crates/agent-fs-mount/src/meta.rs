@@ -124,11 +124,9 @@ impl MetaCache {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use agent_fs_testkit::p;
 
-    fn p(raw: &str) -> FsPath {
-        FsPath::parse(raw).unwrap()
-    }
+    use super::*;
 
     fn record(version: i64) -> Fresh<EntryMeta> {
         let mut meta = EntryMeta::implicit_dir(p("/f"), true);

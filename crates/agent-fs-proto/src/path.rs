@@ -322,9 +322,24 @@ mod tests {
     }
 
     #[test]
-    fn encodes_url_tail_round_trip() {
-        let path = p("/a b/c#d?e%f/ü.md");
-        assert_eq!(FsPath::from_url_tail(&path.to_url_tail()).unwrap(), path);
+    fn url_tail_round_trips_every_valid_path() {
+        for raw in [
+            "/",
+            "/a",
+            "/a b/c#d?e%f/ü.md",
+            "/100%25",
+            "/%2F",
+            "/a+b",
+            "/x[1]{2}|^`\"<>\\",
+            "/tab\there",
+        ] {
+            let path = p(raw);
+            assert_eq!(
+                FsPath::from_url_tail(&path.to_url_tail()),
+                Ok(path),
+                "{raw}"
+            );
+        }
         assert_eq!(FsPath::root().to_url_tail(), "");
     }
 
@@ -361,6 +376,25 @@ mod tests {
         assert_eq!(FsPath::root().child_prefix(), "/");
     }
 
+    /// The server's subtree queries select `lo < path < hi` in byte order (`COLLATE "C"`), so
+    /// the bounds must hold exactly the descendants, never the base itself.
+    #[test]
+    fn descendant_bounds_hold_exactly_the_descendants() {
+        let candidates = [
+            "/", "/0", "/a", "/a-", "/a.md", "/a/b", "/a/b/c", "/a0", "/ab", "/a b", "/a b/x",
+            "/b", "/~",
+        ];
+        for base in ["/", "/a", "/a b"] {
+            let base = p(base);
+            let (lo, hi) = base.descendant_bounds();
+            for raw in candidates {
+                let inside = lo.as_str() < raw && raw < hi.as_str();
+                let descendant = raw != base.as_str() && p(raw).is_same_or_descendant_of(&base);
+                assert_eq!(inside, descendant, "{raw} under {base}");
+            }
+        }
+    }
+
     #[test]
     fn rebases_and_compares_subtrees() {
         assert!(p("/a/b").is_same_or_descendant_of(&p("/a")));
@@ -369,6 +403,17 @@ mod tests {
         assert!(p("/x").is_same_or_descendant_of(&FsPath::root()));
         assert_eq!(p("/a/b/c").rebase(&p("/a"), &p("/z")), p("/z/b/c"));
         assert_eq!(p("/a").rebase(&p("/a"), &p("/z/y")), p("/z/y"));
+    }
+
+    #[test]
+    fn rebases_onto_and_from_the_root() {
+        let root = FsPath::root();
+        // A link to `/`: the resolver rebases from the link onto the root.
+        assert_eq!(p("/l/x").rebase(&p("/l"), &root), p("/x"));
+        assert_eq!(p("/l").rebase(&p("/l"), &root), root);
+        // A read-batch whose prefix resolves to `/`: rows are rebased from the root.
+        assert_eq!(p("/a/b").rebase(&root, &p("/z")), p("/z/a/b"));
+        assert_eq!(p("/a").rebase(&root, &root), p("/a"));
     }
 
     #[test]

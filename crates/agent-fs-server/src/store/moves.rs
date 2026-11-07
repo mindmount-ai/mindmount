@@ -424,3 +424,33 @@ pub async fn move_path(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_proto::error::ErrorCode;
+
+    use super::*;
+
+    fn row(path: String) -> SubtreeRow {
+        SubtreeRow {
+            id: Uuid::nil(),
+            path,
+            kind: NodeKind::File,
+            acl_node_id: Uuid::nil(),
+            content_sha256: None,
+            size_bytes: None,
+        }
+    }
+
+    #[test]
+    fn a_rebase_may_reach_the_path_limit_but_not_pass_it() {
+        // "/s" -> "/dd" adds one byte to every moved path.
+        let (source, destination) = (FsPath::parse("/s").unwrap(), FsPath::parse("/dd").unwrap());
+        let at_limit = row(format!("/s/{}", "x".repeat(MAX_PATH_BYTES - 4)));
+        let over = row(format!("/s/{}", "x".repeat(MAX_PATH_BYTES - 3)));
+        assert!(check_rebased_lengths(&[], &source, &destination).is_ok());
+        assert!(check_rebased_lengths(&[at_limit], &source, &destination).is_ok());
+        let error = check_rebased_lengths(&[over], &source, &destination).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidPath);
+    }
+}

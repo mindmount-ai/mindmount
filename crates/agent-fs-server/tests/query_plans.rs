@@ -4,6 +4,7 @@
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
 //! a prepared statement settles on after a few executions.
 
+#[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
 
 use agent_fs_proto::path::FsPath;

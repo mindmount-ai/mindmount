@@ -2,6 +2,7 @@
 //! 110k files and neighbour tenants in its hash partition. Also reports the advisory-lock
 //! volume of 1,000-item write batches, which sizes `max_locks_per_transaction`.
 
+#[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
 
 use std::collections::BTreeSet;

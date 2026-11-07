@@ -12,9 +12,10 @@ use std::future::Future;
 use std::time::Duration;
 
 use agent_fs_proto::api::{
-    AclEntry, EditRequest, MoveRequest, PrincipalType, PutAnchorRequest, RestoreRequest,
-    SetAclRequest, VersionsResponse, WriteBatchItem, WriteBatchRequest,
+    AclEntry, EditRequest, MoveRequest, PrincipalType, RestoreRequest, SetAclRequest,
+    VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
@@ -26,8 +27,6 @@ use reqwest::Method;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-const LOCK_WAIT_POLL: Duration = Duration::from_millis(10);
-const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(20);
 const WRITERS: usize = 8;
 /// Writers parked on a held path lock each keep a connection. With the lock holder, the
 /// other operation and the poll, they stay within the test pool of 8 connections.
@@ -100,8 +99,8 @@ async fn hold_path_lock(app: &TestApp, path: &str) -> Transaction<'static, Postg
 /// Waits until `expected` requests are queued for the advisory lock on `path`.
 async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
     let key = lock_key(app.tenant_uuid().await, path);
-    let started = std::time::Instant::now();
-    loop {
+    let what = format!("{expected} requests queued on {path}");
+    common::wait_until(&what, async || {
         let waiting: i64 = sqlx::query_scalar(
             "WITH k AS (SELECT hashtextextended($1, 0) AS key)
              SELECT count(*) FROM pg_locks, k
@@ -113,15 +112,9 @@ async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
         .fetch_one(app.state.db.pool())
         .await
         .unwrap();
-        if waiting == expected {
-            return;
-        }
-        assert!(
-            started.elapsed() < LOCK_WAIT_LIMIT,
-            "{waiting} of {expected} requests queued on {path}"
-        );
-        tokio::time::sleep(LOCK_WAIT_POLL).await;
-    }
+        (waiting == expected).then_some(())
+    })
+    .await;
 }
 
 /// Runs `first`, then `second` once `first` waits on `path`'s lock, and releases the lock once
@@ -154,14 +147,7 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) -> u16 {
         overwrite: false,
         target_if_match: None,
     };
-    app.root()
-        .request(Method::POST, "/v1/move")
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
+    app.root().move_path(&body).await.status().as_u16()
 }
 
 async fn put_all(app: &TestApp, paths: Vec<String>) -> Vec<u16> {
@@ -178,7 +164,14 @@ fn numbered(prefix: &str) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
+/// The status and, for a refusal, the error body's `code`.
+async fn status_and_code(response: reqwest::Response) -> (u16, Option<String>) {
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap();
+    (status, body["code"].as_str().map(str::to_owned))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_and_folder_creation_race_has_one_winner() {
     let app = TestApp::spawn().await;
     let pairs = (0..RACE_ROUNDS).map(|round| {
@@ -188,18 +181,23 @@ async fn file_and_folder_creation_race_has_one_winner() {
             let child = format!("{parent}/child.md");
             let (as_file, as_folder) =
                 tokio::join!(file.put_text(&parent, "x"), folder.put_text(&child, "x"));
-            (as_file.status().as_u16(), as_folder.status().as_u16())
+            (
+                status_and_code(as_file).await,
+                status_and_code(as_folder).await,
+            )
         }
     });
     for (as_file, as_folder) in join_all(pairs).await {
-        let mut statuses = [as_file, as_folder];
-        statuses.sort_unstable();
-        assert_eq!(statuses, [201, 409], "file {as_file}, folder {as_folder}");
+        match (&as_file, &as_folder) {
+            ((201, _), (409, Some(code))) => assert_eq!(code, "not_a_directory"),
+            ((409, Some(code)), (201, _)) => assert_eq!(code, "is_a_directory"),
+            _ => panic!("file {as_file:?}, folder {as_folder:?}"),
+        }
     }
     assert_no_file_ancestors(&app).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_if_match_writes_have_exactly_one_winner() {
     let app = TestApp::spawn().await;
     let etag = app.root().put_text("/c.md", "v0").await.headers()["etag"]
@@ -252,10 +250,10 @@ async fn edit(app: &TestApp, old: &str, new: &str, if_version: Option<i64>) -> u
         .as_u16()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_edits_with_a_version_have_exactly_one_winner() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/e.md", "draft").await;
+    app.root().seed_text("/e.md", "draft").await;
     let edits = (0..WRITERS).map(|i| {
         let new = format!("final-{i}");
         let app = &app;
@@ -274,11 +272,11 @@ async fn concurrent_edits_with_a_version_have_exactly_one_winner() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_edits_lose_no_update() {
     let app = TestApp::spawn().await;
     let original: Vec<String> = (0..WRITERS).map(|i| format!("line-{i}")).collect();
-    app.root().put_text("/e.md", &original.join("\n")).await;
+    app.root().seed_text("/e.md", &original.join("\n")).await;
     let edits = original.iter().map(|line| {
         let app = &app;
         async move { edit(app, line, &format!("{line}-edited"), None).await }
@@ -299,7 +297,7 @@ async fn concurrent_edits_lose_no_update() {
 async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
-        app.root().put_text("/src/seed.md", "x").await;
+        app.root().seed_text("/src/seed.md", "x").await;
         let mv = move_as_root(&app, "/src", "/dst");
         let writes = put_all(&app, numbered("/src/w"));
         let (moved, written) = if writes_first {
@@ -342,7 +340,7 @@ async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
 async fn writes_through_a_link_follow_its_target_when_it_moves() {
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
-        app.root().put_text("/projects/p-1/seed.md", "x").await;
+        app.root().seed_text("/projects/p-1/seed.md", "x").await;
         app.link("/me/p-1", "/projects/p-1", true).await;
         let mv = move_as_root(&app, "/projects/p-1", "/archive/p-1");
         let writes = put_all(&app, numbered("/me/p-1/x"));
@@ -388,7 +386,7 @@ async fn writes_through_a_link_follow_its_target_when_it_moves() {
 async fn acl_changes_during_writes_keep_invariant_six() {
     for writes_first in [true, false] {
         let app = TestApp::spawn().await;
-        app.root().put_text("/team/seed.md", "x").await;
+        app.root().seed_text("/team/seed.md", "x").await;
         let body = SetAclRequest {
             path: p("/team"),
             entries: vec![AclEntry {
@@ -420,11 +418,12 @@ async fn acl_changes_during_writes_keep_invariant_six() {
         assert!(written.iter().all(|s| *s == 201), "{written:?}");
         assert_carrier_invariant(&app).await;
         for path in numbered("/team/f") {
-            assert_eq!(
-                app.user("alice").get_file(&path).await.status(),
+            common::assert_refused(
+                app.user("alice").get_file(&path).await,
                 404,
-                "{path}"
-            );
+                ErrorCode::NotFound,
+            )
+            .await;
             assert_eq!(
                 app.user("bob").get_file(&path).await.status(),
                 200,
@@ -434,7 +433,7 @@ async fn acl_changes_during_writes_keep_invariant_six() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
     let app = TestApp::spawn().await;
     for round in 0..RACE_ROUNDS {
@@ -485,18 +484,7 @@ async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
 /// A blob file whose first version lives only in a snapshot, aged past the sweep's grace.
 /// Returns the snapshot's change id.
 async fn blob_only_in_a_snapshot(app: &TestApp) -> i64 {
-    let anchor = PutAnchorRequest {
-        path: p("/kept"),
-        snapshots: Some(true),
-    };
-    let response = app
-        .root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
+    app.anchor("/kept", Some(true)).await;
     for fill in [5u8, 6] {
         let response = app
             .root()
@@ -521,7 +509,7 @@ async fn blob_only_in_a_snapshot(app: &TestApp) -> i64 {
     versions.versions.last().unwrap().change_id
 }
 
-async fn restore_in_place(app: &TestApp, change_id: i64) -> u16 {
+async fn restore_in_place(app: &TestApp, change_id: i64) -> reqwest::Response {
     let body = RestoreRequest {
         change_id,
         path: None,
@@ -533,8 +521,6 @@ async fn restore_in_place(app: &TestApp, change_id: i64) -> u16 {
         .send()
         .await
         .unwrap()
-        .status()
-        .as_u16()
 }
 
 /// Restore reads the snapshot first and writes in a second transaction. Holding the file's
@@ -563,7 +549,7 @@ async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
         swept, 0,
         "the blob restore touched is inside the grace period"
     );
-    assert_eq!(restored, 200);
+    assert_eq!(restored.status(), 200);
     let body = app
         .root()
         .get_file("/kept/r.bin")
@@ -573,30 +559,6 @@ async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
         .unwrap();
     assert_eq!(body.as_ref(), vec![5u8; BLOB_SIZE].as_slice());
     assert_referenced_blobs_have_objects(&app).await;
-}
-
-/// Waits until a backend waits on a row lock while running a statement that starts with
-/// `statement_prefix`.
-async fn wait_for_row_lock_waiter(app: &TestApp, statement_prefix: &str) {
-    let started = std::time::Instant::now();
-    loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock' AND starts_with(ltrim(query), $1)",
-        )
-        .bind(statement_prefix)
-        .fetch_one(app.state.db.pool())
-        .await
-        .unwrap();
-        if waiting > 0 {
-            return;
-        }
-        assert!(
-            started.elapsed() < LOCK_WAIT_LIMIT,
-            "nothing waits on {statement_prefix}"
-        );
-        tokio::time::sleep(LOCK_WAIT_POLL).await;
-    }
 }
 
 /// The sweep, run by hand so that it can pause holding its row locks: retention has pruned the
@@ -631,7 +593,7 @@ async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
     assert_eq!(locked.len(), 1);
 
     let finish_sweep = async {
-        wait_for_row_lock_waiter(&app, "UPDATE blobs SET last_used_at").await;
+        common::wait_for_lock_waiter(&app, "UPDATE blobs SET last_used_at").await;
         let keys: Vec<String> = sqlx::query_scalar(DELETE_LOCKED_SQL)
             .bind(tenant)
             .bind(&locked)
@@ -651,7 +613,8 @@ async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
     };
     let (restored, swept) = tokio::join!(restore_in_place(&app, change_id), finish_sweep);
     assert_eq!(swept, 1);
-    assert_eq!(restored, 404, "the snapshot was pruned under the restore");
+    // the snapshot was pruned under the restore
+    common::assert_refused(restored, 404, ErrorCode::NotFound).await;
     let body = app
         .root()
         .get_file("/kept/r.bin")
@@ -670,7 +633,7 @@ async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
 async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
-    app.root().put_text("/kept/other.md", "another file").await;
+    app.root().seed_text("/kept/other.md", "another file").await;
 
     let mut held = hold_path_lock(&app, "/kept/r.bin").await;
     let swap_while_parked = async {
@@ -689,7 +652,7 @@ async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
         held.commit().await.unwrap();
     };
     let (restored, ()) = tokio::join!(restore_in_place(&app, change_id), swap_while_parked);
-    assert_eq!(restored, 412);
+    common::assert_refused(restored, 412, ErrorCode::VersionConflict).await;
     let body = app
         .root()
         .get_file("/kept/r.bin")
@@ -700,7 +663,7 @@ async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
     assert_eq!(body, "another file");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn if_match_reads_racing_a_write_never_mix_versions() {
     let app = TestApp::spawn().await;
     let old_etag = app.root().put_text("/m.md", "old content").await.headers()["etag"]
@@ -798,7 +761,7 @@ async fn write_if_match(app: &TestApp, etag: String) -> u16 {
 async fn a_conditional_replace_and_a_write_to_its_target_have_one_winner_in_either_order() {
     for move_first in [false, true] {
         let app = TestApp::spawn().await;
-        app.root().put_text("/tmp.md", "moved").await;
+        app.root().seed_text("/tmp.md", "moved").await;
         let etag = etag_of(&app.root().put_text("/t.md", "v0").await);
         let (moved, written) = if move_first {
             queued_in_order(
@@ -824,7 +787,7 @@ async fn a_conditional_replace_and_a_write_to_its_target_have_one_winner_in_eith
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_with_one_version_have_exactly_one_winner() {
     let app = TestApp::spawn().await;
     let etag = etag_of(&app.root().put_text("/log.md", "base").await);

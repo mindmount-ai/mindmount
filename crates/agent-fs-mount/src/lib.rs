@@ -20,6 +20,8 @@ pub mod remote;
 #[cfg(target_os = "linux")]
 pub mod runner;
 pub(crate) mod status;
+#[cfg(test)]
+mod test_support;
 pub mod workdir;
 
 pub use attr::{Attr, DirItem, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr, StatFs};

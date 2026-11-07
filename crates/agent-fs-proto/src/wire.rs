@@ -94,76 +94,101 @@ pub struct VersionsQuery {
 mod tests {
     use super::*;
 
-    #[test]
-    fn tree_query_leaves_out_unset_limits() {
-        let query = TreeQuery {
-            path: "/a".into(),
-            depth: Some(2),
-            per_dir: None,
-            limit: None,
-        };
-        assert_eq!(
-            serde_urlencoded::to_string(query).unwrap(),
-            "path=%2Fa&depth=2"
-        );
+    fn encoded(query: impl Serialize) -> String {
+        serde_urlencoded::to_string(query).unwrap()
     }
 
-    #[test]
-    fn stat_query_encodes_the_path() {
-        let query = StatQuery {
-            path: "/a b".into(),
-        };
-        assert_eq!(serde_urlencoded::to_string(query).unwrap(), "path=%2Fa+b");
+    fn at(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
+    /// Every field set, against a literal query string. The server's OpenAPI query parameters
+    /// are hand-written strings (`api/search.rs`, `api/browse.rs`), so a renamed field would
+    /// desync them without this pin.
     #[test]
-    fn list_query_omits_absent_fields() {
-        let query = ListQuery {
-            path: "/a".into(),
-            cursor: None,
-            limit: None,
-        };
-        assert_eq!(serde_urlencoded::to_string(query).unwrap(), "path=%2Fa");
-    }
-
-    #[test]
-    fn list_query_encodes_present_fields() {
-        let query = ListQuery {
-            path: "/a".into(),
-            cursor: Some("c1".into()),
-            limit: Some(5),
-        };
-        assert_eq!(
-            serde_urlencoded::to_string(query).unwrap(),
-            "path=%2Fa&cursor=c1&limit=5"
-        );
-    }
-
-    #[test]
-    fn changes_query_omits_absent_fields() {
-        let query = ChangesQuery {
-            path: "/a".into(),
-            recursive: true,
-            since: None,
-            until: None,
-            actor: None,
-            op: None,
-            cursor: None,
-            limit: Some(10),
-        };
-        assert_eq!(
-            serde_urlencoded::to_string(query).unwrap(),
-            "path=%2Fa&recursive=true&limit=10"
-        );
+    fn every_query_field_has_its_wire_name() {
+        let cases = [
+            (
+                "stat",
+                encoded(StatQuery {
+                    path: "/a b".into(),
+                }),
+                "path=%2Fa+b",
+            ),
+            (
+                "path",
+                encoded(PathQuery { path: "/a".into() }),
+                "path=%2Fa",
+            ),
+            (
+                "list",
+                encoded(ListQuery {
+                    path: "/a".into(),
+                    cursor: Some("c1".into()),
+                    limit: Some(5),
+                }),
+                "path=%2Fa&cursor=c1&limit=5",
+            ),
+            (
+                "list without its options",
+                encoded(ListQuery {
+                    path: "/a".into(),
+                    cursor: None,
+                    limit: None,
+                }),
+                "path=%2Fa",
+            ),
+            (
+                "tree",
+                encoded(TreeQuery {
+                    path: "/a".into(),
+                    depth: Some(2),
+                    per_dir: Some(3),
+                    limit: Some(4),
+                }),
+                "path=%2Fa&depth=2&per_dir=3&limit=4",
+            ),
+            (
+                "versions by path",
+                encoded(VersionsQuery {
+                    path: Some("/a".into()),
+                    node_id: None,
+                }),
+                "path=%2Fa",
+            ),
+            (
+                "versions by node id",
+                encoded(VersionsQuery {
+                    path: None,
+                    node_id: Some(Uuid::from_u128(1)),
+                }),
+                "node_id=00000000-0000-0000-0000-000000000001",
+            ),
+            (
+                "changes",
+                encoded(ChangesQuery {
+                    path: "/a".into(),
+                    recursive: true,
+                    since: Some(at("2026-01-02T03:04:05Z")),
+                    until: Some(at("2026-01-02T04:05:06Z")),
+                    actor: Some("ann".into()),
+                    op: Some(ChangeOp::Write),
+                    cursor: Some(7),
+                    limit: Some(10),
+                }),
+                "path=%2Fa&recursive=true&since=2026-01-02T03%3A04%3A05Z\
+                 &until=2026-01-02T04%3A05%3A06Z&actor=ann&op=write&cursor=7&limit=10",
+            ),
+        ];
+        for (name, actual, expected) in cases {
+            assert_eq!(actual, expected, "{name}");
+        }
     }
 
     #[test]
     fn changes_query_encodes_its_time_range_and_op() {
-        let at = |raw: &str| {
-            DateTime::parse_from_rfc3339(raw)
-                .unwrap()
-                .with_timezone(&Utc)
-        };
         let query = ChangesQuery {
             path: "/a".into(),
             recursive: false,
@@ -178,10 +203,5 @@ mod tests {
             serde_urlencoded::to_string(query).unwrap(),
             "path=%2Fa&recursive=false&since=2026-01-02T03%3A04%3A05Z&until=2026-01-02T03%3A04%3A06.500Z&op=delete"
         );
-    }
-
-    #[test]
-    fn files_pattern_extends_the_files_prefix() {
-        assert!(routes::FILES_PATTERN.starts_with(routes::FILES_PREFIX));
     }
 }

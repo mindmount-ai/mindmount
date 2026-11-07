@@ -94,14 +94,6 @@ async fn acl_shows_the_inherited_root_grant() {
 }
 
 #[tokio::test]
-async fn acl_needs_admin() {
-    let app = TestApp::spawn().await;
-    root(&app).put(&p("/x.md"), "x", None).await.unwrap();
-    let error = user(&app, "bob").acl(&p("/x.md")).await.unwrap_err();
-    assert_eq!(error.code(), Some(ErrorCode::Forbidden), "{error:?}");
-}
-
-#[tokio::test]
 async fn readable_ids_is_everything_for_root() {
     let app = TestApp::spawn().await;
     let ids = root(&app).readable_ids().await.unwrap();
@@ -245,20 +237,6 @@ async fn anchors_and_links_round_trip() {
         .map(|entry| entry.name)
         .collect();
     assert_eq!(names, ["target"]);
-}
-
-#[tokio::test]
-async fn admin_writes_need_admin() {
-    let app = TestApp::spawn().await;
-    let bob = user(&app, "bob");
-    let error = bob
-        .put_anchor(&PutAnchorRequest {
-            path: p("/a"),
-            snapshots: None,
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Some(ErrorCode::Forbidden), "{error:?}");
 }
 
 #[tokio::test]

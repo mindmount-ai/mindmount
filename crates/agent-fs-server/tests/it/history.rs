@@ -4,8 +4,10 @@ use agent_fs_proto::api::{
     AclEntry, ChangesResponse, CreateLinkRequest, EditRequest, MoveRequest, PrincipalType,
     PutAnchorRequest, RestoreRequest, SetAclRequest, TenantSettings, VersionsResponse,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::types::{ChangeOp, EntryMeta};
 use agent_fs_proto::wire::CONTEXT_HEADER;
+use agent_fs_server::store::access::OUTSIDE_PATHS;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count, p};
@@ -37,21 +39,14 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) {
         overwrite: false,
         target_if_match: None,
     };
-    let response = app
-        .root()
-        .request(Method::POST, "/v1/move")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(app.root().move_path(&body).await.status(), 200);
 }
 
 #[tokio::test]
 async fn file_and_folder_logs_newest_first_including_moves() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f/a.md", "one").await;
-    app.root().put_text("/f/a.md", "two").await;
+    app.root().seed_text("/f/a.md", "one").await;
+    app.root().seed_text("/f/a.md", "two").await;
     let edit = EditRequest {
         path: p("/f/a.md"),
         old: "two".into(),
@@ -95,8 +90,8 @@ async fn changes_with_op_filter(app: &TestApp, op: &str) -> reqwest::Response {
 #[tokio::test]
 async fn the_op_filter_returns_only_that_operation() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/f/a.md", "one").await;
-    app.root().put_text("/f/a.md", "two").await;
+    app.root().seed_text("/f/a.md", "one").await;
+    app.root().seed_text("/f/a.md", "two").await;
     move_as_root(&app, "/f/a.md", "/f/b.md").await;
 
     let response = changes_with_op_filter(&app, "move").await;
@@ -115,7 +110,7 @@ async fn an_unknown_op_filter_is_rejected_as_a_bad_request() {
 #[tokio::test]
 async fn revoking_access_hides_history_even_through_a_new_carrier() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     assert_eq!(
         changes(app.user("alice"), "/team", true)
             .await
@@ -141,7 +136,7 @@ async fn revoking_access_hides_history_even_through_a_new_carrier() {
 async fn rows_whose_recorded_carrier_is_gone_are_admin_only() {
     let app = TestApp::spawn().await;
     app.restrict("/team", "alice").await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     assert_eq!(
         ops(&changes(app.user("alice"), "/team", true).await),
         vec!["create"]
@@ -167,7 +162,7 @@ async fn rows_whose_recorded_carrier_is_gone_are_admin_only() {
 #[tokio::test]
 async fn moves_out_of_a_restricted_folder_are_redacted() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
     let log = changes(app.user("alice"), "/pub", true).await;
@@ -180,7 +175,7 @@ async fn moves_out_of_a_restricted_folder_are_redacted() {
 #[tokio::test]
 async fn moves_into_a_restricted_folder_show_the_departure_only() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/pub/y.md", "y").await;
+    app.root().seed_text("/pub/y.md", "y").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/pub/y.md", "/team/y.md").await;
     let log = changes(app.user("alice"), "/pub", true).await;
@@ -208,7 +203,7 @@ fn moves(log: &ChangesResponse) -> usize {
 #[tokio::test]
 async fn a_hidden_destination_does_not_select_the_move() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/pub/y.md", "y").await;
+    app.root().seed_text("/pub/y.md", "y").await;
     app.restrict("/team", "bob").await;
     let body = MoveRequest {
         from: p("/pub/y.md"),
@@ -244,13 +239,17 @@ async fn a_hidden_destination_does_not_select_the_move() {
         "a writer's context may name the hidden side"
     );
     let root_log = changes(app.root(), "/pub", true).await;
-    assert!(root_log.changes[0].context.is_some());
+    assert_eq!(
+        root_log.changes[0].context,
+        Some(serde_json::json!({"note": "to /team/y.md"})),
+        "root sees the writer's context"
+    );
 }
 
 #[tokio::test]
 async fn a_hidden_origin_does_not_select_the_move() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/team/x.md", "x").await;
+    app.root().seed_text("/team/x.md", "x").await;
     app.restrict("/team", "bob").await;
     move_as_root(&app, "/team/x.md", "/pub/x.md").await;
     assert_eq!(moves(&changes(app.user("alice"), "/team", true).await), 0);
@@ -265,7 +264,7 @@ async fn a_hidden_origin_does_not_select_the_move() {
 async fn acl_rows_are_admin_only_and_pages_chain() {
     let app = TestApp::spawn().await;
     for i in 0..5 {
-        app.root().put_text(&format!("/d/f{i}.md"), "x").await;
+        app.root().seed_text(&format!("/d/f{i}.md"), "x").await;
     }
     app.restrict("/d", "alice").await;
     assert!(!ops(&changes(app.user("alice"), "/d", true).await).contains(&"acl"));
@@ -305,7 +304,7 @@ async fn acl_rows_are_admin_only_and_pages_chain() {
 #[tokio::test]
 async fn a_hidden_link_does_not_reveal_its_targets_history() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/shared/doc.md", "x").await;
+    app.root().seed_text("/shared/doc.md", "x").await;
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/shared", true).await;
 
@@ -316,7 +315,7 @@ async fn a_hidden_link_does_not_reveal_its_targets_history() {
         .send()
         .await
         .unwrap();
-    assert_eq!(hidden.status(), 404);
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let through_link = changes(app.user("bob"), "/kb/sec/alias", true).await;
     assert_eq!(
         through_link.changes[0].path.as_ref().unwrap().as_str(),
@@ -328,7 +327,7 @@ async fn a_hidden_link_does_not_reveal_its_targets_history() {
 #[tokio::test]
 async fn link_rows_hide_targets_the_caller_cannot_read() {
     let app = TestApp::spawn().await;
-    app.root().put_text("/secret/plan.md", "x").await;
+    app.root().seed_text("/secret/plan.md", "x").await;
     app.restrict("/secret", "bob").await;
     app.link("/me/s", "/secret", false).await;
 
@@ -345,14 +344,7 @@ async fn link_rows_hide_targets_the_caller_cannot_read() {
 }
 
 async fn put_as(app: &TestApp, token: &str, path: &str) {
-    let response = app
-        .bearer(token, Method::PUT, &Actor::file_url(path))
-        .header("content-type", "text/markdown")
-        .body("x")
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "{path}");
+    app.with_token(token).seed_text(path, "x").await;
 }
 
 async fn changes_as(app: &TestApp, token: &str, query: &[(&str, &str)]) -> reqwest::Response {
@@ -366,7 +358,7 @@ async fn changes_as(app: &TestApp, token: &str, query: &[(&str, &str)]) -> reqwe
 /// A JWT app with an unrestricted admin token for setting things up.
 async fn jwt_app() -> (TestApp, JwtIssuer, String) {
     let (app, jwt) = TestApp::spawn_jwt().await;
-    let admin = jwt.token(&app.tenant, "setup", ADMIN_SCOPES, None);
+    let admin = jwt.admin_token(&app.tenant);
     (app, jwt, admin)
 }
 
@@ -390,9 +382,11 @@ async fn the_token_paths_fence_the_requested_and_the_physical_path() {
 
     let fenced = jwt.token(&app.tenant, "agent", ADMIN_SCOPES, Some(&["/work"]));
     let outside = changes_as(&app, &fenced, &[("path", "/private")]).await;
-    assert_eq!(outside.status(), 403);
+    let refused = common::assert_refused(outside, 403, ErrorCode::Forbidden).await;
+    assert_eq!(refused.message, OUTSIDE_PATHS);
     let through_link = changes_as(&app, &fenced, &[("path", "/work/alias")]).await;
-    assert_eq!(through_link.status(), 403);
+    let refused = common::assert_refused(through_link, 403, ErrorCode::Forbidden).await;
+    assert_eq!(refused.message, OUTSIDE_PATHS);
 
     let log: ChangesResponse =
         changes_as(&app, &fenced, &[("path", "/work"), ("recursive", "true")])
@@ -509,7 +503,7 @@ async fn the_change_log_query_is_bounded_by_the_time_budget() {
         config.limits.search.search_time_budget = std::time::Duration::from_millis(1)
     })
     .await;
-    app.root().put_text("/big/seed.md", "x").await;
+    app.root().seed_text("/big/seed.md", "x").await;
     app.owner_sql(&format!(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
          SELECT $1, gen_random_uuid(), gen_random_uuid(), 'write', '/big/f' || i,
@@ -531,21 +525,6 @@ async fn the_change_log_query_is_bounded_by_the_time_budget() {
         error["message"].as_str().unwrap().contains("time budget"),
         "{error}"
     );
-}
-
-async fn kept_anchor(app: &TestApp) {
-    let anchor = PutAnchorRequest {
-        path: p("/kept"),
-        snapshots: Some(true),
-    };
-    let response = app
-        .root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
 }
 
 async fn versions(actor: Actor<'_>, query: &[(&str, String)]) -> reqwest::Response {
@@ -579,9 +558,9 @@ fn snapshot_url(path: &str, change_id: i64) -> String {
 #[tokio::test]
 async fn lists_versions_and_reads_a_snapshot() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
-    app.root().put_text("/kept/a.md", "v1").await;
-    app.root().put_text("/kept/a.md", "v2").await;
+    app.anchor("/kept", Some(true)).await;
+    app.root().seed_text("/kept/a.md", "v1").await;
+    app.root().seed_text("/kept/a.md", "v2").await;
     let listed = versions_at(app.root(), "/kept/a.md").await;
     assert_eq!(listed.versions.len(), 2);
     let first = listed.versions.last().unwrap().change_id;
@@ -611,24 +590,24 @@ async fn lists_versions_and_reads_a_snapshot() {
 #[tokio::test]
 async fn snapshots_of_a_previous_file_at_the_same_path_are_not_served() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
-    app.root().put_text("/kept/a.md", "old file").await;
+    app.anchor("/kept", Some(true)).await;
+    app.root().seed_text("/kept/a.md", "old file").await;
     let old_change = versions_at(app.root(), "/kept/a.md").await.versions[0].change_id;
     app.root().delete_file("/kept/a.md").await;
-    app.root().put_text("/kept/a.md", "new file").await;
+    app.root().seed_text("/kept/a.md", "new file").await;
     let response = app
         .root()
         .request(Method::GET, &snapshot_url("/kept/a.md", old_change))
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 404);
+    common::assert_refused(response, 404, ErrorCode::NotFound).await;
 }
 
 #[tokio::test]
 async fn deleted_files_are_found_by_node_id_and_restored() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     let created: EntryMeta = app
         .root()
         .put_text("/kept/gone.md", "precious")
@@ -656,7 +635,7 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
         },
     )
     .await;
-    assert_eq!(no_path.status(), 400);
+    common::assert_refused(no_path, 400, ErrorCode::InvalidRequest).await;
     let restored = restore(
         app.root(),
         &RestoreRequest {
@@ -677,11 +656,11 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
 }
 
 #[tokio::test]
-async fn restore_checks_versions_write_access_and_snapshot_visibility() {
+async fn restore_checks_versions_and_snapshot_visibility() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
-    app.root().put_text("/kept/a.md", "v1").await;
-    app.root().put_text("/kept/a.md", "v2").await;
+    app.anchor("/kept", Some(true)).await;
+    app.root().seed_text("/kept/a.md", "v1").await;
+    app.root().seed_text("/kept/a.md", "v2").await;
     let first = versions_at(app.root(), "/kept/a.md")
         .await
         .versions
@@ -695,17 +674,11 @@ async fn restore_checks_versions_write_access_and_snapshot_visibility() {
     };
 
     let stale = restore(app.root(), &restore_first(None, Some(1))).await;
-    assert_eq!(stale.status(), 412);
-    let reader = restore(
-        app.user("alice").scope("fs:read"),
-        &restore_first(None, None),
-    )
-    .await;
-    assert_eq!(reader.status(), 403);
+    common::assert_refused(stale, 412, ErrorCode::VersionConflict).await;
 
     app.restrict("/kept", "bob").await;
     let hidden = restore(app.user("alice"), &restore_first(Some("/mine.md"), None)).await;
-    assert_eq!(hidden.status(), 404);
+    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
     let ok = restore(app.root(), &restore_first(None, Some(2))).await;
     assert_eq!(ok.status(), 200);
     assert_eq!(
@@ -722,9 +695,9 @@ async fn restore_checks_versions_write_access_and_snapshot_visibility() {
 #[tokio::test]
 async fn snapshot_reads_honour_if_none_match_and_ranges() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
-    app.root().put_text("/kept/a.md", "v1").await;
-    app.root().put_text("/kept/a.md", "v2").await;
+    app.anchor("/kept", Some(true)).await;
+    app.root().seed_text("/kept/a.md", "v1").await;
+    app.root().seed_text("/kept/a.md", "v2").await;
     let first = versions_at(app.root(), "/kept/a.md")
         .await
         .versions
@@ -756,140 +729,129 @@ async fn snapshot_reads_honour_if_none_match_and_ranges() {
 #[tokio::test]
 async fn versions_of_a_folder_answer_is_a_directory() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
-    app.root().put_text("/kept/a.md", "v1").await;
+    app.anchor("/kept", Some(true)).await;
+    app.root().seed_text("/kept/a.md", "v1").await;
     let folder = versions(app.root(), &[("path", "/kept".to_owned())]).await;
-    assert_eq!(folder.status(), 409);
+    common::assert_refused(folder, 409, ErrorCode::IsADirectory).await;
 }
 
 #[tokio::test]
 async fn a_hidden_link_does_not_reach_versions_snapshots_or_restore() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
-    app.root().put_text("/kept/a.md", "v1").await;
+    app.anchor("/kept", Some(true)).await;
+    app.root().seed_text("/kept/a.md", "v1").await;
     let change_id = versions_at(app.root(), "/kept/a.md").await.versions[0].change_id;
     app.restrict("/kb/sec", "bob").await;
     app.link("/kb/sec/alias", "/kept", true).await;
 
     let alice = || app.user("alice");
     let listed = versions(alice(), &[("path", "/kb/sec/alias/a.md".to_owned())]).await;
-    assert_eq!(listed.status(), 404);
+    common::assert_refused(listed, 404, ErrorCode::NotFound).await;
     let snapshot = alice()
         .request(Method::GET, &snapshot_url("/kb/sec/alias/a.md", change_id))
         .send()
         .await
         .unwrap();
-    assert_eq!(snapshot.status(), 404);
+    common::assert_refused(snapshot, 404, ErrorCode::NotFound).await;
     let body = RestoreRequest {
         change_id,
         path: Some(p("/kb/sec/alias/copy.md")),
         if_version: None,
     };
-    assert_eq!(restore(alice(), &body).await.status(), 404);
+    common::assert_refused(restore(alice(), &body).await, 404, ErrorCode::NotFound).await;
 
     let through_link = versions_at(app.user("bob"), "/kb/sec/alias/a.md").await;
     assert_eq!(through_link.versions.len(), 1);
 }
 
-#[tokio::test]
-async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
+/// A snapshots anchor at `/kept` with `/kept/outside/live.md` and the deleted
+/// `/kept/outside/gone.md`, both written by an unrestricted admin, and `/kept/allowed/own.md`
+/// written with `fenced`, an admin token restricted to `/kept/allowed`.
+struct FencedSnapshots {
+    app: TestApp,
+    fenced: String,
+    /// `(node id, first change id)` of the live and of the gone file.
+    outside: [(uuid::Uuid, i64); 2],
+}
+
+async fn fenced_snapshots() -> FencedSnapshots {
     let (app, jwt, full) = jwt_app().await;
     let fenced = jwt.token(&app.tenant, "agent", ADMIN_SCOPES, Some(&["/kept/allowed"]));
-    let anchor = PutAnchorRequest {
-        path: p("/kept"),
-        snapshots: Some(true),
-    };
-    let anchored = app
-        .bearer(&full, Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert!(anchored.status().is_success());
-    let put = |token: &str, path: &str, body: &'static str| {
-        app.bearer(token, Method::PUT, &Actor::file_url(path))
-            .body(body)
-            .send()
-    };
-    let live: EntryMeta = put(&full, "/kept/outside/live.md", "live secret")
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let gone: EntryMeta = put(&full, "/kept/outside/gone.md", "gone secret")
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    put(&fenced, "/kept/allowed/own.md", "mine").await.unwrap();
-    let versions_of = |token: &str, node: &EntryMeta| {
-        app.bearer(token, Method::GET, "/v1/versions")
-            .query(&[("node_id", node.node_id.unwrap().to_string())])
-            .send()
-    };
-    let first_change = |response: reqwest::Response| async move {
-        response.json::<VersionsResponse>().await.unwrap().versions[0].change_id
-    };
-    let live_change = first_change(versions_of(&full, &live).await.unwrap()).await;
-    let gone_change = first_change(versions_of(&full, &gone).await.unwrap()).await;
-    let deleted = app
-        .bearer(
-            &full,
-            Method::DELETE,
-            &Actor::file_url("/kept/outside/gone.md"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deleted.status(), 204);
+    kept_anchor_as(&app, &full).await;
+    let admin = app.with_token(&full);
+    let live = admin
+        .seed_text("/kept/outside/live.md", "live secret")
+        .await;
+    let gone = admin
+        .seed_text("/kept/outside/gone.md", "gone secret")
+        .await;
+    app.with_token(&fenced)
+        .seed_text("/kept/allowed/own.md", "mine")
+        .await;
+    let mut outside = [(uuid::Uuid::nil(), 0); 2];
+    for (slot, entry) in outside.iter_mut().zip([&live, &gone]) {
+        let node_id = entry.node_id.unwrap();
+        let first: VersionsResponse =
+            versions(app.with_token(&full), &[("node_id", node_id.to_string())])
+                .await
+                .json()
+                .await
+                .unwrap();
+        *slot = (node_id, first.versions[0].change_id);
+    }
+    assert_eq!(
+        admin.delete_file("/kept/outside/gone.md").await.status(),
+        204
+    );
+    FencedSnapshots {
+        app,
+        fenced,
+        outside,
+    }
+}
 
-    for (node, change_id) in [(&live, live_change), (&gone, gone_change)] {
-        assert_eq!(versions_of(&fenced, node).await.unwrap().status(), 404);
+#[tokio::test]
+async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
+    let FencedSnapshots {
+        app,
+        fenced,
+        outside,
+    } = fenced_snapshots().await;
+    let agent = || app.with_token(&fenced);
+    for (node_id, change_id) in outside {
+        let listed = versions(agent(), &[("node_id", node_id.to_string())]).await;
+        common::assert_refused(listed, 404, ErrorCode::NotFound).await;
         let body = RestoreRequest {
             change_id,
             path: Some(p("/kept/allowed/copy.md")),
             if_version: None,
         };
-        let restored = app
-            .bearer(&fenced, Method::POST, "/v1/restore")
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(restored.status(), 404);
+        common::assert_refused(restore(agent(), &body).await, 404, ErrorCode::NotFound).await;
     }
-    let outside_read = app
-        .bearer(
-            &fenced,
+    let (_, live_change) = outside[0];
+    let read = agent()
+        .request(
             Method::GET,
             &snapshot_url("/kept/outside/live.md", live_change),
         )
         .send()
         .await
         .unwrap();
-    assert_eq!(outside_read.status(), 403);
+    let refused = common::assert_refused(read, 403, ErrorCode::Forbidden).await;
+    assert_eq!(refused.message, OUTSIDE_PATHS);
+}
 
-    let own = app
-        .bearer(&fenced, Method::GET, "/v1/versions")
-        .query(&[("path", "/kept/allowed/own.md")])
-        .send()
-        .await
-        .unwrap();
-    let own_change = first_change(own).await;
+#[tokio::test]
+async fn a_fenced_admin_restores_its_own_snapshots() {
+    let FencedSnapshots { app, fenced, .. } = fenced_snapshots().await;
+    let agent = || app.with_token(&fenced);
+    let own = versions_at(agent(), "/kept/allowed/own.md").await;
     let body = RestoreRequest {
-        change_id: own_change,
+        change_id: own.versions[0].change_id,
         path: Some(p("/kept/allowed/copy.md")),
         if_version: None,
     };
-    let restored = app
-        .bearer(&fenced, Method::POST, "/v1/restore")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(restored.status(), 200);
+    assert_eq!(restore(agent(), &body).await.status(), 200);
 }
 
 /// A snapshots anchor at `/kept`, set up with `token`.
@@ -899,7 +861,8 @@ async fn kept_anchor_as(app: &TestApp, token: &str) {
         snapshots: Some(true),
     };
     let response = app
-        .bearer(token, Method::PUT, "/v1/anchors")
+        .with_token(token)
+        .request(Method::PUT, "/v1/anchors")
         .json(&anchor)
         .send()
         .await
@@ -974,6 +937,7 @@ async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
     }
     assert_eq!(answers[0], answers[1]);
     assert_eq!(answers[0].0, 400);
+    assert_eq!(answers[0].1, "invalid_request");
 
     // The snapshot taken inside the token's paths stays reachable by node id after the
     // file moved outside them.
@@ -995,11 +959,8 @@ async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
     );
 }
 
-async fn versions_status_by_node(actor: Actor<'_>, node_id: uuid::Uuid) -> u16 {
-    versions(actor, &[("node_id", node_id.to_string())])
-        .await
-        .status()
-        .as_u16()
+async fn versions_by_node(actor: Actor<'_>, node_id: uuid::Uuid) -> reqwest::Response {
+    versions(actor, &[("node_id", node_id.to_string())]).await
 }
 
 async fn node_id_of(app: &TestApp, path: &str, body: &str) -> uuid::Uuid {
@@ -1014,7 +975,7 @@ async fn node_id_of(app: &TestApp, path: &str, body: &str) -> uuid::Uuid {
 #[tokio::test]
 async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     // Snapshotted while readable, then moved under a carrier the reader cannot read.
     let moved_in = node_id_of(&app, "/kept/open.md", "open").await;
     app.restrict("/kept/vault", "bob").await;
@@ -1030,24 +991,35 @@ async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
     );
 
     for node in [moved_in, live, deleted, uuid::Uuid::new_v4()] {
-        assert_eq!(versions_status_by_node(app.user("alice"), node).await, 404);
+        common::assert_refused(
+            versions_by_node(app.user("alice"), node).await,
+            404,
+            ErrorCode::NotFound,
+        )
+        .await;
     }
-    assert_eq!(versions_status_by_node(app.user("bob"), live).await, 200);
-    assert_eq!(versions_status_by_node(app.user("bob"), deleted).await, 200);
+    assert_eq!(versions_by_node(app.user("bob"), live).await.status(), 200);
+    assert_eq!(
+        versions_by_node(app.user("bob"), deleted).await.status(),
+        200
+    );
 }
 
 /// A snapshot whose recorded carrier no longer exists is visible to `fs:admin` only.
 #[tokio::test]
 async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.restrict("/kept/team", "alice").await;
     let node = node_id_of(&app, "/kept/team/x.md", "x").await;
     assert_eq!(
         app.root().delete_file("/kept/team/x.md").await.status(),
         204
     );
-    assert_eq!(versions_status_by_node(app.user("alice"), node).await, 200);
+    assert_eq!(
+        versions_by_node(app.user("alice"), node).await.status(),
+        200
+    );
 
     let removed = app
         .root()
@@ -1057,8 +1029,13 @@ async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
         .await
         .unwrap();
     assert_eq!(removed.status(), 204);
-    assert_eq!(versions_status_by_node(app.user("alice"), node).await, 404);
-    assert_eq!(versions_status_by_node(app.root(), node).await, 200);
+    common::assert_refused(
+        versions_by_node(app.user("alice"), node).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    assert_eq!(versions_by_node(app.root(), node).await.status(), 200);
 }
 
 #[tokio::test]
@@ -1076,12 +1053,12 @@ async fn blob_snapshots_are_served_and_restored_from_their_blob() {
         .await
         .unwrap();
     assert!(saved.status().is_success());
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.root()
-        .put_text("/kept/long.md", "the first long version")
+        .seed_text("/kept/long.md", "the first long version")
         .await;
     app.root()
-        .put_text("/kept/long.md", "the second long version")
+        .seed_text("/kept/long.md", "the second long version")
         .await;
     let first = versions_at(app.root(), "/kept/long.md")
         .await
