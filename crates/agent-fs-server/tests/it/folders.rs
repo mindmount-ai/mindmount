@@ -1,8 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{
-    AclEntry, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, PutAnchorRequest,
-    SetAclRequest,
+    AclEntry, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, SetAclRequest,
 };
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, p};
 use reqwest::Method;
@@ -61,18 +60,7 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
     let app = TestApp::spawn().await;
     app.root().put_text("/d/a.md", "x").await;
     app.root().put_text("/real/r.md", "x").await;
-    let anchor = PutAnchorRequest {
-        path: p("/d/kept"),
-        snapshots: Some(true),
-    };
-    let anchored = app
-        .root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert!(anchored.status().is_success());
+    app.anchor("/d/kept", Some(true)).await;
     app.link("/d/ref", "/real", false).await;
 
     assert_eq!(delete_folder(app.user("alice"), "/d").await.status(), 200);

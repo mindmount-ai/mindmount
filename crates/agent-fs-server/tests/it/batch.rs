@@ -1,8 +1,8 @@
 use crate::common;
 
 use agent_fs_proto::api::{
-    CreateLinkRequest, LookupRequest, LookupResponse, PutAnchorRequest, ReadBatchLine,
-    ReadBatchRequest, WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
+    CreateLinkRequest, LookupRequest, LookupResponse, ReadBatchLine, ReadBatchRequest,
+    WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
 };
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
@@ -350,16 +350,7 @@ async fn acl_links_and_snapshots_apply_per_item() {
         .await
         .unwrap();
     assert!(created.status().is_success());
-    let anchor = PutAnchorRequest {
-        path: FsPath::parse("/kept").unwrap(),
-        snapshots: Some(true),
-    };
-    app.root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
+    app.anchor("/kept", Some(true)).await;
 
     let response = batch(
         &app,

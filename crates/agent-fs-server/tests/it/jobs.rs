@@ -4,7 +4,7 @@ use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use agent_fs_proto::api::{PutAnchorRequest, TenantSettings};
+use agent_fs_proto::api::TenantSettings;
 use agent_fs_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
 };
@@ -18,7 +18,7 @@ use agent_fs_server::store::blob_rows::claim_blob;
 use agent_fs_server::store::history::touch_snapshot_blob;
 use async_trait::async_trait;
 use bytes::Bytes;
-use common::{Actor, TestApp, count, p};
+use common::{Actor, TestApp, count};
 use reqwest::Method;
 use sqlx::Postgres;
 use sqlx::pool::PoolConnection;
@@ -52,21 +52,6 @@ async fn object_exists(app: &TestApp, key: &str) -> bool {
         .await
         .unwrap()
         .is_some()
-}
-
-async fn enable_snapshots(app: &TestApp, path: &str) {
-    let anchor = PutAnchorRequest {
-        path: p(path),
-        snapshots: Some(true),
-    };
-    let response = app
-        .root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "{}", response.status());
 }
 
 #[tokio::test]
@@ -167,7 +152,7 @@ async fn orphan_objects_without_rows_are_deleted() {
 #[tokio::test]
 async fn retention_keeps_the_last_n_snapshots() {
     let app = TestApp::spawn().await;
-    enable_snapshots(&app, "/kept").await;
+    app.anchor("/kept", Some(true)).await;
     let settings = TenantSettings {
         inline_text_max_bytes: None,
         snapshot_retention_days: Some(0),
@@ -197,7 +182,7 @@ async fn retention_keeps_the_last_n_snapshots() {
 #[tokio::test]
 async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
     let app = TestApp::spawn().await;
-    enable_snapshots(&app, "/kept").await;
+    app.anchor("/kept", Some(true)).await;
     let settings = TenantSettings {
         inline_text_max_bytes: None,
         snapshot_retention_days: Some(1),
@@ -227,7 +212,7 @@ async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
 #[tokio::test]
 async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     let app = TestApp::spawn().await;
-    enable_snapshots(&app, "/kept").await;
+    app.anchor("/kept", Some(true)).await;
     put_blob(&app, "/kept/r.bin", 5).await;
     put_blob(&app, "/kept/r.bin", 6).await;
     let tenant = app.tenant_uuid().await;

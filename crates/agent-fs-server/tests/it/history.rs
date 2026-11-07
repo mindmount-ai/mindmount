@@ -519,21 +519,6 @@ async fn the_change_log_query_is_bounded_by_the_time_budget() {
     );
 }
 
-async fn kept_anchor(app: &TestApp) {
-    let anchor = PutAnchorRequest {
-        path: p("/kept"),
-        snapshots: Some(true),
-    };
-    let response = app
-        .root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-}
-
 async fn versions(actor: Actor<'_>, query: &[(&str, String)]) -> reqwest::Response {
     actor
         .request(Method::GET, "/v1/versions")
@@ -565,7 +550,7 @@ fn snapshot_url(path: &str, change_id: i64) -> String {
 #[tokio::test]
 async fn lists_versions_and_reads_a_snapshot() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.root().put_text("/kept/a.md", "v1").await;
     app.root().put_text("/kept/a.md", "v2").await;
     let listed = versions_at(app.root(), "/kept/a.md").await;
@@ -597,7 +582,7 @@ async fn lists_versions_and_reads_a_snapshot() {
 #[tokio::test]
 async fn snapshots_of_a_previous_file_at_the_same_path_are_not_served() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.root().put_text("/kept/a.md", "old file").await;
     let old_change = versions_at(app.root(), "/kept/a.md").await.versions[0].change_id;
     app.root().delete_file("/kept/a.md").await;
@@ -614,7 +599,7 @@ async fn snapshots_of_a_previous_file_at_the_same_path_are_not_served() {
 #[tokio::test]
 async fn deleted_files_are_found_by_node_id_and_restored() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     let created: EntryMeta = app
         .root()
         .put_text("/kept/gone.md", "precious")
@@ -665,7 +650,7 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
 #[tokio::test]
 async fn restore_checks_versions_write_access_and_snapshot_visibility() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.root().put_text("/kept/a.md", "v1").await;
     app.root().put_text("/kept/a.md", "v2").await;
     let first = versions_at(app.root(), "/kept/a.md")
@@ -708,7 +693,7 @@ async fn restore_checks_versions_write_access_and_snapshot_visibility() {
 #[tokio::test]
 async fn snapshot_reads_honour_if_none_match_and_ranges() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.root().put_text("/kept/a.md", "v1").await;
     app.root().put_text("/kept/a.md", "v2").await;
     let first = versions_at(app.root(), "/kept/a.md")
@@ -742,7 +727,7 @@ async fn snapshot_reads_honour_if_none_match_and_ranges() {
 #[tokio::test]
 async fn versions_of_a_folder_answer_is_a_directory() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.root().put_text("/kept/a.md", "v1").await;
     let folder = versions(app.root(), &[("path", "/kept".to_owned())]).await;
     assert_eq!(folder.status(), 409);
@@ -751,7 +736,7 @@ async fn versions_of_a_folder_answer_is_a_directory() {
 #[tokio::test]
 async fn a_hidden_link_does_not_reach_versions_snapshots_or_restore() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.root().put_text("/kept/a.md", "v1").await;
     let change_id = versions_at(app.root(), "/kept/a.md").await.versions[0].change_id;
     app.restrict("/kb/sec", "bob").await;
@@ -781,17 +766,7 @@ async fn a_hidden_link_does_not_reach_versions_snapshots_or_restore() {
 async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
     let (app, jwt, full) = jwt_app().await;
     let fenced = jwt.token(&app.tenant, "agent", ADMIN_SCOPES, Some(&["/kept/allowed"]));
-    let anchor = PutAnchorRequest {
-        path: p("/kept"),
-        snapshots: Some(true),
-    };
-    let anchored = app
-        .bearer(&full, Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert!(anchored.status().is_success());
+    kept_anchor_as(&app, &full).await;
     let put = |token: &str, path: &str, body: &'static str| {
         app.bearer(token, Method::PUT, &Actor::file_url(path))
             .body(body)
@@ -885,7 +860,8 @@ async fn kept_anchor_as(app: &TestApp, token: &str) {
         snapshots: Some(true),
     };
     let response = app
-        .bearer(token, Method::PUT, "/v1/anchors")
+        .with_token(token)
+        .request(Method::PUT, "/v1/anchors")
         .json(&anchor)
         .send()
         .await
@@ -1000,7 +976,7 @@ async fn node_id_of(app: &TestApp, path: &str, body: &str) -> uuid::Uuid {
 #[tokio::test]
 async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     // Snapshotted while readable, then moved under a carrier the reader cannot read.
     let moved_in = node_id_of(&app, "/kept/open.md", "open").await;
     app.restrict("/kept/vault", "bob").await;
@@ -1026,7 +1002,7 @@ async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
 #[tokio::test]
 async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
     let app = TestApp::spawn().await;
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.restrict("/kept/team", "alice").await;
     let node = node_id_of(&app, "/kept/team/x.md", "x").await;
     assert_eq!(
@@ -1062,7 +1038,7 @@ async fn blob_snapshots_are_served_and_restored_from_their_blob() {
         .await
         .unwrap();
     assert!(saved.status().is_success());
-    kept_anchor(&app).await;
+    app.anchor("/kept", Some(true)).await;
     app.root()
         .put_text("/kept/long.md", "the first long version")
         .await;

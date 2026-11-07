@@ -1,6 +1,6 @@
 use crate::common;
 
-use agent_fs_proto::api::{EditRequest, PutAnchorRequest, SetMetadataRequest, TenantSettings};
+use agent_fs_proto::api::{EditRequest, SetMetadataRequest, TenantSettings};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
@@ -105,16 +105,7 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
         .send()
         .await
         .unwrap();
-    let anchor = PutAnchorRequest {
-        path: FsPath::parse("/kept").unwrap(),
-        snapshots: Some(true),
-    };
-    app.root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
+    app.anchor("/kept", Some(true)).await;
     app.root()
         .put_text("/kept/long.md", "a fairly long line of text")
         .await;

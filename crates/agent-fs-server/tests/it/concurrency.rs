@@ -12,8 +12,8 @@ use std::future::Future;
 use std::time::Duration;
 
 use agent_fs_proto::api::{
-    AclEntry, EditRequest, MoveRequest, PrincipalType, PutAnchorRequest, RestoreRequest,
-    SetAclRequest, VersionsResponse, WriteBatchItem, WriteBatchRequest,
+    AclEntry, EditRequest, MoveRequest, PrincipalType, RestoreRequest, SetAclRequest,
+    VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::blobs::BlobKey;
@@ -478,18 +478,7 @@ async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
 /// A blob file whose first version lives only in a snapshot, aged past the sweep's grace.
 /// Returns the snapshot's change id.
 async fn blob_only_in_a_snapshot(app: &TestApp) -> i64 {
-    let anchor = PutAnchorRequest {
-        path: p("/kept"),
-        snapshots: Some(true),
-    };
-    let response = app
-        .root()
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
+    app.anchor("/kept", Some(true)).await;
     for fill in [5u8, 6] {
         let response = app
             .root()
