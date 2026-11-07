@@ -115,23 +115,9 @@ async fn ln_creates_and_deletes_a_link() {
 }
 
 #[tokio::test]
-async fn anchor_set_turns_snapshots_on() {
+async fn anchor_rm_names_the_removed_anchor() {
     let fs = Fs::open().await;
-    fs.run(&["anchor", "set", "/n", "--snapshots", "on"])
-        .await
-        .assert_success();
-    fs.run_stdin(&["put", "-", "/n/p.md"], b"one")
-        .await
-        .assert_success();
-    fs.run_stdin(&["put", "-", "/n/p.md"], b"two")
-        .await
-        .assert_success();
-    let versions = fs
-        .run(&["--json", "versions", "/n/p.md"])
-        .await
-        .assert_success()
-        .json();
-    assert!(!versions["versions"].as_array().unwrap().is_empty());
+    fs.run(&["anchor", "set", "/n"]).await.assert_success();
     let removed = fs
         .run(&["--json", "anchor", "rm", "/n"])
         .await

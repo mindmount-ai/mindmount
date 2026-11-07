@@ -104,14 +104,9 @@ async fn lookup_by_id() {
 #[tokio::test]
 async fn versions_and_restore() {
     let fs = Fs::open().await;
-    fs.server
-        .client()
-        .put_anchor(&agent_fs_proto::api::PutAnchorRequest {
-            path: agent_fs_testkit::p("/n"),
-            snapshots: Some(true),
-        })
+    fs.run(&["anchor", "set", "/n", "--snapshots", "on"])
         .await
-        .unwrap();
+        .assert_success();
     fs.run_stdin(&["put", "-", "/n/p.md"], b"first")
         .await
         .assert_success();

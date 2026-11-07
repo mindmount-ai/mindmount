@@ -45,16 +45,9 @@ async fn a_missing_path_is_reported_and_the_others_still_print() {
 #[tokio::test]
 async fn at_reads_a_snapshot() {
     let fs = Fs::open().await;
-    // Snapshots are kept only under an anchor that turns them on; the admin API is used
-    // directly here because `anchor set` arrives in Task 7.
-    fs.server
-        .client()
-        .put_anchor(&agent_fs_proto::api::PutAnchorRequest {
-            path: agent_fs_testkit::p("/n"),
-            snapshots: Some(true),
-        })
+    fs.run(&["anchor", "set", "/n", "--snapshots", "on"])
         .await
-        .unwrap();
+        .assert_success();
     fs.run_stdin(&["put", "-", "/n/plan.md"], b"first\n")
         .await
         .assert_success();
