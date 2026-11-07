@@ -12,6 +12,9 @@ pub const DEFAULT_METADATA_FRESHNESS: Duration = Duration::from_secs(1);
 pub const DEFAULT_CACHE_CAPACITY_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_WHOLE_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_RANGE_CHUNK_BYTES: u64 = 1024 * 1024;
+/// Largest ranged read. Chunk lengths are handled as `u32` (`core/read.rs`), and a chunk is
+/// held in memory while it is served.
+pub const MAX_RANGE_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 /// Range chunks fetched ahead of a sequential reader.
 pub const DEFAULT_READ_AHEAD_CHUNKS: usize = 4;
 pub const DEFAULT_PREFETCH_INLINE_MAX_BYTES: u64 = 64 * 1024;
@@ -109,7 +112,13 @@ impl MountConfig {
             self.whole_file_max_bytes = bytes;
         }
         if let Some(bytes) = settings.range_chunk_bytes {
-            self.range_chunk_bytes = greater_than_zero("range_chunk_bytes", bytes)?;
+            let bytes = greater_than_zero("range_chunk_bytes", bytes)?;
+            if bytes > MAX_RANGE_CHUNK_BYTES {
+                return Err(format!(
+                    "range_chunk_bytes must be at most {MAX_RANGE_CHUNK_BYTES}"
+                ));
+            }
+            self.range_chunk_bytes = bytes;
         }
         if let Some(chunks) = settings.read_ahead_chunks {
             self.read_ahead_chunks = chunks;
@@ -156,6 +165,27 @@ mod tests {
 
     fn config() -> MountConfig {
         MountConfig::new(FsPath::root(), PathBuf::from("/tmp/x"), 1000, 1000)
+    }
+
+    #[test]
+    fn range_chunk_bytes_must_fit_one_read() {
+        let mut c = config();
+        let too_big = MountSettings {
+            range_chunk_bytes: Some(MAX_RANGE_CHUNK_BYTES + 1),
+            ..Default::default()
+        };
+        assert_eq!(
+            c.apply(too_big),
+            Err(format!(
+                "range_chunk_bytes must be at most {MAX_RANGE_CHUNK_BYTES}"
+            ))
+        );
+        c.apply(MountSettings {
+            range_chunk_bytes: Some(MAX_RANGE_CHUNK_BYTES),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(c.range_chunk_bytes, MAX_RANGE_CHUNK_BYTES);
     }
 
     #[test]

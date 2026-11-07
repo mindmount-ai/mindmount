@@ -401,7 +401,7 @@ Unknown keys are an error.
 | `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted (must be above 0) |
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
-| `range_chunk_bytes` | `1048576` | Size of a ranged read (must be above 0) |
+| `range_chunk_bytes` | `1048576` | Size of a ranged read (above 0, at most 67108864) |
 | `read_ahead_chunks` | `4` | Chunks fetched ahead of a sequential reader of a large file (0: none) |
 | `max_in_flight` | `64` | Requests to the server at the same time |
 | `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |
