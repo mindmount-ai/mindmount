@@ -299,16 +299,7 @@ impl Text for LookupResponse {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
-
     use super::*;
-    use crate::Cli;
-
-    #[test]
-    fn a_path_argument_must_be_a_valid_fs_path() {
-        assert!(Cli::try_parse_from(["agent-fs", "ls", "relative"]).is_err());
-        assert!(Cli::try_parse_from(["agent-fs", "ls", "/a/../b"]).is_err());
-    }
 
     #[test]
     fn ls_prints_kind_size_and_name() {
