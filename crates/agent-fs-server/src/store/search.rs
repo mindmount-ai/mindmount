@@ -995,6 +995,46 @@ mod tests {
         );
     }
 
+    /// `(pattern, case_insensitive, texts the regex matches)`. The prefilter is sound only if
+    /// each such text contains one of the required literals.
+    const PREFILTER_CASES: [(&str, bool, &[&str]); 5] = [
+        (
+            "error: [0-9]+",
+            false,
+            &["error: 0", "x error: 42 y", "error: 9999"],
+        ),
+        ("foo.*bar", false, &["foobar", "foo and bar", "xxfoo-bar!"]),
+        ("(alpha|beta)x", false, &["alphax", "betax", "-betax-"]),
+        ("Hello", true, &["hello", "HELLO world", "say HeLlO"]),
+        ("needle", false, &["needle", "a needle in"]),
+    ];
+
+    #[test]
+    fn every_text_the_regex_matches_contains_a_required_literal() {
+        for (pattern, case_insensitive, texts) in PREFILTER_CASES {
+            let literals = required_literals(pattern, case_insensitive)
+                .unwrap_or_else(|| panic!("{pattern} has a prefilter"));
+            let regex = RegexBuilder::new(pattern)
+                .case_insensitive(case_insensitive)
+                .build()
+                .unwrap();
+            for text in texts {
+                assert!(regex.is_match(text), "{pattern} matches {text:?}");
+                let haystack = if case_insensitive {
+                    text.to_ascii_lowercase()
+                } else {
+                    (*text).to_owned()
+                };
+                assert!(
+                    literals
+                        .iter()
+                        .any(|literal| haystack.contains(literal.as_str())),
+                    "{pattern}: {text:?} contains none of {literals:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn line_hits_stops_once_enough_matches_are_found() {
         let regex = regex::Regex::new("a").unwrap();
