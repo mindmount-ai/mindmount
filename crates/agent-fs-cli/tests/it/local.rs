@@ -54,3 +54,19 @@ async fn keys_generate_refuses_to_replace_keys_without_force() {
         original
     );
 }
+
+#[tokio::test]
+async fn migrate_help_hides_the_database_url_from_the_environment() {
+    let help = agent_fs(
+        &["migrate", "--help"],
+        &[(
+            "AGENT_FS_MIGRATE_DATABASE_URL",
+            "postgres://owner:s3cret-pw@db/agent_fs",
+        )],
+    )
+    .await;
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("AGENT_FS_MIGRATE_DATABASE_URL"), "{text}");
+    assert!(!text.contains("s3cret-pw"), "{text}");
+}

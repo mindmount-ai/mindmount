@@ -8,7 +8,8 @@ use crate::lifecycle;
 
 #[derive(Args)]
 pub struct MigrateArgs {
-    #[arg(long, env = "AGENT_FS_MIGRATE_DATABASE_URL")]
+    /// Owner-role connection string. Carries a password, so `--help` never shows its value.
+    #[arg(long, env = "AGENT_FS_MIGRATE_DATABASE_URL", hide_env_values = true)]
     database_url: String,
     /// Also install the abort-incomplete-multipart-uploads lifecycle rule (needs --config).
     #[arg(long, requires = "config")]
