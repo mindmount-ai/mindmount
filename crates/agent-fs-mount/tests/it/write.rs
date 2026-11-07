@@ -27,7 +27,7 @@ async fn shell_redirection_into_a_new_file_uploads_once() {
     let before = h.counts();
     h.core.flush(opened.fh).await.unwrap(); // the shell closes the duplicate descriptor
     assert!(
-        h.api().stat(&p("/out.txt")).await.is_err(),
+        h.server_lacks("/out.txt").await,
         "nothing written yet, so nothing saved yet"
     );
     h.core
@@ -166,7 +166,7 @@ async fn touch_creates_an_empty_file_at_release() {
     let (entry, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
     assert_eq!((entry.attr.kind, entry.attr.size), (Kind::File, 0));
     h.core.flush(opened.fh).await.unwrap();
-    assert!(h.api().stat(&p("/empty")).await.is_err());
+    assert!(h.server_lacks("/empty").await);
     h.core.release(opened.fh).await;
     assert_eq!(
         h.api().stat(&p("/empty")).await.unwrap().size_bytes,
@@ -282,7 +282,7 @@ async fn release_never_uploads_and_reports_discarded_changes() {
         .await
         .unwrap();
     h.core.release(opened.fh).await;
-    assert!(h.api().stat(&p("/never.txt")).await.is_err());
+    assert!(h.server_lacks("/never.txt").await);
     assert!(
         h.core
             .error_log_text()
@@ -561,7 +561,7 @@ async fn an_unlink_after_a_lost_save_response_settles_it_first() {
     let root = agent_fs_mount::attr::ROOT_INO;
     h.core.unlink(root, "notes.txt").await.unwrap();
     h.core.release(fh).await;
-    assert!(h.api().stat(&p("/notes.txt")).await.is_err());
+    assert!(h.server_lacks("/notes.txt").await);
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
         "no false conflict"

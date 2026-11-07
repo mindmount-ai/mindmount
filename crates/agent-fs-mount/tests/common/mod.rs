@@ -5,7 +5,7 @@ pub mod proxy;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_fs_client::{Auth, Client, ClientConfig, RetryPolicy, reqwest};
+use agent_fs_client::{Auth, Client, ClientConfig, ClientError, RetryPolicy, reqwest};
 use agent_fs_mount::attr::{Ino, ROOT_INO};
 use agent_fs_mount::core::MountCore;
 use agent_fs_mount::errno::Errno;
@@ -127,6 +127,14 @@ impl Harness {
 
     pub async fn server_bytes(&self, path: &str) -> Vec<u8> {
         self.api().read(&p(path)).await.unwrap().to_vec()
+    }
+
+    /// Whether the server has nothing at `path`: a 404, not any other failure.
+    pub async fn server_lacks(&self, path: &str) -> bool {
+        matches!(
+            self.api().stat(&p(path)).await,
+            Err(ClientError::Api { status: 404, .. })
+        )
     }
 
     pub fn counts(&self) -> RequestCounts {

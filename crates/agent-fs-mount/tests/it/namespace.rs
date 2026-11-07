@@ -32,7 +32,7 @@ async fn an_editor_save_is_one_upload_and_one_move() {
         "spec: an editor-style save costs at most 5 requests ({used:?})"
     );
     assert_eq!(h.server_bytes("/doc.md").await, b"v2");
-    assert!(h.api().stat(&p("/doc.md.tmp")).await.is_err());
+    assert!(h.server_lacks("/doc.md.tmp").await);
 }
 
 #[tokio::test]
@@ -79,7 +79,7 @@ async fn a_folder_rename_moves_the_subtree_and_open_files_follow() {
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/e/a.txt").await, b"new");
-    assert!(h.api().stat(&p("/d/a.txt")).await.is_err());
+    assert!(h.server_lacks("/d/a.txt").await);
 }
 
 #[tokio::test]
@@ -100,7 +100,7 @@ async fn unlinking_an_open_file_never_recreates_it() {
     );
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
-    assert!(h.api().stat(&p("/f.txt")).await.is_err());
+    assert!(h.server_lacks("/f.txt").await);
 }
 
 #[tokio::test]
@@ -254,7 +254,7 @@ async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/final.txt").await, b"v2");
     assert!(
-        h.api().stat(&p("/draft.txt")).await.is_err(),
+        h.server_lacks("/draft.txt").await,
         "nothing left at the old name"
     );
 }
@@ -290,7 +290,7 @@ async fn a_folder_rename_waits_for_an_upload_inside_it() {
     rename.await.unwrap().unwrap();
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/e/a.txt").await, b"new");
-    assert!(h.api().stat(&p("/d/a.txt")).await.is_err());
+    assert!(h.server_lacks("/d/a.txt").await);
 }
 
 #[tokio::test]
@@ -323,7 +323,7 @@ async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server(
     unlink.await.unwrap().unwrap();
     h.core.release(opened.fh).await;
     assert!(
-        h.api().stat(&p("/temp.txt")).await.is_err(),
+        h.server_lacks("/temp.txt").await,
         "the uploaded file was deleted after all"
     );
     assert!(matches!(
@@ -487,7 +487,7 @@ async fn renaming_a_new_file_still_open_uploads_it_then_moves_it() {
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/new.txt").await, b"unflushed");
-    assert!(h.api().stat(&p("/new.tmp")).await.is_err());
+    assert!(h.server_lacks("/new.tmp").await);
 }
 
 #[tokio::test]
@@ -659,5 +659,5 @@ async fn truncating_an_unlinked_open_file_cuts_its_buffer() {
         .attr;
     assert_eq!((attr.ino, attr.size), (ino, 2));
     h.core.release(opened.fh).await;
-    assert!(h.api().stat(&p("/f.txt")).await.is_err());
+    assert!(h.server_lacks("/f.txt").await);
 }

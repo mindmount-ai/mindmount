@@ -166,7 +166,7 @@ async fn shutdown_does_not_count_an_unlinked_files_buffer_as_saved() {
     h.core.unlink(ROOT_INO, "gone.txt").await.unwrap();
     let report = h.core.shutdown(Duration::from_secs(5)).await;
     assert_eq!((report.saved, report.failed.len()), (0, 0));
-    assert!(h.api().stat(&common::p("/gone.txt")).await.is_err());
+    assert!(h.server_lacks("/gone.txt").await);
 }
 
 #[tokio::test]
