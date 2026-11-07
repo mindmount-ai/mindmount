@@ -372,6 +372,17 @@ mod tests {
     }
 
     #[test]
+    fn rebases_onto_and_from_the_root() {
+        let root = FsPath::root();
+        // A link to `/`: the resolver rebases from the link onto the root.
+        assert_eq!(p("/l/x").rebase(&p("/l"), &root), p("/x"));
+        assert_eq!(p("/l").rebase(&p("/l"), &root), root);
+        // A read-batch whose prefix resolves to `/`: rows are rebased from the root.
+        assert_eq!(p("/a/b").rebase(&root, &p("/z")), p("/z/a/b"));
+        assert_eq!(p("/a").rebase(&root, &root), p("/a"));
+    }
+
+    #[test]
     fn joins_relative_paths() {
         assert_eq!(p("/a").join_relative("b/c.md"), Some(p("/a/b/c.md")));
         assert_eq!(FsPath::root().join_relative("b"), Some(p("/b")));
