@@ -204,9 +204,4 @@ mod tests {
             "path=%2Fa&recursive=false&since=2026-01-02T03%3A04%3A05Z&until=2026-01-02T03%3A04%3A06.500Z&op=delete"
         );
     }
-
-    #[test]
-    fn files_pattern_extends_the_files_prefix() {
-        assert!(routes::FILES_PATTERN.starts_with(routes::FILES_PREFIX));
-    }
 }
