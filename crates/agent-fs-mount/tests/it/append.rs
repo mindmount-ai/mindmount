@@ -7,7 +7,7 @@ use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, append_mode, write_mode};
+use common::{Harness, append_mode, p, write_mode};
 
 fn csv(rows: usize) -> Vec<u8> {
     (0..rows)
@@ -225,4 +225,99 @@ async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
     h.core.release(fresh.fh).await;
     h.core.release(appender.fh).await;
     assert_eq!(h.server_bytes("/f.txt").await, b"Rewritten\n");
+}
+
+/// No new bytes are written before the fsync, so only the replay itself can send the one
+/// append. `a_lost_append_response_is_replayed_once_and_later_bytes_follow` writes more first,
+/// which makes the handle dirty anyway, so it cannot tell a skipped replay apart.
+#[tokio::test]
+async fn a_lost_append_response_is_replayed_not_applied_twice() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/log.txt", "a\n").await;
+    let ino = h.ino("/log.txt").await;
+    let opened = h.core.open(ino, append_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 2, Bytes::from_static(b"b\n"))
+        .await
+        .unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(h.core.flush(opened.fh).await, Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    let before = h.counts();
+    h.core.fsync(opened.fh).await.unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Append], 1);
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/log.txt").await, b"a\nb\n");
+    assert!(!h.core.error_log_text().contains("ESTALE"));
+}
+
+#[tokio::test]
+async fn an_append_handle_that_seeks_saves_the_whole_file() {
+    let h = Harness::new().await;
+    h.put("/f.txt", "hello\n").await;
+    let ino = h.ino("/f.txt").await;
+    let opened = h.core.open(ino, append_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 6, Bytes::from_static(b"world\n"))
+        .await
+        .unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"J"))
+        .await
+        .unwrap();
+    let before = h.counts();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Append]), (1, 0));
+    assert_eq!(h.server_bytes("/f.txt").await, b"Jello\nworld\n");
+}
+
+#[tokio::test]
+async fn reading_a_file_being_appended_to_loads_it_first() {
+    let h = Harness::new().await;
+    h.put("/f.txt", "hello\n").await;
+    let ino = h.ino("/f.txt").await;
+    let appender = h.core.open(ino, append_mode()).await.unwrap();
+    h.core
+        .write(appender.fh, 6, Bytes::from_static(b"world\n"))
+        .await
+        .unwrap();
+    let reader = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    assert_eq!(
+        &h.core.read(reader.fh, 0, 100).await.unwrap()[..],
+        b"hello\nworld\n"
+    );
+    h.core.release(reader.fh).await;
+    h.core.flush(appender.fh).await.unwrap();
+    h.core.release(appender.fh).await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"hello\nworld\n");
+}
+
+#[tokio::test]
+async fn an_append_larger_than_an_in_memory_body_is_saved_as_a_whole_file() {
+    const MIB: usize = 1024 * 1024;
+    const APPENDED_MIB: usize = 65; // above IN_MEMORY_UPLOAD_MAX_BYTES (64 MiB)
+    let h = Harness::new().await;
+    h.put("/big.log", "head\n").await;
+    let ino = h.ino("/big.log").await;
+    let opened = h.core.open(ino, append_mode()).await.unwrap();
+    let chunk = Bytes::from(vec![b'x'; MIB]);
+    for i in 0..APPENDED_MIB {
+        h.core
+            .write(opened.fh, (5 + i * MIB) as u64, chunk.clone())
+            .await
+            .unwrap();
+    }
+    let before = h.counts();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    let used = h.counts().since(&before);
+    assert_eq!(
+        (used[RequestKind::Append], used[RequestKind::Put]),
+        (0, 1),
+        "one streamed whole-file upload"
+    );
+    let meta = h.api().stat(&p("/big.log")).await.unwrap();
+    assert_eq!(meta.size_bytes, Some((5 + APPENDED_MIB * MIB) as i64));
 }
