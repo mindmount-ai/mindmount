@@ -819,13 +819,3 @@ async fn subtree_pages_follow_the_cursor() {
     assert_eq!(paths.len(), 10);
     assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
 }
-
-#[tokio::test]
-async fn a_subtree_page_too_small_for_one_entry_is_413() {
-    let app = TestApp::spawn().await;
-    let fs = client(&app);
-    fs.put(&p("/s/a.md"), "x", None).await.unwrap();
-    let request = subtree_page_request("/s", Some(5));
-    let error = fs.read_batch_page(&request).await.unwrap_err();
-    assert_eq!(error.status(), Some(413), "{error:?}");
-}

@@ -3,6 +3,7 @@ use std::ops::Deref;
 use std::time::{Duration, Instant};
 
 use agent_fs_proto::api::{EditRequest, MoveRequest};
+use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
@@ -567,4 +568,17 @@ pub async fn wait_until_blocked_by(app: &TestApp, blocker_pid: i32) {
         (waiting > 0).then_some(())
     })
     .await;
+}
+
+/// Asserts a refusal by its status and the error body's `code`, and returns the body so the
+/// caller can check its `path`, `message` or `item_index`. The body is in every failure
+/// message. A `HEAD` answer has no body: check only its status.
+pub async fn assert_refused(response: reqwest::Response, status: u16, code: ErrorCode) -> ApiError {
+    let actual = response.status().as_u16();
+    let text = response.text().await.unwrap();
+    assert_eq!(actual, status, "{text}");
+    let error: ApiError = serde_json::from_str(&text)
+        .unwrap_or_else(|parse| panic!("not an error body ({parse}): {text}"));
+    assert_eq!(error.code, code, "{text}");
+    error
 }

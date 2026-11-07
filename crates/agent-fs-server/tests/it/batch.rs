@@ -1356,7 +1356,7 @@ async fn a_subtree_read_too_small_for_one_entry_is_413() {
         .send()
         .await
         .unwrap();
-    assert_eq!(error_of(response).await.0, 413);
+    common::assert_refused(response, 413, ErrorCode::TooLarge).await;
 }
 
 #[tokio::test]

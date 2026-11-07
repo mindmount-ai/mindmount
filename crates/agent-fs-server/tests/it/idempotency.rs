@@ -236,22 +236,6 @@ async fn a_retried_conditional_overwriting_move_replays_the_move() {
 }
 
 #[tokio::test]
-async fn a_retried_move_replays_the_move() {
-    let app = TestApp::spawn().await;
-    app.root().put_text("/from.md", "x").await;
-    let key = Uuid::new_v4();
-    let first: MoveResponse = move_keyed(&app.root(), "/from.md", "/to.md", key)
-        .await
-        .json()
-        .await
-        .unwrap();
-    let retry = move_keyed(&app.root(), "/from.md", "/to.md", key).await;
-    assert_eq!(retry.status(), 200);
-    let replayed: MoveResponse = retry.json().await.unwrap();
-    assert_eq!((replayed.to, replayed.moved), (first.to, first.moved));
-}
-
-#[tokio::test]
 async fn a_key_names_one_operation() {
     let app = TestApp::spawn().await;
     let base = etag_of(&app.root().put_text("/k.md", "v1").await);
