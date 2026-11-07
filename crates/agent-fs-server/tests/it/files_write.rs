@@ -89,22 +89,6 @@ async fn structural_conflicts() {
 }
 
 #[tokio::test]
-async fn structural_errors_do_not_reveal_unreadable_files() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/secret.md", "x").await;
-    app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
-        .await;
-    let hidden = app.user("alice").put_text("/secret.md/x.md", "x").await;
-    // Alice must not learn that /secret.md is a file.
-    common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
-    let visible = app.user("bob").put_text("/secret.md/x.md", "x").await;
-    assert_eq!(
-        visible.json::<serde_json::Value>().await.unwrap()["code"],
-        "not_a_directory"
-    );
-}
-
-#[tokio::test]
 async fn implicit_folders_with_only_unreadable_contents_are_not_revealed() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/d/hidden.md", "x").await;
@@ -369,31 +353,6 @@ async fn structural_errors_through_an_unreadable_link_are_not_revealed() {
     let visible = app.user("bob").put_text("/me/l/f.md/x", "x").await;
     assert_eq!(
         visible.json::<serde_json::Value>().await.unwrap()["code"],
-        "not_a_directory"
-    );
-}
-
-#[tokio::test]
-async fn structural_errors_outside_the_token_paths_are_not_revealed() {
-    let (app, issuer) = TestApp::spawn_jwt().await;
-    link_to_shared_file(&app).await;
-    let put_as = |paths: Option<&[&str]>| {
-        app.client
-            .put(app.url(&Actor::file_url("/me/l/f.md/x")))
-            .bearer_auth(issuer.token(&app.tenant, "carol", "fs:read fs:write", paths))
-            .body("x")
-            .send()
-    };
-
-    let restricted = put_as(Some(&["/me"])).await.unwrap();
-    let restricted: serde_json::Value = restricted.json().await.unwrap();
-    assert_eq!(
-        restricted["code"], "forbidden",
-        "the readable link leads outside the token's paths, as it would to a free path"
-    );
-    let unrestricted = put_as(None).await.unwrap();
-    assert_eq!(
-        unrestricted.json::<serde_json::Value>().await.unwrap()["code"],
         "not_a_directory"
     );
 }

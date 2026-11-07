@@ -175,6 +175,15 @@ async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_noth
         )
         .await;
     }
+
+    // Control: the path really is obstructed. Without the paths restriction the readable file
+    // in the way is reported.
+    let unrestricted = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, None);
+    let unrestricted = app.with_token(&unrestricted);
+    for route in ALL_ROUTES {
+        let visible = status_as(&unrestricted, route, "/me/l/f.md/x").await;
+        assert_refused_on(route, visible, 409, ErrorCode::NotADirectory).await;
+    }
 }
 
 /// `/team` is an anchor alice cannot read, `/team/projects` is an implicit folder whose
@@ -288,22 +297,26 @@ async fn a_hidden_link_to_a_readable_file_neither_reads_nor_deletes_it() {
     assert_eq!(alice.get_file("/shared/f.md").await.status(), 200);
 }
 
-/// A file alice cannot read obstructs `/vault/s.md/x`. The resolver reports
-/// `not_a_directory` with an obstruction; the concealment middleware turns it into the
-/// answer for a missing path, while bob, who can read the file, gets the structural error.
+/// A file alice cannot read obstructs the path below it, hidden by its folder's carrier
+/// (`/vault`) or by its own (`/secret.md`). The resolver reports `not_a_directory` with an
+/// obstruction; the concealment middleware turns it into the answer for a missing path, while
+/// bob, who can read the file, gets the structural error.
 #[tokio::test]
 async fn a_hidden_file_in_the_way_answers_not_found() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/vault/s.md", "x").await;
     app.db_make_carrier("/vault", &[("user", "bob", true, true)])
         .await;
+    app.root().seed_text("/secret.md", "x").await;
+    app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
+        .await;
 
-    for route in [Route::Get, Route::Delete, Route::Stat] {
-        assert_hidden(&app.user("alice"), route, "/vault/s.md/x").await;
-        let visible = status_as(&app.user("bob"), route, "/vault/s.md/x").await;
-        assert_eq!(visible.status(), 409, "{route:?}");
-        let body: serde_json::Value = visible.json().await.unwrap();
-        assert_eq!(body["code"], "not_a_directory", "{route:?}");
+    for blocked in ["/vault/s.md/x", "/secret.md/x"] {
+        for route in ALL_ROUTES {
+            assert_hidden(&app.user("alice"), route, blocked).await;
+            let visible = status_as(&app.user("bob"), route, blocked).await;
+            assert_refused_on(route, visible, 409, ErrorCode::NotADirectory).await;
+        }
     }
 }
 
