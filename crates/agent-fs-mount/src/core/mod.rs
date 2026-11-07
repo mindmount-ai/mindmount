@@ -1,0 +1,575 @@
+mod binding;
+mod chunk_fetches;
+mod dir;
+mod file_table;
+mod lookup;
+mod namespace;
+mod own_changes;
+mod prefetcher;
+mod read;
+mod rename_plan;
+mod shutdown;
+mod virtual_node;
+mod write;
+
+pub(crate) use binding::Binding;
+pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
+pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
+pub(crate) use own_changes::OwnChange;
+pub(crate) use prefetcher::SubtreePrefetcher;
+pub use shutdown::ShutdownReport;
+pub(crate) use virtual_node::VirtualNode;
+use write::ReleasedWrites;
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime};
+
+use agent_fs_client::{Client, ClientError};
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
+
+use crate::attr::{Attr, DirItem, Entry, Ino, Kind, Owner, link_text};
+use crate::buffer::WriteState;
+use crate::config::MountConfig;
+use crate::content::ContentCache;
+use crate::errno::{Errno, Op, errno_for, is_not_found};
+use crate::inodes::{InodeTable, Origin};
+use crate::locks::{InodeGuard, InodeLocks};
+use crate::meta::MetaCache;
+use crate::names::join_errno;
+use crate::notify::KernelNotifier;
+use crate::prefetch::RecursiveDetector;
+use crate::remote::{Fresh, Remote, RequestCounts};
+#[cfg(any(test, feature = "test-seams"))]
+use crate::remote::{Hold, RequestKind};
+use crate::status::ErrorLog;
+use crate::workdir::MountDir;
+
+/// The content cache's folder inside this mount's own work folder.
+const CONTENT_DIR_NAME: &str = "content";
+/// Write buffers' folder inside this mount's own work folder (Concurrency model rule 5).
+const BUFFERS_DIR_NAME: &str = "buffers";
+/// A `stat` whose answer was outdated by this mount's own change while in flight is sent
+/// once more.
+const STAT_ATTEMPTS: usize = 2;
+
+/// All behaviour of the mount, without FUSE types. Cheap to clone.
+#[derive(Clone)]
+pub struct MountCore {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    pub config: MountConfig,
+    /// This mount's own, locked folder under `config.cache_dir` (Concurrency model rule 5).
+    pub work_dir: MountDir,
+    pub remote: Remote,
+    pub notifier: Arc<dyn KernelNotifier>,
+    pub inodes: Mutex<InodeTable>,
+    /// Taken after the prefetcher's lock (`SubtreePrefetcher::install`), never before it.
+    pub meta: Mutex<MetaCache>,
+    pub errors: ErrorLog,
+    pub next_fh: AtomicU64,
+    pub handles: Mutex<HashMap<u64, Handle>>,
+    /// Whole versions and range chunks, inside `work_dir` (Concurrency model rule 5).
+    pub content: ContentCache,
+    pub files: FileTable,
+    /// Open directories: the listing taken at `opendir`, paged by `readdir`.
+    pub dirs: Mutex<HashMap<u64, Vec<DirItem>>>,
+    /// Concurrency model rule 1.
+    pub locks: InodeLocks,
+    pub chunk_fetches: ChunkFetches,
+    pub prefetcher: SubtreePrefetcher,
+    /// A background refresh of the root's record is in flight (see `getattr_root`).
+    pub refreshing_root: AtomicBool,
+    pub released_writes: ReleasedWrites,
+}
+
+/// What a failed request says about the path's metadata record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordOnFailure {
+    /// The failure says nothing about the record.
+    Keep,
+    /// An `ESTALE`: the record named a version that is gone, so the kernel's retry re-stats.
+    DropIfStale,
+    /// A real `404`: the path is gone.
+    DropIfNotFound,
+}
+
+/// An open file handle.
+pub(crate) enum Handle {
+    /// `/.agent-fs/errors` or `/.agent-fs/status`: a snapshot rendered at open.
+    Virtual(bytes::Bytes),
+    Read {
+        ino: Ino,
+        source: read::ReadSource,
+    },
+    Write {
+        ino: Ino,
+        state: Arc<tokio::sync::Mutex<WriteState>>,
+        /// Opened with read access too (`O_RDWR`).
+        readable: bool,
+    },
+}
+
+impl MountCore {
+    /// Content and write buffers live in this mount's own folder under `config.cache_dir`
+    /// (created and locked here, removed when the core is dropped). Nothing else under
+    /// `cache_dir` is touched: other mounts may share it (Concurrency model rule 5).
+    pub fn new(
+        config: MountConfig,
+        client: Client,
+        notifier: Arc<dyn KernelNotifier>,
+    ) -> io::Result<Self> {
+        let work_dir = MountDir::create(&config.cache_dir)?;
+        let content = ContentCache::new(
+            work_dir.path().join(CONTENT_DIR_NAME),
+            config.cache_capacity_bytes,
+        )?;
+        let inner = Inner {
+            work_dir,
+            remote: Remote::new(client, config.max_in_flight),
+            notifier,
+            inodes: Mutex::new(InodeTable::new(config.root.clone())),
+            meta: Mutex::new(MetaCache::new(config.metadata_freshness)),
+            errors: ErrorLog::new(config.error_log_capacity),
+            next_fh: AtomicU64::new(1),
+            handles: Mutex::new(HashMap::new()),
+            content,
+            files: FileTable::default(),
+            dirs: Mutex::new(HashMap::new()),
+            locks: InodeLocks::default(),
+            chunk_fetches: ChunkFetches::default(),
+            prefetcher: SubtreePrefetcher::new(
+                config.metadata_freshness,
+                RecursiveDetector::new(config.recursive_window, config.recursive_min_opendirs),
+            ),
+            refreshing_root: AtomicBool::new(false),
+            released_writes: ReleasedWrites::default(),
+            config,
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// This mount's own folder (tests check it is the only thing the mount writes to).
+    pub fn work_dir(&self) -> &std::path::Path {
+        self.inner.work_dir.path()
+    }
+
+    pub(crate) async fn lock_inode(&self, ino: Ino) -> InodeGuard {
+        self.inner.locks.lock(ino).await
+    }
+
+    pub(crate) async fn lock_inodes(&self, inos: &[Ino]) -> Vec<InodeGuard> {
+        self.inner.locks.lock_all(inos).await
+    }
+
+    /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn hold_requests(&self, kind: RequestKind) -> Arc<Hold> {
+        self.inner.remote.hold(kind)
+    }
+
+    /// Test seam (see `remote::Hold`): answers to requests of `kind` wait until the hold is
+    /// released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn hold_answers(&self, kind: RequestKind) -> Arc<Hold> {
+        self.inner.remote.hold_answers(kind)
+    }
+
+    pub fn request_counts(&self) -> RequestCounts {
+        self.inner.remote.counts()
+    }
+
+    /// Test seam: range chunks whose fetch is still tracked.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn chunk_fetches_in_flight(&self) -> usize {
+        self.inner.chunk_fetches.in_flight()
+    }
+
+    /// Test seam: subtree pages read without inline content (repeat walks).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn subtree_pages_without_content(&self) -> u64 {
+        self.inner.prefetcher.pages_without_content()
+    }
+
+    pub fn error_log_text(&self) -> String {
+        self.inner.errors.render()
+    }
+
+    pub(crate) fn owner(&self) -> Owner {
+        let c = &self.inner.config;
+        Owner {
+            uid: c.uid,
+            gid: c.gid,
+            read_only: c.read_only,
+        }
+    }
+
+    pub(crate) fn path_of(&self, ino: Ino) -> Result<FsPath, Errno> {
+        self.inner
+            .inodes
+            .lock()
+            .unwrap()
+            .get(ino)
+            .map(|i| i.path.clone())
+            .ok_or(Errno::ENOENT)
+    }
+
+    pub(crate) fn child_path(&self, parent: Ino, name: &str) -> Result<FsPath, Errno> {
+        self.path_of(parent)?.join(name).map_err(join_errno)
+    }
+
+    /// How long the kernel may keep the attributes this mount reports.
+    pub fn attr_ttl(&self) -> std::time::Duration {
+        self.inner.config.attr_ttl
+    }
+
+    pub(crate) fn entry(&self, attr: Attr) -> Entry {
+        Entry {
+            attr,
+            ttl: self.inner.config.attr_ttl,
+        }
+    }
+
+    pub(crate) fn new_fh(&self) -> u64 {
+        self.inner.next_fh.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Stores the server's answer to a request sent at `sent_at` (spec "Metadata": newest
+    /// answer wins) and returns the attributes of the record that wins, assigning the inode.
+    /// An answer older than this mount's own change, with no newer record, is shown but not
+    /// stored.
+    pub(crate) fn record_meta(
+        &self,
+        path: &FsPath,
+        meta: Fresh<EntryMeta>,
+        sent_at: Instant,
+    ) -> Attr {
+        let winner = self
+            .inner
+            .meta
+            .lock()
+            .unwrap()
+            .put_at(path.clone(), meta.clone(), sent_at);
+        self.attr_of(path, winner.as_ref().unwrap_or(&meta))
+    }
+
+    /// The attributes of an entry this mount answers for without a server record: writable,
+    /// changed now.
+    pub(crate) fn local_attr(&self, ino: Ino, kind: Kind, size: u64) -> Attr {
+        Attr::new(ino, kind, size, SystemTime::now(), true, self.owner())
+    }
+
+    /// The attributes of a record (assigning the inode), without storing it.
+    pub(crate) fn attr_of(&self, path: &FsPath, meta: &EntryMeta) -> Attr {
+        let ino = self
+            .inner
+            .inodes
+            .lock()
+            .unwrap()
+            .ino_for(path, Kind::of(meta));
+        let text = meta
+            .link_target
+            .as_ref()
+            .map(|target| link_text(path, target, &self.inner.config.root));
+        let mut attr = Attr::from_meta(ino, meta, text.as_deref(), self.owner());
+        // This mount's own save is not a change: the version it produced keeps the time
+        // the change was made here, not the server's time of the upload.
+        if let Some(changed_at) = self.inner.files.saved_change_at(ino, meta.etag.as_deref()) {
+            attr.mtime = changed_at;
+        }
+        self.show_unsaved_write(&mut attr);
+        self.inner.inodes.lock().unwrap().remember_attr(attr);
+        attr
+    }
+
+    /// An unlinked or replaced inode's attributes, from the inode itself (its path names
+    /// another file or nothing): the last ones reported, with the size of its buffer.
+    pub(crate) fn orphan_attr(&self, ino: Ino) -> Result<Attr, Errno> {
+        let (kind, last) = {
+            let inodes = self.inner.inodes.lock().unwrap();
+            let inode = inodes.get(ino).ok_or(Errno::ENOENT)?;
+            (inode.kind, inode.last_attr)
+        };
+        let mut attr = last.unwrap_or_else(|| self.local_attr(ino, kind, 0));
+        attr.ino = ino;
+        self.show_unsaved_write(&mut attr);
+        Ok(attr)
+    }
+
+    /// What `ino` stands for now.
+    pub(crate) fn binding(&self, ino: Ino) -> Binding {
+        Binding::of(&self.inner.inodes.lock().unwrap(), ino)
+    }
+
+    /// Whether `ino` is `Binding::Orphaned`, without cloning its path.
+    pub(crate) fn is_orphaned(&self, ino: Ino) -> bool {
+        Binding::is_orphaned_in(&self.inner.inodes.lock().unwrap(), ino)
+    }
+
+    /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
+    /// An answer older than this mount's own change of the path is asked for again once.
+    /// A path the server has needs no keeping (`keep_emptied_folder`), nor do the folders
+    /// above it: server truth wins.
+    pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
+        let meta = self.fetch_record(path).await?;
+        if meta.is_some() {
+            self.inner.inodes.lock().unwrap().forget_emptied_up_to(path);
+        }
+        Ok(meta)
+    }
+
+    async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
+        if let Some(meta) = self.inner.meta.lock().unwrap().fresh(path).cloned() {
+            return Ok(Some(meta));
+        }
+        for attempt in 1..=STAT_ATTEMPTS {
+            let sent_at = Instant::now();
+            let answer = match self.inner.remote.stat(path).await {
+                Ok(meta) => Some(meta),
+                Err(error) if is_not_found(&error) => None,
+                Err(error) => {
+                    return Err(self.remote_failure(
+                        Op::Lookup,
+                        path,
+                        &error,
+                        RecordOnFailure::Keep,
+                    ));
+                }
+            };
+            let settled = {
+                let mut cache = self.inner.meta.lock().unwrap();
+                match answer.clone() {
+                    Some(meta) => cache.put_at(path.clone(), meta, sent_at).map(Some),
+                    None if cache.absent_at(path, sent_at) => Some(None),
+                    None => cache.latest(path).cloned().map(Some),
+                }
+            };
+            match settled {
+                Some(result) => return Ok(result),
+                None if attempt == STAT_ATTEMPTS => return Ok(answer.map(Fresh::into_inner)),
+                None => {}
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+
+    /// Entries that exist only in this mount (local folders, pending creates).
+    pub(crate) fn local_entry(&self, path: &FsPath) -> Option<Entry> {
+        let (ino, kind) = {
+            let inodes = self.inner.inodes.lock().unwrap();
+            let ino = inodes.find(path)?;
+            let inode = inodes.get(ino)?;
+            if inode.origin == Origin::Server {
+                return None;
+            }
+            (ino, inode.kind)
+        };
+        let mut attr = self.local_attr(ino, kind, 0);
+        self.show_unsaved_write(&mut attr);
+        Some(self.entry(attr))
+    }
+
+    /// Spec "Folders": a folder the server no longer has, emptied by this mount's own unlink
+    /// or rename, is kept as a local folder (as `mkdir` makes one) instead of vanishing.
+    /// `None` for any other path.
+    pub(crate) fn keep_emptied_folder(&self, path: &FsPath) -> Option<Entry> {
+        let ino = {
+            let mut inodes = self.inner.inodes.lock().unwrap();
+            if !inodes.take_emptied(path) {
+                return None;
+            }
+            inodes.add_local(path, Kind::Dir, Origin::LocalFolder)
+        };
+        Some(self.entry(self.local_attr(ino, Kind::Dir, 0)))
+    }
+
+    /// A file this mount is writing shows its buffer: its size, and while a change waits
+    /// for its save, that change's time as mtime (the server's describes the version being
+    /// replaced). Read without waiting for an upload or load that holds the state's lock.
+    pub(crate) fn show_unsaved_write(&self, attr: &mut Attr) {
+        let Some(write) = self.inner.files.live_write(attr.ino) else {
+            return;
+        };
+        attr.size = write.facts.size();
+        if let Some(changed_at) = write.facts.unsaved_change_at() {
+            attr.mtime = changed_at;
+        }
+    }
+
+    /// The file's write state, unless its last save was rejected: a lost state is kept only
+    /// by the handles that hold it, and everything else treats the file as not being
+    /// written (spec "Lost saves": the buffer is discarded).
+    pub(crate) fn write_state(&self, ino: Ino) -> Option<Arc<tokio::sync::Mutex<WriteState>>> {
+        self.inner.files.live_write(ino).map(|write| write.state)
+    }
+
+    /// Makes `state` the file's write state (replacing a lost one) and returns it shared.
+    pub(crate) fn install_write(
+        &self,
+        inode: &InodeGuard,
+        state: WriteState,
+    ) -> Arc<tokio::sync::Mutex<WriteState>> {
+        debug_assert_eq!(inode.ino(), state.ino);
+        let ino = state.ino;
+        let facts = state.facts();
+        let state = Arc::new(tokio::sync::Mutex::new(state));
+        let write = InstalledWrite {
+            state: state.clone(),
+            facts,
+        };
+        self.inner.files.install_write(ino, write);
+        state
+    }
+
+    /// Forgets what this mount remembered about a file that was unlinked or replaced, once
+    /// no write state needs it. Its inode number is never handed out again, so nothing else
+    /// will ask. `forget_unless_written` checks and removes under the file-table lock, so an
+    /// installed write state is never dropped. A caller without the file's InodeLock may drop
+    /// facts a concurrent open had not installed yet, which is harmless for an orphan.
+    pub(crate) fn forget_orphaned_file(&self, ino: Ino) {
+        if matches!(self.binding(ino), Binding::Live { .. }) {
+            return;
+        }
+        self.inner.files.forget_unless_written(ino);
+    }
+
+    /// Test seam: whether this mount still keeps per-file facts for `ino`.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn tracks_file_state(&self, ino: Ino) -> bool {
+        self.inner.files.tracks(ino)
+    }
+
+    fn buffers_dir(&self) -> std::path::PathBuf {
+        self.inner.work_dir.path().join(BUFFERS_DIR_NAME)
+    }
+
+    /// A request about `path` failed: maps the error, drops the path's record when
+    /// `record` says the failure proved it wrong, and logs the failure.
+    pub(crate) fn remote_failure(
+        &self,
+        op: Op,
+        path: &FsPath,
+        error: &ClientError,
+        record: RecordOnFailure,
+    ) -> Errno {
+        let errno = errno_for(error, op);
+        let proved_wrong = match record {
+            RecordOnFailure::Keep => false,
+            RecordOnFailure::DropIfStale => errno == Errno::ESTALE,
+            RecordOnFailure::DropIfNotFound => is_not_found(error),
+        };
+        if proved_wrong {
+            self.inner.meta.lock().unwrap().invalidate(path);
+        }
+        self.log_failure(op, path, errno, &error.to_string())
+    }
+
+    /// Records failures worth reading later (spec: errors file and log); returns the errno.
+    pub(crate) fn log_failure(&self, op: Op, path: &FsPath, errno: Errno, detail: &str) -> Errno {
+        if log_failure_records(errno) {
+            self.inner.errors.record(op.label(), path, errno, detail);
+        }
+        errno
+    }
+}
+
+/// The failures `log_failure` records. The others (`ENOENT`, `EFBIG`, ...) are answers the
+/// program gets and acts on.
+pub(crate) fn log_failure_records(errno: Errno) -> bool {
+    matches!(
+        errno,
+        Errno::EIO | Errno::ETIMEDOUT | Errno::ESTALE | Errno::EACCES
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_client::Auth;
+
+    use crate::notify::RecordingNotifier;
+
+    use super::*;
+
+    /// No request is sent: `remote_failure` only maps, invalidates and logs.
+    const UNUSED_SERVER: &str = "http://127.0.0.1:9";
+
+    fn core(cache: &tempfile::TempDir) -> MountCore {
+        let config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
+        let client = Client::new(UNUSED_SERVER, Auth::Bearer("unused".to_owned()));
+        MountCore::new(config, client, Arc::new(RecordingNotifier::default())).unwrap()
+    }
+
+    fn stale() -> ClientError {
+        ClientError::Api {
+            status: 412,
+            error: None,
+        }
+    }
+
+    fn not_found() -> ClientError {
+        ClientError::Api {
+            status: 404,
+            error: None,
+        }
+    }
+
+    /// Whether the path's record survives a failed `Load` under `record`.
+    fn record_survives(error: ClientError, record: RecordOnFailure) -> bool {
+        let cache = tempfile::tempdir().unwrap();
+        let core = core(&cache);
+        let path = FsPath::parse("/f").unwrap();
+        let meta = Fresh::assumed(EntryMeta::implicit_dir(path.clone(), true));
+        core.inner
+            .meta
+            .lock()
+            .unwrap()
+            .put_own(path.clone(), meta, Instant::now());
+        core.remote_failure(Op::Load, &path, &error, record);
+        core.inner.meta.lock().unwrap().latest(&path).is_some()
+    }
+
+    #[tokio::test]
+    async fn keep_never_drops_the_record() {
+        assert!(record_survives(stale(), RecordOnFailure::Keep));
+        assert!(record_survives(not_found(), RecordOnFailure::Keep));
+    }
+
+    #[tokio::test]
+    async fn drop_if_stale_drops_only_on_a_conflict() {
+        assert!(!record_survives(stale(), RecordOnFailure::DropIfStale));
+        assert!(record_survives(not_found(), RecordOnFailure::DropIfStale));
+    }
+
+    #[tokio::test]
+    async fn drop_if_not_found_drops_only_on_a_404() {
+        assert!(!record_survives(
+            not_found(),
+            RecordOnFailure::DropIfNotFound
+        ));
+        assert!(record_survives(stale(), RecordOnFailure::DropIfNotFound));
+    }
+
+    /// Review M6: only the three virtual inode numbers answer as virtual entries; any other
+    /// number this mount never handed out is `ENOENT`, sent to no server.
+    #[tokio::test]
+    async fn an_unknown_inode_is_enoent_not_the_status_file() {
+        const NEVER_HANDED_OUT: Ino = 9_999;
+        let cache = tempfile::tempdir().unwrap();
+        let core = core(&cache);
+        assert_eq!(core.getattr(NEVER_HANDED_OUT).await, Err(Errno::ENOENT));
+        assert_eq!(
+            core.open(NEVER_HANDED_OUT, crate::attr::OpenMode::read_only())
+                .await
+                .err(),
+            Some(Errno::ENOENT)
+        );
+        assert_eq!(core.request_counts().total(), 0);
+    }
+}

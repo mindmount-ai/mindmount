@@ -1,0 +1,35 @@
+use std::path::PathBuf;
+
+use agent_fs_server::config::Config;
+use clap::Args;
+
+use super::{Connection, Run};
+use crate::lifecycle;
+
+#[derive(Args)]
+pub struct MigrateArgs {
+    #[arg(long, env = "AGENT_FS_MIGRATE_DATABASE_URL")]
+    database_url: String,
+    /// Also install the abort-incomplete-multipart-uploads lifecycle rule (needs --config).
+    #[arg(long, requires = "config")]
+    s3_lifecycle: bool,
+    #[arg(long, env = "AGENT_FS_CONFIG")]
+    config: Option<PathBuf>,
+}
+
+impl Run for MigrateArgs {
+    async fn run(self, _connection: &Connection) -> anyhow::Result<()> {
+        let pool = sqlx::PgPool::connect(&self.database_url).await?;
+        agent_fs_server::db::MIGRATOR.run(&pool).await?;
+        println!("migrations applied");
+        if self.s3_lifecycle {
+            let config = Config::load(self.config.as_deref())?;
+            lifecycle::ensure_abort_incomplete_rule(&config.blobs).await?;
+            println!(
+                "lifecycle rule installed on s3://{}/{}/",
+                config.blobs.bucket, config.blobs.prefix
+            );
+        }
+        Ok(())
+    }
+}

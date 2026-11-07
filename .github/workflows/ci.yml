@@ -1,0 +1,48 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Clippy (mount feature)
+        run: cargo clippy --all-targets --features agent-fs-cli/mount -- -D warnings
+
+      # Integration tests start Postgres and S3 containers through testcontainers, using the
+      # runner's Docker daemon.
+      - name: Test
+        run: cargo test --workspace
+
+  mount-e2e:
+    runs-on: ubuntu-24.04
+    needs: check
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      # The benchmark adds minutes, so it runs only on main.
+      - name: Real-mount e2e (Docker)
+        env:
+          AGENT_FS_SHARE_DIR: /tmp/agent-fs-share
+        run: docker/mount-e2e/run.sh ${{ github.ref == 'refs/heads/main' && '--bench' || '' }}

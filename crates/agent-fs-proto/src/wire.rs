@@ -1,0 +1,187 @@
+//! The HTTP wire contract shared by the server and its clients: header names, routes and
+//! query-string shapes.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::types::ChangeOp;
+
+pub const TENANT_HEADER: &str = "x-agent-fs-tenant";
+pub const PRINCIPAL_HEADER: &str = "x-agent-fs-principal";
+pub const GROUPS_HEADER: &str = "x-agent-fs-groups";
+pub const SCOPE_HEADER: &str = "x-agent-fs-scope";
+pub const CONTEXT_HEADER: &str = "x-agent-fs-context";
+pub const METADATA_HEADER: &str = "x-agent-fs-metadata";
+pub const EXTERNAL_KEY_HEADER: &str = "x-agent-fs-external-key";
+pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
+pub mod routes {
+    /// Prefix of a file URL; the percent-encoded file path follows it.
+    pub const FILES_PREFIX: &str = "/v1/files/";
+    /// The server-side pattern matching every URL under [`FILES_PREFIX`].
+    pub const FILES_PATTERN: &str = "/v1/files/{*path}";
+    pub const STAT: &str = "/v1/stat";
+    pub const LIST: &str = "/v1/list";
+    pub const GLOB: &str = "/v1/glob";
+    pub const GREP: &str = "/v1/grep";
+    pub const TREE: &str = "/v1/tree";
+    pub const CHANGES: &str = "/v1/changes";
+    pub const VERSIONS: &str = "/v1/versions";
+    pub const RESTORE: &str = "/v1/restore";
+    pub const TENANT_SETTINGS: &str = "/v1/tenant/settings";
+    pub const ACL: &str = "/v1/acl";
+    pub const READABLE_IDS: &str = "/v1/acl/readable-ids";
+    pub const ANCHORS: &str = "/v1/anchors";
+    pub const LINKS: &str = "/v1/links";
+    pub const EDIT: &str = "/v1/edit";
+    pub const METADATA: &str = "/v1/metadata";
+    pub const MOVE: &str = "/v1/move";
+    pub const DELETE_FOLDER: &str = "/v1/delete-folder";
+    pub const WRITE_BATCH: &str = "/v1/write-batch";
+    pub const READ_BATCH: &str = "/v1/read-batch";
+    pub const LOOKUP: &str = "/v1/lookup";
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListQuery {
+    pub path: String,
+    pub cursor: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangesQuery {
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+    pub actor: Option<String>,
+    pub op: Option<ChangeOp>,
+    pub cursor: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+/// The `?path=` query of the routes that take only a path (`GET /v1/acl`, the `DELETE`s of
+/// `/v1/acl`, `/v1/anchors` and `/v1/links`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeQuery {
+    pub path: String,
+    pub depth: Option<u32>,
+    pub per_dir: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+/// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VersionsQuery {
+    pub path: Option<String>,
+    pub node_id: Option<Uuid>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_query_leaves_out_unset_limits() {
+        let query = TreeQuery {
+            path: "/a".into(),
+            depth: Some(2),
+            per_dir: None,
+            limit: None,
+        };
+        assert_eq!(
+            serde_urlencoded::to_string(query).unwrap(),
+            "path=%2Fa&depth=2"
+        );
+    }
+
+    #[test]
+    fn stat_query_encodes_the_path() {
+        let query = StatQuery {
+            path: "/a b".into(),
+        };
+        assert_eq!(serde_urlencoded::to_string(query).unwrap(), "path=%2Fa+b");
+    }
+
+    #[test]
+    fn list_query_omits_absent_fields() {
+        let query = ListQuery {
+            path: "/a".into(),
+            cursor: None,
+            limit: None,
+        };
+        assert_eq!(serde_urlencoded::to_string(query).unwrap(), "path=%2Fa");
+    }
+
+    #[test]
+    fn list_query_encodes_present_fields() {
+        let query = ListQuery {
+            path: "/a".into(),
+            cursor: Some("c1".into()),
+            limit: Some(5),
+        };
+        assert_eq!(
+            serde_urlencoded::to_string(query).unwrap(),
+            "path=%2Fa&cursor=c1&limit=5"
+        );
+    }
+
+    #[test]
+    fn changes_query_omits_absent_fields() {
+        let query = ChangesQuery {
+            path: "/a".into(),
+            recursive: true,
+            since: None,
+            until: None,
+            actor: None,
+            op: None,
+            cursor: None,
+            limit: Some(10),
+        };
+        assert_eq!(
+            serde_urlencoded::to_string(query).unwrap(),
+            "path=%2Fa&recursive=true&limit=10"
+        );
+    }
+
+    #[test]
+    fn changes_query_encodes_its_time_range_and_op() {
+        let at = |raw: &str| {
+            DateTime::parse_from_rfc3339(raw)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let query = ChangesQuery {
+            path: "/a".into(),
+            recursive: false,
+            since: Some(at("2026-01-02T03:04:05Z")),
+            until: Some(at("2026-01-02T03:04:06.5Z")),
+            actor: None,
+            op: Some(ChangeOp::Delete),
+            cursor: None,
+            limit: None,
+        };
+        assert_eq!(
+            serde_urlencoded::to_string(query).unwrap(),
+            "path=%2Fa&recursive=false&since=2026-01-02T03%3A04%3A05Z&until=2026-01-02T03%3A04%3A06.500Z&op=delete"
+        );
+    }
+
+    #[test]
+    fn files_pattern_extends_the_files_prefix() {
+        assert!(routes::FILES_PATTERN.starts_with(routes::FILES_PREFIX));
+    }
+}

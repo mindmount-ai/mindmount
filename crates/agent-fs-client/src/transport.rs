@@ -1,0 +1,408 @@
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_fs_proto::wire::{
+    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER,
+};
+use bytes::Bytes;
+use reqwest::header::HeaderMap;
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use crate::auth::{Auth, AuthState, TokenFile};
+use crate::config::{ClientConfig, RetryPolicy};
+use crate::error::{ClientError, Result};
+
+impl RetryPolicy {
+    /// The pause before each retry in turn: `delays`, then the last one forever.
+    fn backoff(&self) -> impl Iterator<Item = Duration> + '_ {
+        let last = self.delays.last().copied().unwrap_or_default();
+        self.delays.iter().copied().chain(std::iter::repeat(last))
+    }
+}
+
+/// Whether a request should be sent again after a transient failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retry {
+    Yes,
+    No,
+}
+
+impl Retry {
+    /// A write is sent again only with a key: a condition alone would turn a lost success into
+    /// a false `412`, `404` or `409` on the retry.
+    pub(crate) fn when_keyed(key: Option<Uuid>) -> Self {
+        if key.is_some() { Self::Yes } else { Self::No }
+    }
+}
+
+/// How long one attempt of a call may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Deadline {
+    /// The whole attempt within `request_timeout`.
+    Metadata,
+    /// The whole attempt within `request_timeout` plus `length` at the minimum upload rate;
+    /// unbounded when the length is unknown.
+    Upload { length: Option<u64> },
+    /// The headers, and then each body chunk, within `stall_timeout`.
+    Stall,
+}
+
+/// How an endpoint's request is sent: whether it is retried, and how long it may take.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Call {
+    retry: Retry,
+    deadline: Deadline,
+}
+
+impl Call {
+    pub(crate) fn metadata(retry: Retry) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Metadata,
+        }
+    }
+
+    pub(crate) fn upload(retry: Retry, length: Option<u64>) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Upload { length },
+        }
+    }
+
+    pub(crate) fn stall(retry: Retry) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Stall,
+        }
+    }
+}
+
+pub(crate) trait IdempotentExt {
+    /// Names the operation with `key`, so that a retry after a lost response gets its result.
+    fn idempotent(self, key: Option<Uuid>) -> Self;
+}
+
+impl IdempotentExt for RequestBuilder {
+    fn idempotent(self, key: Option<Uuid>) -> Self {
+        match key {
+            Some(key) => self.header(IDEMPOTENCY_KEY_HEADER, key.to_string()),
+            None => self,
+        }
+    }
+}
+
+/// A whole response, read inside the attempt that produced it.
+pub(crate) struct Buffered {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: Bytes,
+}
+
+impl Buffered {
+    pub(crate) fn checked(self) -> Result<Self> {
+        if self.status.is_success() {
+            return Ok(self);
+        }
+        Err(ClientError::from_response(self.status, &self.body))
+    }
+}
+
+/// What one attempt produced, as far as retrying is concerned.
+pub(crate) trait Answer {
+    fn status(&self) -> StatusCode;
+}
+
+impl Answer for Response {
+    fn status(&self) -> StatusCode {
+        Response::status(self)
+    }
+}
+
+impl Answer for Buffered {
+    fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+fn is_transient<T: Answer>(outcome: &Result<T>) -> bool {
+    match outcome {
+        Ok(answer) => answer.status().is_server_error(),
+        // Refused or reset, timed out (headers late or a body that stalled), or a body cut
+        // off after the headers.
+        Err(ClientError::Timeout) => true,
+        Err(ClientError::Http(error)) => {
+            error.is_connect() || error.is_request() || error.is_body() || error.is_decode()
+        }
+        Err(_) => false,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Client {
+    http: reqwest::Client,
+    base_url: String,
+    auth: Auth,
+    token_file: Option<Arc<TokenFile>>,
+    config: ClientConfig,
+}
+
+impl Client {
+    pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
+        Self::with_config(base_url, auth, ClientConfig::default())
+    }
+
+    pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(config.connect_timeout)
+            .build()
+            .expect("the HTTP client builds with default TLS settings");
+        let token_file = match &auth {
+            Auth::TokenFile(path) => Some(Arc::new(TokenFile::new(path.clone()))),
+            _ => None,
+        };
+        Self {
+            http,
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            auth,
+            token_file,
+            config,
+        }
+    }
+
+    pub(crate) fn request(&self, method: Method, path_and_query: &str) -> RequestBuilder {
+        let builder = self
+            .http
+            .request(method, format!("{}{}", self.base_url, path_and_query));
+        match &self.auth {
+            Auth::Bearer(token) => builder.bearer_auth(token),
+            // `AuthState` sets the header, so that every attempt carries the current token.
+            Auth::TokenFile(_) => builder,
+            Auth::Open {
+                tenant,
+                principal,
+                groups,
+                scope,
+            } => {
+                let mut builder = builder.header(TENANT_HEADER, tenant);
+                if let Some(principal) = principal {
+                    builder = builder.header(PRINCIPAL_HEADER, principal);
+                }
+                if !groups.is_empty() {
+                    builder = builder.header(GROUPS_HEADER, groups.join(","));
+                }
+                if let Some(scope) = scope {
+                    builder = builder.header(SCOPE_HEADER, scope);
+                }
+                builder
+            }
+        }
+    }
+
+    /// The total deadline `deadline` sets on each attempt, if any.
+    fn total_timeout(&self, deadline: Deadline) -> Option<Duration> {
+        match deadline {
+            Deadline::Metadata => Some(self.config.request_timeout),
+            Deadline::Upload { length } => {
+                let rate = self.config.min_upload_bytes_per_sec.max(1);
+                length
+                    .map(|length| self.config.request_timeout + Duration::from_secs(length / rate))
+            }
+            Deadline::Stall => None,
+        }
+    }
+
+    /// The deadline `deadline` sets for the response headers, if any.
+    fn header_deadline(&self, deadline: Deadline) -> Option<Duration> {
+        match deadline {
+            Deadline::Stall => Some(self.config.stall_timeout),
+            Deadline::Metadata | Deadline::Upload { .. } => None,
+        }
+    }
+
+    /// Sends `builder` and reads the whole response inside each attempt: a connection that
+    /// drops or stalls after the headers is retried like one that failed before them. A
+    /// retried write is the same request, with the same `Idempotency-Key`.
+    pub(crate) async fn send(&self, builder: RequestBuilder, call: Call) -> Result<Buffered> {
+        let stall_timeout = self.config.stall_timeout;
+        self.attempts(builder, call, |response: Response| async move {
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = read_body(response, stall_timeout).await?;
+            Ok(Buffered {
+                status,
+                headers,
+                body,
+            })
+        })
+        .await
+    }
+
+    /// The attempt loop: `finish` turns a response into the caller's answer within the
+    /// attempt, so its failures are retried too. Retries transient failures when `call`
+    /// allows and the body can be sent again, and reads the token file again once after a
+    /// `401`.
+    pub(crate) async fn attempts<T, F, Fut>(
+        &self,
+        builder: RequestBuilder,
+        call: Call,
+        finish: F,
+    ) -> Result<T>
+    where
+        T: Answer,
+        F: Fn(Response) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let builder = match self.total_timeout(call.deadline) {
+            Some(timeout) => builder.timeout(timeout),
+            None => builder,
+        };
+        let header_deadline = self.header_deadline(call.deadline);
+        let mut pending = Some(builder.build()?);
+        let replayable = pending
+            .as_ref()
+            .is_some_and(|request| request.try_clone().is_some());
+        let retries = match (call.retry, replayable) {
+            (Retry::Yes, true) => self.config.retry.attempts.saturating_sub(1),
+            _ => 0,
+        };
+        let mut pauses = self
+            .config
+            .retry
+            .backoff()
+            .take(usize::try_from(retries).unwrap_or(usize::MAX));
+        let mut auth = AuthState::new(self.token_file.as_deref());
+        loop {
+            let mut request = match (replayable, pending.as_ref()) {
+                (true, Some(original)) => original.try_clone().expect("checked as replayable"),
+                // A body that cannot be cloned is sent exactly once.
+                _ => pending.take().expect("a one-shot request is sent once"),
+            };
+            auth.apply(&mut request)?;
+            let outcome = match self.execute(request, header_deadline).await {
+                Ok(response)
+                    if response.status() == StatusCode::UNAUTHORIZED
+                        && replayable
+                        && auth.reload_after_401() =>
+                {
+                    continue;
+                }
+                Ok(response) => finish(response).await,
+                Err(error) => Err(error),
+            };
+            if is_transient(&outcome)
+                && let Some(pause) = pauses.next()
+            {
+                tokio::time::sleep(pause).await;
+                continue;
+            }
+            return outcome;
+        }
+    }
+
+    /// Sends one request and returns at the response headers, which must arrive within
+    /// `header_deadline` when given.
+    async fn execute(
+        &self,
+        request: reqwest::Request,
+        header_deadline: Option<Duration>,
+    ) -> Result<Response> {
+        let sent = self.http.execute(request);
+        match header_deadline {
+            Some(deadline) => tokio::time::timeout(deadline, sent)
+                .await
+                .map_err(|_| ClientError::Timeout)?,
+            None => sent.await,
+        }
+        .map_err(ClientError::from)
+    }
+
+    pub(crate) async fn checked(response: Response) -> Result<Response> {
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let status = response.status();
+        let body = response.bytes().await.unwrap_or_default();
+        Err(ClientError::from_response(status, &body))
+    }
+
+    pub(crate) async fn json<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+        call: Call,
+    ) -> Result<T> {
+        let answer = self.send(builder, call).await?.checked()?;
+        serde_json::from_slice(&answer.body).map_err(ClientError::Decode)
+    }
+
+    /// One value per line of the whole response.
+    pub(crate) async fn ndjson<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+        call: Call,
+    ) -> Result<Vec<T>> {
+        let answer = self.send(builder, call).await?.checked()?;
+        parse_ndjson(&String::from_utf8_lossy(&answer.body))
+    }
+}
+
+/// The whole body, where every chunk must arrive within `stall_timeout`.
+async fn read_body(mut response: Response, stall_timeout: Duration) -> Result<Bytes> {
+    let mut body = Vec::new();
+    while let Some(chunk) = tokio::time::timeout(stall_timeout, response.chunk())
+        .await
+        .map_err(|_| ClientError::Timeout)??
+    {
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.into())
+}
+
+/// One value per non-blank line.
+fn parse_ndjson<T: DeserializeOwned>(text: &str) -> Result<Vec<T>> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).map_err(ClientError::Decode))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_proto::api::GrepLine;
+
+    use super::*;
+
+    #[test]
+    fn a_malformed_ndjson_line_is_a_decode_error() {
+        let parsed = parse_ndjson::<GrepLine>("{\"kind\":\n");
+        assert!(matches!(parsed, Err(ClientError::Decode(_))), "{parsed:?}");
+        let error = parsed.unwrap_err();
+        assert!(
+            error.to_string().contains("malformed NDJSON line"),
+            "{error}"
+        );
+        assert_eq!(error.code(), None);
+    }
+
+    #[test]
+    fn backoff_repeats_the_last_delay() {
+        let policy = RetryPolicy {
+            attempts: 5,
+            delays: vec![Duration::from_millis(1), Duration::from_millis(2)],
+        };
+        let pauses: Vec<_> = policy.backoff().take(4).collect();
+        assert_eq!(pauses, [1, 2, 2, 2].map(Duration::from_millis));
+    }
+
+    #[test]
+    fn backoff_without_delays_does_not_pause() {
+        let policy = RetryPolicy {
+            attempts: 3,
+            delays: Vec::new(),
+        };
+        let pauses: Vec<_> = policy.backoff().take(2).collect();
+        assert_eq!(pauses, [Duration::ZERO; 2]);
+    }
+}

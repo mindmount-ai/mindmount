@@ -1,0 +1,72 @@
+use agent_fs_client::{Auth, Client};
+use clap::Args;
+
+use crate::output::Printer;
+
+mod acl_entry;
+mod admin;
+mod cat;
+mod files;
+mod history;
+mod keys;
+mod migrate;
+mod search;
+mod settings;
+mod token;
+
+pub use admin::AdminCommand;
+pub use files::FileCommand;
+pub use history::HistoryCommand;
+pub use keys::KeysCommand;
+pub use migrate::MigrateArgs;
+pub use search::SearchCommand;
+pub use token::TokenCommand;
+
+const STDIN_MARKER: &str = "-";
+
+const DEV_KEYS_DIR: &str = "./dev-keys";
+const DEV_ISSUER: &str = "agent-fs-dev";
+const DEV_AUDIENCE: &str = "agent-fs";
+const DEV_SCOPE: &str = "fs:read fs:write";
+const DEV_TOKEN_TTL_SECONDS: u32 = 3600;
+
+/// A subcommand that does its work with the connection options it was given.
+pub trait Run {
+    async fn run(self, connection: &Connection) -> anyhow::Result<()>;
+}
+
+/// An API command: sends its requests with `client` and hands its result to `printer`.
+pub trait Respond {
+    async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()>;
+}
+
+#[derive(Args, Clone)]
+pub struct Connection {
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_FS_SERVER",
+        default_value = "http://localhost:7070"
+    )]
+    pub server: String,
+    #[arg(long, global = true, env = "AGENT_FS_TOKEN", hide_env_values = true)]
+    pub token: Option<String>,
+    /// Open mode only (no token): the tenant to act in.
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_FS_TENANT",
+        default_value = "default"
+    )]
+    pub tenant: String,
+}
+
+impl Connection {
+    pub fn client(&self) -> Client {
+        let auth = match &self.token {
+            Some(token) => Auth::Bearer(token.clone()),
+            None => Auth::open(self.tenant.clone()),
+        };
+        Client::new(self.server.clone(), auth)
+    }
+}

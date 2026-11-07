@@ -1,0 +1,294 @@
+use std::sync::Arc;
+
+use axum::extract::{FromRequestParts, MatchedPath, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, header::HeaderName};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tower_http::trace::TraceLayer;
+use tracing::Span;
+use uuid::Uuid;
+
+use crate::auth::{Authenticate, Caller, build_authenticator};
+use crate::blobs::{BlobStore, build_blob_store};
+use crate::config::Config;
+use crate::db::Db;
+use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
+use crate::store::access::Access;
+use crate::tenancy::{EffectiveSettings, TenantRegistry};
+
+const REQUEST_ID_HEADER: &str = "x-request-id";
+/// Longer incoming ids are replaced: they are copied into every log line and error body.
+const MAX_REQUEST_ID_BYTES: usize = 128;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub db: Db,
+    pub auth: Arc<dyn Authenticate>,
+    pub tenants: Arc<TenantRegistry>,
+    pub blobs: Arc<dyn BlobStore>,
+    pub upload_slots: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub async fn tenant_id(&self, caller: &Caller) -> AppResult<Uuid> {
+        self.tenants.resolve(&self.db, &caller.tenant).await
+    }
+
+    pub async fn settings(&self, tenant: Uuid) -> AppResult<EffectiveSettings> {
+        self.tenants
+            .settings(&self.db, tenant, &self.config.limits.tenant_defaults)
+            .await
+    }
+}
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        // The concealment middleware, or an earlier extractor of this request, has usually
+        // authenticated already; a token is verified once.
+        if let Some(caller) = parts.extensions.get::<Caller>() {
+            return Ok(caller.clone());
+        }
+        let caller = state.auth.authenticate(&parts.headers).await?;
+        parts.extensions.insert(caller.clone());
+        Ok(caller)
+    }
+}
+
+pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
+    let db = Db::connect(
+        &config.database_url,
+        config.limits.database.db_max_connections,
+    )
+    .await?;
+    let auth = build_authenticator(&config.auth).await?;
+    let blobs = build_blob_store(&config.blobs, &config.limits.upload)?;
+    crate::telemetry::metrics_handle();
+    let upload_slots = Arc::new(Semaphore::new(
+        config.limits.upload.large_upload_concurrency,
+    ));
+    Ok(AppState {
+        config: Arc::new(config),
+        db,
+        auth,
+        tenants: Arc::new(TenantRegistry::new()),
+        blobs,
+        upload_slots,
+    })
+}
+
+async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(json!({ "status": "ok", "auth_mode": state.auth.mode().as_str() }))
+}
+
+/// Reuses an incoming `x-request-id` of at most `MAX_REQUEST_ID_BYTES` or makes one; error
+/// bodies read it from the task-local. A made id is also set on the request, so the request
+/// span (`request_span`) records it.
+async fn request_id(mut request: Request, next: Next) -> Response {
+    let incoming = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| id.len() <= MAX_REQUEST_ID_BYTES)
+        .map(str::to_owned);
+    let id = match incoming {
+        Some(id) => id,
+        None => {
+            let id = Uuid::new_v4().to_string();
+            request.headers_mut().insert(
+                HeaderName::from_static(REQUEST_ID_HEADER),
+                HeaderValue::from_str(&id).expect("a UUID is a valid header value"),
+            );
+            id
+        }
+    };
+    let mut response = REQUEST_ID.scope(id.clone(), next.run(request)).await;
+    if let Ok(value) = HeaderValue::from_str(&id) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(REQUEST_ID_HEADER), value);
+    }
+    response
+}
+
+/// A structural error (a file where a folder was expected) names a node the caller may not
+/// be allowed to see. The caller gets the answer the route they asked about would give
+/// (`obstruction_answer`); when that cannot be decided, the path does not exist for them.
+///
+/// The caller is authenticated here and left in the request extensions, where the `Caller`
+/// extractor finds it, so a token is verified once. A failed authentication is not kept:
+/// the extractor repeats it and answers with its error.
+async fn conceal_obstructions(
+    State(state): State<AppState>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let caller = state.auth.authenticate(request.headers()).await.ok();
+    if let Some(caller) = &caller {
+        request.extensions_mut().insert(caller.clone());
+    }
+    let response = next.run(request).await;
+    let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
+        return response;
+    };
+    let Some(caller) = caller else {
+        return obstruction.concealed().into_response();
+    };
+    match answer_for_caller(&state, &caller, &obstruction).await {
+        Ok(None) => response,
+        Ok(Some(answer)) => answer.into_response(),
+        Err(_) => obstruction.concealed().into_response(),
+    }
+}
+
+async fn answer_for_caller(
+    state: &AppState,
+    caller: &Caller,
+    obstruction: &Obstruction,
+) -> AppResult<Option<AppError>> {
+    let tenant = state.tenant_id(caller).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    Access::new(tenant, caller)
+        .obstruction_answer(&mut tx, obstruction)
+        .await
+}
+
+/// Runs inside `request_id`, which has set the header by then. The requested URI is not
+/// recorded: it names file paths and query values. `record_route` fills in the route
+/// template once the request is routed.
+fn request_span(request: &Request) -> Span {
+    let request_id = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    tracing::info_span!(
+        "request",
+        method = %request.method(),
+        route = tracing::field::Empty,
+        request_id,
+    )
+}
+
+/// A `route_layer`, so `MatchedPath` is set; runs inside the request span.
+async fn record_route(request: Request, next: Next) -> Response {
+    if let Some(route) = request.extensions().get::<MatchedPath>() {
+        Span::current().record("route", route.as_str());
+    }
+    next.run(request).await
+}
+
+/// Layers run outermost first: request id, request span, then on every route the span's
+/// route template (`record_route`) and obstruction concealment. On the `/v1` routes, request
+/// metrics (labelled by route template) wrap the concealment, so the public metrics count the
+/// status the caller saw, never a concealed one.
+pub fn router(state: AppState) -> Router {
+    let conceal = middleware::from_fn_with_state(state.clone(), conceal_obstructions);
+    let api = crate::api::routes(&state.config.limits)
+        .route("/v1/openapi.json", get(crate::openapi::openapi_json))
+        .route_layer(conceal.clone())
+        .route_layer(middleware::from_fn(crate::telemetry::track_requests))
+        .route_layer(middleware::from_fn(record_route));
+    let operations = Router::new()
+        .route("/health", get(health))
+        .route("/metrics", get(crate::telemetry::render_metrics))
+        .route_layer(conceal)
+        .route_layer(middleware::from_fn(record_route));
+    Router::new()
+        .merge(operations)
+        .merge(api)
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
+        .layer(middleware::from_fn(request_id))
+        .with_state(state)
+}
+
+pub async fn serve_on(listener: TcpListener, state: AppState) -> anyhow::Result<()> {
+    axum::serve(listener, router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+pub async fn serve(config: Config) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(config.listen_addr).await?;
+    tracing::info!(addr = %config.listen_addr, "agent-fs listening");
+    let state = build_state(config).await?;
+    warn_if_isolation_is_bypassed(&state.db).await;
+    crate::jobs::spawn(state.clone());
+    serve_on(listener, state).await
+}
+
+async fn warn_if_isolation_is_bypassed(db: &Db) {
+    let isolation = match db.role_isolation().await {
+        Ok(isolation) => isolation,
+        Err(error) => {
+            tracing::warn!(%error, "could not check whether the database role bypasses row-level security");
+            return;
+        }
+    };
+    let reasons = isolation.bypass_reasons();
+    if reasons.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        reasons = %reasons.join(", "),
+        "the database role bypasses row-level security: tenant isolation is not enforced by the database"
+    );
+}
+
+/// Ctrl-C, or SIGTERM from a process manager such as Kubernetes.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
+            Err(error) => tracing::warn!(%error, "could not listen for SIGTERM"),
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_starts_a_graceful_shutdown() {
+        let mut shutdown = Box::pin(shutdown_signal());
+        assert!(
+            futures::poll!(&mut shutdown).is_pending(),
+            "the first poll registers the signal handlers"
+        );
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        tokio::time::timeout(SHUTDOWN_WAIT, shutdown)
+            .await
+            .expect("SIGTERM ends the wait for shutdown");
+    }
+}

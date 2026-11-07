@@ -1,0 +1,17 @@
+//! HTTP client for agent-fs. Paths are percent-encoded once, per segment, from the
+//! unencoded `FsPath`; errors are the server's JSON `ApiError` body.
+
+mod auth;
+mod config;
+mod endpoints;
+mod error;
+mod transport;
+
+pub use auth::Auth;
+pub use config::{ClientConfig, RetryPolicy};
+pub use endpoints::{Fetched, ReadBatchPage, WriteCondition, WriteOptions};
+pub use error::{ClientError, Result};
+/// Re-exported so callers can build streaming request bodies without their own reqwest dependency.
+pub use reqwest;
+pub use transport::Client;
+pub use uuid::Uuid;

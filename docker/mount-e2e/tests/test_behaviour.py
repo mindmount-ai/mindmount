@@ -1,0 +1,303 @@
+import ctypes
+import errno
+import json
+import mmap
+import os
+import stat
+import subprocess
+import tempfile
+import time
+import urllib.error
+
+import pytest
+
+from conftest import (MOUNT_A, MOUNT_RO, PAST_FRESHNESS_SECONDS, api, delta, editor_save,
+                      errors_of, get, put, requests_of, wait_until, write_batch)
+
+MIB = 1024 * 1024
+
+
+def sh(command):
+    return subprocess.run(["sh", "-c", command], check=True, capture_output=True, text=True).stdout
+
+
+def server_holds(path, content):
+    """Whether the server has the file with this content; a file not saved yet is not an error."""
+    try:
+        return get(path) == content
+    except urllib.error.HTTPError:
+        return False
+
+
+def test_statfs_reports_free_space():
+    assert os.statvfs(MOUNT_A).f_bavail > 0
+
+
+def test_append_and_redirect(folder):
+    path = f"{MOUNT_A}{folder}/f"
+    os.makedirs(os.path.dirname(path))
+    sh(f"echo a > {path}; echo b >> {path}")
+    assert open(path).read() == "a\nb\n"
+    assert get(f"{folder}/f") == b"a\nb\n"
+
+
+def test_partial_overwrite(folder):
+    put(f"{folder}/f", "abcd")
+    sh(f"printf XY | dd of={MOUNT_A}{folder}/f bs=1 seek=1 conv=notrunc status=none")
+    assert get(f"{folder}/f") == b"aXYd"
+
+
+def test_touch_and_truncate(folder):
+    put(f"{folder}/keep", "x")
+    sh(f"touch {MOUNT_A}{folder}/empty; : > {MOUNT_A}{folder}/keep")
+    assert os.stat(f"{MOUNT_A}{folder}/empty").st_size == 0
+    # The empty save happens at release, which the kernel sends after close() returns.
+    wait_until(lambda: server_holds(f"{folder}/empty", b"") and server_holds(f"{folder}/keep", b""))
+
+
+def test_echo_over_an_existing_file_records_one_change(folder):
+    put(f"{folder}/f", "one")
+    sh(f"echo two > {MOUNT_A}{folder}/f")
+    wait_until(lambda: server_holds(f"{folder}/f", b"two\n"))
+    _, body = api("GET", f"/v1/changes?path={folder}/f")
+    operations = [change["op"] for change in json.loads(body)["changes"]]
+    assert operations == ["write", "create"]
+
+
+def test_cat_into_a_new_file_costs_one_upload(folder):
+    put(f"{folder}/src", "content")
+    before = requests_of(MOUNT_A)
+    sh(f"cat {MOUNT_A}{folder}/src > {MOUNT_A}{folder}/dst")
+    assert delta(before, requests_of(MOUNT_A))["put"] == 1
+    assert get(f"{folder}/dst") == b"content"
+
+
+def test_mkstemp_fchmod_replace(folder):
+    # Not "target": that name is on the rejected-names list (Rust build folders).
+    put(f"{folder}/report.txt", "old")
+    directory = f"{MOUNT_A}{folder}"
+    fd, temp = tempfile.mkstemp(dir=directory)
+    os.fchmod(fd, 0o644)
+    os.write(fd, b"new")
+    os.close(fd)
+    os.replace(temp, f"{directory}/report.txt")
+    assert get(f"{folder}/report.txt") == b"new"
+    assert sorted(os.listdir(directory)) == ["report.txt"]
+
+
+def test_editor_style_save_costs_at_most_five_requests(folder):
+    put(f"{folder}/doc.md", "v1")
+    target = f"{MOUNT_A}{folder}/doc.md"
+    assert open(target).read() == "v1"
+    before = requests_of(MOUNT_A)
+    editor_save(target)
+    used = delta(before, requests_of(MOUNT_A))
+    assert used["total"] <= 5, used
+    assert get(f"{folder}/doc.md") == b"v2"
+
+
+def test_sed_in_place(folder):
+    put(f"{folder}/f", "hello world\n")
+    sh(f"sed -i s/world/mount/ {MOUNT_A}{folder}/f")
+    assert get(f"{folder}/f") == b"hello mount\n"
+
+
+def test_vim_saves_despite_swap_files_being_rejected(folder):
+    put(f"{folder}/notes.txt", "line\n")
+    result = subprocess.run(
+        ["vim.tiny", "-E", "-s", "-c", "normal Goadded", "-c", "wq", f"{MOUNT_A}{folder}/notes.txt"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert get(f"{folder}/notes.txt") == b"line\nadded\n"
+
+
+def test_openpyxl_style_truncating_write(folder):
+    put(f"{folder}/book.xlsx", b"old" * 1000)
+    with open(f"{MOUNT_A}{folder}/book.xlsx", "wb") as book:
+        for chunk in range(100):
+            book.write(bytes([chunk]) * 4096)
+    assert get(f"{folder}/book.xlsx") == b"".join(bytes([c]) * 4096 for c in range(100))
+
+
+def test_head_and_tail_of_a_large_file_fetch_about_one_chunk(folder):
+    data = bytes(range(256)) * (50 * MIB // 256)
+    put(f"{folder}/big.bin", data)
+    path = f"{MOUNT_A}{folder}/big.bin"
+    os.stat(path)
+    before = requests_of(MOUNT_A)
+    assert sh(f"head -c 100 {path} | od -An -tx1 | tr -d ' \\n'") == data[:100].hex()
+    assert sh(f"tail -c 100 {path} | od -An -tx1 | tr -d ' \\n'") == data[-100:].hex()
+    used = delta(before, requests_of(MOUNT_A))
+    assert used["get"] == 0 and used["range"] <= 4, used
+
+
+def test_reopening_an_unchanged_file_after_its_record_expired_stats_instead_of_downloading(folder):
+    put(f"{folder}/small", "cached")
+    path = f"{MOUNT_A}{folder}/small"
+    assert open(path).read() == "cached"
+    time.sleep(PAST_FRESHNESS_SECONDS)
+    before = requests_of(MOUNT_A)
+    assert open(path).read() == "cached"
+    used = delta(before, requests_of(MOUNT_A))
+    assert used["get"] == 0 and used["range"] == 0 and used["stat"] >= 1, used
+
+
+def test_reopening_a_large_file_after_its_record_expired_reads_ranges(folder):
+    data = bytes(range(256)) * (10 * MIB // 256)
+    put(f"{folder}/large.bin", data)
+    path = f"{MOUNT_A}{folder}/large.bin"
+    with open(path, "rb") as large:
+        assert large.read(100) == data[:100]
+    time.sleep(PAST_FRESHNESS_SECONDS)
+    before = requests_of(MOUNT_A)
+    with open(path, "rb") as large:
+        assert large.read(100) == data[:100]
+    used = delta(before, requests_of(MOUNT_A))
+    assert used["get"] == 0 and used["stat"] >= 1, used
+
+
+def test_twenty_thousand_entries_are_all_listed(folder):
+    write_batch([{"path": f"{folder}/f{i:05}", "content": "x"} for i in range(20000)])
+    assert len(os.listdir(f"{MOUNT_A}{folder}")) == 20000
+
+
+WALK_FOLDERS = 30
+FILES_PER_FOLDER = 3
+# The second walk must finish while the first walk's snapshot is still fresh (1 s).
+WALK_ATTEMPTS = 3
+WALK_BUDGET_SECONDS = 0.8
+
+
+def count_files(root):
+    return int(sh(f"find {root} -type f | wc -l").strip())
+
+
+def test_a_recursive_walk_reads_a_subtree_and_a_local_change_relists_only_its_folders(folder):
+    write_batch([
+        {"path": f"{folder}/d{d:02}/f{f}", "content": "x"}
+        for d in range(WALK_FOLDERS) for f in range(FILES_PER_FOLDER)
+    ])
+    root = f"{MOUNT_A}{folder}"
+    expected = WALK_FOLDERS * FILES_PER_FOLDER
+    for attempt in range(WALK_ATTEMPTS):
+        time.sleep(PAST_FRESHNESS_SECONDS)
+        before = requests_of(MOUNT_A)
+        started = time.monotonic()
+        assert count_files(root) == expected
+        first = delta(before, requests_of(MOUNT_A))
+        with open(f"{root}/d07/new-{attempt}", "w") as new:
+            new.write("y")
+        middle = requests_of(MOUNT_A)
+        assert count_files(root) == expected + 1
+        second = delta(middle, requests_of(MOUNT_A))
+        if time.monotonic() - started > WALK_BUDGET_SECONDS:
+            expected += 1
+            continue
+        # The first walk lists a couple of folders, then reads the subtree in one go.
+        assert first["read_batch"] >= 1 and first["list"] <= 4, first
+        # The second walk reuses the snapshot; only the changed folder and the walk's
+        # root (its parent) are listed again.
+        assert second["read_batch"] == 0 and second["list"] <= 2, second
+        return
+    pytest.fail("the walks never fit inside the snapshot's freshness window")
+
+
+def test_folder_move_rm_r_and_mkdir_p(folder):
+    put(f"{folder}/d1/x/a", "a")
+    sh(f"mv {MOUNT_A}{folder}/d1 {MOUNT_A}{folder}/d2")
+    assert get(f"{folder}/d2/x/a") == b"a"
+    sh(f"rm -r {MOUNT_A}{folder}/d2")
+    assert not os.path.exists(f"{MOUNT_A}{folder}/d2")
+    sh(f"mkdir -p {MOUNT_A}{folder}/p/q && echo z > {MOUNT_A}{folder}/p/q/z")
+    assert get(f"{folder}/p/q/z") == b"z\n"
+
+
+def test_dependency_folders_are_rejected(folder):
+    os.makedirs(f"{MOUNT_A}{folder}")
+    with pytest.raises(PermissionError) as raised:
+        os.mkdir(f"{MOUNT_A}{folder}/node_modules")
+    assert raised.value.errno == errno.EPERM
+
+
+def test_read_only_mount_shows_read_only_modes(folder):
+    put(f"{folder}/f", "x")
+    mode = os.stat(f"{MOUNT_RO}{folder}/f").st_mode
+    assert stat.S_IMODE(mode) == 0o444
+    with pytest.raises(OSError) as raised:
+        open(f"{MOUNT_RO}{folder}/f", "w")
+    assert raised.value.errno in (errno.EROFS, errno.EACCES)
+
+
+def test_links_are_symlinks(folder):
+    put(f"{folder}/docs/a.md", "x")
+    api("POST", "/v1/links", {"path": f"{folder}/l", "target": f"{folder}/docs", "traverse": False})
+    assert os.readlink(f"{MOUNT_A}{folder}/l") == "docs"
+    assert open(f"{MOUNT_A}{folder}/l/a.md").read() == "x"
+    with pytest.raises(PermissionError):
+        os.symlink("docs", f"{MOUNT_A}{folder}/l2")
+
+
+def test_the_workload_user_owns_entries_and_others_cannot_write(folder):
+    put(f"{folder}/f", "x")
+    path = f"{MOUNT_A}{folder}/f"
+    assert os.stat(path).st_uid == 1000
+    owner = subprocess.run(["setpriv", "--reuid", "1000", "--regid", "1000", "--clear-groups",
+                            "sh", "-c", f"echo mine > {path}"], capture_output=True)
+    assert owner.returncode == 0, owner.stderr
+    stranger = subprocess.run(["setpriv", "--reuid", "2000", "--regid", "2000", "--clear-groups",
+                               "sh", "-c", f"echo theirs > {path}"], capture_output=True)
+    assert stranger.returncode != 0
+    assert get(f"{folder}/f") == b"mine\n"
+
+
+# Raw libc mmap: Python's mmap module dups the descriptor, which would hide the case where
+# the last write through a mapping happens after close.
+libc = ctypes.CDLL(None, use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                      ctypes.c_int, ctypes.c_long]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+libc.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+PROT_READ_WRITE = mmap.PROT_READ | mmap.PROT_WRITE
+MAP_FAILED = ctypes.c_void_p(-1).value
+MS_SYNC = 4
+MAPPED_SIZE = 8192
+MAPPED_EDIT = b"HELLO"
+MAPPED_OFFSET = 100
+
+
+def edit_through_a_shared_mapping(path, close_first, msync):
+    fd = os.open(path, os.O_RDWR)
+    address = libc.mmap(None, MAPPED_SIZE, PROT_READ_WRITE, mmap.MAP_SHARED, fd, 0)
+    assert address not in (None, MAP_FAILED), ctypes.get_errno()
+    if close_first:
+        os.close(fd)
+    ctypes.memmove(address + MAPPED_OFFSET, MAPPED_EDIT, len(MAPPED_EDIT))
+    if msync:
+        assert libc.msync(address, MAPPED_SIZE, MS_SYNC) == 0, ctypes.get_errno()
+    if not close_first:
+        os.close(fd)
+    libc.munmap(address, MAPPED_SIZE)
+
+
+def mapped_edit_saved(folder, name):
+    saved = get(f"{folder}/{name}")
+    return saved[MAPPED_OFFSET:MAPPED_OFFSET + len(MAPPED_EDIT)] == MAPPED_EDIT
+
+
+@pytest.mark.parametrize("close_first, msync", [(False, False), (True, True)],
+                         ids=["written-then-closed", "closed-then-written-then-msync"])
+def test_writes_through_a_shared_mapping_are_saved_on_close_or_msync(folder, close_first, msync):
+    put(f"{folder}/mapped", b"a" * MAPPED_SIZE)
+    edit_through_a_shared_mapping(f"{MOUNT_A}{folder}/mapped", close_first, msync)
+    assert mapped_edit_saved(folder, "mapped")
+
+
+def test_a_mapping_written_after_close_without_msync_is_logged_when_discarded(folder):
+    # Documented limitation: written data is uploaded on flush/fsync only, and a write
+    # through a mapping after the last close is followed by no flush, only by release.
+    put(f"{folder}/mapped", b"a" * MAPPED_SIZE)
+    edit_through_a_shared_mapping(f"{MOUNT_A}{folder}/mapped", close_first=True, msync=False)
+    wait_until(lambda: f"{folder}/mapped" in errors_of(MOUNT_A))
+    assert not mapped_edit_saved(folder, "mapped")
