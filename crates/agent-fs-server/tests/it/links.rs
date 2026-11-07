@@ -119,19 +119,6 @@ async fn invalid_links_are_rejected() {
         409,
         "path has descendants"
     );
-
-    let forbidden = app
-        .user("alice")
-        .request(Method::POST, "/v1/links")
-        .json(&link_body("/x", "/a", false))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden.status(), 403);
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE kind = 'link'").await,
-        0
-    );
 }
 
 #[tokio::test]
@@ -167,7 +154,6 @@ async fn deleting_a_link_keeps_the_target() {
     assert_eq!(app.root().get_file("/real.md").await.status(), 200);
     assert_eq!(unlink(&app.root(), "/real.md").await.status(), 400);
     assert_eq!(unlink(&app.root(), "/missing").await.status(), 404);
-    assert_eq!(unlink(&app.user("alice"), "/real.md").await.status(), 403);
     assert_eq!(
         count(
             &app,

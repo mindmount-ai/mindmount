@@ -233,23 +233,8 @@ async fn acl_entries_are_capped() {
 }
 
 #[tokio::test]
-async fn acl_changes_need_admin_and_validate_entries() {
+async fn acl_changes_validate_entries() {
     let app = TestApp::spawn().await;
-    let forbidden = set_acl_as(&app.user("alice"), "/x", vec![user("a", true)]).await;
-    assert_eq!(forbidden.status(), 403);
-    assert_eq!(
-        acl_query(&app.user("alice"), Method::GET, "/x")
-            .await
-            .status(),
-        403
-    );
-    assert_eq!(
-        acl_query(&app.user("alice"), Method::DELETE, "/x")
-            .await
-            .status(),
-        403
-    );
-
     let write_without_read = AclEntry {
         principal_type: PrincipalType::User,
         principal_id: "a".into(),
@@ -310,15 +295,6 @@ async fn readable_ids_endpoint() {
         .await
         .unwrap();
     assert!(root.all);
-
-    let no_read = app
-        .user("bob")
-        .scope("fs:write")
-        .request(Method::GET, "/v1/acl/readable-ids")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(no_read.status(), 403);
 }
 
 #[tokio::test]

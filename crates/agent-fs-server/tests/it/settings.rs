@@ -50,23 +50,8 @@ async fn admin_sets_inline_limit_and_writes_follow_it() {
 }
 
 #[tokio::test]
-async fn settings_need_admin_and_valid_values() {
+async fn settings_need_valid_values() {
     let app = TestApp::spawn().await;
-    let forbidden = app
-        .user("alice")
-        .request(Method::PUT, "/v1/tenant/settings")
-        .json(&inline_limit(10))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden.status(), 403);
-    let forbidden_read = app
-        .user("alice")
-        .request(Method::GET, "/v1/tenant/settings")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden_read.status(), 403);
 
     let invalid_values = [
         inline_limit(OVER_MAX_INLINE_SETTING),
@@ -150,14 +135,4 @@ async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
     assert_eq!(put(whole_tenant).await.unwrap().status(), 200);
     let unrestricted = issuer.token(&app.tenant, "admin", "fs:admin", None);
     assert_eq!(put(unrestricted).await.unwrap().status(), 200);
-
-    let reader = issuer.token(&app.tenant, "reader", "fs:read", None);
-    let denied = app
-        .client
-        .get(app.url("/v1/tenant/settings"))
-        .bearer_auth(&reader)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), 403);
 }

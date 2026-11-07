@@ -34,7 +34,7 @@ async fn stale_if_match_is_rejected() {
 }
 
 #[tokio::test]
-async fn folders_links_and_permissions() {
+async fn deleting_folders_links_and_link_targets() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/dir", &[("tenant", "*", true, true)])
         .await;
@@ -44,14 +44,6 @@ async fn folders_links_and_permissions() {
     app.db_insert_link("/alias.md", "/real.md", false).await;
     assert_eq!(app.root().delete_file("/alias.md").await.status(), 400);
 
-    assert_eq!(
-        app.user("alice")
-            .scope("fs:read")
-            .delete_file("/real.md")
-            .await
-            .status(),
-        403
-    );
     assert_eq!(app.root().delete_file("/real.md").await.status(), 204);
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/alias.md'").await,

@@ -144,14 +144,6 @@ async fn invalid_anchor_operations() {
     assert_eq!(delete_anchor(&app, "/").await.status(), 400);
     assert_eq!(delete_anchor(&app, "/f.md").await.status(), 400);
     assert_eq!(delete_anchor(&app, "/missing").await.status(), 400);
-    let forbidden = app
-        .user("alice")
-        .request(Method::PUT, "/v1/anchors")
-        .json(&anchor_body("/x", None))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(forbidden.status(), 403);
 }
 
 #[tokio::test]

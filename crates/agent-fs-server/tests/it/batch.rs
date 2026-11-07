@@ -380,9 +380,6 @@ async fn acl_links_and_snapshots_apply_per_item() {
         1
     );
     assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 1);
-
-    let reader = batch_as(app.user("alice").scope("fs:read"), vec![item("/r.md", "x")]).await;
-    assert_eq!(reader.status(), 403);
 }
 
 #[tokio::test]

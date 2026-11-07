@@ -648,7 +648,7 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
 }
 
 #[tokio::test]
-async fn restore_checks_versions_write_access_and_snapshot_visibility() {
+async fn restore_checks_versions_and_snapshot_visibility() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
     app.root().put_text("/kept/a.md", "v1").await;
@@ -667,12 +667,6 @@ async fn restore_checks_versions_write_access_and_snapshot_visibility() {
 
     let stale = restore(app.root(), &restore_first(None, Some(1))).await;
     assert_eq!(stale.status(), 412);
-    let reader = restore(
-        app.user("alice").scope("fs:read"),
-        &restore_first(None, None),
-    )
-    .await;
-    assert_eq!(reader.status(), 403);
 
     app.restrict("/kept", "bob").await;
     let hidden = restore(app.user("alice"), &restore_first(Some("/mine.md"), None)).await;

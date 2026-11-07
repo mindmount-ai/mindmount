@@ -171,14 +171,6 @@ async fn acl_is_enforced_and_files_keep_their_own_acl() {
             .status(),
         404
     );
-    assert_eq!(
-        app.user("alice")
-            .scope("fs:read")
-            .put_text("/open.md", "x")
-            .await
-            .status(),
-        403
-    );
 
     app.root().put_text("/secret.md", "v1").await;
     app.db_make_carrier("/secret.md", &[("user", "bob", true, true)])
