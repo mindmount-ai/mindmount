@@ -131,7 +131,8 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` | Change only the named keys; `key=default` clears one. |
 
 `settings set` reads the current settings and writes them back with only the named keys
-changed, because the route replaces every setting.
+changed, because the route replaces every setting. Tenant settings need an `fs:admin` token without
+`paths`, or with `/` among them.
 
 An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id>` or
 `tenant:*`, the access is `r` or `rw`. For example `user:bob=rw`, `group:eng=r`,
