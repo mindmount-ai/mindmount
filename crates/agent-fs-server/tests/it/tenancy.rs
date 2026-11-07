@@ -33,7 +33,7 @@ async fn first_use_creates_tenant_with_root_anchor_and_default_acl() {
     assert_eq!(entry, ("tenant".into(), "*".into(), true, true));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resolve_is_stable_and_safe_under_concurrency() {
     let db = db().await;
     let external = format!("t-{}", Uuid::new_v4());

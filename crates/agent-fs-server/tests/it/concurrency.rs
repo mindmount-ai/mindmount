@@ -171,7 +171,7 @@ async fn status_and_code(response: reqwest::Response) -> (u16, Option<String>) {
     (status, body["code"].as_str().map(str::to_owned))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_and_folder_creation_race_has_one_winner() {
     let app = TestApp::spawn().await;
     let pairs = (0..RACE_ROUNDS).map(|round| {
@@ -197,7 +197,7 @@ async fn file_and_folder_creation_race_has_one_winner() {
     assert_no_file_ancestors(&app).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_if_match_writes_have_exactly_one_winner() {
     let app = TestApp::spawn().await;
     let etag = app.root().put_text("/c.md", "v0").await.headers()["etag"]
@@ -250,7 +250,7 @@ async fn edit(app: &TestApp, old: &str, new: &str, if_version: Option<i64>) -> u
         .as_u16()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_edits_with_a_version_have_exactly_one_winner() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/e.md", "draft").await;
@@ -272,7 +272,7 @@ async fn concurrent_edits_with_a_version_have_exactly_one_winner() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_edits_lose_no_update() {
     let app = TestApp::spawn().await;
     let original: Vec<String> = (0..WRITERS).map(|i| format!("line-{i}")).collect();
@@ -434,7 +434,7 @@ async fn acl_changes_during_writes_keep_invariant_six() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
     let app = TestApp::spawn().await;
     for round in 0..RACE_ROUNDS {
@@ -664,7 +664,7 @@ async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
     assert_eq!(body, "another file");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn if_match_reads_racing_a_write_never_mix_versions() {
     let app = TestApp::spawn().await;
     let old_etag = app.root().put_text("/m.md", "old content").await.headers()["etag"]
@@ -788,7 +788,7 @@ async fn a_conditional_replace_and_a_write_to_its_target_have_one_winner_in_eith
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_appends_with_one_version_have_exactly_one_winner() {
     let app = TestApp::spawn().await;
     let etag = etag_of(&app.root().put_text("/log.md", "base").await);
