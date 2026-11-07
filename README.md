@@ -67,7 +67,8 @@ docker compose up -d postgres s3
 agent-fs migrate --database-url postgres://postgres:postgres@localhost:5433/agent_fs
 docker compose exec postgres psql -U postgres -d agent_fs \
   -c "CREATE ROLE agent_fs_server LOGIN PASSWORD 'change-me' IN ROLE agent_fs_app"
-agent-fs keys generate --out ./dev-keys
+agent-fs keys generate --out ./dev-keys   # refuses to replace an existing pair without --force;
+                                          # issuer.key is readable by its owner only
 AWS_ACCESS_KEY_ID=dev AWS_SECRET_ACCESS_KEY=dev agent-fs serve --config agent-fs.example.toml &
 
 export AGENT_FS_TOKEN=$(agent-fs token mint --key ./dev-keys/issuer.key \

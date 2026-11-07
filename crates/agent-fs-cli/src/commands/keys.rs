@@ -1,9 +1,19 @@
-use std::path::PathBuf;
+use std::fs::{OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
 use agent_fs_server::auth::dev::generate_keypair;
+use anyhow::{Context, bail};
 use clap::Subcommand;
 
 use super::{Connection, DEV_KEYS_DIR, Run};
+
+const PRIVATE_KEY_FILE: &str = "issuer.key";
+const PUBLIC_KEY_FILE: &str = "issuer.pub";
+/// The private key signs tokens for any tenant: readable by its owner only.
+const PRIVATE_KEY_MODE: u32 = 0o600;
+const PUBLIC_KEY_MODE: u32 = 0o644;
 
 #[derive(Subcommand)]
 pub enum KeysCommand {
@@ -11,17 +21,46 @@ pub enum KeysCommand {
     Generate {
         #[arg(long, default_value = DEV_KEYS_DIR)]
         out: PathBuf,
+        /// Replace an existing key pair (tokens signed with the old key stop working).
+        #[arg(long)]
+        force: bool,
     },
 }
 
 impl Run for KeysCommand {
     async fn run(self, _connection: &Connection) -> anyhow::Result<()> {
-        let Self::Generate { out } = self;
-        std::fs::create_dir_all(&out)?;
+        let Self::Generate { out, force } = self;
+        std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
+        let private = out.join(PRIVATE_KEY_FILE);
+        let public = out.join(PUBLIC_KEY_FILE);
+        if !force && let Some(existing) = [&private, &public].into_iter().find(|p| p.exists()) {
+            bail!(
+                "{} already exists; pass --force to replace the key pair",
+                existing.display()
+            );
+        }
         let pair = generate_keypair();
-        std::fs::write(out.join("issuer.key"), pair.private_pem)?;
-        std::fs::write(out.join("issuer.pub"), pair.public_pem)?;
-        println!("wrote {0}/issuer.key and {0}/issuer.pub", out.display());
+        write_key(&private, &pair.private_pem, PRIVATE_KEY_MODE, force)?;
+        write_key(&public, &pair.public_pem, PUBLIC_KEY_MODE, force)?;
+        println!("wrote {} and {}", private.display(), public.display());
         Ok(())
     }
+}
+
+/// `create_new` unless replacing, so a key appearing between the check and the write is
+/// never overwritten. The mode is set again because `mode` applies only to a new file.
+fn write_key(path: &Path, pem: &str, mode: u32, replace: bool) -> anyhow::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).mode(mode);
+    if replace {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("writing {}", path.display()))?;
+    file.set_permissions(Permissions::from_mode(mode))?;
+    file.write_all(pem.as_bytes())?;
+    Ok(())
 }
