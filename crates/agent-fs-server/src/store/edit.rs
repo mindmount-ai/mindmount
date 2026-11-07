@@ -195,3 +195,77 @@ pub async fn set_metadata(
     )
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_proto::error::ErrorCode;
+    use agent_fs_proto::path::FsPath;
+
+    use super::*;
+
+    fn edit(old: &str, new: &str, replace_all: bool) -> EditRequest {
+        EditRequest {
+            path: FsPath::parse("/a.md").unwrap(),
+            old: old.into(),
+            new: new.into(),
+            replace_all,
+            if_version: None,
+        }
+    }
+
+    #[test]
+    fn edited_len_counts_every_replacement_and_refuses_overflow() {
+        assert_eq!(edited_len(10, 2, 3, 5), Some(14));
+        assert_eq!(edited_len(10, 2, 3, 0), Some(4));
+        assert_eq!(edited_len(usize::MAX, 1, 1, 2), None);
+        assert_eq!(edited_len(4, usize::MAX, 2, 1), None);
+    }
+
+    #[test]
+    fn apply_edit_replaces_one_occurrence_or_all_when_asked() {
+        assert_eq!(
+            apply_edit("a b c", &edit("b", "B", false), 100).unwrap(),
+            "a B c"
+        );
+        assert_eq!(
+            apply_edit("x x", &edit("x", "y", true), 100).unwrap(),
+            "y y"
+        );
+        assert_eq!(
+            apply_edit("aaaa", &edit("a", "bb", true), 8).unwrap(),
+            "bbbbbbbb",
+            "exactly at the cap"
+        );
+    }
+
+    #[test]
+    fn apply_edit_refusals() {
+        let cases = [
+            (
+                "old text missing",
+                "abc",
+                edit("z", "y", false),
+                100,
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "ambiguous without replace_all",
+                "x x",
+                edit("x", "y", false),
+                100,
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "output over the cap",
+                "aaaa",
+                edit("a", "bb", true),
+                7,
+                ErrorCode::TooLarge,
+            ),
+        ];
+        for (case, text, request, max_output_bytes, code) in cases {
+            let error = apply_edit(text, &request, max_output_bytes).expect_err(case);
+            assert_eq!(error.code, code, "{case}");
+        }
+    }
+}

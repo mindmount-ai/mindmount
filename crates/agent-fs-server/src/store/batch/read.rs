@@ -494,3 +494,39 @@ async fn read_prefix(
     tx.commit().await?;
     Ok(lines)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(raw: &str) -> FsPath {
+        FsPath::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn walk_start_moves_the_cursor_onto_the_physical_prefix() {
+        let (prefix, physical) = (p("/link"), p("/target"));
+        assert_eq!(
+            walk_start(None, &prefix, &physical).unwrap(),
+            physical.descendant_bounds().0
+        );
+        assert_eq!(
+            walk_start(Some("/link/b/c.md"), &prefix, &physical).unwrap(),
+            "/target/b/c.md"
+        );
+    }
+
+    #[test]
+    fn walk_start_refuses_a_cursor_that_is_not_below_the_prefix() {
+        let (prefix, physical) = (p("/link"), p("/target"));
+        for (cursor, code) in [
+            ("/link", ErrorCode::InvalidRequest),
+            ("/other/x", ErrorCode::InvalidRequest),
+            ("/linked/x", ErrorCode::InvalidRequest),
+            ("no-leading-slash", ErrorCode::InvalidPath),
+        ] {
+            let error = walk_start(Some(cursor), &prefix, &physical).unwrap_err();
+            assert_eq!(error.code, code, "{cursor}");
+        }
+    }
+}

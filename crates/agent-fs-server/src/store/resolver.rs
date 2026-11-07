@@ -281,3 +281,122 @@ pub async fn resolve_each(
     }
     Ok(resolved)
 }
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_proto::error::ErrorCode;
+    use chrono::Utc;
+
+    use super::*;
+    use crate::store::node::LinkTarget;
+
+    fn p(raw: &str) -> FsPath {
+        FsPath::parse(raw).unwrap()
+    }
+
+    fn node(path: &str, kind: NodeKind, carrier: Uuid, snapshots: SnapshotPolicy) -> NodeRow {
+        NodeRow {
+            id: Uuid::new_v4(),
+            path: path.to_owned(),
+            kind,
+            target_id: None,
+            target: None,
+            traverse: None,
+            acl_node_id: carrier,
+            external_key: None,
+            blob_sha256: None,
+            content_sha256: None,
+            size_bytes: None,
+            media_type: None,
+            version: 1,
+            snapshots,
+            metadata: serde_json::Value::Null,
+            created_by: "t".into(),
+            modified_by: "t".into(),
+            created_at: Utc::now(),
+            modified_at: Utc::now(),
+        }
+    }
+
+    fn rows(nodes: Vec<NodeRow>) -> HashMap<String, NodeRow> {
+        nodes
+            .into_iter()
+            .map(|node| (node.path.clone(), node))
+            .collect()
+    }
+
+    fn evaluate(
+        path: &str,
+        rows: &HashMap<String, NodeRow>,
+        follow_final: FollowFinal,
+    ) -> AppResult<ChainOutcome> {
+        evaluate_chain(&p(path), &p(path), &[], rows, follow_final)
+    }
+
+    #[test]
+    fn a_file_on_the_way_is_not_a_directory_obstructed_by_that_file() {
+        let root = Uuid::new_v4();
+        let rows = rows(vec![
+            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
+            node("/f.md", NodeKind::File, root, SnapshotPolicy::Inherit),
+        ]);
+        let Err(error) = evaluate("/f.md/x", &rows, FollowFinal::Yes) else {
+            panic!("a file ancestor is refused");
+        };
+        assert_eq!(error.code, ErrorCode::NotADirectory);
+        assert_eq!(error.obstruction.unwrap().path, p("/f.md"));
+    }
+
+    #[test]
+    fn links_are_followed_on_the_way_and_at_the_end_only_when_asked() {
+        let root = Uuid::new_v4();
+        let mut link = node("/l", NodeKind::Link, root, SnapshotPolicy::Inherit);
+        link.target = Some(LinkTarget {
+            path: p("/t"),
+            carrier: root,
+            kind: NodeKind::Dir,
+        });
+        let rows = rows(vec![
+            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
+            link,
+        ]);
+
+        let Ok(ChainOutcome::Follow { link, target }) = evaluate("/l/x", &rows, FollowFinal::No)
+        else {
+            panic!("a link on the way is followed");
+        };
+        assert_eq!((link.link_path, target), (p("/l"), p("/t")));
+        assert!(matches!(
+            evaluate("/l", &rows, FollowFinal::Yes),
+            Ok(ChainOutcome::Follow { .. })
+        ));
+        assert!(matches!(
+            evaluate("/l", &rows, FollowFinal::No),
+            Ok(ChainOutcome::Done { .. })
+        ));
+    }
+
+    #[test]
+    fn the_nearest_carrier_and_the_nearest_set_snapshot_policy_win() {
+        let (root, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let rows = rows(vec![
+            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
+            node("/team", NodeKind::Dir, team, SnapshotPolicy::On),
+            node("/team/raw", NodeKind::Dir, team, SnapshotPolicy::Off),
+        ]);
+        let Ok(ChainOutcome::Done {
+            carrier_id,
+            snapshots,
+        }) = evaluate("/team/a/b.md", &rows, FollowFinal::Yes)
+        else {
+            panic!("no link, no file: done");
+        };
+        assert_eq!((carrier_id, snapshots), (team, true));
+        let Ok(ChainOutcome::Done { snapshots, .. }) =
+            evaluate("/team/raw/c.md", &rows, FollowFinal::Yes)
+        else {
+            panic!("no link, no file: done");
+        };
+        assert!(!snapshots, "the nearest set policy is Off");
+    }
+}

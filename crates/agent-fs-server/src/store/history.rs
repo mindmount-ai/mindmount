@@ -531,3 +531,104 @@ pub async fn touch_snapshot_blob(
     .ok_or_else(change_not_found)?;
     Ok(BlobKey::from_stored(key))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::auth::Scopes;
+
+    fn alice() -> Caller {
+        Caller {
+            tenant: "t".into(),
+            principal: "alice".into(),
+            groups: Vec::new(),
+            scopes: Scopes::parse("fs:read"),
+            paths: None,
+            root: false,
+        }
+    }
+
+    /// A move from `/team/x.md` (carrier `team`) to `/pub/x.md` (carrier `public`).
+    fn move_row(public: Uuid, team: Uuid) -> ChangeRow {
+        ChangeRow {
+            id: 1,
+            operation_id: Uuid::nil(),
+            node_id: Uuid::nil(),
+            op: ChangeOp::Move,
+            path: "/pub/x.md".into(),
+            old_path: Some("/team/x.md".into()),
+            acl_node_id: public,
+            old_acl_node_id: Some(team),
+            current_acl: None,
+            content_sha256: None,
+            size_bytes: None,
+            actor: "w".into(),
+            context: Some(json!({"note": "from /team"})),
+            created_at: Utc::now(),
+            has_snapshot: false,
+        }
+    }
+
+    #[test]
+    fn a_hidden_side_is_redacted_with_the_context() {
+        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let pub_path = FsPath::parse("/pub").unwrap();
+        let scope = Scope {
+            path: &pub_path,
+            recursive: true,
+        };
+        let entry = visible_entry(
+            &alice(),
+            Some(&[public][..]),
+            &scope,
+            move_row(public, team),
+        )
+        .unwrap()
+        .expect("the shown side is in scope");
+        assert!(entry.redacted);
+        assert_eq!(entry.path, Some(FsPath::parse("/pub/x.md").unwrap()));
+        assert_eq!(entry.old_path, None);
+        assert_eq!(entry.context, None);
+    }
+
+    #[test]
+    fn a_row_matched_only_by_its_hidden_side_is_not_returned() {
+        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let team_path = FsPath::parse("/team").unwrap();
+        let scope = Scope {
+            path: &team_path,
+            recursive: true,
+        };
+        let entry = visible_entry(
+            &alice(),
+            Some(&[public][..]),
+            &scope,
+            move_row(public, team),
+        )
+        .unwrap();
+        assert!(entry.is_none());
+    }
+
+    #[test]
+    fn a_caller_who_reads_both_sides_sees_the_whole_row() {
+        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let team_path = FsPath::parse("/team").unwrap();
+        let scope = Scope {
+            path: &team_path,
+            recursive: true,
+        };
+        let entry = visible_entry(
+            &Caller::root("t".into()),
+            None,
+            &scope,
+            move_row(public, team),
+        )
+        .unwrap()
+        .expect("the old side is in scope");
+        assert!(!entry.redacted);
+        assert_eq!(entry.old_path, Some(FsPath::parse("/team/x.md").unwrap()));
+        assert_eq!(entry.context, Some(json!({"note": "from /team"})));
+    }
+}

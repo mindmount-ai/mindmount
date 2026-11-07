@@ -511,3 +511,25 @@ async fn record_batch(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_nesting_ancestor_is_the_lowest_index_above_another_path() {
+        let cases: [(&[&str], Option<usize>); 4] = [
+            (&["/a.md", "/b.md"], None),
+            (&["/a/b.md", "/a"], Some(1)),
+            (&["/x", "/a", "/a/b/c.md"], Some(1)),
+            (&["/ab.md", "/a"], None),
+        ];
+        for (raw, expected) in cases {
+            let paths: Vec<FsPath> = raw
+                .iter()
+                .map(|path| FsPath::parse(path).unwrap())
+                .collect();
+            assert_eq!(first_nesting_ancestor(paths.iter()), expected, "{raw:?}");
+        }
+    }
+}

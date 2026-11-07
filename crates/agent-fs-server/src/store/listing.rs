@@ -359,3 +359,37 @@ pub async fn list_page(
         next_cursor,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn walked(names: &[&str]) -> Vec<ListedChild> {
+        names
+            .iter()
+            .map(|name| ListedChild {
+                name: (*name).to_owned(),
+                explicit_kind: Some(NodeKind::File),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn candidates_are_prefixes_followed_by_a_byte_below_slash() {
+        let names = walked(&["notes-old.md", "notes.md", "a b.md", "zeta"]);
+        assert_eq!(
+            displaced_folder_candidates(&names, None),
+            ["a", "a b", "notes", "notes-old"]
+        );
+    }
+
+    #[test]
+    fn walked_names_and_names_up_to_the_cursor_are_not_candidates() {
+        assert!(displaced_folder_candidates(&walked(&["notes", "notes.md"]), None).is_empty());
+        let names = walked(&["notes-old.md", "notes.md", "a b.md"]);
+        assert_eq!(
+            displaced_folder_candidates(&names, Some("notes")),
+            ["notes-old"]
+        );
+    }
+}

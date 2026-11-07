@@ -460,3 +460,76 @@ pub async fn get_acl(
         entries,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use agent_fs_proto::error::ErrorCode;
+
+    use super::*;
+
+    fn entry(principal_type: PrincipalType, id: &str, can_read: bool, can_write: bool) -> AclEntry {
+        AclEntry {
+            principal_type,
+            principal_id: id.to_owned(),
+            can_read,
+            can_write,
+        }
+    }
+
+    fn reader(id: &str) -> AclEntry {
+        entry(PrincipalType::User, id, true, false)
+    }
+
+    #[test]
+    fn validate_entries_refusals() {
+        let cases = [
+            ("empty id", vec![reader("")], ErrorCode::InvalidRequest),
+            (
+                "id over the limit",
+                vec![reader(&"p".repeat(MAX_PRINCIPAL_ID_BYTES + 1))],
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "NUL in the id",
+                vec![reader("a\0b")],
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "write without read",
+                vec![entry(PrincipalType::User, "a", false, true)],
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "a tenant entry other than *",
+                vec![entry(PrincipalType::Tenant, "a", true, false)],
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "a duplicate",
+                vec![reader("a"), reader("a")],
+                ErrorCode::InvalidRequest,
+            ),
+            (
+                "too many",
+                (0..=MAX_ACL_ENTRIES)
+                    .map(|i| reader(&i.to_string()))
+                    .collect(),
+                ErrorCode::TooLarge,
+            ),
+        ];
+        for (case, entries, code) in cases {
+            assert_eq!(validate_entries(&entries).unwrap_err().code, code, "{case}");
+        }
+    }
+
+    #[test]
+    fn validate_entries_accepts_the_limits() {
+        let at_limit: Vec<AclEntry> = (0..MAX_ACL_ENTRIES)
+            .map(|i| reader(&i.to_string()))
+            .collect();
+        assert!(validate_entries(&at_limit).is_ok());
+        let longest_id = reader(&"p".repeat(MAX_PRINCIPAL_ID_BYTES));
+        let everyone = entry(PrincipalType::Tenant, TENANT_PRINCIPAL_ID, true, true);
+        assert!(validate_entries(&[longest_id, everyone]).is_ok());
+    }
+}
