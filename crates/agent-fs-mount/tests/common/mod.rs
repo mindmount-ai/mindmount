@@ -51,8 +51,6 @@ pub fn exclusive_mode() -> OpenMode {
     }
 }
 
-/// A server, a `MountCore` over it, and helpers that drive the core the way the kernel
-/// would: lookups one name at a time, then open/read/write/flush/release.
 /// How long `wait_until` waits before it fails the test.
 const WAIT_LIMIT: Duration = Duration::from_secs(5);
 /// How often `wait_until` checks again.
@@ -68,6 +66,8 @@ pub async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// A server, a `MountCore` over it, and helpers that drive the core the way the kernel
+/// would: lookups one name at a time, then open/read/write/flush/release.
 pub struct Harness {
     pub server: TestServer,
     pub core: MountCore,
