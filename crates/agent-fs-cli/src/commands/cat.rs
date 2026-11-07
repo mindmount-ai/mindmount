@@ -175,8 +175,29 @@ mod tests {
     #[test]
     fn non_utf8_content_is_base64() {
         let file = CatFile::new(path(), None, None, &[0xff, 0x00]);
-        let json = serde_json::to_value(&file).unwrap();
-        assert_eq!(json["content_base64"], "/wA=");
-        assert!(json.get("content").is_none());
+        assert_eq!(
+            serde_json::to_value(&file).unwrap(),
+            serde_json::json!({
+                "path": "/a.txt", "etag": null, "media_type": null,
+                "size_bytes": 2, "content_base64": "/wA="
+            })
+        );
+    }
+
+    #[test]
+    fn several_files_are_a_json_array() {
+        let files = vec![
+            CatFile::new(path(), None, None, b"a"),
+            CatFile::new(FsPath::parse("/b.bin").unwrap(), None, None, &[0xff]),
+        ];
+        assert_eq!(
+            crate::output::tests::printed_json(&files),
+            serde_json::json!([
+                {"path": "/a.txt", "etag": null, "media_type": null, "size_bytes": 1,
+                 "content": "a"},
+                {"path": "/b.bin", "etag": null, "media_type": null, "size_bytes": 1,
+                 "content_base64": "/w=="}
+            ])
+        );
     }
 }

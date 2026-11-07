@@ -150,13 +150,60 @@ impl Text for Written {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+
     use super::*;
+
+    pub(crate) const ID_1: &str = "00000000-0000-0000-0000-000000000001";
+    pub(crate) const ID_2: &str = "00000000-0000-0000-0000-000000000002";
 
     /// What `printer` prints for `output`.
     pub(crate) fn printed(json: bool, output: &dyn Output) -> String {
         let mut out = Vec::new();
         Printer::new(json).render(output, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    /// What `--json` prints for `output`, parsed.
+    pub(crate) fn printed_json(output: &dyn Output) -> serde_json::Value {
+        serde_json::from_str(&printed(true, output)).unwrap()
+    }
+
+    /// Reads `wire` as `T` and asserts `--json` prints exactly `wire` again, so a renamed,
+    /// added or dropped field of `command`'s output fails.
+    pub(crate) fn assert_json_round_trip<T>(command: &str, wire: serde_json::Value)
+    where
+        T: DeserializeOwned + Serialize + Text,
+    {
+        let value: T = serde_json::from_value(wire.clone())
+            .unwrap_or_else(|error| panic!("{command}: {error}"));
+        assert_eq!(printed_json(&value), wire, "{command}");
+    }
+
+    /// An entry with every field set, as `stat` and every write return it.
+    pub(crate) fn entry_wire() -> serde_json::Value {
+        json!({
+            "path": "/w/a.md",
+            "name": "a.md",
+            "kind": "file",
+            "implicit": false,
+            "node_id": ID_1,
+            "size_bytes": 5,
+            "media_type": "text/markdown",
+            "version": 3,
+            "etag": format!("\"{ID_1}:3\""),
+            "content_sha256": "ab12",
+            "created_at": "2026-01-02T03:04:05Z",
+            "created_by": "ann",
+            "modified_at": "2026-01-02T04:05:06Z",
+            "modified_by": "bob",
+            "can_write": true,
+            "acl_id": ID_2,
+            "link_target": null,
+            "traverse": null,
+            "metadata": {"owner": "bob"}
+        })
     }
 
     fn api_error(code: ErrorCode, message: &str) -> anyhow::Error {
@@ -213,5 +260,41 @@ pub(crate) mod tests {
         );
         entry.version = None;
         assert_eq!(printed(false, &Written(entry)), "/a.md (version unknown)\n");
+    }
+
+    #[test]
+    fn done_and_written_keep_their_json_contract() {
+        let path = |raw: &str| FsPath::parse(raw).unwrap();
+        let cases = [
+            (
+                "rm",
+                Done::Deleted(path("/a.md")),
+                json!({"deleted": "/a.md"}),
+            ),
+            (
+                "ln -d",
+                Done::Unlinked(path("/l")),
+                json!({"unlinked": "/l"}),
+            ),
+            (
+                "acl clear",
+                Done::AclCleared(path("/s")),
+                json!({"acl_cleared": "/s"}),
+            ),
+            (
+                "anchor rm",
+                Done::AnchorRemoved(path("/n")),
+                json!({"anchor_removed": "/n"}),
+            ),
+        ];
+        for (command, done, expected) in cases {
+            assert_eq!(printed_json(&done), expected, "{command}");
+        }
+        let entry: EntryMeta = serde_json::from_value(entry_wire()).unwrap();
+        assert_eq!(
+            printed_json(&Written(entry)),
+            entry_wire(),
+            "put, edit, meta set and restore print the whole entry"
+        );
     }
 }

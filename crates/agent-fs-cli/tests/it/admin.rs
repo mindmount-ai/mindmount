@@ -43,10 +43,12 @@ async fn acl_lock_grant_and_clear_as_seen_by_a_user() {
         refused.stderr
     );
 
-    admin
-        .run(&["acl", "clear", "/secret"])
+    let cleared = admin
+        .run(&["--json", "acl", "clear", "/secret"])
         .await
-        .assert_success();
+        .assert_success()
+        .json();
+    assert_eq!(cleared, serde_json::json!({"acl_cleared": "/secret"}));
     let inherited = admin
         .run(&["--json", "acl", "get", "/secret/plan.md"])
         .await

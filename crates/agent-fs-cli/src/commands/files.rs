@@ -299,7 +299,10 @@ impl Text for LookupResponse {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::output::tests::{assert_json_round_trip, entry_wire};
 
     #[test]
     fn ls_prints_kind_size_and_name() {
@@ -344,5 +347,34 @@ mod tests {
             crate::output::tests::printed(false, &tree),
             "a.md\nsub/\n  b.md\n"
         );
+    }
+
+    #[test]
+    fn file_commands_keep_their_json_contract() {
+        assert_json_round_trip::<EntryMeta>("stat", entry_wire());
+        assert_json_round_trip::<ListResponse>(
+            "ls",
+            json!({"entries": [entry_wire()], "next_cursor": null}),
+        );
+        assert_json_round_trip::<MoveResponse>(
+            "mv",
+            json!({"from": "/a.md", "to": "/b.md", "moved": 1}),
+        );
+        assert_json_round_trip::<TreeResponse>(
+            "tree",
+            json!({
+                "entries": [
+                    {"path": "/t/sub", "kind": "dir", "implicit": true, "depth": 1,
+                     "link_target": null, "size_bytes": null},
+                    {"path": "/t/l", "kind": "link", "implicit": false, "depth": 1,
+                     "link_target": "/x", "size_bytes": null}
+                ],
+                "more": ["/t/sub"],
+                "complete": true,
+                "truncated_reason": null
+            }),
+        );
+        assert_json_round_trip::<DeleteFolderResponse>("rm -r", json!({"deleted": 2}));
+        assert_json_round_trip::<LookupResponse>("lookup", json!({"entries": [entry_wire()]}));
     }
 }

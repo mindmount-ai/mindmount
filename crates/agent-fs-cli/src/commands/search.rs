@@ -122,9 +122,10 @@ impl Text for GlobResponse {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use serde_json::json;
 
     use super::*;
-    use crate::output::tests::printed;
+    use crate::output::tests::{assert_json_round_trip, printed, printed_json};
     use crate::{Cli, Command};
 
     fn p(raw: &str) -> FsPath {
@@ -219,5 +220,23 @@ mod tests {
     fn glob_prints_one_path_per_line() {
         let found = GlobResponse::new(vec![p("/w/a.md"), p("/w/sub/b.md")], None);
         assert_eq!(printed(false, &found), "/w/a.md\n/w/sub/b.md\n");
+    }
+
+    #[test]
+    fn search_commands_keep_their_json_contract() {
+        let grep_wire = json!([
+            {"type": "match", "path": "/w/a.md", "line_number": 3, "line": "needle",
+             "context": false},
+            {"type": "file", "path": "/w/a.md", "count": 2},
+            {"type": "file", "path": "/w/b.md", "count": null},
+            {"type": "summary", "complete": true, "truncated_reason": null,
+             "skipped_blob_files": 1, "files_scanned": 4}
+        ]);
+        let lines: Vec<GrepLine> = serde_json::from_value(grep_wire.clone()).unwrap();
+        assert_eq!(printed_json(&GrepResults(lines)), grep_wire, "grep");
+        assert_json_round_trip::<GlobResponse>(
+            "glob",
+            json!({"paths": ["/w/a.md"], "complete": true, "truncated_reason": null}),
+        );
     }
 }

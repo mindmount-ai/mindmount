@@ -101,9 +101,10 @@ mod tests {
     use agent_fs_proto::api::{ChangeEntry, VersionEntry};
     use agent_fs_proto::types::ChangeOp;
     use chrono::{DateTime, Utc};
+    use serde_json::json;
 
     use super::*;
-    use crate::output::tests::printed;
+    use crate::output::tests::{ID_1, ID_2, assert_json_round_trip, printed};
 
     const AT: &str = "2026-01-02T03:04:05Z";
     /// `AT` as `to_rfc3339` prints it.
@@ -172,6 +173,32 @@ mod tests {
         assert_eq!(
             printed(false, &versions),
             format!("42\twrite\t{AT_PRINTED}\tann\t5\n7\tcreate\t{AT_PRINTED}\tann\t3\n")
+        );
+    }
+
+    #[test]
+    fn history_commands_keep_their_json_contract() {
+        assert_json_round_trip::<ChangesResponse>(
+            "log",
+            json!({
+                "changes": [{
+                    "id": 9, "operation_id": ID_1, "node_id": ID_2, "op": "move",
+                    "path": "/w/b.md", "old_path": "/w/a.md", "redacted": false,
+                    "content_sha256": "ab12", "size_bytes": 5, "actor": "ann",
+                    "context": {"run": "r1"}, "created_at": AT, "has_snapshot": true
+                }],
+                "next_cursor": 8
+            }),
+        );
+        assert_json_round_trip::<VersionsResponse>(
+            "versions",
+            json!({
+                "node_id": ID_1,
+                "versions": [{
+                    "change_id": 42, "op": "write", "created_at": AT, "actor": "ann",
+                    "size_bytes": 5, "content_sha256": "ab12"
+                }]
+            }),
         );
     }
 }
