@@ -3,6 +3,7 @@ use crate::common;
 use agent_fs_proto::api::{
     AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
 use reqwest::Method;
@@ -64,7 +65,12 @@ async fn restricting_a_folder_hides_existing_files_immediately() {
         200
     );
 
-    assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 404);
+    common::assert_refused(
+        app.user("alice").get_file("/team/x.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(app.user("bob").get_file("/team/x.md").await.status(), 200);
     assert_carrier_invariant(&app).await;
 }
@@ -81,10 +87,12 @@ async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritanc
         app.user("alice").get_file("/team/sub/y.md").await.status(),
         200
     );
-    assert_eq!(
-        app.user("carol").get_file("/team/sub/y.md").await.status(),
-        404
-    );
+    common::assert_refused(
+        app.user("carol").get_file("/team/sub/y.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_carrier_invariant(&app).await;
 
     let removed = acl_query(&app.root(), Method::DELETE, "/team").await;
@@ -95,11 +103,13 @@ async fn nested_overrides_survive_parent_changes_and_removal_restores_inheritanc
         200,
         "back to tenant:*"
     );
-    assert_eq!(
-        app.user("dave").get_file("/team/sub/y.md").await.status(),
+    // nested carrier kept
+    common::assert_refused(
+        app.user("dave").get_file("/team/sub/y.md").await,
         404,
-        "nested carrier kept"
-    );
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_carrier_invariant(&app).await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/team'").await,
@@ -147,18 +157,27 @@ async fn file_level_acl_survives_overwrites_and_root_cannot_be_removed() {
     let app = TestApp::spawn().await;
     app.root().put_text("/secret.md", "x").await;
     set_acl(&app, "/secret.md", vec![user("bob", false)]).await;
-    assert_eq!(app.user("alice").get_file("/secret.md").await.status(), 404);
-    assert_eq!(
-        app.user("bob").put_text("/secret.md", "y").await.status(),
-        403
-    );
+    common::assert_refused(
+        app.user("alice").get_file("/secret.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        app.user("bob").put_text("/secret.md", "y").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
 
     app.root().put_text("/secret.md", "z").await;
-    assert_eq!(
-        app.user("alice").get_file("/secret.md").await.status(),
+    // overwriting a file that is its own carrier keeps its ACL
+    common::assert_refused(
+        app.user("alice").get_file("/secret.md").await,
         404,
-        "overwriting a file that is its own carrier keeps its ACL"
-    );
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_carrier_invariant(&app).await;
 
     assert_eq!(
@@ -176,11 +195,14 @@ async fn file_level_acl_survives_overwrites_and_root_cannot_be_removed() {
     assert_carrier_invariant(&app).await;
 
     let root = acl_query(&app.root(), Method::DELETE, "/").await;
-    assert_eq!(root.status(), 400);
+    common::assert_refused(root, 400, ErrorCode::InvalidRequest).await;
     let not_a_carrier = acl_query(&app.root(), Method::DELETE, "/nothing").await;
-    assert_eq!(not_a_carrier.status(), 400);
-    let error: serde_json::Value = not_a_carrier.json().await.unwrap();
-    assert_eq!(error["path"], "/nothing", "errors name the requested path");
+    let error = common::assert_refused(not_a_carrier, 400, ErrorCode::InvalidRequest).await;
+    assert_eq!(
+        error.path.as_deref(),
+        Some("/nothing"),
+        "errors name the requested path"
+    );
 }
 
 #[tokio::test]
@@ -217,7 +239,7 @@ async fn acl_entries_are_capped() {
     let entries = |n: usize| (0..n).map(|i| user(&format!("u{i}"), false)).collect();
 
     let too_many = set_acl(&app, "/x", entries(1_001)).await;
-    assert_eq!(too_many.status(), 413);
+    common::assert_refused(too_many, 413, ErrorCode::TooLarge).await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/x'").await,
         0
@@ -256,11 +278,12 @@ async fn acl_changes_validate_entries() {
         vec![user("a", true), user("a", false)],
     ];
     for entries in invalid {
-        assert_eq!(
-            set_acl(&app, "/x", entries.clone()).await.status(),
+        common::assert_refused(
+            set_acl(&app, "/x", entries).await,
             400,
-            "{entries:?}"
-        );
+            ErrorCode::InvalidRequest,
+        )
+        .await;
     }
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/x'").await,
@@ -312,7 +335,12 @@ async fn acl_through_a_link_applies_to_the_target() {
 
     assert_eq!(response.path.as_str(), "/shortcut");
     assert_eq!(response.carrier_path.as_str(), "/team");
-    assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 404);
+    common::assert_refused(
+        app.user("alice").get_file("/team/x.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_carrier_invariant(&app).await;
 }
 
@@ -331,11 +359,11 @@ async fn hidden_links_do_not_change_the_answer() {
     for method in [Method::GET, Method::DELETE] {
         let through_link = acl_query(&alice, method.clone(), "/hidden/l/x.md").await;
         let missing = acl_query(&alice, method, "/nowhere/x.md").await;
-        assert_eq!(through_link.status(), 403);
-        assert_eq!(missing.status(), 403);
+        common::assert_refused(through_link, 403, ErrorCode::Forbidden).await;
+        common::assert_refused(missing, 403, ErrorCode::Forbidden).await;
     }
     let through_link = set_acl_as(&alice, "/hidden/l", vec![user("alice", true)]).await;
-    assert_eq!(through_link.status(), 403);
+    common::assert_refused(through_link, 403, ErrorCode::Forbidden).await;
     assert_eq!(
         count(
             &app,
@@ -395,15 +423,15 @@ async fn admin_tokens_keep_their_paths_restriction() {
         "/a/out/f.md",
         "/a/to-file/x",
     ];
+    let scoped_actor = app.with_token(&scoped);
     for path in outside {
         for method in [Method::PUT, Method::GET, Method::DELETE] {
-            assert_eq!(
-                acl_request(&app.with_token(&scoped), method.clone(), path)
-                    .await
-                    .status(),
+            common::assert_refused(
+                acl_request(&scoped_actor, method, path).await,
                 403,
-                "{method} {path}"
-            );
+                ErrorCode::Forbidden,
+            )
+            .await;
         }
     }
     assert_eq!(
@@ -422,7 +450,7 @@ async fn admin_tokens_keep_their_paths_restriction() {
         (Method::DELETE, 204),
     ] {
         assert_eq!(
-            acl_request(&app.with_token(&scoped), method.clone(), "/a/in.md")
+            acl_request(&scoped_actor, method.clone(), "/a/in.md")
                 .await
                 .status(),
             expected,

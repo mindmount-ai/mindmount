@@ -1,7 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse};
-use agent_fs_proto::error::{ApiError, ErrorCode};
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count};
@@ -106,19 +106,33 @@ async fn link_to_a_link_is_flattened() {
 async fn invalid_links_are_rejected() {
     let app = TestApp::spawn().await;
     app.root().put_text("/a/f.md", "x").await;
-    assert_eq!(
-        link(&app, "/a/sub/l", "/a", false).await.status(),
+    // target is an ancestor
+    common::assert_refused(
+        link(&app, "/a/sub/l", "/a", false).await,
         400,
-        "target is an ancestor"
-    );
-    assert_eq!(link(&app, "/l", "/missing", false).await.status(), 404);
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        link(&app, "/l", "/missing", false).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     app.root().put_text("/taken.md", "x").await;
-    assert_eq!(link(&app, "/taken.md", "/a", false).await.status(), 409);
-    assert_eq!(
-        link(&app, "/a", "/a/f.md", false).await.status(),
+    common::assert_refused(
+        link(&app, "/taken.md", "/a", false).await,
         409,
-        "path has descendants"
-    );
+        ErrorCode::AlreadyExists,
+    )
+    .await;
+    // path has descendants
+    common::assert_refused(
+        link(&app, "/a", "/a/f.md", false).await,
+        409,
+        ErrorCode::AlreadyExists,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -150,10 +164,25 @@ async fn deleting_a_link_keeps_the_target() {
     app.root().put_text("/real.md", "x").await;
     link(&app, "/alias.md", "/real.md", false).await;
     assert_eq!(unlink(&app.root(), "/alias.md").await.status(), 204);
-    assert_eq!(app.root().get_file("/alias.md").await.status(), 404);
+    common::assert_refused(
+        app.root().get_file("/alias.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(app.root().get_file("/real.md").await.status(), 200);
-    assert_eq!(unlink(&app.root(), "/real.md").await.status(), 400);
-    assert_eq!(unlink(&app.root(), "/missing").await.status(), 404);
+    common::assert_refused(
+        unlink(&app.root(), "/real.md").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        unlink(&app.root(), "/missing").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(
         count(
             &app,
@@ -180,8 +209,13 @@ async fn links_through_a_hidden_link_need_admin_and_land_on_the_target() {
         .send()
         .await
         .unwrap();
-    assert_eq!(denied.status(), 403);
-    assert_eq!(unlink(&app.user("alice"), "/hidden/l").await.status(), 403);
+    common::assert_refused(denied, 403, ErrorCode::Forbidden).await;
+    common::assert_refused(
+        unlink(&app.user("alice"), "/hidden/l").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE kind = 'link'").await,
         1,
@@ -230,34 +264,35 @@ async fn admin_tokens_keep_their_paths_restriction_on_links() {
     app.db_insert_link("/secret/l", "/a/t.md", false).await;
 
     let refused = [
-        ("/b-link", "/a/t.md", "link path outside"),
-        ("/a/l", "/secret/f.md", "target outside"),
-        ("/a/l", "/b/x", "target behind a file outside"),
-        (
-            "/a/out/l",
-            "/a/t.md",
-            "link path behind a link out of paths",
-        ),
-        ("/a/l", "/a/out", "target flattens to a path outside"),
-        ("/a/l", "/a/out/f.md", "target through a link out of paths"),
+        // link path outside
+        ("/b-link", "/a/t.md"),
+        // target outside
+        ("/a/l", "/secret/f.md"),
+        // target behind a file outside
+        ("/a/l", "/b/x"),
+        // link path behind a link out of paths
+        ("/a/out/l", "/a/t.md"),
+        // target flattens to a path outside
+        ("/a/l", "/a/out"),
+        // target through a link out of paths
+        ("/a/l", "/a/out/f.md"),
     ];
-    for (path, target, case) in refused {
-        assert_eq!(
-            link_request(&app.with_token(&scoped), Method::POST, path, target)
-                .await
-                .status(),
+    let scoped_actor = app.with_token(&scoped);
+    for (path, target) in refused {
+        common::assert_refused(
+            link_request(&scoped_actor, Method::POST, path, target).await,
             403,
-            "{case}"
-        );
+            ErrorCode::Forbidden,
+        )
+        .await;
     }
     for path in ["/secret/l", "/a/out/l"] {
-        assert_eq!(
-            link_request(&app.with_token(&scoped), Method::DELETE, path, "/")
-                .await
-                .status(),
+        common::assert_refused(
+            link_request(&scoped_actor, Method::DELETE, path, "/").await,
             403,
-            "delete {path}"
-        );
+            ErrorCode::Forbidden,
+        )
+        .await;
     }
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE kind = 'link'").await,
@@ -266,13 +301,13 @@ async fn admin_tokens_keep_their_paths_restriction_on_links() {
     );
 
     assert_eq!(
-        link_request(&app.with_token(&scoped), Method::POST, "/a/in", "/a/t.md")
+        link_request(&scoped_actor, Method::POST, "/a/in", "/a/t.md")
             .await
             .status(),
         201
     );
     assert_eq!(
-        link_request(&app.with_token(&scoped), Method::DELETE, "/a/in", "/")
+        link_request(&scoped_actor, Method::DELETE, "/a/in", "/")
             .await
             .status(),
         204
@@ -318,14 +353,11 @@ async fn stat_on_a_link_follows_the_visibility_rules() {
     let alice = app.user("alice");
 
     let hidden = alice.stat("/hidden/l").await;
-    assert_eq!(hidden.status(), 404, "the link itself is unreadable");
-    let body: serde_json::Value = hidden.json().await.unwrap();
-    assert_eq!(body["path"], "/hidden/l");
-    assert_eq!(
-        alice.stat("/to-vault").await.status(),
-        404,
-        "the target is unreadable"
-    );
+    // the link itself is unreadable
+    let error = common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
+    assert_eq!(error.path.as_deref(), Some("/hidden/l"));
+    // the target is unreadable
+    common::assert_refused(alice.stat("/to-vault").await, 404, ErrorCode::NotFound).await;
     let visible: EntryMeta = alice.stat("/visible").await.json().await.unwrap();
     assert_eq!(visible.kind, NodeKind::Link);
     assert!(visible.can_write);
@@ -343,17 +375,16 @@ async fn stat_hides_links_whose_target_is_outside_the_token_paths() {
     app.db_insert_link("/a/out", "/secret", true).await;
     app.db_insert_link("/a/in", "/a/t.md", false).await;
     let scoped = issuer.token(&app.tenant, "alice", ADMIN_SCOPES, Some(&["/a"]));
-    let stat_status = |path: &'static str| {
-        app.client
-            .get(app.url("/v1/stat"))
-            .query(&[("path", path)])
-            .bearer_auth(&scoped)
-            .send()
-    };
+    let scoped_actor = app.with_token(&scoped);
 
-    assert_eq!(stat_status("/a/out").await.unwrap().status(), 404);
-    assert_eq!(stat_status("/a/out/f.md").await.unwrap().status(), 403);
-    let inside: EntryMeta = stat_status("/a/in").await.unwrap().json().await.unwrap();
+    common::assert_refused(scoped_actor.stat("/a/out").await, 404, ErrorCode::NotFound).await;
+    common::assert_refused(
+        scoped_actor.stat("/a/out/f.md").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    let inside: EntryMeta = scoped_actor.stat("/a/in").await.json().await.unwrap();
     assert_eq!(inside.kind, NodeKind::Link);
 }
 
@@ -462,9 +493,7 @@ async fn a_write_through_a_link_cannot_store_a_path_over_the_limit() {
         .root()
         .put_text(&format!("/l/{}", "n".repeat(250)), "x")
         .await;
-    assert_eq!(written.status(), 400);
-    let error: ApiError = written.json().await.unwrap();
-    assert_eq!(error.code, ErrorCode::InvalidPath);
+    common::assert_refused(written, 400, ErrorCode::InvalidPath).await;
     assert_eq!(
         count(
             &app,

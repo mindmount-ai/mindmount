@@ -1,6 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{AclEntry, PrincipalType, PutAnchorRequest, SetAclRequest};
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
@@ -69,7 +70,12 @@ async fn deleting_a_carrier_anchor_restores_inheritance() {
         .send()
         .await
         .unwrap();
-    assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 404);
+    common::assert_refused(
+        app.user("alice").get_file("/team/x.md").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 
     assert_eq!(delete_anchor(&app, "/team").await.status(), 204);
     assert_eq!(app.user("alice").get_file("/team/x.md").await.status(), 200);
@@ -140,10 +146,30 @@ async fn anchor_changes_write_policy_audit_rows() {
 async fn invalid_anchor_operations() {
     let app = TestApp::spawn().await;
     app.root().put_text("/f.md", "x").await;
-    assert_eq!(put_anchor(&app, "/f.md", None).await.status(), 400);
-    assert_eq!(delete_anchor(&app, "/").await.status(), 400);
-    assert_eq!(delete_anchor(&app, "/f.md").await.status(), 400);
-    assert_eq!(delete_anchor(&app, "/missing").await.status(), 400);
+    common::assert_refused(
+        put_anchor(&app, "/f.md", None).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_anchor(&app, "/").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_anchor(&app, "/f.md").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_anchor(&app, "/missing").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -151,7 +177,12 @@ async fn an_anchor_with_links_cannot_be_deleted() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/team").await;
     app.db_insert_link("/l", "/team", true).await;
-    assert_eq!(delete_anchor(&app, "/team").await.status(), 400);
+    common::assert_refused(
+        delete_anchor(&app, "/team").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/team'").await,
         1
@@ -174,7 +205,7 @@ async fn anchor_changes_through_a_link_apply_to_the_target() {
         .send()
         .await
         .unwrap();
-    assert_eq!(denied.status(), 403);
+    common::assert_refused(denied, 403, ErrorCode::Forbidden).await;
     assert_eq!(
         count(
             &app,
@@ -226,15 +257,15 @@ async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
         .await;
     app.db_insert_link("/a/out", "/secret", true).await;
 
+    let scoped_actor = app.with_token(&scoped);
     for path in ["/secret", "/secret/f.md/x", "/a/out", "/b"] {
         for method in [Method::PUT, Method::DELETE] {
-            assert_eq!(
-                anchor_request(&app.with_token(&scoped), method.clone(), path)
-                    .await
-                    .status(),
+            common::assert_refused(
+                anchor_request(&scoped_actor, method, path).await,
                 403,
-                "{method} {path}"
-            );
+                ErrorCode::Forbidden,
+            )
+            .await;
         }
     }
     assert_eq!(
@@ -252,13 +283,13 @@ async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
     );
 
     assert_eq!(
-        anchor_request(&app.with_token(&scoped), Method::PUT, "/a/inside")
+        anchor_request(&scoped_actor, Method::PUT, "/a/inside")
             .await
             .status(),
         200
     );
     assert_eq!(
-        anchor_request(&app.with_token(&scoped), Method::DELETE, "/a/inside")
+        anchor_request(&scoped_actor, Method::DELETE, "/a/inside")
             .await
             .status(),
         204

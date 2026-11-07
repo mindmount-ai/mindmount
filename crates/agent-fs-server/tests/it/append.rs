@@ -3,6 +3,7 @@
 
 use crate::common;
 
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use agent_fs_server::blobs::BlobKey;
@@ -132,7 +133,12 @@ async fn a_blob_that_cannot_be_read_back_is_a_server_error_not_a_bad_request() {
 async fn append_needs_a_current_if_match() {
     let app = TestApp::spawn().await;
     let etag = etag_of(&app.root().put_text("/f.md", "a").await);
-    assert_eq!(append(&app.root(), "/f.md", None, "b").await.status(), 400);
+    common::assert_refused(
+        append(&app.root(), "/f.md", None, "b").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
     let create_only = app
         .root()
         .request(Method::POST, &append_url("/f.md"))
@@ -141,40 +147,42 @@ async fn append_needs_a_current_if_match() {
         .send()
         .await
         .unwrap();
-    assert_eq!(create_only.status(), 400);
+    common::assert_refused(create_only, 400, ErrorCode::InvalidRequest).await;
     app.root().put_text("/f.md", "changed").await;
-    assert_eq!(
-        append(&app.root(), "/f.md", Some(&etag), "b")
-            .await
-            .status(),
-        412
-    );
+    common::assert_refused(
+        append(&app.root(), "/f.md", Some(&etag), "b").await,
+        412,
+        ErrorCode::VersionConflict,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn append_answers_like_a_read_for_what_is_not_a_writable_file() {
     let app = TestApp::spawn().await;
     let tag = "\"00000000-0000-0000-0000-000000000000:1\"";
-    assert_eq!(
-        append(&app.root(), "/nope.md", Some(tag), "b")
-            .await
-            .status(),
-        404
-    );
+    common::assert_refused(
+        append(&app.root(), "/nope.md", Some(tag), "b").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     app.root().put_text("/dir/f.md", "a").await;
-    assert_eq!(
-        append(&app.root(), "/dir", Some(tag), "b").await.status(),
-        409
-    );
+    common::assert_refused(
+        append(&app.root(), "/dir", Some(tag), "b").await,
+        409,
+        ErrorCode::IsADirectory,
+    )
+    .await;
 
     let etag = etag_of(&app.root().put_text("/private/s.md", "a").await);
     app.restrict("/private", "bob").await;
-    assert_eq!(
-        append(&app.user("alice"), "/private/s.md", Some(&etag), "b")
-            .await
-            .status(),
-        404
-    );
+    common::assert_refused(
+        append(&app.user("alice"), "/private/s.md", Some(&etag), "b").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 
     let plain_post = app
         .root()
@@ -183,7 +191,7 @@ async fn append_answers_like_a_read_for_what_is_not_a_writable_file() {
         .send()
         .await
         .unwrap();
-    assert_eq!(plain_post.status(), 400);
+    common::assert_refused(plain_post, 400, ErrorCode::InvalidRequest).await;
 }
 
 #[tokio::test]
@@ -191,7 +199,7 @@ async fn append_beyond_the_file_size_limit_is_413() {
     let app = TestApp::spawn_with(|config| config.limits.upload.max_file_bytes = 100).await;
     let etag = etag_of(&app.root().put_text("/f.md", &"a".repeat(90)).await);
     let response = append(&app.root(), "/f.md", Some(&etag), "b".repeat(20)).await;
-    assert_eq!(response.status(), 413);
+    common::assert_refused(response, 413, ErrorCode::TooLarge).await;
 }
 
 #[tokio::test]
@@ -242,5 +250,5 @@ async fn a_put_reusing_an_appends_key_is_not_replayed_the_appends_result() {
         .send()
         .await
         .unwrap();
-    assert_eq!(put.status(), 412);
+    common::assert_refused(put, 412, ErrorCode::VersionConflict).await;
 }

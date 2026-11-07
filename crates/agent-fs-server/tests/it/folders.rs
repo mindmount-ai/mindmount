@@ -3,6 +3,7 @@ use crate::common;
 use agent_fs_proto::api::{
     AclEntry, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, SetAclRequest,
 };
+use agent_fs_proto::error::ErrorCode;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, p};
 use reqwest::Method;
 
@@ -113,7 +114,12 @@ async fn writers_delete_anchors_and_links_but_read_only_parts_block_everything()
         .await
         .unwrap();
     assert!(set.status().is_success());
-    assert_eq!(delete_folder(app.user("alice"), "/e").await.status(), 403);
+    common::assert_refused(
+        delete_folder(app.user("alice"), "/e").await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/e/a.md'").await,
         1
@@ -155,10 +161,30 @@ async fn invalid_targets() {
     app.root().put_text("/f.md", "x").await;
     app.root().put_text("/real/r.md", "x").await;
     app.link("/ref", "/real", false).await;
-    assert_eq!(delete_folder(app.root(), "/").await.status(), 400);
-    assert_eq!(delete_folder(app.root(), "/f.md").await.status(), 400);
-    assert_eq!(delete_folder(app.root(), "/ref").await.status(), 400);
-    assert_eq!(delete_folder(app.root(), "/missing").await.status(), 404);
+    common::assert_refused(
+        delete_folder(app.root(), "/").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_folder(app.root(), "/f.md").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_folder(app.root(), "/ref").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_folder(app.root(), "/missing").await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE kind <> 'dir'").await,
         3
@@ -188,8 +214,8 @@ async fn hidden_targets_answer_not_found() {
         ("/hidden-dir/ref", "a hidden link"),
         ("/hidden-dir/ref/sub", "a folder through a hidden link"),
     ];
-    for (path, case) in cases {
-        assert_eq!(delete_folder(alice(), path).await.status(), 404, "{case}");
+    for (path, _case) in cases {
+        common::assert_refused(delete_folder(alice(), path).await, 404, ErrorCode::NotFound).await;
     }
     assert_eq!(
         count(
@@ -199,11 +225,18 @@ async fn hidden_targets_answer_not_found() {
         .await,
         0
     );
-    assert_eq!(delete_folder(app.root(), "/secret.md").await.status(), 400);
-    assert_eq!(
-        delete_folder(app.root(), "/hidden-dir/ref").await.status(),
-        400
-    );
+    common::assert_refused(
+        delete_folder(app.root(), "/secret.md").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        delete_folder(app.root(), "/hidden-dir/ref").await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
     assert_eq!(
         delete_folder(app.root(), "/hidden-dir/ref/sub")
             .await
@@ -243,12 +276,13 @@ async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
         ("/b", "a folder outside paths"),
         ("/a/out/sub", "a folder through a link out of paths"),
     ];
-    for (path, case) in refused {
-        assert_eq!(
-            delete_folder(app.with_token(&scoped), path).await.status(),
+    for (path, _case) in refused {
+        common::assert_refused(
+            delete_folder(app.with_token(&scoped), path).await,
             403,
-            "{case}"
-        );
+            ErrorCode::Forbidden,
+        )
+        .await;
     }
     assert_eq!(
         count(&app, "SELECT count(*) FROM changes WHERE op = 'delete'").await,

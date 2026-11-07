@@ -1,6 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{MoveRequest, MoveResponse};
+use agent_fs_proto::error::ErrorCode;
 use common::{
     Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p,
 };
@@ -39,7 +40,7 @@ async fn renames_a_file_with_audit() {
         ("/a.md", "/b/c.md")
     );
     assert_eq!(text(&app.root(), "/b/c.md").await, "x");
-    assert_eq!(app.root().get_file("/a.md").await.status(), 404);
+    common::assert_refused(app.root().get_file("/a.md").await, 404, ErrorCode::NotFound).await;
     assert_eq!(
         count(
             &app,
@@ -73,14 +74,13 @@ async fn folder_move_keeps_inner_carriers_and_rehomes_inherited_acls() {
         200,
         "inherited from destination"
     );
-    assert_eq!(
-        app.user("carol")
-            .get_file("/dst/moved/locked/c.md")
-            .await
-            .status(),
+    // inner carrier kept
+    common::assert_refused(
+        app.user("carol").get_file("/dst/moved/locked/c.md").await,
         404,
-        "inner carrier kept"
-    );
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(
         app.user("bob")
             .get_file("/dst/moved/locked/c.md")
@@ -106,24 +106,53 @@ async fn rejects_bad_moves() {
     app.root().put_text("/a/x.md", "x").await;
     app.root().put_text("/b.md", "x").await;
     app.root().put_text("/c.md", "y").await;
-    assert_eq!(mv(&app, "/a", "/a/inside", false).await.status(), 400);
-    assert_eq!(mv(&app, "/b.md", "/b.md", true).await.status(), 400);
-    assert_eq!(mv(&app, "/", "/z", false).await.status(), 400);
-    assert_eq!(mv(&app, "/b.md", "/c.md", false).await.status(), 409);
-    assert_eq!(
-        mv(&app, "/a", "/c.md", true).await.status(),
+    common::assert_refused(
+        mv(&app, "/a", "/a/inside", false).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        mv(&app, "/b.md", "/b.md", true).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        mv(&app, "/", "/z", false).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    common::assert_refused(
+        mv(&app, "/b.md", "/c.md", false).await,
         409,
-        "overwrite is file onto file only"
-    );
-    assert_eq!(
-        mv(&app, "/c.md", "/a", true).await.status(),
+        ErrorCode::AlreadyExists,
+    )
+    .await;
+    // overwrite is file onto file only
+    common::assert_refused(
+        mv(&app, "/a", "/c.md", true).await,
         409,
-        "a folder is never overwritten"
-    );
-    assert_eq!(mv(&app, "/missing", "/z", false).await.status(), 404);
+        ErrorCode::AlreadyExists,
+    )
+    .await;
+    // a folder is never overwritten
+    common::assert_refused(
+        mv(&app, "/c.md", "/a", true).await,
+        409,
+        ErrorCode::AlreadyExists,
+    )
+    .await;
+    common::assert_refused(
+        mv(&app, "/missing", "/z", false).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(mv(&app, "/b.md", "/c.md", true).await.status(), 200);
     assert_eq!(text(&app.root(), "/c.md").await, "x");
-    assert_eq!(app.root().get_file("/b.md").await.status(), 404);
+    common::assert_refused(app.root().get_file("/b.md").await, 404, ErrorCode::NotFound).await;
     assert_carrier_invariant(&app).await;
 }
 
@@ -135,7 +164,7 @@ async fn all_or_nothing_when_part_of_the_subtree_is_read_only() {
     app.db_make_carrier("/src/ro", &[("user", "alice", true, false)])
         .await;
     let response = move_as(&app.user("alice"), "/src", "/dst", false).await;
-    assert_eq!(response.status(), 403);
+    common::assert_refused(response, 403, ErrorCode::Forbidden).await;
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path LIKE '/src/%'").await,
         3
@@ -155,13 +184,13 @@ async fn links_follow_moved_targets_and_cannot_end_inside_them() {
     );
     assert_eq!(text(&app.root(), "/team-root/p-1/t.md").await, "hi");
 
-    assert_eq!(
-        mv(&app, "/team-root", "/archive/p-1/team-root", false)
-            .await
-            .status(),
+    // link would sit inside its target
+    common::assert_refused(
+        mv(&app, "/team-root", "/archive/p-1/team-root", false).await,
         400,
-        "link would sit inside its target"
-    );
+        ErrorCode::InvalidRequest,
+    )
+    .await;
     assert_eq!(
         app.root().get_file("/team-root/p-1/t.md").await.status(),
         200,
@@ -189,11 +218,13 @@ async fn overwriting_a_file_that_is_its_own_carrier_inherits_the_destination_fol
         .await;
     assert_eq!(mv(&app, "/a.md", "/dst/f.md", true).await.status(), 200);
     assert_eq!(text(&app.user("carol"), "/dst/f.md").await, "new");
-    assert_eq!(
-        app.user("bob").get_file("/dst/f.md").await.status(),
+    // the replaced file's entries are gone
+    common::assert_refused(
+        app.user("bob").get_file("/dst/f.md").await,
         404,
-        "the replaced file's entries are gone"
-    );
+        ErrorCode::NotFound,
+    )
+    .await;
     assert_eq!(
         count(
             &app,
@@ -212,7 +243,7 @@ async fn rejects_a_move_whose_rebased_paths_get_too_long() {
     app.root().put_text(&format!("{deep}/f.md"), "x").await;
     let destination = format!("/{}/{}", "y".repeat(250), "z".repeat(250));
     let response = mv(&app, "/a", &destination, false).await;
-    assert_eq!(response.status(), 400);
+    common::assert_refused(response, 400, ErrorCode::InvalidPath).await;
     assert_eq!(
         app.root().get_file(&format!("{deep}/f.md")).await.status(),
         200,
@@ -280,21 +311,24 @@ async fn hidden_sources_and_destinations_answer_not_found() {
         ("/mine.md", "/hidden-dir/ref/x.md", "into a hidden link"),
         ("/mine.md", "/secret.md", "onto a hidden file"),
     ];
-    for (from, to, case) in cases {
+    for (from, to, _case) in cases {
         for overwrite in [false, true] {
-            assert_eq!(
-                move_as(&alice, from, to, overwrite).await.status(),
+            common::assert_refused(
+                move_as(&alice, from, to, overwrite).await,
                 404,
-                "{case} (overwrite: {overwrite})"
-            );
+                ErrorCode::NotFound,
+            )
+            .await;
         }
     }
     for to in ["/implicit", "/anchored", "/secret.md"] {
-        assert_eq!(
-            mv(&app, "/mine.md", to, false).await.status(),
+        // exists for a caller who can see it
+        common::assert_refused(
+            mv(&app, "/mine.md", to, false).await,
             409,
-            "{to} exists for a caller who can see it"
-        );
+            ErrorCode::AlreadyExists,
+        )
+        .await;
     }
     assert_eq!(text(&app.user("bob"), "/secret.md").await, "x");
     assert_eq!(
@@ -314,19 +348,19 @@ async fn a_link_inside_its_hidden_target_answers_not_found() {
         .await;
 
     let alice = app.user("alice");
-    assert_eq!(
-        move_as(&alice, "/team-root", "/projects/p-1/open/x", false)
-            .await
-            .status(),
+    // the link's target is hidden from alice
+    common::assert_refused(
+        move_as(&alice, "/team-root", "/projects/p-1/open/x", false).await,
         404,
-        "the link's target is hidden from alice"
-    );
-    assert_eq!(
-        mv(&app, "/team-root", "/projects/p-1/open/x", false)
-            .await
-            .status(),
-        400
-    );
+        ErrorCode::NotFound,
+    )
+    .await;
+    common::assert_refused(
+        mv(&app, "/team-root", "/projects/p-1/open/x", false).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
     assert_eq!(
         count(
             &app,
@@ -346,13 +380,13 @@ async fn overwrite_needs_write_access_on_the_carrier_the_file_ends_up_with() {
         .await;
     app.db_make_carrier("/dst/f.md", &[("user", "alice", true, true)])
         .await;
-    assert_eq!(
-        move_as(&app.user("alice"), "/a.md", "/dst/f.md", true)
-            .await
-            .status(),
+    // the moved file would inherit /dst, which alice cannot write
+    common::assert_refused(
+        move_as(&app.user("alice"), "/a.md", "/dst/f.md", true).await,
         403,
-        "the moved file would inherit /dst, which alice cannot write"
-    );
+        ErrorCode::Forbidden,
+    )
+    .await;
     assert_eq!(text(&app.root(), "/a.md").await, "new");
     assert_eq!(text(&app.user("alice"), "/dst/f.md").await, "old");
     assert_eq!(
@@ -374,16 +408,20 @@ async fn a_read_only_destination_refuses_moves() {
     app.db_make_carrier("/ro", &[("user", "alice", true, false)])
         .await;
     let alice = app.user("alice");
-    assert_eq!(
-        move_as(&alice, "/src", "/ro/src", false).await.status(),
+    // a writable subtree into a read-only folder
+    common::assert_refused(
+        move_as(&alice, "/src", "/ro/src", false).await,
         403,
-        "a writable subtree into a read-only folder"
-    );
-    assert_eq!(
-        move_as(&alice, "/mine.md", "/ro/f.md", true).await.status(),
+        ErrorCode::Forbidden,
+    )
+    .await;
+    // overwriting a readable file alice cannot write
+    common::assert_refused(
+        move_as(&alice, "/mine.md", "/ro/f.md", true).await,
         403,
-        "overwriting a readable file alice cannot write"
-    );
+        ErrorCode::Forbidden,
+    )
+    .await;
     assert_eq!(text(&alice, "/ro/f.md").await, "old");
     assert_eq!(
         count(
@@ -429,21 +467,21 @@ async fn tokens_keep_their_paths_restriction_on_moves() {
             "destination through a link out of paths",
         ),
     ];
-    for (from, to, case) in refused {
-        assert_eq!(
-            move_as(&app.with_token(&scoped), from, to, false)
-                .await
-                .status(),
+    let scoped_actor = app.with_token(&scoped);
+    for (from, to, _case) in refused {
+        common::assert_refused(
+            move_as(&scoped_actor, from, to, false).await,
             403,
-            "{case}"
-        );
+            ErrorCode::Forbidden,
+        )
+        .await;
     }
     assert_eq!(
         count(&app, "SELECT count(*) FROM changes WHERE op = 'move'").await,
         0
     );
     assert_eq!(
-        move_as(&app.with_token(&scoped), "/a/f.md", "/a/moved.md", false)
+        move_as(&scoped_actor, "/a/f.md", "/a/moved.md", false)
             .await
             .status(),
         200
@@ -484,7 +522,7 @@ async fn a_stale_target_condition_is_412_and_moves_nothing() {
     let target = etag_of(&app.root().put_text("/doc.md", "old").await);
     app.root().put_text("/doc.md", "someone else").await;
     let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(&target)).await;
-    assert_eq!(moved.status(), 412);
+    common::assert_refused(moved, 412, ErrorCode::VersionConflict).await;
     assert_eq!(text(&app.root(), "/doc.md").await, "someone else");
     assert_eq!(app.root().get_file("/tmp.md").await.status(), 200);
 }
@@ -495,7 +533,7 @@ async fn a_target_condition_on_a_free_destination_is_412() {
     app.root().put_text("/tmp.md", "new").await;
     let tag = "\"00000000-0000-0000-0000-000000000000:1\"";
     let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(tag)).await;
-    assert_eq!(moved.status(), 412);
+    common::assert_refused(moved, 412, ErrorCode::VersionConflict).await;
 }
 
 #[tokio::test]
@@ -505,9 +543,9 @@ async fn a_target_condition_needs_overwrite_and_a_valid_tag() {
     let target = etag_of(&app.root().put_text("/doc.md", "old").await);
     let without_overwrite =
         conditional_move(app.root(), "/tmp.md", "/doc.md", false, Some(&target)).await;
-    assert_eq!(without_overwrite.status(), 400);
+    common::assert_refused(without_overwrite, 400, ErrorCode::InvalidRequest).await;
     let malformed = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some("x")).await;
-    assert_eq!(malformed.status(), 400);
+    common::assert_refused(malformed, 400, ErrorCode::InvalidRequest).await;
 }
 
 #[tokio::test]
@@ -532,6 +570,6 @@ async fn a_target_condition_on_a_hidden_destination_answers_like_without_it() {
         Some(&hidden),
     )
     .await;
-    assert_eq!(plain.status(), 404);
-    assert_eq!(conditional.status(), 404);
+    common::assert_refused(plain, 404, ErrorCode::NotFound).await;
+    common::assert_refused(conditional, 404, ErrorCode::NotFound).await;
 }
