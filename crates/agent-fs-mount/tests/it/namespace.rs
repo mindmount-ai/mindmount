@@ -219,7 +219,7 @@ async fn a_read_only_mount_refuses_namespace_changes() {
 
 // Concurrency model rule 1: name changes wait for an upload of the same file.
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_name() {
     let h = Harness::new().await;
     h.put("/draft.txt", "v1").await;
@@ -259,7 +259,7 @@ async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_folder_rename_waits_for_an_upload_inside_it() {
     let h = Harness::new().await;
     h.put("/d/a.txt", "old").await;
@@ -293,7 +293,7 @@ async fn a_folder_rename_waits_for_an_upload_inside_it() {
     assert!(h.server_lacks("/d/a.txt").await);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;

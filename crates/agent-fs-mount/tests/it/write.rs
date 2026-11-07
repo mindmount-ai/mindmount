@@ -409,7 +409,7 @@ async fn a_reader_sees_unsaved_changes_to_an_existing_file() {
 
 // Concurrency model rule 1: one write state per file, set up under the file's InodeLock.
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_opens_for_write_share_one_buffer() {
     let h = Harness::new().await;
     h.put("/shared.txt", "....").await;
@@ -724,7 +724,7 @@ async fn saving_a_large_file_does_not_copy_it_into_the_content_cache() {
     assert!(whole.is_empty(), "{whole:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn getattr_during_an_upload_reports_the_size_being_written() {
     let h = Harness::new().await;
     let (root, name) = h.parent_and_name("/up.txt").await;

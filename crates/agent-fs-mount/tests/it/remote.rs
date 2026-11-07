@@ -52,7 +52,7 @@ async fn an_unreachable_server_is_reported_and_fails_fast() {
     assert!(remote.health().is_known_down());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn releases_its_permit_after_every_request() {
     /// Ten local stats finish well within this; a request that kept its permit blocks the
     /// others past it.
@@ -86,7 +86,7 @@ async fn releases_its_permit_after_every_request() {
     assert_eq!(remote.counts()[RequestKind::Stat], 10);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_mount_never_has_more_than_max_in_flight_requests_outstanding() {
     const MAX_IN_FLIGHT: usize = 2;
     const LOOKUPS: usize = 5;

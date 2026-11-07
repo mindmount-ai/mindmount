@@ -190,7 +190,7 @@ async fn a_lost_append_response_is_replayed_once_and_later_bytes_follow() {
 
 /// An open that waits behind a handle's failing switch to whole-file must not join the
 /// state that failure marked lost: it starts from the server's current content.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
     let h = Harness::new().await;
     h.put("/f.txt", "a\n").await;

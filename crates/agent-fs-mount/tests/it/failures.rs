@@ -169,7 +169,7 @@ async fn shutdown_does_not_count_an_unlinked_files_buffer_as_saved() {
     assert!(h.server_lacks("/gone.txt").await);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_saves_every_dirty_buffer_at_once() {
     let h = Harness::new().await;
     dirty_file(&h, "one.txt", b"1").await;

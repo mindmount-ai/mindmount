@@ -209,7 +209,7 @@ async fn a_read_spanning_chunks_and_past_eof_is_clamped() {
     h.core.release(opened.fh).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_reads_of_one_chunk_send_one_request() {
     let h = large_harness().await;
     let data = pattern(4 * MIB, 6);
@@ -238,7 +238,7 @@ async fn concurrent_reads_of_one_chunk_send_one_request() {
 }
 
 /// The kernel reads in pieces smaller than a chunk, several in flight at once.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sequential_read_with_reads_in_flight_fetches_each_chunk_once() {
     let h = large_harness().await;
     let data = pattern(4 * MIB, 7);
