@@ -363,17 +363,8 @@ async fn wait_for_blocked_node_insert() {
 async fn writes_through_a_folder_link_land_at_the_target() {
     let app = TestApp::spawn().await;
     app.root().put_text("/projects/p-1/seed.md", "x").await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '/projects/p-1', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '/me/p-1', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/projects/p-1'), true,
-                acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
+    app.db_insert_anchor("/projects/p-1").await;
+    app.db_insert_link("/me/p-1", "/projects/p-1", true).await;
     assert_eq!(
         app.root().put_text("/me/p-1/new.md", "x").await.status(),
         201
@@ -388,26 +379,12 @@ async fn writes_through_a_folder_link_land_at_the_target() {
     );
 }
 
-/// `/shared` holds the file `f.md`; `/me/l` links to `/shared` and inherits `link_carrier`'s ACL
-/// (the root's when `None`).
-async fn link_to_shared_file(app: &TestApp, link_carrier: Option<&str>) {
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '/shared', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         SELECT $1, '/shared/f.md', 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
-    let carrier_path = link_carrier.unwrap_or("/");
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '/me/l', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/shared'), true,
-                acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '{carrier_path}'"
-    ))
-    .await;
+/// `/shared` holds the file `f.md`; `/me/l` links to `/shared` and inherits the carrier of its
+/// nearest node: `/me` when the test made it a carrier, else the root.
+async fn link_to_shared_file(app: &TestApp) {
+    app.db_insert_anchor("/shared").await;
+    app.db_insert_file("/shared/f.md").await;
+    app.db_insert_link("/me/l", "/shared", true).await;
 }
 
 #[tokio::test]
@@ -415,7 +392,7 @@ async fn structural_errors_through_an_unreadable_link_are_not_revealed() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/me", &[("user", "bob", true, true)])
         .await;
-    link_to_shared_file(&app, Some("/me")).await;
+    link_to_shared_file(&app).await;
 
     let hidden = app.user("alice").put_text("/me/l/f.md/x", "x").await;
     assert_eq!(
@@ -433,7 +410,7 @@ async fn structural_errors_through_an_unreadable_link_are_not_revealed() {
 #[tokio::test]
 async fn structural_errors_outside_the_token_paths_are_not_revealed() {
     let (app, issuer) = TestApp::spawn_jwt().await;
-    link_to_shared_file(&app, None).await;
+    link_to_shared_file(&app).await;
     let put_as = |paths: Option<&[&str]>| {
         app.client
             .put(app.url(&Actor::file_url("/me/l/f.md/x")))

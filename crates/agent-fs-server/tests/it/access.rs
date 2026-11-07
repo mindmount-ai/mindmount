@@ -36,25 +36,6 @@ async fn check_path(app: &TestApp, who: &Caller, path: &str, need: Need) -> Resu
         .map_err(|e| e.code)
 }
 
-async fn add_shared_dir(app: &TestApp) {
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '/shared', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
-}
-
-/// A traversing link at `link_path` to `/shared`, governed by the carrier at `carrier_path`.
-async fn add_link_to_shared(app: &TestApp, link_path: &str, carrier_path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '{link_path}', 'link', s.id, true, p.id, 't', 't'
-         FROM nodes s, nodes p
-         WHERE s.tenant_id = $1 AND s.path = '/shared' AND p.tenant_id = $1 AND p.path = '{carrier_path}'"
-    ))
-    .await;
-}
-
 #[tokio::test]
 async fn default_root_acl_lets_tenant_members_read_and_write() {
     let app = TestApp::spawn().await;
@@ -174,8 +155,8 @@ async fn unreadable_link_hides_a_readable_target() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    add_shared_dir(&app).await;
-    add_link_to_shared(&app, "/private/alias", "/private").await;
+    app.db_insert_anchor("/shared").await;
+    app.db_insert_link("/private/alias", "/shared", true).await;
     let alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
     assert_eq!(
         check_path(&app, &alice, "/shared/doc.md", Need::Read).await,
@@ -192,9 +173,9 @@ async fn hidden_link_resolving_outside_paths_is_not_found_not_forbidden() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    add_shared_dir(&app).await;
-    add_link_to_shared(&app, "/private/alias", "/private").await;
-    add_link_to_shared(&app, "/open-alias", "/").await;
+    app.db_insert_anchor("/shared").await;
+    app.db_insert_link("/private/alias", "/shared", true).await;
+    app.db_insert_link("/open-alias", "/shared", true).await;
 
     let mut alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
     alice.paths = Some(vec![FsPath::parse("/private/alias").unwrap()]);

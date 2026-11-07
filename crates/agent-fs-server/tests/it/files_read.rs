@@ -170,12 +170,7 @@ async fn small_content_with_nul_round_trips() {
 async fn reads_through_a_file_link() {
     let app = TestApp::spawn().await;
     app.root().put_text("/real.md", "target").await;
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '/alias.md', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/real.md'), false,
-                acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
+    app.db_insert_link("/alias.md", "/real.md", false).await;
     assert_eq!(
         app.root().get_file("/alias.md").await.text().await.unwrap(),
         "target"
@@ -184,12 +179,8 @@ async fn reads_through_a_file_link() {
 
 /// A folder link `<carrier_path>/l` to `/shared`, inheriting the carrier at `carrier_path`.
 async fn link_to_shared(app: &TestApp, carrier_path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
-         SELECT $1, '{carrier_path}/l', 'link', (SELECT id FROM nodes WHERE tenant_id = $1 AND path = '/shared'),
-                true, id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '{carrier_path}'"
-    ))
-    .await;
+    app.db_insert_link(&format!("{carrier_path}/l"), "/shared", true)
+        .await;
 }
 
 /// `/shared/sub` is implicit and has a descendant alice can read.

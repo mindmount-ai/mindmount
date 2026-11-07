@@ -260,12 +260,7 @@ async fn folders_that_prefix_a_sibling_name_are_never_skipped() {
 }
 
 async fn link_folder(app: &TestApp, link: &str, target: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '{target}', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'
-         ON CONFLICT DO NOTHING"
-    ))
-    .await;
+    app.db_insert_anchor(target).await;
     app.db_insert_link(link, target, true).await;
 }
 
@@ -342,11 +337,7 @@ async fn stat_reports_files_implicit_folders_and_missing_paths() {
 /// `/shared` is unreadable to alice except for `/shared/d`, so only the descendant fallback
 /// makes it visible. `/hid/l` and `/pub/l` both link to it; alice can read only `/pub`.
 async fn hidden_and_visible_links_to_a_partly_shared_folder(app: &TestApp) {
-    app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         SELECT $1, '/shared/d/f.md', 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
-    )
-    .await;
+    app.db_insert_file("/shared/d/f.md").await;
     app.db_make_carrier("/shared", &[("user", "bob", true, true)])
         .await;
     app.db_make_carrier("/shared/d", &[("user", "alice", true, false)])

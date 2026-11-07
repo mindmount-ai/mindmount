@@ -72,27 +72,11 @@ async fn status_as(actor: &Actor<'_>, route: Route, path: &str) -> reqwest::Resp
     builder.send().await.unwrap()
 }
 
-async fn add_file(app: &TestApp, path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         SELECT $1, '{path}', 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'"
-    ))
-    .await;
-}
-
-async fn add_dir(app: &TestApp, path: &str) {
-    app.owner_sql(&format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-         SELECT $1, '{path}', 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'"
-    ))
-    .await;
-}
-
 #[tokio::test]
 async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
     let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/a"]));
-    add_file(&app, "/b").await;
+    app.db_insert_file("/b").await;
 
     for route in ALL_ROUTES {
         let blocked_by_file = status_with_token(&app, &token, route, "/b/x").await;
@@ -106,8 +90,8 @@ async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
 async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_nothing_there() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
     let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/me"]));
-    add_dir(&app, "/shared").await;
-    add_file(&app, "/shared/f.md").await;
+    app.db_insert_anchor("/shared").await;
+    app.db_insert_file("/shared/f.md").await;
     app.db_insert_link("/me/l", "/shared", true).await;
 
     for route in ALL_ROUTES {
@@ -218,8 +202,8 @@ async fn a_link_loop_behind_an_unreadable_link_is_not_found() {
 #[tokio::test]
 async fn a_hidden_link_to_a_readable_file_neither_reads_nor_deletes_it() {
     let app = TestApp::spawn().await;
-    add_dir(&app, "/shared").await;
-    add_file(&app, "/shared/f.md").await;
+    app.db_insert_anchor("/shared").await;
+    app.db_insert_file("/shared/f.md").await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
     app.db_insert_link("/private/alias", "/shared", true).await;

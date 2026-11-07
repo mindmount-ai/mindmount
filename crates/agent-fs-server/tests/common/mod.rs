@@ -254,18 +254,33 @@ impl TestApp {
         .unwrap();
     }
 
-    /// A dir anchor under the root that inherits the root's carrier, so that links can target
-    /// it.
+    /// A dir anchor that inherits the root's carrier, so that links can target it. Does
+    /// nothing when a node already exists at `path`.
     pub async fn db_insert_anchor(&self, path: &str) {
         let tenant = self.tenant_uuid().await;
-        let pool = self.owner_pool().await;
         sqlx::query(
             "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
-             SELECT $1, $2, 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
+             SELECT $1, $2, 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'
+             ON CONFLICT DO NOTHING",
         )
         .bind(tenant)
         .bind(path)
-        .execute(pool)
+        .execute(self.owner_pool().await)
+        .await
+        .unwrap();
+    }
+
+    /// A one-byte file (`x`) that inherits the root's carrier, written directly: no audit row,
+    /// no version history.
+    pub async fn db_insert_file(&self, path: &str) {
+        let tenant = self.tenant_uuid().await;
+        sqlx::query(
+            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
+             SELECT $1, $2, 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
+        )
+        .bind(tenant)
+        .bind(path)
+        .execute(self.owner_pool().await)
         .await
         .unwrap();
     }
