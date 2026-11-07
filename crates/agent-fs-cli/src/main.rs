@@ -78,7 +78,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(message) = cli.command.check_usage() {
         Cli::command()
-            .error(clap::error::ErrorKind::MissingRequiredArgument, message)
+            .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
     }
     let code = run(cli).await;
