@@ -387,31 +387,12 @@ async fn hidden_links_do_not_change_the_answer() {
     assert_carrier_invariant(&app).await;
 }
 
-async fn status_with_token(
-    app: &TestApp,
-    token: &str,
-    method: Method,
-    path: &str,
-) -> reqwest::StatusCode {
-    let builder = app.client.request(method.clone(), app.url("/v1/acl"));
-    let builder = if method == Method::PUT {
-        builder.json(&set_acl_body(path, vec![user("bob", true)]))
-    } else {
-        builder.query(&[("path", path)])
-    };
-    builder.bearer_auth(token).send().await.unwrap().status()
-}
-
-async fn put_with_token(app: &TestApp, token: &str, path: &str) {
-    let response = app
-        .client
-        .put(app.url(&Actor::file_url(path)))
-        .bearer_auth(token)
-        .body("x")
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "{path}");
+/// `method` on `/v1/acl` for `path` as `actor`; a PUT grants bob read and write.
+async fn acl_request(actor: &Actor<'_>, method: Method, path: &str) -> reqwest::Response {
+    if method == Method::PUT {
+        return set_acl_as(actor, path, vec![user("bob", true)]).await;
+    }
+    acl_query(actor, method, path).await
 }
 
 /// `fs:admin` bypasses the ACL but not the token's `paths`: the requested and the physical
@@ -421,8 +402,12 @@ async fn admin_tokens_keep_their_paths_restriction() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
-    put_with_token(&app, &unrestricted, "/a/in.md").await;
-    put_with_token(&app, &unrestricted, "/secret/f.md").await;
+    app.with_token(&unrestricted)
+        .seed_text("/a/in.md", "x")
+        .await;
+    app.with_token(&unrestricted)
+        .seed_text("/secret/f.md", "x")
+        .await;
     app.db_insert_anchor("/secret").await;
     app.db_insert_link("/a/out", "/secret", true).await;
     app.db_insert_link("/a/to-file", "/secret/f.md", true).await;
@@ -437,7 +422,9 @@ async fn admin_tokens_keep_their_paths_restriction() {
     for path in outside {
         for method in [Method::PUT, Method::GET, Method::DELETE] {
             assert_eq!(
-                status_with_token(&app, &scoped, method.clone(), path).await,
+                acl_request(&app.with_token(&scoped), method.clone(), path)
+                    .await
+                    .status(),
                 403,
                 "{method} {path}"
             );
@@ -459,7 +446,9 @@ async fn admin_tokens_keep_their_paths_restriction() {
         (Method::DELETE, 204),
     ] {
         assert_eq!(
-            status_with_token(&app, &scoped, method.clone(), "/a/in.md").await,
+            acl_request(&app.with_token(&scoped), method.clone(), "/a/in.md")
+                .await
+                .status(),
             expected,
             "{method}"
         );

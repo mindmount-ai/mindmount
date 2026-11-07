@@ -3,7 +3,7 @@ use crate::common;
 use agent_fs_proto::api::{AclEntry, PrincipalType, PutAnchorRequest, SetAclRequest};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use common::{ADMIN_SCOPES, JwtIssuer, TestApp, assert_carrier_invariant, count};
+use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
 use reqwest::Method;
 
 fn anchor_body(path: &str, snapshots: Option<bool>) -> PutAnchorRequest {
@@ -210,19 +210,15 @@ async fn anchor_changes_through_a_link_apply_to_the_target() {
     assert_carrier_invariant(&app).await;
 }
 
-async fn anchor_status_with_token(
-    app: &TestApp,
-    token: &str,
-    method: Method,
-    path: &str,
-) -> reqwest::StatusCode {
-    let builder = app.client.request(method.clone(), app.url("/v1/anchors"));
+/// `method` on `/v1/anchors` for `path` as `actor`; a PUT turns snapshots off.
+async fn anchor_request(actor: &Actor<'_>, method: Method, path: &str) -> reqwest::Response {
+    let builder = actor.request(method.clone(), "/v1/anchors");
     let builder = if method == Method::PUT {
         builder.json(&anchor_body(path, Some(false)))
     } else {
         builder.query(&[("path", path)])
     };
-    builder.bearer_auth(token).send().await.unwrap().status()
+    builder.send().await.unwrap()
 }
 
 #[tokio::test]
@@ -233,21 +229,17 @@ async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
     app.owner_sql("UPDATE nodes SET snapshots = true WHERE tenant_id = $1 AND path = '/secret'")
         .await;
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
-    let written = app
-        .client
-        .put(app.url("/v1/files/secret/f.md"))
-        .bearer_auth(unrestricted)
-        .body("x")
-        .send()
-        .await
-        .unwrap();
-    assert!(written.status().is_success());
+    app.with_token(&unrestricted)
+        .seed_text("/secret/f.md", "x")
+        .await;
     app.db_insert_link("/a/out", "/secret", true).await;
 
     for path in ["/secret", "/secret/f.md/x", "/a/out", "/b"] {
         for method in [Method::PUT, Method::DELETE] {
             assert_eq!(
-                anchor_status_with_token(&app, &scoped, method.clone(), path).await,
+                anchor_request(&app.with_token(&scoped), method.clone(), path)
+                    .await
+                    .status(),
                 403,
                 "{method} {path}"
             );
@@ -268,11 +260,15 @@ async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
     );
 
     assert_eq!(
-        anchor_status_with_token(&app, &scoped, Method::PUT, "/a/inside").await,
+        anchor_request(&app.with_token(&scoped), Method::PUT, "/a/inside")
+            .await
+            .status(),
         200
     );
     assert_eq!(
-        anchor_status_with_token(&app, &scoped, Method::DELETE, "/a/inside").await,
+        anchor_request(&app.with_token(&scoped), Method::DELETE, "/a/inside")
+            .await
+            .status(),
         204
     );
     assert_carrier_invariant(&app).await;

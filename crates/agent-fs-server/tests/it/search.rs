@@ -300,19 +300,6 @@ async fn a_statement_timeout_counts_as_an_exhausted_budget() {
     tx.rollback().await.unwrap();
 }
 
-async fn put_with_token(app: &TestApp, token: &str, path: &str, body: &str) {
-    let response = app
-        .client
-        .put(app.url(&Actor::file_url(path)))
-        .bearer_auth(token)
-        .header("content-type", "text/markdown")
-        .body(body.to_owned())
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "{path}");
-}
-
 async fn link_with_token(app: &TestApp, token: &str, path: &str, target: &str) {
     let body = CreateLinkRequest {
         path: p(path),
@@ -350,9 +337,9 @@ async fn glob_with_token(app: &TestApp, token: &str, path: &str) -> reqwest::Res
 #[tokio::test]
 async fn a_paths_token_sees_no_scope_outside_its_paths_nor_reached_through_one() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let admin = issuer.token(&app.tenant, "setup", ADMIN_SCOPES, None);
+    let admin = issuer.admin_token(&app.tenant);
     for file in ["/me/f.md", "/me/z/h.md", "/a/g.md"] {
-        put_with_token(&app, &admin, file, "x").await;
+        app.with_token(&admin).seed_text(file, "x").await;
     }
     link_with_token(&app, &admin, "/me/out", "/a").await;
     link_with_token(&app, &admin, "/a/back", "/me/z").await;
@@ -676,9 +663,9 @@ async fn grep_does_not_follow_a_hidden_link_inside_the_searched_folder() {
 #[tokio::test]
 async fn a_paths_token_greps_nothing_outside_its_paths() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let admin = issuer.token(&app.tenant, "setup", ADMIN_SCOPES, None);
+    let admin = issuer.admin_token(&app.tenant);
     for file in ["/me/f.md", "/me/z/h.md", "/a/g.md"] {
-        put_with_token(&app, &admin, file, "needle").await;
+        app.with_token(&admin).seed_text(file, "needle").await;
     }
     link_with_token(&app, &admin, "/me/out", "/a").await;
     link_with_token(&app, &admin, "/a/back", "/me/z").await;

@@ -45,15 +45,7 @@ async fn error_of(response: reqwest::Response) -> (u16, String, Option<u64>) {
 }
 
 async fn stat(app: &TestApp, path: &str) -> EntryMeta {
-    app.root()
-        .request(Method::GET, "/v1/stat")
-        .query(&[("path", path)])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
+    app.root().stat(path).await.json().await.unwrap()
 }
 
 #[tokio::test]
@@ -1378,21 +1370,17 @@ async fn a_subtree_read_too_small_for_one_entry_is_413() {
 async fn a_subtree_read_leaves_out_links_whose_target_is_outside_the_token_paths() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
     let token = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/kb"]));
-    let admin = issuer.token(&app.tenant, "admin", common::ADMIN_SCOPES, None);
+    let admin = app.with_token(&issuer.admin_token(&app.tenant));
     for path in ["/kb/own.md", "/other/far.md"] {
-        app.bearer(&admin, Method::PUT, &Actor::file_url(path))
-            .body("x")
-            .send()
-            .await
-            .unwrap();
+        admin.seed_text(path, "x").await;
     }
     let link = CreateLinkRequest {
         path: FsPath::parse("/kb/alias").unwrap(),
         target: FsPath::parse("/other").unwrap(),
         traverse: true,
     };
-    let created = app
-        .bearer(&admin, Method::POST, "/v1/links")
+    let created = admin
+        .request(Method::POST, "/v1/links")
         .json(&link)
         .send()
         .await

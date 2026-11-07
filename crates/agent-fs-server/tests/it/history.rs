@@ -37,14 +37,7 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) {
         overwrite: false,
         target_if_match: None,
     };
-    let response = app
-        .root()
-        .request(Method::POST, "/v1/move")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(app.root().move_path(&body).await.status(), 200);
 }
 
 #[tokio::test]
@@ -345,14 +338,7 @@ async fn link_rows_hide_targets_the_caller_cannot_read() {
 }
 
 async fn put_as(app: &TestApp, token: &str, path: &str) {
-    let response = app
-        .bearer(token, Method::PUT, &Actor::file_url(path))
-        .header("content-type", "text/markdown")
-        .body("x")
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "{path}");
+    app.with_token(token).seed_text(path, "x").await;
 }
 
 async fn changes_as(app: &TestApp, token: &str, query: &[(&str, &str)]) -> reqwest::Response {
@@ -366,7 +352,7 @@ async fn changes_as(app: &TestApp, token: &str, query: &[(&str, &str)]) -> reqwe
 /// A JWT app with an unrestricted admin token for setting things up.
 async fn jwt_app() -> (TestApp, JwtIssuer, String) {
     let (app, jwt) = TestApp::spawn_jwt().await;
-    let admin = jwt.token(&app.tenant, "setup", ADMIN_SCOPES, None);
+    let admin = jwt.admin_token(&app.tenant);
     (app, jwt, admin)
 }
 

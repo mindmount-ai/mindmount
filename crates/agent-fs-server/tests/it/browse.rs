@@ -368,21 +368,6 @@ async fn a_hidden_link_never_reveals_a_folder_with_readable_content() {
     assert_eq!(names(&list(&alice, "/pub/l", None, 100).await), vec!["d"]);
 }
 
-async fn browse_with_token(
-    app: &TestApp,
-    token: &str,
-    route: &str,
-    path: &str,
-) -> reqwest::Response {
-    app.client
-        .get(app.url(route))
-        .query(&[("path", path)])
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
@@ -391,12 +376,12 @@ async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
     let wide = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/pub", "/shared"]));
 
     for route in ["/v1/list", "/v1/stat"] {
-        let hidden = browse_with_token(&app, &narrow, route, "/hid/l").await;
+        let hidden = browse(&app.with_token(&narrow), route, "/hid/l").await;
         assert_eq!(hidden.status(), 404, "{route}");
         let body: serde_json::Value = hidden.json().await.unwrap();
         assert_eq!(body["path"], "/hid/l", "{route}");
 
-        let visible = browse_with_token(&app, &wide, route, "/pub/l").await;
+        let visible = browse(&app.with_token(&wide), route, "/pub/l").await;
         assert_eq!(visible.status(), 200, "{route}");
     }
 }

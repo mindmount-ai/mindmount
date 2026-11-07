@@ -33,15 +33,6 @@ async fn unlink(actor: &Actor<'_>, path: &str) -> reqwest::Response {
         .unwrap()
 }
 
-async fn stat(actor: &Actor<'_>, path: &str) -> reqwest::Response {
-    actor
-        .request(Method::GET, "/v1/stat")
-        .query(&[("path", path)])
-        .send()
-        .await
-        .unwrap()
-}
-
 async fn target_path_of(app: &TestApp, path: &str) -> String {
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
@@ -223,20 +214,21 @@ async fn links_through_a_hidden_link_need_admin_and_land_on_the_target() {
     assert_eq!(target_path_of(&app, "/elsewhere").await, "/team");
 }
 
-async fn status_with_token(
-    app: &TestApp,
-    token: &str,
+/// `method` on `/v1/links` as `actor`: a POST links `path` to `target`, a DELETE removes the
+/// link at `path`.
+async fn link_request(
+    actor: &Actor<'_>,
     method: Method,
     path: &str,
     target: &str,
-) -> reqwest::StatusCode {
-    let builder = app.client.request(method.clone(), app.url("/v1/links"));
+) -> reqwest::Response {
+    let builder = actor.request(method.clone(), "/v1/links");
     let builder = if method == Method::POST {
         builder.json(&link_body(path, target, false))
     } else {
         builder.query(&[("path", path)])
     };
-    builder.bearer_auth(token).send().await.unwrap().status()
+    builder.send().await.unwrap()
 }
 
 #[tokio::test]
@@ -245,15 +237,7 @@ async fn admin_tokens_keep_their_paths_restriction_on_links() {
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
     for file in ["/secret/f.md", "/a/t.md", "/b"] {
-        let written = app
-            .client
-            .put(app.url(&Actor::file_url(file)))
-            .bearer_auth(&unrestricted)
-            .body("x")
-            .send()
-            .await
-            .unwrap();
-        assert!(written.status().is_success(), "{file}");
+        app.with_token(&unrestricted).seed_text(file, "x").await;
     }
     app.db_insert_anchor("/secret").await;
     app.db_insert_link("/a/out", "/secret", true).await;
@@ -273,14 +257,18 @@ async fn admin_tokens_keep_their_paths_restriction_on_links() {
     ];
     for (path, target, case) in refused {
         assert_eq!(
-            status_with_token(&app, &scoped, Method::POST, path, target).await,
+            link_request(&app.with_token(&scoped), Method::POST, path, target)
+                .await
+                .status(),
             403,
             "{case}"
         );
     }
     for path in ["/secret/l", "/a/out/l"] {
         assert_eq!(
-            status_with_token(&app, &scoped, Method::DELETE, path, "/").await,
+            link_request(&app.with_token(&scoped), Method::DELETE, path, "/")
+                .await
+                .status(),
             403,
             "delete {path}"
         );
@@ -292,11 +280,15 @@ async fn admin_tokens_keep_their_paths_restriction_on_links() {
     );
 
     assert_eq!(
-        status_with_token(&app, &scoped, Method::POST, "/a/in", "/a/t.md").await,
+        link_request(&app.with_token(&scoped), Method::POST, "/a/in", "/a/t.md")
+            .await
+            .status(),
         201
     );
     assert_eq!(
-        status_with_token(&app, &scoped, Method::DELETE, "/a/in", "/").await,
+        link_request(&app.with_token(&scoped), Method::DELETE, "/a/in", "/")
+            .await
+            .status(),
         204
     );
 }
@@ -309,22 +301,18 @@ async fn stat_reports_the_link_itself_and_follows_links_below_it() {
     link(&app, "/alias.md", "/projects/p-1/t.md", false).await;
     let root = app.root();
 
-    let folder_link: EntryMeta = stat(&root, "/team-root/p-1").await.json().await.unwrap();
+    let folder_link: EntryMeta = root.stat("/team-root/p-1").await.json().await.unwrap();
     assert_eq!(folder_link.kind, NodeKind::Link);
     assert_eq!(folder_link.path.as_str(), "/team-root/p-1");
     assert_eq!(folder_link.link_target.unwrap().as_str(), "/projects/p-1");
     assert_eq!(folder_link.traverse, Some(true));
 
-    let file_link: EntryMeta = stat(&root, "/alias.md").await.json().await.unwrap();
+    let file_link: EntryMeta = root.stat("/alias.md").await.json().await.unwrap();
     assert_eq!(file_link.kind, NodeKind::Link);
     assert_eq!(file_link.traverse, Some(false));
     assert_eq!(file_link.size_bytes, None);
 
-    let below: EntryMeta = stat(&root, "/team-root/p-1/t.md")
-        .await
-        .json()
-        .await
-        .unwrap();
+    let below: EntryMeta = root.stat("/team-root/p-1/t.md").await.json().await.unwrap();
     assert_eq!(below.kind, NodeKind::File);
     assert_eq!(below.size_bytes, Some(3));
 }
@@ -343,19 +331,19 @@ async fn stat_on_a_link_follows_the_visibility_rules() {
     link(&app, "/visible", "/open/f.md", false).await;
     let alice = app.user("alice");
 
-    let hidden = stat(&alice, "/hidden/l").await;
+    let hidden = alice.stat("/hidden/l").await;
     assert_eq!(hidden.status(), 404, "the link itself is unreadable");
     let body: serde_json::Value = hidden.json().await.unwrap();
     assert_eq!(body["path"], "/hidden/l");
     assert_eq!(
-        stat(&alice, "/to-vault").await.status(),
+        alice.stat("/to-vault").await.status(),
         404,
         "the target is unreadable"
     );
-    let visible: EntryMeta = stat(&alice, "/visible").await.json().await.unwrap();
+    let visible: EntryMeta = alice.stat("/visible").await.json().await.unwrap();
     assert_eq!(visible.kind, NodeKind::Link);
     assert!(visible.can_write);
-    assert_eq!(stat(&app.user("bob"), "/to-vault").await.status(), 200);
+    assert_eq!(app.user("bob").stat("/to-vault").await.status(), 200);
 }
 
 #[tokio::test]
@@ -363,13 +351,7 @@ async fn stat_hides_links_whose_target_is_outside_the_token_paths() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
     let unrestricted = issuer.token(&app.tenant, "boss", ADMIN_SCOPES, None);
     for file in ["/secret/f.md", "/a/t.md"] {
-        app.client
-            .put(app.url(&Actor::file_url(file)))
-            .bearer_auth(&unrestricted)
-            .body("x")
-            .send()
-            .await
-            .unwrap();
+        app.with_token(&unrestricted).seed_text(file, "x").await;
     }
     app.db_insert_anchor("/secret").await;
     app.db_insert_link("/a/out", "/secret", true).await;
@@ -451,13 +433,13 @@ async fn stat_shows_a_link_to_a_folder_visible_only_through_its_content() {
     links_to_unreadable_anchors(&app).await;
     let alice = app.user("alice");
 
-    let shown: EntryMeta = stat(&alice, "/pub/team").await.json().await.unwrap();
+    let shown: EntryMeta = alice.stat("/pub/team").await.json().await.unwrap();
     assert_eq!(shown.kind, NodeKind::Link);
     assert!(
         !shown.can_write,
         "nothing about the target's own node is shown"
     );
-    assert_eq!(stat(&alice, "/pub/vault").await.status(), 404);
+    assert_eq!(alice.stat("/pub/vault").await.status(), 404);
 }
 
 #[tokio::test]
@@ -466,8 +448,8 @@ async fn stat_list_and_lookup_agree_on_links_to_unreadable_anchors() {
     let ids = links_to_unreadable_anchors(&app).await;
     let alice = app.user("alice");
 
-    assert_eq!(stat(&alice, "/pub/team").await.status(), 200);
-    assert_eq!(stat(&alice, "/pub/vault").await.status(), 404);
+    assert_eq!(alice.stat("/pub/team").await.status(), 200);
+    assert_eq!(alice.stat("/pub/vault").await.status(), 404);
     assert_eq!(list_paths(&alice, "/pub").await, ["/pub/team"]);
     assert_eq!(lookup_paths(&alice, ids.clone()).await, ["/pub/team"]);
     assert_eq!(

@@ -5,7 +5,7 @@ use agent_fs_proto::api::{
     SetAclRequest,
 };
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, p};
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 
 async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
@@ -14,17 +14,6 @@ async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
         .send()
         .await
         .unwrap()
-}
-
-async fn delete_folder_with_token(app: &TestApp, token: &str, path: &str) -> StatusCode {
-    app.client
-        .post(app.url("/v1/delete-folder"))
-        .bearer_auth(token)
-        .json(&DeleteFolderRequest { path: p(path) })
-        .send()
-        .await
-        .unwrap()
-        .status()
 }
 
 #[tokio::test]
@@ -268,7 +257,7 @@ async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
     ];
     for (path, case) in refused {
         assert_eq!(
-            delete_folder_with_token(&app, &scoped, path).await,
+            delete_folder(app.with_token(&scoped), path).await.status(),
             403,
             "{case}"
         );
@@ -277,7 +266,12 @@ async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
         count(&app, "SELECT count(*) FROM changes WHERE op = 'delete'").await,
         0
     );
-    assert_eq!(delete_folder_with_token(&app, &scoped, "/a/in").await, 200);
+    assert_eq!(
+        delete_folder(app.with_token(&scoped), "/a/in")
+            .await
+            .status(),
+        200
+    );
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/a/in/f.md'").await,
         0

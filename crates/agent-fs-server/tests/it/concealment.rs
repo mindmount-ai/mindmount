@@ -34,28 +34,6 @@ const ALL_ROUTES: [Route; 6] = [
     Route::List,
 ];
 
-fn request(app: &TestApp, route: Route, path: &str) -> reqwest::RequestBuilder {
-    let file_url = app.url(&Actor::file_url(path));
-    match route {
-        Route::Get => app.client.get(file_url),
-        Route::Head => app.client.head(file_url),
-        Route::Put => app.client.put(file_url).body("x"),
-        Route::Delete => app.client.delete(file_url),
-        Route::Stat => app.client.get(app.url("/v1/stat")).query(&[("path", path)]),
-        Route::List => app.client.get(app.url("/v1/list")).query(&[("path", path)]),
-    }
-}
-
-async fn status_with_token(app: &TestApp, token: &str, route: Route, path: &str) -> u16 {
-    request(app, route, path)
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
-}
-
 async fn status_as(actor: &Actor<'_>, route: Route, path: &str) -> reqwest::Response {
     let method = match route {
         Route::Get | Route::Stat | Route::List => Method::GET,
@@ -78,9 +56,11 @@ async fn a_file_outside_the_token_paths_answers_like_nothing_there() {
     let token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/a"]));
     app.db_insert_file("/b").await;
 
+    let actor = app.with_token(&token);
+
     for route in ALL_ROUTES {
-        let blocked_by_file = status_with_token(&app, &token, route, "/b/x").await;
-        let missing = status_with_token(&app, &token, route, "/c/x").await;
+        let blocked_by_file = status_as(&actor, route, "/b/x").await.status();
+        let missing = status_as(&actor, route, "/c/x").await.status();
         assert_eq!(blocked_by_file, missing, "{route:?}");
         assert_eq!(missing, 403, "{route:?}");
     }
@@ -94,9 +74,11 @@ async fn a_file_behind_a_readable_link_outside_the_token_paths_answers_like_noth
     app.db_insert_file("/shared/f.md").await;
     app.db_insert_link("/me/l", "/shared", true).await;
 
+    let actor = app.with_token(&token);
+
     for route in ALL_ROUTES {
-        let blocked_by_file = status_with_token(&app, &token, route, "/me/l/f.md/x").await;
-        let missing = status_with_token(&app, &token, route, "/me/l/g.md/x").await;
+        let blocked_by_file = status_as(&actor, route, "/me/l/f.md/x").await.status();
+        let missing = status_as(&actor, route, "/me/l/g.md/x").await.status();
         assert_eq!(blocked_by_file, missing, "{route:?}");
         assert_eq!(missing, 403, "{route:?}");
     }

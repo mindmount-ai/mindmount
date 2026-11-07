@@ -758,14 +758,6 @@ async fn the_route_list_is_read_from_the_router() {
     assert_eq!(operations.len(), 30, "{operations:?}");
 }
 
-async fn jwt_put(app: &TestApp, token: &str, fs_path: &str, body: &str) -> u16 {
-    status_of(
-        app.bearer(token, Method::PUT, &Actor::file_url(fs_path))
-            .body(body.to_owned()),
-    )
-    .await
-}
-
 #[tokio::test]
 async fn jwt_tenant_cannot_be_overridden_by_headers() {
     let (app, jwt): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
@@ -776,7 +768,10 @@ async fn jwt_tenant_cannot_be_overridden_by_headers() {
         ADMIN_SCOPES,
         None,
     );
-    assert_eq!(jwt_put(&app, &a, "/x.md", "a").await, 201);
+    assert_eq!(
+        app.with_token(&a).put_text("/x.md", "a").await.status(),
+        201
+    );
 
     let sneaky = app
         .bearer(&b, Method::GET, &Actor::file_url("/x.md"))

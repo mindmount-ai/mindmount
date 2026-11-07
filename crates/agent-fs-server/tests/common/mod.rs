@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 
+use agent_fs_proto::api::{EditRequest, MoveRequest};
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use agent_fs_server::config::Config;
 use reqwest::Method;
@@ -74,6 +76,7 @@ impl TestApp {
             principal: None,
             groups: None,
             scope: None,
+            bearer: None,
         }
     }
 
@@ -83,14 +86,24 @@ impl TestApp {
             principal: Some(principal.to_owned()),
             groups: None,
             scope: None,
+            bearer: None,
+        }
+    }
+
+    /// The caller `token` names (JWT mode, see `spawn_jwt`).
+    pub fn with_token(&self, token: &str) -> Actor<'_> {
+        Actor {
+            app: self,
+            principal: None,
+            groups: None,
+            scope: None,
+            bearer: Some(token.to_owned()),
         }
     }
 
     /// A request authenticated with `token` (JWT mode, see `spawn_jwt`).
     pub fn bearer(&self, token: &str, method: Method, url_path: &str) -> reqwest::RequestBuilder {
-        self.client
-            .request(method, self.url(url_path))
-            .bearer_auth(token)
+        self.with_token(token).request(method, url_path)
     }
 
     pub async fn tenant_uuid(&self) -> Uuid {
@@ -291,6 +304,9 @@ pub struct Actor<'a> {
     principal: Option<String>,
     groups: Option<String>,
     scope: Option<String>,
+    /// A JWT (JWT mode, see `TestApp::spawn_jwt`). It is the whole identity, so no open-mode
+    /// header is sent with it.
+    bearer: Option<String>,
 }
 
 impl Actor<'_> {
@@ -306,11 +322,11 @@ impl Actor<'_> {
     }
 
     pub fn request(&self, method: Method, url_path: &str) -> reqwest::RequestBuilder {
-        let mut builder = self
-            .app
-            .client
-            .request(method, self.app.url(url_path))
-            .header(TENANT_HEADER, &self.app.tenant);
+        let builder = self.app.client.request(method, self.app.url(url_path));
+        if let Some(token) = &self.bearer {
+            return builder.bearer_auth(token);
+        }
+        let mut builder = builder.header(TENANT_HEADER, &self.app.tenant);
         if let Some(principal) = &self.principal {
             builder = builder.header(PRINCIPAL_HEADER, principal);
         }
@@ -348,6 +364,41 @@ impl Actor<'_> {
 
     pub async fn delete_file(&self, fs_path: &str) -> reqwest::Response {
         self.request(Method::DELETE, &Self::file_url(fs_path))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// Writes `body` for a test's arrange step: a refused write fails the test here, with the
+    /// server's answer, not later with a confusing status.
+    pub async fn seed_text(&self, fs_path: &str, body: &str) -> EntryMeta {
+        let response = self.put_text(fs_path, body).await;
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "seeding {fs_path}: {status} {text}");
+        serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("seeding {fs_path}: {error}: {text}"))
+    }
+
+    pub async fn stat(&self, fs_path: &str) -> reqwest::Response {
+        self.request(Method::GET, "/v1/stat")
+            .query(&[("path", fs_path)])
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn move_path(&self, request: &MoveRequest) -> reqwest::Response {
+        self.request(Method::POST, "/v1/move")
+            .json(request)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    pub async fn edit(&self, request: &EditRequest) -> reqwest::Response {
+        self.request(Method::POST, "/v1/edit")
+            .json(request)
             .send()
             .await
             .unwrap()

@@ -223,24 +223,17 @@ async fn a_spent_time_budget_returns_a_partial_tree() {
 #[tokio::test]
 async fn links_to_targets_outside_the_token_paths_are_not_listed() {
     let (app, jwt) = TestApp::spawn_jwt().await;
-    let admin = jwt.token(&app.tenant, "setup", ADMIN_SCOPES, None);
+    let admin = app.with_token(&jwt.admin_token(&app.tenant));
     for f in ["/private/plan.md", "/work/notes.md"] {
-        let response = app
-            .bearer(&admin, Method::PUT, &Actor::file_url(f))
-            .header("content-type", "text/markdown")
-            .body("x")
-            .send()
-            .await
-            .unwrap();
-        assert!(response.status().is_success(), "{f}");
+        admin.seed_text(f, "x").await;
     }
     let body = CreateLinkRequest {
         path: p("/work/private"),
         target: p("/private"),
         traverse: true,
     };
-    let created = app
-        .bearer(&admin, Method::POST, "/v1/links")
+    let created = admin
+        .request(Method::POST, "/v1/links")
         .json(&body)
         .send()
         .await

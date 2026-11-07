@@ -154,14 +154,7 @@ async fn move_as_root(app: &TestApp, from: &str, to: &str) -> u16 {
         overwrite: false,
         target_if_match: None,
     };
-    app.root()
-        .request(Method::POST, "/v1/move")
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
-        .status()
-        .as_u16()
+    app.root().move_path(&body).await.status().as_u16()
 }
 
 async fn put_all(app: &TestApp, paths: Vec<String>) -> Vec<u16> {

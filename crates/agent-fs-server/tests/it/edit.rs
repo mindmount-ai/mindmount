@@ -23,12 +23,7 @@ fn edit(
 }
 
 async fn send(actor: Actor<'_>, body: &EditRequest) -> reqwest::Response {
-    actor
-        .request(Method::POST, "/v1/edit")
-        .json(body)
-        .send()
-        .await
-        .unwrap()
+    actor.edit(body).await
 }
 
 #[tokio::test]
@@ -307,15 +302,7 @@ async fn patch_metadata(actor: Actor<'_>, body: &SetMetadataRequest) -> reqwest:
 }
 
 async fn stat(app: &TestApp, path: &str) -> EntryMeta {
-    app.root()
-        .request(Method::GET, "/v1/stat")
-        .query(&[("path", path)])
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap()
+    app.root().stat(path).await.json().await.unwrap()
 }
 
 #[tokio::test]

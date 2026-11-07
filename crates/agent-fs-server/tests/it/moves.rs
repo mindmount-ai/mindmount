@@ -4,7 +4,6 @@ use agent_fs_proto::api::{MoveRequest, MoveResponse};
 use common::{
     Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p,
 };
-use reqwest::Method;
 
 fn move_body(from: &str, to: &str, overwrite: bool) -> MoveRequest {
     MoveRequest {
@@ -16,12 +15,7 @@ fn move_body(from: &str, to: &str, overwrite: bool) -> MoveRequest {
 }
 
 async fn move_as(actor: &Actor<'_>, from: &str, to: &str, overwrite: bool) -> reqwest::Response {
-    actor
-        .request(Method::POST, "/v1/move")
-        .json(&move_body(from, to, overwrite))
-        .send()
-        .await
-        .unwrap()
+    actor.move_path(&move_body(from, to, overwrite)).await
 }
 
 async fn mv(app: &TestApp, from: &str, to: &str, overwrite: bool) -> reqwest::Response {
@@ -401,17 +395,6 @@ async fn a_read_only_destination_refuses_moves() {
     );
 }
 
-async fn move_with_token(app: &TestApp, token: &str, from: &str, to: &str) -> reqwest::StatusCode {
-    app.client
-        .post(app.url("/v1/move"))
-        .bearer_auth(token)
-        .json(&move_body(from, to, false))
-        .send()
-        .await
-        .unwrap()
-        .status()
-}
-
 #[tokio::test]
 async fn tokens_keep_their_paths_restriction_on_moves() {
     let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
@@ -448,7 +431,9 @@ async fn tokens_keep_their_paths_restriction_on_moves() {
     ];
     for (from, to, case) in refused {
         assert_eq!(
-            move_with_token(&app, &scoped, from, to).await,
+            move_as(&app.with_token(&scoped), from, to, false)
+                .await
+                .status(),
             403,
             "{case}"
         );
@@ -458,7 +443,9 @@ async fn tokens_keep_their_paths_restriction_on_moves() {
         0
     );
     assert_eq!(
-        move_with_token(&app, &scoped, "/a/f.md", "/a/moved.md").await,
+        move_as(&app.with_token(&scoped), "/a/f.md", "/a/moved.md", false)
+            .await
+            .status(),
         200
     );
     assert_carrier_invariant(&app).await;
@@ -477,12 +464,7 @@ async fn conditional_move(
         overwrite,
         target_if_match: target_if_match.map(str::to_owned),
     };
-    actor
-        .request(Method::POST, "/v1/move")
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
+    actor.move_path(&body).await
 }
 
 #[tokio::test]
