@@ -3,12 +3,6 @@ use crate::common;
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
-use agent_fs_proto::wire::ListQuery;
-use agent_fs_server::api::browse;
-use agent_fs_server::api::extract::{ReadScope, Tenant};
-use agent_fs_server::auth::{Caller, Scopes};
-use axum::Json;
-use axum::extract::{Query, State};
 use common::{Actor, JwtIssuer, TestApp};
 use reqwest::Method;
 
@@ -295,32 +289,15 @@ async fn listing_through_an_unreadable_link_is_not_found() {
 
 #[tokio::test]
 async fn links_to_targets_outside_the_token_paths_are_not_listed() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/me/target/a.md", "x").await;
-    app.root().seed_text("/projects/p1/t.md", "x").await;
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    let admin = app.with_token(&issuer.admin_token(&app.tenant));
+    admin.seed_text("/me/target/a.md", "x").await;
+    admin.seed_text("/projects/p1/t.md", "x").await;
     link_folder(&app, "/me/in", "/me/target").await;
     link_folder(&app, "/me/out", "/projects/p1").await;
 
-    let restricted = Caller {
-        tenant: app.tenant.clone(),
-        principal: "alice".into(),
-        groups: Vec::new(),
-        scopes: Scopes::parse("fs:read"),
-        paths: Some(vec![FsPath::parse("/me").unwrap()]),
-        root: false,
-    };
-    let query = ListQuery {
-        path: "/me".into(),
-        cursor: None,
-        limit: None,
-    };
-    let reader = ReadScope(Tenant {
-        id: app.tenant_uuid().await,
-        caller: restricted,
-    });
-    let Json(listing) = browse::list(State(app.state.clone()), reader, Query(query))
-        .await
-        .unwrap();
+    let reader = issuer.token(&app.tenant, "alice", "fs:read", Some(&["/me"]));
+    let listing = list(&app.with_token(&reader), "/me", None, 100).await;
     assert_eq!(names(&listing), vec!["in", "target"]);
 }
 
