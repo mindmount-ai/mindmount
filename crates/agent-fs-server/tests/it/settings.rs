@@ -72,7 +72,6 @@ async fn settings_need_valid_values() {
             .send()
             .await
             .unwrap();
-        // {invalid:?}
         common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
     }
 

@@ -418,7 +418,6 @@ async fn acl_changes_during_writes_keep_invariant_six() {
         assert!(written.iter().all(|s| *s == 201), "{written:?}");
         assert_carrier_invariant(&app).await;
         for path in numbered("/team/f") {
-            // {path}
             common::assert_refused(
                 app.user("alice").get_file(&path).await,
                 404,

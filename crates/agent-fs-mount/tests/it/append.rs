@@ -227,8 +227,9 @@ async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
     assert_eq!(h.server_bytes("/f.txt").await, b"Rewritten\n");
 }
 
-/// No new bytes are written before the fsync, so only the replay itself can send the one
-/// append. `a_lost_append_response_is_replayed_once_and_later_bytes_follow` writes more first,
+/// No bytes are written after the lost flush, so the fsync must replay the pending append
+/// itself, and only that replay can send the one append.
+/// `a_lost_append_response_is_replayed_once_and_later_bytes_follow` writes more first,
 /// which makes the handle dirty anyway, so it cannot tell a skipped replay apart.
 #[tokio::test]
 async fn a_lost_append_response_is_replayed_not_applied_twice() {

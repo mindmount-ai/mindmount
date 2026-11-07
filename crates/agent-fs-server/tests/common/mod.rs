@@ -6,7 +6,7 @@ use agent_fs_proto::api::{EditRequest, MoveRequest};
 use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
+use agent_fs_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use agent_fs_server::config::Config;
 use reqwest::Method;
 use sqlx::PgPool;
@@ -76,7 +76,6 @@ impl TestApp {
         Actor {
             app: self,
             principal: None,
-            groups: None,
             scope: None,
             bearer: None,
         }
@@ -86,7 +85,6 @@ impl TestApp {
         Actor {
             app: self,
             principal: Some(principal.to_owned()),
-            groups: None,
             scope: None,
             bearer: None,
         }
@@ -97,7 +95,6 @@ impl TestApp {
         Actor {
             app: self,
             principal: None,
-            groups: None,
             scope: None,
             bearer: Some(token.to_owned()),
         }
@@ -304,7 +301,6 @@ impl TestApp {
 pub struct Actor<'a> {
     app: &'a TestApp,
     principal: Option<String>,
-    groups: Option<String>,
     scope: Option<String>,
     /// A JWT (JWT mode, see `TestApp::spawn_jwt`). It is the whole identity, so no open-mode
     /// header is sent with it.
@@ -312,12 +308,6 @@ pub struct Actor<'a> {
 }
 
 impl Actor<'_> {
-    #[allow(dead_code)] // no test sets groups through an open-mode actor yet
-    pub fn groups(mut self, groups: &str) -> Self {
-        self.groups = Some(groups.to_owned());
-        self
-    }
-
     pub fn scope(mut self, scope: &str) -> Self {
         self.scope = Some(scope.to_owned());
         self
@@ -331,9 +321,6 @@ impl Actor<'_> {
         let mut builder = builder.header(TENANT_HEADER, &self.app.tenant);
         if let Some(principal) = &self.principal {
             builder = builder.header(PRINCIPAL_HEADER, principal);
-        }
-        if let Some(groups) = &self.groups {
-            builder = builder.header(GROUPS_HEADER, groups);
         }
         if let Some(scope) = &self.scope {
             builder = builder.header(SCOPE_HEADER, scope);
@@ -517,7 +504,6 @@ const WAIT_POLL: Duration = Duration::from_millis(10);
 const WAIT_LIMIT: Duration = Duration::from_secs(20);
 
 /// Asks `ready` until it returns `Some`, and fails the test after `WAIT_LIMIT` naming `what`.
-#[allow(dead_code)] // each test binary uses a different part of this module
 pub async fn wait_until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> T {
     let started = Instant::now();
     loop {
@@ -534,7 +520,6 @@ pub async fn wait_until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>
 
 /// Waits until a statement that starts with `statement_prefix` waits on a lock. The probe
 /// connects as the app role, which sees the query text of the server's sessions.
-#[allow(dead_code)]
 pub async fn wait_for_lock_waiter(app: &TestApp, statement_prefix: &str) {
     let what = format!("a `{statement_prefix}` statement waiting on a lock");
     wait_until(&what, async || {
@@ -554,7 +539,6 @@ pub async fn wait_for_lock_waiter(app: &TestApp, statement_prefix: &str) {
 /// Waits until some backend waits on a lock held by `blocker_pid`, the test's own blocking
 /// transaction. Unlike a statement-text probe, this cannot see a waiter of another test that
 /// runs at the same time (`pg_stat_activity` lists every session of the role).
-#[allow(dead_code)]
 pub async fn wait_until_blocked_by(app: &TestApp, blocker_pid: i32) {
     let what = format!("a statement blocked by backend {blocker_pid}");
     wait_until(&what, async || {

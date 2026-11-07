@@ -121,16 +121,13 @@ impl Text for GlobResponse {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_testkit::p;
     use clap::Parser;
     use serde_json::json;
 
     use super::*;
     use crate::output::tests::{assert_json_round_trip, printed, printed_json};
     use crate::{Cli, Command};
-
-    fn p(raw: &str) -> FsPath {
-        FsPath::parse(raw).unwrap()
-    }
 
     fn summary() -> GrepLine {
         GrepLine::Summary {

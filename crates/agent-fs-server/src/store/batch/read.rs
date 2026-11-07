@@ -506,10 +506,7 @@ mod tests {
     #[test]
     fn walk_start_moves_the_cursor_onto_the_physical_prefix() {
         let (prefix, physical) = (p("/link"), p("/target"));
-        assert_eq!(
-            walk_start(None, &prefix, &physical).unwrap(),
-            physical.descendant_bounds().0
-        );
+        assert_eq!(walk_start(None, &prefix, &physical).unwrap(), "/target/");
         assert_eq!(
             walk_start(Some("/link/b/c.md"), &prefix, &physical).unwrap(),
             "/target/b/c.md"
