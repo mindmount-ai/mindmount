@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-seams"))]
 use std::sync::Mutex;
 
 use crate::attr::Ino;
@@ -17,17 +18,20 @@ impl KernelNotifier for NoopNotifier {
 }
 
 /// Test notifier: remembers every call.
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Default)]
 pub struct RecordingNotifier {
     inodes: Mutex<Vec<Ino>>,
 }
 
+#[cfg(any(test, feature = "test-seams"))]
 impl RecordingNotifier {
     pub fn invalidated_inodes(&self) -> Vec<Ino> {
         self.inodes.lock().unwrap().clone()
     }
 }
 
+#[cfg(any(test, feature = "test-seams"))]
 impl KernelNotifier for RecordingNotifier {
     fn inval_inode(&self, ino: Ino) {
         self.inodes.lock().unwrap().push(ino);
