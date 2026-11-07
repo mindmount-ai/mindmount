@@ -5,6 +5,8 @@ use uuid::Uuid;
 
 /// SQLSTATE of a row-level security policy violation.
 const INSUFFICIENT_PRIVILEGE: &str = "42501";
+/// SQLSTATE of a write in a read-only transaction.
+const READ_ONLY_SQL_TRANSACTION: &str = "25006";
 
 async fn insert_root(db: &Db, tenant: Uuid) -> Uuid {
     let id = Uuid::new_v4();
@@ -113,10 +115,18 @@ async fn read_transactions_see_one_snapshot_and_cannot_write() {
         before, after,
         "a read transaction must not see rows committed after it started"
     );
-    let rejected = sqlx::query("DELETE FROM nodes WHERE path = '/late.md'")
+    let error = sqlx::query("DELETE FROM nodes WHERE path = '/late.md'")
         .execute(&mut *read)
-        .await;
-    assert!(rejected.is_err(), "read transactions are READ ONLY");
+        .await
+        .expect_err("read transactions are READ ONLY");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|db| db.code())
+            .as_deref(),
+        Some(READ_ONLY_SQL_TRANSACTION),
+        "the transaction refuses the write, not some other error: {error}"
+    );
 }
 
 #[tokio::test]

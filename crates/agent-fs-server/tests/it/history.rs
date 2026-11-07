@@ -237,7 +237,11 @@ async fn a_hidden_destination_does_not_select_the_move() {
         "a writer's context may name the hidden side"
     );
     let root_log = changes(app.root(), "/pub", true).await;
-    assert!(root_log.changes[0].context.is_some());
+    assert_eq!(
+        root_log.changes[0].context,
+        Some(serde_json::json!({"note": "to /team/y.md"})),
+        "root sees the writer's context"
+    );
 }
 
 #[tokio::test]
