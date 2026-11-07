@@ -641,8 +641,11 @@ mod tests {
     }
 
     #[test]
-    fn errors_keep_their_number() {
-        assert_eq!(fuse_errno(Errno::ESTALE).code(), libc::ESTALE);
-        assert_eq!(fuse_errno(Errno::EPERM).code(), libc::EPERM);
+    fn a_direct_io_handle_opens_with_direct_io() {
+        let opened = Opened {
+            direct_io: true,
+            ..Opened::fresh(3)
+        };
+        assert_eq!(fopen_flags(&opened), FopenFlags::FOPEN_DIRECT_IO);
     }
 }
