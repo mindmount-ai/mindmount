@@ -144,7 +144,7 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 
 **The mount's own folder.** `--cache-dir` (default `/var/cache/agent-fs`) is a parent
 folder that several mounts may share. Each mount creates its own `mount-<random>/`
-folder there, with a marker file it holds an exclusive lock on for its lifetime, and
+folder there, mode 0700 (it holds cached tenant content), with a marker file it holds an exclusive lock on for its lifetime, and
 keeps its content cache and write buffers only inside it. At start it removes sibling
 folders only when they carry the marker and their lock is free (left by a crashed
 mount); it never removes anything else, and never the parent itself. On a clean exit it
