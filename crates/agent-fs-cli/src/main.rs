@@ -78,7 +78,7 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Err(message) = cli.command.check_usage() {
         Cli::command()
-            .error(clap::error::ErrorKind::ArgumentConflict, message)
+            .error(clap::error::ErrorKind::MissingRequiredArgument, message)
             .exit();
     }
     let code = run(cli).await;
@@ -189,11 +189,22 @@ mod tests {
     #[cfg(all(feature = "mount", target_os = "linux"))]
     #[test]
     fn mount_owner_needs_both_uid_and_gid() {
-        assert!(Cli::try_parse_from(["agent-fs", "mount", "/mnt/fs", "--uid", "1000"]).is_err());
-        assert!(Cli::try_parse_from(["agent-fs", "mount", "/mnt/fs", "--gid", "1000"]).is_err());
-        assert!(
-            Cli::try_parse_from(["agent-fs", "mount", "/mnt/fs", "--uid", "1", "--gid", "2"])
-                .is_ok()
-        );
+        for lone in [["--uid", "1000"], ["--gid", "1000"]] {
+            let refused =
+                Cli::try_parse_from([&["agent-fs", "mount", "/mnt/fs"][..], &lone[..]].concat())
+                    .err()
+                    .unwrap_or_else(|| panic!("{lone:?} alone was accepted"));
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{lone:?}"
+            );
+        }
+        let cli = Cli::try_parse_from(["agent-fs", "mount", "/mnt/fs", "--uid", "1", "--gid", "2"])
+            .unwrap();
+        let Command::Mount(args) = cli.command else {
+            panic!("parsed as another command");
+        };
+        assert_eq!((args.uid, args.gid), (Some(1), Some(2)));
     }
 }

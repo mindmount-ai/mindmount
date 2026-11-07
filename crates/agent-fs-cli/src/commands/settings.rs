@@ -87,15 +87,30 @@ mod tests {
 
     #[test]
     fn unknown_keys_and_bad_values_are_rejected() {
-        for raw in [
-            "snapshot_keep=1",
-            "snapshot_keep_last=-1",
-            "snapshot_keep_last",
-            "inline_text_max_bytes=lots",
-        ] {
-            assert!(
-                raw.parse::<SettingAssignment>().is_err(),
-                "{raw} was accepted"
+        let cases = [
+            (
+                "snapshot_keep=1",
+                "unknown setting \"snapshot_keep\"; known: inline_text_max_bytes, \
+                 snapshot_retention_days, snapshot_keep_last",
+            ),
+            (
+                "snapshot_keep_last=-1",
+                "snapshot_keep_last: expected a non-negative number or default, got \"-1\"",
+            ),
+            (
+                "snapshot_keep_last",
+                "expected key=value, got \"snapshot_keep_last\"",
+            ),
+            (
+                "inline_text_max_bytes=lots",
+                "inline_text_max_bytes: expected a non-negative number or default, got \"lots\"",
+            ),
+        ];
+        for (raw, reason) in cases {
+            assert_eq!(
+                raw.parse::<SettingAssignment>(),
+                Err(reason.to_owned()),
+                "{raw}"
             );
         }
     }

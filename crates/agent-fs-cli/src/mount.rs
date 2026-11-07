@@ -136,15 +136,17 @@ mod tests {
 
         let bad = folder.path().join("bad.toml");
         std::fs::write(&bad, "attr_ttl = 5\n").unwrap();
+        let refused = mount_config(
+            &connection(),
+            &MountArgs {
+                config: Some(bad),
+                ..args()
+            },
+        )
+        .expect_err("an unknown key is refused");
         assert!(
-            mount_config(
-                &connection(),
-                &MountArgs {
-                    config: Some(bad),
-                    ..args()
-                }
-            )
-            .is_err()
+            format!("{refused:#}").contains("unknown field `attr_ttl`"),
+            "{refused:#}"
         );
     }
 
