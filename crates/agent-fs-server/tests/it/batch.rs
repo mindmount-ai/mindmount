@@ -293,8 +293,13 @@ async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
     .execute(&mut *racer)
     .await
     .unwrap();
+    let racer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *racer)
+        .await
+        .unwrap();
+    let app_ref = &app;
     let commit_later = async move {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        common::wait_until_blocked_by(app_ref, racer_pid).await;
         racer.commit().await.unwrap();
     };
     let mut keyed = item("/kb/x.md", "x");

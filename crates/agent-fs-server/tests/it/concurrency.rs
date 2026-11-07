@@ -26,8 +26,6 @@ use reqwest::Method;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-const LOCK_WAIT_POLL: Duration = Duration::from_millis(10);
-const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(20);
 const WRITERS: usize = 8;
 /// Writers parked on a held path lock each keep a connection. With the lock holder, the
 /// other operation and the poll, they stay within the test pool of 8 connections.
@@ -100,8 +98,8 @@ async fn hold_path_lock(app: &TestApp, path: &str) -> Transaction<'static, Postg
 /// Waits until `expected` requests are queued for the advisory lock on `path`.
 async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
     let key = lock_key(app.tenant_uuid().await, path);
-    let started = std::time::Instant::now();
-    loop {
+    let what = format!("{expected} requests queued on {path}");
+    common::wait_until(&what, async || {
         let waiting: i64 = sqlx::query_scalar(
             "WITH k AS (SELECT hashtextextended($1, 0) AS key)
              SELECT count(*) FROM pg_locks, k
@@ -113,15 +111,9 @@ async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
         .fetch_one(app.state.db.pool())
         .await
         .unwrap();
-        if waiting == expected {
-            return;
-        }
-        assert!(
-            started.elapsed() < LOCK_WAIT_LIMIT,
-            "{waiting} of {expected} requests queued on {path}"
-        );
-        tokio::time::sleep(LOCK_WAIT_POLL).await;
-    }
+        (waiting == expected).then_some(())
+    })
+    .await;
 }
 
 /// Runs `first`, then `second` once `first` waits on `path`'s lock, and releases the lock once
@@ -557,30 +549,6 @@ async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
     assert_referenced_blobs_have_objects(&app).await;
 }
 
-/// Waits until a backend waits on a row lock while running a statement that starts with
-/// `statement_prefix`.
-async fn wait_for_row_lock_waiter(app: &TestApp, statement_prefix: &str) {
-    let started = std::time::Instant::now();
-    loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock' AND starts_with(ltrim(query), $1)",
-        )
-        .bind(statement_prefix)
-        .fetch_one(app.state.db.pool())
-        .await
-        .unwrap();
-        if waiting > 0 {
-            return;
-        }
-        assert!(
-            started.elapsed() < LOCK_WAIT_LIMIT,
-            "nothing waits on {statement_prefix}"
-        );
-        tokio::time::sleep(LOCK_WAIT_POLL).await;
-    }
-}
-
 /// The sweep, run by hand so that it can pause holding its row locks: retention has pruned the
 /// snapshot, and the sweep has locked the now-unreferenced blob row when restore, which read
 /// the snapshot before the prune committed, tries to refresh it. The sweep deletes the row and
@@ -613,7 +581,7 @@ async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
     assert_eq!(locked.len(), 1);
 
     let finish_sweep = async {
-        wait_for_row_lock_waiter(&app, "UPDATE blobs SET last_used_at").await;
+        common::wait_for_lock_waiter(&app, "UPDATE blobs SET last_used_at").await;
         let keys: Vec<String> = sqlx::query_scalar(DELETE_LOCKED_SQL)
             .bind(tenant)
             .bind(&locked)

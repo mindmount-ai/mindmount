@@ -2,7 +2,7 @@ use crate::common;
 
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use agent_fs_proto::api::TenantSettings;
 use agent_fs_server::blobs::{
@@ -260,25 +260,16 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
 
 /// The leader lock key is global to the database, so tests that take it run one at a time.
 static LEADER_LOCK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-const LEAD_WAIT_LIMIT: Duration = Duration::from_secs(10);
-const LEAD_POLL: Duration = Duration::from_millis(20);
 
 /// The leader lock, taken through `other_instance`, once it is free. A separate pool stands
 /// for another instance: a pooled connection that still held the session lock would get it
 /// again (session advisory locks are reentrant). A closed connection's lock is released when
 /// its backend exits, which can trail the close by a moment.
 async fn wait_to_lead(other_instance: &Db) -> PoolConnection<Postgres> {
-    let started = Instant::now();
-    loop {
-        if let Some(leader) = try_lead(other_instance).await.unwrap() {
-            return leader;
-        }
-        assert!(
-            started.elapsed() < LEAD_WAIT_LIMIT,
-            "the leader lock was never released"
-        );
-        tokio::time::sleep(LEAD_POLL).await;
-    }
+    common::wait_until("the leader lock to be released", async || {
+        try_lead(other_instance).await.unwrap()
+    })
+    .await
 }
 
 fn panicking_pass() -> AppResult<()> {

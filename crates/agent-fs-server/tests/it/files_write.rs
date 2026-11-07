@@ -1,12 +1,11 @@
 use crate::common;
 
 use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
-use std::time::Duration;
 
 use agent_fs_proto::types::EntryMeta;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use common::{Actor, TestApp, count, env};
+use common::{Actor, TestApp, count};
 use reqwest::Method;
 
 #[tokio::test]
@@ -321,6 +320,10 @@ async fn a_concurrent_external_key_claim_is_a_conflict() {
     .execute(&mut *holder)
     .await
     .unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
 
     let write = app
         .root()
@@ -329,7 +332,7 @@ async fn a_concurrent_external_key_claim_is_a_conflict() {
         .body("x")
         .send();
     let write = tokio::spawn(write);
-    wait_for_blocked_node_insert().await;
+    common::wait_until_blocked_by(&app, holder_pid).await;
     holder.commit().await.unwrap();
 
     let response = write.await.unwrap().unwrap();
@@ -338,25 +341,6 @@ async fn a_concurrent_external_key_claim_is_a_conflict() {
         response.json::<serde_json::Value>().await.unwrap()["code"],
         "external_key_conflict"
     );
-}
-
-async fn wait_for_blocked_node_insert() {
-    let admin = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
-    for _ in 0..200 {
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO nodes%' AND query LIKE '%external_key%'",
-        )
-        .fetch_one(&admin)
-        .await
-        .unwrap();
-        if blocked > 0 {
-            admin.close().await;
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("the write never blocked on the held external key");
 }
 
 #[tokio::test]

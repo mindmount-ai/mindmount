@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
+use std::time::{Duration, Instant};
 
 use agent_fs_proto::api::{EditRequest, MoveRequest};
 use agent_fs_proto::path::FsPath;
@@ -508,4 +509,62 @@ pub fn routed_operations() -> BTreeSet<String> {
         }
     }
     operations
+}
+
+/// How often `wait_until` asks again, and how long it asks before failing the test.
+const WAIT_POLL: Duration = Duration::from_millis(10);
+const WAIT_LIMIT: Duration = Duration::from_secs(20);
+
+/// Asks `ready` until it returns `Some`, and fails the test after `WAIT_LIMIT` naming `what`.
+#[allow(dead_code)] // each test binary uses a different part of this module
+pub async fn wait_until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(value) = ready().await {
+            return value;
+        }
+        assert!(
+            started.elapsed() < WAIT_LIMIT,
+            "waited {WAIT_LIMIT:?} for {what}"
+        );
+        tokio::time::sleep(WAIT_POLL).await;
+    }
+}
+
+/// Waits until a statement that starts with `statement_prefix` waits on a lock. The probe
+/// connects as the app role, which sees the query text of the server's sessions.
+#[allow(dead_code)]
+pub async fn wait_for_lock_waiter(app: &TestApp, statement_prefix: &str) {
+    let what = format!("a `{statement_prefix}` statement waiting on a lock");
+    wait_until(&what, async || {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock' AND starts_with(ltrim(query), $1)",
+        )
+        .bind(statement_prefix)
+        .fetch_one(app.state.db.pool())
+        .await
+        .unwrap();
+        (waiting > 0).then_some(())
+    })
+    .await;
+}
+
+/// Waits until some backend waits on a lock held by `blocker_pid`, the test's own blocking
+/// transaction. Unlike a statement-text probe, this cannot see a waiter of another test that
+/// runs at the same time (`pg_stat_activity` lists every session of the role).
+#[allow(dead_code)]
+pub async fn wait_until_blocked_by(app: &TestApp, blocker_pid: i32) {
+    let what = format!("a statement blocked by backend {blocker_pid}");
+    wait_until(&what, async || {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(blocker_pid)
+        .fetch_one(app.state.db.pool())
+        .await
+        .unwrap();
+        (waiting > 0).then_some(())
+    })
+    .await;
 }
