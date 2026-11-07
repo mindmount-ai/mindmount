@@ -764,101 +764,94 @@ async fn a_hidden_link_does_not_reach_versions_snapshots_or_restore() {
     assert_eq!(through_link.versions.len(), 1);
 }
 
-#[tokio::test]
-async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
+/// A snapshots anchor at `/kept` with `/kept/outside/live.md` and the deleted
+/// `/kept/outside/gone.md`, both written by an unrestricted admin, and `/kept/allowed/own.md`
+/// written with `fenced`, an admin token restricted to `/kept/allowed`.
+struct FencedSnapshots {
+    app: TestApp,
+    fenced: String,
+    /// `(node id, first change id)` of the live and of the gone file.
+    outside: [(uuid::Uuid, i64); 2],
+}
+
+async fn fenced_snapshots() -> FencedSnapshots {
     let (app, jwt, full) = jwt_app().await;
     let fenced = jwt.token(&app.tenant, "agent", ADMIN_SCOPES, Some(&["/kept/allowed"]));
     kept_anchor_as(&app, &full).await;
-    let put = |token: &str, path: &str, body: &'static str| {
-        app.bearer(token, Method::PUT, &Actor::file_url(path))
-            .body(body)
-            .send()
-    };
-    let live: EntryMeta = put(&full, "/kept/outside/live.md", "live secret")
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let gone: EntryMeta = put(&full, "/kept/outside/gone.md", "gone secret")
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    put(&fenced, "/kept/allowed/own.md", "mine").await.unwrap();
-    let versions_of = |token: &str, node: &EntryMeta| {
-        app.bearer(token, Method::GET, "/v1/versions")
-            .query(&[("node_id", node.node_id.unwrap().to_string())])
-            .send()
-    };
-    let first_change = |response: reqwest::Response| async move {
-        response.json::<VersionsResponse>().await.unwrap().versions[0].change_id
-    };
-    let live_change = first_change(versions_of(&full, &live).await.unwrap()).await;
-    let gone_change = first_change(versions_of(&full, &gone).await.unwrap()).await;
-    let deleted = app
-        .bearer(
-            &full,
-            Method::DELETE,
-            &Actor::file_url("/kept/outside/gone.md"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deleted.status(), 204);
-
-    for (node, change_id) in [(&live, live_change), (&gone, gone_change)] {
-        common::assert_refused(
-            versions_of(&fenced, node).await.unwrap(),
-            404,
-            ErrorCode::NotFound,
-        )
+    let admin = app.with_token(&full);
+    let live = admin
+        .seed_text("/kept/outside/live.md", "live secret")
         .await;
+    let gone = admin
+        .seed_text("/kept/outside/gone.md", "gone secret")
+        .await;
+    app.with_token(&fenced)
+        .seed_text("/kept/allowed/own.md", "mine")
+        .await;
+    let mut outside = [(uuid::Uuid::nil(), 0); 2];
+    for (slot, entry) in outside.iter_mut().zip([&live, &gone]) {
+        let node_id = entry.node_id.unwrap();
+        let first: VersionsResponse =
+            versions(app.with_token(&full), &[("node_id", node_id.to_string())])
+                .await
+                .json()
+                .await
+                .unwrap();
+        *slot = (node_id, first.versions[0].change_id);
+    }
+    assert_eq!(
+        admin.delete_file("/kept/outside/gone.md").await.status(),
+        204
+    );
+    FencedSnapshots {
+        app,
+        fenced,
+        outside,
+    }
+}
+
+#[tokio::test]
+async fn snapshots_outside_the_token_paths_are_unreachable_even_for_admin() {
+    let FencedSnapshots {
+        app,
+        fenced,
+        outside,
+    } = fenced_snapshots().await;
+    let agent = || app.with_token(&fenced);
+    for (node_id, change_id) in outside {
+        let listed = versions(agent(), &[("node_id", node_id.to_string())]).await;
+        common::assert_refused(listed, 404, ErrorCode::NotFound).await;
         let body = RestoreRequest {
             change_id,
             path: Some(p("/kept/allowed/copy.md")),
             if_version: None,
         };
-        let restored = app
-            .bearer(&fenced, Method::POST, "/v1/restore")
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        common::assert_refused(restored, 404, ErrorCode::NotFound).await;
+        common::assert_refused(restore(agent(), &body).await, 404, ErrorCode::NotFound).await;
     }
-    let outside_read = app
-        .bearer(
-            &fenced,
+    let (_, live_change) = outside[0];
+    let read = agent()
+        .request(
             Method::GET,
             &snapshot_url("/kept/outside/live.md", live_change),
         )
         .send()
         .await
         .unwrap();
-    let refused = common::assert_refused(outside_read, 403, ErrorCode::Forbidden).await;
+    let refused = common::assert_refused(read, 403, ErrorCode::Forbidden).await;
     assert_eq!(refused.message, OUTSIDE_PATHS);
+}
 
-    let own = app
-        .bearer(&fenced, Method::GET, "/v1/versions")
-        .query(&[("path", "/kept/allowed/own.md")])
-        .send()
-        .await
-        .unwrap();
-    let own_change = first_change(own).await;
+#[tokio::test]
+async fn a_fenced_admin_restores_its_own_snapshots() {
+    let FencedSnapshots { app, fenced, .. } = fenced_snapshots().await;
+    let agent = || app.with_token(&fenced);
+    let own = versions_at(agent(), "/kept/allowed/own.md").await;
     let body = RestoreRequest {
-        change_id: own_change,
+        change_id: own.versions[0].change_id,
         path: Some(p("/kept/allowed/copy.md")),
         if_version: None,
     };
-    let restored = app
-        .bearer(&fenced, Method::POST, "/v1/restore")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(restored.status(), 200);
+    assert_eq!(restore(agent(), &body).await.status(), 200);
 }
 
 /// A snapshots anchor at `/kept`, set up with `token`.

@@ -1,7 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{MoveRequest, MoveResponse};
-use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::error::{ApiError, ErrorCode};
 use common::{
     Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p,
 };
@@ -106,50 +106,77 @@ async fn rejects_bad_moves() {
     app.root().seed_text("/a/x.md", "x").await;
     app.root().seed_text("/b.md", "x").await;
     app.root().seed_text("/c.md", "y").await;
-    common::assert_refused(
-        mv(&app, "/a", "/a/inside", false).await,
-        400,
-        ErrorCode::InvalidRequest,
-    )
-    .await;
-    common::assert_refused(
-        mv(&app, "/b.md", "/b.md", true).await,
-        400,
-        ErrorCode::InvalidRequest,
-    )
-    .await;
-    common::assert_refused(
-        mv(&app, "/", "/z", false).await,
-        400,
-        ErrorCode::InvalidRequest,
-    )
-    .await;
-    common::assert_refused(
-        mv(&app, "/b.md", "/c.md", false).await,
-        409,
-        ErrorCode::AlreadyExists,
-    )
-    .await;
-    // overwrite is file onto file only
-    common::assert_refused(
-        mv(&app, "/a", "/c.md", true).await,
-        409,
-        ErrorCode::AlreadyExists,
-    )
-    .await;
-    // a folder is never overwritten
-    common::assert_refused(
-        mv(&app, "/c.md", "/a", true).await,
-        409,
-        ErrorCode::AlreadyExists,
-    )
-    .await;
-    common::assert_refused(
-        mv(&app, "/missing", "/z", false).await,
-        404,
-        ErrorCode::NotFound,
-    )
-    .await;
+    let cases = [
+        (
+            "into itself",
+            "/a",
+            "/a/inside",
+            false,
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            "onto itself",
+            "/b.md",
+            "/b.md",
+            true,
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        ("the root", "/", "/z", false, 400, ErrorCode::InvalidRequest),
+        (
+            "onto a file without overwrite",
+            "/b.md",
+            "/c.md",
+            false,
+            409,
+            ErrorCode::AlreadyExists,
+        ),
+        (
+            "overwrite is file onto file only",
+            "/a",
+            "/c.md",
+            true,
+            409,
+            ErrorCode::AlreadyExists,
+        ),
+        (
+            "a folder is never overwritten",
+            "/c.md",
+            "/a",
+            true,
+            409,
+            ErrorCode::AlreadyExists,
+        ),
+        (
+            "a missing source",
+            "/missing",
+            "/z",
+            false,
+            404,
+            ErrorCode::NotFound,
+        ),
+    ];
+    for (case, from, to, overwrite, status, code) in cases {
+        let response = mv(&app, from, to, overwrite).await;
+        let actual = response.status().as_u16();
+        let error: ApiError = response.json().await.unwrap();
+        assert_eq!(
+            (actual, error.code),
+            (status, code),
+            "{case}: {}",
+            error.message
+        );
+    }
+    assert_eq!(text(&app.root(), "/b.md").await, "x", "nothing moved");
+    assert_eq!(text(&app.root(), "/c.md").await, "y", "nothing moved");
+}
+
+#[tokio::test]
+async fn an_overwriting_move_replaces_the_file() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/b.md", "x").await;
+    app.root().seed_text("/c.md", "y").await;
     assert_eq!(mv(&app, "/b.md", "/c.md", true).await.status(), 200);
     assert_eq!(text(&app.root(), "/c.md").await, "x");
     common::assert_refused(app.root().get_file("/b.md").await, 404, ErrorCode::NotFound).await;
