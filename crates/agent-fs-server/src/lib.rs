@@ -8,6 +8,8 @@ pub mod error;
 pub mod header_text;
 pub mod ingest;
 pub mod jobs;
+#[cfg(test)]
+mod log_capture;
 pub mod openapi;
 pub mod store;
 pub mod telemetry;

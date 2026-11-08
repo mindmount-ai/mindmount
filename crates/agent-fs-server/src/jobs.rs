@@ -224,7 +224,7 @@ pub async fn run_once(state: &AppState) -> AppResult<()> {
         .await?;
     for tenant in tenants {
         if let Err(error) = run_for_tenant(state, tenant).await {
-            tracing::warn!(%error, %tenant, "background jobs failed for a tenant");
+            tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
         }
     }
     Ok(())
@@ -284,19 +284,19 @@ pub async fn lead_pass(
         Ok(Some(leader)) => leader,
         Ok(None) => return PassOutcome::NotLeader,
         Err(error) => {
-            tracing::warn!(%error, "could not try the job leader lock");
+            tracing::warn!(error = %error.report(), "could not try the job leader lock");
             return PassOutcome::NotLeader;
         }
     };
     match tokio::spawn(pass).await {
         Ok(Ok(())) => {
             if let Err(error) = release_lead(leader).await {
-                tracing::warn!(%error, "failed to release the job leader lock");
+                tracing::warn!(error = %error.report(), "failed to release the job leader lock");
             }
             PassOutcome::Completed
         }
         Ok(Err(error)) => {
-            tracing::warn!(%error, "background jobs failed");
+            tracing::warn!(error = %error.report(), "background jobs failed");
             abandon_lead(leader).await;
             PassOutcome::Failed
         }
