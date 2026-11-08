@@ -26,7 +26,7 @@ use crate::app::AppState;
 use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
-use crate::ingest::{IngestLimits, ingest};
+use crate::ingest::{IngestLimits, Stored, ingest};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,
 };
@@ -590,12 +590,6 @@ pub struct AppendQuery {
     pub append: Option<String>,
 }
 
-/// The file's content as it is now.
-enum CurrentContent {
-    Inline(String),
-    Blob(BlobKey),
-}
-
 /// The version an append was asked to extend.
 #[derive(Clone, Copy)]
 struct AppendBase {
@@ -617,7 +611,7 @@ async fn load_for_append(
     tenant: &Tenant,
     path: &FsPath,
     base: AppendBase,
-) -> AppResult<(NodeRow, CurrentContent)> {
+) -> AppResult<(NodeRow, Stored)> {
     let mut tx = state.db.tenant_read_tx(tenant.id).await?;
     let resolved = resolve(
         &mut tx,
@@ -634,8 +628,8 @@ async fn load_for_append(
         return Err(AppError::changed_since_read());
     }
     let content = match &node.blob_sha256 {
-        None => CurrentContent::Inline(read_inline_content(&mut tx, tenant.id, node.id).await?),
-        Some(sha) => CurrentContent::Blob(blob_object_key(&mut tx, tenant.id, sha).await?),
+        None => Stored::Inline(read_inline_content(&mut tx, tenant.id, node.id).await?),
+        Some(sha) => Stored::Blob(blob_object_key(&mut tx, tenant.id, sha).await?),
     };
     tx.rollback().await?;
     Ok((node, content))
@@ -645,7 +639,7 @@ async fn load_for_append(
 /// any stream error as a client upload error (400), which a storage fault is not.
 fn current_content_stream(
     state: &AppState,
-    content: CurrentContent,
+    content: Stored,
     failure: Arc<Mutex<Option<AppError>>>,
 ) -> BoxStream<'static, Result<Bytes, String>> {
     let remember = move |error: AppError| {
@@ -654,8 +648,8 @@ fn current_content_stream(
         message
     };
     match content {
-        CurrentContent::Inline(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
-        CurrentContent::Blob(key) => {
+        Stored::Inline(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
+        Stored::Blob(key) => {
             let blobs = state.blobs.clone();
             stream::once(async move {
                 let object = blobs.get(&key, None).await.map_err(AppError::from);
