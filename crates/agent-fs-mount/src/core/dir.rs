@@ -3,7 +3,7 @@ use std::time::Instant;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-use crate::attr::{Attr, DirItem, Ino, Kind, ROOT_INO};
+use crate::attr::{Attr, DirItem, Fh, Ino, Kind, ROOT_INO};
 use crate::errno::{Errno, Op, is_not_found};
 use crate::inodes::Origin;
 use crate::names::{STATUS_DIR_NAME, join_errno};
@@ -20,7 +20,7 @@ struct Listed {
 impl MountCore {
     /// Lists the folder now (spec: each `opendir` re-lists) and keeps the result for
     /// `readdir`/`readdirplus`, which page through it by offset.
-    pub async fn opendir(&self, ino: Ino) -> Result<u64, Errno> {
+    pub async fn opendir(&self, ino: Ino) -> Result<Fh, Errno> {
         let mut entries = if VirtualNode::from_ino(ino) == Some(VirtualNode::StatusDir) {
             VirtualNode::STATUS_DIR_FILES
                 .into_iter()
@@ -66,7 +66,7 @@ impl MountCore {
 
     /// Every item from `offset` on (tests and small listings; the adapter pages with
     /// `readdir_each`).
-    pub fn readdir(&self, fh: u64, offset: u64) -> Result<Vec<DirItem>, Errno> {
+    pub fn readdir(&self, fh: Fh, offset: u64) -> Result<Vec<DirItem>, Errno> {
         let mut items = Vec::new();
         self.readdir_each(fh, offset, |item| {
             items.push(item.clone());
@@ -79,7 +79,7 @@ impl MountCore {
     /// reply buffer is full), so one call copies only what fits in one reply.
     pub fn readdir_each(
         &self,
-        fh: u64,
+        fh: Fh,
         offset: u64,
         mut add: impl FnMut(&DirItem) -> bool,
     ) -> Result<(), Errno> {
@@ -94,7 +94,7 @@ impl MountCore {
         Ok(())
     }
 
-    pub fn releasedir(&self, fh: u64) {
+    pub fn releasedir(&self, fh: Fh) {
         self.inner.dirs.lock().unwrap().remove(&fh);
     }
 

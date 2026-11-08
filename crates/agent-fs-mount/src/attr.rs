@@ -3,12 +3,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 
-pub type Ino = u64;
-pub const ROOT_INO: Ino = 1;
-pub const STATUS_DIR_INO: Ino = 2;
-pub const ERRORS_FILE_INO: Ino = 3;
-pub const STATUS_FILE_INO: Ino = 4;
-pub const FIRST_DYNAMIC_INO: Ino = 16;
+/// An inode number the kernel knows a file by. Its own type, so an inode number is never
+/// passed where a file handle or an offset is expected (all three are `u64` to fuser).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Ino(pub u64);
+
+/// An open file or folder handle this mount handed to the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Fh(pub u64);
+
+pub const ROOT_INO: Ino = Ino(1);
+pub const STATUS_DIR_INO: Ino = Ino(2);
+pub const ERRORS_FILE_INO: Ino = Ino(3);
+pub const STATUS_FILE_INO: Ino = Ino(4);
+pub const FIRST_DYNAMIC_INO: Ino = Ino(16);
 
 pub const FILE_WRITABLE_MODE: u16 = 0o644;
 pub const FILE_READ_ONLY_MODE: u16 = 0o444;
@@ -184,7 +192,7 @@ pub struct SetAttr {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Opened {
-    pub fh: u64,
+    pub fh: Fh,
     /// Keep the kernel page cache: the content is the version the kernel already holds.
     pub keep_cache: bool,
     /// Bypass the page cache (virtual files whose size changes between reads).
@@ -193,11 +201,11 @@ pub struct Opened {
 
 impl Opened {
     /// A handle whose content the kernel must read anew.
-    pub fn fresh(fh: u64) -> Self {
+    pub fn fresh(fh: Fh) -> Self {
         Self::new(fh, false)
     }
 
-    pub fn new(fh: u64, keep_cache: bool) -> Self {
+    pub fn new(fh: Fh, keep_cache: bool) -> Self {
         Self {
             fh,
             keep_cache,

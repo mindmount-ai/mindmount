@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use agent_fs_proto::path::FsPath;
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::attr::Ino;
+use crate::attr::{Fh, Ino};
 use crate::buffer::WriteState;
 use crate::core::{Binding, MountCore, log_failure_records};
 use crate::errno::Errno;
@@ -26,13 +26,13 @@ pub(crate) struct ReleasedWrites {
 }
 
 struct ReleasedWrite {
-    fh: u64,
+    fh: Fh,
     ino: Ino,
 }
 
 impl ReleasedWrites {
     /// Remembers the handle, forgetting the oldest beyond `RECENTLY_RELEASED_WRITES`.
-    pub fn remember(&self, fh: u64, ino: Ino) {
+    pub fn remember(&self, fh: Fh, ino: Ino) {
         let mut released = self.released.lock().unwrap();
         if released.len() >= RECENTLY_RELEASED_WRITES {
             released.pop_front();
@@ -41,7 +41,7 @@ impl ReleasedWrites {
     }
 
     /// The file of a recently released write handle, forgotten once asked for.
-    pub fn take(&self, fh: u64) -> Option<Ino> {
+    pub fn take(&self, fh: Fh) -> Option<Ino> {
         let mut released = self.released.lock().unwrap();
         let position = released.iter().position(|released| released.fh == fh)?;
         released.remove(position).map(|released| released.ino)
@@ -55,17 +55,17 @@ impl MountCore {
     /// file, `dup2`s it and closes the original before the command writes, and saving at
     /// that close would put an empty version on the server before the real one. A flush of
     /// a read handle has nothing to save.
-    pub async fn flush(&self, fh: u64) -> Result<(), Errno> {
+    pub async fn flush(&self, fh: Fh) -> Result<(), Errno> {
         self.save_handle(fh, true).await
     }
 
     /// Always uploads a dirty file now: a program that asks for durability never has its
     /// save left to release.
-    pub async fn fsync(&self, fh: u64) -> Result<(), Errno> {
+    pub async fn fsync(&self, fh: Fh) -> Result<(), Errno> {
         self.save_handle(fh, false).await
     }
 
-    async fn save_handle(&self, fh: u64, may_wait_for_release: bool) -> Result<(), Errno> {
+    async fn save_handle(&self, fh: Fh, may_wait_for_release: bool) -> Result<(), Errno> {
         match self.write_handle_state(fh) {
             Ok((ino, state)) => {
                 let inode = self.lock_inode(ino).await;

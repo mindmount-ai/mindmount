@@ -57,7 +57,7 @@ pub(crate) fn replace_plan(source_kind: Kind, target: RenameTarget) -> Result<Re
 mod tests {
     use super::*;
 
-    const TARGET_INO: Ino = 40;
+    const TARGET_INO: Ino = Ino(40);
 
     fn server_file() -> RenameTarget {
         RenameTarget::File {

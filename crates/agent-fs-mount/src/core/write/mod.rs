@@ -6,7 +6,7 @@ use agent_fs_proto::path::FsPath;
 use bytes::Bytes;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
-use crate::attr::{Entry, Ino, Kind, SetAttr, file_size};
+use crate::attr::{Entry, Fh, Ino, Kind, SetAttr, file_size};
 use crate::buffer::{BufferMode, WriteBuffer, WriteState};
 use crate::config::MAX_FILE_BYTES;
 use crate::errno::{Errno, Op};
@@ -87,7 +87,7 @@ impl MountCore {
     /// anything else; a write that does not continue an append-only buffer switches it to a
     /// whole-file buffer first. A handle released lately (a memory mapping's write-back) is
     /// `EBADF`, logged once.
-    pub async fn write(&self, fh: u64, offset: u64, data: Bytes) -> Result<u32, Errno> {
+    pub async fn write(&self, fh: Fh, offset: u64, data: Bytes) -> Result<u32, Errno> {
         check_file_size(offset.saturating_add(data.len() as u64))?;
         let (ino, shared) = self.write_handle_state(fh).inspect_err(|_| {
             if let Some(ino) = self.inner.released_writes.take(fh) {
@@ -114,7 +114,7 @@ impl MountCore {
     pub async fn setattr(
         &self,
         ino: Ino,
-        _fh: Option<u64>,
+        _fh: Option<Fh>,
         change: SetAttr,
     ) -> Result<Entry, Errno> {
         if let Some(size) = change.size {
@@ -246,7 +246,7 @@ impl MountCore {
 
     pub(crate) fn write_handle_state(
         &self,
-        fh: u64,
+        fh: Fh,
     ) -> Result<(Ino, Arc<AsyncMutex<WriteState>>), Errno> {
         match self.handle(fh)? {
             Handle::Write { ino, state, .. } => Ok((ino, state)),

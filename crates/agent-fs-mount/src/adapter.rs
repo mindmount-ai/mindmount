@@ -19,7 +19,7 @@ use fuser::{
 };
 use tokio::runtime::Handle;
 
-use crate::attr::{Attr, BLOCK_SIZE, Entry, Ino, Kind, Lookup, OpenMode, Opened, SetAttr};
+use crate::attr::{Attr, BLOCK_SIZE, Entry, Fh, Ino, Kind, Lookup, OpenMode, Opened, SetAttr};
 use crate::core::MountCore;
 use crate::errno::Errno;
 use crate::notify::KernelNotifier;
@@ -30,6 +30,30 @@ const GENERATION: Generation = Generation(0);
 /// `inval_inode` offset that drops attributes only (see `KernelNotifier`).
 const ATTRIBUTES_ONLY: i64 = -1;
 /// The inode number of a negative entry (FUSE caches "not found" for its TTL).
+impl From<INodeNo> for Ino {
+    fn from(ino: INodeNo) -> Self {
+        Self(ino.0)
+    }
+}
+
+impl From<Ino> for INodeNo {
+    fn from(ino: Ino) -> Self {
+        Self(ino.0)
+    }
+}
+
+impl From<FileHandle> for Fh {
+    fn from(fh: FileHandle) -> Self {
+        Self(fh.0)
+    }
+}
+
+impl From<Fh> for FileHandle {
+    fn from(fh: Fh) -> Self {
+        Self(fh.0)
+    }
+}
+
 const NEGATIVE_INO: INodeNo = INodeNo(0);
 /// Kernel read-ahead asked for at `init`. The kernel never raises it above the value it
 /// offers (its block-device read-ahead, 128 KiB by default), so the offer is the usual cap.
@@ -68,9 +92,9 @@ pub struct FuseNotifier(pub Arc<OnceLock<Notifier>>);
 impl KernelNotifier for FuseNotifier {
     fn inval_inode(&self, ino: Ino) {
         if let Some(notifier) = self.0.get()
-            && let Err(error) = notifier.inval_inode(INodeNo(ino), ATTRIBUTES_ONLY, 0)
+            && let Err(error) = notifier.inval_inode(ino.into(), ATTRIBUTES_ONLY, 0)
         {
-            tracing::debug!(%error, ino, "inval_inode");
+            tracing::debug!(%error, ino = ino.0, "inval_inode");
         }
     }
 }
@@ -89,7 +113,7 @@ fn file_type(kind: Kind) -> FileType {
 
 pub(crate) fn file_attr(attr: &Attr) -> FileAttr {
     FileAttr {
-        ino: INodeNo(attr.ino),
+        ino: attr.ino.into(),
         size: attr.size,
         blocks: attr.size.div_ceil(SECTOR_BYTES),
         atime: attr.mtime,
@@ -112,7 +136,7 @@ fn negative_attr() -> FileAttr {
     FileAttr {
         ino: NEGATIVE_INO,
         ..file_attr(&Attr {
-            ino: 0,
+            ino: Ino(0),
             kind: Kind::File,
             size: 0,
             mtime: UNIX_EPOCH,
@@ -200,7 +224,7 @@ impl Respond<Bytes> for ReplyData {
 
 impl Respond<Opened> for ReplyOpen {
     fn ok(self, opened: Opened) {
-        self.opened(FileHandle(opened.fh), fopen_flags(&opened));
+        self.opened(opened.fh.into(), fopen_flags(&opened));
     }
     fn err(self, errno: Errno) {
         self.error(fuse_errno(errno));
@@ -222,7 +246,7 @@ impl Respond<(Entry, Opened)> for ReplyCreate {
             &entry.ttl,
             &file_attr(&entry.attr),
             GENERATION,
-            FileHandle(opened.fh),
+            opened.fh.into(),
             fopen_flags(&opened),
         );
     }
@@ -269,12 +293,15 @@ impl Filesystem for AgentFs {
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let name = name_of(name);
         self.respond(reply, move |core| async move {
-            core.lookup(parent.0, &name?).await
+            core.lookup(parent.into(), &name?).await
         });
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        self.respond(reply, move |core| async move { core.getattr(ino.0).await });
+        self.respond(
+            reply,
+            move |core| async move { core.getattr(ino.into()).await },
+        );
     }
 
     /// Only the size is acted on; mode, owner and times are accepted and not stored.
@@ -297,7 +324,8 @@ impl Filesystem for AgentFs {
         reply: ReplyAttr,
     ) {
         self.respond(reply, move |core| async move {
-            core.setattr(ino.0, fh.map(|f| f.0), SetAttr { size }).await
+            core.setattr(ino.into(), fh.map(Fh::from), SetAttr { size })
+                .await
         });
     }
 
@@ -318,7 +346,7 @@ impl Filesystem for AgentFs {
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         self.respond(reply, move |core| async move {
-            core.readlink(ino.0).await.map(Bytes::from)
+            core.readlink(ino.into()).await.map(Bytes::from)
         });
     }
 
@@ -333,21 +361,21 @@ impl Filesystem for AgentFs {
     ) {
         let name = name_of(name);
         self.respond(reply, move |core| async move {
-            core.mkdir(parent.0, &name?).await.map(Lookup::Found)
+            core.mkdir(parent.into(), &name?).await.map(Lookup::Found)
         });
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name = name_of(name);
         self.respond(reply, move |core| async move {
-            core.unlink(parent.0, &name?).await
+            core.unlink(parent.into(), &name?).await
         });
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let name = name_of(name);
         self.respond(reply, move |core| async move {
-            core.rmdir(parent.0, &name?).await
+            core.rmdir(parent.into(), &name?).await
         });
     }
 
@@ -403,14 +431,20 @@ impl Filesystem for AgentFs {
         let no_replace = flags.contains(RenameFlags::RENAME_NOREPLACE);
         let (name, newname) = (name_of(name), name_of(newname));
         self.respond(reply, move |core| async move {
-            core.rename(parent.0, &name?, newparent.0, &newname?, no_replace)
-                .await
+            core.rename(
+                parent.into(),
+                &name?,
+                newparent.into(),
+                &newname?,
+                no_replace,
+            )
+            .await
         });
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         self.respond(reply, move |core| async move {
-            core.open(ino.0, OpenMode::from_flags(flags.0)).await
+            core.open(ino.into(), OpenMode::from_flags(flags.0)).await
         });
     }
 
@@ -430,7 +464,7 @@ impl Filesystem for AgentFs {
             ..OpenMode::from_flags(flags)
         };
         self.respond(reply, move |core| async move {
-            core.create(parent.0, &name?, mode).await
+            core.create(parent.into(), &name?, mode).await
         });
     }
 
@@ -446,7 +480,7 @@ impl Filesystem for AgentFs {
         reply: ReplyData,
     ) {
         self.respond(reply, move |core| async move {
-            core.read(fh.0, offset, size).await
+            core.read(fh.into(), offset, size).await
         });
     }
 
@@ -464,7 +498,7 @@ impl Filesystem for AgentFs {
     ) {
         let data = Bytes::copy_from_slice(data);
         self.respond(reply, move |core| async move {
-            core.write(fh.0, offset, data).await
+            core.write(fh.into(), offset, data).await
         });
     }
 
@@ -476,7 +510,10 @@ impl Filesystem for AgentFs {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        self.respond(reply, move |core| async move { core.flush(fh.0).await });
+        self.respond(
+            reply,
+            move |core| async move { core.flush(fh.into()).await },
+        );
     }
 
     fn fsync(
@@ -487,7 +524,10 @@ impl Filesystem for AgentFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        self.respond(reply, move |core| async move { core.fsync(fh.0).await });
+        self.respond(
+            reply,
+            move |core| async move { core.fsync(fh.into()).await },
+        );
     }
 
     fn release(
@@ -501,7 +541,7 @@ impl Filesystem for AgentFs {
         reply: ReplyEmpty,
     ) {
         self.respond(reply, move |core| async move {
-            core.release(fh.0).await;
+            core.release(fh.into()).await;
             Ok(())
         });
     }
@@ -509,7 +549,7 @@ impl Filesystem for AgentFs {
     /// A directory handle carries no cache decision: `Opened::fresh` sends no open flags.
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         self.respond(reply, move |core| async move {
-            core.opendir(ino.0).await.map(Opened::fresh)
+            core.opendir(ino.into()).await.map(Opened::fresh)
         });
     }
 
@@ -521,9 +561,9 @@ impl Filesystem for AgentFs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let result = self.core.readdir_each(fh.0, offset, |item| {
+        let result = self.core.readdir_each(fh.into(), offset, |item| {
             reply.add(
-                INodeNo(item.attr.ino),
+                item.attr.ino.into(),
                 item.offset,
                 file_type(item.attr.kind),
                 &item.name,
@@ -541,9 +581,9 @@ impl Filesystem for AgentFs {
         mut reply: ReplyDirectoryPlus,
     ) {
         let ttl = self.core.attr_ttl();
-        let result = self.core.readdir_each(fh.0, offset, |item| {
+        let result = self.core.readdir_each(fh.into(), offset, |item| {
             reply.add(
-                INodeNo(item.attr.ino),
+                item.attr.ino.into(),
                 item.offset,
                 &item.name,
                 &ttl,
@@ -562,7 +602,7 @@ impl Filesystem for AgentFs {
         _flags: OpenFlags,
         reply: ReplyEmpty,
     ) {
-        self.core.releasedir(fh.0);
+        self.core.releasedir(fh.into());
         reply.ok();
     }
 }
@@ -588,7 +628,7 @@ mod tests {
     #[test]
     fn attributes_convert() {
         let attr = Attr {
-            ino: 42,
+            ino: Ino(42),
             kind: Kind::Dir,
             size: 0,
             mtime: UNIX_EPOCH,
@@ -610,20 +650,20 @@ mod tests {
 
     #[test]
     fn open_flags_carry_cache_decisions() {
-        let opened = Opened::new(1, true);
+        let opened = Opened::new(Fh(1), true);
         assert_eq!(fopen_flags(&opened), FopenFlags::FOPEN_KEEP_CACHE);
     }
 
     #[test]
     fn a_directory_handle_opens_without_flags() {
-        assert_eq!(fopen_flags(&Opened::fresh(7)), FopenFlags::empty());
+        assert_eq!(fopen_flags(&Opened::fresh(Fh(7))), FopenFlags::empty());
     }
 
     #[test]
     fn a_direct_io_handle_opens_with_direct_io() {
         let opened = Opened {
             direct_io: true,
-            ..Opened::fresh(3)
+            ..Opened::fresh(Fh(3))
         };
         assert_eq!(fopen_flags(&opened), FopenFlags::FOPEN_DIRECT_IO);
     }

@@ -708,7 +708,7 @@ mod tests {
     }
 
     fn state(dir: &tempfile::TempDir) -> WriteState {
-        WriteState::new(16, WriteBuffer::new(dir.path()).unwrap(), None)
+        WriteState::new(Ino(16), WriteBuffer::new(dir.path()).unwrap(), None)
     }
 
     fn pending() -> PendingUpload {

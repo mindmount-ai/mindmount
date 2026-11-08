@@ -2,7 +2,7 @@ use crate::common;
 
 use std::time::{Duration, Instant};
 
-use agent_fs_mount::attr::ROOT_INO;
+use agent_fs_mount::attr::{Fh, ROOT_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::names::STATUS_DIR_NAME;
 use agent_fs_mount::remote::RequestKind;
@@ -11,7 +11,7 @@ use common::proxy::Mode;
 use common::{Harness, PAST_FRESHNESS, short_freshness, write_mode};
 
 /// A new file `name` in the mount root holding `content`, not uploaded yet.
-async fn dirty_file(h: &Harness, name: &str, content: &'static [u8]) -> u64 {
+async fn dirty_file(h: &Harness, name: &str, content: &'static [u8]) -> Fh {
     let (root, _) = h.parent_and_name("/x").await;
     let (_, opened) = h.core.create(root, name, write_mode()).await.unwrap();
     h.core

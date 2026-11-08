@@ -31,7 +31,7 @@ use agent_fs_client::{Client, ClientError};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-use crate::attr::{Attr, DirItem, Entry, Ino, Kind, Owner, link_text};
+use crate::attr::{Attr, DirItem, Entry, Fh, Ino, Kind, Owner, link_text};
 use crate::buffer::WriteState;
 use crate::config::MountConfig;
 use crate::content::ContentCache;
@@ -73,12 +73,12 @@ pub(crate) struct Inner {
     pub meta: Mutex<MetaCache>,
     pub errors: ErrorLog,
     pub next_fh: AtomicU64,
-    pub handles: Mutex<HashMap<u64, Handle>>,
+    pub handles: Mutex<HashMap<Fh, Handle>>,
     /// Whole versions and range chunks, inside `work_dir` (Concurrency model rule 5).
     pub content: ContentCache,
     pub files: FileTable,
     /// Open directories: the listing taken at `opendir`, paged by `readdir`.
-    pub dirs: Mutex<HashMap<u64, Vec<DirItem>>>,
+    pub dirs: Mutex<HashMap<Fh, Vec<DirItem>>>,
     /// Concurrency model rule 1.
     pub locks: InodeLocks,
     pub chunk_fetches: ChunkFetches,
@@ -246,19 +246,19 @@ impl MountCore {
         }
     }
 
-    pub(crate) fn new_fh(&self) -> u64 {
-        self.inner.next_fh.fetch_add(1, Ordering::Relaxed)
+    pub(crate) fn new_fh(&self) -> Fh {
+        Fh(self.inner.next_fh.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Stores an open file handle under a new number.
-    pub(crate) fn insert_handle(&self, handle: Handle) -> u64 {
+    pub(crate) fn insert_handle(&self, handle: Handle) -> Fh {
         let fh = self.new_fh();
         self.inner.handles.lock().unwrap().insert(fh, handle);
         fh
     }
 
     /// The open handle `fh`, cloned out of the table: no std mutex is held across an await.
-    pub(crate) fn handle(&self, fh: u64) -> Result<Handle, Errno> {
+    pub(crate) fn handle(&self, fh: Fh) -> Result<Handle, Errno> {
         let handles = self.inner.handles.lock().unwrap();
         handles.get(&fh).cloned().ok_or(Errno::EBADF)
     }
@@ -578,7 +578,7 @@ mod tests {
     /// number this mount never handed out is `ENOENT`, sent to no server.
     #[tokio::test]
     async fn an_unknown_inode_is_enoent_not_the_status_file() {
-        const NEVER_HANDED_OUT: Ino = 9_999;
+        const NEVER_HANDED_OUT: Ino = Ino(9_999);
         let cache = tempfile::tempdir().unwrap();
         let core = offline_core(&cache);
         assert_eq!(core.getattr(NEVER_HANDED_OUT).await, Err(Errno::ENOENT));

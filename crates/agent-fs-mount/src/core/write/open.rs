@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
-use crate::attr::{Entry, Ino, Kind, OpenMode, Opened, file_size};
+use crate::attr::{Entry, Fh, Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::{WriteBuffer, WriteState};
 use crate::content::ContentKey;
 use crate::core::virtual_node::refuse_virtual;
@@ -145,7 +145,7 @@ impl MountCore {
         ino: Ino,
         state: Arc<AsyncMutex<WriteState>>,
         mode: OpenMode,
-    ) -> u64 {
+    ) -> Fh {
         self.insert_handle(Handle::Write {
             ino,
             state,

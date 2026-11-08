@@ -216,7 +216,7 @@ mod tests {
 
     use super::*;
 
-    const INO: Ino = 7;
+    const INO: Ino = Ino(7);
 
     fn key(version: Version) -> ContentKey {
         ContentKey::whole(NodeId::new(Uuid::nil()), version)

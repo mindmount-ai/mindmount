@@ -8,7 +8,7 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 
-use crate::attr::{Ino, Kind, OpenMode, Opened, file_size};
+use crate::attr::{Fh, Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
@@ -77,7 +77,7 @@ impl MountCore {
         self.open_whole(ino, &path, &meta).await
     }
 
-    pub async fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Bytes, Errno> {
+    pub async fn read(&self, fh: Fh, offset: u64, size: u32) -> Result<Bytes, Errno> {
         match self.handle(fh)? {
             Handle::Virtual(bytes) => {
                 let start = (offset as usize).min(bytes.len());
@@ -102,7 +102,7 @@ impl MountCore {
         }
     }
 
-    pub async fn release(&self, fh: u64) {
+    pub async fn release(&self, fh: Fh) {
         let handle = self.inner.handles.lock().unwrap().remove(&fh);
         if let Some(Handle::Write { ino, state, .. }) = handle {
             self.inner.released_writes.remember(fh, ino);

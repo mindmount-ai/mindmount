@@ -1,6 +1,6 @@
 use crate::common;
 
-use agent_fs_mount::attr::{Kind, ROOT_INO, STATUS_DIR_INO};
+use agent_fs_mount::attr::{Fh, Kind, ROOT_INO, STATUS_DIR_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_proto::api::WriteBatchItem;
@@ -184,7 +184,7 @@ async fn readdir_each_stops_when_the_reply_is_full() {
         .unwrap();
     assert_eq!(seen, ["..", "a"]);
     assert_eq!(
-        h.core.readdir_each(fh + 1, 0, |_| false).unwrap_err(),
+        h.core.readdir_each(Fh(fh.0 + 1), 0, |_| false).unwrap_err(),
         Errno::EBADF
     );
 }

@@ -4,7 +4,7 @@
 use crate::common;
 
 use agent_fs_mount::Lookup;
-use agent_fs_mount::attr::{Kind, ROOT_INO};
+use agent_fs_mount::attr::{Ino, Kind, ROOT_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use common::{Harness, PAST_FRESHNESS, p};
@@ -18,7 +18,7 @@ fn is_missing(found: Lookup) -> bool {
 }
 
 /// `/d/f` on the server, looked up by the mount, then unlinked by it.
-async fn emptied_by_unlink(h: &Harness) -> u64 {
+async fn emptied_by_unlink(h: &Harness) -> Ino {
     h.put("/d/f", "x").await;
     let d = h.ino("/d").await;
     h.ino("/d/f").await;
