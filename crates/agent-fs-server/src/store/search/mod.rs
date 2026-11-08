@@ -288,7 +288,6 @@ fn relative_base(scope: &SearchScope, root: &FsPath) -> String {
         .to_owned()
 }
 
-/// Narrows the physical scan range using the pattern's literal prefix. `None` means the
 /// `physical` (a path inside `scope`) relative to the search root.
 fn to_relative(physical: &str, scope: &SearchScope, base: &str) -> AppResult<String> {
     let suffix = physical

@@ -265,7 +265,11 @@ impl Candidate<'_> {
                 content_bytes: Some(_),
                 ..
             } => Some(node.id),
-            _ => None,
+            Self::Entry {
+                content_bytes: None,
+                ..
+            }
+            | Self::Failed(..) => None,
         }
     }
 
