@@ -19,12 +19,13 @@ use crate::error::{AppError, AppResult};
 use crate::store::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
+use crate::store::sql_count;
 
 const MAX_PREFILTER_LITERALS: usize = 16;
 const MIN_PREFILTER_LITERAL_BYTES: usize = 2;
 /// Candidate files fetched per query. Each holds at most the tenant's inline text limit
 /// (at most `max_inline_text_setting`, 1 MiB by default), which bounds a page's size.
-const GREP_PAGE: i64 = 32;
+const GREP_PAGE: usize = 32;
 /// The longest line `grep` returns. A longer line is cut and ends with `CUT_LINE_MARK`.
 const MAX_GREP_LINE_BYTES: usize = 4 * 1024;
 const CUT_LINE_MARK: &str = "…";
@@ -336,7 +337,7 @@ async fn grep_scope(
             .bind(root.readable.sql_filter())
             .bind(query.prefilter.as_deref())
             .bind(query.case_insensitive)
-            .bind(GREP_PAGE)
+            .bind(sql_count(GREP_PAGE))
             .fetch_all(&mut *conn)
             .await;
         let Some(page) = within_budget(page)? else {
@@ -346,7 +347,7 @@ async fn grep_scope(
             return Ok(true);
         };
         after = last.path.clone();
-        let full_page = page.len() as i64 == GREP_PAGE;
+        let full_page = page.len() == GREP_PAGE;
         for GrepRow {
             path: physical,
             content,

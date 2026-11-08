@@ -106,7 +106,9 @@ pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
 fn resolve_retry_delay(attempt: usize) -> Duration {
     match attempt.checked_sub(1) {
         None => Duration::ZERO,
-        Some(retry) => RESOLVE_RETRY_BASE_DELAY * 2u32.pow(retry as u32),
+        Some(retry) => {
+            RESOLVE_RETRY_BASE_DELAY * 2u32.saturating_pow(u32::try_from(retry).unwrap_or(u32::MAX))
+        }
     }
 }
 

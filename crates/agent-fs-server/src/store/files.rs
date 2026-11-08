@@ -43,7 +43,7 @@ pub async fn read_text(
     let Some(sha) = &node.blob_sha256 else {
         return read_inline_content(conn, tenant, node.id).await;
     };
-    if node.size_bytes.unwrap_or(0) as u64 > max_blob_bytes {
+    if node.size() > max_blob_bytes {
         return Err(AppError::too_large(format!(
             "files above {max_blob_bytes} bytes cannot be edited"
         )));

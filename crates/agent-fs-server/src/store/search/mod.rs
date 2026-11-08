@@ -23,6 +23,7 @@ use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::store::ids::TenantId;
+use crate::store::sql_count;
 
 /// Every scope of a search is a folder: links to files are never searched.
 const SCOPE_KIND: NodeKind = NodeKind::Dir;
@@ -151,7 +152,7 @@ async fn load_scope_rows(
         .bind(hi)
         .bind(root.readable.sql_filter())
         .bind(limits.search.search_link_depth)
-        .bind(limits.search.search_max_scopes.saturating_add(1) as i64)
+        .bind(sql_count(limits.search.search_max_scopes.saturating_add(1)))
         .bind(allowed_paths)
         .bind(allowed_lows)
         .bind(allowed_highs)

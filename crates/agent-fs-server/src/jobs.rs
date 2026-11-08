@@ -14,6 +14,7 @@ use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::db::Db;
 use crate::error::{AppResult, DbContext, error_chain};
 use crate::store::ids::{Sha256, TenantId};
+use crate::store::sql_count;
 
 /// "agentfs1": the session advisory lock that elects the job runner.
 const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
@@ -125,7 +126,7 @@ async fn delete_unreferenced_batch(
     let locked: Vec<Sha256> = sqlx::query_scalar(LOCK_UNREFERENCED_SQL)
         .bind(tenant)
         .bind(cutoff)
-        .bind(SWEEP_BATCH as i64)
+        .bind(sql_count(SWEEP_BATCH))
         .fetch_all(&mut *tx)
         .await
         .db("delete_unreferenced_batch")?;

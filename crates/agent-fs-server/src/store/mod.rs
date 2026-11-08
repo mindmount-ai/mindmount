@@ -29,3 +29,9 @@ pub mod stat;
 pub mod subtree;
 pub mod tree;
 pub mod write;
+
+/// A count as the database takes it, for a `LIMIT`, a bound or a page-size comparison.
+/// Saturates: a `Vec` length cannot reach `i64::MAX`, and a limit that high means no limit.
+pub(crate) fn sql_count(count: usize) -> i64 {
+    i64::try_from(count).unwrap_or(i64::MAX)
+}

@@ -18,9 +18,10 @@ use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
+use crate::store::sql_count;
 
 /// Files fetched per query while walking a prefix.
-const PREFIX_PAGE: i64 = 200;
+const PREFIX_PAGE: usize = 200;
 
 struct ResponseBudget {
     remaining_bytes: usize,
@@ -467,7 +468,7 @@ async fn read_prefix(
         .bind(&after)
         .bind(&upper)
         .bind(readable.sql_filter())
-        .bind(PREFIX_PAGE)
+        .bind(sql_count(PREFIX_PAGE))
         .bind(kinds)
         .fetch_all(&mut *tx)
         .await
@@ -475,7 +476,7 @@ async fn read_prefix(
         let Some(last) = page.last() else { break };
         // Rows left out below (hidden links) still advance the walk; only a short page ends it.
         after = last.node.path.as_str().to_owned();
-        let full_page = page.len() as i64 == PREFIX_PAGE;
+        let full_page = page.len() == PREFIX_PAGE;
 
         let mut candidates = Vec::with_capacity(page.len());
         for row in &page {

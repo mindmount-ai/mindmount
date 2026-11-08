@@ -274,6 +274,13 @@ pub struct SnapshotRow {
     pub current_acl: Option<CarrierId>,
 }
 
+impl SnapshotRow {
+    /// The size the snapshot recorded; never negative (see `NodeRow::size`).
+    pub fn size(&self) -> u64 {
+        u64::try_from(self.size_bytes).unwrap_or(0)
+    }
+}
+
 pub const SNAPSHOT_SQL: &str = "
 SELECT s.change_id, s.node_id, s.acl_node_id, c.path AS recorded_path, s.content, s.blob_sha256,
        s.content_sha256, s.size_bytes, n.acl_node_id AS current_acl

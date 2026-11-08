@@ -22,6 +22,7 @@ use crate::store::node::{NodeRow, fetch_nodes};
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
+use crate::store::sql_count;
 use crate::store::write::{NEW_FILE_COLUMNS, WriteKind, nodes_below, reject_nodes_below};
 
 fn at(index: usize) -> impl Fn(AppError) -> AppError {
@@ -166,7 +167,7 @@ struct Prepared<'a> {
 
 impl Prepared<'_> {
     fn size(&self) -> i64 {
-        self.item.content.len() as i64
+        sql_count(self.item.content.len())
     }
 
     fn media_type(&self) -> Option<String> {

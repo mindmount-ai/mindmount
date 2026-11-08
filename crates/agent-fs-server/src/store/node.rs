@@ -134,6 +134,13 @@ fn link_target(row: &PgRow) -> sqlx::Result<Option<LinkTarget>> {
 }
 
 impl NodeRow {
+    /// The recorded size in bytes. A file's size is written from an unsigned length that fits
+    /// an `i64`, so it is never negative; `0` is for links and anchors, which have none.
+    pub fn size(&self) -> u64 {
+        self.size_bytes
+            .map_or(0, |bytes| u64::try_from(bytes).unwrap_or(0))
+    }
+
     pub fn is_carrier(&self) -> bool {
         self.carrier_id == self.id.as_carrier()
     }

@@ -306,7 +306,7 @@ impl ContentSource {
     fn from_node(node: &NodeRow) -> Self {
         Self {
             etag: ETag::current(node.id, node.version),
-            recorded_size: node.size_bytes.unwrap_or(0) as u64,
+            recorded_size: node.size(),
             body: match &node.blob_sha256 {
                 None => StoredBody::LiveInline(node.id),
                 Some(sha) => StoredBody::Blob(*sha),
@@ -315,6 +315,7 @@ impl ContentSource {
     }
 
     fn from_snapshot(snapshot: SnapshotRow) -> Self {
+        let recorded_size = snapshot.size();
         let body = match (snapshot.content, snapshot.blob_sha256) {
             (Some(text), _) => StoredBody::Inline(text),
             (None, Some(sha)) => StoredBody::Blob(sha),
@@ -322,7 +323,7 @@ impl ContentSource {
         };
         Self {
             etag: ETag::snapshot(snapshot.node_id, snapshot.change_id),
-            recorded_size: snapshot.size_bytes as u64,
+            recorded_size,
             body,
         }
     }
@@ -664,7 +665,7 @@ async fn append_to(
         suffix_length,
     } = append;
     let (node, current) = load_for_append(state, op, path, base).await?;
-    let current_size = u64::try_from(node.size_bytes.unwrap_or(0)).unwrap_or(0);
+    let current_size = node.size();
     reject_oversize(
         suffix_length.map(|length| current_size.saturating_add(length)),
         state.config.limits.upload.max_file_bytes,

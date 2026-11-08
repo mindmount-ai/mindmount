@@ -12,6 +12,7 @@ use crate::auth::Caller;
 use crate::config::bounded;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
+use crate::store::sql_count;
 
 const DEFAULT_LIST_LIMIT: usize = 100;
 
@@ -81,7 +82,7 @@ pub async fn list_children(
         Some(name) => format!("{prefix}{name}"),
         None => lo,
     };
-    let max_steps = (2 * limit + 2) as i64;
+    let max_steps = sql_count(2 * limit + 2);
     let walked: Vec<ListedChild> = sqlx::query_as(LIST_CHILDREN_SQL)
         .bind(tenant)
         .bind(lower_exclusive)
@@ -90,7 +91,7 @@ pub async fn list_children(
         .bind(&prefix)
         .bind(max_steps)
         .bind(after)
-        .bind((limit + 1) as i64)
+        .bind(sql_count(limit + 1))
         // Planned for these parameters on every call. A cached prepared statement switches to
         // a generic plan after five runs, which made the first page about four times slower
         // in some runs.

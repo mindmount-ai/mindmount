@@ -14,10 +14,11 @@ use crate::config::bounded;
 use crate::error::AppResult;
 use crate::store::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use crate::store::ids::TenantId;
+use crate::store::sql_count;
 
 /// Characters that make a glob segment non-literal (`\` escapes the next character).
 const GLOB_CHARS: &[char] = &['*', '?', '[', '{', '\\'];
-const SCAN_PAGE: i64 = 1_000;
+const SCAN_PAGE: usize = 1_000;
 
 /// One page of a scope's files, in path order. `$2` is a basename (answered from the
 /// `(tenant_id, name, path)` index) or `NULL` for every file in the range.
@@ -109,7 +110,7 @@ async fn glob_scope(
             .bind(&after)
             .bind(&hi)
             .bind(root.readable.sql_filter())
-            .bind(SCAN_PAGE)
+            .bind(sql_count(SCAN_PAGE))
             .fetch_all(&mut *conn)
             .await;
         let Some(page) = within_budget(page)? else {
@@ -119,7 +120,7 @@ async fn glob_scope(
             return Ok(true);
         };
         after = last.clone();
-        let full_page = page.len() as i64 == SCAN_PAGE;
+        let full_page = page.len() == SCAN_PAGE;
         for physical in page {
             let relative = to_relative(&physical, scope, &base);
             if !query.matcher.is_match(&relative) {
