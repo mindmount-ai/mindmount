@@ -100,7 +100,7 @@ impl WriteOutcome {
 
 /// A node under a new file's path, preferring one the caller can read.
 pub struct NodeBelow {
-    pub carrier: CarrierId,
+    pub carrier_id: CarrierId,
     pub path: FsPath,
 }
 
@@ -139,11 +139,11 @@ pub async fn nodes_below(
     .await
     .db("nodes_below")?;
     rows.into_iter()
-        .map(|(new_path, carrier, path)| {
+        .map(|(new_path, carrier_id, path)| {
             Ok((
                 new_path,
                 NodeBelow {
-                    carrier,
+                    carrier_id,
                     path: stored_path(&path)?,
                 },
             ))
@@ -175,10 +175,10 @@ pub fn reject_nodes_below(
         return Ok(());
     };
     let error = AppError::is_a_directory(&resolved.requested);
-    if is_readable(readable, node.carrier) {
+    if is_readable(readable, node.carrier_id) {
         return Err(error);
     }
-    Err(error.obstructed_by(resolved.obstruction(node.carrier, node.path.clone())))
+    Err(error.obstructed_by(resolved.obstruction(node.carrier_id, node.path.clone())))
 }
 
 /// Records, for a keyed request, the answer `PUT` gives (`WriteOutcome::keyed_outcome` and
@@ -397,7 +397,7 @@ pub(crate) async fn write_locked(
             write.kind.change_op(existing.is_none()),
             node_id,
             &resolved.physical,
-            node.acl_node_id,
+            node.carrier_id,
             content.sha,
             content.size,
         ),
@@ -410,7 +410,7 @@ pub(crate) async fn write_locked(
             &SnapshotRecord {
                 change_id,
                 node_id,
-                acl_node_id: node.acl_node_id,
+                carrier_id: node.carrier_id,
                 content: content.inline_text,
                 blob_sha256: content.blob_sha,
                 content_sha256: content.sha,

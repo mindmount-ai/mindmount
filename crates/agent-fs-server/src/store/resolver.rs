@@ -138,7 +138,7 @@ fn evaluate_chain(
                         requested,
                         traversed_links,
                         physical,
-                        row.acl_node_id,
+                        row.carrier_id,
                         step.clone(),
                     )),
                 );
@@ -152,7 +152,7 @@ fn evaluate_chain(
                 return Ok(ChainOutcome::Follow {
                     link: TraversedLink {
                         link_path: step.clone(),
-                        link_carrier: row.acl_node_id,
+                        link_carrier: row.carrier_id,
                     },
                     target,
                 });
@@ -173,7 +173,7 @@ fn evaluate_chain(
         .find(|row| row.kind == NodeKind::Dir && row.snapshots != SnapshotPolicy::Inherit)
         .is_some_and(|row| row.snapshots == SnapshotPolicy::On);
     Ok(ChainOutcome::Done {
-        carrier_id: deepest.acl_node_id,
+        carrier_id: deepest.carrier_id,
         keeps_snapshots,
     })
 }
@@ -302,7 +302,12 @@ mod tests {
         FsPath::parse(raw).unwrap()
     }
 
-    fn node(path: &str, kind: NodeKind, carrier: CarrierId, snapshots: SnapshotPolicy) -> NodeRow {
+    fn node(
+        path: &str,
+        kind: NodeKind,
+        carrier_id: CarrierId,
+        snapshots: SnapshotPolicy,
+    ) -> NodeRow {
         NodeRow {
             id: NodeId::new_v4(),
             path: path.to_owned(),
@@ -310,7 +315,7 @@ mod tests {
             target_id: None,
             target: None,
             traverse: None,
-            acl_node_id: carrier,
+            carrier_id,
             external_key: None,
             blob_sha256: None,
             content_sha256: None,
@@ -361,7 +366,7 @@ mod tests {
         let mut link = node("/l", NodeKind::Link, root, SnapshotPolicy::Inherit);
         link.target = Some(LinkTarget {
             path: p("/t"),
-            carrier: root,
+            carrier_id: root,
             kind: NodeKind::Dir,
         });
         let rows = rows(vec![

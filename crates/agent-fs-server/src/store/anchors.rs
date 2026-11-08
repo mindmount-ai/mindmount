@@ -14,13 +14,13 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
-/// Creates a folder node at `physical` that inherits from `acl_node_id`. Anchors exist to
+/// Creates a folder node at `physical` that inherits from `carrier_id`. Anchors exist to
 /// hold a snapshot policy, an ACL, or to be a link target.
 pub async fn insert_anchor(
     conn: &mut PgConnection,
     tenant: TenantId,
     physical: &FsPath,
-    acl_node_id: CarrierId,
+    carrier_id: CarrierId,
     snapshots: SnapshotPolicy,
     actor: &str,
 ) -> AppResult<NodeId> {
@@ -30,7 +30,7 @@ pub async fn insert_anchor(
     )
     .bind(tenant)
     .bind(physical.as_str())
-    .bind(acl_node_id)
+    .bind(carrier_id)
     .bind(Option::<bool>::from(snapshots))
     .bind(actor)
     .fetch_one(&mut *conn)
@@ -65,8 +65,8 @@ impl AnchorChange {
 pub(crate) struct AnchorRecord<'a> {
     pub anchor_id: NodeId,
     pub physical: &'a FsPath,
-    pub acl_node_id: CarrierId,
-    pub old_acl_node_id: Option<CarrierId>,
+    pub carrier_id: CarrierId,
+    pub old_carrier_id: Option<CarrierId>,
 }
 
 /// One `policy` audit row for a created, changed or removed anchor.
@@ -85,8 +85,8 @@ pub(crate) async fn audit_policy(
         &ChangeRecord::policy(
             anchor.anchor_id,
             anchor.physical,
-            anchor.acl_node_id,
-            anchor.old_acl_node_id,
+            anchor.carrier_id,
+            anchor.old_carrier_id,
         ),
     )
     .await?;
@@ -151,8 +151,8 @@ pub async fn put_anchor(
                     &AnchorRecord {
                         anchor_id,
                         physical: &resolved.physical,
-                        acl_node_id: anchor.acl_node_id,
-                        old_acl_node_id: None,
+                        carrier_id: anchor.carrier_id,
+                        old_carrier_id: None,
                     },
                     AnchorChange::Set { snapshots },
                 )
@@ -217,8 +217,8 @@ pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> A
                     &AnchorRecord {
                         anchor_id: anchor.id,
                         physical: &resolved.physical,
-                        acl_node_id: parent,
-                        old_acl_node_id: Some(anchor.acl_node_id),
+                        carrier_id: parent,
+                        old_carrier_id: Some(anchor.carrier_id),
                     },
                     AnchorChange::Deleted,
                 )

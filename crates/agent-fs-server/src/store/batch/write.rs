@@ -469,7 +469,7 @@ async fn record_batch(
                 WriteKind::Replace.change_op(p.existing.is_none()),
                 *id,
                 &p.resolved.physical,
-                nodes[id].acl_node_id,
+                nodes[id].carrier_id,
                 p.sha,
                 p.size(),
             )
@@ -489,7 +489,7 @@ async fn record_batch(
             &SnapshotRecord {
                 change_id: change_ids[id],
                 node_id: *id,
-                acl_node_id: nodes[id].acl_node_id,
+                carrier_id: nodes[id].carrier_id,
                 content: Some(&p.item.content),
                 blob_sha256: None,
                 content_sha256: p.sha,

@@ -19,7 +19,7 @@ async fn records_changes_and_snapshots() {
     let request = RequestContext::new(&Caller::root(), Some(serde_json::json!({"k": "v"})));
     let path = FsPath::parse("/a.md").unwrap();
     let node = NodeId::new_v4();
-    let carrier = CarrierId::new_v4();
+    let carrier_id = CarrierId::new_v4();
     let change_id = record_change(
         &mut tx,
         tenant,
@@ -29,8 +29,8 @@ async fn records_changes_and_snapshots() {
             op: ChangeOp::Create,
             path: &path,
             old_path: None,
-            acl_node_id: carrier,
-            old_acl_node_id: None,
+            carrier_id,
+            old_carrier_id: None,
             content_sha256: Some(Sha256::of(b"abc")),
             size_bytes: Some(3),
         },
@@ -43,7 +43,7 @@ async fn records_changes_and_snapshots() {
         &SnapshotRecord {
             change_id,
             node_id: node,
-            acl_node_id: carrier,
+            carrier_id,
             content: Some("abc"),
             blob_sha256: None,
             content_sha256: Sha256::of(b"abc"),

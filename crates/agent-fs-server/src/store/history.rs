@@ -77,8 +77,10 @@ struct ChangeRow {
     op: ChangeOp,
     path: String,
     old_path: Option<String>,
-    acl_node_id: CarrierId,
-    old_acl_node_id: Option<CarrierId>,
+    #[sqlx(rename = "acl_node_id")]
+    carrier_id: CarrierId,
+    #[sqlx(rename = "old_acl_node_id")]
+    old_carrier_id: Option<CarrierId>,
     current_acl: Option<CarrierId>,
     content_sha256: Option<Sha256>,
     size_bytes: Option<i64>,
@@ -194,15 +196,15 @@ fn visible_entry(
     scope: &ChangeScope<'_>,
     row: ChangeRow,
 ) -> AppResult<Option<ChangeEntry>> {
-    let can_read = |carrier: CarrierId| readable.is_none_or(|ids| ids.contains(&carrier));
+    let can_read = |carrier_id: CarrierId| readable.is_none_or(|ids| ids.contains(&carrier_id));
     let path = stored_path(&row.path)?;
     let old_path = row.old_path.as_deref().map(stored_path).transpose()?;
 
-    let show_path = can_read(row.acl_node_id)
+    let show_path = can_read(row.carrier_id)
         && row.current_acl.is_none_or(can_read)
         && paths_allow(caller, &[&path]);
     let show_old_path = row.op == ChangeOp::Move
-        && row.old_acl_node_id.is_some_and(can_read)
+        && row.old_carrier_id.is_some_and(can_read)
         && old_path
             .as_ref()
             .is_some_and(|old| paths_allow(caller, &[old]));
@@ -259,7 +261,8 @@ pub struct SnapshotRow {
     pub change_id: ChangeId,
     pub node_id: NodeId,
     /// The node's carrier when the snapshot was taken.
-    pub acl_node_id: CarrierId,
+    #[sqlx(rename = "acl_node_id")]
+    pub carrier_id: CarrierId,
     pub recorded_path: String,
     pub content: Option<String>,
     pub blob_sha256: Option<Sha256>,
@@ -321,7 +324,7 @@ pub(crate) async fn visible_snapshot(
     if !recorded_path_allowed(access.caller, &snapshot.recorded_path)? {
         return Ok(None);
     }
-    if !access.can_read(conn, snapshot.acl_node_id).await? {
+    if !access.can_read(conn, snapshot.carrier_id).await? {
         return Ok(None);
     }
     if let Some(current) = snapshot.current_acl
@@ -557,8 +560,8 @@ mod tests {
             op: ChangeOp::Move,
             path: "/pub/x.md".into(),
             old_path: Some("/team/x.md".into()),
-            acl_node_id: public,
-            old_acl_node_id: Some(team),
+            carrier_id: public,
+            old_carrier_id: Some(team),
             current_acl: None,
             content_sha256: None,
             size_bytes: None,

@@ -115,7 +115,7 @@ pub(crate) async fn open_search_root<'a>(
         .as_ref()
         .filter(|node| node.kind == NodeKind::File)
     {
-        let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
+        let obstruction = resolved.obstruction(file.carrier_id, resolved.physical.clone());
         return Err(AppError::not_a_directory(path).obstructed_by(obstruction));
     }
     let readable = access.readable(conn).await?;
@@ -187,7 +187,7 @@ async fn scope_verdict(
         return Ok(ScopeVerdict::Dropped);
     }
     // The root, which `open_search_root` already checked.
-    let Some(carrier) = target_carrier else {
+    let Some(carrier_id) = target_carrier else {
         return Ok(ScopeVerdict::Allowed);
     };
     if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
@@ -195,7 +195,7 @@ async fn scope_verdict(
     }
     let target = LinkTarget {
         path: scope.physical.clone(),
-        carrier,
+        carrier_id,
         kind: SCOPE_KIND,
     };
     match root.access.target_visible(conn, &target).await {

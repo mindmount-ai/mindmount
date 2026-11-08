@@ -58,7 +58,7 @@ pub async fn lookup(
         if !paths_allow(caller, &[&path]) || !access.can_see_target(&mut tx, &row).await? {
             continue;
         }
-        let can_write = access.perm(&mut tx, row.acl_node_id).await?.write;
+        let can_write = access.perm(&mut tx, row.carrier_id).await?.write;
         entries.push(row.to_entry(&path, can_write));
     }
     tx.commit().await?;

@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use super::access::{Access, Need, Target};
 use super::acl::parent_carrier;
 use super::advisory_locks::lock_paths;
-use super::audit::{ChangeRecord, RequestContext, record_changes};
+use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_changes};
 use super::files::delete_file_locked;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
@@ -56,9 +56,9 @@ struct Rebase<'a> {
 }
 
 impl Rebase<'_> {
-    fn carrier_after(&self, carrier: CarrierId) -> CarrierId {
-        if self.inner_carriers.contains(&carrier) {
-            carrier
+    fn carrier_after(&self, carrier_id: CarrierId) -> CarrierId {
+        if self.inner_carriers.contains(&carrier_id) {
+            carrier_id
         } else {
             self.destination_carrier
         }
@@ -152,10 +152,10 @@ async fn check_destination(
     if destination.node.is_some() {
         return Err(AppError::not_found(&destination.requested));
     }
-    if let Some((carrier, path)) =
+    if let Some((carrier_id, path)) =
         any_descendant(conn, access.tenant, &destination.physical).await?
     {
-        let obstruction = destination.obstruction(carrier, stored_path(&path)?);
+        let obstruction = destination.obstruction(carrier_id, stored_path(&path)?);
         return Err(AppError::already_exists(&destination.requested).obstructed_by(obstruction));
     }
     access.check(conn, destination, Need::Write).await?;
@@ -171,7 +171,7 @@ async fn check_destination_carrier_writable(
 ) -> AppResult<()> {
     let inherits_destination = rows
         .iter()
-        .any(|row| !rebase.inner_carriers.contains(&row.acl_node_id));
+        .any(|row| !rebase.inner_carriers.contains(&row.carrier_id));
     if inherits_destination && !access.perm(conn, rebase.destination_carrier).await?.write {
         return Err(AppError::forbidden("no write access at the destination"));
     }
@@ -290,8 +290,10 @@ async fn record_moves(
                 row.id,
                 old_path,
                 path,
-                row.acl_node_id,
-                rebase.carrier_after(row.acl_node_id),
+                CarrierChange {
+                    from: row.carrier_id,
+                    to: rebase.carrier_after(row.carrier_id),
+                },
             )
         })
         .collect();
@@ -363,17 +365,17 @@ async fn move_locked(
     let replaced =
         replaced_destination(conn, &mut access, source, destination, found, options).await?;
     let rows = subtree(conn, op.tenant, &source.physical).await?;
-    let carrier =
+    let carrier_id =
         destination_carrier(conn, op.tenant, destination, replaced.as_ref(), max_hops).await?;
     let rebase = Rebase {
         source: &source.physical,
         destination: &destination.physical,
         inner_carriers: rows
             .iter()
-            .filter(|row| row.id.as_carrier() == row.acl_node_id)
-            .map(|row| row.acl_node_id)
+            .filter(|row| row.id.as_carrier() == row.carrier_id)
+            .map(|row| row.carrier_id)
             .collect(),
-        destination_carrier: carrier,
+        destination_carrier: carrier_id,
     };
     access.check_subtree_writable(conn, &rows).await?;
     check_destination_carrier_writable(conn, &mut access, &rows, &rebase).await?;
@@ -466,7 +468,7 @@ async fn remember_move(
         return Ok(());
     }
     let body = to_json(response)?;
-    let operation = KeyedOperation::Move {
+    let keyed = KeyedOperation::Move {
         from: &response.from,
         to: &response.to,
     };
@@ -474,7 +476,7 @@ async fn remember_move(
         conn,
         tenant,
         request,
-        operation,
+        keyed,
         KeyedOutcome::Updated,
         Some(&body),
     )
@@ -494,7 +496,7 @@ mod tests {
             id: NodeId::new(Uuid::nil()),
             path,
             kind: NodeKind::File,
-            acl_node_id: CarrierId::new(Uuid::nil()),
+            carrier_id: CarrierId::new(Uuid::nil()),
             content_sha256: None,
             size_bytes: None,
         }

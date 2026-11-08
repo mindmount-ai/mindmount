@@ -484,7 +484,7 @@ async fn read_prefix(
             if !access.can_see_target(&mut tx, &row.node).await? {
                 continue;
             }
-            let can_write = access.perm(&mut tx, row.node.acl_node_id).await?.write;
+            let can_write = access.perm(&mut tx, row.node.carrier_id).await?.write;
             candidates.push(Candidate::Entry {
                 shown: stored_path(&row.node.path)?.rebase(&resolved.physical, prefix),
                 node: &row.node,

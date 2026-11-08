@@ -184,7 +184,7 @@ pub async fn set_metadata(
                     tx,
                     op.tenant,
                     &op.ctx,
-                    &ChangeRecord::metadata(node.id, &resolved.physical, node.acl_node_id),
+                    &ChangeRecord::metadata(node.id, &resolved.physical, node.carrier_id),
                 )
                 .await?;
                 let updated = fetch_node(tx, op.tenant, node.id).await?;

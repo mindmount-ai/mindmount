@@ -51,7 +51,7 @@ impl From<SnapshotPolicy> for Option<bool> {
 #[derive(Debug, Clone)]
 pub struct LinkTarget {
     pub path: FsPath,
-    pub carrier: CarrierId,
+    pub carrier_id: CarrierId,
     pub kind: NodeKind,
 }
 
@@ -69,7 +69,7 @@ pub struct NodeRow {
     /// For a link, whether searches and tree walks go on into its target.
     pub traverse: Option<bool>,
     /// The carrier whose ACL entries govern the node; the node itself when it carries entries.
-    pub acl_node_id: CarrierId,
+    pub carrier_id: CarrierId,
     /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
     /// For a blob file, the digest naming its blob; `None` for inline content.
@@ -101,7 +101,7 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             target_id: row.try_get("target_id")?,
             target: link_target(row)?,
             traverse: row.try_get("traverse")?,
-            acl_node_id: row.try_get("acl_node_id")?,
+            carrier_id: row.try_get("acl_node_id")?,
             external_key: row.try_get("external_key")?,
             blob_sha256: row.try_get("blob_sha256")?,
             content_sha256: row.try_get("content_sha256")?,
@@ -121,9 +121,9 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
 /// The target columns of `NODE_COLUMNS`, which the join sets exactly when the row is a link.
 fn link_target(row: &PgRow) -> sqlx::Result<Option<LinkTarget>> {
     let path: Option<String> = row.try_get("target_path")?;
-    let carrier: Option<CarrierId> = row.try_get("target_carrier")?;
+    let carrier_id: Option<CarrierId> = row.try_get("target_carrier")?;
     let kind: Option<NodeKind> = row.try_get("target_kind")?;
-    let (Some(path), Some(carrier), Some(kind)) = (path, carrier, kind) else {
+    let (Some(path), Some(carrier_id), Some(kind)) = (path, carrier_id, kind) else {
         return Ok(None);
     };
     let path = FsPath::parse(&path).map_err(|error| sqlx::Error::ColumnDecode {
@@ -132,14 +132,14 @@ fn link_target(row: &PgRow) -> sqlx::Result<Option<LinkTarget>> {
     })?;
     Ok(Some(LinkTarget {
         path,
-        carrier,
+        carrier_id,
         kind,
     }))
 }
 
 impl NodeRow {
     pub fn is_carrier(&self) -> bool {
-        self.acl_node_id == self.id.as_carrier()
+        self.carrier_id == self.id.as_carrier()
     }
 
     /// `shown_path` is the path the caller asked for (virtual when reached through a link).
@@ -160,7 +160,7 @@ impl NodeRow {
             modified_at: Some(self.modified_at),
             modified_by: Some(self.modified_by.clone()),
             can_write,
-            acl_id: Some(Uuid::from(self.acl_node_id)),
+            acl_id: Some(Uuid::from(self.carrier_id)),
             link_target: self.target.as_ref().map(|target| target.path.clone()),
             traverse: self.traverse,
             metadata: Some(self.metadata.clone()),
@@ -247,7 +247,8 @@ pub(crate) async fn delete_node(
 pub(crate) struct LinkRow {
     pub id: NodeId,
     pub path: String,
-    pub acl_node_id: CarrierId,
+    #[sqlx(rename = "acl_node_id")]
+    pub carrier_id: CarrierId,
 }
 
 pub const HAS_DESCENDANTS_SQL: &str =

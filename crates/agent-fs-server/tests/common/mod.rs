@@ -178,7 +178,7 @@ impl TestApp {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-        let carrier = match existing {
+        let carrier_id = match existing {
             Some(id) => {
                 sqlx::query("UPDATE nodes SET acl_node_id = id WHERE tenant_id = $1 AND id = $2")
                     .bind(tenant)
@@ -208,7 +208,7 @@ impl TestApp {
              WHERE tenant_id = $1 AND path > $3 AND path < $4 AND acl_node_id = $5",
         )
         .bind(tenant)
-        .bind(carrier)
+        .bind(carrier_id)
         .bind(&lower)
         .bind(&upper)
         .bind(previous_carrier)
@@ -217,7 +217,7 @@ impl TestApp {
         .unwrap();
         sqlx::query("DELETE FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2")
             .bind(tenant)
-            .bind(carrier)
+            .bind(carrier_id)
             .execute(&mut *tx)
             .await
             .unwrap();
@@ -227,7 +227,7 @@ impl TestApp {
                  VALUES ($1, $2, $3, $4, $5, $6, 'test')",
             )
             .bind(tenant)
-            .bind(carrier)
+            .bind(carrier_id)
             .bind(principal_type)
             .bind(principal_id)
             .bind(read)
@@ -418,11 +418,11 @@ pub async fn assert_carrier_invariant(app: &TestApp) {
         .unwrap();
     let carriers: HashMap<&str, Uuid> = rows
         .iter()
-        .filter(|(id, _, carrier)| id == carrier)
+        .filter(|(id, _, carrier_id)| id == carrier_id)
         .map(|(id, path, _)| (path.as_str(), *id))
         .collect();
-    for (id, path, carrier) in &rows {
-        if id == carrier {
+    for (id, path, carrier_id) in &rows {
+        if id == carrier_id {
             continue;
         }
         let expected = FsPath::parse(path)
@@ -432,7 +432,7 @@ pub async fn assert_carrier_invariant(app: &TestApp) {
             .rev()
             .find_map(|ancestor| carriers.get(ancestor.as_str()).copied())
             .expect("the root is always a carrier");
-        assert_eq!(*carrier, expected, "{path} points at the wrong carrier");
+        assert_eq!(*carrier_id, expected, "{path} points at the wrong carrier");
     }
 }
 

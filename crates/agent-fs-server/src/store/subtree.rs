@@ -31,7 +31,8 @@ pub struct SubtreeRow {
     pub id: NodeId,
     pub path: String,
     pub kind: NodeKind,
-    pub acl_node_id: CarrierId,
+    #[sqlx(rename = "acl_node_id")]
+    pub carrier_id: CarrierId,
     pub content_sha256: Option<Sha256>,
     pub size_bytes: Option<i64>,
 }

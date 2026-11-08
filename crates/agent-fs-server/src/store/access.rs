@@ -43,7 +43,7 @@ async fn carrier_perm(
     conn: &mut PgConnection,
     tenant: TenantId,
     caller: &Caller,
-    carrier: CarrierId,
+    carrier_id: CarrierId,
 ) -> AppResult<Perm> {
     if caller.bypasses_acl() {
         return Ok(Perm {
@@ -57,7 +57,7 @@ async fn carrier_perm(
         principal_match(3, 4)
     )))
     .bind(tenant)
-    .bind(carrier)
+    .bind(carrier_id)
     .bind(&caller.principal)
     .bind(&caller.groups)
     .fetch_one(&mut *conn)
@@ -118,13 +118,13 @@ impl PermCache {
         conn: &mut PgConnection,
         tenant: TenantId,
         caller: &Caller,
-        carrier: CarrierId,
+        carrier_id: CarrierId,
     ) -> AppResult<Perm> {
-        if let Some(perm) = self.perms.get(&carrier) {
+        if let Some(perm) = self.perms.get(&carrier_id) {
             return Ok(*perm);
         }
-        let perm = carrier_perm(conn, tenant, caller, carrier).await?;
-        self.perms.insert(carrier, perm);
+        let perm = carrier_perm(conn, tenant, caller, carrier_id).await?;
+        self.perms.insert(carrier_id, perm);
         Ok(perm)
     }
 
@@ -171,18 +171,22 @@ impl<'a> Access<'a> {
     }
 
     /// The caller's permission on one carrier: its ACL entries capped by the token's scopes.
-    pub async fn perm(&mut self, conn: &mut PgConnection, carrier: CarrierId) -> AppResult<Perm> {
+    pub async fn perm(
+        &mut self,
+        conn: &mut PgConnection,
+        carrier_id: CarrierId,
+    ) -> AppResult<Perm> {
         self.perms
-            .perm(conn, self.tenant, self.caller, carrier)
+            .perm(conn, self.tenant, self.caller, carrier_id)
             .await
     }
 
     pub async fn can_read(
         &mut self,
         conn: &mut PgConnection,
-        carrier: CarrierId,
+        carrier_id: CarrierId,
     ) -> AppResult<bool> {
-        Ok(self.perm(conn, carrier).await?.read)
+        Ok(self.perm(conn, carrier_id).await?.read)
     }
 
     /// The carriers the caller may read (`None`: no filter).
@@ -310,8 +314,8 @@ impl<'a> Access<'a> {
         if !paths_allow(self.caller, &[&obstruction.requested]) {
             return Ok(outside_paths());
         }
-        for carrier in &obstruction.link_carriers {
-            if !self.can_read(conn, *carrier).await? {
+        for carrier_id in &obstruction.link_carriers {
+            if !self.can_read(conn, *carrier_id).await? {
                 return Ok(Some(obstruction.concealed()));
             }
         }
@@ -377,7 +381,7 @@ impl<'a> Access<'a> {
         let readable = self.readable(conn).await?;
         if readable
             .as_deref()
-            .is_none_or(|ids| ids.contains(&target.carrier))
+            .is_none_or(|ids| ids.contains(&target.carrier_id))
         {
             return Ok(true);
         }
@@ -433,7 +437,7 @@ impl<'a> Access<'a> {
             None => {
                 self.check_route(conn, resolved).await?;
                 let readable = self.readable(conn).await?;
-                if below.is_some_and(|node| is_readable(readable.as_deref(), node.carrier)) {
+                if below.is_some_and(|node| is_readable(readable.as_deref(), node.carrier_id)) {
                     return Err(AppError::is_a_directory(&resolved.requested));
                 }
                 self.check_carrier(conn, resolved, Need::Write).await?;
@@ -449,9 +453,9 @@ impl<'a> Access<'a> {
         conn: &mut PgConnection,
         rows: &[SubtreeRow],
     ) -> AppResult<()> {
-        let carriers: HashSet<CarrierId> = rows.iter().map(|row| row.acl_node_id).collect();
-        for carrier in carriers {
-            if !self.perm(conn, carrier).await?.write {
+        let carriers: HashSet<CarrierId> = rows.iter().map(|row| row.carrier_id).collect();
+        for carrier_id in carriers {
+            if !self.perm(conn, carrier_id).await?.write {
                 return Err(AppError::forbidden("part of the subtree is not writable"));
             }
         }
@@ -473,7 +477,7 @@ impl<'a> Access<'a> {
         if !self.target_visible(conn, target).await? {
             return Ok(None);
         }
-        let perm = self.perm(conn, target.carrier).await?;
+        let perm = self.perm(conn, target.carrier_id).await?;
         Ok(Some(Perm {
             read: perm.read,
             write: perm.read && perm.write,
@@ -518,6 +522,6 @@ pub async fn readable_carrier_ids(
 }
 
 /// Whether `carrier` is among the readable carriers (`None`: no filter).
-pub(crate) fn is_readable(readable: Option<&[CarrierId]>, carrier: CarrierId) -> bool {
-    readable.is_none_or(|ids| ids.contains(&carrier))
+pub(crate) fn is_readable(readable: Option<&[CarrierId]>, carrier_id: CarrierId) -> bool {
+    readable.is_none_or(|ids| ids.contains(&carrier_id))
 }

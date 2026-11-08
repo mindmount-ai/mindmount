@@ -170,8 +170,8 @@ async fn target_node_id(
         &AnchorRecord {
             anchor_id,
             physical: &goal.physical,
-            acl_node_id: goal.carrier_id,
-            old_acl_node_id: None,
+            carrier_id: goal.carrier_id,
+            old_carrier_id: None,
         },
         AnchorChange::CreatedForLink,
     )
@@ -204,7 +204,7 @@ pub async fn delete_link(state: &AppState, op: &Operation, path: &FsPath) -> App
                     tx,
                     op.tenant,
                     &op.ctx,
-                    &ChangeRecord::unlink(link.id, &resolved.physical, link.acl_node_id),
+                    &ChangeRecord::unlink(link.id, &resolved.physical, link.carrier_id),
                 )
                 .await?;
                 Ok(())

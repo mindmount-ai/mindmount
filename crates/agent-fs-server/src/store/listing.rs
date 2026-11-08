@@ -316,7 +316,7 @@ pub async fn list_page(
         .as_ref()
         .filter(|node| node.kind == NodeKind::File)
     {
-        let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
+        let obstruction = resolved.obstruction(file.carrier_id, resolved.physical.clone());
         return Err(AppError::not_a_directory(path).obstructed_by(obstruction));
     }
 
@@ -344,8 +344,8 @@ pub async fn list_page(
                 ));
                 continue;
             }
-            ChildNode::Node(row) => (row, row.acl_node_id),
-            ChildNode::Link { row, target } => (row, target.carrier),
+            ChildNode::Node(row) => (row, row.carrier_id),
+            ChildNode::Link { row, target } => (row, target.carrier_id),
         };
         let can_write = access.perm(&mut tx, effective_carrier).await?.write;
         entries.push(row.to_entry(&shown, can_write));

@@ -159,7 +159,7 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
             can_write: true,
         }],
     };
-    let carrier: AclResponse =
+    let carrier_id: AclResponse =
         json_of(a.request(Method::PUT, "/v1/acl", "/v1/acl").json(&acl)).await;
     let _: TenantSettings = json_of(
         a.request(Method::PUT, "/v1/tenant/settings", "/v1/tenant/settings")
@@ -182,7 +182,7 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
         keyed: written.items[0].clone(),
         blob,
         change_id: versions.versions[0].change_id,
-        carrier_ids: vec![carrier.carrier_id, root_acl.carrier_id],
+        carrier_ids: vec![carrier_id.carrier_id, root_acl.carrier_id],
         change_count: changes.changes.len(),
     }
 }

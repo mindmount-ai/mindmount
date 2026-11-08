@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::access::{Access, readable_carrier_ids};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
-use super::audit::{ChangeRecord, RequestContext, record_change};
+use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, SnapshotPolicy, fetch_node, stored_path};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -78,7 +78,7 @@ pub async fn make_carrier_locked(
     resolved: &Resolved,
     actor: &str,
 ) -> AppResult<CarrierId> {
-    let (carrier, previous) = match &resolved.node {
+    let (carrier_id, previous) = match &resolved.node {
         Some(node) if node.is_carrier() => return Ok(node.id.as_carrier()),
         Some(node) => {
             sqlx::query("UPDATE nodes SET acl_node_id = id WHERE tenant_id = $1 AND id = $2")
@@ -87,7 +87,7 @@ pub async fn make_carrier_locked(
                 .execute(&mut *conn)
                 .await
                 .db("make_carrier_locked")?;
-            (node.id.as_carrier(), node.acl_node_id)
+            (node.id.as_carrier(), node.carrier_id)
         }
         None => {
             let anchor: NodeId = sqlx::query_scalar(
@@ -103,8 +103,8 @@ pub async fn make_carrier_locked(
             (anchor.as_carrier(), resolved.carrier_id)
         }
     };
-    repoint_descendants(conn, tenant, &resolved.physical, previous, carrier).await?;
-    Ok(carrier)
+    repoint_descendants(conn, tenant, &resolved.physical, previous, carrier_id).await?;
+    Ok(carrier_id)
 }
 
 /// Points the nodes under `root` that reference carrier `from` at carrier `to`.
@@ -181,13 +181,13 @@ pub async fn parent_carrier(
 async fn replace_entries(
     conn: &mut PgConnection,
     tenant: TenantId,
-    carrier: CarrierId,
+    carrier_id: CarrierId,
     entries: &[AclEntry],
     actor: &str,
 ) -> AppResult<()> {
     sqlx::query("DELETE FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2")
         .bind(tenant)
-        .bind(carrier)
+        .bind(carrier_id)
         .execute(&mut *conn)
         .await
         .db("replace_entries")?;
@@ -209,7 +209,7 @@ async fn replace_entries(
               AS e(principal_type, principal_id, can_read, can_write)",
     )
     .bind(tenant)
-    .bind(carrier)
+    .bind(carrier_id)
     .bind(&principal_types)
     .bind(&principal_ids)
     .bind(&can_read)
@@ -224,14 +224,14 @@ async fn replace_entries(
 async fn load_entries(
     conn: &mut PgConnection,
     tenant: TenantId,
-    carrier: CarrierId,
+    carrier_id: CarrierId,
 ) -> AppResult<Vec<AclEntry>> {
     let rows: Vec<(String, String, bool, bool)> = sqlx::query_as(
         "SELECT principal_type, principal_id, can_read, can_write FROM acl_entries
          WHERE tenant_id = $1 AND acl_node_id = $2 ORDER BY principal_type, principal_id",
     )
     .bind(tenant)
-    .bind(carrier)
+    .bind(carrier_id)
     .fetch_all(&mut *conn)
     .await
     .db("load_entries")?;
@@ -274,24 +274,27 @@ pub async fn set_acl(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 op.access().check_route(tx, resolved).await?;
-                let carrier = make_carrier_locked(tx, op.tenant, resolved, &op.ctx.actor).await?;
-                replace_entries(tx, op.tenant, carrier, entries, &op.ctx.actor).await?;
+                let carrier_id =
+                    make_carrier_locked(tx, op.tenant, resolved, &op.ctx.actor).await?;
+                replace_entries(tx, op.tenant, carrier_id, entries, &op.ctx.actor).await?;
                 record_change(
                     tx,
                     op.tenant,
                     &acl_audit_context(&op.ctx, entries),
                     &ChangeRecord::acl(
-                        carrier.node(),
+                        carrier_id.node(),
                         &resolved.physical,
-                        carrier,
-                        resolved.carrier_id,
+                        CarrierChange {
+                            from: resolved.carrier_id,
+                            to: carrier_id,
+                        },
                     ),
                 )
                 .await?;
                 Ok(AclResponse {
                     path: path.clone(),
                     carrier_path: resolved.physical.clone(),
-                    carrier_id: Uuid::from(carrier),
+                    carrier_id: Uuid::from(carrier_id),
                     explicit: true,
                     entries: entries.to_vec(),
                 })
@@ -340,8 +343,8 @@ pub async fn remove_acl(state: &AppState, op: &Operation, path: &FsPath) -> AppR
                         &AnchorRecord {
                             anchor_id: node.id,
                             physical: &resolved.physical,
-                            acl_node_id: parent,
-                            old_acl_node_id: Some(node.acl_node_id),
+                            carrier_id: parent,
+                            old_carrier_id: Some(node.carrier_id),
                         },
                         AnchorChange::Deleted,
                     )
@@ -368,7 +371,14 @@ pub(crate) async fn audit_carrier_removed(
         conn,
         tenant,
         &acl_audit_context(request, &[]),
-        &ChangeRecord::acl(node.id, physical, parent, node.id.as_carrier()),
+        &ChangeRecord::acl(
+            node.id,
+            physical,
+            CarrierChange {
+                from: node.id.as_carrier(),
+                to: parent,
+            },
+        ),
     )
     .await?;
     Ok(())
@@ -484,14 +494,14 @@ pub async fn get_acl(
     Access::new(tenant, caller)
         .check_route(&mut tx, &resolved)
         .await?;
-    let carrier = fetch_node(&mut tx, tenant, resolved.carrier_id.node()).await?;
-    let entries = load_entries(&mut tx, tenant, carrier.id.as_carrier()).await?;
+    let carrier_node = fetch_node(&mut tx, tenant, resolved.carrier_id.node()).await?;
+    let entries = load_entries(&mut tx, tenant, resolved.carrier_id).await?;
     tx.commit().await?;
     Ok(AclResponse {
         path: path.clone(),
-        carrier_path: stored_path(&carrier.path)?,
-        carrier_id: Uuid::from(carrier.id),
-        explicit: resolved.node.is_some_and(|node| node.id == carrier.id),
+        carrier_path: stored_path(&carrier_node.path)?,
+        carrier_id: Uuid::from(carrier_node.id),
+        explicit: resolved.node.is_some_and(|node| node.id == carrier_node.id),
         entries,
     })
 }

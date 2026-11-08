@@ -11,6 +11,14 @@ use crate::store::ids::{Sha256, TenantId};
 /// The audit context key under which a server-written context keeps the caller's own.
 const CALLER_CONTEXT_FIELD: &str = "caller_context";
 
+/// A node's carrier before and after a change. Named fields, because `moved` and `acl` took
+/// the two carriers in opposite orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarrierChange {
+    pub from: CarrierId,
+    pub to: CarrierId,
+}
+
 /// Shared by every audit row one request writes.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
@@ -57,10 +65,10 @@ pub struct ChangeRecord<'a> {
     /// For a move, the physical path before it.
     pub old_path: Option<&'a FsPath>,
     /// The node's carrier after the change; the log shows the row to callers who can read it.
-    pub acl_node_id: CarrierId,
+    pub carrier_id: CarrierId,
     /// The carrier before the change: set for a move, and for an ACL or anchor change that
     /// moved the node to another carrier.
-    pub old_acl_node_id: Option<CarrierId>,
+    pub old_carrier_id: Option<CarrierId>,
     /// For new content or a deleted file, the content's SHA-256.
     pub content_sha256: Option<Sha256>,
     /// With `content_sha256`, the content's size in bytes.
@@ -69,14 +77,14 @@ pub struct ChangeRecord<'a> {
 
 impl<'a> ChangeRecord<'a> {
     /// A row with no move, carrier change or content.
-    fn plain(op: ChangeOp, node_id: NodeId, path: &'a FsPath, acl_node_id: CarrierId) -> Self {
+    fn plain(op: ChangeOp, node_id: NodeId, path: &'a FsPath, carrier_id: CarrierId) -> Self {
         Self {
             node_id,
             op,
             path,
             old_path: None,
-            acl_node_id,
-            old_acl_node_id: None,
+            carrier_id,
+            old_carrier_id: None,
             content_sha256: None,
             size_bytes: None,
         }
@@ -87,14 +95,14 @@ impl<'a> ChangeRecord<'a> {
         op: ChangeOp,
         node_id: NodeId,
         path: &'a FsPath,
-        acl_node_id: CarrierId,
+        carrier_id: CarrierId,
         content_sha256: Sha256,
         size_bytes: i64,
     ) -> Self {
         Self {
             content_sha256: Some(content_sha256),
             size_bytes: Some(size_bytes),
-            ..Self::plain(op, node_id, path, acl_node_id)
+            ..Self::plain(op, node_id, path, carrier_id)
         }
     }
 
@@ -102,14 +110,14 @@ impl<'a> ChangeRecord<'a> {
     pub fn delete(
         node_id: NodeId,
         path: &'a FsPath,
-        acl_node_id: CarrierId,
+        carrier_id: CarrierId,
         content_sha256: Option<Sha256>,
         size_bytes: Option<i64>,
     ) -> Self {
         Self {
             content_sha256,
             size_bytes,
-            ..Self::plain(ChangeOp::Delete, node_id, path, acl_node_id)
+            ..Self::plain(ChangeOp::Delete, node_id, path, carrier_id)
         }
     }
 
@@ -117,53 +125,47 @@ impl<'a> ChangeRecord<'a> {
         node_id: NodeId,
         old_path: &'a FsPath,
         path: &'a FsPath,
-        old_acl_node_id: CarrierId,
-        acl_node_id: CarrierId,
+        carriers: CarrierChange,
     ) -> Self {
         Self {
             old_path: Some(old_path),
-            old_acl_node_id: Some(old_acl_node_id),
-            ..Self::plain(ChangeOp::Move, node_id, path, acl_node_id)
+            old_carrier_id: Some(carriers.from),
+            ..Self::plain(ChangeOp::Move, node_id, path, carriers.to)
         }
     }
 
-    pub fn link(node_id: NodeId, path: &'a FsPath, acl_node_id: CarrierId) -> Self {
-        Self::plain(ChangeOp::Link, node_id, path, acl_node_id)
+    pub fn link(node_id: NodeId, path: &'a FsPath, carrier_id: CarrierId) -> Self {
+        Self::plain(ChangeOp::Link, node_id, path, carrier_id)
     }
 
-    pub fn unlink(node_id: NodeId, path: &'a FsPath, acl_node_id: CarrierId) -> Self {
-        Self::plain(ChangeOp::Unlink, node_id, path, acl_node_id)
+    pub fn unlink(node_id: NodeId, path: &'a FsPath, carrier_id: CarrierId) -> Self {
+        Self::plain(ChangeOp::Unlink, node_id, path, carrier_id)
     }
 
-    /// An ACL change that moved the node's carrier from `old_acl_node_id`.
-    pub fn acl(
-        node_id: NodeId,
-        path: &'a FsPath,
-        acl_node_id: CarrierId,
-        old_acl_node_id: CarrierId,
-    ) -> Self {
+    /// An ACL change that moved the node's carrier.
+    pub fn acl(node_id: NodeId, path: &'a FsPath, carriers: CarrierChange) -> Self {
         Self {
-            old_acl_node_id: Some(old_acl_node_id),
-            ..Self::plain(ChangeOp::Acl, node_id, path, acl_node_id)
+            old_carrier_id: Some(carriers.from),
+            ..Self::plain(ChangeOp::Acl, node_id, path, carriers.to)
         }
     }
 
-    /// An anchor's snapshot policy or existence changed; `old_acl_node_id` is set when its
+    /// An anchor's snapshot policy or existence changed; `old_carrier_id` is set when its
     /// carrier changed too.
     pub fn policy(
         node_id: NodeId,
         path: &'a FsPath,
-        acl_node_id: CarrierId,
-        old_acl_node_id: Option<CarrierId>,
+        carrier_id: CarrierId,
+        old_carrier_id: Option<CarrierId>,
     ) -> Self {
         Self {
-            old_acl_node_id,
-            ..Self::plain(ChangeOp::Policy, node_id, path, acl_node_id)
+            old_carrier_id,
+            ..Self::plain(ChangeOp::Policy, node_id, path, carrier_id)
         }
     }
 
-    pub fn metadata(node_id: NodeId, path: &'a FsPath, acl_node_id: CarrierId) -> Self {
-        Self::plain(ChangeOp::Metadata, node_id, path, acl_node_id)
+    pub fn metadata(node_id: NodeId, path: &'a FsPath, carrier_id: CarrierId) -> Self {
+        Self::plain(ChangeOp::Metadata, node_id, path, carrier_id)
     }
 }
 
@@ -187,8 +189,8 @@ pub async fn record_change(
     .bind(record.op)
     .bind(record.path.as_str())
     .bind(record.old_path.map(FsPath::as_str))
-    .bind(record.acl_node_id)
-    .bind(record.old_acl_node_id)
+    .bind(record.carrier_id)
+    .bind(record.old_carrier_id)
     .bind(record.content_sha256)
     .bind(record.size_bytes)
     .bind(&request.actor)
@@ -213,9 +215,9 @@ pub async fn record_changes(
         .iter()
         .map(|r| r.old_path.map(FsPath::as_str))
         .collect();
-    let acl_node_ids: Vec<CarrierId> = records.iter().map(|r| r.acl_node_id).collect();
-    let old_acl_node_ids: Vec<Option<CarrierId>> =
-        records.iter().map(|r| r.old_acl_node_id).collect();
+    let carrier_ids: Vec<CarrierId> = records.iter().map(|r| r.carrier_id).collect();
+    let old_carrier_ids: Vec<Option<CarrierId>> =
+        records.iter().map(|r| r.old_carrier_id).collect();
     let content_sha256s: Vec<Option<Sha256>> = records.iter().map(|r| r.content_sha256).collect();
     let sizes: Vec<Option<i64>> = records.iter().map(|r| r.size_bytes).collect();
     sqlx::query_as(
@@ -238,8 +240,8 @@ pub async fn record_changes(
     .bind(&ops)
     .bind(&paths)
     .bind(&old_paths)
-    .bind(&acl_node_ids)
-    .bind(&old_acl_node_ids)
+    .bind(&carrier_ids)
+    .bind(&old_carrier_ids)
     .bind(&content_sha256s)
     .bind(&sizes)
     .fetch_all(&mut *conn)
@@ -250,7 +252,7 @@ pub async fn record_changes(
 pub struct SnapshotRecord<'a> {
     pub change_id: ChangeId,
     pub node_id: NodeId,
-    pub acl_node_id: CarrierId,
+    pub carrier_id: CarrierId,
     pub content: Option<&'a str>,
     pub blob_sha256: Option<Sha256>,
     pub content_sha256: Sha256,
@@ -270,7 +272,7 @@ pub async fn record_snapshot(
     .bind(tenant)
     .bind(record.change_id)
     .bind(record.node_id)
-    .bind(record.acl_node_id)
+    .bind(record.carrier_id)
     .bind(record.content)
     .bind(record.blob_sha256)
     .bind(record.content_sha256)

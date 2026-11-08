@@ -130,7 +130,7 @@ pub async fn delete_file_locked(
         &ChangeRecord::delete(
             node.id,
             physical,
-            node.acl_node_id,
+            node.carrier_id,
             node.content_sha256,
             node.size_bytes,
         ),
@@ -142,7 +142,7 @@ pub async fn delete_file_locked(
             conn,
             tenant,
             request,
-            &ChangeRecord::unlink(link.id, &link_path, link.acl_node_id),
+            &ChangeRecord::unlink(link.id, &link_path, link.carrier_id),
         )
         .await?;
     }

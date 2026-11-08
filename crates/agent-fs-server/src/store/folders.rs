@@ -113,11 +113,11 @@ async fn record_folder_delete(
         .iter()
         .zip(&row_paths)
         .map(|(row, path)| match row.kind {
-            NodeKind::Link => ChangeRecord::unlink(row.id, path, row.acl_node_id),
+            NodeKind::Link => ChangeRecord::unlink(row.id, path, row.carrier_id),
             NodeKind::File | NodeKind::Dir => ChangeRecord::delete(
                 row.id,
                 path,
-                row.acl_node_id,
+                row.carrier_id,
                 row.content_sha256,
                 row.size_bytes,
             ),
@@ -125,7 +125,7 @@ async fn record_folder_delete(
     let outside = outside_links
         .iter()
         .zip(&link_paths)
-        .map(|(link, path)| ChangeRecord::unlink(link.id, path, link.acl_node_id));
+        .map(|(link, path)| ChangeRecord::unlink(link.id, path, link.carrier_id));
     let records: Vec<ChangeRecord<'_>> = inside.chain(outside).collect();
     record_changes(conn, tenant, request, &records).await?;
     Ok(())
