@@ -197,17 +197,13 @@ impl Client {
             Auth::Bearer(token) => builder.bearer_auth(token),
             // `AuthState` sets the header, so that every attempt carries the current token.
             Auth::TokenFile(_) => builder,
-            Auth::Open {
-                tenant,
-                principal,
-                groups,
-            } => {
-                let mut builder = builder.header(TENANT_HEADER, tenant);
-                if let Some(principal) = principal {
-                    builder = builder.header(PRINCIPAL_HEADER, principal);
-                }
-                if !groups.is_empty() {
-                    builder = builder.header(GROUPS_HEADER, groups.join(","));
+            Auth::Open(identity) => {
+                let mut builder = builder.header(TENANT_HEADER, &identity.tenant);
+                if let Some(principal) = &identity.principal {
+                    builder = builder.header(PRINCIPAL_HEADER, &principal.name);
+                    if !principal.groups.is_empty() {
+                        builder = builder.header(GROUPS_HEADER, principal.groups.join(","));
+                    }
                 }
                 builder
             }

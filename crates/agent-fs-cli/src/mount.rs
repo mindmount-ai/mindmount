@@ -163,6 +163,6 @@ mod tests {
             token: None,
             ..connection()
         };
-        assert!(matches!(auth(&open, &args()), Auth::Open { .. }));
+        assert!(matches!(auth(&open, &args()), Auth::Open(_)));
     }
 }
