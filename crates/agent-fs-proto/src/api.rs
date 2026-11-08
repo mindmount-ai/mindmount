@@ -320,25 +320,12 @@ pub struct GlobRequest {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(from = "GlobResponseWire")]
 pub struct GlobResponse {
     pub paths: Vec<FsPath>,
-    // Always `truncated_reason.is_none()`; kept as a field for the wire. Read `is_complete`.
+    // `new` sets it to `truncated_reason.is_none()`; kept as a field for the wire. Read
+    // `is_complete`.
     complete: bool,
     pub truncated_reason: Option<TruncatedReason>,
-}
-
-/// What a `GlobResponse` reads from the wire: `complete` is ignored and recomputed.
-#[derive(Deserialize)]
-struct GlobResponseWire {
-    paths: Vec<FsPath>,
-    truncated_reason: Option<TruncatedReason>,
-}
-
-impl From<GlobResponseWire> for GlobResponse {
-    fn from(wire: GlobResponseWire) -> Self {
-        Self::new(wire.paths, wire.truncated_reason)
-    }
 }
 
 impl GlobResponse {
@@ -382,28 +369,14 @@ pub struct TreeEntry {
 /// A breadth-first walk, each folder's children in name order.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(from = "TreeResponseWire")]
 pub struct TreeResponse {
     pub entries: Vec<TreeEntry>,
     /// The folders whose listing was cut at `per_dir` children.
     pub more: Vec<FsPath>,
-    // Always `truncated_reason.is_none()`; kept as a field for the wire. Read `is_complete`.
+    // `new` sets it to `truncated_reason.is_none()`; kept as a field for the wire. Read
+    // `is_complete`.
     complete: bool,
     pub truncated_reason: Option<TruncatedReason>,
-}
-
-/// What a `TreeResponse` reads from the wire: `complete` is ignored and recomputed.
-#[derive(Deserialize)]
-struct TreeResponseWire {
-    entries: Vec<TreeEntry>,
-    more: Vec<FsPath>,
-    truncated_reason: Option<TruncatedReason>,
-}
-
-impl From<TreeResponseWire> for TreeResponse {
-    fn from(wire: TreeResponseWire) -> Self {
-        Self::new(wire.entries, wire.more, wire.truncated_reason)
-    }
 }
 
 impl TreeResponse {
@@ -451,7 +424,7 @@ pub struct GrepRequest {
 /// always `Summary`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", from = "GrepLineWire")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum GrepLine {
     /// A matching line, or a context line around one. A line longer than the server's
     /// line limit is cut and ends with `…`.
@@ -471,51 +444,6 @@ pub enum GrepLine {
         skipped_blob_files: u64,
         files_scanned: u64,
     },
-}
-
-/// What a `GrepLine` reads from the wire: a summary's `complete` is ignored and recomputed.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum GrepLineWire {
-    Match {
-        path: FsPath,
-        line_number: u64,
-        line: String,
-        context: bool,
-    },
-    File {
-        path: FsPath,
-        count: Option<u64>,
-    },
-    Summary {
-        truncated_reason: Option<TruncatedReason>,
-        skipped_blob_files: u64,
-        files_scanned: u64,
-    },
-}
-
-impl From<GrepLineWire> for GrepLine {
-    fn from(wire: GrepLineWire) -> Self {
-        match wire {
-            GrepLineWire::Match {
-                path,
-                line_number,
-                line,
-                context,
-            } => Self::Match {
-                path,
-                line_number,
-                line,
-                context,
-            },
-            GrepLineWire::File { path, count } => Self::File { path, count },
-            GrepLineWire::Summary {
-                truncated_reason,
-                skipped_blob_files,
-                files_scanned,
-            } => Self::summary(truncated_reason, skipped_blob_files, files_scanned),
-        }
-    }
 }
 
 impl GrepLine {
@@ -654,34 +582,6 @@ mod tests {
                 "files_scanned": 7
             })
         );
-    }
-
-    #[test]
-    fn completeness_follows_the_reason_whatever_the_wire_said() {
-        let wire = json!({"paths": [], "complete": true, "truncated_reason": "bytes"});
-        let response: GlobResponse = serde_json::from_value(wire).unwrap();
-        assert!(!response.is_complete());
-        assert_eq!(serde_json::to_value(&response).unwrap()["complete"], false);
-    }
-
-    #[test]
-    fn a_tree_response_recomputes_complete_when_read() {
-        let wire = json!({
-            "entries": [], "more": [], "complete": true, "truncated_reason": "time"
-        });
-        let response: TreeResponse = serde_json::from_value(wire).unwrap();
-        assert!(!response.is_complete());
-        assert_eq!(serde_json::to_value(&response).unwrap()["complete"], false);
-    }
-
-    #[test]
-    fn a_grep_summary_recomputes_complete_when_read() {
-        let wire = json!({
-            "type": "summary", "complete": true, "truncated_reason": "limit",
-            "skipped_blob_files": 0, "files_scanned": 1
-        });
-        let line: GrepLine = serde_json::from_value(wire).unwrap();
-        assert_eq!(serde_json::to_value(&line).unwrap()["complete"], false);
     }
 
     #[test]
