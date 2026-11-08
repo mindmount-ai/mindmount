@@ -9,7 +9,7 @@ use futures::stream::BoxStream;
 use uuid::Uuid;
 
 use crate::config::{BlobBackend, BlobConfig, UploadLimits};
-use crate::error::{AppError, error_chain};
+use crate::error::AppError;
 use crate::store::ids::TenantId;
 pub use s3::S3BlobStore;
 
@@ -59,9 +59,8 @@ impl From<BlobError> for AppError {
         match error {
             BlobError::NotFound => AppError::internal("blob object missing from storage"),
             BlobError::Storage(source) => {
-                // The cause can name the endpoint, the bucket and tenant-bearing keys: it
-                // goes to the log, never to the client.
-                tracing::error!(error = %error_chain(&source), "object storage error");
+                // The cause can name the endpoint, the bucket and tenant-bearing keys: it is
+                // logged with the error (`AppError::report`) and never sent to the client.
                 AppError::unavailable(STORAGE_UNAVAILABLE).with_source(source)
             }
         }
@@ -151,5 +150,21 @@ mod tests {
         assert!(error.retry_after_secs.is_some());
         assert_eq!(error.message, "object storage unavailable");
         assert!(error.report().contains(detail), "{}", error.report());
+    }
+
+    #[test]
+    fn converting_a_storage_error_logs_nothing_and_rendering_it_logs_the_endpoint() {
+        use crate::log_capture::capture_logs;
+        use axum::response::IntoResponse;
+
+        let detail = "dispatch failure: http://s3.internal:9000/bucket";
+        let cause = object_store::Error::Generic {
+            store: "S3",
+            source: detail.into(),
+        };
+        let (error, converted) = capture_logs(|| AppError::from(BlobError::Storage(cause)));
+        assert!(converted.is_empty(), "{converted}");
+        let (_response, rendered) = capture_logs(|| error.into_response());
+        assert!(rendered.contains(detail), "{rendered}");
     }
 }

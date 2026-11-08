@@ -234,11 +234,24 @@ impl AppError {
     }
 }
 
+impl AppError {
+    /// A system failure is logged here, once, with its cause chain; conversions into
+    /// `AppError` never log, so a failure is not logged twice or, when it ends in a 503, not
+    /// at all. An internal error is a bug (`error`); a 503 is expected under load (`warn`).
+    fn log_system_failure(&self) {
+        if self.code == ErrorCode::Internal {
+            tracing::error!(error = %self.report(), "request failed");
+        } else if self.is_system_failure() {
+            tracing::warn!(error = %self.report(), "request failed");
+        }
+    }
+}
+
+/// Renders the error as the API's JSON body. The only place a request error is logged
+/// (`log_system_failure`).
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        if self.code == ErrorCode::Internal {
-            tracing::error!(error = %self.report(), "internal error");
-        }
+        self.log_system_failure();
         let request_id = REQUEST_ID.try_with(Clone::clone).unwrap_or_default();
         let status = self.status();
         let retry_after = self.retry_after_secs;
@@ -325,24 +338,18 @@ impl Error for DbFailure {
 
 impl AppError {
     pub(crate) fn from_db(operation: &'static str, error: sqlx::Error) -> Self {
-        let unavailable = match &error {
+        let message = match &error {
             sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed => {
-                Self::unavailable("database unavailable")
+                "database unavailable"
             }
-            _ if is_statement_timeout(&error) => {
-                tracing::warn!(%error, "retryable database error");
-                Self {
-                    statement_timeout: true,
-                    ..Self::unavailable("database busy; retry")
-                }
-            }
-            _ if is_retryable(&error) => {
-                tracing::warn!(%error, "retryable database error");
-                Self::unavailable("database busy; retry")
-            }
+            _ if is_retryable(&error) => "database busy; retry",
             _ => return Self::internal_from(operation, error),
         };
-        unavailable.with_source(DbFailure {
+        Self {
+            statement_timeout: is_statement_timeout(&error),
+            ..Self::unavailable(message)
+        }
+        .with_source(DbFailure {
             operation,
             source: error,
         })
@@ -513,5 +520,25 @@ mod tests {
         assert_eq!(error.message, "database unavailable");
         assert!(error.source().is_some());
         assert!(!error.is_statement_timeout());
+    }
+
+    #[test]
+    fn a_system_failure_is_logged_once_with_its_cause_and_the_conversion_logs_nothing() {
+        let (error, converted) = capture_logs(|| AppError::from(sqlx::Error::PoolTimedOut));
+        assert!(converted.is_empty(), "{converted}");
+
+        let (_response, rendered) = capture_logs(|| error.into_response());
+        assert_eq!(rendered.matches("request failed").count(), 1, "{rendered}");
+        assert!(rendered.contains("WARN"), "{rendered}");
+        assert!(rendered.contains("database"), "{rendered}");
+    }
+
+    #[test]
+    fn an_internal_error_is_logged_at_error_level_and_a_client_error_is_not_logged() {
+        let (_response, internal) = capture_logs(|| AppError::internal("x").into_response());
+        assert!(internal.contains("ERROR"), "{internal}");
+
+        let (_response, client) = capture_logs(|| AppError::not_found("/x").into_response());
+        assert!(client.is_empty(), "{client}");
     }
 }

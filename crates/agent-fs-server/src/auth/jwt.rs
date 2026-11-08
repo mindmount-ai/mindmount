@@ -118,7 +118,7 @@ impl TrustedIssuer {
                 false
             }
             Err(error) => {
-                tracing::warn!(%url, %error, "JWKS refresh failed; keeping previous keys");
+                tracing::warn!(%url, error = %format!("{error:#}"), "JWKS refresh failed; keeping previous keys");
                 false
             }
         }
