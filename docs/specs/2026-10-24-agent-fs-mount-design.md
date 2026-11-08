@@ -118,11 +118,12 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
   a deadline (default 20 s) and logs any it could not save (an unlinked file's buffer is
   not a save), then waits a bounded time (5 s) for the FUSE session to end. If processes
   still hold the mount, it saves (or logs as not saved) the writes they made since, within
-  at most 2 s (less when the earlier steps used the budget), and exits regardless. The
-  whole shutdown takes at most the flush deadline plus 5 s, so the container's stop grace
-  period must be longer than that. An external unmount has already closed every file, so
-  nothing is left to save: written data its own close did not save was discarded and logged
-  at release. On start it lazily unmounts a stale mount at the same mount point.
+  at most 2 s (less when the earlier steps used the budget), and exits regardless. A second
+  signal during the shutdown forces exit at once: the mount logs how many buffers were not
+  saved and exits with status 1. The whole shutdown takes at most the flush deadline plus 5 s,
+  so the container's stop grace period must be longer than that. An external unmount has
+  already closed every file, so nothing is left to save: written data its own close did not
+  save was discarded and logged at release. On start it lazily unmounts a stale mount at the same mount point.
 
 ### Configuration (defaults)
 
@@ -137,7 +138,7 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 | Read-ahead (`read_ahead_chunks`) | 4 chunks ahead of a sequential reader |
 | Metadata request timeout | 10 s |
 | Transfer timeouts | downloads: 10 s without progress; uploads: deadline from size and a minimum rate |
-| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s |
+| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s, each cut to a random 50-100 % (jitter) |
 | Requests in flight | 64 |
 | Shutdown flush deadline | 20 s |
 | Rejected names | see "Rejected names" |

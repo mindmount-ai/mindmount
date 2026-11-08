@@ -30,6 +30,7 @@ const FUSE_LOOP_EXIT_WAIT: Duration = Duration::from_secs(5);
 const LATE_SAVE_DEADLINE: Duration = Duration::from_secs(2);
 const FIRST_SAVE_PASS: &str = "flushed dirty buffers";
 const LATE_SAVE_PASS: &str = "saved writes made after the first save pass";
+const FORCED_EXIT: &str = "forced exit: a second signal stopped the shutdown";
 
 /// The calling process's user and group (the default owner shown for entries).
 pub fn process_owner() -> EntryOwner {
@@ -81,14 +82,26 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
         flush: flush_deadline,
         signalled_at: Instant::now(),
     };
-    match runtime.block_on(shut_down(&core, &mut mounted, ending, deadlines)) {
-        FuseLoop::Ended => fuse_loop
+    let shutdown = runtime.block_on(shut_down_unless_forced(
+        &core,
+        &mut mounted,
+        ending,
+        deadlines,
+        termination(),
+    ));
+    match shutdown {
+        Shutdown::Completed(FuseLoop::Ended) => fuse_loop
             .join()
             .map_err(|_| io::Error::other("the FUSE loop panicked"))?,
-        FuseLoop::StillInUse => {
+        Shutdown::Completed(FuseLoop::StillInUse) => {
             // Process exit closes /dev/fuse; the next start clears a stale mount.
             runtime.shutdown_background();
             Ok(())
+        }
+        Shutdown::Forced => {
+            tracing::warn!(unsaved = core.dirty_buffer_count(), "{FORCED_EXIT}");
+            runtime.shutdown_background();
+            Err(io::Error::other(FORCED_EXIT))
         }
     }
 }
@@ -108,6 +121,15 @@ enum FuseLoop {
     Ended,
     /// A process still uses the detached mount; exit does not wait for it.
     StillInUse,
+}
+
+/// How the shutdown ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shutdown {
+    /// Every step ran.
+    Completed(FuseLoop),
+    /// A second signal cut it short.
+    Forced,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -197,6 +219,21 @@ async fn shut_down(
         save_late_writes(core, deadlines.late_budget()).await;
     }
     fuse_loop
+}
+
+/// `shut_down`, unless `second_signal` comes first: an operator who signals again does not
+/// want to wait out the deadlines (up to the flush deadline plus 5 s) for a dead server.
+async fn shut_down_unless_forced(
+    core: &impl ShutdownCore,
+    session: &mut impl Session,
+    ending: Ending,
+    deadlines: Deadlines,
+    second_signal: impl Future<Output = ()>,
+) -> Shutdown {
+    tokio::select! {
+        fuse_loop = shut_down(core, session, ending, deadlines) => Shutdown::Completed(fuse_loop),
+        () = second_signal => Shutdown::Forced,
+    }
 }
 
 /// Uploads every dirty buffer within the configured deadline.
@@ -322,6 +359,15 @@ mod tests {
         }
     }
 
+    /// A core whose save never finishes: the server is gone and the deadline is far away.
+    struct HangingCore;
+
+    impl ShutdownCore for HangingCore {
+        async fn shutdown(&self, _deadline: Duration) -> ShutdownReport {
+            std::future::pending().await
+        }
+    }
+
     struct FakeSession {
         events: Events,
         loop_ends: bool,
@@ -441,6 +487,62 @@ mod tests {
             Deadlines::late_budget_after(FLUSH, Duration::from_secs(40)),
             Duration::ZERO
         );
+    }
+
+    #[test]
+    fn a_second_signal_cuts_a_hanging_shutdown_short() {
+        let events = Events::default();
+        let mut session = FakeSession {
+            events: events.clone(),
+            loop_ends: true,
+        };
+        let paused_clock = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let outcome = paused_clock.block_on(async {
+            let deadlines = Deadlines {
+                flush: FLUSH,
+                signalled_at: Instant::now(),
+            };
+            let second_signal = tokio::time::sleep(Duration::from_secs(1));
+            shut_down_unless_forced(
+                &HangingCore,
+                &mut session,
+                Ending::Signalled,
+                deadlines,
+                second_signal,
+            )
+            .await
+        });
+        assert_eq!(outcome, Shutdown::Forced);
+        assert_eq!(*events.borrow(), [Event::Detach]);
+    }
+
+    #[test]
+    fn without_a_second_signal_the_shutdown_completes() {
+        let events = Events::default();
+        let core = FakeCore(events.clone());
+        let mut session = FakeSession {
+            events: events.clone(),
+            loop_ends: true,
+        };
+        let outcome = test_runtime().block_on(async {
+            let deadlines = Deadlines {
+                flush: FLUSH,
+                signalled_at: Instant::now(),
+            };
+            shut_down_unless_forced(
+                &core,
+                &mut session,
+                Ending::Signalled,
+                deadlines,
+                std::future::pending(),
+            )
+            .await
+        });
+        assert_eq!(outcome, Shutdown::Completed(FuseLoop::Ended));
     }
 
     #[test]

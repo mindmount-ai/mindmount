@@ -270,7 +270,7 @@ pub async fn has_readable_descendant(
         .bind(tenant)
         .bind(lo)
         .bind(hi)
-        .bind(&ids[..])
+        .bind(ids.as_slice())
         .fetch_one(&mut *conn)
         .await
         .db("has_readable_descendant")

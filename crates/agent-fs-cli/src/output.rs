@@ -63,7 +63,8 @@ impl Printer {
     }
 
     pub fn print(&self, output: &dyn Output) -> anyhow::Result<()> {
-        self.render(output, &mut io::stdout().lock())?;
+        self.render(output, &mut io::stdout().lock())
+            .map_err(stdout_error)?;
         self.render_notices(output, &mut io::stderr().lock())?;
         Ok(())
     }
@@ -71,8 +72,7 @@ impl Printer {
     /// Prints `value` as JSON, for a command with no text form of its result: `cat` streams
     /// the bytes in text mode and calls this only with `--json`.
     pub fn print_json<T: Serialize>(&self, value: &T) -> anyhow::Result<()> {
-        json_line(value, &mut io::stdout().lock())?;
-        Ok(())
+        json_line(value, &mut io::stdout().lock()).map_err(stdout_error)
     }
 
     fn render(&self, output: &dyn Output, out: &mut dyn Write) -> io::Result<()> {
@@ -147,6 +147,28 @@ impl std::fmt::Display for Reported {
 }
 
 impl std::error::Error for Reported {}
+
+/// Stdout was closed by its reader (`agent-fs ls / | head -1`). Like Unix tools, the command
+/// stops there and exits 0 without a message. Only stdout counts: a failed stderr write stays
+/// an error.
+#[derive(Debug)]
+pub struct StdoutClosed;
+
+impl std::fmt::Display for StdoutClosed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("stdout was closed")
+    }
+}
+
+impl std::error::Error for StdoutClosed {}
+
+/// The error of a stdout write, with a closed pipe turned into `StdoutClosed`.
+pub fn stdout_error(error: io::Error) -> anyhow::Error {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        return StdoutClosed.into();
+    }
+    error.into()
+}
 
 /// The result of a route that answers with no body, so `--json` still prints a document:
 /// `{"deleted": "/a.txt"}`. The text form is empty, as Unix `rm` prints nothing.

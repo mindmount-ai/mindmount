@@ -401,6 +401,31 @@ async fn an_expired_key_is_not_replayed() {
     .await;
 }
 
+/// A key past retention but not pruned yet names nothing any more: reusing it runs the new
+/// operation and records it, instead of refusing it with nothing to replay.
+#[tokio::test]
+async fn an_expired_key_can_name_a_new_operation() {
+    let app = TestApp::spawn().await;
+    let key = Uuid::new_v4();
+    assert_eq!(
+        put_keyed(&app.root(), "/old.md", "x", key).await.status(),
+        201
+    );
+    app.owner_sql(
+        "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
+    )
+    .await;
+    let reused = put_keyed(&app.root(), "/new.md", "y", key).await;
+    assert_eq!(reused.status(), 201);
+    let retry = put_keyed(&app.root(), "/new.md", "y", key).await;
+    assert_eq!(retry.status(), 201, "the key now names the new put");
+    assert_eq!(etag_of(&retry), etag_of(&reused));
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes WHERE path = '/new.md'").await,
+        1
+    );
+}
+
 #[tokio::test]
 async fn a_malformed_key_is_rejected() {
     let app = TestApp::spawn().await;

@@ -68,6 +68,7 @@ pub async fn delete_file(
     path: &FsPath,
     precondition: Precondition,
 ) -> AppResult<()> {
+    let retention = state.config.jobs.idempotency_retention;
     let target = LockPath {
         path,
         follow: FollowFinal::No,
@@ -97,7 +98,16 @@ pub async fn delete_file(
                 precondition.check(Some((node.id, version)))?;
                 delete_file_locked(tx, op.tenant, &op.ctx, node, &resolved.physical).await?;
                 let keyed = KeyedOperation::Delete(path);
-                remember(tx, op.tenant, &op.ctx, keyed, KeyedOutcome::Deleted, None).await
+                remember(
+                    tx,
+                    op.tenant,
+                    &op.ctx,
+                    keyed,
+                    KeyedOutcome::Deleted,
+                    None,
+                    retention,
+                )
+                .await
             })
         },
     )

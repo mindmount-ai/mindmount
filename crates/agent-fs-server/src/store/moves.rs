@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use agent_fs_proto::api::MoveResponse;
 use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
@@ -335,13 +337,16 @@ pub async fn move_path(
         ));
     }
     let max_hops = state.config.limits.links.max_link_hops;
+    let retention = state.config.jobs.idempotency_retention;
     let lock = LockMove { from, to };
     with_locked_retry(
         state,
         op.tenant,
         lock,
         "the move",
-        |Locked { tx, resolved, .. }| Box::pin(move_locked(tx, op, options, max_hops, resolved)),
+        |Locked { tx, resolved, .. }| {
+            Box::pin(move_locked(tx, op, options, max_hops, retention, resolved))
+        },
     )
     .await
 }
@@ -353,6 +358,7 @@ async fn move_locked(
     op: &Operation,
     options: MoveOptions,
     max_hops: u8,
+    retention: Duration,
     locked: &LockedMove,
 ) -> AppResult<MoveResponse> {
     let LockedMove {
@@ -402,7 +408,7 @@ async fn move_locked(
         to: to.clone(),
         moved: rows.len() as u64,
     };
-    remember_move(conn, op.tenant, &op.ctx, &response).await?;
+    remember_move(conn, op.tenant, &op.ctx, &response, retention).await?;
     Ok(response)
 }
 
@@ -468,6 +474,7 @@ async fn remember_move(
     tenant: TenantId,
     request: &RequestContext,
     response: &MoveResponse,
+    retention: Duration,
 ) -> AppResult<()> {
     if request.idempotency_key.is_none() {
         return Ok(());
@@ -484,6 +491,7 @@ async fn remember_move(
         keyed,
         KeyedOutcome::Updated,
         Some(&body),
+        retention,
     )
     .await
 }

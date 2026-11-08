@@ -548,7 +548,7 @@ pub async fn touch_snapshot_blob(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use crate::store::access::CarrierIds;
 
     use serde_json::json;
 
@@ -615,7 +615,7 @@ mod tests {
         };
         let entry = visible_entry(
             &alice(),
-            &Readable::Only(Arc::from([public])),
+            &Readable::Only(CarrierIds::from(vec![public])),
             &scope,
             move_row(public, team),
         )
@@ -637,7 +637,7 @@ mod tests {
         };
         let entry = visible_entry(
             &alice(),
-            &Readable::Only(Arc::from([public])),
+            &Readable::Only(CarrierIds::from(vec![public])),
             &scope,
             move_row(public, team),
         )

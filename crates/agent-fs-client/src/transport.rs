@@ -15,12 +15,37 @@ use crate::auth::{Auth, AuthState, TokenFile};
 use crate::config::{ClientConfig, RetryPolicy};
 use crate::error::{ClientError, Result};
 
+/// Each pause is scaled by a random factor from this up to 1 ("equal jitter"), so clients that
+/// lost the server at the same moment do not retry in lockstep.
+const MIN_JITTER_FACTOR: f64 = 0.5;
+/// An `f64` holds this many bits exactly.
+const UNIT_BITS: u32 = 53;
+
 impl RetryPolicy {
-    /// The pause before each retry in turn: `delays`, then the last one forever.
+    /// The pause before each retry in turn: the `schedule`, each pause jittered.
     fn backoff(&self) -> impl Iterator<Item = Duration> + '_ {
+        self.schedule().map(|pause| jittered(pause, random_unit()))
+    }
+
+    /// `delays`, then the last one forever.
+    fn schedule(&self) -> impl Iterator<Item = Duration> + '_ {
         let last = self.delays.last().copied().unwrap_or_default();
         self.delays.iter().copied().chain(std::iter::repeat(last))
     }
+}
+
+/// `pause` scaled by `MIN_JITTER_FACTOR` at `unit` 0, up to all of it as `unit` nears 1.
+fn jittered(pause: Duration, unit: f64) -> Duration {
+    pause.mul_f64(MIN_JITTER_FACTOR + (1.0 - MIN_JITTER_FACTOR) * unit)
+}
+
+/// A random number in [0, 1). The client has no RNG crate: a v4 UUID's random bits come from
+/// the OS generator, and its low `UNIT_BITS` bits are all random (the version and variant
+/// bits lie above them).
+fn random_unit() -> f64 {
+    let (_, low) = Uuid::new_v4().as_u64_pair();
+    let random_bits = low & ((1 << UNIT_BITS) - 1);
+    random_bits as f64 / (1_u64 << UNIT_BITS) as f64
 }
 
 /// Whether a request should be sent again after a transient failure.
@@ -472,13 +497,40 @@ mod tests {
         assert_eq!(short_type_name("u32"), "u32");
     }
 
+    /// Clients that failed at the same moment must not retry in lockstep: each pause is a
+    /// random part, from half to all, of its delay.
     #[test]
-    fn backoff_repeats_the_last_delay() {
+    fn backoff_varies_between_runs() {
+        let policy = RetryPolicy {
+            attempts: 4,
+            delays: vec![Duration::from_millis(100), Duration::from_millis(400)],
+        };
+        let delays = [100, 400, 400].map(Duration::from_millis);
+        let runs: Vec<Vec<Duration>> = (0..20)
+            .map(|_| policy.backoff().take(delays.len()).collect())
+            .collect();
+        for pauses in &runs {
+            for (pause, delay) in pauses.iter().zip(delays) {
+                assert!(
+                    *pause >= delay / 2 && *pause <= delay,
+                    "{pause:?} for a {delay:?} delay"
+                );
+            }
+        }
+        assert!(
+            runs.iter().any(|pauses| *pauses != runs[0]),
+            "every run paused the same: {:?}",
+            runs[0]
+        );
+    }
+
+    #[test]
+    fn the_schedule_repeats_the_last_delay() {
         let policy = RetryPolicy {
             attempts: 5,
             delays: vec![Duration::from_millis(1), Duration::from_millis(2)],
         };
-        let pauses: Vec<_> = policy.backoff().take(4).collect();
+        let pauses: Vec<_> = policy.schedule().take(4).collect();
         assert_eq!(pauses, [1, 2, 2, 2].map(Duration::from_millis));
     }
 
@@ -490,6 +542,21 @@ mod tests {
         };
         let pauses: Vec<_> = policy.backoff().take(2).collect();
         assert_eq!(pauses, [Duration::ZERO; 2]);
+    }
+
+    #[test]
+    fn jitter_keeps_a_pause_between_half_and_all_of_it() {
+        let pause = Duration::from_millis(400);
+        let shortest = jittered(pause, 0.0);
+        assert!(
+            shortest.abs_diff(pause / 2) < Duration::from_micros(1),
+            "{shortest:?}"
+        );
+        assert!(jittered(pause, 0.999_999) <= pause);
+        for _ in 0..1_000 {
+            let unit = random_unit();
+            assert!((0.0..1.0).contains(&unit), "{unit}");
+        }
     }
 
     /// The headers `request` puts on a request for `auth`, sorted by name. A token file's

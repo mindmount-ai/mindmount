@@ -93,3 +93,37 @@ async fn a_usage_error_exits_2_with_clap_text_even_with_json() {
     assert_eq!(ran.code, 2);
     assert!(serde_json::from_str::<serde_json::Value>(&ran.stderr).is_err());
 }
+
+/// `agent-fs ls / | head -1`: the reader closing stdout early is not a failure, as with Unix
+/// tools. `cat` of two paths stops at the first write instead of reporting each path.
+#[tokio::test]
+async fn a_closed_stdout_ends_the_command_quietly() {
+    let fs = Fs::open().await;
+    fs.run_stdin(&["put", "-", "/d/a.md"], b"hello")
+        .await
+        .assert_success();
+    let commands: [&[&str]; 3] = [
+        &["ls", "/d"],
+        &["cat", "/d/a.md", "/d/a.md"],
+        &["--json", "cat", "/d/a.md"],
+    ];
+    for args in commands {
+        let ran = fs.run_with_stdout_closed(args).await;
+        assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{args:?}");
+    }
+}
+
+/// A path that already failed keeps the exit code at 1 when a later path meets a closed stdout:
+/// ending quietly there would hide the failure.
+#[tokio::test]
+async fn a_closed_stdout_after_a_failed_path_still_exits_1() {
+    let fs = Fs::open().await;
+    fs.run_stdin(&["put", "-", "/d/a.md"], b"hello")
+        .await
+        .assert_success();
+    let ran = fs
+        .run_with_stdout_closed(&["cat", "/d/missing.md", "/d/a.md"])
+        .await;
+    assert_eq!(ran.code, 1);
+    assert!(ran.stderr.starts_with("not_found: "), "{}", ran.stderr);
+}

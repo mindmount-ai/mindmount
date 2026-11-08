@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::StreamExt;
 use serde::Serialize;
 
-use crate::output::{Printer, Reported};
+use crate::output::{Printer, Reported, StdoutClosed, stdout_error};
 
 /// One file as `cat --json` prints it: only what the `GET` itself returned, so every field
 /// describes exactly the bytes read. The full entry is `stat`'s job.
@@ -102,6 +102,10 @@ pub async fn cat(
             stream_to_stdout(response).await
         };
         if let Err(error) = body {
+            // Nobody reads the next paths either; an earlier failure must still show in the exit code.
+            if error.is::<StdoutClosed>() {
+                return Err(if failed { Reported.into() } else { error });
+            }
             printer.error(&error);
             failed = true;
         }
@@ -125,9 +129,9 @@ async fn stream_to_stdout(response: Response) -> anyhow::Result<()> {
     let mut stream = response.bytes_stream();
     let mut out = io::stdout().lock();
     while let Some(chunk) = stream.next().await {
-        out.write_all(&chunk?)?;
+        out.write_all(&chunk?).map_err(stdout_error)?;
     }
-    out.flush()?;
+    out.flush().map_err(stdout_error)?;
     Ok(())
 }
 

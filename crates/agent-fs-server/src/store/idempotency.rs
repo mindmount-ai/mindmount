@@ -1,5 +1,7 @@
 //! Results of keyed writes, replayed to a retry whose first attempt already succeeded.
 
+use std::time::Duration;
+
 use agent_fs_proto::path::FsPath;
 use serde::Serialize;
 use sqlx::PgConnection;
@@ -14,9 +16,16 @@ use crate::jobs::database_cutoff;
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
+/// `$8` is the retention cutoff (`database_cutoff`). A key recorded at or before it is past
+/// retention: `recall` no longer replays it, so it is free and names this operation. A key
+/// recorded after it updates nothing, and the operation is refused.
 pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
      (tenant_id, key, actor, operation, paths, status, body)
- VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (tenant_id, key) DO NOTHING";
+ VALUES ($1, $2, $3, $4, $5, $6, $7)
+ ON CONFLICT (tenant_id, key) DO UPDATE
+   SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
+       status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
+   WHERE idempotency_keys.created_at <= $8";
 
 /// `$6` is the oldest `created_at` still replayed, computed first and bound (row-level
 /// security index rule).
@@ -121,8 +130,9 @@ pub fn to_json<T: Serialize>(value: &T) -> AppResult<serde_json::Value> {
 }
 
 /// Records the answer to `keyed`, which `request` carries a key for, in the operation's
-/// transaction. A key that is already recorded refuses the operation (rolling it back), so
-/// that its handler replays the first result: one key names one operation.
+/// transaction. A key recorded within `retention` refuses the operation (rolling it back), so
+/// that its handler replays the first result: one key names one operation. A key past
+/// `retention` that the prune job has not deleted yet is replaced.
 pub async fn remember(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -130,11 +140,13 @@ pub async fn remember(
     keyed: KeyedOperation<'_>,
     outcome: KeyedOutcome,
     body: Option<&serde_json::Value>,
+    retention: Duration,
 ) -> AppResult<()> {
     let Some(key) = request.idempotency_key else {
         return Ok(());
     };
-    let inserted = sqlx::query(REMEMBER_SQL)
+    let cutoff = database_cutoff(&mut *conn, retention).await?;
+    let recorded = sqlx::query(REMEMBER_SQL)
         .bind(tenant)
         .bind(key)
         .bind(&request.actor)
@@ -142,11 +154,12 @@ pub async fn remember(
         .bind(keyed.stored_paths())
         .bind(outcome.stored())
         .bind(body)
+        .bind(cutoff)
         .execute(&mut *conn)
         .await
         .db("remember")?
         .rows_affected();
-    if inserted == 0 {
+    if recorded == 0 {
         return Err(AppError::version_conflict("idempotency key already used"));
     }
     Ok(())

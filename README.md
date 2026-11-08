@@ -77,9 +77,9 @@ curl -H "Authorization: Bearer $AGENT_FS_TOKEN" -T Cargo.toml localhost:7070/v1/
 agent-fs ls /docs                      # the CLI reads AGENT_FS_TOKEN
 ```
 
-A new tenant's root carries no ACL entries, so only `fs:admin` tokens can use it until an
-admin grants access (`agent-fs acl set`, or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --`
-where `agent-fs` is not installed.
+A new tenant's root grants `tenant:*` read and write, so every token of the tenant with
+`fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`agent-fs acl set`,
+or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs` is not installed.
 
 ## CLI
 
@@ -153,7 +153,9 @@ Exit status: 0 on success, 1 on a request or I/O error, 2 on a usage error (clap
 also with `--json`). Errors go to stderr: `<code>: <message>` for a server error (for
 example `not_found: /docs/a.txt`), `error: <message>` for a client error. With `--json`,
 a request error is the server's error body, or `{"code": "client_error", "message": ...}`.
-`cat` of several paths prints the ones it can read and exits 1 if any failed.
+`cat` of several paths prints the ones it can read and exits 1 if any failed. A closed stdout
+(`agent-fs ls / | head -1`) is not an error: the command stops and exits 0, unless an earlier
+path of the same `cat` already failed (then it exits 1).
 
 ## Concepts
 
@@ -185,7 +187,7 @@ Conditional and retried requests:
 - `If-Match` on `GET`/`HEAD` (also with `Range`) serves only that version; `412` otherwise.
 - `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
-  `jobs.idempotency_retention_secs`).
+  `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
 - `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
@@ -383,11 +385,12 @@ On `SIGTERM` or `SIGINT` the mount first lazily detaches itself (new opens stop;
 that are open still save when they are closed), then uploads every dirty buffer at once
 within `shutdown_flush_deadline_secs` and logs any it could not save, then waits up to
 5 s for the FUSE session to end. If processes still hold the mount, it saves (or logs as
-not saved) the writes they made since, within at most 2 s, and exits regardless. The
-whole shutdown takes at most `shutdown_flush_deadline_secs` plus 5 s. If someone
-unmounts it instead, every file was already closed: written data its own close did not save
-was discarded and listed in `/.agent-fs/errors`, so there is nothing left to save and the
-mount exits.
+not saved) the writes they made since, within at most 2 s, and exits regardless. A second
+`SIGTERM` or `SIGINT` during this stops the mount at once: it logs how many buffers were not
+saved and exits with status 1. The whole shutdown takes at most
+`shutdown_flush_deadline_secs` plus 5 s. If someone unmounts it instead, every file was
+already closed: written data its own close did not save was discarded and listed in
+`/.agent-fs/errors`, so there is nothing left to save and the mount exits.
 
 ## Mount settings
 

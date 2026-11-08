@@ -2,7 +2,7 @@ use std::process::Stdio;
 
 use agent_fs_testkit::{JwtIssuer, TestServer};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 
 /// The CLI pointed at one test server, as one caller.
 pub struct Fs {
@@ -65,6 +65,24 @@ impl Fs {
     }
 
     pub async fn run_stdin(&self, args: &[&str], stdin: &[u8]) -> Ran {
+        let mut child = self.spawn(args);
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(stdin).await.unwrap();
+        drop(input);
+        Ran::from(child.wait_with_output().await.unwrap())
+    }
+
+    /// Runs with stdout already closed by its reader, as in `agent-fs ls / | head -0`. The read
+    /// end is dropped right after the spawn, long before the binary has its server answer, so
+    /// its first stdout write fails with `EPIPE`.
+    pub async fn run_with_stdout_closed(&self, args: &[&str]) -> Ran {
+        let mut child = self.spawn(args);
+        drop(child.stdout.take());
+        drop(child.stdin.take());
+        Ran::from(child.wait_with_output().await.unwrap())
+    }
+
+    fn spawn(&self, args: &[&str]) -> Child {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-fs"));
         command
             .env_remove("AGENT_FS_TOKEN")
@@ -82,16 +100,17 @@ impl Fs {
         if let Some(token) = &self.token {
             command.args(["--token", token]);
         }
-        let mut child = command.args(args).spawn().expect("spawn agent-fs");
-        let mut input = child.stdin.take().unwrap();
-        input.write_all(stdin).await.unwrap();
-        drop(input);
-        let output = child.wait_with_output().await.unwrap();
-        Ran {
+        command.args(args).spawn().expect("spawn agent-fs")
+    }
+}
+
+impl From<std::process::Output> for Ran {
+    fn from(output: std::process::Output) -> Self {
+        Self {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stdout_bytes: output.stdout,
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stdout_bytes: output.stdout,
         }
     }
 }
