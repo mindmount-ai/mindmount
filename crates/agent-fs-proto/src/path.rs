@@ -60,6 +60,13 @@ impl FsPath {
     }
 
     pub fn parse(raw: &str) -> Result<Self, PathError> {
+        Self::validate(raw)?;
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// The rules of `parse`, without building the path: `TryFrom<String>` checks, then wraps
+    /// the string it was given.
+    pub(crate) fn validate(raw: &str) -> Result<(), PathError> {
         if !raw.starts_with('/') {
             return Err(PathError::NotAbsolute);
         }
@@ -70,7 +77,7 @@ impl FsPath {
             return Err(PathError::Nul);
         }
         if raw == "/" {
-            return Ok(Self::root());
+            return Ok(());
         }
         if raw.ends_with('/') {
             return Err(PathError::TrailingSlash);
@@ -78,7 +85,7 @@ impl FsPath {
         for segment in raw[1..].split('/') {
             validate_segment(segment)?;
         }
-        Ok(Self(raw.to_owned()))
+        Ok(())
     }
 
     /// Decodes the URL tail after `/v1/files/` (no leading slash), once per segment, so an
@@ -245,7 +252,14 @@ impl FromStr for FsPath {
 impl TryFrom<String> for FsPath {
     type Error = PathError;
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::parse(&value)
+        Self::validate(&value)?;
+        Ok(Self(value))
+    }
+}
+
+impl AsRef<str> for FsPath {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 
@@ -294,6 +308,16 @@ mod tests {
 
     fn p(raw: &str) -> FsPath {
         FsPath::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn a_path_built_from_an_owned_string_keeps_that_string() {
+        let owned = String::from("/a/b");
+        let pointer = owned.as_ptr();
+        let path = FsPath::try_from(owned).unwrap();
+        assert_eq!(path.as_str().as_ptr(), pointer, "no second allocation");
+        let as_ref: &str = path.as_ref();
+        assert_eq!(as_ref, "/a/b");
     }
 
     #[test]

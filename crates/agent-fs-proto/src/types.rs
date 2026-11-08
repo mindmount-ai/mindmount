@@ -19,7 +19,9 @@ pub enum NodeKind {
     Dir,
 }
 
-crate::names::wire_names!(NodeKind, "node kind", { File => "file", Link => "link", Dir => "dir" });
+crate::names::wire_names!(NodeKind, "node kind", {
+    File => "file", Link => "link", Dir => "dir"
+});
 
 /// What an audit row records, as stored in `changes.op` and returned by `GET /v1/changes`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

@@ -15,7 +15,7 @@ use crate::transport::{Call, Client, IdempotentExt, Retry};
 const ANY_ETAG: &str = "*";
 
 /// A conditional read's outcome.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Fetched {
     /// The client's copy (its `If-None-Match` tag) is current.
     NotModified,

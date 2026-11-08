@@ -49,19 +49,19 @@ pub mod routes {
     pub const LOOKUP: &str = "/v1/lookup";
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatQuery<P = FsPath> {
     pub path: P,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListQuery<P = FsPath> {
     pub path: P,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangesQuery<P = FsPath> {
     pub path: P,
     #[serde(default)]
@@ -76,12 +76,12 @@ pub struct ChangesQuery<P = FsPath> {
 
 /// The `?path=` query of the routes that take only a path (`GET /v1/acl`, the `DELETE`s of
 /// `/v1/acl`, `/v1/anchors` and `/v1/links`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathQuery<P = FsPath> {
     pub path: P,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeQuery<P = FsPath> {
     pub path: P,
     pub depth: Option<u32>,
@@ -90,7 +90,7 @@ pub struct TreeQuery<P = FsPath> {
 }
 
 /// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionsQuery<P = FsPath> {
     pub path: Option<P>,
     pub node_id: Option<NodeId>,

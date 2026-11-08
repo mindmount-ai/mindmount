@@ -1,3 +1,7 @@
+//! Request and response bodies. Responses always carry every field (an explicit `null`).
+//! A request field added after v1 is skipped when `None`, so an old server never sees a key
+//! it does not know; v1 request fields are sent as `null`.
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +49,9 @@ pub enum PrincipalType {
     Tenant,
 }
 
-crate::names::wire_names!(PrincipalType, "principal type", { User => "user", Group => "group", Tenant => "tenant" });
+crate::names::wire_names!(PrincipalType, "principal type", {
+    User => "user", Group => "group", Tenant => "tenant"
+});
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,16 +203,9 @@ pub enum ReadBatchTarget<'a> {
 }
 
 /// A `read-batch` request that set both `paths` and `prefix`, or neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("set exactly one of paths or prefix")]
 pub struct AmbiguousReadBatchTarget;
-
-impl std::fmt::Display for AmbiguousReadBatchTarget {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("set exactly one of paths or prefix")
-    }
-}
-
-impl std::error::Error for AmbiguousReadBatchTarget {}
 
 impl ReadBatchRequest {
     /// Reads these files, each answering for itself.
@@ -247,7 +246,7 @@ impl ReadBatchRequest {
 
 /// One file's `meta` and, for inline text, its `content`; or the `error` for that path alone.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadBatchItem {
     pub path: FsPath,
     pub meta: Option<EntryMeta>,
@@ -300,7 +299,9 @@ pub enum TruncatedReason {
     Limit,
 }
 
-crate::names::wire_names!(TruncatedReason, "truncation reason", { Time => "time", Bytes => "bytes", Scopes => "scopes", Limit => "limit" });
+crate::names::wire_names!(TruncatedReason, "truncation reason", {
+    Time => "time", Bytes => "bytes", Scopes => "scopes", Limit => "limit"
+});
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
