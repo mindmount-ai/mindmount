@@ -12,7 +12,7 @@ use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
@@ -38,14 +38,18 @@ use crate::store::history::{SnapshotRow, visible_snapshot};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::node::NodeRow;
 use crate::store::preconditions::Precondition;
-use crate::store::resolver::{FollowFinal, resolve};
+use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
 
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 
-/// Fails fast on access and structure problems before any bytes are uploaded. The write
-/// transaction re-checks everything under locks.
-async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> AppResult<()> {
+/// Opens a read-only snapshot, resolves `path` in it (following a final link) and starts the
+/// caller's access checks, which each caller then runs for its own need.
+async fn resolve_in_read_tx<'t>(
+    state: &AppState,
+    tenant: &'t Tenant,
+    path: &FsPath,
+) -> AppResult<(Transaction<'static, Postgres>, Resolved, Access<'t>)> {
     let mut tx = state.db.tenant_read_tx(tenant.id).await?;
     let resolved = resolve(
         &mut tx,
@@ -55,7 +59,13 @@ async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> Ap
         state.config.limits.links.max_link_hops,
     )
     .await?;
-    let mut access = Access::new(tenant.id, &tenant.caller);
+    Ok((tx, resolved, Access::new(tenant.id, &tenant.caller)))
+}
+
+/// Fails fast on access and structure problems before any bytes are uploaded. The write
+/// transaction re-checks everything under locks.
+async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> AppResult<()> {
+    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, path).await?;
     access.check_single_file_write(&mut tx, &resolved).await?;
     tx.rollback().await?;
     Ok(())
@@ -339,16 +349,7 @@ async fn read_file(
     target: ReadTarget<'_>,
     options: &ReadOptions<'_>,
 ) -> AppResult<FileRead> {
-    let mut tx = state.db.tenant_read_tx(tenant.id).await?;
-    let resolved = resolve(
-        &mut tx,
-        tenant.id,
-        target.path(),
-        FollowFinal::Yes,
-        state.config.limits.links.max_link_hops,
-    )
-    .await?;
-    let mut access = Access::new(tenant.id, &tenant.caller);
+    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, target.path()).await?;
     let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Read)
         .await?;
@@ -612,16 +613,8 @@ async fn load_for_append(
     path: &FsPath,
     base: AppendBase,
 ) -> AppResult<(NodeRow, Stored)> {
-    let mut tx = state.db.tenant_read_tx(tenant.id).await?;
-    let resolved = resolve(
-        &mut tx,
-        tenant.id,
-        path,
-        FollowFinal::Yes,
-        state.config.limits.links.max_link_hops,
-    )
-    .await?;
-    let (node, _) = Access::new(tenant.id, &tenant.caller)
+    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, path).await?;
+    let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Write)
         .await?;
     if (node.id, node.version) != (base.node_id, base.version) {
