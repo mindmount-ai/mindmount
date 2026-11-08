@@ -112,13 +112,13 @@ impl MountCore {
 
     /// At most one in flight: the next walks answer from the last known record meanwhile.
     fn refresh_root_in_background(&self, root: &FsPath) {
-        if self.inner.refreshing_root.swap(true, Ordering::SeqCst) {
+        let Some(refreshing) = RefreshingRoot::claim(self) else {
             return;
-        }
-        let (core, root) = (self.clone(), root.clone());
+        };
+        let root = root.clone();
         tokio::spawn(async move {
-            let _ = core.fetch_meta(&root).await;
-            core.inner.refreshing_root.store(false, Ordering::SeqCst);
+            // A failure is logged by `fetch_meta`; the next walk asks again.
+            let _ = refreshing.0.fetch_meta(&root).await;
         });
     }
 
@@ -239,6 +239,26 @@ impl MountCore {
     }
 }
 
+/// The one background refresh of the root's record. Dropping it frees the claim, so a task
+/// that panics or is dropped never stops later refreshes.
+struct RefreshingRoot(MountCore);
+
+impl RefreshingRoot {
+    /// The claim, unless a refresh is already in flight.
+    fn claim(core: &MountCore) -> Option<Self> {
+        if core.inner.refreshing_root.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self(core.clone()))
+    }
+}
+
+impl Drop for RefreshingRoot {
+    fn drop(&mut self) {
+        self.0.inner.refreshing_root.store(false, Ordering::Release);
+    }
+}
+
 /// Before the first request nothing is known: `no` would make a freshly started mount look
 /// broken to a health check, and `yes` would be a guess.
 fn reachability(health: &crate::remote::Health) -> &'static str {
@@ -248,5 +268,23 @@ fn reachability(health: &crate::remote::Health) -> &'static str {
         "no"
     } else {
         "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::offline_core;
+
+    use super::*;
+
+    /// A refresh that never ran (its task dropped or panicked) still frees the claim.
+    #[tokio::test]
+    async fn a_dropped_root_refresh_frees_its_claim() {
+        let cache = tempfile::tempdir().unwrap();
+        let core = offline_core(&cache);
+        let claim = RefreshingRoot::claim(&core).expect("no refresh in flight");
+        assert!(RefreshingRoot::claim(&core).is_none());
+        drop(claim);
+        assert!(RefreshingRoot::claim(&core).is_some());
     }
 }
