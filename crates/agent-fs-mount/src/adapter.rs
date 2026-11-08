@@ -48,12 +48,15 @@ impl AgentFs {
         Self { core, runtime }
     }
 
-    /// Runs `work` on a tokio task and answers the kernel from that task.
-    fn respond<R: Respond<T>, T: Send + 'static>(
-        &self,
-        reply: R,
-        work: impl Future<Output = Result<T, Errno>> + Send + 'static,
-    ) {
+    /// Runs `work` on a tokio task, with its own `MountCore`, and answers the kernel from
+    /// that task.
+    fn respond<R, T, F>(&self, reply: R, work: impl FnOnce(MountCore) -> F)
+    where
+        R: Respond<T>,
+        T: Send + 'static,
+        F: Future<Output = Result<T, Errno>> + Send + 'static,
+    {
+        let work = work(self.core.clone());
         self.runtime.spawn(async move { reply.send(work.await) });
     }
 }
@@ -263,17 +266,14 @@ impl Filesystem for AgentFs {
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        let name = match name_of(name) {
-            Ok(name) => name,
-            Err(errno) => return reply.err(errno),
-        };
-        let core = self.core.clone();
-        self.respond(reply, async move { core.lookup(parent.0, &name).await });
+        let name = name_of(name);
+        self.respond(reply, move |core| async move {
+            core.lookup(parent.0, &name?).await
+        });
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
-        let core = self.core.clone();
-        self.respond(reply, async move { core.getattr(ino.0).await });
+        self.respond(reply, move |core| async move { core.getattr(ino.0).await });
     }
 
     /// Only the size is acted on; mode, owner and times are accepted and not stored.
@@ -295,8 +295,7 @@ impl Filesystem for AgentFs {
         _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let core = self.core.clone();
-        self.respond(reply, async move {
+        self.respond(reply, move |core| async move {
             core.setattr(ino.0, fh.map(|f| f.0), SetAttr { size }).await
         });
     }
@@ -317,11 +316,9 @@ impl Filesystem for AgentFs {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        let core = self.core.clone();
-        self.respond(
-            reply,
-            async move { core.readlink(ino.0).await.map(Bytes::from) },
-        );
+        self.respond(reply, move |core| async move {
+            core.readlink(ino.0).await.map(Bytes::from)
+        });
     }
 
     fn mkdir(
@@ -333,32 +330,24 @@ impl Filesystem for AgentFs {
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        let name = match name_of(name) {
-            Ok(name) => name,
-            Err(errno) => return reply.err(errno),
-        };
-        let core = self.core.clone();
-        self.respond(reply, async move {
-            core.mkdir(parent.0, &name).await.map(Lookup::Found)
+        let name = name_of(name);
+        self.respond(reply, move |core| async move {
+            core.mkdir(parent.0, &name?).await.map(Lookup::Found)
         });
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let name = match name_of(name) {
-            Ok(name) => name,
-            Err(errno) => return reply.err(errno),
-        };
-        let core = self.core.clone();
-        self.respond(reply, async move { core.unlink(parent.0, &name).await });
+        let name = name_of(name);
+        self.respond(reply, move |core| async move {
+            core.unlink(parent.0, &name?).await
+        });
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let name = match name_of(name) {
-            Ok(name) => name,
-            Err(errno) => return reply.err(errno),
-        };
-        let core = self.core.clone();
-        self.respond(reply, async move { core.rmdir(parent.0, &name).await });
+        let name = name_of(name);
+        self.respond(reply, move |core| async move {
+            core.rmdir(parent.0, &name?).await
+        });
     }
 
     /// Links are admin-managed (spec "Links").
@@ -411,20 +400,15 @@ impl Filesystem for AgentFs {
             return reply.err(Errno::EINVAL);
         }
         let no_replace = flags.contains(RenameFlags::RENAME_NOREPLACE);
-        let (name, newname) = match (name_of(name), name_of(newname)) {
-            (Ok(name), Ok(newname)) => (name, newname),
-            (Err(errno), _) | (_, Err(errno)) => return reply.err(errno),
-        };
-        let core = self.core.clone();
-        self.respond(reply, async move {
-            core.rename(parent.0, &name, newparent.0, &newname, no_replace)
+        let (name, newname) = (name_of(name), name_of(newname));
+        self.respond(reply, move |core| async move {
+            core.rename(parent.0, &name?, newparent.0, &newname?, no_replace)
                 .await
         });
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
-        let core = self.core.clone();
-        self.respond(reply, async move {
+        self.respond(reply, move |core| async move {
             core.open(ino.0, OpenMode::from_flags(flags.0)).await
         });
     }
@@ -439,19 +423,14 @@ impl Filesystem for AgentFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        let name = match name_of(name) {
-            Ok(name) => name,
-            Err(errno) => return reply.err(errno),
-        };
+        let name = name_of(name);
         let mode = OpenMode {
             write: true,
             ..OpenMode::from_flags(flags)
         };
-        let core = self.core.clone();
-        self.respond(
-            reply,
-            async move { core.create(parent.0, &name, mode).await },
-        );
+        self.respond(reply, move |core| async move {
+            core.create(parent.0, &name?, mode).await
+        });
     }
 
     fn read(
@@ -465,8 +444,9 @@ impl Filesystem for AgentFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let core = self.core.clone();
-        self.respond(reply, async move { core.read(fh.0, offset, size).await });
+        self.respond(reply, move |core| async move {
+            core.read(fh.0, offset, size).await
+        });
     }
 
     fn write(
@@ -481,8 +461,10 @@ impl Filesystem for AgentFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let (core, data) = (self.core.clone(), Bytes::copy_from_slice(data));
-        self.respond(reply, async move { core.write(fh.0, offset, data).await });
+        let data = Bytes::copy_from_slice(data);
+        self.respond(reply, move |core| async move {
+            core.write(fh.0, offset, data).await
+        });
     }
 
     fn flush(
@@ -493,8 +475,7 @@ impl Filesystem for AgentFs {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        let core = self.core.clone();
-        self.respond(reply, async move { core.flush(fh.0).await });
+        self.respond(reply, move |core| async move { core.flush(fh.0).await });
     }
 
     fn fsync(
@@ -505,8 +486,7 @@ impl Filesystem for AgentFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        let core = self.core.clone();
-        self.respond(reply, async move { core.fsync(fh.0).await });
+        self.respond(reply, move |core| async move { core.fsync(fh.0).await });
     }
 
     fn release(
@@ -519,8 +499,7 @@ impl Filesystem for AgentFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let core = self.core.clone();
-        self.respond(reply, async move {
+        self.respond(reply, move |core| async move {
             core.release(fh.0).await;
             Ok(())
         });
@@ -528,8 +507,7 @@ impl Filesystem for AgentFs {
 
     /// A directory handle carries no cache decision: `Opened::fresh` sends no open flags.
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        let core = self.core.clone();
-        self.respond(reply, async move {
+        self.respond(reply, move |core| async move {
             core.opendir(ino.0).await.map(Opened::fresh)
         });
     }
