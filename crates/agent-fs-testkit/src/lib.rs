@@ -236,22 +236,14 @@ impl TestServer {
 
     /// Root in this tenant: no identity headers, so the ACL does not apply.
     pub fn client(&self) -> Client {
-        Client::new(self.base_url.clone(), self.open_auth(None, &[]))
+        Client::new(self.base_url.clone(), Auth::open(self.tenant.clone()))
     }
 
     pub fn client_as(&self, principal: &str, groups: &[&str]) -> Client {
         Client::new(
             self.base_url.clone(),
-            self.open_auth(Some(principal), groups),
+            Auth::open_as(self.tenant.clone(), principal, groups),
         )
-    }
-
-    pub fn open_auth(&self, principal: Option<&str>, groups: &[&str]) -> Auth {
-        let auth = Auth::open(self.tenant.clone()).with_groups(groups.iter().copied());
-        match principal {
-            Some(principal) => auth.as_principal(principal),
-            None => auth,
-        }
     }
 
     /// `entries`: (principal type, id, can_read, can_write).

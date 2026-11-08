@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_fs_proto::wire::{
-    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER,
+    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, PRINCIPAL_HEADER, TENANT_HEADER,
 };
 use bytes::Bytes;
 use reqwest::header::HeaderMap;
@@ -193,7 +193,6 @@ impl Client {
                 tenant,
                 principal,
                 groups,
-                scope,
             } => {
                 let mut builder = builder.header(TENANT_HEADER, tenant);
                 if let Some(principal) = principal {
@@ -201,9 +200,6 @@ impl Client {
                 }
                 if !groups.is_empty() {
                     builder = builder.header(GROUPS_HEADER, groups.join(","));
-                }
-                if let Some(scope) = scope {
-                    builder = builder.header(SCOPE_HEADER, scope);
                 }
                 builder
             }
@@ -452,7 +448,7 @@ mod tests {
             ("open as root", Auth::open("t"), vec![(TENANT_HEADER, "t")]),
             (
                 "open as a principal in groups",
-                Auth::open("t").as_principal("ann").with_groups(["a", "b"]),
+                Auth::open_as("t", "ann", &["a", "b"]),
                 vec![
                     (GROUPS_HEADER, "a,b"),
                     (PRINCIPAL_HEADER, "ann"),

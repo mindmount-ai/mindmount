@@ -130,7 +130,7 @@ impl Harness {
         let proxy = proxy::Proxy::start(&server.base_url).await;
         let client = Client::with_config(
             proxy.url.clone(),
-            server.open_auth(None, &[]),
+            Auth::open(server.tenant.clone()),
             no_retry_config(),
         );
         (Self::over(server, client, customize), proxy)
