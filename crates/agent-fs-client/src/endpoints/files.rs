@@ -79,6 +79,7 @@ fn range_header(range: &Range<u64>) -> String {
 
 impl Client {
     /// Uploads `body`; pass `Body::wrap_stream` to upload without buffering the file.
+    /// Sent once: it carries no key.
     pub async fn put(
         &self,
         path: &FsPath,
@@ -110,6 +111,8 @@ impl Client {
     /// Adds `bytes` to the end of the version `if_match` names, a file of `base_size` bytes.
     /// The server rewrites the whole file, so the deadline covers `base_size + bytes.len()`,
     /// not just the new bytes.
+    /// Retried on transient failures (it always carries `idempotency_key`); `VersionConflict`
+    /// once the file is no longer at `if_match`.
     pub async fn append(
         &self,
         path: &FsPath,
@@ -128,12 +131,15 @@ impl Client {
         self.json(builder, call).await
     }
 
+    /// Deletes the file under `opts.condition`. Retried on transient failures only with
+    /// `opts.idempotency_key`; `VersionConflict` when the condition fails.
     pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()> {
         let builder = opts.apply(self.request(Method::DELETE, &file_url(path)));
         self.send(builder, Call::metadata(opts.retry())).await?;
         Ok(())
     }
 
+    /// Deletes the file whatever its version. Sent once.
     pub async fn delete(&self, path: &FsPath) -> Result<()> {
         self.delete_with(path, &WriteOptions::default()).await
     }
@@ -226,6 +232,8 @@ impl Client {
         Ok(bytes.slice(start..end))
     }
 
+    /// Replaces `request.old` with `request.new` in the file. Sent once: an edit is not
+    /// idempotent. `VersionConflict` when `if_version` no longer matches.
     pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::POST, routes::EDIT).json(request);
         self.json(builder, Call::metadata(Retry::No)).await

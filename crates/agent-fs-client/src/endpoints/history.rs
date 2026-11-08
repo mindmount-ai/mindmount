@@ -10,6 +10,7 @@ use crate::transport::{Call, Client, Retry};
 
 impl Client {
     /// The file's snapshots, newest first. Empty when no anchor above it keeps snapshots.
+    /// Retried on transient failures.
     pub async fn versions(&self, path: &FsPath) -> Result<VersionsResponse> {
         let query = VersionsQuery {
             path: Some(path.as_str().to_owned()),
@@ -19,6 +20,8 @@ impl Client {
         self.json(builder, Call::metadata(Retry::Yes)).await
     }
 
+    /// One page of the change log for `path` (its subtree with `recursive`), newest first.
+    /// Retried on transient failures, within `search_timeout`.
     pub async fn changes(
         &self,
         path: &FsPath,
@@ -39,7 +42,7 @@ impl Client {
         self.json(builder, Call::search(Retry::Yes)).await
     }
 
-    /// Writes a snapshot back (`change_id`), to its file's path or `request.path`.
+    /// Writes a snapshot back (`change_id`), to its file's path or `request.path`. Sent once.
     pub async fn restore(&self, request: &RestoreRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::POST, routes::RESTORE).json(request);
         self.json(builder, Call::metadata(Retry::No)).await

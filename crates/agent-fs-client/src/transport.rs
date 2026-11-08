@@ -149,6 +149,12 @@ fn is_transient<T: Answer>(outcome: &Result<T>) -> bool {
     }
 }
 
+/// The agent-fs HTTP client. Reads and searches are retried on transient failures (a refused or
+/// dropped connection, a timeout, a `5xx`) as `ClientConfig::retry` allows. A write is retried
+/// only when it carries an idempotency key and its body can be sent again: a streamed body is
+/// sent once. A write without a key is sent once: after a lost success, its retry would answer
+/// with a false `404`, `409` or `412`. A non-success status is `ClientError::Api`, with the
+/// server's `ApiError` body when it sent one.
 #[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -159,10 +165,12 @@ pub struct Client {
 }
 
 impl Client {
+    /// A client with the default `ClientConfig`.
     pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
         Self::with_config(base_url, auth, ClientConfig::default())
     }
 
+    /// A client with `config`'s deadlines and retry policy.
     pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)

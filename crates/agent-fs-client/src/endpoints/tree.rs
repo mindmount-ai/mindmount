@@ -12,6 +12,8 @@ use crate::error::Result;
 use crate::transport::{Call, Client, IdempotentExt, Retry};
 
 impl Client {
+    /// The entry at `path`. Retried on transient failures; `NotFound` when it is missing or
+    /// hidden from the caller.
     pub async fn stat(&self, path: &FsPath) -> Result<EntryMeta> {
         let builder = self.request(Method::GET, routes::STAT).query(&StatQuery {
             path: path.as_str().to_owned(),
@@ -19,6 +21,8 @@ impl Client {
         self.json(builder, Call::metadata(Retry::Yes)).await
     }
 
+    /// One page of the folder's children, from `cursor` (the previous page's `next_cursor`).
+    /// Retried on transient failures.
     pub async fn list(
         &self,
         path: &FsPath,
@@ -34,7 +38,7 @@ impl Client {
         self.json(builder, Call::metadata(Retry::Yes)).await
     }
 
-    /// Every entry of a folder, following `next_cursor` page by page.
+    /// Every entry of a folder, following `next_cursor` page by page. Retried like `list`.
     pub async fn list_all(&self, path: &FsPath) -> Result<Vec<EntryMeta>> {
         let mut entries = Vec::new();
         let mut cursor: Option<String> = None;
@@ -48,6 +52,10 @@ impl Client {
         }
     }
 
+    /// Moves `request.from` to `request.to`. Retried on transient failures only with
+    /// `idempotency_key`.
+    /// `AlreadyExists` when the destination exists without `overwrite`; `VersionConflict` when
+    /// `target_if_match` no longer matches.
     pub async fn move_with(
         &self,
         request: &MoveRequest,
@@ -61,6 +69,7 @@ impl Client {
         self.json(builder, call).await
     }
 
+    /// `move_with` without a target condition or a key: sent once.
     pub async fn move_path(
         &self,
         from: &FsPath,
@@ -76,7 +85,7 @@ impl Client {
         self.move_with(&request, None).await
     }
 
-    /// Deletes the folder and everything under it in one request.
+    /// Deletes the folder and everything under it in one request. Sent once.
     pub async fn delete_folder(&self, path: &FsPath) -> Result<DeleteFolderResponse> {
         let request = DeleteFolderRequest { path: path.clone() };
         let builder = self
@@ -85,6 +94,8 @@ impl Client {
         self.json(builder, Call::metadata(Retry::No)).await
     }
 
+    /// Replaces the entry's metadata. Sent once; `VersionConflict` when `if_version` no longer
+    /// matches.
     pub async fn set_metadata(&self, request: &SetMetadataRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::PATCH, routes::METADATA).json(request);
         self.json(builder, Call::metadata(Retry::No)).await
