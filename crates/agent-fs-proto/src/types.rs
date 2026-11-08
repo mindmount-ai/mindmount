@@ -19,15 +19,7 @@ pub enum NodeKind {
     Dir,
 }
 
-impl NodeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Link => "link",
-            Self::Dir => "dir",
-        }
-    }
-}
+crate::names::wire_names!(NodeKind, "node kind", { File => "file", Link => "link", Dir => "dir" });
 
 /// What an audit row records, as stored in `changes.op` and returned by `GET /v1/changes`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -52,23 +44,11 @@ pub enum ChangeOp {
     Metadata,
 }
 
-impl ChangeOp {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Create => "create",
-            Self::Write => "write",
-            Self::Edit => "edit",
-            Self::Move => "move",
-            Self::Delete => "delete",
-            Self::Link => "link",
-            Self::Unlink => "unlink",
-            Self::Acl => "acl",
-            Self::Policy => "policy",
-            Self::Restore => "restore",
-            Self::Metadata => "metadata",
-        }
-    }
-}
+crate::names::wire_names!(ChangeOp, "change op", {
+    Create => "create", Write => "write", Edit => "edit", Move => "move", Delete => "delete",
+    Link => "link", Unlink => "unlink", Acl => "acl", Policy => "policy",
+    Restore => "restore", Metadata => "metadata",
+});
 
 /// Metadata for one entry: returned by `stat`, `list`, and every write.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

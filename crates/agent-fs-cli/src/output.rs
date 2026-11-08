@@ -121,7 +121,7 @@ impl Printer {
                 serde_json::to_writer(&mut *out, &body)?;
                 writeln!(out)
             }
-            (false, Some(api)) => writeln!(out, "{}: {}", wire_name(&api.code), api.message),
+            (false, Some(api)) => writeln!(out, "{}: {}", api.code, api.message),
             (false, None) => writeln!(out, "error: {error:#}"),
         }
     }
@@ -130,17 +130,9 @@ impl Printer {
 /// The `code` of an error that did not come from the server (connection, timeout, I/O).
 const CLIENT_ERROR_CODE: &str = "client_error";
 
-/// The wire name of `value` (`not_found`, `time`), as the server's JSON spells it.
-fn wire_name<T: Serialize + std::fmt::Debug>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|json| json.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{value:?}"))
-}
-
 /// The notice of a search or walk that the server cut short.
 pub fn truncated_notice(reason: TruncatedReason) -> String {
-    format!("results truncated: {}", wire_name(&reason))
+    format!("results truncated: {reason}")
 }
 
 /// The error of a command that already printed its errors (`cat` with a failing path):

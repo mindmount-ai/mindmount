@@ -45,24 +45,7 @@ pub enum PrincipalType {
     Tenant,
 }
 
-impl PrincipalType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Group => "group",
-            Self::Tenant => "tenant",
-        }
-    }
-
-    pub fn from_stored(raw: &str) -> Option<Self> {
-        match raw {
-            "user" => Some(Self::User),
-            "group" => Some(Self::Group),
-            "tenant" => Some(Self::Tenant),
-            _ => None,
-        }
-    }
-}
+crate::names::wire_names!(PrincipalType, "principal type", { User => "user", Group => "group", Tenant => "tenant" });
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +299,8 @@ pub enum TruncatedReason {
     Scopes,
     Limit,
 }
+
+crate::names::wire_names!(TruncatedReason, "truncation reason", { Time => "time", Bytes => "bytes", Scopes => "scopes", Limit => "limit" });
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]

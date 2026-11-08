@@ -216,7 +216,7 @@ impl Text for ListResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
-            writeln!(out, "{}\t{size}\t{}", entry.kind.as_str(), entry.name)?;
+            writeln!(out, "{}\t{size}\t{}", entry.kind, entry.name)?;
         }
         Ok(())
     }
@@ -231,7 +231,7 @@ impl Text for MoveResponse {
 impl Text for EntryMeta {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         writeln!(out, "path\t{}", self.path)?;
-        writeln!(out, "kind\t{}", self.kind.as_str())?;
+        writeln!(out, "kind\t{}", self.kind)?;
         let optional: [(&str, Option<String>); 12] = [
             ("size_bytes", self.size_bytes.map(|v| v.to_string())),
             ("version", self.version.map(|v| v.to_string())),
@@ -299,7 +299,7 @@ impl Text for LookupResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
-            writeln!(out, "{}\t{size}\t{}", entry.kind.as_str(), entry.path)?;
+            writeln!(out, "{}\t{size}\t{}", entry.kind, entry.path)?;
         }
         Ok(())
     }

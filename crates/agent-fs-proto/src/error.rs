@@ -20,33 +20,14 @@ pub enum ErrorCode {
     Internal,
 }
 
-impl ErrorCode {
-    /// The name on the wire. Matches the serde form; the test below pins it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidPath => "invalid_path",
-            Self::InvalidRequest => "invalid_request",
-            Self::Unauthenticated => "unauthenticated",
-            Self::Forbidden => "forbidden",
-            Self::NotFound => "not_found",
-            Self::AlreadyExists => "already_exists",
-            Self::NotADirectory => "not_a_directory",
-            Self::IsADirectory => "is_a_directory",
-            Self::LinkLoop => "link_loop",
-            Self::ExternalKeyConflict => "external_key_conflict",
-            Self::VersionConflict => "version_conflict",
-            Self::TooLarge => "too_large",
-            Self::Unavailable => "unavailable",
-            Self::Internal => "internal",
-        }
-    }
-}
-
-impl std::fmt::Display for ErrorCode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+crate::names::wire_names!(ErrorCode, "error code", {
+    InvalidPath => "invalid_path", InvalidRequest => "invalid_request",
+    Unauthenticated => "unauthenticated", Forbidden => "forbidden", NotFound => "not_found",
+    AlreadyExists => "already_exists", NotADirectory => "not_a_directory",
+    IsADirectory => "is_a_directory", LinkLoop => "link_loop",
+    ExternalKeyConflict => "external_key_conflict", VersionConflict => "version_conflict",
+    TooLarge => "too_large", Unavailable => "unavailable", Internal => "internal",
+});
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]

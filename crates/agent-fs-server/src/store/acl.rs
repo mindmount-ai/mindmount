@@ -59,8 +59,7 @@ pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
         if !principals.insert((entry.principal_type, entry.principal_id.as_str())) {
             return Err(AppError::invalid_request(format!(
                 "duplicate entry for {} {:?}",
-                entry.principal_type.as_str(),
-                entry.principal_id
+                entry.principal_type, entry.principal_id
             )));
         }
     }
@@ -237,8 +236,9 @@ async fn load_entries(
     rows.into_iter()
         .map(|(principal_type, principal_id, can_read, can_write)| {
             Ok(AclEntry {
-                principal_type: PrincipalType::from_stored(&principal_type)
-                    .ok_or_else(|| AppError::internal("invalid stored principal type"))?,
+                principal_type: principal_type
+                    .parse::<PrincipalType>()
+                    .map_err(|error| AppError::internal_from("loading an ACL entry", error))?,
                 principal_id,
                 can_read,
                 can_write,

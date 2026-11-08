@@ -69,7 +69,7 @@ impl Text for ChangesResponse {
                 "{}\t{}\t{}\t{shown}",
                 change.created_at.to_rfc3339(),
                 change.actor,
-                change.op.as_str()
+                change.op
             )?;
         }
         Ok(())
@@ -90,7 +90,7 @@ impl Text for VersionsResponse {
                 out,
                 "{}\t{}\t{}\t{}\t{}",
                 version.change_id,
-                version.op.as_str(),
+                version.op,
                 version.created_at.to_rfc3339(),
                 version.actor,
                 version.size_bytes
