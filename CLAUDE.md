@@ -79,7 +79,7 @@ Local ports: main stack Postgres 5433, playground Postgres 5555, the e2e stack p
   that is why an unwritten file is saved at release (see the spec, "When uploads happen").
 - **pjdfstest `create` uses `O_CREAT|O_EXCL`**, which takes the mount's exclusive-create path; its
   reply times must equal what `getattr` reports later, or ctime checks flake.
-- **The mount panics with "No CA certificates were loaded"** on a box without `ca-certificates`
-  (known, unfixed).
+- **A box without `ca-certificates`:** the CLI and the mount exit 1 with "cannot build the HTTP
+  client" (they panicked before theme 3). Install the package; root certificates are not bundled.
 - **testkit container start can flake** under load (S3 readiness has a bounded wait; container
   start itself has no retry yet).
