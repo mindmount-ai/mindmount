@@ -17,12 +17,11 @@ use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{BadRequest, Conflict, Forbidden, NotFound};
 use crate::store::access::check_requested_path;
-use crate::store::acl::{get_acl, remove_acl, set_acl};
+use crate::store::acl::{get_acl, get_readable_ids, remove_acl, set_acl};
 use crate::store::anchors::{delete_anchor, put_anchor};
 use crate::store::links::{create_link, delete_link};
 use crate::store::node::SnapshotPolicy;
 use crate::store::settings as tenant_settings;
-use crate::tenancy;
 
 /// Settings apply to every path, so they address the root: a token limited to some `paths`
 /// may not read or change them (spec, scope table: `fs:admin` never bypasses `paths`).
@@ -228,7 +227,5 @@ pub async fn readable_ids(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
 ) -> AppResult<Json<ReadableIdsResponse>> {
-    Ok(Json(
-        tenancy::readable_ids(&state.db, tenant, &caller).await?,
-    ))
+    Ok(Json(get_readable_ids(&state, tenant, &caller).await?))
 }
