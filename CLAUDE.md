@@ -51,7 +51,7 @@ Local ports: main stack Postgres 5433, playground Postgres 5555, the e2e stack p
 
 - Clean code: names reveal intent, functions do one thing, early returns, named constants instead
   of magic values, KISS and YAGNI. Comments only for a non-obvious why.
-- Doc comments state the rule and its reason (see `crates/agent-fs-mount/src/core/write.rs`).
+- Doc comments state the rule and its reason (see `crates/agent-fs-mount/src/core/write/`).
   Match the surrounding code's style and density.
 - Integration tests are **one `tests/it` binary per crate** (modules under `tests/it/`). Add tests
   as modules there, not as new test binaries: each binary costs link time and container start-up.

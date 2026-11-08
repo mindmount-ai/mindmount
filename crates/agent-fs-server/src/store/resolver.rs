@@ -36,7 +36,7 @@ pub struct Resolved {
     /// it exists): its ACL governs the path, and a new node there inherits it.
     pub carrier_id: Uuid,
     /// Whether a write at `physical` records a snapshot: the nearest anchor with a set policy
-    /// decides, and there is none when no anchor sets one.
+    /// decides, and it is false when no anchor sets one.
     pub keeps_snapshots: bool,
     /// The links followed on the way, in order.
     pub traversed_links: Vec<TraversedLink>,
