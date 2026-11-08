@@ -1,6 +1,6 @@
 # agent-fs open bugs
 
-All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. Two are now fixed (B-24, X-4) and one is mostly not a bug (B-34); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
+All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, and one is mostly not a bug (B-34); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
 
 **Re-verified:** every bug was checked again against `main` at `0e55cae` (after quality-pass themes 1-3) on 2026-11-08. The "Where now" lines refer to `0e55cae`. Each evidence section has a **Verified 0e55cae:** paragraph with the status and any change to the fix. The quoted evidence below it is the original text from before PR #3.
 
@@ -12,11 +12,11 @@ All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07
 
 | Group | Count | Open | Fixed | Not a bug |
 |---|---|---|---|---|
-| B: first-pass bugs, medium | 15 | 15 | 0 | 0 |
-| B: first-pass bugs, low | 36 | 34 | 1 (B-24) | 1 (B-34, mostly) |
+| B: first-pass bugs, medium | 15 | 14 | 1 (B-13) | 0 |
+| B: first-pass bugs, low | 36 | 28 | 7 (B-24, B-17, B-23, B-29, B-30, B-39, B-42) | 1 (B-34, mostly) |
 | H: held fixes | 2 | 2 | 0 | 0 |
-| X: other known bugs | 8 | 7 | 1 (X-4) | 0 |
-| Total | 61 | 58 | 2 | 1 |
+| X: other known bugs | 8 | 5 | 3 (X-4, X-1, X-3) | 0 |
+| Total | 61 | 49 | 11 | 1 |
 
 B-16 moved from medium to low in the re-verification (code quality only). H-1 is rated medium.
 
