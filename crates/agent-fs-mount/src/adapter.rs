@@ -81,11 +81,10 @@ impl AgentFs {
     /// Runs `work` on a tokio task, with its own `MountCore`, and answers the kernel from
     /// that task. The closure itself runs on the FUSE loop thread before the task is spawned,
     /// which is why it may capture borrowed request arguments.
-    fn respond<R, T, F>(&self, reply: R, work: impl FnOnce(MountCore) -> F)
+    fn respond<R, F>(&self, reply: R, work: impl FnOnce(MountCore) -> F)
     where
-        R: Respond<T>,
-        T: Send + 'static,
-        F: Future<Output = Result<T, Errno>> + Send + 'static,
+        R: Respond,
+        F: Future<Output = Result<R::Value, Errno>> + Send + 'static,
     {
         let work = work(self.core.clone());
         self.runtime.spawn(async move { reply.send(work.await) });
@@ -165,12 +164,14 @@ fn name_of(name: &OsStr) -> Result<String, Errno> {
     name.to_str().map(str::to_owned).ok_or(Errno::EINVAL)
 }
 
-/// A fuser reply and the core value it answers with.
-trait Respond<T>: Send + 'static {
-    fn ok(self, value: T);
+/// A fuser reply and the one core value it answers with.
+trait Respond: Send + 'static {
+    type Value: Send + 'static;
+
+    fn ok(self, value: Self::Value);
     fn err(self, errno: Errno);
 
-    fn send(self, result: Result<T, Errno>)
+    fn send(self, result: Result<Self::Value, Errno>)
     where
         Self: Sized,
     {
@@ -181,7 +182,9 @@ trait Respond<T>: Send + 'static {
     }
 }
 
-impl Respond<()> for ReplyEmpty {
+impl Respond for ReplyEmpty {
+    type Value = ();
+
     fn ok(self, (): ()) {
         ReplyEmpty::ok(self);
     }
@@ -190,7 +193,9 @@ impl Respond<()> for ReplyEmpty {
     }
 }
 
-impl Respond<Entry> for ReplyAttr {
+impl Respond for ReplyAttr {
+    type Value = Entry;
+
     fn ok(self, entry: Entry) {
         self.attr(&entry.ttl, &file_attr(&entry.attr));
     }
@@ -200,7 +205,9 @@ impl Respond<Entry> for ReplyAttr {
 }
 
 /// `mkdir` answers with `Lookup::Found`, so one impl covers every entry reply.
-impl Respond<Lookup> for ReplyEntry {
+impl Respond for ReplyEntry {
+    type Value = Lookup;
+
     fn ok(self, lookup: Lookup) {
         match lookup {
             Lookup::Found(entry) => self.entry(&entry.ttl, &file_attr(&entry.attr), GENERATION),
@@ -215,7 +222,9 @@ impl Respond<Lookup> for ReplyEntry {
     }
 }
 
-impl Respond<Bytes> for ReplyData {
+impl Respond for ReplyData {
+    type Value = Bytes;
+
     fn ok(self, bytes: Bytes) {
         self.data(&bytes);
     }
@@ -224,7 +233,9 @@ impl Respond<Bytes> for ReplyData {
     }
 }
 
-impl Respond<Opened> for ReplyOpen {
+impl Respond for ReplyOpen {
+    type Value = Opened;
+
     fn ok(self, opened: Opened) {
         self.opened(opened.fh.into(), fopen_flags(&opened));
     }
@@ -233,7 +244,9 @@ impl Respond<Opened> for ReplyOpen {
     }
 }
 
-impl Respond<u32> for ReplyWrite {
+impl Respond for ReplyWrite {
+    type Value = u32;
+
     fn ok(self, written: u32) {
         self.written(written);
     }
@@ -242,7 +255,9 @@ impl Respond<u32> for ReplyWrite {
     }
 }
 
-impl Respond<(Entry, Opened)> for ReplyCreate {
+impl Respond for ReplyCreate {
+    type Value = (Entry, Opened);
+
     fn ok(self, (entry, opened): (Entry, Opened)) {
         self.created(
             &entry.ttl,
@@ -257,7 +272,9 @@ impl Respond<(Entry, Opened)> for ReplyCreate {
     }
 }
 
-impl Respond<()> for ReplyDirectory {
+impl Respond for ReplyDirectory {
+    type Value = ();
+
     fn ok(self, (): ()) {
         ReplyDirectory::ok(self);
     }
@@ -266,7 +283,9 @@ impl Respond<()> for ReplyDirectory {
     }
 }
 
-impl Respond<()> for ReplyDirectoryPlus {
+impl Respond for ReplyDirectoryPlus {
+    type Value = ();
+
     fn ok(self, (): ()) {
         ReplyDirectoryPlus::ok(self);
     }
