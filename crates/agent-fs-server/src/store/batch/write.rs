@@ -327,11 +327,7 @@ async fn write_nodes(
     let (updates, inserts): (Vec<&Prepared>, Vec<&Prepared>) =
         prepared.iter().partition(|p| p.existing.is_some());
     let mut savepoint = conn.begin().await?;
-    let written = match apply_updates(&mut savepoint, tenant, request, &updates).await {
-        Ok(()) => apply_inserts(&mut savepoint, tenant, request, &inserts).await,
-        Err(error) => Err(error),
-    };
-    let inserted = match written {
+    let inserted = match apply_writes(&mut savepoint, tenant, request, &updates, &inserts).await {
         Ok(inserted) => {
             savepoint.commit().await?;
             inserted
@@ -352,6 +348,19 @@ async fn write_nodes(
                 .unwrap_or_else(|| inserted[p.resolved.physical.as_str()])
         })
         .collect())
+}
+
+/// The updates, then the inserts (keyed by physical path to their new ids): what the savepoint
+/// holds.
+async fn apply_writes(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    request: &RequestContext,
+    updates: &[&Prepared<'_>],
+    inserts: &[&Prepared<'_>],
+) -> Result<HashMap<String, Uuid>, sqlx::Error> {
+    apply_updates(conn, tenant, request, updates).await?;
+    apply_inserts(conn, tenant, request, inserts).await
 }
 
 async fn apply_updates(

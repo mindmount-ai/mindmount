@@ -172,17 +172,22 @@ async fn read_item(
     access: &mut Access<'_>,
     resolved: AppResult<Resolved>,
 ) -> AppResult<Result<(NodeRow, Perm), ErrorCode>> {
-    let resolved = match resolved {
-        Ok(resolved) => resolved,
-        Err(error) => return Ok(Err(item_error_code(conn, access, error).await?)),
-    };
-    match access
-        .check_existing_file(conn, &resolved, Need::Read)
-        .await
-    {
+    match readable_file(conn, access, resolved).await {
         Ok(file) => Ok(Ok(file)),
         Err(error) => Ok(Err(item_error_code(conn, access, error).await?)),
     }
+}
+
+/// The file at `resolved` with the caller's permission on it, as the single-file read checks
+/// it.
+async fn readable_file(
+    conn: &mut PgConnection,
+    access: &mut Access<'_>,
+    resolved: AppResult<Resolved>,
+) -> AppResult<(NodeRow, Perm)> {
+    access
+        .check_existing_file(conn, &resolved?, Need::Read)
+        .await
 }
 
 /// Byte lengths of the inline contents among `ids`; blob files have none.
