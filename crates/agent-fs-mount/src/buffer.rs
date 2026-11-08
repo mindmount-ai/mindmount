@@ -172,12 +172,36 @@ pub struct PendingUpload {
     pub sent_len: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the buffer holds, and the version its next save replaces (spec "The base ETag").
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BufferMode {
     /// The buffer holds the whole file.
-    Whole,
-    /// `O_APPEND` without reading: the buffer holds only bytes after `base_size`.
-    Append { base_size: u64 },
+    Whole { base: SaveBase },
+    /// `O_APPEND` without reading: the buffer holds only bytes after the first `base_size`
+    /// bytes of version `base_etag`. An append is conditional on that version, so it always
+    /// has one.
+    Append { base_size: u64, base_etag: ETag },
+}
+
+/// What a whole-file save is conditional on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveBase {
+    /// A plain create not uploaded yet.
+    NotOnServer,
+    /// A file on the server, last seen at `etag` (unknown: `None`).
+    OnServer { etag: Option<ETag> },
+}
+
+impl SaveBase {
+    /// `If-None-Match: *` for a file not on the server yet, else `If-Match` on the base
+    /// (unconditional when none is known).
+    pub fn condition(&self) -> WriteCondition {
+        match self {
+            SaveBase::NotOnServer => WriteCondition::IfAbsent,
+            SaveBase::OnServer { etag: Some(etag) } => WriteCondition::IfMatch(etag.clone()),
+            SaveBase::OnServer { etag: None } => WriteCondition::None,
+        }
+    }
 }
 
 /// Whether a file's changes are saved: the write lifecycle of a `WriteState`.
@@ -245,10 +269,6 @@ pub struct WriteState {
     ino: Ino,
     buffer: WriteBuffer,
     mode: BufferMode,
-    /// False for a plain create not uploaded yet (its upload uses `If-None-Match: *`).
-    on_server: bool,
-    /// The condition of the next save (spec "The base ETag").
-    base_etag: Option<ETag>,
     /// Open write handles sharing this state.
     handles: u32,
     status: SaveStatus,
@@ -264,13 +284,14 @@ pub struct WriteState {
 impl WriteState {
     /// A clean whole-file state of a file on the server, with one handle.
     pub fn on_server(ino: Ino, buffer: WriteBuffer, base_etag: Option<ETag>) -> Self {
-        Self::start(ino, buffer, BufferMode::Whole, true, base_etag)
+        let base = SaveBase::OnServer { etag: base_etag };
+        Self::start(ino, buffer, BufferMode::Whole { base })
     }
 
-    /// A plain create: an empty file only this mount knows, dirty until its first upload
-    /// (`If-None-Match: *`).
+    /// A plain create: an empty file only this mount knows, dirty until its first upload.
     pub fn plain_create(ino: Ino, buffer: WriteBuffer) -> Self {
-        let mut state = Self::start(ino, buffer, BufferMode::Whole, false, None);
+        let base = SaveBase::NotOnServer;
+        let mut state = Self::start(ino, buffer, BufferMode::Whole { base });
         state.mark_dirty();
         state
     }
@@ -282,36 +303,22 @@ impl WriteState {
         state
     }
 
-    /// `O_APPEND` without reading: the (empty) buffer collects bytes after `base_size`.
-    pub fn appending(
-        ino: Ino,
-        buffer: WriteBuffer,
-        base_size: u64,
-        base_etag: Option<ETag>,
-    ) -> Self {
+    /// `O_APPEND` without reading: the (empty) buffer collects bytes after the first
+    /// `base_size` bytes of version `base_etag`.
+    pub fn appending(ino: Ino, buffer: WriteBuffer, base_size: u64, base_etag: ETag) -> Self {
         debug_assert!(buffer.is_empty());
-        Self::start(
-            ino,
-            buffer,
-            BufferMode::Append { base_size },
-            true,
+        let mode = BufferMode::Append {
+            base_size,
             base_etag,
-        )
+        };
+        Self::start(ino, buffer, mode)
     }
 
-    fn start(
-        ino: Ino,
-        buffer: WriteBuffer,
-        mode: BufferMode,
-        on_server: bool,
-        base_etag: Option<ETag>,
-    ) -> Self {
+    fn start(ino: Ino, buffer: WriteBuffer, mode: BufferMode) -> Self {
         let state = Self {
             ino,
             buffer,
             mode,
-            on_server,
-            base_etag,
             handles: 1,
             status: SaveStatus::Clean,
             written_since_upload: false,
@@ -328,17 +335,19 @@ impl WriteState {
 
     /// The version the next save replaces, if one is known.
     pub fn base_etag(&self) -> Option<&ETag> {
-        self.base_etag.as_ref()
+        match &self.mode {
+            BufferMode::Whole {
+                base: SaveBase::OnServer { etag },
+            } => etag.as_ref(),
+            BufferMode::Whole {
+                base: SaveBase::NotOnServer,
+            } => None,
+            BufferMode::Append { base_etag, .. } => Some(base_etag),
+        }
     }
 
-    /// The condition of a whole-file save: `If-None-Match: *` for a file not on the server
-    /// yet, else `If-Match` on the base ETag (unconditional when none is known).
-    pub fn save_condition(&self) -> WriteCondition {
-        match (&self.base_etag, self.on_server) {
-            (_, false) => WriteCondition::IfAbsent,
-            (Some(base), true) => WriteCondition::IfMatch(base.clone()),
-            (None, true) => WriteCondition::None,
-        }
+    pub fn is_appending(&self) -> bool {
+        matches!(self.mode, BufferMode::Append { .. })
     }
 
     /// Another handle opened on this state.
@@ -354,8 +363,8 @@ impl WriteState {
 
     pub fn size(&self) -> u64 {
         match self.mode {
-            BufferMode::Whole => self.buffer.len(),
-            BufferMode::Append { base_size } => base_size + self.buffer.len(),
+            BufferMode::Whole { .. } => self.buffer.len(),
+            BufferMode::Append { base_size, .. } => base_size + self.buffer.len(),
         }
     }
 
@@ -363,8 +372,8 @@ impl WriteState {
         &self.buffer
     }
 
-    pub fn mode(&self) -> BufferMode {
-        self.mode
+    pub fn mode(&self) -> &BufferMode {
+        &self.mode
     }
 
     pub fn facts(&self) -> Arc<WriteFacts> {
@@ -378,15 +387,39 @@ impl WriteState {
     /// An append buffer became `whole`: the old content followed by the appended bytes.
     pub fn replace_with_whole(&mut self, whole: WriteBuffer) {
         self.buffer = whole;
-        self.mode = BufferMode::Whole;
+        self.become_whole();
         self.publish_size();
     }
 
-    /// The first `sent_len` appended bytes were saved, making the file `base_size` long:
-    /// they leave the buffer, and any bytes appended since stay dirty.
-    pub fn rebase_append(&mut self, base_size: u64, sent_len: u64) -> io::Result<()> {
-        debug_assert!(matches!(self.mode, BufferMode::Append { .. }));
-        self.mode = BufferMode::Append { base_size };
+    /// The buffer now holds the whole file: an append's base becomes the whole file's.
+    fn become_whole(&mut self) {
+        // `ETag` has no `Default` to `take`: move the mode out and rebuild it.
+        let placeholder = BufferMode::Whole {
+            base: SaveBase::NotOnServer,
+        };
+        self.mode = match std::mem::replace(&mut self.mode, placeholder) {
+            BufferMode::Append { base_etag, .. } => BufferMode::Whole {
+                base: SaveBase::OnServer {
+                    etag: Some(base_etag),
+                },
+            },
+            whole => whole,
+        };
+    }
+
+    /// The first `sent_len` appended bytes were saved as version `base_etag`, `base_size`
+    /// long: they leave the buffer, and any bytes appended since stay dirty.
+    pub fn rebase_append(
+        &mut self,
+        base_size: u64,
+        base_etag: ETag,
+        sent_len: u64,
+    ) -> io::Result<()> {
+        debug_assert!(self.is_appending());
+        self.mode = BufferMode::Append {
+            base_size,
+            base_etag,
+        };
         let dropped = self.buffer.drop_front(sent_len);
         if !self.buffer.is_empty() {
             // Only a `write` puts bytes in an append buffer.
@@ -397,11 +430,13 @@ impl WriteState {
         dropped
     }
 
-    /// An upload saved the buffer as the server's version `etag`, the base of the next save.
+    /// An upload saved the buffer as the server's version `etag`. A whole-file buffer's next
+    /// save replaces that version; an append buffer's base moves with `rebase_append`.
     pub fn mark_saved(&mut self, etag: Option<ETag>) {
         self.mark_clean();
-        self.on_server = true;
-        self.base_etag = etag;
+        if let BufferMode::Whole { base } = &mut self.mode {
+            *base = SaveBase::OnServer { etag };
+        }
         self.written_since_upload = false;
         self.save_at_release = false;
     }
@@ -504,8 +539,8 @@ impl WriteState {
     /// switches it to whole-file first for any other offset.
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
         let at = match self.mode {
-            BufferMode::Whole => offset,
-            BufferMode::Append { base_size } => offset - base_size,
+            BufferMode::Whole { .. } => offset,
+            BufferMode::Append { base_size, .. } => offset - base_size,
         };
         self.buffer.write_at(at, data)?;
         self.mark_dirty();
@@ -519,9 +554,9 @@ impl WriteState {
     /// nothing of the old content survives, so it becomes an empty whole-file buffer without
     /// loading it.
     pub fn truncate(&mut self, len: u64) -> io::Result<()> {
-        if let BufferMode::Append { .. } = self.mode {
+        if self.is_appending() {
             debug_assert_eq!(len, 0, "an append buffer loads the old content first");
-            self.mode = BufferMode::Whole;
+            self.become_whole();
         }
         self.buffer.set_len(len)?;
         self.mark_dirty();
@@ -780,7 +815,7 @@ mod tests {
 
     fn appending(dir: &tempfile::TempDir, base_size: u64) -> WriteState {
         let buffer = WriteBuffer::new(dir.path()).unwrap();
-        WriteState::appending(Ino(16), buffer, base_size, Some(ETag::from(BASE_ETAG)))
+        WriteState::appending(Ino(16), buffer, base_size, ETag::from(BASE_ETAG))
     }
 
     fn pending() -> PendingUpload {
@@ -885,8 +920,14 @@ mod tests {
         state.write_at(10, b"sentmore").unwrap();
         assert_eq!(state.facts().size(), 18);
         state.mark_saved(Some("\"n:2\"".into()));
-        state.rebase_append(14, 4).unwrap();
-        assert_eq!(state.mode(), BufferMode::Append { base_size: 14 });
+        state.rebase_append(14, "\"n:2\"".into(), 4).unwrap();
+        assert_eq!(
+            state.mode(),
+            &BufferMode::Append {
+                base_size: 14,
+                base_etag: "\"n:2\"".into()
+            }
+        );
         assert_eq!(&state.buffer().read_all().unwrap()[..], b"more");
         assert_eq!(state.status(), SaveStatus::Dirty);
         assert_eq!(state.facts().size(), 18);
@@ -898,7 +939,10 @@ mod tests {
         let mut state = appending(&dir, 10);
         state.write_at(10, b"tail").unwrap();
         state.truncate(0).unwrap();
-        assert_eq!(state.mode(), BufferMode::Whole);
+        let base = SaveBase::OnServer {
+            etag: Some(ETag::from(BASE_ETAG)),
+        };
+        assert_eq!(state.mode(), &BufferMode::Whole { base });
         assert_eq!(state.facts().size(), 0);
     }
 
@@ -909,8 +953,30 @@ mod tests {
         let mut whole = WriteBuffer::new(dir.path()).unwrap();
         whole.write_at(0, b"oldnew").unwrap();
         state.replace_with_whole(whole);
-        assert_eq!(state.mode(), BufferMode::Whole);
+        let base = SaveBase::OnServer {
+            etag: Some(ETag::from(BASE_ETAG)),
+        };
+        assert_eq!(state.mode(), &BufferMode::Whole { base });
         assert_eq!(state.facts().size(), 6);
+    }
+
+    #[test]
+    fn a_plain_create_saves_if_absent_until_its_first_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = WriteState::plain_create(Ino(16), WriteBuffer::new(dir.path()).unwrap());
+        let BufferMode::Whole { base } = state.mode() else {
+            panic!("a create holds the whole file");
+        };
+        assert_eq!(base.condition(), WriteCondition::IfAbsent);
+        state.mark_saved(Some("\"n:2\"".into()));
+        let BufferMode::Whole { base } = state.mode() else {
+            panic!("a create holds the whole file");
+        };
+        assert_eq!(base.condition(), WriteCondition::IfMatch("\"n:2\"".into()));
+        assert_eq!(
+            SaveBase::OnServer { etag: None }.condition(),
+            WriteCondition::None
+        );
     }
 
     #[test]

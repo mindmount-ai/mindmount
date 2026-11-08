@@ -1,4 +1,4 @@
-use agent_fs_client::ClientError;
+use agent_fs_client::{ClientError, WriteCondition};
 use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
@@ -13,11 +13,11 @@ use crate::errno::{Errno, Op, errno_for};
 use crate::locks::InodeGuard;
 use crate::remote::Fresh;
 
-use super::APPEND_WITHOUT_BASE;
-
 /// A commit sends at most this many requests: a replay of a lost upload plus the current
 /// content (Concurrency model rule 4).
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
+
+const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
 
 /// The response never arrived, so the server may or may not have applied the upload: keep
 /// its key for the next commit (Concurrency model rule 4).
@@ -114,12 +114,17 @@ impl MountCore {
             self.switch_to_whole(state).await?;
         }
         let key = retrying.map_or_else(Uuid::new_v4, |pending| pending.key);
-        let attempt = match state.mode() {
-            BufferMode::Append { base_size } => {
-                self.send_append(state, path, base_size, retrying, key)
+        let attempt = match state.mode().clone() {
+            BufferMode::Append {
+                base_size,
+                base_etag,
+            } => {
+                self.send_append(state, path, base_size, &base_etag, retrying, key)
                     .await?
             }
-            BufferMode::Whole => self.send_whole(state, path, key).await?,
+            BufferMode::Whole { base } => {
+                self.send_whole(state, path, base.condition(), key).await?
+            }
         };
         let sent_len = attempt.sent_len;
         match attempt.outcome(retrying.is_some()) {
@@ -153,12 +158,10 @@ impl MountCore {
         state: &mut WriteState,
         path: &FsPath,
         base_size: u64,
+        base_etag: &ETag,
         retrying: Option<PendingUpload>,
         key: Uuid,
     ) -> Result<Attempt, Errno> {
-        let Some(base) = state.base_etag().cloned() else {
-            return Err(self.log_failure(Op::Save, path, Errno::EIO, APPEND_WITHOUT_BASE));
-        };
         let sent_len = retrying.map_or(state.buffer().len(), |pending| pending.sent_len);
         let bytes = state
             .buffer()
@@ -168,7 +171,7 @@ impl MountCore {
         let result = self
             .inner
             .remote
-            .append(path, bytes, base_size, &base, key)
+            .append(path, bytes, base_size, base_etag, key)
             .await;
         Ok(Attempt {
             result,
@@ -177,16 +180,15 @@ impl MountCore {
         })
     }
 
-    /// Uploads the whole buffer: `If-None-Match: *` for a file not on the server yet, else
-    /// `If-Match` on the base ETag (unconditional when none is known). The key is recorded as
-    /// pending before the request, so a lost answer is retried with it (rule 4).
+    /// Uploads the whole buffer on `condition` (see `SaveBase::condition`). The key is
+    /// recorded as pending before the request, so a lost answer is retried with it (rule 4).
     async fn send_whole(
         &self,
         state: &mut WriteState,
         path: &FsPath,
+        condition: WriteCondition,
         key: Uuid,
     ) -> Result<Attempt, Errno> {
-        let condition = state.save_condition();
         let (body, sha) = state
             .buffer()
             .upload_body()
@@ -220,17 +222,10 @@ impl MountCore {
         let changed_at = state.facts().unsaved_change_at();
         state.mark_saved(meta.etag.clone());
         let version = ContentKey::whole_of(&meta);
-        match state.mode() {
-            BufferMode::Append { .. } => {
-                if let Err(error) = state.rebase_append(file_size(&meta), sent_len) {
-                    // The saved bytes cannot leave the buffer, so a later append would send
-                    // them twice: refuse further changes on these handles instead.
-                    state.mark_lost();
-                    self.buffer_failure(path, &error);
-                }
-            }
-            BufferMode::Whole if buffer_is_this_version => self.cache_saved(state, &meta),
-            BufferMode::Whole => {}
+        if state.is_appending() {
+            self.rebase_after_append(state, path, &meta, sent_len);
+        } else if buffer_is_this_version {
+            self.cache_saved(state, &meta);
         }
         if buffer_is_this_version {
             self.inner
@@ -247,6 +242,28 @@ impl MountCore {
                 .set_served_etag(state.ino(), meta.etag.clone());
         }
         self.apply_own_change(path, OwnChange::Wrote { meta });
+    }
+
+    /// The saved bytes leave an append buffer, whose base becomes the version just saved.
+    /// When that cannot happen (the answer names no version, or the local disk failed), a
+    /// later append could not be conditional or would send the bytes twice: these handles
+    /// refuse further changes instead.
+    fn rebase_after_append(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        meta: &EntryMeta,
+        sent_len: u64,
+    ) {
+        let Some(etag) = meta.etag.clone() else {
+            state.mark_lost();
+            self.log_failure(Op::Append, path, Errno::EIO, SAVED_WITHOUT_ETAG);
+            return;
+        };
+        if let Err(error) = state.rebase_append(file_size(meta), etag, sent_len) {
+            state.mark_lost();
+            self.buffer_failure(path, &error);
+        }
     }
 
     /// Keeps a just-saved small file in the content cache, so the next open needs no `GET`.

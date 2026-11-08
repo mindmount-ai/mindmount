@@ -24,7 +24,6 @@ pub(super) use release::ReleasedWrites;
 
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
 const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
-const APPEND_WITHOUT_BASE: &str = "append buffer has no base version";
 const RECORD_WITHOUT_ETAG: &str = "record has no ETag";
 
 /// The state's lock, once the state is known not to be lost: a rejected save's handles fail
@@ -109,7 +108,7 @@ impl MountCore {
         })?;
         let mut state = lock_live(&shared).await?;
         let appending = offset == state.size();
-        if matches!(state.mode(), BufferMode::Append { .. }) && !appending {
+        if state.is_appending() && !appending {
             self.switch_to_whole(&mut state).await?;
         }
         state
@@ -158,7 +157,7 @@ impl MountCore {
     ) -> Result<(), Errno> {
         debug_assert_eq!(inode.ino(), state.ino());
         state.ensure_live()?;
-        if matches!(state.mode(), BufferMode::Append { .. }) {
+        if state.is_appending() {
             if state.pending().is_some() {
                 self.commit(inode, state).await?;
             }
@@ -212,16 +211,20 @@ impl MountCore {
     /// ETag, loaded in 1 MiB ranges) followed by the appended bytes. A changed file means the
     /// appended bytes were based on content that no longer exists: `ESTALE`.
     pub(crate) async fn switch_to_whole(&self, state: &mut WriteState) -> Result<(), Errno> {
-        let BufferMode::Append { base_size } = state.mode() else {
+        let BufferMode::Append {
+            base_size,
+            base_etag,
+        } = state.mode().clone()
+        else {
             return Ok(());
         };
         self.check_append_settled(state)?;
         let path = self.path_of(state.ino())?;
-        let Some(base) = state.base_etag().cloned() else {
-            return Err(self.log_failure(Op::Append, &path, Errno::EIO, APPEND_WITHOUT_BASE));
-        };
         let mut whole = self.new_buffer(&path)?;
-        if let Err(errno) = self.load_into(&path, &base, base_size, &mut whole).await {
+        if let Err(errno) = self
+            .load_into(&path, &base_etag, base_size, &mut whole)
+            .await
+        {
             if errno == Errno::ESTALE {
                 state.mark_lost();
             }

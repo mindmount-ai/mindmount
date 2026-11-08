@@ -18,6 +18,8 @@ use crate::errno::{Errno, Op};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
 
+use super::RECORD_WITHOUT_ETAG;
+
 impl MountCore {
     /// Spec "Creating": a plain create lives in this mount until its first upload; an
     /// exclusive create (`O_EXCL`) asks the server at once, because only the server can
@@ -189,6 +191,11 @@ impl MountCore {
             return Ok(self.install_write(inode, state));
         }
         if mode.append && !mode.read {
+            // An append is conditional on its base, so a record without a version cannot be
+            // appended to (Ruling M10).
+            let Some(base_etag) = base_etag else {
+                return Err(self.log_failure(Op::Append, &path, Errno::EIO, RECORD_WITHOUT_ETAG));
+            };
             let state = WriteState::appending(ino, buffer, file_size(&meta), base_etag);
             return Ok(self.install_write(inode, state));
         }
