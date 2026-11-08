@@ -443,43 +443,43 @@ async fn load_payload(
 fn file_headers(response: &mut Response, content: &FileContent) {
     let size = content.size;
     let headers = response.headers_mut();
-    let set = |headers: &mut HeaderMap, name: header::HeaderName, value: String| {
-        if let Ok(value) = HeaderValue::from_str(&value) {
+    let set = |headers: &mut HeaderMap, name: header::HeaderName, value: &str| {
+        if let Ok(value) = HeaderValue::from_str(value) {
             headers.insert(name, value);
         }
     };
-    set(headers, header::ETAG, content.etag.as_str().to_owned());
+    set(headers, header::ETAG, content.etag.as_str());
     set(
         headers,
         header::CONTENT_TYPE,
         content
             .node
             .media_type
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_owned()),
+            .as_deref()
+            .unwrap_or(DEFAULT_MEDIA_TYPE),
     );
-    set(headers, header::ACCEPT_RANGES, "bytes".to_owned());
+    set(headers, header::ACCEPT_RANGES, "bytes");
     match content.range {
         Some(range) => {
             set(
                 headers,
                 header::CONTENT_LENGTH,
-                (range.end_exclusive - range.start).to_string(),
+                &(range.end_exclusive - range.start).to_string(),
             );
             set(
                 headers,
                 header::CONTENT_RANGE,
-                format!("bytes {}-{}/{size}", range.start, range.end_exclusive - 1),
+                &format!("bytes {}-{}/{size}", range.start, range.end_exclusive - 1),
             );
         }
-        None => set(headers, header::CONTENT_LENGTH, size.to_string()),
+        None => set(headers, header::CONTENT_LENGTH, &size.to_string()),
     }
 }
 
 /// `byte_range` clamps to `size`, which for inline content is the text's own length, so
-/// the slice is always in bounds.
-fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
-    let bytes = bytes::Bytes::copy_from_slice(text.as_bytes());
+/// the slice is always in bounds. The text is moved into the body, not copied.
+fn inline_body(text: String, range: Option<ByteRange>) -> bytes::Bytes {
+    let bytes = bytes::Bytes::from(text);
     match range {
         Some(range) => bytes.slice(range.start as usize..range.end_exclusive as usize),
         None => bytes,
@@ -487,18 +487,19 @@ fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
 }
 
 /// The `GET` response: the content (or its range), or a redirect to it.
-async fn body_response(state: &AppState, content: FileContent) -> AppResult<Response> {
+async fn body_response(state: &AppState, mut content: FileContent) -> AppResult<Response> {
     let status = if content.range.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
     };
-    let mut response = match &content.payload {
-        Payload::Redirect(url) => return redirect_response(url),
+    // `file_headers` reads no payload, so the payload can be taken out and consumed.
+    let mut response = match std::mem::replace(&mut content.payload, Payload::Headers) {
+        Payload::Redirect(url) => return redirect_response(&url),
         Payload::Inline(text) => (status, inline_body(text, content.range)).into_response(),
         Payload::Blob(key) => (
             status,
-            Body::from_stream(state.blobs.get(key, content.range).await?),
+            Body::from_stream(state.blobs.get(&key, content.range).await?),
         )
             .into_response(),
         Payload::Headers => status.into_response(),
