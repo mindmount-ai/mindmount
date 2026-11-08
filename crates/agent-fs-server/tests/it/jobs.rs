@@ -448,3 +448,24 @@ async fn old_idempotency_keys_are_pruned() {
         0
     );
 }
+
+#[tokio::test]
+async fn stopping_the_jobs_loop_ends_it() {
+    let _serial = LEADER_LOCK_TESTS.lock().await;
+    let app = TestApp::spawn_with(|config| {
+        config.jobs.enabled = true;
+        config.jobs.interval = Duration::from_secs(3600);
+    })
+    .await;
+    let jobs = agent_fs_server::jobs::spawn(app.state.clone()).expect("jobs are enabled");
+
+    tokio::time::timeout(Duration::from_secs(10), jobs.stop())
+        .await
+        .expect("the loop stops while idle");
+}
+
+#[tokio::test]
+async fn disabled_jobs_start_nothing() {
+    let app = TestApp::spawn().await;
+    assert!(agent_fs_server::jobs::spawn(app.state.clone()).is_none());
+}

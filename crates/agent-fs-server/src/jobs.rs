@@ -7,6 +7,8 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, Postgres};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::Instrument;
 
@@ -22,6 +24,8 @@ const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
 const SWEEP_BATCH: usize = 1_000;
 const ORPHAN_CHECK_CHUNK: usize = 1_000;
 const SECS_PER_DAY: u64 = 86_400;
+/// A pass in progress gets this long to finish when the server shuts down.
+const JOBS_STOP_GRACE: Duration = Duration::from_secs(20);
 
 /// Locks candidates without waiting: a row a writer is claiming (`claim_blob`) or restore is
 /// touching (`touch_snapshot_blob`) is skipped, not collected.
@@ -254,22 +258,50 @@ async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
     Ok(())
 }
 
-/// The periodic loop. Only `app::serve` starts it.
-pub fn spawn(state: AppState) {
-    if !state.config.jobs.enabled {
-        return;
+/// The running periodic loop, so shutdown can end it between passes.
+pub struct JobsHandle {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl JobsHandle {
+    /// Ends the loop after the pass in progress (at most `JOBS_STOP_GRACE`), then returns. An
+    /// abandoned pass's leader session ends when the process exits, which releases the lock.
+    pub async fn stop(self) {
+        let _ = self.stop.send(true);
+        let abort = self.task.abort_handle();
+        if tokio::time::timeout(JOBS_STOP_GRACE, self.task)
+            .await
+            .is_err()
+        {
+            tracing::warn!("a background pass did not finish in time; abandoning it");
+            abort.abort();
+        }
     }
-    tokio::spawn(async move {
+}
+
+/// The periodic loop, or `None` when jobs are disabled. Only `app::serve` starts it. The stop
+/// signal is checked between passes only, so a running pass finishes and releases the lock.
+pub fn spawn(state: AppState) -> Option<JobsHandle> {
+    if !state.config.jobs.enabled {
+        return None;
+    }
+    let (stop, mut stopped) = watch::channel(false);
+    let task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(state.config.jobs.interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = stopped.changed() => return,
+            }
             let pass_state = state.clone();
             let pass = async move { run_once(&pass_state).await }
                 .instrument(tracing::info_span!("jobs_pass"));
             lead_pass(&state.db, pass).await;
         }
     });
+    Some(JobsHandle { stop, task })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -9,6 +9,7 @@ use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use reqwest::Url;
 use serde::Deserialize;
+use tokio::time::MissedTickBehavior;
 
 use super::{Authenticate, Caller, Identity, Scopes, is_valid_tenant_id};
 use crate::config::{AuthConfig, AuthMode, IssuerConfig, IssuerKeys};
@@ -357,7 +358,7 @@ async fn load_issuer(
         }
         IssuerKeys::Jwks(url) => {
             let issuer = Arc::new(TrustedIssuer::from_jwks(client, config, url.clone()).await?);
-            spawn_jwks_refresh(Arc::clone(&issuer));
+            spawn_jwks_refresh(&issuer);
             Ok(issuer)
         }
         IssuerKeys::Hs256Env(env_name) => load_hs256_issuer(config, env_name),
@@ -398,15 +399,22 @@ fn validate_hs256_secret(secret: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn spawn_jwks_refresh(issuer: Arc<TrustedIssuer>) {
+/// Holds a `Weak`, so the refresher ends at its next tick once the last authenticator sharing
+/// the issuer is dropped, instead of keeping the issuer alive forever.
+fn spawn_jwks_refresh(issuer: &Arc<TrustedIssuer>) {
+    let issuer = Arc::downgrade(issuer);
     tokio::spawn(async move {
-        let Some(source) = &issuer.jwks else {
-            return;
-        };
         let mut interval = tokio::time::interval(JWKS_REFRESH);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         interval.tick().await;
         loop {
             interval.tick().await;
+            let Some(issuer) = issuer.upgrade() else {
+                return;
+            };
+            let Some(source) = &issuer.jwks else {
+                return;
+            };
             issuer.refetch(&source.client, &source.url).await;
         }
     });
