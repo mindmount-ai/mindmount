@@ -40,7 +40,7 @@ pub async fn lookup(
     .bind(tenant)
     .bind(ids)
     .bind(keys)
-    .bind(readable.as_deref())
+    .bind(readable.sql_filter())
     .fetch_all(&mut *tx)
     .await
     .db("lookup")?;

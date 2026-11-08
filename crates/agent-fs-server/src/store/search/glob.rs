@@ -108,7 +108,7 @@ async fn glob_scope(
             .bind(query.basename)
             .bind(&after)
             .bind(&hi)
-            .bind(root.readable.as_deref())
+            .bind(root.readable.sql_filter())
             .bind(SCAN_PAGE)
             .fetch_all(&mut *conn)
             .await;

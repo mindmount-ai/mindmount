@@ -7,7 +7,7 @@ use agent_fs_proto::types::NodeKind;
 use serde_json::json;
 use sqlx::PgConnection;
 
-use super::access::{Access, readable_carrier_ids};
+use super::access::{Access, Readable, readable_carrier_ids};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
@@ -405,13 +405,13 @@ async fn remove_anchor_if_unused(
     Ok(removed.rows_affected() > 0)
 }
 
-/// The carriers the caller can read (`None` for every carrier) that matter inside the
+/// The carriers the caller can read (`Readable::All` for every carrier) that matter inside the
 /// token's `paths`: carriers on an allowed prefix or above it, which govern content under
 /// it, and carriers below it.
 pub async fn readable_carriers_within_paths(
     conn: &mut PgConnection,
     tenant: TenantId,
-    readable: Option<&[CarrierId]>,
+    readable: &Readable,
     allowed: &[FsPath],
 ) -> AppResult<Vec<CarrierId>> {
     let on_or_above: Vec<String> = allowed
@@ -434,7 +434,7 @@ pub async fn readable_carriers_within_paths(
     .bind(&on_or_above)
     .bind(&lower)
     .bind(&upper)
-    .bind(readable)
+    .bind(readable.sql_filter())
     .fetch_all(&mut *conn)
     .await
     .db("readable_carriers_within_paths")
@@ -449,20 +449,19 @@ pub async fn get_readable_ids(
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
     let response = match (&caller.paths, readable) {
-        (None, None) => ReadableIdsResponse {
+        (None, Readable::All) => ReadableIdsResponse {
             all: true,
             ids: Vec::new(),
             paths: None,
         },
-        (None, Some(ids)) => ReadableIdsResponse {
+        (None, Readable::Only(ids)) => ReadableIdsResponse {
             all: false,
-            ids,
+            ids: ids.to_vec(),
             paths: None,
         },
         (Some(allowed), readable) => ReadableIdsResponse {
             all: false,
-            ids: readable_carriers_within_paths(&mut tx, tenant, readable.as_deref(), allowed)
-                .await?,
+            ids: readable_carriers_within_paths(&mut tx, tenant, &readable, allowed).await?,
             paths: Some(allowed.clone()),
         },
     };

@@ -3,7 +3,7 @@ use crate::common;
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::auth::{Caller, Scopes};
-use agent_fs_server::store::access::{Need, check, paths_allow, readable_carrier_ids};
+use agent_fs_server::store::access::{Need, Readable, check, paths_allow, readable_carrier_ids};
 use agent_fs_server::store::resolver::{FollowFinal, resolve};
 use common::{READ_WRITE_SCOPES, TestApp};
 
@@ -198,16 +198,13 @@ async fn readable_ids_list_root_and_group_carriers() {
     let tenant = app.tenant_id().await;
     let carol = caller("carol", &["team_a"], READ_WRITE_SCOPES);
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let ids = readable_carrier_ids(&mut tx, tenant, &carol)
-        .await
-        .unwrap()
-        .unwrap();
+    let Readable::Only(ids) = readable_carrier_ids(&mut tx, tenant, &carol).await.unwrap() else {
+        panic!("carol does not bypass the ACL");
+    };
     assert_eq!(ids.len(), 2, "root (tenant:*) and /team");
     let admin = caller("ops", &[], "fs:admin");
-    assert!(
-        readable_carrier_ids(&mut tx, tenant, &admin)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(matches!(
+        readable_carrier_ids(&mut tx, tenant, &admin).await.unwrap(),
+        Readable::All
+    ));
 }

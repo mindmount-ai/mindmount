@@ -252,14 +252,14 @@ async fn write_locked_batch(
         .filter(|r| r.node.is_none())
         .map(|r| &r.physical)
         .collect();
-    let below = nodes_below(conn, op.tenant, &new_paths, readable.as_deref()).await?;
+    let below = nodes_below(conn, op.tenant, &new_paths, &readable).await?;
     for (index, r) in resolved.iter().enumerate() {
         let below = below.get(r.physical.as_str());
         access
             .check_file_write(conn, r, below)
             .await
             .map_err(at(index))?;
-        reject_nodes_below(r, below, readable.as_deref()).map_err(at(index))?;
+        reject_nodes_below(r, below, &readable).map_err(at(index))?;
     }
     reject_shared_physical(resolved)?;
     // Links can make two items nest physically although their requested paths do not

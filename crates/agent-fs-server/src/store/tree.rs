@@ -156,15 +156,7 @@ async fn visible_listing(
     per_dir: usize,
 ) -> AppResult<FolderListing> {
     let readable = access.readable(conn).await?;
-    let mut children = list_children(
-        conn,
-        access.tenant,
-        folder,
-        readable.as_deref(),
-        None,
-        per_dir,
-    )
-    .await?;
+    let mut children = list_children(conn, access.tenant, folder, &readable, None, per_dir).await?;
     let cut = children.len() > per_dir;
     children.truncate(per_dir);
     let children = visible_children(conn, access, folder, &children).await?;

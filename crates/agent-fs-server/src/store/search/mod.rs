@@ -7,7 +7,6 @@ pub mod grep;
 pub use self::glob::glob;
 pub use self::grep::grep;
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use agent_fs_proto::ids::CarrierId;
@@ -16,7 +15,7 @@ use agent_fs_proto::types::NodeKind;
 use globset::{GlobBuilder, GlobMatcher};
 use sqlx::PgConnection;
 
-use super::access::{Access, check_requested_path, paths_allow};
+use super::access::{Access, Readable, check_requested_path, paths_allow};
 use super::budget::{BudgetOutcome, limit_statement_time, ran_out_of_time, within_budget};
 use super::node::LinkTarget;
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -40,8 +39,8 @@ pub(crate) struct SearchRoot<'a> {
     pub resolved: Resolved,
     /// The access check that opened the root, kept for the search's own checks.
     pub access: Access<'a>,
-    /// The carriers the caller may read (`None`: no filter).
-    pub readable: Option<Arc<[CarrierId]>>,
+    /// The carriers the caller may read.
+    pub readable: Readable,
 }
 
 /// Scopes reachable from the root through readable `traverse` links to folders, at most
@@ -143,7 +142,7 @@ async fn load_scope_rows(
         .bind(root.resolved.requested.as_str())
         .bind(lo)
         .bind(hi)
-        .bind(root.readable.as_deref())
+        .bind(root.readable.sql_filter())
         .bind(limits.search.search_link_depth)
         .bind(limits.search.search_max_scopes.saturating_add(1) as i64)
         .bind(allowed_paths)

@@ -469,7 +469,7 @@ async fn read_prefix(
         .bind(tenant)
         .bind(&after)
         .bind(&upper)
-        .bind(readable.as_deref())
+        .bind(readable.sql_filter())
         .bind(PREFIX_PAGE)
         .bind(kinds)
         .fetch_all(&mut *tx)

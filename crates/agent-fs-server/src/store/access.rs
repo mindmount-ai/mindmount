@@ -27,6 +27,34 @@ pub struct Perm {
     pub write: bool,
 }
 
+/// The carriers a caller may read: the one input of every ACL filter.
+#[derive(Debug, Clone)]
+pub enum Readable {
+    /// No filter: the caller bypasses the ACL (`fs:admin`).
+    All,
+    /// Only these carriers; empty when the caller may read nothing (no `fs:read`).
+    Only(Arc<[CarrierId]>),
+}
+
+impl Readable {
+    pub fn allows(&self, carrier: CarrierId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(ids) => ids.contains(&carrier),
+        }
+    }
+
+    /// The bind value of a `$n::uuid[] IS NULL OR acl_node_id = ANY($n)` filter, where SQL
+    /// `NULL` stands for `All`. This is the one place that convention is written: a
+    /// `sql_filter().unwrap_or_default()` would turn "every carrier" into "none".
+    pub fn sql_filter(&self) -> Option<&[CarrierId]> {
+        match self {
+            Self::All => None,
+            Self::Only(ids) => Some(ids),
+        }
+    }
+}
+
 pub const OUTSIDE_PATHS: &str = "path is outside the token's allowed paths";
 
 /// Entries that apply to the caller: their user, any of their groups, or the whole tenant.
@@ -109,7 +137,7 @@ pub async fn check(
 struct PermCache {
     perms: HashMap<CarrierId, Perm>,
     /// `readable_carrier_ids`, once looked up.
-    readable: Option<Option<Arc<[CarrierId]>>>,
+    readable: Option<Readable>,
 }
 
 impl PermCache {
@@ -133,13 +161,11 @@ impl PermCache {
         conn: &mut PgConnection,
         tenant: TenantId,
         caller: &Caller,
-    ) -> AppResult<Option<Arc<[CarrierId]>>> {
+    ) -> AppResult<Readable> {
         if let Some(readable) = &self.readable {
             return Ok(readable.clone());
         }
-        let readable = readable_carrier_ids(conn, tenant, caller)
-            .await?
-            .map(Arc::from);
+        let readable = readable_carrier_ids(conn, tenant, caller).await?;
         self.readable = Some(readable.clone());
         Ok(readable)
     }
@@ -189,11 +215,8 @@ impl<'a> Access<'a> {
         Ok(self.perm(conn, carrier_id).await?.read)
     }
 
-    /// The carriers the caller may read (`None`: no filter).
-    pub async fn readable(
-        &mut self,
-        conn: &mut PgConnection,
-    ) -> AppResult<Option<Arc<[CarrierId]>>> {
+    /// The carriers the caller may read.
+    pub async fn readable(&mut self, conn: &mut PgConnection) -> AppResult<Readable> {
         self.perms.readable(conn, self.tenant, self.caller).await
     }
 
@@ -270,7 +293,7 @@ impl<'a> Access<'a> {
         }
         let readable = self.readable(conn).await?;
         let physical = &resolved.physical;
-        if !has_readable_descendant(conn, self.tenant, physical, readable.as_deref()).await? {
+        if !has_readable_descendant(conn, self.tenant, physical, &readable).await? {
             return Ok(None);
         }
         Ok(Some(Perm {
@@ -379,16 +402,13 @@ impl<'a> Access<'a> {
             return Ok(false);
         }
         let readable = self.readable(conn).await?;
-        if readable
-            .as_deref()
-            .is_none_or(|ids| ids.contains(&target.carrier_id))
-        {
+        if readable.allows(target.carrier_id) {
             return Ok(true);
         }
         if target.kind != NodeKind::Dir {
             return Ok(false);
         }
-        has_readable_descendant(conn, self.tenant, &target.path, readable.as_deref()).await
+        has_readable_descendant(conn, self.tenant, &target.path, &readable).await
     }
 
     /// `check_file_write` for a single path: looks up the node below a free path itself,
@@ -412,7 +432,7 @@ impl<'a> Access<'a> {
             return Ok(None);
         }
         let readable = self.readable(conn).await?;
-        node_below(conn, self.tenant, &resolved.physical, readable.as_deref()).await
+        node_below(conn, self.tenant, &resolved.physical, &readable).await
     }
 
     /// Writes need a file or a free path. A folder the caller can see is `is_a_directory`
@@ -437,7 +457,7 @@ impl<'a> Access<'a> {
             None => {
                 self.check_route(conn, resolved).await?;
                 let readable = self.readable(conn).await?;
-                if below.is_some_and(|node| is_readable(readable.as_deref(), node.carrier_id)) {
+                if below.is_some_and(|node| readable.allows(node.carrier_id)) {
                     return Err(AppError::is_a_directory(&resolved.requested));
                 }
                 self.check_carrier(conn, resolved, Need::Write).await?;
@@ -496,17 +516,17 @@ pub enum Target<'a> {
     Hidden,
 }
 
-/// Carriers the caller may read, for `acl_node_id = ANY(..)` filters. `None` means no filter.
+/// Carriers the caller may read, for `acl_node_id = ANY(..)` filters.
 pub async fn readable_carrier_ids(
     conn: &mut PgConnection,
     tenant: TenantId,
     caller: &Caller,
-) -> AppResult<Option<Vec<CarrierId>>> {
+) -> AppResult<Readable> {
     if caller.bypasses_acl() {
-        return Ok(None);
+        return Ok(Readable::All);
     }
     if !caller.scopes.read {
-        return Ok(Some(Vec::new()));
+        return Ok(Readable::Only(Arc::from([])));
     }
     let ids: Vec<CarrierId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT acl_node_id FROM acl_entries WHERE tenant_id = $1 AND can_read AND {}",
@@ -518,10 +538,5 @@ pub async fn readable_carrier_ids(
     .fetch_all(&mut *conn)
     .await
     .db("readable_carrier_ids")?;
-    Ok(Some(ids))
-}
-
-/// Whether `carrier` is among the readable carriers (`None`: no filter).
-pub(crate) fn is_readable(readable: Option<&[CarrierId]>, carrier_id: CarrierId) -> bool {
-    readable.is_none_or(|ids| ids.contains(&carrier_id))
+    Ok(Readable::Only(Arc::from(ids)))
 }

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
 
-use super::access::{Access, Need, check_requested_path, paths_allow};
+use super::access::{Access, Need, Readable, check_requested_path, paths_allow};
 use super::audit::ChangeOp;
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use super::media::guess_media_type;
@@ -129,7 +129,7 @@ pub async fn list_changes(
         .bind(&filter.actor)
         .bind(filter.op)
         .bind(filter.cursor)
-        .bind(readable.as_deref())
+        .bind(readable.sql_filter())
         .bind(
             i64::try_from(filter.limit)
                 .unwrap_or(i64::MAX)
@@ -153,7 +153,7 @@ pub async fn list_changes(
         recursive: filter.recursive,
     };
     for row in rows {
-        if let Some(entry) = visible_entry(caller, readable.as_deref(), &scope, row)? {
+        if let Some(entry) = visible_entry(caller, &readable, &scope, row)? {
             changes.push(entry);
         }
     }
@@ -190,11 +190,11 @@ impl ChangeScope<'_> {
 /// may name it), and a `link` row's target unless the caller may see it.
 fn visible_entry(
     caller: &Caller,
-    readable: Option<&[CarrierId]>,
+    readable: &Readable,
     scope: &ChangeScope<'_>,
     row: ChangeRow,
 ) -> AppResult<Option<ChangeEntry>> {
-    let can_read = |carrier_id: CarrierId| readable.is_none_or(|ids| ids.contains(&carrier_id));
+    let can_read = |carrier_id: CarrierId| readable.allows(carrier_id);
     let path = row.path;
     let old_path = row.old_path;
 
@@ -401,7 +401,7 @@ pub async fn list_versions(
     let rows: Vec<VersionRow> = sqlx::query_as(VERSIONS_SQL)
         .bind(tenant)
         .bind(node_id)
-        .bind(readable.as_deref())
+        .bind(readable.sql_filter())
         .fetch_all(&mut *tx)
         .await
         .db("list_versions")?;
@@ -536,6 +536,8 @@ pub async fn touch_snapshot_blob(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
 
     use uuid::Uuid;
@@ -583,7 +585,7 @@ mod tests {
         };
         let entry = visible_entry(
             &alice(),
-            Some(&[public][..]),
+            &Readable::Only(Arc::from([public])),
             &scope,
             move_row(public, team),
         )
@@ -605,7 +607,7 @@ mod tests {
         };
         let entry = visible_entry(
             &alice(),
-            Some(&[public][..]),
+            &Readable::Only(Arc::from([public])),
             &scope,
             move_row(public, team),
         )
@@ -621,9 +623,14 @@ mod tests {
             path: &team_path,
             recursive: true,
         };
-        let entry = visible_entry(&Caller::root(), None, &scope, move_row(public, team))
-            .unwrap()
-            .expect("the old side is in scope");
+        let entry = visible_entry(
+            &Caller::root(),
+            &Readable::All,
+            &scope,
+            move_row(public, team),
+        )
+        .unwrap()
+        .expect("the old side is in scope");
         assert!(!entry.redacted);
         assert_eq!(entry.old_path, Some(FsPath::parse("/team/x.md").unwrap()));
         assert_eq!(entry.context, Some(json!({"note": "from /team"})));

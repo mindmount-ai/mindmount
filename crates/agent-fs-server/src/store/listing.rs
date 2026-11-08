@@ -1,11 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
 
-use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use sqlx::PgConnection;
 
-use super::access::Access;
+use super::access::{Access, Readable};
 use super::node::{LinkTarget, NodeRow, fetch_nodes_at, has_descendants};
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
@@ -72,7 +71,7 @@ pub async fn list_children(
     conn: &mut PgConnection,
     tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[CarrierId]>,
+    readable: &Readable,
     after: Option<&str>,
     limit: usize,
 ) -> AppResult<Vec<ListedChild>> {
@@ -87,7 +86,7 @@ pub async fn list_children(
         .bind(tenant)
         .bind(lower_exclusive)
         .bind(hi)
-        .bind(readable)
+        .bind(readable.sql_filter())
         .bind(&prefix)
         .bind(max_steps)
         .bind(after)
@@ -156,7 +155,7 @@ async fn existing_folders(
     conn: &mut PgConnection,
     tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[CarrierId]>,
+    readable: &Readable,
     candidates: &[String],
 ) -> AppResult<Vec<String>> {
     let mut names = Vec::new();
@@ -180,7 +179,7 @@ async fn existing_folders(
         .bind(&names)
         .bind(&lows)
         .bind(&highs)
-        .bind(readable)
+        .bind(readable.sql_filter())
         .fetch_all(&mut *conn)
         .await
         .db("existing_folders")
@@ -254,15 +253,15 @@ pub const READABLE_DESCENDANTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
                     AND acl_node_id = ANY($4::uuid[]))";
 
-/// Whether any node below `folder` has a carrier in `readable` (`None`: no ACL filter). An
-/// implicit folder is visible to a caller exactly then.
+/// Whether any node below `folder` has a carrier in `readable`. An implicit folder is
+/// visible to a caller exactly then.
 pub async fn has_readable_descendant(
     conn: &mut PgConnection,
     tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[CarrierId]>,
+    readable: &Readable,
 ) -> AppResult<bool> {
-    let Some(readable) = readable else {
+    let Readable::Only(ids) = readable else {
         return has_descendants(conn, tenant, folder).await;
     };
     let (lo, hi) = folder.descendant_bounds();
@@ -270,7 +269,7 @@ pub async fn has_readable_descendant(
         .bind(tenant)
         .bind(lo)
         .bind(hi)
-        .bind(readable)
+        .bind(&ids[..])
         .fetch_one(&mut *conn)
         .await
         .db("has_readable_descendant")
@@ -324,7 +323,7 @@ pub async fn list_page(
         &mut tx,
         tenant,
         &resolved.physical,
-        readable.as_deref(),
+        &readable,
         cursor,
         limit,
     )

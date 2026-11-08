@@ -327,7 +327,7 @@ async fn grep_scope(
                 .bind(tenant)
                 .bind(&after)
                 .bind(&scope.hi)
-                .bind(root.readable.as_deref())
+                .bind(root.readable.sql_filter())
                 .bind(query.prefilter.as_deref())
                 .bind(query.case_insensitive)
                 .bind(GREP_PAGE)

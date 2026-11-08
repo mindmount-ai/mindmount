@@ -5,7 +5,7 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 use sqlx::PgConnection;
 
-use super::access::{is_readable, readable_carrier_ids};
+use super::access::{Readable, readable_carrier_ids};
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
@@ -111,7 +111,7 @@ pub async fn nodes_below(
     conn: &mut PgConnection,
     tenant: TenantId,
     new_paths: &[&FsPath],
-    readable: Option<&[CarrierId]>,
+    readable: &Readable,
 ) -> AppResult<HashMap<String, NodeBelow>> {
     if new_paths.is_empty() {
         return Ok(HashMap::new());
@@ -120,6 +120,11 @@ pub async fn nodes_below(
         .iter()
         .map(|path| path.descendant_bounds())
         .unzip();
+    // Only orders the candidates: under `All` every node is readable, so none is preferred.
+    let preferred: &[CarrierId] = match readable {
+        Readable::All => &[],
+        Readable::Only(ids) => ids,
+    };
     let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
     let rows: Vec<(String, CarrierId, FsPath)> = sqlx::query_as(
         "SELECT u.p, d.acl_node_id, d.path
@@ -134,7 +139,7 @@ pub async fn nodes_below(
     .bind(&raw)
     .bind(&lowers)
     .bind(&uppers)
-    .bind(readable.unwrap_or_default())
+    .bind(preferred)
     .fetch_all(&mut *conn)
     .await
     .db("nodes_below")?;
@@ -149,7 +154,7 @@ pub async fn node_below(
     conn: &mut PgConnection,
     tenant: TenantId,
     path: &FsPath,
-    readable: Option<&[CarrierId]>,
+    readable: &Readable,
 ) -> AppResult<Option<NodeBelow>> {
     Ok(nodes_below(conn, tenant, &[path], readable)
         .await?
@@ -162,13 +167,13 @@ pub async fn node_below(
 pub fn reject_nodes_below(
     resolved: &Resolved,
     below: Option<&NodeBelow>,
-    readable: Option<&[CarrierId]>,
+    readable: &Readable,
 ) -> AppResult<()> {
     let Some(node) = below else {
         return Ok(());
     };
     let error = AppError::is_a_directory(&resolved.requested);
-    if is_readable(readable, node.carrier_id) {
+    if readable.allows(node.carrier_id) {
         return Err(error);
     }
     Err(error.obstructed_by(resolved.obstruction(node.carrier_id, node.path.clone())))
@@ -240,8 +245,8 @@ async fn reject_implicit_folder(
     resolved: &Resolved,
 ) -> AppResult<()> {
     let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    let below = node_below(conn, tenant, &resolved.physical, readable.as_deref()).await?;
-    reject_nodes_below(resolved, below.as_ref(), readable.as_deref())
+    let below = node_below(conn, tenant, &resolved.physical, &readable).await?;
+    reject_nodes_below(resolved, below.as_ref(), &readable)
 }
 
 /// The write's content as the node row stores it.
