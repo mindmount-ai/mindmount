@@ -74,15 +74,20 @@ impl From<globset::Error> for ConfigError {
     }
 }
 
+/// The user and group shown as every entry's owner (the workload's user).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryOwner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// Everything `MountCore` needs to know. Built by the CLI from flags and an optional TOML file.
 #[derive(Debug, Clone)]
 pub struct MountConfig {
     /// The server path shown at the mount point.
     pub root: FsPath,
     pub read_only: bool,
-    /// Owner shown for every entry (the workload's user).
-    pub uid: u32,
-    pub gid: u32,
+    pub owner: EntryOwner,
     pub attr_ttl: Duration,
     pub negative_ttl: Duration,
     pub metadata_freshness: Duration,
@@ -109,12 +114,11 @@ pub struct MountConfig {
 }
 
 impl MountConfig {
-    pub fn new(root: FsPath, cache_dir: PathBuf, uid: u32, gid: u32) -> Self {
+    pub fn new(root: FsPath, cache_dir: PathBuf, owner: EntryOwner) -> Self {
         Self {
             root,
             read_only: false,
-            uid,
-            gid,
+            owner,
             attr_ttl: DEFAULT_ATTR_TTL,
             negative_ttl: DEFAULT_NEGATIVE_TTL,
             metadata_freshness: DEFAULT_METADATA_FRESHNESS,
@@ -215,8 +219,13 @@ pub struct MountSettings {
 mod tests {
     use super::*;
 
+    const TEST_OWNER: EntryOwner = EntryOwner {
+        uid: 1000,
+        gid: 1000,
+    };
+
     fn config() -> MountConfig {
-        MountConfig::new(FsPath::root(), PathBuf::from("/tmp/x"), 1000, 1000)
+        MountConfig::new(FsPath::root(), PathBuf::from("/tmp/x"), TEST_OWNER)
     }
 
     #[test]

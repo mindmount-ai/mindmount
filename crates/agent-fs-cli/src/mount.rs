@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use agent_fs_client::{Auth, Client};
-use agent_fs_mount::{MountConfig, MountSettings};
+use agent_fs_mount::{EntryOwner, MountConfig, MountSettings};
 use agent_fs_proto::path::FsPath;
 use anyhow::Context;
 
@@ -55,13 +55,12 @@ fn run_blocking(connection: &Connection, args: MountArgs) -> anyhow::Result<()> 
 }
 
 fn mount_config(connection: &Connection, args: &MountArgs) -> anyhow::Result<MountConfig> {
-    let (process_uid, process_gid) = agent_fs_mount::runner::process_owner();
-    let mut config = MountConfig::new(
-        args.root.clone(),
-        args.cache_dir.clone(),
-        args.uid.unwrap_or(process_uid),
-        args.gid.unwrap_or(process_gid),
-    );
+    let process = agent_fs_mount::runner::process_owner();
+    let owner = EntryOwner {
+        uid: args.uid.unwrap_or(process.uid),
+        gid: args.gid.unwrap_or(process.gid),
+    };
+    let mut config = MountConfig::new(args.root.clone(), args.cache_dir.clone(), owner);
     config.read_only = args.read_only;
     config.server_label = connection.server.clone();
     config.token_file = args.token_file.clone();
@@ -112,8 +111,13 @@ mod tests {
         let config = mount_config(&connection(), &args()).unwrap();
         assert_eq!(config.root.as_str(), "/team");
         assert!(config.read_only);
-        assert_eq!(config.uid, 1000);
-        assert_eq!(config.gid, 2000);
+        assert_eq!(
+            config.owner,
+            EntryOwner {
+                uid: 1000,
+                gid: 2000
+            }
+        );
         assert_eq!(config.server_label, "http://fs:1");
     }
 

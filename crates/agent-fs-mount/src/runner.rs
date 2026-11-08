@@ -14,7 +14,7 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::adapter::{AgentFs, FuseNotifier};
-use crate::config::MountConfig;
+use crate::config::{EntryOwner, MountConfig};
 use crate::core::{MountCore, ShutdownReport};
 
 const FSNAME: &str = "agent-fs";
@@ -32,9 +32,10 @@ const FIRST_SAVE_PASS: &str = "flushed dirty buffers";
 const LATE_SAVE_PASS: &str = "saved writes made after the first save pass";
 
 /// The calling process's user and group (the default owner shown for entries).
-pub fn process_owner() -> (u32, u32) {
+pub fn process_owner() -> EntryOwner {
     // SAFETY: getuid/getgid cannot fail and have no preconditions.
-    unsafe { (libc::getuid(), libc::getgid()) }
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    EntryOwner { uid, gid }
 }
 
 /// Mounts and blocks until a signal or an external unmount, then flushes dirty buffers.

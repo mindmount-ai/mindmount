@@ -206,8 +206,8 @@ impl MountCore {
     pub(crate) fn owner(&self) -> Owner {
         let c = &self.inner.config;
         Owner {
-            uid: c.uid,
-            gid: c.gid,
+            uid: c.owner.uid,
+            gid: c.owner.gid,
             read_only: c.read_only,
         }
     }

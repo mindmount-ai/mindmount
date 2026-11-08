@@ -8,10 +8,15 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 use agent_fs_testkit::p;
 
-use crate::config::MountConfig;
+use crate::config::{EntryOwner, MountConfig};
 use crate::core::MountCore;
 use crate::notify::RecordingNotifier;
 use crate::remote::Fresh;
+
+const TEST_OWNER: EntryOwner = EntryOwner {
+    uid: 1000,
+    gid: 1000,
+};
 
 /// Nothing listens here: an offline core's tests send no request.
 const UNUSED_SERVER: &str = "http://127.0.0.1:9";
@@ -19,7 +24,7 @@ const UNUSED_SERVER: &str = "http://127.0.0.1:9";
 /// A core over `cache` whose client is never used, for tests that only map, record and
 /// install without a server.
 pub(crate) fn offline_core(cache: &tempfile::TempDir) -> MountCore {
-    let config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
+    let config = MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER);
     let client = Client::new(UNUSED_SERVER, Auth::Bearer("unused".to_owned()));
     MountCore::new(config, client, Arc::new(RecordingNotifier::default())).unwrap()
 }

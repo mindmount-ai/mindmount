@@ -9,7 +9,7 @@ use agent_fs_mount::core::MountCore;
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::notify::RecordingNotifier;
 use agent_fs_mount::remote::{RequestCounts, RequestKind};
-use agent_fs_mount::{Lookup, MountConfig, OpenMode};
+use agent_fs_mount::{EntryOwner, Lookup, MountConfig, OpenMode};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_testkit::TestServer;
@@ -58,6 +58,11 @@ pub const PAST_FRESHNESS: Duration = Duration::from_millis(500);
 pub fn short_freshness(config: &mut MountConfig) {
     config.metadata_freshness = SHORT_FRESHNESS;
 }
+
+const TEST_OWNER: EntryOwner = EntryOwner {
+    uid: 1000,
+    gid: 1000,
+};
 
 /// How long `wait_until` waits before it fails the test.
 const WAIT_LIMIT: Duration = Duration::from_secs(5);
@@ -138,7 +143,7 @@ impl Harness {
 
     fn over(server: TestServer, client: Client, customize: impl FnOnce(&mut MountConfig)) -> Self {
         let cache = tempfile::tempdir().unwrap();
-        let mut config = MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000);
+        let mut config = MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER);
         customize(&mut config);
         let notifier = Arc::new(RecordingNotifier::default());
         let core = MountCore::new(config, client, notifier.clone()).unwrap();
@@ -326,7 +331,7 @@ pub fn unreachable_core() -> UnreachableCore {
     let client = Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config());
     let cache = tempfile::tempdir().unwrap();
     let core = MountCore::new(
-        MountConfig::new(FsPath::root(), cache.path().join("mount"), 1000, 1000),
+        MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER),
         client,
         Arc::new(RecordingNotifier::default()),
     )
