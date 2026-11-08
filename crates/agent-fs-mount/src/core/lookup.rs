@@ -236,7 +236,7 @@ impl MountCore {
 /// Before the first request nothing is known: `no` would make a freshly started mount look
 /// broken to a health check, and `yes` would be a guess.
 fn reachability(health: &crate::remote::Health) -> &'static str {
-    if health.reachable() {
+    if health.is_reachable() {
         "yes"
     } else if health.last_failure.is_some() {
         "no"

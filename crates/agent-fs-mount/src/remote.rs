@@ -199,7 +199,7 @@ pub struct Failure {
 
 impl Health {
     /// The last request reached the server. False before any request.
-    pub fn reachable(&self) -> bool {
+    pub fn is_reachable(&self) -> bool {
         match (&self.last_success, &self.last_failure) {
             (Some(success), Some(failure)) => success.at >= failure.when.at,
             (Some(_), None) => true,
@@ -209,7 +209,7 @@ impl Health {
 
     /// The last request failed to reach the server (not merely "never contacted").
     pub fn is_known_down(&self) -> bool {
-        self.last_failure.is_some() && !self.reachable()
+        self.last_failure.is_some() && !self.is_reachable()
     }
 }
 
@@ -549,7 +549,7 @@ mod tests {
     fn the_latest_outcome_decides_reachability() {
         let mut health = Health::default();
         assert!(
-            !health.reachable() && !health.is_known_down(),
+            !health.is_reachable() && !health.is_known_down(),
             "never contacted"
         );
         let first = Moment::now();
@@ -557,7 +557,7 @@ mod tests {
         assert!(health.is_known_down());
         let second = moment_after(first);
         health.last_success = Some(second);
-        assert!(health.reachable() && !health.is_known_down());
+        assert!(health.is_reachable() && !health.is_known_down());
         health.last_failure = Some(failure_at(moment_after(second)));
         assert!(health.is_known_down());
     }
