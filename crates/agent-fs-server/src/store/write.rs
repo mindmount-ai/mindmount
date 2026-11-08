@@ -5,7 +5,7 @@ use agent_fs_proto::types::{EntryMeta, NodeKind};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Access, Need, readable_carrier_ids};
+use super::access::{Access, is_readable, readable_carrier_ids};
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
@@ -93,67 +93,6 @@ impl WriteOutcome {
     /// The entry `PUT` answers, shown at the requested path.
     pub fn entry(&self, requested: &FsPath) -> EntryMeta {
         self.node.to_entry(requested, true)
-    }
-}
-
-fn is_readable(readable: Option<&[Uuid]>, carrier: Uuid) -> bool {
-    readable.is_none_or(|ids| ids.contains(&carrier))
-}
-
-impl Access<'_> {
-    /// `check_file_write` for a single path: looks up the node below a free path itself,
-    /// where a batch looks them up for all its paths at once.
-    pub async fn check_single_file_write(
-        &mut self,
-        conn: &mut PgConnection,
-        resolved: &Resolved,
-    ) -> AppResult<()> {
-        let below = self.node_below_free_path(conn, resolved).await?;
-        self.check_file_write(conn, resolved, below.as_ref()).await
-    }
-
-    /// For a free path, a node below it (`node_below`), as `check_file_write` takes it.
-    async fn node_below_free_path(
-        &mut self,
-        conn: &mut PgConnection,
-        resolved: &Resolved,
-    ) -> AppResult<Option<NodeBelow>> {
-        if resolved.node.is_some() {
-            return Ok(None);
-        }
-        let readable = self.readable(conn).await?;
-        node_below(conn, self.tenant, &resolved.physical, readable.as_deref()).await
-    }
-
-    /// Writes need a file or a free path. A folder the caller can see is `is_a_directory`
-    /// whatever their write access, as a read answers it; an anchor they cannot see is
-    /// `not_found`. `below` is a node under a free path (`node_below_free_path`), if any;
-    /// one the caller cannot see is left to `reject_nodes_below`.
-    pub async fn check_file_write(
-        &mut self,
-        conn: &mut PgConnection,
-        resolved: &Resolved,
-        below: Option<&NodeBelow>,
-    ) -> AppResult<()> {
-        match &resolved.node {
-            Some(node) if node.kind == NodeKind::File => {
-                self.check(conn, resolved, Need::Write).await?;
-                Ok(())
-            }
-            Some(_) => Err(match self.folder_visibility(conn, resolved).await? {
-                Some(_) => AppError::is_a_directory(&resolved.requested),
-                None => AppError::not_found(&resolved.requested),
-            }),
-            None => {
-                self.check_route(conn, resolved).await?;
-                let readable = self.readable(conn).await?;
-                if below.is_some_and(|node| is_readable(readable.as_deref(), node.carrier)) {
-                    return Err(AppError::is_a_directory(&resolved.requested));
-                }
-                self.check_carrier(conn, resolved, Need::Write).await?;
-                Ok(())
-            }
-        }
     }
 }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use agent_fs_proto::path::FsPath;
@@ -9,6 +9,8 @@ use uuid::Uuid;
 use super::listing::has_readable_descendant;
 use super::node::{LinkTarget, NodeRow};
 use super::resolver::Resolved;
+use super::subtree::SubtreeRow;
+use super::write::{NodeBelow, node_below};
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, Obstruction};
 
@@ -375,6 +377,99 @@ impl<'a> Access<'a> {
         }
         has_readable_descendant(conn, self.tenant, &target.path, readable.as_deref()).await
     }
+
+    /// `check_file_write` for a single path: looks up the node below a free path itself,
+    /// where a batch looks them up for all its paths at once.
+    pub async fn check_single_file_write(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+    ) -> AppResult<()> {
+        let below = self.node_below_free_path(conn, resolved).await?;
+        self.check_file_write(conn, resolved, below.as_ref()).await
+    }
+
+    /// For a free path, a node below it (`node_below`), as `check_file_write` takes it.
+    async fn node_below_free_path(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+    ) -> AppResult<Option<NodeBelow>> {
+        if resolved.node.is_some() {
+            return Ok(None);
+        }
+        let readable = self.readable(conn).await?;
+        node_below(conn, self.tenant, &resolved.physical, readable.as_deref()).await
+    }
+
+    /// Writes need a file or a free path. A folder the caller can see is `is_a_directory`
+    /// whatever their write access, as a read answers it; an anchor they cannot see is
+    /// `not_found`. `below` is a node under a free path (`node_below_free_path`), if any;
+    /// one the caller cannot see is left to `reject_nodes_below`.
+    pub async fn check_file_write(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+        below: Option<&NodeBelow>,
+    ) -> AppResult<()> {
+        match &resolved.node {
+            Some(node) if node.kind == NodeKind::File => {
+                self.check(conn, resolved, Need::Write).await?;
+                Ok(())
+            }
+            Some(_) => Err(match self.folder_visibility(conn, resolved).await? {
+                Some(_) => AppError::is_a_directory(&resolved.requested),
+                None => AppError::not_found(&resolved.requested),
+            }),
+            None => {
+                self.check_route(conn, resolved).await?;
+                let readable = self.readable(conn).await?;
+                if below.is_some_and(|node| is_readable(readable.as_deref(), node.carrier)) {
+                    return Err(AppError::is_a_directory(&resolved.requested));
+                }
+                self.check_carrier(conn, resolved, Need::Write).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// All or nothing: the caller must be able to write every carrier the subtree's nodes
+    /// use.
+    pub async fn check_subtree_writable(
+        &mut self,
+        conn: &mut PgConnection,
+        rows: &[SubtreeRow],
+    ) -> AppResult<()> {
+        let carriers: HashSet<Uuid> = rows.iter().map(|row| row.acl_node_id).collect();
+        for carrier in carriers {
+            if !self.perm(conn, carrier).await?.write {
+                return Err(AppError::forbidden("part of the subtree is not writable"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The caller's permission on a link's target, or `None` when the link must stay hidden
+    /// (`target_visible`). A folder target seen only through readable content below it
+    /// grants nothing on its own node.
+    pub async fn link_target_perm(
+        &mut self,
+        conn: &mut PgConnection,
+        link: &NodeRow,
+    ) -> AppResult<Option<Perm>> {
+        let target = link
+            .target
+            .as_ref()
+            .ok_or_else(|| AppError::internal("link without a target"))?;
+        if !self.target_visible(conn, target).await? {
+            return Ok(None);
+        }
+        let perm = self.perm(conn, target.carrier).await?;
+        Ok(Some(Perm {
+            read: perm.read,
+            write: perm.read && perm.write,
+        }))
+    }
 }
 
 /// What a caller who named a path directly may learn is there.
@@ -410,4 +505,9 @@ pub async fn readable_carrier_ids(
     .fetch_all(&mut *conn)
     .await?;
     Ok(Some(ids))
+}
+
+/// Whether `carrier` is among the readable carriers (`None`: no filter).
+pub(crate) fn is_readable(readable: Option<&[Uuid]>, carrier: Uuid) -> bool {
+    readable.is_none_or(|ids| ids.contains(&carrier))
 }

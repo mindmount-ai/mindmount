@@ -4,12 +4,12 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Access, Perm};
+use super::access::Access;
 use super::advisory_locks::lock_paths;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
-use super::node::{NodeRow, SnapshotPolicy, delete_node, fetch_node, has_descendants};
+use super::node::{SnapshotPolicy, delete_node, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -227,28 +227,4 @@ pub async fn delete_link(
         },
     )
     .await
-}
-
-impl Access<'_> {
-    /// The caller's permission on a link's target, or `None` when the link must stay hidden
-    /// (`target_visible`). A folder target seen only through readable content below it
-    /// grants nothing on its own node.
-    pub async fn link_target_perm(
-        &mut self,
-        conn: &mut PgConnection,
-        link: &NodeRow,
-    ) -> AppResult<Option<Perm>> {
-        let target = link
-            .target
-            .as_ref()
-            .ok_or_else(|| AppError::internal("link without a target"))?;
-        if !self.target_visible(conn, target).await? {
-            return Ok(None);
-        }
-        let perm = self.perm(conn, target.carrier).await?;
-        Ok(Some(Perm {
-            read: perm.read,
-            write: perm.read && perm.write,
-        }))
-    }
 }

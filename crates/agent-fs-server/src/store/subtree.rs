@@ -1,12 +1,9 @@
-use std::collections::HashSet;
-
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::Access;
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 
 /// SQL: `column` is the subtree root `$2` or lies strictly between its descendant bounds `$3`
 /// and `$4` (`FsPath::descendant_bounds`). The bounds are bound parameters, never expressions
@@ -57,22 +54,4 @@ pub async fn subtree(
     .bind(upper)
     .fetch_all(&mut *conn)
     .await?)
-}
-
-impl Access<'_> {
-    /// All or nothing: the caller must be able to write every carrier the subtree's nodes
-    /// use.
-    pub async fn check_subtree_writable(
-        &mut self,
-        conn: &mut PgConnection,
-        rows: &[SubtreeRow],
-    ) -> AppResult<()> {
-        let carriers: HashSet<Uuid> = rows.iter().map(|row| row.acl_node_id).collect();
-        for carrier in carriers {
-            if !self.perm(conn, carrier).await?.write {
-                return Err(AppError::forbidden("part of the subtree is not writable"));
-            }
-        }
-        Ok(())
-    }
 }

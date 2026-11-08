@@ -9,12 +9,12 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::line_bytes;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{Access, Need, Perm, check_requested_path};
+use crate::store::ndjson::line_bytes;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
 use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
 

@@ -10,7 +10,7 @@ use crate::openapi::error_responses::NotFound;
 use crate::openapi::params::QueryPath;
 use crate::store::access::check_requested_path;
 use crate::store::listing::list_page;
-use crate::store::node::stat as stat_node;
+use crate::store::stat::stat as stat_node;
 
 /// Reports the node at `path`. A link in the final segment is reported itself (lstat), and
 /// only when the caller can see its target; links before it are followed.

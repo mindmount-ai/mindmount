@@ -15,10 +15,10 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, check_requested_path, paths_allow};
-use super::batch::line_bytes;
 use super::budget::{
     BudgetOutcome, limit_statement_time, ran_out_of_time, search_deadline, within_budget,
 };
+use super::ndjson::line_bytes;
 use super::node::{LinkTarget, stored_path};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
