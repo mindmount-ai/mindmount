@@ -201,7 +201,7 @@ async fn readable_ids_list_root_and_group_carriers() {
     let Readable::Only(ids) = readable_carrier_ids(&mut tx, tenant, &carol).await.unwrap() else {
         panic!("carol does not bypass the ACL");
     };
-    assert_eq!(ids.len(), 2, "root (tenant:*) and /team");
+    assert_eq!(ids.as_slice().len(), 2, "root (tenant:*) and /team");
     let admin = caller("ops", &[], "fs:admin");
     assert!(matches!(
         readable_carrier_ids(&mut tx, tenant, &admin).await.unwrap(),

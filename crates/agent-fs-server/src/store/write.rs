@@ -131,7 +131,7 @@ pub async fn nodes_below(
     // Only orders the candidates: under `All` every node is readable, so none is preferred.
     let preferred: &[CarrierId] = match readable {
         Readable::All => &[],
-        Readable::Only(ids) => ids,
+        Readable::Only(ids) => ids.as_slice(),
     };
     let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
     let rows: Vec<NodeBelowRow> = sqlx::query_as(

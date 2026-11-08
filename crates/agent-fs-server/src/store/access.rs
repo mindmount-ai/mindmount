@@ -33,14 +33,14 @@ pub enum Readable {
     /// No filter: the caller bypasses the ACL (`fs:admin`).
     All,
     /// Only these carriers; empty when the caller may read nothing (no `fs:read`).
-    Only(Arc<[CarrierId]>),
+    Only(CarrierIds),
 }
 
 impl Readable {
     pub fn allows(&self, carrier: CarrierId) -> bool {
         match self {
             Self::All => true,
-            Self::Only(ids) => ids.contains(&carrier),
+            Self::Only(ids) => ids.contains(carrier),
         }
     }
 
@@ -50,8 +50,32 @@ impl Readable {
     pub fn sql_filter(&self) -> Option<&[CarrierId]> {
         match self {
             Self::All => None,
-            Self::Only(ids) => Some(ids),
+            Self::Only(ids) => Some(ids.as_slice()),
         }
+    }
+}
+
+/// Carrier ids, sorted once so that membership is a binary search: a caller with per-file
+/// ACLs can read 100k carriers, and `list_changes` checks up to three per row. The field is
+/// private, so every list is sorted.
+#[derive(Debug, Clone)]
+pub struct CarrierIds(Arc<[CarrierId]>);
+
+impl CarrierIds {
+    pub fn as_slice(&self) -> &[CarrierId] {
+        &self.0
+    }
+
+    fn contains(&self, carrier: CarrierId) -> bool {
+        self.0.binary_search(&carrier).is_ok()
+    }
+}
+
+impl From<Vec<CarrierId>> for CarrierIds {
+    fn from(mut ids: Vec<CarrierId>) -> Self {
+        ids.sort_unstable();
+        ids.dedup();
+        Self(Arc::from(ids))
     }
 }
 
@@ -526,7 +550,7 @@ pub async fn readable_carrier_ids(
         return Ok(Readable::All);
     }
     if !caller.scopes.read {
-        return Ok(Readable::Only(Arc::from([])));
+        return Ok(Readable::Only(CarrierIds::from(Vec::new())));
     }
     let ids: Vec<CarrierId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT acl_node_id FROM acl_entries WHERE tenant_id = $1 AND can_read AND {}",
@@ -538,5 +562,29 @@ pub async fn readable_carrier_ids(
     .fetch_all(&mut *conn)
     .await
     .db("readable_carrier_ids")?;
-    Ok(Readable::Only(Arc::from(ids)))
+    Ok(Readable::Only(CarrierIds::from(ids)))
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+
+    /// The ids come from `SELECT DISTINCT` in no particular order; membership must not depend
+    /// on it.
+    #[test]
+    fn allows_finds_every_carrier_of_an_unsorted_list() {
+        let unsorted: Vec<CarrierId> = (0..64_u128)
+            .rev()
+            .map(|n| CarrierId::new(Uuid::from_u128(n * 7 % 64)))
+            .collect();
+        let readable = Readable::Only(CarrierIds::from(unsorted.clone()));
+        for carrier in &unsorted {
+            assert!(readable.allows(*carrier), "{carrier}");
+        }
+        assert!(!readable.allows(CarrierId::new(Uuid::from_u128(64))));
+        assert!(!Readable::Only(CarrierIds::from(Vec::new())).allows(unsorted[0]));
+        assert!(Readable::All.allows(unsorted[0]));
+    }
 }

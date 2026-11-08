@@ -475,7 +475,7 @@ pub async fn get_readable_ids(
         },
         (None, Readable::Only(ids)) => ReadableIdsResponse {
             all: false,
-            ids: ids.to_vec(),
+            ids: ids.as_slice().to_vec(),
             paths: None,
         },
         (Some(allowed), readable) => ReadableIdsResponse {
