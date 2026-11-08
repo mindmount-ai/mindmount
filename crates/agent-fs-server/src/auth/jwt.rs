@@ -41,6 +41,20 @@ struct VerifyKey {
     key: DecodingKey,
 }
 
+/// Why a token was refused, for the log. It holds a jsonwebtoken error kind and an
+/// algorithm, never the token or its claims.
+#[derive(Debug)]
+#[expect(
+    dead_code,
+    reason = "the fields are read only through Debug, by the log line"
+)]
+enum Rejection {
+    Header(jsonwebtoken::errors::ErrorKind),
+    AlgorithmNotAllowed(Algorithm),
+    NoMatchingKey(Algorithm),
+    Invalid(jsonwebtoken::errors::ErrorKind),
+}
+
 pub struct TrustedIssuer {
     issuer: String,
     audience: String,
@@ -50,6 +64,17 @@ pub struct TrustedIssuer {
 }
 
 impl TrustedIssuer {
+    /// The checks every token for this issuer passes, whatever key signed it.
+    fn validation(&self, algorithm: Algorithm) -> Validation {
+        let mut validation = Validation::new(algorithm);
+        validation.set_issuer(&[&self.issuer]);
+        validation.set_audience(&[&self.audience]);
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+        validation.leeway = CLOCK_SKEW_SECS;
+        validation.validate_nbf = true;
+        validation
+    }
+
     pub fn from_public_pem(issuer: String, audience: String, pem: &str) -> anyhow::Result<Self> {
         let key = pem_key(pem)?;
         Ok(Self {
@@ -254,46 +279,53 @@ impl JwtAuthenticator {
             || (self.allow_hs256 && algorithm == Algorithm::HS256)
     }
 
-    fn verify(&self, token: &str) -> Option<Claims> {
-        let header = decode_header(token).ok()?;
+    fn verify(&self, token: &str) -> Result<Claims, Rejection> {
+        let header = decode_header(token).map_err(|error| Rejection::Header(error.into_kind()))?;
         if !self.algorithm_allowed(header.alg) {
-            return None;
+            return Err(Rejection::AlgorithmNotAllowed(header.alg));
         }
+        let mut rejection = Rejection::NoMatchingKey(header.alg);
         for issuer in &self.issuers {
+            let validation = issuer.validation(header.alg);
             let keys = issuer.keys.read().expect("issuer keys lock");
             let candidates = keys
                 .iter()
                 .filter(|k| k.algorithm == header.alg)
                 .filter(|k| header.kid.is_none() || k.kid.is_none() || k.kid == header.kid);
             for candidate in candidates {
-                let mut validation = Validation::new(header.alg);
-                validation.set_issuer(&[&issuer.issuer]);
-                validation.set_audience(&[&issuer.audience]);
-                validation.set_required_spec_claims(&["exp", "iss", "aud"]);
-                validation.leeway = CLOCK_SKEW_SECS;
-                validation.validate_nbf = true;
-                if let Ok(data) = decode::<Claims>(token, &candidate.key, &validation) {
-                    return Some(data.claims);
+                match decode::<Claims>(token, &candidate.key, &validation) {
+                    Ok(data) => return Ok(data.claims),
+                    Err(error) => rejection = Rejection::Invalid(error.into_kind()),
                 }
             }
         }
-        None
+        Err(rejection)
     }
 
     /// When verification fails for a token naming a key id, each JWKS issuer makes sure it
     /// has that key (refetching at most once per `JWKS_ON_DEMAND_INTERVAL`), and the token is
-    /// verified again if any issuer has it.
-    async fn verify_with_refresh(&self, token: &str) -> Option<Claims> {
-        if let Some(claims) = self.verify(token) {
-            return Some(claims);
-        }
-        let header = decode_header(token).ok()?;
-        let kid = header.kid.filter(|_| self.algorithm_allowed(header.alg))?;
+    /// verified again if any issuer has it. The rejection is the second verification's when
+    /// a key was obtained, the first's otherwise.
+    async fn verify_with_refresh(&self, token: &str) -> Result<Claims, Rejection> {
+        let rejection = match self.verify(token) {
+            Ok(claims) => return Ok(claims),
+            Err(rejection) => rejection,
+        };
+        let Ok(header) = decode_header(token) else {
+            return Err(rejection);
+        };
+        let Some(kid) = header.kid.filter(|_| self.algorithm_allowed(header.alg)) else {
+            return Err(rejection);
+        };
         let mut obtained = false;
         for issuer in &self.issuers {
             obtained |= issuer.obtain_kid(&kid).await;
         }
-        if obtained { self.verify(token) } else { None }
+        if obtained {
+            self.verify(token)
+        } else {
+            Err(rejection)
+        }
     }
 }
 
@@ -381,10 +413,11 @@ fn bearer_token(headers: &HeaderMap) -> AppResult<&str> {
 impl Authenticate for JwtAuthenticator {
     async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Identity> {
         let token = bearer_token(headers)?;
-        let claims = self
-            .verify_with_refresh(token)
-            .await
-            .ok_or_else(|| AppError::unauthenticated("invalid or expired token"))?;
+        let claims = self.verify_with_refresh(token).await.map_err(|rejection| {
+            // The reason and the algorithm only: never the token, which is a credential.
+            tracing::debug!(reason = ?rejection, "token rejected");
+            AppError::unauthenticated("invalid or expired token")
+        })?;
         if !is_valid_tenant_id(&claims.tenant) {
             return Err(AppError::unauthenticated(
                 "token has an invalid tenant claim",
@@ -428,6 +461,7 @@ mod tests {
 
     use crate::auth::Authenticate;
     use crate::auth::dev::{TokenRequest, generate_keypair, mint_token};
+    use crate::log_capture::capture_logs_async;
 
     const ISSUER: &str = "https://issuer.test";
     const AUDIENCE: &str = "agent-fs";
@@ -497,6 +531,36 @@ mod tests {
         );
         assert!(!identity.caller.bypasses_acl());
         assert_eq!(identity.caller.paths.unwrap()[0].as_str(), "/projects/p-1");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_audience_is_logged_as_the_reason_and_never_the_token() {
+        let keys = generate_keypair();
+        let token = mint_token(&keys.private_pem, &request(now() + 300)).unwrap();
+        let auth = authenticator(&keys.public_pem, "someone-else");
+        let headers = bearer(&token);
+
+        let (_result, log) = capture_logs_async(auth.authenticate(&headers)).await;
+        assert!(log.contains("InvalidAudience"), "{log}");
+        assert!(!log.contains(&token), "{log}");
+    }
+
+    #[tokio::test]
+    async fn a_token_for_a_disallowed_algorithm_logs_the_algorithm() {
+        let keys = generate_keypair();
+        let hs = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+            &serde_json::json!({"iss": ISSUER, "aud": AUDIENCE, "exp": now() + 300,
+                                "sub": "x", "tenant": "t", "scope": "fs:admin"}),
+            &jsonwebtoken::EncodingKey::from_secret(b"secret"),
+        )
+        .unwrap();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        let headers = bearer(&hs);
+
+        let (_result, log) = capture_logs_async(auth.authenticate(&headers)).await;
+        assert!(log.contains("AlgorithmNotAllowed"), "{log}");
+        assert!(log.contains("HS256"), "{log}");
     }
 
     #[tokio::test]
