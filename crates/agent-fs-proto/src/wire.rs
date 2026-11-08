@@ -1,10 +1,16 @@
 //! The HTTP wire contract shared by the server and its clients: header names, routes and
 //! query-string shapes.
+//!
+//! The `?path=` query structs take the path's type as a parameter. A client builds them with
+//! `FsPath` (the default), so it sends only valid paths. The server reads them with `String`,
+//! so an invalid `?path=` reaches the handler and answers `invalid_path` as JSON, where axum
+//! would reject the whole query with plain text.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ChangeId, NodeId};
+use crate::path::FsPath;
 use crate::types::ChangeOp;
 
 pub const TENANT_HEADER: &str = "x-agent-fs-tenant";
@@ -44,20 +50,20 @@ pub mod routes {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatQuery {
-    pub path: String,
+pub struct StatQuery<P = FsPath> {
+    pub path: P,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ListQuery {
-    pub path: String,
+pub struct ListQuery<P = FsPath> {
+    pub path: P,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChangesQuery {
-    pub path: String,
+pub struct ChangesQuery<P = FsPath> {
+    pub path: P,
     #[serde(default)]
     pub recursive: bool,
     pub since: Option<DateTime<Utc>>,
@@ -71,13 +77,13 @@ pub struct ChangesQuery {
 /// The `?path=` query of the routes that take only a path (`GET /v1/acl`, the `DELETE`s of
 /// `/v1/acl`, `/v1/anchors` and `/v1/links`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PathQuery {
-    pub path: String,
+pub struct PathQuery<P = FsPath> {
+    pub path: P,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TreeQuery {
-    pub path: String,
+pub struct TreeQuery<P = FsPath> {
+    pub path: P,
     pub depth: Option<u32>,
     pub per_dir: Option<usize>,
     pub limit: Option<usize>,
@@ -85,8 +91,8 @@ pub struct TreeQuery {
 
 /// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VersionsQuery {
-    pub path: Option<String>,
+pub struct VersionsQuery<P = FsPath> {
+    pub path: Option<P>,
     pub node_id: Option<NodeId>,
 }
 
@@ -96,6 +102,10 @@ mod tests {
 
     fn encoded(query: impl Serialize) -> String {
         serde_urlencoded::to_string(query).unwrap()
+    }
+
+    fn path(raw: &str) -> FsPath {
+        FsPath::parse(raw).unwrap()
     }
 
     fn at(raw: &str) -> DateTime<Utc> {
@@ -112,20 +122,14 @@ mod tests {
         let cases = [
             (
                 "stat",
-                encoded(StatQuery {
-                    path: "/a b".into(),
-                }),
+                encoded(StatQuery { path: path("/a b") }),
                 "path=%2Fa+b",
             ),
-            (
-                "path",
-                encoded(PathQuery { path: "/a".into() }),
-                "path=%2Fa",
-            ),
+            ("path", encoded(PathQuery { path: path("/a") }), "path=%2Fa"),
             (
                 "list",
                 encoded(ListQuery {
-                    path: "/a".into(),
+                    path: path("/a"),
                     cursor: Some("c1".into()),
                     limit: Some(5),
                 }),
@@ -134,7 +138,7 @@ mod tests {
             (
                 "list without its options",
                 encoded(ListQuery {
-                    path: "/a".into(),
+                    path: path("/a"),
                     cursor: None,
                     limit: None,
                 }),
@@ -143,7 +147,7 @@ mod tests {
             (
                 "tree",
                 encoded(TreeQuery {
-                    path: "/a".into(),
+                    path: path("/a"),
                     depth: Some(2),
                     per_dir: Some(3),
                     limit: Some(4),
@@ -153,14 +157,14 @@ mod tests {
             (
                 "versions by path",
                 encoded(VersionsQuery {
-                    path: Some("/a".into()),
+                    path: Some(path("/a")),
                     node_id: None,
                 }),
                 "path=%2Fa",
             ),
             (
                 "versions by node id",
-                encoded(VersionsQuery {
+                encoded(VersionsQuery::<FsPath> {
                     path: None,
                     node_id: Some(NodeId::new(uuid::Uuid::from_u128(1))),
                 }),
@@ -169,7 +173,7 @@ mod tests {
             (
                 "changes",
                 encoded(ChangesQuery {
-                    path: "/a".into(),
+                    path: path("/a"),
                     recursive: true,
                     since: Some(at("2026-01-02T03:04:05Z")),
                     until: Some(at("2026-01-02T04:05:06Z")),
@@ -190,7 +194,7 @@ mod tests {
     #[test]
     fn changes_query_encodes_its_time_range_and_op() {
         let query = ChangesQuery {
-            path: "/a".into(),
+            path: path("/a"),
             recursive: false,
             since: Some(at("2026-01-02T03:04:05Z")),
             until: Some(at("2026-01-02T03:04:06.5Z")),

@@ -140,7 +140,7 @@ impl Respond for FileCommand {
                 limit,
             } => {
                 let query = TreeQuery {
-                    path: path.as_str().to_owned(),
+                    path,
                     depth,
                     per_dir,
                     limit,

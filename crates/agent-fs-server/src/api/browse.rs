@@ -23,7 +23,7 @@ use crate::store::stat::stat as stat_node;
 pub async fn stat(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<StatQuery>,
+    Query(query): Query<StatQuery<String>>,
 ) -> AppResult<Json<EntryMeta>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
@@ -39,7 +39,7 @@ pub async fn stat(
 pub async fn list(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<ListQuery>,
+    Query(query): Query<ListQuery<String>>,
 ) -> AppResult<Json<ListResponse>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;

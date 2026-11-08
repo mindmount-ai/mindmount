@@ -91,3 +91,32 @@ async fn a_bad_stored_path_is_an_internal_error_at_load() {
         .unwrap();
     common::assert_refused(response, 500, ErrorCode::Internal).await;
 }
+
+/// A `?path=` that is not a valid path answers `invalid_path` as JSON on every route that takes
+/// one, never axum's plain-text query rejection. The server's query structs read the path as a
+/// `String` for this.
+#[tokio::test]
+async fn an_invalid_query_path_answers_invalid_path() {
+    let app = TestApp::spawn().await;
+    let routes = [
+        (Method::GET, "/v1/stat"),
+        (Method::GET, "/v1/list"),
+        (Method::GET, "/v1/tree"),
+        (Method::GET, "/v1/changes"),
+        (Method::GET, "/v1/versions"),
+        (Method::GET, "/v1/acl"),
+        (Method::DELETE, "/v1/acl"),
+        (Method::DELETE, "/v1/anchors"),
+        (Method::DELETE, "/v1/links"),
+    ];
+    for (method, route) in routes {
+        let response = app
+            .root()
+            .request(method, &format!("{route}?path=relative"))
+            .send()
+            .await
+            .unwrap();
+        let error = common::assert_refused(response, 400, ErrorCode::InvalidPath).await;
+        assert_eq!(error.message, "path must start with '/'", "{route}");
+    }
+}

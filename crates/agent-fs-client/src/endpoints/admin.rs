@@ -11,9 +11,7 @@ use crate::error::Result;
 use crate::transport::{Call, Client, Retry};
 
 fn path_query(path: &FsPath) -> PathQuery {
-    PathQuery {
-        path: path.as_str().to_owned(),
-    }
+    PathQuery { path: path.clone() }
 }
 
 impl Client {

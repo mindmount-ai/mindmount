@@ -4,14 +4,13 @@ use agent_fs_proto::api::{
 };
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::wire::PathQuery;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 
-use super::extract::{
-    AdminMutation, AdminScope, Mutation, PathQuery, ReadScope, Tenant, parse_query_path,
-};
+use super::extract::{AdminMutation, AdminScope, Mutation, ReadScope, Tenant, parse_query_path};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -87,7 +86,7 @@ pub async fn put_acl(
 pub async fn delete_acl(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&op.caller, &path)?;
@@ -128,7 +127,7 @@ pub async fn put_anchor_handler(
 pub async fn delete_anchor_handler(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&op.caller, &path)?;
@@ -163,7 +162,7 @@ pub async fn create_link_handler(
 pub async fn delete_link_handler(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&op.caller, &path)?;
@@ -180,7 +179,7 @@ pub async fn delete_link_handler(
 pub async fn read_acl(
     State(state): State<AppState>,
     AdminScope(Tenant { id: tenant, caller }): AdminScope,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<PathQuery<String>>,
 ) -> AppResult<Json<AclResponse>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;

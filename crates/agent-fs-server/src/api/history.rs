@@ -27,7 +27,7 @@ const MAX_CHANGES_LIMIT: usize = 1_000;
 pub async fn changes_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<ChangesQuery>,
+    Query(query): Query<ChangesQuery<String>>,
 ) -> AppResult<Json<ChangesResponse>> {
     let filter = ChangesFilter {
         path: parse_query_path(&query.path)?,
@@ -51,7 +51,7 @@ pub async fn changes_handler(
 pub async fn versions_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<VersionsQuery>,
+    Query(query): Query<VersionsQuery<String>>,
 ) -> AppResult<Json<VersionsResponse>> {
     let path = query.path.as_deref().map(parse_query_path).transpose()?;
     Ok(Json(

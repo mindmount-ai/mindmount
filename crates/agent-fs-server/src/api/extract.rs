@@ -10,7 +10,6 @@ use agent_fs_proto::wire::routes::FILES_PREFIX;
 use axum::extract::{FromRequestParts, OriginalUri};
 use axum::http::Uri;
 use axum::http::request::Parts;
-use serde::Deserialize;
 use uuid::Uuid;
 
 use super::headers::request_context;
@@ -146,12 +145,6 @@ impl FromRequestParts<AppState> for FsPathParam {
 fn path_from_uri(uri: &Uri) -> AppResult<FsPath> {
     let tail = uri.path().strip_prefix(FILES_PREFIX).unwrap_or("");
     FsPath::from_url_tail(tail).map_err(AppError::invalid_path)
-}
-
-/// `?path=` for endpoints that address one path.
-#[derive(Deserialize)]
-pub struct PathQuery {
-    pub path: String,
 }
 
 pub fn parse_query_path(raw: &str) -> AppResult<FsPath> {

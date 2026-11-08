@@ -33,7 +33,7 @@ async fn tree_walks_the_folder_breadth_first() {
     fs.put(&p("/t/a.md"), "a", None).await.unwrap();
     fs.put(&p("/t/sub/b.md"), "b", None).await.unwrap();
     let query = TreeQuery {
-        path: "/t".into(),
+        path: p("/t"),
         depth: None,
         per_dir: None,
         limit: None,

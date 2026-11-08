@@ -52,7 +52,7 @@ pub async fn grep_handler(
 pub async fn tree_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<TreeQuery>,
+    Query(query): Query<TreeQuery<String>>,
 ) -> AppResult<Json<TreeResponse>> {
     let listing = &state.config.limits.listing;
     let path = parse_query_path(&query.path)?;
