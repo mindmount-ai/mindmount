@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use agent_fs_proto::path::FsPath;
 use anyhow::Context;
 use axum::http::{HeaderMap, header};
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use reqwest::Url;
@@ -49,10 +50,19 @@ struct VerifyKey {
     reason = "the fields are read only through Debug, by the log line"
 )]
 enum Rejection {
-    Header(jsonwebtoken::errors::ErrorKind),
+    Header(ErrorKind),
     AlgorithmNotAllowed(Algorithm),
     NoMatchingKey(Algorithm),
-    Invalid(jsonwebtoken::errors::ErrorKind),
+    Invalid(ErrorKind),
+}
+
+/// Kinds that wrap decoder text (serde, UTF-8, base64) can echo bytes of the token, so
+/// they are logged as `InvalidToken`.
+fn safe_kind(kind: ErrorKind) -> ErrorKind {
+    match kind {
+        ErrorKind::Json(_) | ErrorKind::Utf8(_) | ErrorKind::Base64(_) => ErrorKind::InvalidToken,
+        other => other,
+    }
 }
 
 pub struct TrustedIssuer {
@@ -280,7 +290,8 @@ impl JwtAuthenticator {
     }
 
     fn verify(&self, token: &str) -> Result<Claims, Rejection> {
-        let header = decode_header(token).map_err(|error| Rejection::Header(error.into_kind()))?;
+        let header = decode_header(token)
+            .map_err(|error| Rejection::Header(safe_kind(error.into_kind())))?;
         if !self.algorithm_allowed(header.alg) {
             return Err(Rejection::AlgorithmNotAllowed(header.alg));
         }
@@ -295,7 +306,7 @@ impl JwtAuthenticator {
             for candidate in candidates {
                 match decode::<Claims>(token, &candidate.key, &validation) {
                     Ok(data) => return Ok(data.claims),
-                    Err(error) => rejection = Rejection::Invalid(error.into_kind()),
+                    Err(error) => rejection = Rejection::Invalid(safe_kind(error.into_kind())),
                 }
             }
         }
@@ -543,6 +554,22 @@ mod tests {
         let (_result, log) = capture_logs_async(auth.authenticate(&headers)).await;
         assert!(log.contains("InvalidAudience"), "{log}");
         assert!(!log.contains(&token), "{log}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_algorithm_string_is_not_echoed_in_the_log() {
+        const SECRET_LOOKING: &str = "alg-s3cr3t-marker-9f2c";
+        let keys = generate_keypair();
+        let header = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"{SECRET_LOOKING}","typ":"JWT"}}"#));
+        let claims = URL_SAFE_NO_PAD.encode(r#"{"sub":"x"}"#);
+        let token = format!("{header}.{claims}.c2ln");
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        let headers = bearer(&token);
+
+        let (result, log) = capture_logs_async(auth.authenticate(&headers)).await;
+        assert_eq!(result.unwrap_err().message, INVALID_TOKEN);
+        assert!(log.contains("token rejected"), "{log}");
+        assert!(!log.contains(SECRET_LOOKING), "{log}");
     }
 
     #[tokio::test]
