@@ -178,6 +178,7 @@ fn request_span(request: &Request) -> Span {
         "request",
         method = %request.method(),
         route = tracing::field::Empty,
+        tenant = tracing::field::Empty,
         request_id,
     )
 }

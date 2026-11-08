@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, Postgres};
 use tokio::time::MissedTickBehavior;
+use tracing::Instrument;
 
 use crate::app::AppState;
 use crate::blobs::{BlobKey, tenant_blob_prefix};
@@ -240,6 +241,7 @@ pub async fn run_once(state: &AppState) -> AppResult<()> {
 }
 
 /// Pruning runs first, so blobs it frees are collected once their grace period has passed.
+#[tracing::instrument(skip_all, fields(%tenant))]
 async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
     let jobs = &state.config.jobs;
     let pruned = prune_snapshots(state, tenant).await?;
@@ -247,7 +249,7 @@ async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
     let orphans = sweep_orphan_objects(state, tenant, jobs.orphan_grace).await?;
     let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
     if pruned > 0 || swept > 0 || orphans > 0 || keys > 0 {
-        tracing::info!(%tenant, pruned, swept, orphans, keys, "background jobs");
+        tracing::info!(pruned, swept, orphans, keys, "background jobs");
     }
     Ok(())
 }
@@ -263,7 +265,9 @@ pub fn spawn(state: AppState) {
         loop {
             interval.tick().await;
             let pass_state = state.clone();
-            lead_pass(&state.db, async move { run_once(&pass_state).await }).await;
+            let pass = async move { run_once(&pass_state).await }
+                .instrument(tracing::info_span!("jobs_pass"));
+            lead_pass(&state.db, pass).await;
         }
     });
 }

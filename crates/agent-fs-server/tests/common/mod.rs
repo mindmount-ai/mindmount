@@ -1,3 +1,6 @@
+#[allow(dead_code)] // only some test binaries capture logs
+pub mod logs;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Deref;
 use std::time::{Duration, Instant};

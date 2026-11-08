@@ -40,6 +40,7 @@ impl Tenant {
         } = Identity::from_request_parts(parts, state).await?;
         require(&caller)?;
         let id = state.tenant_id(&tenant_external_id).await?;
+        tracing::Span::current().record("tenant", tracing::field::display(id));
         Ok(Self { id, caller })
     }
 }

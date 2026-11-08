@@ -19,7 +19,7 @@ use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore};
-use crate::error::{AppError, AppResult, DbContext};
+use crate::error::{AppError, AppResult, DbContext, error_chain};
 use crate::ingest::{Ingested, Stored};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::operation::Operation;
@@ -445,7 +445,7 @@ pub(crate) fn delete_orphaned_upload(blobs: std::sync::Arc<dyn BlobStore>, orpha
     tokio::spawn(async move {
         if let Err(error) = blobs.delete(&orphan).await {
             tracing::warn!(
-                %error,
+                error = %error_chain(&error),
                 key = orphan.as_str(),
                 "failed to delete duplicate upload; the orphan sweep will remove it"
             );

@@ -11,7 +11,7 @@ use agent_fs_server::blobs::{
 use agent_fs_server::db::Db;
 use agent_fs_server::error::{AppError, AppResult};
 use agent_fs_server::jobs::{
-    PassOutcome, lead_pass, prune_idempotency_keys, prune_snapshots, release_lead,
+    PassOutcome, lead_pass, prune_idempotency_keys, prune_snapshots, release_lead, run_once,
     sweep_orphan_objects, sweep_unreferenced_blobs, try_lead,
 };
 use agent_fs_server::store::blob_rows::claim_blob;
@@ -23,6 +23,7 @@ use common::{Actor, TestApp, count};
 use reqwest::Method;
 use sqlx::Postgres;
 use sqlx::pool::PoolConnection;
+use tracing::Instrument;
 
 const BLOB_SIZE: usize = 300_000;
 
@@ -389,6 +390,38 @@ async fn only_one_instance_leads() {
         .unwrap()
         .expect("lock released");
     release_lead(again).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_job_pass_logs_inside_its_pass_and_tenant_spans() {
+    let _serial = LEADER_LOCK_TESTS.lock().await;
+    let app = TestApp::spawn().await;
+    app.root()
+        .request(Method::PUT, &Actor::file_url("/k.md"))
+        .header(IDEMPOTENCY_KEY_HEADER, uuid::Uuid::new_v4().to_string())
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    app.owner_sql(
+        "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
+    )
+    .await;
+
+    let (_guard, logs) = common::logs::capture();
+    let state = app.state.clone();
+    let outcome = lead_pass(
+        &app.state.db,
+        async move { run_once(&state).await }.instrument(tracing::info_span!("jobs_pass")),
+    )
+    .await;
+
+    assert_eq!(outcome, PassOutcome::Completed);
+    let log = logs.text();
+    assert!(
+        log.contains("jobs_pass:run_for_tenant{tenant=") && log.contains("background jobs"),
+        "{log}"
+    );
 }
 
 #[tokio::test]
