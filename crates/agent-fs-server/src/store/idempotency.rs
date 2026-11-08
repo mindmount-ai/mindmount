@@ -20,9 +20,16 @@ pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
 
 /// `$6` is the oldest `created_at` still replayed, computed first and bound (row-level
 /// security index rule).
-pub const RECALL_SQL: &str = "SELECT status, body FROM idempotency_keys
+pub const RECALL_SQL: &str = "SELECT status AS outcome, body FROM idempotency_keys
  WHERE tenant_id = $1 AND key = $2 AND actor = $3 AND operation = $4 AND paths = $5
    AND created_at > $6";
+
+/// A row of `RECALL_SQL`: the stored outcome code and the recorded body.
+#[derive(sqlx::FromRow)]
+struct RecalledRow {
+    outcome: i16,
+    body: Option<serde_json::Value>,
+}
 
 /// A keyed operation and the paths it names. A result is replayed only to a retry of the
 /// same operation on the same paths.
@@ -170,7 +177,7 @@ pub async fn recall(
         return Ok(None);
     }
     let cutoff = database_cutoff(&mut tx, retention).await?;
-    let row: Option<(i16, Option<serde_json::Value>)> = sqlx::query_as(RECALL_SQL)
+    let row: Option<RecalledRow> = sqlx::query_as(RECALL_SQL)
         .bind(op.tenant)
         .bind(key)
         .bind(&op.ctx.actor)
@@ -181,10 +188,10 @@ pub async fn recall(
         .await
         .db("recall")?;
     tx.rollback().await?;
-    row.map(|(stored, body)| {
+    row.map(|row| {
         Ok(Remembered {
-            outcome: KeyedOutcome::from_stored(stored)?,
-            body,
+            outcome: KeyedOutcome::from_stored(row.outcome)?,
+            body: row.body,
         })
     })
     .transpose()

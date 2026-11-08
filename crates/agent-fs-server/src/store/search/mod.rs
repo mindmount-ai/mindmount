@@ -79,7 +79,7 @@ WITH RECURSIVE scopes (phys, virt, lo, hi, target_carrier, depth) AS (
             SELECT 1 FROM unnest($9::text[], $10::text[], $11::text[]) AS a(p, lo, hi)
             WHERE t.path = a.p OR (t.path > a.lo AND t.path < a.hi)))
 ) CYCLE phys SET is_cycle USING visited
-SELECT s.phys, s.virt, s.lo, s.hi, s.target_carrier FROM scopes s
+SELECT s.phys AS physical, s.virt AS virtual_path, s.lo, s.hi, s.target_carrier FROM scopes s
 WHERE NOT s.is_cycle
   AND (s.target_carrier IS NULL OR $6::uuid[] IS NULL OR s.target_carrier = ANY($6)
        OR EXISTS (SELECT 1 FROM nodes d
@@ -90,7 +90,14 @@ LIMIT $8
 
 /// A row of `SCOPES_SQL`: physical path, virtual path, bounds, and the link target's
 /// carrier (`None` for the root).
-type ScopeRow = (FsPath, String, String, String, Option<CarrierId>);
+#[derive(sqlx::FromRow)]
+struct ScopeRow {
+    physical: FsPath,
+    virtual_path: String,
+    lo: String,
+    hi: String,
+    target_carrier: Option<CarrierId>,
+}
 
 /// Opens the folder a search starts from, in the concealment order: the token's `paths` on
 /// the requested path, the route (links on the way, `paths` on the physical path), then the
@@ -221,18 +228,18 @@ async fn visible_scopes(
     let rows_fetched = rows.len();
     let mut allowed: Vec<SearchScope> = Vec::new();
     let mut dropped: Vec<FsPath> = Vec::new();
-    for (physical, virt, lo, hi, target_carrier) in rows {
+    for row in rows {
         // A virtual path past the length limit cannot be named, nor can anything under it.
-        let Ok(virtual_path) = FsPath::parse(&virt) else {
+        let Ok(virtual_path) = FsPath::parse(&row.virtual_path) else {
             continue;
         };
         let scope = SearchScope {
-            physical,
+            physical: row.physical,
             virtual_path,
-            lo,
-            hi,
+            lo: row.lo,
+            hi: row.hi,
         };
-        match scope_verdict(conn, root, &scope, target_carrier, deadline).await? {
+        match scope_verdict(conn, root, &scope, row.target_carrier, deadline).await? {
             ScopeVerdict::OutOfTime => return Ok(None),
             ScopeVerdict::Allowed => allowed.push(scope),
             ScopeVerdict::Dropped => dropped.push(scope.virtual_path),

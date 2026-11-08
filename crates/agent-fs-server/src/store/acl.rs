@@ -219,12 +219,20 @@ async fn replace_entries(
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+struct AclEntryRow {
+    principal_type: String,
+    principal_id: String,
+    can_read: bool,
+    can_write: bool,
+}
+
 async fn load_entries(
     conn: &mut PgConnection,
     tenant: TenantId,
     carrier_id: CarrierId,
 ) -> AppResult<Vec<AclEntry>> {
-    let rows: Vec<(String, String, bool, bool)> = sqlx::query_as(
+    let rows: Vec<AclEntryRow> = sqlx::query_as(
         "SELECT principal_type, principal_id, can_read, can_write FROM acl_entries
          WHERE tenant_id = $1 AND acl_node_id = $2 ORDER BY principal_type, principal_id",
     )
@@ -234,14 +242,15 @@ async fn load_entries(
     .await
     .db("load_entries")?;
     rows.into_iter()
-        .map(|(principal_type, principal_id, can_read, can_write)| {
+        .map(|row| {
             Ok(AclEntry {
-                principal_type: principal_type
+                principal_type: row
+                    .principal_type
                     .parse::<PrincipalType>()
                     .map_err(|error| AppError::internal_from("loading an ACL entry", error))?,
-                principal_id,
-                can_read,
-                can_write,
+                principal_id: row.principal_id,
+                can_read: row.can_read,
+                can_write: row.can_write,
             })
         })
         .collect()

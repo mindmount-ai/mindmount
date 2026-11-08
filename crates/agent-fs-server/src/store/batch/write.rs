@@ -197,6 +197,12 @@ async fn locked_versions(
     Ok(rows.into_iter().collect())
 }
 
+#[derive(sqlx::FromRow)]
+struct KeyHolder {
+    external_key: String,
+    path: String,
+}
+
 /// Path of the node holding each of the batch's external keys.
 async fn key_holders(
     conn: &mut PgConnection,
@@ -210,7 +216,7 @@ async fn key_holders(
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<KeyHolder> = sqlx::query_as(
         "SELECT external_key, path FROM nodes WHERE tenant_id = $1 AND external_key = ANY($2)",
     )
     .bind(tenant)
@@ -218,7 +224,10 @@ async fn key_holders(
     .fetch_all(&mut *conn)
     .await
     .db("key_holders")?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.external_key, row.path))
+        .collect())
 }
 
 /// The first item whose key belongs to a node at another path.

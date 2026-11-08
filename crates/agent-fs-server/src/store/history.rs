@@ -488,13 +488,19 @@ pub async fn restore(
 /// here. A deleted file needs an explicit destination, and so does a file moved outside the
 /// token's `paths`: the caller cannot tell the two apart, since the snapshot itself is
 /// visible to them either way.
+#[derive(sqlx::FromRow)]
+struct CurrentLocation {
+    path: FsPath,
+    version: Version,
+}
+
 async fn current_location(
     conn: &mut PgConnection,
     tenant: TenantId,
     caller: &Caller,
     node_id: NodeId,
 ) -> AppResult<(FsPath, Version)> {
-    let current: Option<(FsPath, Version)> =
+    let current: Option<CurrentLocation> =
         sqlx::query_as("SELECT path, version FROM nodes WHERE tenant_id = $1 AND id = $2")
             .bind(tenant)
             .bind(node_id)
@@ -502,7 +508,7 @@ async fn current_location(
             .await
             .db("current_location")?;
     let no_current_path = || AppError::invalid_request("the file has no current path; set path");
-    let (path, version) = current.ok_or_else(no_current_path)?;
+    let CurrentLocation { path, version } = current.ok_or_else(no_current_path)?;
     if !paths_allow(caller, &[&path]) {
         return Err(no_current_path());
     }

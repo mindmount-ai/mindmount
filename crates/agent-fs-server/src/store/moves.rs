@@ -24,11 +24,19 @@ use crate::store::operation::Operation;
 /// the `(tenant_id, path)` range on the link side. `$2` is the subtree root, `$3`/`$4` its
 /// descendant bounds.
 pub const LINKS_IN_SUBTREE_SQL: &str = concat!(
-    "SELECT l.path, t.path, t.acl_node_id FROM nodes l
+    "SELECT l.path AS link_path, t.path AS target_path, t.acl_node_id AS target_carrier FROM nodes l
  JOIN nodes t ON t.tenant_id = l.tenant_id AND t.id = l.target_id
  WHERE l.tenant_id = $1 AND l.kind = 'link' AND ",
     in_subtree!("l.path")
 );
+
+/// A link inside the moved subtree, with the node it points at and that node's carrier.
+#[derive(sqlx::FromRow)]
+struct LinkInSubtree {
+    link_path: FsPath,
+    target_path: FsPath,
+    target_carrier: CarrierId,
+}
 
 /// Both paths of a move, resolved and locked in one transaction.
 struct LockedMove {
@@ -114,16 +122,23 @@ async fn check_source(
     }
 }
 
+/// A node under the destination: its carrier and path.
+#[derive(sqlx::FromRow)]
+struct Descendant {
+    carrier_id: CarrierId,
+    path: FsPath,
+}
+
 /// Any one node under `root`. Used once `folder_visibility` found none of them readable, so
 /// which one names the obstruction does not matter.
 async fn any_descendant(
     conn: &mut PgConnection,
     tenant: TenantId,
     root: &FsPath,
-) -> AppResult<Option<(CarrierId, FsPath)>> {
+) -> AppResult<Option<Descendant>> {
     let (lower, upper) = root.descendant_bounds();
     sqlx::query_as(
-        "SELECT acl_node_id, path FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
+        "SELECT acl_node_id AS carrier_id, path FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
          LIMIT 1",
     )
     .bind(tenant)
@@ -154,10 +169,8 @@ async fn check_destination<'r>(
     if destination.node.is_some() {
         return Err(AppError::not_found(&destination.requested));
     }
-    if let Some((carrier_id, path)) =
-        any_descendant(conn, access.tenant, &destination.physical).await?
-    {
-        let obstruction = destination.obstruction(carrier_id, path);
+    if let Some(below) = any_descendant(conn, access.tenant, &destination.physical).await? {
+        let obstruction = destination.obstruction(below.carrier_id, below.path);
         return Err(AppError::already_exists(&destination.requested).obstructed_by(obstruction));
     }
     access.check(conn, destination, Need::Write).await?;
@@ -247,7 +260,7 @@ async fn reject_link_inside_its_target(
 ) -> AppResult<()> {
     let root = &destination.physical;
     let (lower, upper) = root.descendant_bounds();
-    let pairs: Vec<(FsPath, FsPath, CarrierId)> = sqlx::query_as(LINKS_IN_SUBTREE_SQL)
+    let links: Vec<LinkInSubtree> = sqlx::query_as(LINKS_IN_SUBTREE_SQL)
         .bind(tenant)
         .bind(root.as_str())
         .bind(&lower)
@@ -255,13 +268,13 @@ async fn reject_link_inside_its_target(
         .fetch_all(&mut *conn)
         .await
         .db("reject_link_inside_its_target")?;
-    for (link, target, target_carrier) in pairs {
-        if link.is_same_or_descendant_of(&target) {
+    for link in links {
+        if link.link_path.is_same_or_descendant_of(&link.target_path) {
             return Err(AppError::invalid_request(
                 "the move would leave a link inside its own target",
             )
             .at(&destination.requested)
-            .obstructed_by(destination.obstruction(target_carrier, target)));
+            .obstructed_by(destination.obstruction(link.target_carrier, link.target_path)));
         }
     }
     Ok(())

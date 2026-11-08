@@ -98,6 +98,13 @@ impl WriteOutcome {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct NodeBelowRow {
+    new_path: String,
+    carrier_id: CarrierId,
+    path: FsPath,
+}
+
 /// A node under a new file's path, preferring one the caller can read.
 pub struct NodeBelow {
     pub carrier_id: CarrierId,
@@ -126,8 +133,8 @@ pub async fn nodes_below(
         Readable::Only(ids) => ids,
     };
     let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
-    let rows: Vec<(String, CarrierId, FsPath)> = sqlx::query_as(
-        "SELECT u.p, d.acl_node_id, d.path
+    let rows: Vec<NodeBelowRow> = sqlx::query_as(
+        "SELECT u.p AS new_path, d.acl_node_id AS carrier_id, d.path
          FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
          CROSS JOIN LATERAL (
              SELECT n.acl_node_id, n.path FROM nodes n
@@ -145,7 +152,15 @@ pub async fn nodes_below(
     .db("nodes_below")?;
     Ok(rows
         .into_iter()
-        .map(|(new_path, carrier_id, path)| (new_path, NodeBelow { carrier_id, path }))
+        .map(|row| {
+            (
+                row.new_path,
+                NodeBelow {
+                    carrier_id: row.carrier_id,
+                    path: row.path,
+                },
+            )
+        })
         .collect())
 }
 

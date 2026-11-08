@@ -33,6 +33,13 @@ const SUMMARY_RESERVE_BYTES: usize = 256;
 /// The `LIKE` escape character (Postgres' default).
 const LIKE_ESCAPE: char = '\\';
 
+/// A row of `GREP_PAGE_SQL`; `content` is `NULL` for a blob-backed file.
+#[derive(sqlx::FromRow)]
+struct GrepRow {
+    path: String,
+    content: Option<String>,
+}
+
 /// One page of a scope's candidate files, in path order: blob files (`content` is `NULL`,
 /// counted and never read) and inline files containing one of the `LIKE` patterns in `$5`
 /// (`NULL`: no pre-filter).
@@ -322,26 +329,29 @@ async fn grep_scope(
         if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
             return Ok(run.stop(TruncatedReason::Time));
         }
-        let page: Result<Vec<(String, Option<String>)>, sqlx::Error> =
-            sqlx::query_as(GREP_PAGE_SQL)
-                .bind(tenant)
-                .bind(&after)
-                .bind(&scope.hi)
-                .bind(root.readable.sql_filter())
-                .bind(query.prefilter.as_deref())
-                .bind(query.case_insensitive)
-                .bind(GREP_PAGE)
-                .fetch_all(&mut *conn)
-                .await;
+        let page: Result<Vec<GrepRow>, sqlx::Error> = sqlx::query_as(GREP_PAGE_SQL)
+            .bind(tenant)
+            .bind(&after)
+            .bind(&scope.hi)
+            .bind(root.readable.sql_filter())
+            .bind(query.prefilter.as_deref())
+            .bind(query.case_insensitive)
+            .bind(GREP_PAGE)
+            .fetch_all(&mut *conn)
+            .await;
         let Some(page) = within_budget(page)? else {
             return Ok(run.stop(TruncatedReason::Time));
         };
-        let Some((last, _)) = page.last() else {
+        let Some(last) = page.last() else {
             return Ok(true);
         };
-        after = last.clone();
+        after = last.path.clone();
         let full_page = page.len() as i64 == GREP_PAGE;
-        for (physical, content) in page {
+        for GrepRow {
+            path: physical,
+            content,
+        } in page
+        {
             let relative = to_relative(&physical, scope, &base);
             if query
                 .include
