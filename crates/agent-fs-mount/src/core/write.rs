@@ -289,16 +289,11 @@ impl MountCore {
         state: Arc<AsyncMutex<WriteState>>,
         mode: OpenMode,
     ) -> u64 {
-        let fh = self.new_fh();
-        self.inner.handles.lock().unwrap().insert(
-            fh,
-            Handle::Write {
-                ino,
-                state,
-                readable: mode.read,
-            },
-        );
-        fh
+        self.insert_handle(Handle::Write {
+            ino,
+            state,
+            readable: mode.read,
+        })
     }
 
     /// Another handle on a file this mount already writes. The handle is counted only once
@@ -858,9 +853,9 @@ impl MountCore {
         &self,
         fh: u64,
     ) -> Result<(Ino, Arc<AsyncMutex<WriteState>>), Errno> {
-        match self.inner.handles.lock().unwrap().get(&fh) {
-            Some(Handle::Write { ino, state, .. }) => Ok((*ino, state.clone())),
-            _ => Err(Errno::EBADF),
+        match self.handle(fh)? {
+            Handle::Write { ino, state, .. } => Ok((ino, state)),
+            Handle::Virtual(_) | Handle::Read { .. } => Err(Errno::EBADF),
         }
     }
 }

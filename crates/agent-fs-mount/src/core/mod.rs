@@ -99,7 +99,9 @@ pub(crate) enum RecordOnFailure {
     DropIfNotFound,
 }
 
-/// An open file handle.
+/// An open file handle. Every payload is shared (`Bytes`, `Arc`), so a clone is cheap: a
+/// handle is cloned out of the table and used once the table's lock is gone.
+#[derive(Clone)]
 pub(crate) enum Handle {
     /// `/.agent-fs/errors` or `/.agent-fs/status`: a snapshot rendered at open.
     Virtual(bytes::Bytes),
@@ -246,6 +248,19 @@ impl MountCore {
 
     pub(crate) fn new_fh(&self) -> u64 {
         self.inner.next_fh.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Stores an open file handle under a new number.
+    pub(crate) fn insert_handle(&self, handle: Handle) -> u64 {
+        let fh = self.new_fh();
+        self.inner.handles.lock().unwrap().insert(fh, handle);
+        fh
+    }
+
+    /// The open handle `fh`, cloned out of the table: no std mutex is held across an await.
+    pub(crate) fn handle(&self, fh: u64) -> Result<Handle, Errno> {
+        let handles = self.inner.handles.lock().unwrap();
+        handles.get(&fh).cloned().ok_or(Errno::EBADF)
     }
 
     /// Stores the server's answer to a request sent at `sent_at` (spec "Metadata": newest

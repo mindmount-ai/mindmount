@@ -18,6 +18,7 @@ use super::{
     VirtualNode,
 };
 
+#[derive(Clone)]
 pub(crate) enum ReadSource {
     /// A small file, whole, from the content cache.
     Whole(Arc<std::fs::File>),
@@ -52,14 +53,10 @@ impl MountCore {
         // Read your own writes: a pending create or a file open for writing in this mount
         // is read from its buffer, never from the (older or absent) server copy.
         if let Some(state) = self.write_state(ino) {
-            let fh = self.new_fh();
-            self.inner.handles.lock().unwrap().insert(
-                fh,
-                Handle::Read {
-                    ino,
-                    source: ReadSource::Buffer(state),
-                },
-            );
+            let fh = self.insert_handle(Handle::Read {
+                ino,
+                source: ReadSource::Buffer(state),
+            });
             return Ok(Opened::fresh(fh));
         }
         let path = self.path_of(ino)?;
@@ -77,43 +74,27 @@ impl MountCore {
     }
 
     pub async fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Bytes, Errno> {
-        // Clone the handle's source out of the table: no std mutex is held across an await.
-        enum Source {
-            Whole(Arc<std::fs::File>),
-            Ranged(Ino, Arc<RangedFile>),
-            Buffer(Arc<tokio::sync::Mutex<WriteState>>, bool),
-        }
-        let source = {
-            let handles = self.inner.handles.lock().unwrap();
-            match handles.get(&fh).ok_or(Errno::EBADF)? {
-                Handle::Virtual(bytes) => {
-                    let start = (offset as usize).min(bytes.len());
-                    let end = (start + size as usize).min(bytes.len());
-                    return Ok(bytes.slice(start..end));
-                }
-                Handle::Read {
-                    source: ReadSource::Whole(file),
-                    ..
-                } => Source::Whole(file.clone()),
-                Handle::Read {
-                    ino,
-                    source: ReadSource::Ranged(file),
-                } => Source::Ranged(*ino, file.clone()),
-                Handle::Read {
-                    source: ReadSource::Buffer(state),
-                    ..
-                } => Source::Buffer(state.clone(), true),
-                Handle::Write {
-                    state, readable, ..
-                } => Source::Buffer(state.clone(), *readable),
+        match self.handle(fh)? {
+            Handle::Virtual(bytes) => {
+                let start = (offset as usize).min(bytes.len());
+                let end = (start + size as usize).min(bytes.len());
+                Ok(bytes.slice(start..end))
             }
-        };
-        match source {
-            Source::Whole(file) => read_at(&file, offset, size),
-            Source::Ranged(ino, file) => self.read_ranged(ino, &file, offset, size).await,
-            Source::Buffer(state, readable) => {
-                self.read_from_buffer(state, readable, offset, size).await
-            }
+            Handle::Read {
+                source: ReadSource::Whole(file),
+                ..
+            } => read_at(&file, offset, size),
+            Handle::Read {
+                ino,
+                source: ReadSource::Ranged(file),
+            } => self.read_ranged(ino, &file, offset, size).await,
+            Handle::Read {
+                source: ReadSource::Buffer(state),
+                ..
+            } => self.read_from_buffer(state, true, offset, size).await,
+            Handle::Write {
+                state, readable, ..
+            } => self.read_from_buffer(state, readable, offset, size).await,
         }
     }
 
@@ -130,12 +111,7 @@ impl MountCore {
             return Err(Errno::EROFS);
         }
         let text = self.render_virtual_file(file);
-        let fh = self.new_fh();
-        self.inner
-            .handles
-            .lock()
-            .unwrap()
-            .insert(fh, Handle::Virtual(Bytes::from(text)));
+        let fh = self.insert_handle(Handle::Virtual(Bytes::from(text)));
         Ok(Opened {
             fh,
             keep_cache: false,
@@ -265,14 +241,10 @@ impl MountCore {
     ) -> Opened {
         let keep_cache = self.note_served(ino, key, &etag);
         self.inner.files.set_cached(ino, key, etag);
-        let fh = self.new_fh();
-        self.inner.handles.lock().unwrap().insert(
-            fh,
-            Handle::Read {
-                ino,
-                source: ReadSource::Whole(Arc::new(file)),
-            },
-        );
+        let fh = self.insert_handle(Handle::Read {
+            ino,
+            source: ReadSource::Whole(Arc::new(file)),
+        });
         Opened::new(fh, keep_cache)
     }
 
@@ -307,14 +279,10 @@ impl MountCore {
             next_sequential: AtomicU64::new(0),
             read_ahead_below: AtomicU64::new(0),
         };
-        let fh = self.new_fh();
-        self.inner.handles.lock().unwrap().insert(
-            fh,
-            Handle::Read {
-                ino,
-                source: ReadSource::Ranged(Arc::new(file)),
-            },
-        );
+        let fh = self.insert_handle(Handle::Read {
+            ino,
+            source: ReadSource::Ranged(Arc::new(file)),
+        });
         Ok(Opened::new(fh, keep_cache))
     }
 
