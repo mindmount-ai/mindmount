@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use agent_fs_proto::path::FsPath;
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use serde::Deserialize;
 
 use crate::errno::{Errno, LoggedOp};
 
@@ -82,6 +83,12 @@ impl ErrorLog {
     }
 }
 
+/// The one JWT claim the status file shows.
+#[derive(Deserialize)]
+struct ExpiryClaim {
+    exp: i64,
+}
+
 /// The `exp` claim of the JWT in `token_file`, unverified (display only).
 pub fn token_expiry(token_file: &Path) -> Option<DateTime<Utc>> {
     let token = std::fs::read_to_string(token_file).ok()?;
@@ -89,8 +96,8 @@ pub fn token_expiry(token_file: &Path) -> Option<DateTime<Utc>> {
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
-    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    DateTime::from_timestamp(claims.get("exp")?.as_i64()?, 0)
+    let claim: ExpiryClaim = serde_json::from_slice(&bytes).ok()?;
+    DateTime::from_timestamp(claim.exp, 0)
 }
 
 #[cfg(test)]
