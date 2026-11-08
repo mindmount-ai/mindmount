@@ -2,7 +2,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::blobs::BlobKey;
-use crate::error::AppResult;
+use crate::error::{AppResult, DbContext};
 
 /// Writer side of the blob lifecycle. Must run inside the write transaction, before the node
 /// row references the blob. The upsert locks the `blobs` row until commit, so the
@@ -24,7 +24,8 @@ pub async fn claim_blob(
     .bind(uploaded_key.as_str())
     .bind(size)
     .fetch_one(&mut *conn)
-    .await?;
+    .await
+    .db("claim_blob")?;
     Ok(BlobKey::from_stored(key))
 }
 
@@ -38,6 +39,7 @@ pub async fn blob_object_key(
             .bind(tenant)
             .bind(sha256)
             .fetch_one(&mut *conn)
-            .await?;
+            .await
+            .db("blob_object_key")?;
     Ok(BlobKey::from_stored(key))
 }

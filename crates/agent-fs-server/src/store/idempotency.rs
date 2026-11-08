@@ -12,7 +12,7 @@ use super::audit::RequestContext;
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::jobs::database_cutoff;
 
 pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
@@ -137,7 +137,8 @@ pub async fn remember(
         .bind(outcome.stored())
         .bind(body)
         .execute(&mut *conn)
-        .await?
+        .await
+        .db("remember")?
         .rows_affected();
     if inserted == 0 {
         return Err(AppError::version_conflict("idempotency key already used"));
@@ -180,7 +181,8 @@ pub async fn recall(
         .bind(operation.stored_paths())
         .bind(cutoff)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .db("recall")?;
     tx.rollback().await?;
     row.map(|(stored, body)| {
         Ok(Remembered {

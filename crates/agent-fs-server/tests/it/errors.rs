@@ -49,3 +49,17 @@ async fn other_database_errors_stay_internal() {
         .unwrap_err();
     assert_eq!(AppError::from(error).code, ErrorCode::Internal);
 }
+
+#[tokio::test]
+async fn a_failing_query_names_the_store_function_that_ran_it() {
+    let pool = common::app_pool().await;
+    let mut conn = pool.acquire().await.unwrap();
+    let error = agent_fs_server::store::node::fetch_node(
+        &mut conn,
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.report().contains("fetch_node"), "{}", error.report());
+}

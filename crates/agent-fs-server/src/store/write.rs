@@ -19,7 +19,7 @@ use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
 
 /// One file write, as `commit_write` and `write_locked` take it.
@@ -134,7 +134,8 @@ pub async fn nodes_below(
     .bind(&uppers)
     .bind(readable.unwrap_or_default())
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("nodes_below")?;
     rows.into_iter()
         .map(|(new_path, carrier, path)| {
             Ok((
@@ -349,7 +350,9 @@ async fn upsert_node(
             .await
         }
     };
-    written.map_err(|error| external_key_violation(error, write.external_key.as_deref()))
+    written.map_err(|error| {
+        external_key_violation("upsert_node", error, write.external_key.as_deref())
+    })
 }
 
 pub(crate) async fn write_locked(

@@ -324,7 +324,7 @@ impl Error for DbFailure {
 }
 
 impl AppError {
-    fn from_db(operation: &'static str, error: sqlx::Error) -> Self {
+    pub(crate) fn from_db(operation: &'static str, error: sqlx::Error) -> Self {
         let unavailable = match &error {
             sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed => {
                 Self::unavailable("database unavailable")

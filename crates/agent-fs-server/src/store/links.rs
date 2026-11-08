@@ -13,7 +13,7 @@ use super::node::{SnapshotPolicy, delete_node, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 const INSERT_LINK_SQL: &str = "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
              VALUES ($1, $2, 'link', $3, $4, $5, $6, $6) RETURNING id";
@@ -130,7 +130,8 @@ async fn create_link_locked(
         .bind(link.carrier_id)
         .bind(&request.actor)
         .fetch_one(&mut *conn)
-        .await?;
+        .await
+        .db("create_link_locked")?;
     let audit = request.with_audit_fields(json!({
         "target": goal.physical,
         "traverse": traverse,

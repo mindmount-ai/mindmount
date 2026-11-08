@@ -12,7 +12,7 @@ use super::node::{SnapshotPolicy, delete_node, fetch_node};
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 /// Creates a folder node at `physical` that inherits from `acl_node_id`. Anchors exist to
 /// hold a snapshot policy, an ACL, or to be a link target.
@@ -24,7 +24,7 @@ pub async fn insert_anchor(
     snapshots: SnapshotPolicy,
     actor: &str,
 ) -> AppResult<Uuid> {
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, snapshots, created_by, modified_by)
          VALUES ($1, $2, 'dir', $3, $4, $5, $5) RETURNING id",
     )
@@ -34,7 +34,8 @@ pub async fn insert_anchor(
     .bind(Option::<bool>::from(snapshots))
     .bind(actor)
     .fetch_one(&mut *conn)
-    .await?)
+    .await
+    .db("insert_anchor")
 }
 
 /// What happened to an anchor, recorded in its `policy` audit row's context.
@@ -130,7 +131,8 @@ pub async fn put_anchor(
                         .bind(Option::<bool>::from(snapshots))
                         .bind(&request.actor)
                         .execute(&mut *tx)
-                        .await?;
+                        .await
+                        .db("put_anchor")?;
                         node.id
                     }
                     None => {
@@ -234,11 +236,12 @@ pub async fn delete_anchor(
 }
 
 async fn is_link_target(conn: &mut PgConnection, tenant: Uuid, node: Uuid) -> AppResult<bool> {
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND target_id = $2)",
     )
     .bind(tenant)
     .bind(node)
     .fetch_one(&mut *conn)
-    .await?)
+    .await
+    .db("is_link_target")
 }

@@ -4,7 +4,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::auth::Caller;
-use crate::error::AppResult;
+use crate::error::{AppResult, DbContext};
 
 /// The audit context key under which a server-written context keeps the caller's own.
 const CALLER_CONTEXT_FIELD: &str = "caller_context";
@@ -168,7 +168,7 @@ pub async fn record_change(
     request: &RequestContext,
     record: &ChangeRecord<'_>,
 ) -> AppResult<i64> {
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path, acl_node_id,
                               old_acl_node_id, content_sha256, size_bytes, actor, context)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
@@ -187,7 +187,8 @@ pub async fn record_change(
     .bind(&request.actor)
     .bind(&request.context)
     .fetch_one(&mut *conn)
-    .await?)
+    .await
+    .db("record_change")
 }
 
 /// Writes many audit rows of one request in a single statement. Returns each row's
@@ -209,7 +210,7 @@ pub async fn record_changes(
     let old_acl_node_ids: Vec<Option<Uuid>> = records.iter().map(|r| r.old_acl_node_id).collect();
     let content_sha256s: Vec<Option<&[u8]>> = records.iter().map(|r| r.content_sha256).collect();
     let sizes: Vec<Option<i64>> = records.iter().map(|r| r.size_bytes).collect();
-    Ok(sqlx::query_as(
+    sqlx::query_as(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path, acl_node_id,
                               old_acl_node_id, content_sha256, size_bytes, actor, context)
          SELECT $1, $2, r.node_id, r.op, r.path, r.old_path, r.acl_node_id, r.old_acl_node_id,
@@ -234,7 +235,8 @@ pub async fn record_changes(
     .bind(&content_sha256s)
     .bind(&sizes)
     .fetch_all(&mut *conn)
-    .await?)
+    .await
+    .db("record_changes")
 }
 
 pub struct SnapshotRecord<'a> {
@@ -266,7 +268,8 @@ pub async fn record_snapshot(
     .bind(record.content_sha256)
     .bind(record.size_bytes)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .db("record_snapshot")?;
     Ok(())
 }
 

@@ -4,7 +4,7 @@ use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::error::AppResult;
+use crate::error::{AppResult, DbContext};
 
 /// The text hashed into the advisory lock key for `path` (`hashtextextended(key, 0)`).
 pub fn lock_key(tenant: Uuid, path: &str) -> String {
@@ -47,6 +47,7 @@ pub async fn lock_paths(
         .bind(keys)
         .bind(modes)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db("lock_paths")?;
     Ok(())
 }

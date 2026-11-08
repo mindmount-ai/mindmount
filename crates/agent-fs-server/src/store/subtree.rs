@@ -3,7 +3,7 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::error::AppResult;
+use crate::error::{AppResult, DbContext};
 
 /// SQL: `column` is the subtree root `$2` or lies strictly between its descendant bounds `$3`
 /// and `$4` (`FsPath::descendant_bounds`). The bounds are bound parameters, never expressions
@@ -42,7 +42,7 @@ pub async fn subtree(
     root: &FsPath,
 ) -> AppResult<Vec<SubtreeRow>> {
     let (lower, upper) = root.descendant_bounds();
-    Ok(sqlx::query_as(concat!(
+    sqlx::query_as(concat!(
         "SELECT id, path, kind, acl_node_id, content_sha256, size_bytes FROM nodes
          WHERE tenant_id = $1 AND ",
         in_subtree!("path"),
@@ -53,5 +53,6 @@ pub async fn subtree(
     .bind(lower)
     .bind(upper)
     .fetch_all(&mut *conn)
-    .await?)
+    .await
+    .db("subtree")
 }

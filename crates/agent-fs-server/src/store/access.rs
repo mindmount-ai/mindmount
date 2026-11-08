@@ -12,7 +12,7 @@ use super::resolver::Resolved;
 use super::subtree::SubtreeRow;
 use super::write::{NodeBelow, node_below};
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult, Obstruction};
+use crate::error::{AppError, AppResult, DbContext, Obstruction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
@@ -60,7 +60,8 @@ async fn carrier_perm(
     .bind(&caller.principal)
     .bind(&caller.groups)
     .fetch_one(&mut *conn)
-    .await?;
+    .await
+    .db("carrier_perm")?;
     Ok(Perm {
         read: read && caller.scopes.read,
         write: write && caller.scopes.write,
@@ -503,7 +504,8 @@ pub async fn readable_carrier_ids(
     .bind(&caller.principal)
     .bind(&caller.groups)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("readable_carrier_ids")?;
     Ok(Some(ids))
 }
 

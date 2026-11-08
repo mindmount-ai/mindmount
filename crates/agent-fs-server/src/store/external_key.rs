@@ -2,7 +2,7 @@ use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 const UNIQUE_VIOLATION: &str = "23505";
 /// A violation names the partition's index, whose name Postgres derives from the partition
@@ -45,7 +45,8 @@ pub(super) async fn ensure_external_key_free(
             .bind(tenant)
             .bind(key)
             .fetch_optional(&mut *conn)
-            .await?;
+            .await
+            .db("ensure_external_key_free")?;
     match holder {
         Some(path) if path != physical.as_str() => Err(AppError::external_key_conflict(key)),
         _ => Ok(()),
@@ -54,9 +55,13 @@ pub(super) async fn ensure_external_key_free(
 
 /// `ensure_external_key_free` cannot see a concurrent writer's uncommitted claim; the unique
 /// index then rejects ours.
-pub(super) fn external_key_violation(error: sqlx::Error, key: Option<&str>) -> AppError {
+pub(super) fn external_key_violation(
+    operation: &'static str,
+    error: sqlx::Error,
+    key: Option<&str>,
+) -> AppError {
     match key {
         Some(key) if is_external_key_violation(&error) => AppError::external_key_conflict(key),
-        _ => error.into(),
+        _ => AppError::from_db(operation, error),
     }
 }

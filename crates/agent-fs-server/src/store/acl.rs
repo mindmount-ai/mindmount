@@ -15,7 +15,7 @@ use super::node::{NodeRow, SnapshotPolicy, fetch_node, stored_path};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 const TENANT_PRINCIPAL_ID: &str = "*";
 /// Principal ids are part of the entries' primary key, whose btree rows have a size limit.
@@ -82,7 +82,8 @@ pub async fn make_carrier_locked(
                 .bind(tenant)
                 .bind(node.id)
                 .execute(&mut *conn)
-                .await?;
+                .await
+                .db("make_carrier_locked")?;
             (node.id, node.acl_node_id)
         }
         None => {
@@ -95,7 +96,7 @@ pub async fn make_carrier_locked(
             .bind(resolved.physical.as_str())
             .bind(actor)
             .fetch_one(&mut *conn)
-            .await?;
+            .await.db("make_carrier_locked")?;
             (anchor, resolved.carrier_id)
         }
     };
@@ -122,7 +123,8 @@ async fn repoint_descendants(
     .bind(to)
     .bind(from)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .db("repoint_descendants")?;
     Ok(())
 }
 
@@ -147,12 +149,14 @@ pub async fn unmake_carrier_locked(
         .bind(node.id)
         .bind(parent_carrier)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db("unmake_carrier_locked")?;
     sqlx::query("DELETE FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = $2")
         .bind(tenant)
         .bind(node.id)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db("unmake_carrier_locked")?;
     Ok(())
 }
 
@@ -182,7 +186,8 @@ async fn replace_entries(
         .bind(tenant)
         .bind(carrier)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db("replace_entries")?;
     let principal_types: Vec<&str> = entries
         .iter()
         .map(|entry| entry.principal_type.as_str())
@@ -208,7 +213,8 @@ async fn replace_entries(
     .bind(&can_write)
     .bind(actor)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .db("replace_entries")?;
     Ok(())
 }
 
@@ -224,7 +230,8 @@ async fn load_entries(
     .bind(tenant)
     .bind(carrier)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("load_entries")?;
     rows.into_iter()
         .map(|(principal_type, principal_id, can_read, can_write)| {
             Ok(AclEntry {
@@ -388,7 +395,8 @@ async fn remove_anchor_if_unused(
     .bind(tenant)
     .bind(node.id)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .db("remove_anchor_if_unused")?;
     Ok(removed.rows_affected() > 0)
 }
 
@@ -408,7 +416,7 @@ pub async fn readable_carriers_within_paths(
         .collect();
     let (lower, upper): (Vec<String>, Vec<String>) =
         allowed.iter().map(FsPath::descendant_bounds).unzip();
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "SELECT id FROM nodes
          WHERE tenant_id = $1 AND path = ANY($2) AND id = acl_node_id
            AND ($5::uuid[] IS NULL OR id = ANY($5))
@@ -423,7 +431,8 @@ pub async fn readable_carriers_within_paths(
     .bind(&upper)
     .bind(readable)
     .fetch_all(&mut *conn)
-    .await?)
+    .await
+    .db("readable_carriers_within_paths")
 }
 
 /// The carriers `caller` can read, narrowed to the token's `paths` when it has them.

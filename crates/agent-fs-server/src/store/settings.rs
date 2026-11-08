@@ -6,7 +6,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::config::TenantDefaults;
 use crate::db::Db;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 use super::idempotency::to_json;
 
@@ -45,7 +45,8 @@ pub async fn get(db: &Db, tenant: Uuid) -> AppResult<TenantSettings> {
     let value: serde_json::Value = sqlx::query_scalar("SELECT settings FROM tenants WHERE id = $1")
         .bind(tenant)
         .fetch_one(db.pool())
-        .await?;
+        .await
+        .db("get")?;
     serde_json::from_value(value)
         .map_err(|error| AppError::internal_from("decoding the stored settings", error))
 }
@@ -58,7 +59,8 @@ pub async fn put(state: &AppState, tenant: Uuid, settings: &TenantSettings) -> A
         .bind(tenant)
         .bind(stored)
         .execute(state.db.pool())
-        .await?;
+        .await
+        .db("put")?;
     state.tenants.invalidate_settings(tenant);
     Ok(())
 }
