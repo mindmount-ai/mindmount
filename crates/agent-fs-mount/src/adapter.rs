@@ -24,12 +24,6 @@ use crate::core::MountCore;
 use crate::errno::Errno;
 use crate::notify::KernelNotifier;
 
-const SECTOR_BYTES: u64 = 512;
-/// Every inode keeps generation 0: inode numbers are never reused within a mount.
-const GENERATION: Generation = Generation(0);
-/// `inval_inode` offset that drops attributes only (see `KernelNotifier`).
-const ATTRIBUTES_ONLY: i64 = -1;
-/// The inode number of a negative entry (FUSE caches "not found" for its TTL).
 impl From<INodeNo> for Ino {
     fn from(ino: INodeNo) -> Self {
         Self(ino.0)
@@ -54,6 +48,12 @@ impl From<Fh> for FileHandle {
     }
 }
 
+const SECTOR_BYTES: u64 = 512;
+/// Every inode keeps generation 0: inode numbers are never reused within a mount.
+const GENERATION: Generation = Generation(0);
+/// `inval_inode` offset that drops attributes only (see `KernelNotifier`).
+const ATTRIBUTES_ONLY: i64 = -1;
+/// The inode number of a negative entry (FUSE caches "not found" for its TTL).
 const NEGATIVE_INO: INodeNo = INodeNo(0);
 /// Kernel read-ahead asked for at `init`. The kernel never raises it above the value it
 /// offers (its block-device read-ahead, 128 KiB by default), so the offer is the usual cap.
