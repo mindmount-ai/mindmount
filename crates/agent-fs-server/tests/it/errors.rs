@@ -1,7 +1,10 @@
 use crate::common;
+use crate::common::TestApp;
 
+use agent_fs_proto::api::LookupRequest;
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_server::error::AppError;
+use reqwest::Method;
 
 /// Deadlock, serialization failure, lock not available, query cancelled.
 const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", "57014"];
@@ -62,4 +65,29 @@ async fn a_failing_query_names_the_store_function_that_ran_it() {
     .await
     .unwrap_err();
     assert!(error.report().contains("fetch_node"), "{}", error.report());
+}
+
+/// A stored path that breaks the path rules is a broken invariant: loading its row fails as an
+/// internal error, never as an answer about the request.
+#[tokio::test]
+async fn a_bad_stored_path_is_an_internal_error_at_load() {
+    let app = TestApp::spawn().await;
+    app.owner_sql(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256, size_bytes, created_by, modified_by)
+         SELECT $1, 'no-leading-slash', 'file', acl_node_id, 'bad:1', 'x', sha256('x'::bytea), 1, 't', 't'
+         FROM nodes WHERE tenant_id = $1 AND path = '/'",
+    )
+    .await;
+    let request = LookupRequest {
+        node_ids: None,
+        external_keys: Some(vec!["bad:1".into()]),
+    };
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/lookup")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(response, 500, ErrorCode::Internal).await;
 }

@@ -9,7 +9,7 @@ use sqlx::PgConnection;
 use super::access::{Access, Need, Target};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{LinkRow, stored_path};
+use super::node::LinkRow;
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
@@ -101,31 +101,19 @@ async fn record_folder_delete(
     rows: &[SubtreeRow],
     outside_links: &[LinkRow],
 ) -> AppResult<()> {
-    let row_paths = rows
-        .iter()
-        .map(|row| stored_path(&row.path))
-        .collect::<AppResult<Vec<_>>>()?;
-    let link_paths = outside_links
-        .iter()
-        .map(|link| stored_path(&link.path))
-        .collect::<AppResult<Vec<_>>>()?;
-    let inside = rows
-        .iter()
-        .zip(&row_paths)
-        .map(|(row, path)| match row.kind {
-            NodeKind::Link => ChangeRecord::unlink(row.id, path, row.carrier_id),
-            NodeKind::File | NodeKind::Dir => ChangeRecord::delete(
-                row.id,
-                path,
-                row.carrier_id,
-                row.content_sha256,
-                row.size_bytes,
-            ),
-        });
+    let inside = rows.iter().map(|row| match row.kind {
+        NodeKind::Link => ChangeRecord::unlink(row.id, &row.path, row.carrier_id),
+        NodeKind::File | NodeKind::Dir => ChangeRecord::delete(
+            row.id,
+            &row.path,
+            row.carrier_id,
+            row.content_sha256,
+            row.size_bytes,
+        ),
+    });
     let outside = outside_links
         .iter()
-        .zip(&link_paths)
-        .map(|(link, path)| ChangeRecord::unlink(link.id, path, link.carrier_id));
+        .map(|link| ChangeRecord::unlink(link.id, &link.path, link.carrier_id));
     let records: Vec<ChangeRecord<'_>> = inside.chain(outside).collect();
     record_changes(conn, tenant, request, &records).await?;
     Ok(())

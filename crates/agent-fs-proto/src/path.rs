@@ -255,6 +255,39 @@ impl From<FsPath> for String {
     }
 }
 
+/// A stored path decodes straight into `FsPath`, so a row holds a parsed path. A stored path
+/// that breaks the rules is a broken invariant: decoding fails, and sqlx names the column.
+#[cfg(feature = "sqlx")]
+mod sql {
+    use sqlx::error::BoxDynError;
+    use sqlx::{Database, Decode, Type};
+
+    use super::FsPath;
+
+    impl<DB: Database> Type<DB> for FsPath
+    where
+        String: Type<DB>,
+    {
+        fn type_info() -> DB::TypeInfo {
+            <String as Type<DB>>::type_info()
+        }
+
+        fn compatible(ty: &DB::TypeInfo) -> bool {
+            <String as Type<DB>>::compatible(ty)
+        }
+    }
+
+    impl<'r, DB: Database> Decode<'r, DB> for FsPath
+    where
+        String: Decode<'r, DB>,
+    {
+        fn decode(value: <DB as Database>::ValueRef<'r>) -> Result<Self, BoxDynError> {
+            let raw = <String as Decode<'r, DB>>::decode(value)?;
+            Ok(FsPath::parse(&raw)?)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

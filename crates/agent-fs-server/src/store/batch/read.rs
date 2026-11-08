@@ -16,7 +16,7 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, Need, Perm, check_requested_path};
 use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
-use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
+use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
 
 /// Files fetched per query while walking a prefix.
@@ -475,7 +475,7 @@ async fn read_prefix(
         .db("read_prefix")?;
         let Some(last) = page.last() else { break };
         // Rows left out below (hidden links) still advance the walk; only a short page ends it.
-        after = last.node.path.clone();
+        after = last.node.path.as_str().to_owned();
         let full_page = page.len() as i64 == PREFIX_PAGE;
 
         let mut candidates = Vec::with_capacity(page.len());
@@ -486,7 +486,7 @@ async fn read_prefix(
             }
             let can_write = access.perm(&mut tx, row.node.carrier_id).await?.write;
             candidates.push(Candidate::Entry {
-                shown: stored_path(&row.node.path)?.rebase(&resolved.physical, prefix),
+                shown: row.node.path.rebase(&resolved.physical, prefix),
                 node: &row.node,
                 can_write,
                 content_bytes: row

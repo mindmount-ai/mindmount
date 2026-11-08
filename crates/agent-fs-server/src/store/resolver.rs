@@ -82,7 +82,7 @@ async fn rows_at(
     conn: &mut PgConnection,
     tenant: TenantId,
     paths: &[String],
-) -> AppResult<HashMap<String, NodeRow>> {
+) -> AppResult<HashMap<FsPath, NodeRow>> {
     let rows = fetch_nodes_at(conn, tenant, paths).await?;
     Ok(rows
         .into_iter()
@@ -94,7 +94,7 @@ async fn chain_rows(
     conn: &mut PgConnection,
     tenant: TenantId,
     path: &FsPath,
-) -> AppResult<HashMap<String, NodeRow>> {
+) -> AppResult<HashMap<FsPath, NodeRow>> {
     let chain: Vec<String> = path
         .ancestors_and_self()
         .iter()
@@ -121,13 +121,13 @@ fn evaluate_chain(
     requested: &FsPath,
     physical: &FsPath,
     traversed_links: &[TraversedLink],
-    rows: &HashMap<String, NodeRow>,
+    rows: &HashMap<FsPath, NodeRow>,
     follow_final: FollowFinal,
 ) -> AppResult<ChainOutcome> {
     let chain = physical.ancestors_and_self();
     let last = chain.len() - 1;
     for (depth, step) in chain.iter().enumerate() {
-        let Some(row) = rows.get(step.as_str()) else {
+        let Some(row) = rows.get(step) else {
             continue;
         };
         let is_final = depth == last;
@@ -164,12 +164,12 @@ fn evaluate_chain(
     let deepest = chain
         .iter()
         .rev()
-        .find_map(|step| rows.get(step.as_str()))
+        .find_map(|step| rows.get(step))
         .ok_or_else(|| AppError::internal("tenant has no root anchor"))?;
     let keeps_snapshots = chain
         .iter()
         .rev()
-        .filter_map(|step| rows.get(step.as_str()))
+        .filter_map(|step| rows.get(step))
         .find(|row| row.kind == NodeKind::Dir && row.snapshots != SnapshotPolicy::Inherit)
         .is_some_and(|row| row.snapshots == SnapshotPolicy::On);
     Ok(ChainOutcome::Done {
@@ -205,7 +205,7 @@ pub async fn resolve(
             } => {
                 return Ok(Resolved {
                     requested: requested.clone(),
-                    node: rows.remove(physical.as_str()),
+                    node: rows.remove(&physical),
                     physical,
                     carrier_id,
                     keeps_snapshots,
@@ -271,7 +271,7 @@ pub async fn resolve_each(
             }) => Ok(Resolved {
                 requested: path.clone(),
                 physical: path.clone(),
-                node: rows.get(path.as_str()).cloned(),
+                node: rows.get(path).cloned(),
                 carrier_id,
                 keeps_snapshots,
                 traversed_links: Vec::new(),
@@ -310,7 +310,7 @@ mod tests {
     ) -> NodeRow {
         NodeRow {
             id: NodeId::new_v4(),
-            path: path.to_owned(),
+            path: p(path),
             kind,
             target_id: None,
             target: None,
@@ -331,7 +331,7 @@ mod tests {
         }
     }
 
-    fn rows(nodes: Vec<NodeRow>) -> HashMap<String, NodeRow> {
+    fn rows(nodes: Vec<NodeRow>) -> HashMap<FsPath, NodeRow> {
         nodes
             .into_iter()
             .map(|node| (node.path.clone(), node))
@@ -340,7 +340,7 @@ mod tests {
 
     fn evaluate(
         path: &str,
-        rows: &HashMap<String, NodeRow>,
+        rows: &HashMap<FsPath, NodeRow>,
         follow_final: FollowFinal,
     ) -> AppResult<ChainOutcome> {
         evaluate_chain(&p(path), &p(path), &[], rows, follow_final)

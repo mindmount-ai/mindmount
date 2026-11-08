@@ -102,7 +102,7 @@ async fn folder_link_rewrites_to_the_target() {
     .await
     .unwrap();
     assert_eq!(resolved.physical, p("/conv/c1/notes.md"));
-    assert_eq!(resolved.node.unwrap().path, "/conv/c1/notes.md");
+    assert_eq!(resolved.node.unwrap().path, p("/conv/c1/notes.md"));
     assert_eq!(resolved.traversed_links.len(), 1);
     assert_eq!(
         resolved.traversed_links[0].link_path,

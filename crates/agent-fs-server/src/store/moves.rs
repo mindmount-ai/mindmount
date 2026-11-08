@@ -11,7 +11,7 @@ use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_changes};
 use super::files::delete_file_locked;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
-use super::node::{NodeRow, locked_version, stored_path};
+use super::node::{NodeRow, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
@@ -120,7 +120,7 @@ async fn any_descendant(
     conn: &mut PgConnection,
     tenant: TenantId,
     root: &FsPath,
-) -> AppResult<Option<(CarrierId, String)>> {
+) -> AppResult<Option<(CarrierId, FsPath)>> {
     let (lower, upper) = root.descendant_bounds();
     sqlx::query_as(
         "SELECT acl_node_id, path FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
@@ -155,7 +155,7 @@ async fn check_destination(
     if let Some((carrier_id, path)) =
         any_descendant(conn, access.tenant, &destination.physical).await?
     {
-        let obstruction = destination.obstruction(carrier_id, stored_path(&path)?);
+        let obstruction = destination.obstruction(carrier_id, path);
         return Err(AppError::already_exists(&destination.requested).obstructed_by(obstruction));
     }
     access.check(conn, destination, Need::Write).await?;
@@ -185,7 +185,7 @@ fn check_rebased_lengths(
     source: &FsPath,
     destination: &FsPath,
 ) -> AppResult<()> {
-    let Some(longest) = rows.iter().map(|row| row.path.len()).max() else {
+    let Some(longest) = rows.iter().map(|row| row.path.as_str().len()).max() else {
         return Ok(());
     };
     if longest - source.as_str().len() + destination.as_str().len() > MAX_PATH_BYTES {
@@ -245,7 +245,7 @@ async fn reject_link_inside_its_target(
 ) -> AppResult<()> {
     let root = &destination.physical;
     let (lower, upper) = root.descendant_bounds();
-    let pairs: Vec<(String, String, CarrierId)> = sqlx::query_as(LINKS_IN_SUBTREE_SQL)
+    let pairs: Vec<(FsPath, FsPath, CarrierId)> = sqlx::query_as(LINKS_IN_SUBTREE_SQL)
         .bind(tenant)
         .bind(root.as_str())
         .bind(&lower)
@@ -254,8 +254,7 @@ async fn reject_link_inside_its_target(
         .await
         .db("reject_link_inside_its_target")?;
     for (link, target, target_carrier) in pairs {
-        let target = stored_path(&target)?;
-        if stored_path(&link)?.is_same_or_descendant_of(&target) {
+        if link.is_same_or_descendant_of(&target) {
             return Err(AppError::invalid_request(
                 "the move would leave a link inside its own target",
             )
@@ -274,21 +273,17 @@ async fn record_moves(
     rows: &[SubtreeRow],
     rebase: &Rebase<'_>,
 ) -> AppResult<()> {
-    let old_paths = rows
+    let new_paths: Vec<FsPath> = rows
         .iter()
-        .map(|row| stored_path(&row.path))
-        .collect::<AppResult<Vec<_>>>()?;
-    let new_paths: Vec<FsPath> = old_paths
-        .iter()
-        .map(|old| old.rebase(rebase.source, rebase.destination))
+        .map(|row| row.path.rebase(rebase.source, rebase.destination))
         .collect();
     let records: Vec<ChangeRecord<'_>> = rows
         .iter()
-        .zip(old_paths.iter().zip(&new_paths))
-        .map(|(row, (old_path, path))| {
+        .zip(&new_paths)
+        .map(|(row, path)| {
             ChangeRecord::moved(
                 row.id,
-                old_path,
+                &row.path,
                 path,
                 CarrierChange {
                     from: row.carrier_id,
@@ -487,11 +482,12 @@ async fn remember_move(
 mod tests {
     use agent_fs_proto::error::ErrorCode;
     use agent_fs_proto::ids::NodeId;
+    use agent_fs_proto::path::MAX_SEGMENT_BYTES;
     use uuid::Uuid;
 
     use super::*;
 
-    fn row(path: String) -> SubtreeRow {
+    fn row(path: FsPath) -> SubtreeRow {
         SubtreeRow {
             id: NodeId::new(Uuid::nil()),
             path,
@@ -502,12 +498,23 @@ mod tests {
         }
     }
 
+    /// A path under `/s` of exactly `len` bytes, in segments short enough to parse.
+    fn path_under_s(len: usize) -> FsPath {
+        let mut raw = String::from("/s");
+        while raw.len() < len {
+            let segment = (len - raw.len() - 1).min(MAX_SEGMENT_BYTES);
+            raw.push('/');
+            raw.push_str(&"x".repeat(segment));
+        }
+        FsPath::parse(&raw).unwrap()
+    }
+
     #[test]
     fn a_rebase_may_reach_the_path_limit_but_not_pass_it() {
         // "/s" -> "/dd" adds one byte to every moved path.
         let (source, destination) = (FsPath::parse("/s").unwrap(), FsPath::parse("/dd").unwrap());
-        let at_limit = row(format!("/s/{}", "x".repeat(MAX_PATH_BYTES - 4)));
-        let over = row(format!("/s/{}", "x".repeat(MAX_PATH_BYTES - 3)));
+        let at_limit = row(path_under_s(MAX_PATH_BYTES - 1));
+        let over = row(path_under_s(MAX_PATH_BYTES));
         assert!(check_rebased_lengths(&[], &source, &destination).is_ok());
         assert!(check_rebased_lengths(&[at_limit], &source, &destination).is_ok());
         let error = check_rebased_lengths(&[over], &source, &destination).unwrap_err();

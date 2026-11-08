@@ -14,7 +14,6 @@ use super::access::{Access, Need, check_requested_path, paths_allow};
 use super::audit::ChangeOp;
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use super::media::guess_media_type;
-use super::node::stored_path;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
 use super::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
@@ -74,8 +73,8 @@ struct ChangeRow {
     operation_id: OperationId,
     node_id: NodeId,
     op: ChangeOp,
-    path: String,
-    old_path: Option<String>,
+    path: FsPath,
+    old_path: Option<FsPath>,
     #[sqlx(rename = "acl_node_id")]
     carrier_id: CarrierId,
     #[sqlx(rename = "old_acl_node_id")]
@@ -196,8 +195,8 @@ fn visible_entry(
     row: ChangeRow,
 ) -> AppResult<Option<ChangeEntry>> {
     let can_read = |carrier_id: CarrierId| readable.is_none_or(|ids| ids.contains(&carrier_id));
-    let path = stored_path(&row.path)?;
-    let old_path = row.old_path.as_deref().map(stored_path).transpose()?;
+    let path = row.path;
+    let old_path = row.old_path;
 
     let show_path = can_read(row.carrier_id)
         && row.current_acl.is_none_or(can_read)
@@ -245,7 +244,13 @@ fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResul
     let Some(target) = fields.get(LINK_TARGET_FIELD) else {
         return Ok(());
     };
-    let target = target.as_str().map(stored_path).transpose()?;
+    let target = target
+        .as_str()
+        .map(|raw| {
+            FsPath::parse(raw)
+                .map_err(|error| AppError::internal_from("the target a link row recorded", error))
+        })
+        .transpose()?;
     let shown =
         caller.bypasses_acl() && target.is_some_and(|target| paths_allow(caller, &[&target]));
     if !shown {
@@ -262,7 +267,7 @@ pub struct SnapshotRow {
     /// The node's carrier when the snapshot was taken.
     #[sqlx(rename = "acl_node_id")]
     pub carrier_id: CarrierId,
-    pub recorded_path: String,
+    pub recorded_path: FsPath,
     pub content: Option<String>,
     pub blob_sha256: Option<Sha256>,
     pub content_sha256: Sha256,
@@ -298,8 +303,8 @@ fn change_not_found() -> AppError {
 
 /// Whether the token's `paths` cover where the snapshot was taken. Applies to `fs:admin`
 /// too: admin bypasses the ACL, never `paths`.
-fn recorded_path_allowed(caller: &Caller, recorded_path: &str) -> AppResult<bool> {
-    Ok(paths_allow(caller, &[&stored_path(recorded_path)?]))
+fn recorded_path_allowed(caller: &Caller, recorded_path: &FsPath) -> bool {
+    paths_allow(caller, &[recorded_path])
 }
 
 /// Snapshot `change_id`, or `None` when it does not exist or the caller may not see it: its
@@ -320,7 +325,7 @@ pub(crate) async fn visible_snapshot(
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
-    if !recorded_path_allowed(access.caller, &snapshot.recorded_path)? {
+    if !recorded_path_allowed(access.caller, &snapshot.recorded_path) {
         return Ok(None);
     }
     if !access.can_read(conn, snapshot.carrier_id).await? {
@@ -349,7 +354,7 @@ async fn load_snapshot(
 struct VersionRow {
     change_id: ChangeId,
     op: ChangeOp,
-    recorded_path: String,
+    recorded_path: FsPath,
     created_at: DateTime<Utc>,
     actor: String,
     size_bytes: i64,
@@ -404,7 +409,7 @@ pub async fn list_versions(
 
     let mut versions = Vec::with_capacity(rows.len());
     for row in rows {
-        if recorded_path_allowed(caller, &row.recorded_path)? {
+        if recorded_path_allowed(caller, &row.recorded_path) {
             versions.push(VersionEntry {
                 change_id: row.change_id,
                 op: row.op,
@@ -489,7 +494,7 @@ async fn current_location(
     caller: &Caller,
     node_id: NodeId,
 ) -> AppResult<(FsPath, Version)> {
-    let current: Option<(String, Version)> =
+    let current: Option<(FsPath, Version)> =
         sqlx::query_as("SELECT path, version FROM nodes WHERE tenant_id = $1 AND id = $2")
             .bind(tenant)
             .bind(node_id)
@@ -497,8 +502,7 @@ async fn current_location(
             .await
             .db("current_location")?;
     let no_current_path = || AppError::invalid_request("the file has no current path; set path");
-    let (current, version) = current.ok_or_else(no_current_path)?;
-    let path = stored_path(&current)?;
+    let (path, version) = current.ok_or_else(no_current_path)?;
     if !paths_allow(caller, &[&path]) {
         return Err(no_current_path());
     }
@@ -555,8 +559,8 @@ mod tests {
             operation_id: OperationId::new(Uuid::nil()),
             node_id: NodeId::new(Uuid::nil()),
             op: ChangeOp::Move,
-            path: "/pub/x.md".into(),
-            old_path: Some("/team/x.md".into()),
+            path: FsPath::parse("/pub/x.md").unwrap(),
+            old_path: Some(FsPath::parse("/team/x.md").unwrap()),
             carrier_id: public,
             old_carrier_id: Some(team),
             current_acl: None,

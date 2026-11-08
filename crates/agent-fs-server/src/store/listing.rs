@@ -221,7 +221,7 @@ pub(crate) async fn visible_children(
     // as implicit can still have a row: an anchor the caller cannot read.
     let mut rows: HashMap<String, NodeRow> = rows
         .into_iter()
-        .map(|row| (row.path.rsplit('/').next().unwrap_or("").to_owned(), row))
+        .map(|row| (row.path.name().to_owned(), row))
         .collect();
 
     let mut visible = Vec::with_capacity(children.len());

@@ -11,7 +11,7 @@ use super::access::{Access, readable_carrier_ids};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{NodeRow, SnapshotPolicy, fetch_node, stored_path};
+use super::node::{NodeRow, SnapshotPolicy, fetch_node};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -141,7 +141,7 @@ pub async fn unmake_carrier_locked(
     repoint_descendants(
         conn,
         tenant,
-        &stored_path(&node.path)?,
+        &node.path,
         node.id.as_carrier(),
         parent_carrier,
     )
@@ -495,7 +495,7 @@ pub async fn get_acl(
     tx.commit().await?;
     Ok(AclResponse {
         path: path.clone(),
-        carrier_path: stored_path(&carrier_node.path)?,
+        carrier_path: carrier_node.path,
         carrier_id: carrier_node.id.as_carrier(),
         explicit: resolved.node.is_some_and(|node| node.id == carrier_node.id),
         entries,

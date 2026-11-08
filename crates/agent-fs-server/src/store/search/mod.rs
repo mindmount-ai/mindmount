@@ -18,7 +18,7 @@ use sqlx::PgConnection;
 
 use super::access::{Access, check_requested_path, paths_allow};
 use super::budget::{BudgetOutcome, limit_statement_time, ran_out_of_time, within_budget};
-use super::node::{LinkTarget, stored_path};
+use super::node::LinkTarget;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::auth::Caller;
 use crate::config::Limits;
@@ -91,7 +91,7 @@ LIMIT $8
 
 /// A row of `SCOPES_SQL`: physical path, virtual path, bounds, and the link target's
 /// carrier (`None` for the root).
-type ScopeRow = (String, String, String, String, Option<CarrierId>);
+type ScopeRow = (FsPath, String, String, String, Option<CarrierId>);
 
 /// Opens the folder a search starts from, in the concealment order: the token's `paths` on
 /// the requested path, the route (links on the way, `paths` on the physical path), then the
@@ -222,8 +222,7 @@ async fn visible_scopes(
     let rows_fetched = rows.len();
     let mut allowed: Vec<SearchScope> = Vec::new();
     let mut dropped: Vec<FsPath> = Vec::new();
-    for (phys, virt, lo, hi, target_carrier) in rows {
-        let physical = stored_path(&phys)?;
+    for (physical, virt, lo, hi, target_carrier) in rows {
         // A virtual path past the length limit cannot be named, nor can anything under it.
         let Ok(virtual_path) = FsPath::parse(&virt) else {
             continue;

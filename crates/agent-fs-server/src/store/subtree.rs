@@ -29,7 +29,7 @@ pub(crate) use in_subtree;
 #[derive(sqlx::FromRow)]
 pub struct SubtreeRow {
     pub id: NodeId,
-    pub path: String,
+    pub path: FsPath,
     pub kind: NodeKind,
     #[sqlx(rename = "acl_node_id")]
     pub carrier_id: CarrierId,

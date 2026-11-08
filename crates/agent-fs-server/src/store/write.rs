@@ -13,7 +13,7 @@ use super::blob_rows::claim_blob;
 use super::external_key::{ensure_external_key_free, external_key_violation};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{NodeRow, fetch_node, locked_version, stored_path};
+use super::node::{NodeRow, fetch_node, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
@@ -121,7 +121,7 @@ pub async fn nodes_below(
         .map(|path| path.descendant_bounds())
         .unzip();
     let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
-    let rows: Vec<(String, CarrierId, String)> = sqlx::query_as(
+    let rows: Vec<(String, CarrierId, FsPath)> = sqlx::query_as(
         "SELECT u.p, d.acl_node_id, d.path
          FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
          CROSS JOIN LATERAL (
@@ -138,17 +138,10 @@ pub async fn nodes_below(
     .fetch_all(&mut *conn)
     .await
     .db("nodes_below")?;
-    rows.into_iter()
-        .map(|(new_path, carrier_id, path)| {
-            Ok((
-                new_path,
-                NodeBelow {
-                    carrier_id,
-                    path: stored_path(&path)?,
-                },
-            ))
-        })
-        .collect()
+    Ok(rows
+        .into_iter()
+        .map(|(new_path, carrier_id, path)| (new_path, NodeBelow { carrier_id, path }))
+        .collect())
 }
 
 /// `nodes_below` for one path.

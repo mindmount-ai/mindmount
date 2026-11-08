@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
 
-use crate::error::{AppError, AppResult, DbContext};
+use crate::error::{AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
 
 /// Every node column except `content`, plus the link target's path, carrier and kind.
@@ -59,7 +59,7 @@ pub struct LinkTarget {
 pub struct NodeRow {
     pub id: NodeId,
     /// The physical path, as stored.
-    pub path: String,
+    pub path: FsPath,
     pub kind: NodeKind,
     /// For a link, the node it points at.
     pub target_id: Option<NodeId>,
@@ -119,16 +119,12 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
 
 /// The target columns of `NODE_COLUMNS`, which the join sets exactly when the row is a link.
 fn link_target(row: &PgRow) -> sqlx::Result<Option<LinkTarget>> {
-    let path: Option<String> = row.try_get("target_path")?;
+    let path: Option<FsPath> = row.try_get("target_path")?;
     let carrier_id: Option<CarrierId> = row.try_get("target_carrier")?;
     let kind: Option<NodeKind> = row.try_get("target_kind")?;
     let (Some(path), Some(carrier_id), Some(kind)) = (path, carrier_id, kind) else {
         return Ok(None);
     };
-    let path = FsPath::parse(&path).map_err(|error| sqlx::Error::ColumnDecode {
-        index: "target_path".to_owned(),
-        source: Box::new(error),
-    })?;
     Ok(Some(LinkTarget {
         path,
         carrier_id,
@@ -165,10 +161,6 @@ impl NodeRow {
             metadata: Some(self.metadata.clone()),
         }
     }
-}
-
-pub(crate) fn stored_path(raw: &str) -> AppResult<FsPath> {
-    FsPath::parse(raw).map_err(|error| AppError::internal_from("parsing a stored path", error))
 }
 
 /// A `SELECT` of `NODE_COLUMNS` over the tenant's (`$1`) nodes. `condition` follows the tenant
@@ -245,7 +237,7 @@ pub(crate) async fn delete_node(
 #[derive(sqlx::FromRow)]
 pub(crate) struct LinkRow {
     pub id: NodeId,
-    pub path: String,
+    pub path: FsPath,
     #[sqlx(rename = "acl_node_id")]
     pub carrier_id: CarrierId,
 }

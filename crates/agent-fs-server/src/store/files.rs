@@ -9,7 +9,7 @@ use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::blob_rows::blob_object_key;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{LinkRow, NodeRow, delete_node, locked_version, stored_path};
+use super::node::{LinkRow, NodeRow, delete_node, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use crate::app::AppState;
@@ -137,12 +137,11 @@ pub async fn delete_file_locked(
     )
     .await?;
     for link in &links {
-        let link_path = stored_path(&link.path)?;
         record_change(
             conn,
             tenant,
             request,
-            &ChangeRecord::unlink(link.id, &link_path, link.carrier_id),
+            &ChangeRecord::unlink(link.id, &link.path, link.carrier_id),
         )
         .await?;
     }
