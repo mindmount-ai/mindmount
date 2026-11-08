@@ -153,7 +153,7 @@ Exit status: 0 on success, 1 on a request or I/O error, 2 on a usage error (clap
 also with `--json`). Errors go to stderr: `<code>: <message>` for a server error (for
 example `not_found: /docs/a.txt`), `error: <message>` for a client error. With `--json`,
 a request error is the server's error body, or `{"code": "client_error", "message": ...}`.
-`cat` of several paths prints the ones it can read and exits 1 if any failed.
+`cat` of several paths prints the ones it can read and exits 1 if any failed. A closed stdout (`agent-fs ls / | head -1`) is not an error: the command stops and exits 0.
 
 ## Concepts
 

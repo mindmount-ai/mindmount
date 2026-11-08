@@ -185,6 +185,7 @@ Rules:
     `not_found: /docs/a.txt`), otherwise `error: <message>`.
   - `--json`: the server's `ApiError` body when there is one; otherwise
     `{"code": "client_error", "message": "..."}`.
+- A closed stdout (`| head`) is not an error: the command stops quietly and exits 0.
 - Usage errors (bad flags, a bad ACL entry, an unknown settings key) are found before any
   request. They print clap's text, also with `--json`, and exit with status 2, clap's
   default. A caller tells them apart by the exit status; serializing them would mean

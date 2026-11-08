@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use agent_fs_server::config::Config;
 use clap::{CommandFactory, Parser, Subcommand};
 use commands::Respond;
-use output::{Printer, Reported};
+use output::{Printer, Reported, StdoutClosed};
 
 mod commands;
 mod lifecycle;
@@ -105,6 +105,8 @@ async fn respond(
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader of stdout took what it wanted (`| head`): not a failure.
+        Err(error) if error.is::<StdoutClosed>() => ExitCode::SUCCESS,
         Err(error) => {
             if !error.is::<Reported>() {
                 printer.error(&error);
