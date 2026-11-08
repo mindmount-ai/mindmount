@@ -57,23 +57,36 @@ pub struct LinkTarget {
     pub kind: NodeKind,
 }
 
+/// One row of `nodes` as `NODE_COLUMNS` loads it: everything but the content.
 #[derive(Debug, Clone)]
 pub struct NodeRow {
     pub id: Uuid,
+    /// The physical path, as stored.
     pub path: String,
     pub kind: NodeKind,
+    /// For a link, the node it points at.
     pub target_id: Option<Uuid>,
     /// The link's target, loaded with the link (`NODE_COLUMNS`); `None` for other nodes.
     pub target: Option<LinkTarget>,
+    /// For a link, whether searches and tree walks go on into its target.
     pub traverse: Option<bool>,
+    /// The carrier whose ACL entries govern the node; the node itself when it carries entries.
     pub acl_node_id: Uuid,
+    /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
+    /// For a blob file, the digest naming its blob; `None` for inline content.
     pub blob_sha256: Option<Vec<u8>>,
+    /// For a file, the SHA-256 of its content.
     pub content_sha256: Option<Vec<u8>>,
+    /// For a file, the content's length in bytes.
     pub size_bytes: Option<i64>,
     pub media_type: Option<String>,
+    /// Starts at 1 and grows by one on every content or metadata write; with `id` it makes
+    /// the ETag.
     pub version: i64,
+    /// For an anchor, its snapshot policy; `Inherit` on every other node.
     pub snapshots: SnapshotPolicy,
+    /// The caller's JSON object for the node.
     pub metadata: serde_json::Value,
     pub created_by: String,
     pub modified_by: String,
@@ -172,6 +185,7 @@ pub fn nodes_at_paths_sql() -> String {
     select_nodes("n.path = ANY($2)")
 }
 
+/// The node row `id`; an error when it does not exist.
 pub async fn fetch_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<NodeRow> {
     Ok(
         sqlx::query_as(sqlx::AssertSqlSafe(select_nodes("n.id = $2")))
@@ -247,6 +261,8 @@ pub async fn has_descendants(
         .await?)
 }
 
+/// The node's current version, row-locked (`FOR UPDATE`) so that it cannot change before the
+/// transaction ends. Preconditions compare against it.
 pub(crate) async fn locked_version(
     conn: &mut PgConnection,
     tenant: Uuid,

@@ -22,12 +22,19 @@ use crate::blobs::{BlobKey, BlobStore};
 use crate::error::{AppError, AppResult};
 use crate::ingest::{Ingested, Stored};
 
+/// One file write, as `commit_write` and `write_locked` take it.
 pub struct WriteRequest<'a> {
+    /// The requested path; links on the way and a link at the path are followed.
     pub path: &'a FsPath,
+    /// The new content, already ingested (inline text or an uploaded blob).
     pub content: &'a Ingested,
+    /// Replaces the stored media type; `None` keeps it (a new file then has none).
     pub media_type: Option<String>,
+    /// Replaces the stored metadata object; `None` keeps it (a new file gets `{}`).
     pub metadata: Option<serde_json::Value>,
+    /// Sets the external key; `None` keeps the stored one.
     pub external_key: Option<String>,
+    /// What the file must be for the write to go ahead.
     pub precondition: Precondition,
     pub kind: WriteKind,
 }
@@ -258,6 +265,9 @@ async fn remember_write(
     .await
 }
 
+/// Writes `write` in one locked transaction: the route and write checks, the precondition,
+/// the content, its audit row and snapshot, and the answer under the request's idempotency
+/// key. The caller must hold `fs:write`.
 pub async fn commit_write(
     state: &AppState,
     tenant: Uuid,

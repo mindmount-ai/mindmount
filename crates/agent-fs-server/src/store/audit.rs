@@ -45,14 +45,23 @@ impl RequestContext {
     }
 }
 
+/// One row of the change log, before it is written.
 pub struct ChangeRecord<'a> {
+    /// The node the change is about; it may be gone when the log is read.
     pub node_id: Uuid,
     pub op: ChangeOp,
+    /// The node's physical path after the change.
     pub path: &'a FsPath,
+    /// For a move, the physical path before it.
     pub old_path: Option<&'a FsPath>,
+    /// The node's carrier after the change; the log shows the row to callers who can read it.
     pub acl_node_id: Uuid,
+    /// The carrier before the change: set for a move, and for an ACL or anchor change that
+    /// moved the node to another carrier.
     pub old_acl_node_id: Option<Uuid>,
+    /// For new content or a deleted file, the content's SHA-256.
     pub content_sha256: Option<&'a [u8]>,
+    /// With `content_sha256`, the content's size in bytes.
     pub size_bytes: Option<i64>,
 }
 
@@ -151,6 +160,8 @@ impl<'a> ChangeRecord<'a> {
     }
 }
 
+/// Writes one audit row in the request's operation. Returns the row's change id, which a
+/// snapshot of the same write references.
 pub async fn record_change(
     conn: &mut PgConnection,
     tenant: Uuid,

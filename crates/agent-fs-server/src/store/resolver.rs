@@ -14,19 +14,31 @@ pub enum FollowFinal {
     No,
 }
 
+/// A link the resolution followed on the way to the physical path.
 #[derive(Debug, Clone)]
 pub struct TraversedLink {
+    /// The link's own physical path.
     pub link_path: FsPath,
+    /// The link's carrier: the caller must be able to read it to use the route.
     pub link_carrier: Uuid,
 }
 
+/// Where a requested path leads, read in the transaction that resolved it.
 #[derive(Debug, Clone)]
 pub struct Resolved {
+    /// The path the caller asked for; errors name it, never `physical`.
     pub requested: FsPath,
+    /// Where the path's row is or would be, once every link on the way is followed.
     pub physical: FsPath,
+    /// The row at `physical`; `None` for a free path or an implicit folder.
     pub node: Option<NodeRow>,
+    /// The carrier of the deepest existing node on `physical`'s chain (the node itself when
+    /// it exists): its ACL governs the path, and a new node there inherits it.
     pub carrier_id: Uuid,
+    /// Whether a write at `physical` records a snapshot: the nearest anchor with a set policy
+    /// decides, and there is none when no anchor sets one.
     pub keeps_snapshots: bool,
+    /// The links followed on the way, in order.
     pub traversed_links: Vec<TraversedLink>,
 }
 
