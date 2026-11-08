@@ -23,13 +23,18 @@ pub trait Output {
 
 impl<T: Serialize + Text> Output for T {
     fn write_json(&self, out: &mut dyn Write) -> io::Result<()> {
-        serde_json::to_writer(&mut *out, self)?;
-        writeln!(out)
+        json_line(self, out)
     }
 
     fn write_text(&self, out: &mut dyn Write) -> io::Result<()> {
         self.text(out)
     }
+}
+
+/// `value` as one line of JSON.
+fn json_line<T: Serialize + ?Sized>(value: &T, out: &mut dyn Write) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, value)?;
+    writeln!(out)
 }
 
 pub struct Printer {
@@ -48,6 +53,13 @@ impl Printer {
     pub fn print(&self, output: &dyn Output) -> anyhow::Result<()> {
         let mut out = io::stdout().lock();
         self.render(output, &mut out)?;
+        Ok(())
+    }
+
+    /// Prints `value` as JSON, for a command with no text form of its result: `cat` streams
+    /// the bytes in text mode and calls this only with `--json`.
+    pub fn print_json<T: Serialize>(&self, value: &T) -> anyhow::Result<()> {
+        json_line(value, &mut io::stdout().lock())?;
         Ok(())
     }
 
