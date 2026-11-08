@@ -6,7 +6,6 @@ use crate::attr::{Entry, Ino, Kind};
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
-use crate::names::join_errno;
 
 use super::rename_plan::{RenameTarget, ReplacePlan, replace_plan};
 use super::virtual_node::refuse_virtual;
@@ -20,7 +19,7 @@ impl MountCore {
         refuse_virtual(parent, name)?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
-        let path = parent_path.join(name).map_err(join_errno)?;
+        let path = parent_path.join(name)?;
         if self.local_entry(&path).is_some()
             || self.fetch_meta(&path).await?.is_some()
             || self.keep_emptied_folder(&path).is_some()
@@ -163,7 +162,7 @@ impl MountCore {
         let from = self.child_path(parent, name)?;
         let to_parent = self.path_of(new_parent)?;
         self.check_create_name(&to_parent, new_name)?;
-        let to = to_parent.join(new_name).map_err(join_errno)?;
+        let to = to_parent.join(new_name)?;
         if from == to {
             return Ok(());
         }

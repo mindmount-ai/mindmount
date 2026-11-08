@@ -68,7 +68,7 @@ impl MountCore {
     /// A failure of this mount's own disk (a write buffer), such as `ENOSPC`: always worth a
     /// line, and reported with the system's own error number.
     fn buffer_failure(&self, path: &FsPath, error: &io::Error) -> Errno {
-        let errno = error.raw_os_error().map_or(Errno::EIO, Errno);
+        let errno = Errno::from(error);
         self.inner
             .errors
             .record("buffer", path, errno, &error.to_string());

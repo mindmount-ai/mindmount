@@ -39,7 +39,6 @@ use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::inodes::{InodeTable, Origin};
 use crate::locks::{InodeGuard, InodeLocks};
 use crate::meta::MetaCache;
-use crate::names::join_errno;
 use crate::notify::KernelNotifier;
 use crate::prefetch::RecursiveDetector;
 use crate::remote::{Fresh, Remote, RequestCounts};
@@ -231,7 +230,7 @@ impl MountCore {
     }
 
     pub(crate) fn child_path(&self, parent: Ino, name: &str) -> Result<FsPath, Errno> {
-        self.path_of(parent)?.join(name).map_err(join_errno)
+        Ok(self.path_of(parent)?.join(name)?)
     }
 
     /// How long the kernel may keep the attributes this mount reports.

@@ -6,7 +6,7 @@ use agent_fs_proto::types::EntryMeta;
 use crate::attr::{Attr, DirItem, Fh, Ino, Kind, ROOT_INO};
 use crate::errno::{Errno, Op, is_not_found};
 use crate::inodes::Origin;
-use crate::names::{STATUS_DIR_NAME, join_errno};
+use crate::names::STATUS_DIR_NAME;
 use crate::remote::Fresh;
 
 use super::{MountCore, RecordOnFailure, VirtualNode};
@@ -185,7 +185,7 @@ impl MountCore {
         if self.is_status_folder(folder, &meta.name) {
             return Ok(());
         }
-        let child = folder.join(&meta.name).map_err(join_errno)?;
+        let child = folder.join(&meta.name)?;
         let name = meta.name.clone();
         let attr = self.record_meta(&child, meta, sent_at);
         entries.push(Listed { name, attr });

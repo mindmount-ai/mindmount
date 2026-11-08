@@ -1,5 +1,8 @@
+use std::io;
+
 use agent_fs_client::ClientError;
 use agent_fs_proto::error::{ApiError, ErrorCode};
+use agent_fs_proto::path::PathError;
 
 /// An error number for the kernel. Values come from `libc`, so they are right on each target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +128,32 @@ fn api_errno(status: u16, error: Option<&ApiError>, op: Op) -> Errno {
 /// A real `404`: the only error that may be cached as absence.
 pub fn is_not_found(error: &ClientError) -> bool {
     matches!(error, ClientError::Api { status: 404, .. })
+}
+
+/// A name that cannot become a path: too long is `ENAMETOOLONG`, any other invalid name
+/// (`.`/`..`, NUL, empty, ...) is `EINVAL`. Every variant is listed, so a new one must be
+/// placed here.
+impl From<PathError> for Errno {
+    fn from(error: PathError) -> Self {
+        match error {
+            PathError::TooLong | PathError::SegmentTooLong => Errno::ENAMETOOLONG,
+            PathError::NotAbsolute
+            | PathError::EmptySegment
+            | PathError::DotSegment
+            | PathError::Nul
+            | PathError::TrailingSlash
+            | PathError::BadEncoding
+            | PathError::SlashInSegment => Errno::EINVAL,
+        }
+    }
+}
+
+/// A failure of this mount's own disk keeps the system's error number (`ENOSPC` stays
+/// `ENOSPC`); an error without one is `EIO`.
+impl From<&io::Error> for Errno {
+    fn from(error: &io::Error) -> Self {
+        error.raw_os_error().map_or(Errno::EIO, Errno)
+    }
 }
 
 #[cfg(test)]
@@ -275,5 +304,21 @@ mod tests {
     fn names_are_printable() {
         assert_eq!(Errno::ESTALE.name(), "ESTALE");
         assert_eq!(Errno(-1).name(), "EUNKNOWN");
+    }
+
+    #[test]
+    fn long_and_invalid_joins_map_to_errnos() {
+        use agent_fs_proto::path::FsPath;
+        let error = FsPath::root().join(&"x".repeat(256)).unwrap_err();
+        assert_eq!(Errno::from(error), Errno::ENAMETOOLONG);
+        let error = FsPath::root().join("..").unwrap_err();
+        assert_eq!(Errno::from(error), Errno::EINVAL);
+    }
+
+    #[test]
+    fn local_disk_errors_keep_their_number() {
+        let full = io::Error::from_raw_os_error(libc::ENOSPC);
+        assert_eq!(Errno::from(&full), Errno::ENOSPC);
+        assert_eq!(Errno::from(&io::Error::other("no number")), Errno::EIO);
     }
 }

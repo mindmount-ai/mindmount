@@ -48,6 +48,12 @@ impl From<Fh> for FileHandle {
     }
 }
 
+impl From<Errno> for FuseErrno {
+    fn from(errno: Errno) -> Self {
+        FuseErrno::from_i32(errno.0)
+    }
+}
+
 const SECTOR_BYTES: u64 = 512;
 /// Every inode keeps generation 0: inode numbers are never reused within a mount.
 const GENERATION: Generation = Generation(0);
@@ -97,10 +103,6 @@ impl KernelNotifier for FuseNotifier {
             tracing::debug!(%error, ino = ino.0, "inval_inode");
         }
     }
-}
-
-fn fuse_errno(errno: Errno) -> FuseErrno {
-    FuseErrno::from_i32(errno.0)
 }
 
 fn file_type(kind: Kind) -> FileType {
@@ -184,7 +186,7 @@ impl Respond<()> for ReplyEmpty {
         ReplyEmpty::ok(self);
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 
@@ -193,7 +195,7 @@ impl Respond<Entry> for ReplyAttr {
         self.attr(&entry.ttl, &file_attr(&entry.attr));
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 
@@ -209,7 +211,7 @@ impl Respond<Lookup> for ReplyEntry {
         }
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 
@@ -218,7 +220,7 @@ impl Respond<Bytes> for ReplyData {
         self.data(&bytes);
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 
@@ -227,7 +229,7 @@ impl Respond<Opened> for ReplyOpen {
         self.opened(opened.fh.into(), fopen_flags(&opened));
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 
@@ -236,7 +238,7 @@ impl Respond<u32> for ReplyWrite {
         self.written(written);
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 
@@ -251,7 +253,7 @@ impl Respond<(Entry, Opened)> for ReplyCreate {
         );
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 
@@ -260,7 +262,7 @@ impl Respond<()> for ReplyDirectory {
         ReplyDirectory::ok(self);
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 
@@ -269,7 +271,7 @@ impl Respond<()> for ReplyDirectoryPlus {
         ReplyDirectoryPlus::ok(self);
     }
     fn err(self, errno: Errno) {
-        self.error(fuse_errno(errno));
+        self.error(errno.into());
     }
 }
 

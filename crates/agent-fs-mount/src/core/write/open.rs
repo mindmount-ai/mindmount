@@ -17,7 +17,6 @@ use crate::core::{Handle, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
-use crate::names::join_errno;
 
 impl MountCore {
     /// Spec "Creating": a plain create lives in this mount until its first upload; an
@@ -33,7 +32,7 @@ impl MountCore {
         refuse_virtual(parent, name)?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
-        let path = parent_path.join(name).map_err(join_errno)?;
+        let path = parent_path.join(name)?;
 
         let buffer = self.new_buffer(&path)?;
         let (state, server_record) = if mode.exclusive {
