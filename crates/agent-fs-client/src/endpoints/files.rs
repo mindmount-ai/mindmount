@@ -130,9 +130,7 @@ impl Client {
 
     pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()> {
         let builder = opts.apply(self.request(Method::DELETE, &file_url(path)));
-        self.send(builder, Call::metadata(opts.retry()))
-            .await?
-            .checked()?;
+        self.send(builder, Call::metadata(opts.retry())).await?;
         Ok(())
     }
 
@@ -165,11 +163,7 @@ impl Client {
     /// The whole file. Read inside the retry boundary: a body cut off mid-way is retried.
     pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
         let builder = self.request(Method::GET, &file_url(path));
-        Ok(self
-            .send(builder, Call::stall(Retry::Yes))
-            .await?
-            .checked()?
-            .body)
+        Ok(self.send(builder, Call::stall(Retry::Yes)).await?.body)
     }
 
     /// The whole file unless `if_none_match` still names its current version.
@@ -183,7 +177,9 @@ impl Client {
             builder = builder.header(reqwest::header::IF_NONE_MATCH, tag);
         }
         // Buffered: a body cut off mid-way is retried.
-        let answer = self.send(builder, Call::stall(Retry::Yes)).await?;
+        let answer = self
+            .send_unchecked(builder, Call::stall(Retry::Yes))
+            .await?;
         if answer.status == StatusCode::NOT_MODIFIED {
             return Ok(Fetched::NotModified);
         }
@@ -217,10 +213,7 @@ impl Client {
             .request(Method::GET, &file_url(path))
             .header(reqwest::header::RANGE, range_header(&range))
             .header(reqwest::header::IF_MATCH, if_match);
-        let answer = self
-            .send(builder, Call::stall(Retry::Yes))
-            .await?
-            .checked()?;
+        let answer = self.send(builder, Call::stall(Retry::Yes)).await?;
         let partial = answer.status == StatusCode::PARTIAL_CONTENT;
         let bytes = answer.body;
         if partial {

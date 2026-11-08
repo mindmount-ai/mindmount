@@ -232,10 +232,22 @@ impl Client {
         }
     }
 
+    /// `send_unchecked`, then a non-success status becomes the server's error. The status is
+    /// checked after the attempts: inside them a `5xx` must stay an answer, the one status
+    /// `is_transient` retries.
+    pub(crate) async fn send(&self, builder: RequestBuilder, call: Call) -> Result<Buffered> {
+        self.send_unchecked(builder, call).await?.checked()
+    }
+
     /// Sends `builder` and reads the whole response inside each attempt: a connection that
     /// drops or stalls after the headers is retried like one that failed before them. A
-    /// retried write is the same request, with the same `Idempotency-Key`.
-    pub(crate) async fn send(&self, builder: RequestBuilder, call: Call) -> Result<Buffered> {
+    /// retried write is the same request, with the same `Idempotency-Key`. Returns any status,
+    /// for a caller that expects a non-success one (`304`).
+    pub(crate) async fn send_unchecked(
+        &self,
+        builder: RequestBuilder,
+        call: Call,
+    ) -> Result<Buffered> {
         let stall_timeout = self.config.stall_timeout;
         self.attempts(builder, call, |response: Response| async move {
             let status = response.status();
@@ -343,7 +355,7 @@ impl Client {
         builder: RequestBuilder,
         call: Call,
     ) -> Result<T> {
-        let answer = self.send(builder, call).await?.checked()?;
+        let answer = self.send(builder, call).await?;
         serde_json::from_slice(&answer.body).map_err(ClientError::Decode)
     }
 
@@ -353,7 +365,7 @@ impl Client {
         builder: RequestBuilder,
         call: Call,
     ) -> Result<Vec<T>> {
-        let answer = self.send(builder, call).await?.checked()?;
+        let answer = self.send(builder, call).await?;
         parse_ndjson(&String::from_utf8_lossy(&answer.body))
     }
 }

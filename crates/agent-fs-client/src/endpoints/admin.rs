@@ -74,9 +74,7 @@ impl Client {
 
     async fn delete_by_path(&self, route: &str, path: &FsPath) -> Result<()> {
         let builder = self.request(Method::DELETE, route).query(&path_query(path));
-        self.send(builder, Call::metadata(Retry::No))
-            .await?
-            .checked()?;
+        self.send(builder, Call::metadata(Retry::No)).await?;
         Ok(())
     }
 }
