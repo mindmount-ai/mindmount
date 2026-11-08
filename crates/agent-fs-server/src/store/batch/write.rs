@@ -281,8 +281,7 @@ async fn write_locked_batch(
             .node
             .as_ref()
             .and_then(|node| Some((node.id, *versions.get(&node.id)?)));
-        item.if_version
-            .map_or(Precondition::None, Precondition::IfVersion)
+        Precondition::if_version(item.if_version)
             .check(current)
             .map_err(at(index))?;
     }

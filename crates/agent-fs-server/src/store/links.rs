@@ -143,14 +143,10 @@ pub async fn create_link(
                     .bind(&request.actor)
                     .fetch_one(&mut *tx)
                     .await?;
-                let audit = RequestContext {
-                    context: Some(json!({
-                        "target": goal.physical,
-                        "traverse": traverse,
-                        "caller_context": request.context,
-                    })),
-                    ..request.clone()
-                };
+                let audit = request.with_audit_fields(json!({
+                    "target": goal.physical,
+                    "traverse": traverse,
+                }));
                 record_change(
                     tx,
                     tenant,

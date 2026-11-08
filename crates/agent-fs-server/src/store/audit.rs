@@ -6,6 +6,9 @@ use uuid::Uuid;
 use crate::auth::Caller;
 use crate::error::AppResult;
 
+/// The audit context key under which a server-written context keeps the caller's own.
+const CALLER_CONTEXT_FIELD: &str = "caller_context";
+
 /// Shared by every audit row one request writes.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
@@ -29,6 +32,16 @@ impl RequestContext {
     pub fn with_idempotency_key(mut self, key: Option<Uuid>) -> Self {
         self.idempotency_key = key;
         self
+    }
+
+    /// This request with `fields` (a JSON object) as its audit context, the caller's own
+    /// context kept under `caller_context`.
+    pub fn with_audit_fields(&self, mut fields: serde_json::Value) -> Self {
+        fields[CALLER_CONTEXT_FIELD] = serde_json::json!(self.context);
+        Self {
+            context: Some(fields),
+            ..self.clone()
+        }
     }
 }
 
@@ -244,4 +257,38 @@ pub async fn record_snapshot(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn audit_fields_keep_the_callers_context_beside_them() {
+        let request = RequestContext {
+            operation_id: Uuid::new_v4(),
+            actor: "alice".to_owned(),
+            context: Some(json!({ "ticket": 7 })),
+            idempotency_key: None,
+        };
+        let audited = request.with_audit_fields(json!({ "target": "/t" }));
+        assert_eq!(
+            audited.context,
+            Some(json!({ "target": "/t", "caller_context": { "ticket": 7 } }))
+        );
+        assert_eq!(audited.operation_id, request.operation_id);
+
+        let without = RequestContext {
+            context: None,
+            ..request
+        };
+        assert_eq!(
+            without
+                .with_audit_fields(json!({ "deleted": true }))
+                .context,
+            Some(json!({ "deleted": true, "caller_context": null }))
+        );
+    }
 }

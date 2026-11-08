@@ -49,17 +49,12 @@ pub(crate) enum AnchorChange {
 }
 
 impl AnchorChange {
-    fn context(self, caller_context: &Option<serde_json::Value>) -> serde_json::Value {
+    /// The audit fields that say what happened to the anchor.
+    fn fields(self) -> serde_json::Value {
         match self {
-            Self::Set { snapshots } => {
-                json!({ "snapshots": Option::<bool>::from(snapshots), "caller_context": caller_context })
-            }
-            Self::CreatedForLink => {
-                json!({ "snapshots": null, "created_for_link": true, "caller_context": caller_context })
-            }
-            Self::Deleted => {
-                json!({ "snapshots": null, "deleted": true, "caller_context": caller_context })
-            }
+            Self::Set { snapshots } => json!({ "snapshots": Option::<bool>::from(snapshots) }),
+            Self::CreatedForLink => json!({ "snapshots": null, "created_for_link": true }),
+            Self::Deleted => json!({ "snapshots": null, "deleted": true }),
         }
     }
 }
@@ -81,10 +76,7 @@ pub(crate) async fn audit_policy(
     anchor: &AnchorRecord<'_>,
     change: AnchorChange,
 ) -> AppResult<()> {
-    let request = RequestContext {
-        context: Some(change.context(&request.context)),
-        ..request.clone()
-    };
+    let request = request.with_audit_fields(change.fields());
     record_change(
         conn,
         tenant,

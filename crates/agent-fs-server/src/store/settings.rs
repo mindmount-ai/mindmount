@@ -8,6 +8,8 @@ use crate::config::TenantDefaults;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
 
+use super::idempotency::to_json;
+
 const MIN_KEEP_LAST: u32 = 1;
 
 /// The ranges a tenant may set its settings in. A trait because `TenantSettings` is a wire
@@ -51,8 +53,7 @@ pub async fn get(db: &Db, tenant: Uuid) -> AppResult<TenantSettings> {
 /// Validates and stores `settings`, then drops the cached copy so the next request sees them.
 pub async fn put(state: &AppState, tenant: Uuid, settings: &TenantSettings) -> AppResult<()> {
     settings.validate(&state.config.limits.tenant_defaults)?;
-    let stored =
-        serde_json::to_value(settings).map_err(|error| AppError::internal(error.to_string()))?;
+    let stored = to_json(settings)?;
     sqlx::query("UPDATE tenants SET settings = $2 WHERE id = $1")
         .bind(tenant)
         .bind(stored)

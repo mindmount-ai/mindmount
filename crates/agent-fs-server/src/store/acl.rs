@@ -240,10 +240,7 @@ async fn load_entries(
 
 /// The audit row records the new entries next to the caller's own context.
 fn acl_audit_context(request: &RequestContext, entries: &[AclEntry]) -> RequestContext {
-    RequestContext {
-        context: Some(json!({ "acl_entries": entries, "caller_context": request.context })),
-        ..request.clone()
-    }
+    request.with_audit_fields(json!({ "acl_entries": entries }))
 }
 
 /// Replaces the explicit entries at `path`, making it a carrier first if it is not one.

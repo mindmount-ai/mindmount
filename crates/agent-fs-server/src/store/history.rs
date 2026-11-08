@@ -431,11 +431,7 @@ pub async fn restore(
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {
-        Some(path) => (
-            path.clone(),
-            body.if_version
-                .map_or(Precondition::None, Precondition::IfVersion),
-        ),
+        Some(path) => (path.clone(), Precondition::if_version(body.if_version)),
         None => {
             let (path, version) =
                 current_location(&mut tx, tenant, caller, snapshot.node_id).await?;
