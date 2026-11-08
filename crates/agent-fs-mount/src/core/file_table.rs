@@ -223,7 +223,7 @@ mod tests {
     }
 
     fn installed(dir: &tempfile::TempDir) -> InstalledWrite {
-        let state = WriteState::new(INO, WriteBuffer::new(dir.path()).unwrap(), None);
+        let state = WriteState::on_server(INO, WriteBuffer::new(dir.path()).unwrap(), None);
         InstalledWrite {
             facts: state.facts(),
             state: Arc::new(tokio::sync::Mutex::new(state)),

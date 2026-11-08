@@ -434,8 +434,8 @@ impl MountCore {
         inode: &InodeGuard,
         state: WriteState,
     ) -> Arc<tokio::sync::Mutex<WriteState>> {
-        debug_assert_eq!(inode.ino(), state.ino);
-        let ino = state.ino;
+        debug_assert_eq!(inode.ino(), state.ino());
+        let ino = state.ino();
         let facts = state.facts();
         let state = Arc::new(tokio::sync::Mutex::new(state));
         let write = InstalledWrite {

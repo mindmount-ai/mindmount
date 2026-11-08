@@ -41,13 +41,13 @@ impl MountCore {
         } else {
             (self.create_local(&path, buffer), None)
         };
-        let ino = state.ino;
+        let ino = state.ino();
         // Installing a write state happens under the file's InodeLock (Concurrency model
         // rule 1), even though a new name rarely has one yet.
         let inode = self.lock_inode(ino).await;
         self.inner
             .files
-            .set_served_etag(ino, state.base_etag.clone());
+            .set_served_etag(ino, state.base_etag().cloned());
         let state = self.install_write(&inode, state);
         let fh = self.insert_write_handle(ino, state, mode);
         // The kernel caches this answer: it carries the times later `getattr`s report.
@@ -87,7 +87,7 @@ impl MountCore {
         let record = meta.clone().into_inner();
         self.apply_own_change(path, OwnChange::Created { meta });
         let ino = self.inner.inodes.lock().ino_for(path, Kind::File);
-        Ok((WriteState::new(ino, buffer, base_etag), record))
+        Ok((WriteState::on_server(ino, buffer, base_etag), record))
     }
 
     /// A plain create: an empty, dirty file that only this mount knows until its first upload.
@@ -97,10 +97,7 @@ impl MountCore {
             .inodes
             .lock()
             .add_local(path, Kind::File, Origin::PendingCreate);
-        let mut state = WriteState::new(ino, buffer, None);
-        state.mark_dirty();
-        state.on_server = false;
-        state
+        WriteState::plain_create(ino, buffer)
     }
 
     /// Spec "Writing": every write handle on a file in this mount shares one buffer. The
@@ -159,13 +156,13 @@ impl MountCore {
         state: &mut WriteState,
         mode: OpenMode,
     ) -> Result<(), Errno> {
-        debug_assert_eq!(inode.ino(), state.ino);
+        debug_assert_eq!(inode.ino(), state.ino());
         if mode.truncate {
             self.truncate_buffer(inode, state, 0).await?;
         } else if mode.read {
             self.switch_to_whole(state).await?;
         }
-        state.handles += 1;
+        state.join_handle();
         Ok(())
     }
 
@@ -188,13 +185,11 @@ impl MountCore {
         let base_etag = self.base_etag_for(ino, meta.etag.as_ref());
         let mut buffer = self.new_buffer(&path)?;
         if mode.truncate {
-            let mut state = WriteState::new(ino, buffer, base_etag);
-            state.mark_dirty();
+            let state = WriteState::truncated(ino, buffer, base_etag);
             return Ok(self.install_write(inode, state));
         }
         if mode.append && !mode.read {
-            let mut state = WriteState::new(ino, buffer, base_etag);
-            state.start_append(file_size(&meta));
+            let state = WriteState::appending(ino, buffer, file_size(&meta), base_etag);
             return Ok(self.install_write(inode, state));
         }
         // Pinned to the version this open saw (`meta`), never the whole file in memory.
@@ -202,12 +197,12 @@ impl MountCore {
         self.load_into(&path, &etag, file_size(&meta), &mut buffer)
             .await?;
         if !mode.read {
-            return Ok(self.install_write(inode, WriteState::new(ino, buffer, base_etag)));
+            return Ok(self.install_write(inode, WriteState::on_server(ino, buffer, base_etag)));
         }
         // A readable handle shows the program this version: the mount (one actor) has read
         // it, so it is the base of the next save.
         self.inner.files.set_served_etag(ino, Some(etag.clone()));
-        Ok(self.install_write(inode, WriteState::new(ino, buffer, Some(etag))))
+        Ok(self.install_write(inode, WriteState::on_server(ino, buffer, Some(etag))))
     }
 
     /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when

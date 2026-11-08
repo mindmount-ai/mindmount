@@ -156,7 +156,7 @@ impl MountCore {
         state: &mut WriteState,
         size: u64,
     ) -> Result<(), Errno> {
-        debug_assert_eq!(inode.ino(), state.ino);
+        debug_assert_eq!(inode.ino(), state.ino());
         state.ensure_live()?;
         if matches!(state.mode(), BufferMode::Append { .. }) {
             if state.pending().is_some() {
@@ -168,7 +168,7 @@ impl MountCore {
                 self.switch_to_whole(state).await?;
             }
         }
-        let ino = state.ino;
+        let ino = state.ino();
         state
             .truncate(size)
             .map_err(|error| self.buffer_failure_of(ino, &error))
@@ -190,7 +190,7 @@ impl MountCore {
         let etag = self.etag_of(&path, &meta)?;
         self.load_into(&path, &etag, size.min(file_size(&meta)), &mut buffer)
             .await?;
-        let mut state = WriteState::new(ino, buffer, base_etag);
+        let mut state = WriteState::on_server(ino, buffer, base_etag);
         state
             .truncate(size)
             .map_err(|error| self.buffer_failure(&path, &error))?;
@@ -204,7 +204,7 @@ impl MountCore {
         if state.pending().is_none() {
             return Ok(());
         }
-        let path = self.path_of(state.ino)?;
+        let path = self.path_of(state.ino())?;
         Err(self.log_failure(Op::Append, &path, Errno::EIO, APPEND_OUTCOME_UNKNOWN))
     }
 
@@ -216,8 +216,8 @@ impl MountCore {
             return Ok(());
         };
         self.check_append_settled(state)?;
-        let path = self.path_of(state.ino)?;
-        let Some(base) = state.base_etag.clone() else {
+        let path = self.path_of(state.ino())?;
+        let Some(base) = state.base_etag().cloned() else {
             return Err(self.log_failure(Op::Append, &path, Errno::EIO, APPEND_WITHOUT_BASE));
         };
         let mut whole = self.new_buffer(&path)?;
@@ -251,7 +251,7 @@ impl MountCore {
         state
             .buffer()
             .read_at(offset, size)
-            .map_err(|error| self.buffer_failure_of(state.ino, &error))
+            .map_err(|error| self.buffer_failure_of(state.ino(), &error))
     }
 
     pub(crate) fn write_handle_state(

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_fs_client::reqwest;
+use agent_fs_client::{WriteCondition, reqwest};
 use agent_fs_proto::ids::ETag;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -242,14 +242,15 @@ impl WriteFacts {
 /// One file's pending changes, shared by every write handle on it in this mount. The buffer
 /// and its mode change only through its methods, which keep `facts` current.
 pub struct WriteState {
-    pub ino: Ino,
+    ino: Ino,
     buffer: WriteBuffer,
     mode: BufferMode,
     /// False for a plain create not uploaded yet (its upload uses `If-None-Match: *`).
-    pub on_server: bool,
+    on_server: bool,
     /// The condition of the next save (spec "The base ETag").
-    pub base_etag: Option<ETag>,
-    pub handles: u32,
+    base_etag: Option<ETag>,
+    /// Open write handles sharing this state.
+    handles: u32,
     status: SaveStatus,
     /// A `write` changed the buffer since the last successful upload. A truncate or a plain
     /// create does not count: only a written file is saved at every flush.
@@ -261,14 +262,55 @@ pub struct WriteState {
 }
 
 impl WriteState {
-    /// A clean whole-file state of a file on the server, with one handle; callers adjust
-    /// the fields that differ (a plain create is dirty and not on the server yet).
-    pub fn new(ino: Ino, buffer: WriteBuffer, base_etag: Option<ETag>) -> Self {
+    /// A clean whole-file state of a file on the server, with one handle.
+    pub fn on_server(ino: Ino, buffer: WriteBuffer, base_etag: Option<ETag>) -> Self {
+        Self::start(ino, buffer, BufferMode::Whole, true, base_etag)
+    }
+
+    /// A plain create: an empty file only this mount knows, dirty until its first upload
+    /// (`If-None-Match: *`).
+    pub fn plain_create(ino: Ino, buffer: WriteBuffer) -> Self {
+        let mut state = Self::start(ino, buffer, BufferMode::Whole, false, None);
+        state.mark_dirty();
+        state
+    }
+
+    /// `O_TRUNC`: an empty whole file, dirty, replacing `base_etag` on save.
+    pub fn truncated(ino: Ino, buffer: WriteBuffer, base_etag: Option<ETag>) -> Self {
+        let mut state = Self::on_server(ino, buffer, base_etag);
+        state.mark_dirty();
+        state
+    }
+
+    /// `O_APPEND` without reading: the (empty) buffer collects bytes after `base_size`.
+    pub fn appending(
+        ino: Ino,
+        buffer: WriteBuffer,
+        base_size: u64,
+        base_etag: Option<ETag>,
+    ) -> Self {
+        debug_assert!(buffer.is_empty());
+        Self::start(
+            ino,
+            buffer,
+            BufferMode::Append { base_size },
+            true,
+            base_etag,
+        )
+    }
+
+    fn start(
+        ino: Ino,
+        buffer: WriteBuffer,
+        mode: BufferMode,
+        on_server: bool,
+        base_etag: Option<ETag>,
+    ) -> Self {
         let state = Self {
             ino,
             buffer,
-            mode: BufferMode::Whole,
-            on_server: true,
+            mode,
+            on_server,
             base_etag,
             handles: 1,
             status: SaveStatus::Clean,
@@ -278,6 +320,36 @@ impl WriteState {
         };
         state.publish_size();
         state
+    }
+
+    pub fn ino(&self) -> Ino {
+        self.ino
+    }
+
+    /// The version the next save replaces, if one is known.
+    pub fn base_etag(&self) -> Option<&ETag> {
+        self.base_etag.as_ref()
+    }
+
+    /// The condition of a whole-file save: `If-None-Match: *` for a file not on the server
+    /// yet, else `If-Match` on the base ETag (unconditional when none is known).
+    pub fn save_condition(&self) -> WriteCondition {
+        match (&self.base_etag, self.on_server) {
+            (_, false) => WriteCondition::IfAbsent,
+            (Some(base), true) => WriteCondition::IfMatch(base.clone()),
+            (None, true) => WriteCondition::None,
+        }
+    }
+
+    /// Another handle opened on this state.
+    pub fn join_handle(&mut self) {
+        self.handles += 1;
+    }
+
+    /// A handle on this state closed; true when it was the last one.
+    pub fn leave_handle(&mut self) -> bool {
+        self.handles = self.handles.saturating_sub(1);
+        self.handles == 0
     }
 
     pub fn size(&self) -> u64 {
@@ -301,13 +373,6 @@ impl WriteState {
 
     fn publish_size(&self) {
         self.facts.size.store(self.size(), Ordering::Release);
-    }
-
-    /// `O_APPEND` without reading: the (empty) buffer collects bytes after `base_size`.
-    pub fn start_append(&mut self, base_size: u64) {
-        debug_assert!(self.buffer.is_empty());
-        self.mode = BufferMode::Append { base_size };
-        self.publish_size();
     }
 
     /// An append buffer became `whole`: the old content followed by the appended bytes.
@@ -708,7 +773,14 @@ mod tests {
     }
 
     fn state(dir: &tempfile::TempDir) -> WriteState {
-        WriteState::new(Ino(16), WriteBuffer::new(dir.path()).unwrap(), None)
+        WriteState::on_server(Ino(16), WriteBuffer::new(dir.path()).unwrap(), None)
+    }
+
+    const BASE_ETAG: &str = "\"n:1\"";
+
+    fn appending(dir: &tempfile::TempDir, base_size: u64) -> WriteState {
+        let buffer = WriteBuffer::new(dir.path()).unwrap();
+        WriteState::appending(Ino(16), buffer, base_size, Some(ETag::from(BASE_ETAG)))
     }
 
     fn pending() -> PendingUpload {
@@ -809,8 +881,7 @@ mod tests {
     #[test]
     fn rebasing_an_append_keeps_the_bytes_written_since_dirty() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = state(&dir);
-        state.start_append(10);
+        let mut state = appending(&dir, 10);
         state.write_at(10, b"sentmore").unwrap();
         assert_eq!(state.facts().size(), 18);
         state.mark_saved(Some("\"n:2\"".into()));
@@ -824,8 +895,7 @@ mod tests {
     #[test]
     fn emptying_an_append_buffer_makes_it_an_empty_whole_file() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = state(&dir);
-        state.start_append(10);
+        let mut state = appending(&dir, 10);
         state.write_at(10, b"tail").unwrap();
         state.truncate(0).unwrap();
         assert_eq!(state.mode(), BufferMode::Whole);
@@ -835,13 +905,21 @@ mod tests {
     #[test]
     fn replacing_with_a_whole_buffer_publishes_its_size() {
         let dir = tempfile::tempdir().unwrap();
-        let mut state = state(&dir);
-        state.start_append(3);
+        let mut state = appending(&dir, 3);
         let mut whole = WriteBuffer::new(dir.path()).unwrap();
         whole.write_at(0, b"oldnew").unwrap();
         state.replace_with_whole(whole);
         assert_eq!(state.mode(), BufferMode::Whole);
         assert_eq!(state.facts().size(), 6);
+    }
+
+    #[test]
+    fn only_the_last_handle_to_leave_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(&dir);
+        state.join_handle();
+        assert!(!state.leave_handle());
+        assert!(state.leave_handle());
     }
 
     #[test]

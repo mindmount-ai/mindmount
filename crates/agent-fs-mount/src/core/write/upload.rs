@@ -1,4 +1,4 @@
-use agent_fs_client::{ClientError, WriteCondition};
+use agent_fs_client::ClientError;
 use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
@@ -84,13 +84,13 @@ impl MountCore {
         inode: &InodeGuard,
         state: &mut WriteState,
     ) -> Result<(), Errno> {
-        debug_assert_eq!(inode.ino(), state.ino);
+        debug_assert_eq!(inode.ino(), state.ino());
         state.ensure_live()?;
         for _ in 0..MAX_UPLOADS_PER_COMMIT {
             if !state.is_dirty() {
                 return Ok(());
             }
-            let path = match self.binding(state.ino) {
+            let path = match self.binding(state.ino()) {
                 Binding::Live { path, .. } => path,
                 // Unlinked or replaced while open: never recreate it (spec "Writing").
                 Binding::Orphaned => {
@@ -134,7 +134,7 @@ impl MountCore {
             }
             UploadOutcome::Conflict => {
                 state.mark_lost();
-                let detail = self.conflict_detail(path, state.base_etag.as_ref()).await;
+                let detail = self.conflict_detail(path, state.base_etag()).await;
                 Err(self.log_failure(Op::Save, path, Errno::ESTALE, &detail))
             }
             UploadOutcome::OutcomeUnknown(error) => {
@@ -156,7 +156,7 @@ impl MountCore {
         retrying: Option<PendingUpload>,
         key: Uuid,
     ) -> Result<Attempt, Errno> {
-        let Some(base) = state.base_etag.clone() else {
+        let Some(base) = state.base_etag().cloned() else {
             return Err(self.log_failure(Op::Save, path, Errno::EIO, APPEND_WITHOUT_BASE));
         };
         let sent_len = retrying.map_or(state.buffer().len(), |pending| pending.sent_len);
@@ -186,11 +186,7 @@ impl MountCore {
         path: &FsPath,
         key: Uuid,
     ) -> Result<Attempt, Errno> {
-        let condition = match (&state.base_etag, state.on_server) {
-            (_, false) => WriteCondition::IfAbsent,
-            (Some(base), true) => WriteCondition::IfMatch(base.clone()),
-            (None, true) => WriteCondition::None,
-        };
+        let condition = state.save_condition();
         let (body, sha) = state
             .buffer()
             .upload_body()
@@ -239,16 +235,16 @@ impl MountCore {
         if buffer_is_this_version {
             self.inner
                 .files
-                .note_saved_from_kernel(state.ino, meta.etag.clone(), version);
+                .note_saved_from_kernel(state.ino(), meta.etag.clone(), version);
             if let (Some(etag), Some(changed_at)) = (meta.etag.clone(), changed_at) {
                 self.inner
                     .files
-                    .remember_saved_change(state.ino, etag, changed_at);
+                    .remember_saved_change(state.ino(), etag, changed_at);
             }
         } else {
             self.inner
                 .files
-                .set_served_etag(state.ino, meta.etag.clone());
+                .set_served_etag(state.ino(), meta.etag.clone());
         }
         self.apply_own_change(path, OwnChange::Wrote { meta });
     }
@@ -270,7 +266,7 @@ impl MountCore {
             .content
             .insert_from(key, state.buffer().file(), len)
         {
-            Ok(_) => self.inner.files.set_cached(state.ino, key, etag.clone()),
+            Ok(_) => self.inner.files.set_cached(state.ino(), key, etag.clone()),
             Err(error) => tracing::debug!(%error, ?key, "caching a saved file failed"),
         }
     }

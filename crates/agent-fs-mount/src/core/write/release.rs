@@ -88,8 +88,7 @@ impl MountCore {
     pub(crate) async fn release_write(&self, ino: Ino, state: Arc<AsyncMutex<WriteState>>) {
         let inode = self.lock_inode(ino).await;
         let mut guard = state.lock().await;
-        guard.handles = guard.handles.saturating_sub(1);
-        if guard.handles > 0 {
+        if !guard.leave_handle() {
             return;
         }
         if let Binding::Live { path, .. } = self.binding(ino)
