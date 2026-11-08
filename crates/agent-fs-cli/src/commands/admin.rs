@@ -103,20 +103,34 @@ impl Snapshots {
     }
 }
 
+/// What `ln` was asked to do, once its positional paths are checked against `-d`.
+enum LinkAction<'a> {
+    Create {
+        target: &'a FsPath,
+        link: &'a FsPath,
+    },
+    Delete {
+        link: &'a FsPath,
+    },
+}
+
+/// The rule clap cannot express: `-d` takes the one link to delete, otherwise `<target> <link>`.
+fn link_action(delete: bool, paths: &[FsPath]) -> Result<LinkAction<'_>, &'static str> {
+    match (delete, paths) {
+        (true, [link]) => Ok(LinkAction::Delete { link }),
+        (true, _) => Err("ln -d takes the one link to delete"),
+        (false, [target, link]) => Ok(LinkAction::Create { target, link }),
+        (false, _) => Err("ln takes <target> <link>"),
+    }
+}
+
 impl AdminCommand {
     /// Rules clap cannot express. A violation is a usage error (exit 2).
     pub fn check_usage(&self) -> Result<(), String> {
         match self {
-            Self::Ln {
-                delete: true,
-                paths,
-                ..
-            } if paths.len() != 1 => Err("ln -d takes the one link to delete".into()),
-            Self::Ln {
-                delete: false,
-                paths,
-                ..
-            } if paths.len() != 2 => Err("ln takes <target> <link>".into()),
+            Self::Ln { delete, paths, .. } => link_action(*delete, paths)
+                .map(|_| ())
+                .map_err(str::to_owned),
             _ => Ok(()),
         }
     }
@@ -126,26 +140,23 @@ impl Respond for AdminCommand {
     async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()> {
         match self {
             Self::Ln {
-                delete: true,
-                mut paths,
-                ..
-            } => {
-                let link = paths.remove(0);
-                client.delete_link(&link).await?;
-                printer.print(&Done::Unlinked(link))
-            }
-            Self::Ln {
-                traverse, paths, ..
-            } => {
-                let [target, link] = <[FsPath; 2]>::try_from(paths)
-                    .map_err(|_| anyhow::anyhow!("ln takes <target> <link>"))?;
-                let request = CreateLinkRequest {
-                    path: link,
-                    target,
-                    traverse,
-                };
-                printer.print(&client.create_link(&request).await?)
-            }
+                traverse,
+                delete,
+                paths,
+            } => match link_action(delete, &paths).map_err(|rule| anyhow::anyhow!(rule))? {
+                LinkAction::Delete { link } => {
+                    client.delete_link(link).await?;
+                    printer.print(&Done::Unlinked(link.clone()))
+                }
+                LinkAction::Create { target, link } => {
+                    let request = CreateLinkRequest {
+                        path: link.clone(),
+                        target: target.clone(),
+                        traverse,
+                    };
+                    printer.print(&client.create_link(&request).await?)
+                }
+            },
             Self::Acl { command } => match command {
                 AclCommand::Get { path } => printer.print(&client.acl(&path).await?),
                 AclCommand::Set { path, entries } => {
@@ -238,6 +249,28 @@ mod tests {
 
     use super::*;
     use crate::output::tests::{ID_1, assert_json_round_trip, entry_wire};
+
+    #[test]
+    fn link_action_states_the_ln_rule_once() {
+        let a = FsPath::parse("/a").unwrap();
+        let b = FsPath::parse("/b").unwrap();
+        assert!(matches!(
+            link_action(false, &[a.clone(), b.clone()]),
+            Ok(LinkAction::Create { .. })
+        ));
+        assert!(matches!(
+            link_action(true, std::slice::from_ref(&a)),
+            Ok(LinkAction::Delete { .. })
+        ));
+        assert_eq!(
+            link_action(false, std::slice::from_ref(&a)).err(),
+            Some("ln takes <target> <link>")
+        );
+        assert_eq!(
+            link_action(true, &[a, b]).err(),
+            Some("ln -d takes the one link to delete")
+        );
+    }
 
     #[test]
     fn acl_get_names_the_carrier_and_lists_entries() {

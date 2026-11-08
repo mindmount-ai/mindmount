@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::path::PathBuf;
 
 use agent_fs_client::Client;
 use agent_fs_client::reqwest::Body;
@@ -30,7 +31,7 @@ pub enum FileCommand {
         at: Option<i64>,
     },
     /// Upload a local file ("-" for stdin).
-    Put { local: String, remote: FsPath },
+    Put { local: PathBuf, remote: FsPath },
     /// Move or rename.
     Mv {
         from: FsPath,
@@ -117,12 +118,12 @@ impl Respond for FileCommand {
             }
             Self::Cat { paths, at } => super::cat::cat(client, printer, paths, at).await,
             Self::Put { local, remote } => {
-                let body = if local == STDIN_MARKER {
+                let body = if local.as_os_str() == STDIN_MARKER {
                     Body::wrap_stream(ReaderStream::new(tokio::io::stdin()))
                 } else {
                     let file = tokio::fs::File::open(&local)
                         .await
-                        .with_context(|| format!("cannot open local file {local}"))?;
+                        .with_context(|| format!("cannot open local file {}", local.display()))?;
                     Body::wrap_stream(ReaderStream::new(file))
                 };
                 printer.print(&Written(client.put(&remote, body, None).await?))
