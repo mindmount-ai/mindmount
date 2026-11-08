@@ -361,6 +361,75 @@ fn matcher(pattern: &str) -> AppResult<GlobMatcher> {
         .compile_matcher())
 }
 
+/// What `glob` looks for in every scope.
+struct GlobQuery<'a> {
+    matcher: GlobMatcher,
+    /// The pattern's leading literal folders, which narrow each scope's range.
+    literal: Vec<String>,
+    /// The name of a `**/<name>` pattern, answered from the basename index.
+    basename: Option<&'a str>,
+    page_sql: &'static str,
+    limit: usize,
+}
+
+/// Adds one scope's matches to `matches`, page by page, stopping once the scope has given one
+/// more than the limit (enough to tell that the results were cut). False when the time budget
+/// ran out.
+async fn glob_scope(
+    conn: &mut PgConnection,
+    root: &SearchRoot<'_>,
+    scope: &Scope,
+    query: &GlobQuery<'_>,
+    deadline: Instant,
+    matches: &mut Vec<FsPath>,
+) -> AppResult<bool> {
+    let requested = &root.resolved.requested;
+    let base = relative_base(scope, requested);
+    let Some((lo, hi)) = narrowed_bounds(scope, &base, &query.literal) else {
+        return Ok(true);
+    };
+    let mut scope_matches = 0;
+    let mut after = lo;
+    loop {
+        if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
+            return Ok(false);
+        }
+        let page: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(query.page_sql)
+            .bind(root.access.tenant)
+            .bind(query.basename)
+            .bind(&after)
+            .bind(&hi)
+            .bind(root.readable.as_deref())
+            .bind(SCAN_PAGE)
+            .fetch_all(&mut *conn)
+            .await;
+        let Some(page) = within_budget(page)? else {
+            return Ok(false);
+        };
+        let Some(last) = page.last() else {
+            return Ok(true);
+        };
+        after = last.clone();
+        let full_page = page.len() as i64 == SCAN_PAGE;
+        for physical in page {
+            let relative = to_relative(&physical, scope, &base);
+            if !query.matcher.is_match(&relative) {
+                continue;
+            }
+            // A virtual path past the length limit cannot be named.
+            let Some(found) = requested.join_relative(&relative) else {
+                continue;
+            };
+            matches.push(found);
+            scope_matches += 1;
+        }
+        // One more than the limit is enough to tell that the results were cut.
+        if !full_page || scope_matches > query.limit {
+            return Ok(true);
+        }
+    }
+}
+
 /// Files under `request.path` (following readable `traverse` links) whose path relative to
 /// it matches the pattern, as sorted virtual paths.
 pub async fn glob(
@@ -375,13 +444,17 @@ pub async fn glob(
         limits.search.glob_default,
         limits.search.glob_max,
     );
-    let matcher = matcher(&request.pattern)?;
-    let literal = literal_prefix(&request.pattern);
     let basename = basename_only(&request.pattern);
-    let page_sql = if basename.is_some() {
-        BASENAME_PAGE_SQL
-    } else {
-        RANGE_PAGE_SQL
+    let query = GlobQuery {
+        matcher: matcher(&request.pattern)?,
+        literal: literal_prefix(&request.pattern),
+        basename,
+        page_sql: if basename.is_some() {
+            BASENAME_PAGE_SQL
+        } else {
+            RANGE_PAGE_SQL
+        },
+        limit,
     };
     let deadline = search_deadline(&limits.search);
 
@@ -399,52 +472,10 @@ pub async fn glob(
         Some((scopes, truncated)) => (scopes, truncated.then_some(TruncatedReason::Scopes)),
         None => (Vec::new(), Some(TruncatedReason::Time)),
     };
-    let requested = &root.resolved.requested;
-
-    'scopes: for scope in &scopes {
-        let base = relative_base(scope, requested);
-        let Some((lo, hi)) = narrowed_bounds(scope, &base, &literal) else {
-            continue;
-        };
-        let mut scope_matches = 0;
-        let mut after = lo;
-        loop {
-            if limit_statement_time(&mut tx, deadline).await? == BudgetOutcome::Exceeded {
-                reason = Some(TruncatedReason::Time);
-                break 'scopes;
-            }
-            let page: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(page_sql)
-                .bind(tenant)
-                .bind(basename)
-                .bind(&after)
-                .bind(&hi)
-                .bind(root.readable.as_deref())
-                .bind(SCAN_PAGE)
-                .fetch_all(&mut *tx)
-                .await;
-            let Some(page) = within_budget(page)? else {
-                reason = Some(TruncatedReason::Time);
-                break 'scopes;
-            };
-            let Some(last) = page.last() else { break };
-            after = last.clone();
-            let full_page = page.len() as i64 == SCAN_PAGE;
-            for physical in page {
-                let relative = to_relative(&physical, scope, &base);
-                if !matcher.is_match(&relative) {
-                    continue;
-                }
-                // A virtual path past the length limit cannot be named.
-                let Some(found) = requested.join_relative(&relative) else {
-                    continue;
-                };
-                matches.push(found);
-                scope_matches += 1;
-            }
-            // One more than the limit is enough to tell that the results were cut.
-            if !full_page || scope_matches > limit {
-                break;
-            }
+    for scope in &scopes {
+        if !glob_scope(&mut tx, &root, scope, &query, deadline, &mut matches).await? {
+            reason = Some(TruncatedReason::Time);
+            break;
         }
     }
     tx.rollback().await?;

@@ -81,47 +81,54 @@ pub async fn tree(
                 .physical
                 .join(&child.name)
                 .map_err(|_| AppError::internal("invalid stored path"))?;
-            let entry = |kind, implicit, link_target, size_bytes| TreeEntry {
-                path: shown.clone(),
-                kind,
-                implicit,
-                depth: folder.level,
-                link_target,
-                size_bytes,
-            };
-            let descend = folder.level < depth;
-            let next = match child.node {
-                ChildNode::Implicit { .. } => {
-                    entries.push(entry(NodeKind::Dir, true, None, None));
-                    Some(physical)
-                }
-                ChildNode::Node(row) => {
-                    entries.push(entry(row.kind, false, None, row.size_bytes));
-                    (row.kind == NodeKind::Dir).then_some(physical)
-                }
-                ChildNode::Link { row, target } => {
-                    entries.push(entry(
-                        NodeKind::Link,
-                        false,
-                        Some(target.path.clone()),
-                        None,
-                    ));
-                    let traversable = row.traverse == Some(true) && target.kind == NodeKind::Dir;
-                    (traversable && descend && visited.insert(target.path.clone()))
-                        .then_some(target.path)
-                }
-            };
-            if let Some(physical) = next.filter(|_| descend) {
-                queue.push_back(Folder {
-                    physical,
-                    shown,
-                    level: folder.level + 1,
-                });
-            }
+            let (entry, next) = visit_child(&folder, child, shown, physical, depth, &mut visited);
+            entries.push(entry);
+            queue.extend(next);
         }
     }
     tx.rollback().await?;
     Ok(TreeResponse::new(entries, more, reason))
+}
+
+/// One child of `folder` as the tree shows it, and the folder the walk goes into for it, if
+/// any: a folder above `depth`, or a `traverse` link's folder target not visited yet.
+fn visit_child(
+    folder: &Folder,
+    child: VisibleChild,
+    shown: FsPath,
+    physical: FsPath,
+    depth: u32,
+    visited: &mut HashSet<FsPath>,
+) -> (TreeEntry, Option<Folder>) {
+    let entry = |kind, implicit, link_target, size_bytes| TreeEntry {
+        path: shown.clone(),
+        kind,
+        implicit,
+        depth: folder.level,
+        link_target,
+        size_bytes,
+    };
+    let descend = folder.level < depth;
+    let (shown_entry, next) = match child.node {
+        ChildNode::Implicit { .. } => (entry(NodeKind::Dir, true, None, None), Some(physical)),
+        ChildNode::Node(row) => (
+            entry(row.kind, false, None, row.size_bytes),
+            (row.kind == NodeKind::Dir).then_some(physical),
+        ),
+        ChildNode::Link { row, target } => {
+            let shown_entry = entry(NodeKind::Link, false, Some(target.path.clone()), None);
+            let traversable = row.traverse == Some(true) && target.kind == NodeKind::Dir;
+            let next = (traversable && descend && visited.insert(target.path.clone()))
+                .then_some(target.path);
+            (shown_entry, next)
+        }
+    };
+    let next = next.filter(|_| descend).map(|physical| Folder {
+        physical,
+        shown,
+        level: folder.level + 1,
+    });
+    (shown_entry, next)
 }
 
 /// The folder's listing within the time budget: `None` once it has run out.
