@@ -29,13 +29,13 @@ pub async fn stat(
                 .link_target_perm(&mut tx, link)
                 .await?
                 .ok_or_else(|| AppError::not_found(path))?;
-            link.to_entry(path, target_perm.write)
+            link.to_entry(path, target_perm)
         }
-        Target::Entry(file, perm) => file.to_entry(path, perm.write),
+        Target::Entry(file, perm) => file.to_entry(path, perm),
         // An anchor the caller cannot read shows exactly as `list` shows it: an implicit
         // folder.
         Target::Folder(perm) => match &resolved.node {
-            Some(anchor) if perm.read => anchor.to_entry(path, perm.write),
+            Some(anchor) if perm.read => anchor.to_entry(path, perm),
             _ => EntryMeta::implicit_dir(path.clone(), perm.write),
         },
         Target::Hidden => return Err(AppError::not_found(path)),

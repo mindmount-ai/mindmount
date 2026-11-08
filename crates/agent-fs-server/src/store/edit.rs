@@ -129,7 +129,7 @@ pub async fn edit_file(
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
     }
-    Ok(outcome.node.to_entry(&edit.path, true))
+    Ok(outcome.node.to_entry_after_change(&edit.path))
 }
 
 pub(crate) fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) -> AppResult<()> {
@@ -185,7 +185,7 @@ pub async fn set_metadata(
                 )
                 .await?;
                 let updated = fetch_node(tx, op.tenant, node.id).await?;
-                Ok(updated.to_entry(&body.path, true))
+                Ok(updated.to_entry_after_change(&body.path))
             })
         },
     )

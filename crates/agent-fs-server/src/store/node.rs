@@ -6,6 +6,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
 
 use crate::error::{AppResult, DbContext};
+use crate::store::access::Perm;
 use crate::store::ids::{Sha256, TenantId};
 
 /// Every node column except `content`, plus the link target's path, carrier and kind.
@@ -137,8 +138,19 @@ impl NodeRow {
         self.carrier_id == self.id.as_carrier()
     }
 
-    /// `shown_path` is the path the caller asked for (virtual when reached through a link).
-    pub fn to_entry(&self, shown_path: &FsPath, can_write: bool) -> EntryMeta {
+    /// The entry shown at `shown_path` (virtual when reached through a link) to a caller with
+    /// `perm` on the node's carrier.
+    pub fn to_entry(&self, shown_path: &FsPath, perm: Perm) -> EntryMeta {
+        self.entry(shown_path, perm.write)
+    }
+
+    /// The entry answered after a change the caller just made to the node. The change needed
+    /// write access, so the entry says the caller can write.
+    pub fn to_entry_after_change(&self, shown_path: &FsPath) -> EntryMeta {
+        self.entry(shown_path, true)
+    }
+
+    fn entry(&self, shown_path: &FsPath, can_write: bool) -> EntryMeta {
         EntryMeta {
             path: shown_path.clone(),
             name: shown_path.name().to_owned(),

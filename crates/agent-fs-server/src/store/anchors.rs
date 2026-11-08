@@ -157,7 +157,7 @@ pub async fn put_anchor(
                     AnchorChange::Set { snapshots },
                 )
                 .await?;
-                Ok(anchor.to_entry(path, true))
+                Ok(anchor.to_entry_after_change(path))
             })
         },
     )

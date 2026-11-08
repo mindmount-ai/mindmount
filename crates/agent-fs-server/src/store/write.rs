@@ -94,7 +94,7 @@ impl WriteOutcome {
 
     /// The entry `PUT` answers, shown at the requested path.
     pub fn entry(&self, requested: &FsPath) -> EntryMeta {
-        self.node.to_entry(requested, true)
+        self.node.to_entry_after_change(requested)
     }
 }
 

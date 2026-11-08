@@ -481,7 +481,7 @@ pub async fn restore(
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
     }
-    Ok(outcome.node.to_entry(&destination, true))
+    Ok(outcome.node.to_entry_after_change(&destination))
 }
 
 /// The default restore destination: where the snapshot's node lives now, at the version read

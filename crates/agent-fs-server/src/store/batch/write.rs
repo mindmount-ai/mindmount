@@ -306,7 +306,7 @@ async fn write_locked_batch(
     Ok(prepared
         .iter()
         .zip(&node_ids)
-        .map(|(p, id)| nodes[id].to_entry(&p.item.path, true))
+        .map(|(p, id)| nodes[id].to_entry_after_change(&p.item.path))
         .collect())
 }
 

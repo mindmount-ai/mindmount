@@ -50,8 +50,8 @@ pub async fn lookup(
         if !paths_allow(caller, &[&row.path]) || !access.can_see_target(&mut tx, &row).await? {
             continue;
         }
-        let can_write = access.perm(&mut tx, row.carrier_id).await?.write;
-        entries.push(row.to_entry(&row.path, can_write));
+        let perm = access.perm(&mut tx, row.carrier_id).await?;
+        entries.push(row.to_entry(&row.path, perm));
     }
     tx.commit().await?;
     Ok(entries)

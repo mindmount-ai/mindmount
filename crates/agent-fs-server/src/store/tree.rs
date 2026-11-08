@@ -100,27 +100,14 @@ fn visit_child(
     depth: u32,
     visited: &mut HashSet<FsPath>,
 ) -> (TreeEntry, Option<Folder>) {
-    let entry = |kind, implicit, link_target, size_bytes| TreeEntry {
-        path: shown.clone(),
-        kind,
-        implicit,
-        depth: folder.level,
-        link_target,
-        size_bytes,
-    };
+    let entry = tree_entry(shown.clone(), folder.level, &child.node);
     let descend = folder.level < depth;
-    let (shown_entry, next) = match child.node {
-        ChildNode::Implicit { .. } => (entry(NodeKind::Dir, true, None, None), Some(physical)),
-        ChildNode::Node(row) => (
-            entry(row.kind, false, None, row.size_bytes),
-            (row.kind == NodeKind::Dir).then_some(physical),
-        ),
+    let next = match child.node {
+        ChildNode::Implicit { .. } => Some(physical),
+        ChildNode::Node(row) => (row.kind == NodeKind::Dir).then_some(physical),
         ChildNode::Link { row, target } => {
-            let shown_entry = entry(NodeKind::Link, false, Some(target.path.clone()), None);
             let traversable = row.traverse == Some(true) && target.kind == NodeKind::Dir;
-            let next = (traversable && descend && visited.insert(target.path.clone()))
-                .then_some(target.path);
-            (shown_entry, next)
+            (traversable && descend && visited.insert(target.path.clone())).then_some(target.path)
         }
     };
     let next = next.filter(|_| descend).map(|physical| Folder {
@@ -128,7 +115,35 @@ fn visit_child(
         shown,
         level: folder.level + 1,
     });
-    (shown_entry, next)
+    (entry, next)
+}
+
+/// How the tree shows a child at `path`, `depth` levels down.
+fn tree_entry(path: FsPath, depth: u32, node: &ChildNode) -> TreeEntry {
+    let folder = TreeEntry {
+        path,
+        kind: NodeKind::Dir,
+        implicit: false,
+        depth,
+        link_target: None,
+        size_bytes: None,
+    };
+    match node {
+        ChildNode::Implicit { .. } => TreeEntry {
+            implicit: true,
+            ..folder
+        },
+        ChildNode::Node(row) => TreeEntry {
+            kind: row.kind,
+            size_bytes: row.size_bytes,
+            ..folder
+        },
+        ChildNode::Link { target, .. } => TreeEntry {
+            kind: NodeKind::Link,
+            link_target: Some(target.path.clone()),
+            ..folder
+        },
+    }
 }
 
 /// The folder's listing within the time budget: `None` once it has run out.

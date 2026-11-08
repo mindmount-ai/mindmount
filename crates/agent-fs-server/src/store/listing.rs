@@ -346,8 +346,8 @@ pub async fn list_page(
             ChildNode::Node(row) => (row, row.carrier_id),
             ChildNode::Link { row, target } => (row, target.carrier_id),
         };
-        let can_write = access.perm(&mut tx, effective_carrier).await?.write;
-        entries.push(row.to_entry(&shown, can_write));
+        let perm = access.perm(&mut tx, effective_carrier).await?;
+        entries.push(row.to_entry(&shown, perm));
     }
     tx.commit().await?;
     let next_cursor = has_more

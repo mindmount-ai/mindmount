@@ -136,7 +136,7 @@ async fn create_link_locked(
     )
     .await?;
     let node = fetch_node(conn, op.tenant, link_id).await?;
-    Ok(node.to_entry(path, true))
+    Ok(node.to_entry_after_change(path))
 }
 
 /// The id of the node behind the link's target. An implicit folder (content below, no node)

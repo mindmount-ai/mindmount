@@ -238,7 +238,7 @@ enum Candidate<'a> {
     Entry {
         shown: FsPath,
         node: &'a NodeRow,
-        can_write: bool,
+        perm: Perm,
         /// Byte length of the inline content; `None` for a blob file.
         content_bytes: Option<usize>,
     },
@@ -272,12 +272,9 @@ impl Candidate<'_> {
         match self {
             Self::Failed(path, code) => failed_item(&path, code),
             Self::Entry {
-                shown,
-                node,
-                can_write,
-                ..
+                shown, node, perm, ..
             } => ReadBatchLine::Item(Box::new(ReadBatchItem {
-                meta: Some(node.to_entry(&shown, can_write)),
+                meta: Some(node.to_entry(&shown, perm)),
                 path: shown,
                 content: contents.remove(&node.id),
                 error: None,
@@ -384,7 +381,7 @@ async fn read_paths(
             Ok((node, perm)) => Candidate::Entry {
                 shown: path.clone(),
                 node,
-                can_write: perm.write,
+                perm: *perm,
                 content_bytes: lengths
                     .get(&node.id)
                     .copied()
@@ -486,11 +483,11 @@ async fn read_prefix(
             if !access.can_see_target(&mut tx, &row.node).await? {
                 continue;
             }
-            let can_write = access.perm(&mut tx, row.node.carrier_id).await?.write;
+            let perm = access.perm(&mut tx, row.node.carrier_id).await?;
             candidates.push(Candidate::Entry {
                 shown: row.node.path.rebase(&resolved.physical, prefix),
                 node: &row.node,
-                can_write,
+                perm,
                 content_bytes: row
                     .content_bytes
                     .map(|bytes| usize::try_from(bytes).unwrap_or(0))
