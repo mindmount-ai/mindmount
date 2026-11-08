@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -29,6 +30,49 @@ pub const DEFAULT_SUBTREE_MAX_PAGES: usize = 50;
 pub const IN_MEMORY_UPLOAD_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// The server's largest file (spec "Writing": 5 GiB); larger writes fail locally with `EFBIG`.
 pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Why a `--config` setting was refused. Each message names the TOML key.
+#[derive(Debug)]
+pub enum ConfigError {
+    /// The setting must be greater than 0.
+    Zero(&'static str),
+    /// `range_chunk_bytes` is above `MAX_RANGE_CHUNK_BYTES`.
+    RangeChunkTooLarge,
+    /// A `rejected_names` pattern is not a valid glob.
+    RejectedNames(globset::Error),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Zero(setting) => write!(f, "{setting} must be greater than 0"),
+            ConfigError::RangeChunkTooLarge => {
+                write!(
+                    f,
+                    "range_chunk_bytes must be at most {MAX_RANGE_CHUNK_BYTES}"
+                )
+            }
+            ConfigError::RejectedNames(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    // `RejectedNames` shows the glob error as its own text, so the glob error is not listed
+    // again as a cause (the CLI would print it twice).
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConfigError::RejectedNames(error) => std::error::Error::source(error),
+            ConfigError::Zero(_) | ConfigError::RangeChunkTooLarge => None,
+        }
+    }
+}
+
+impl From<globset::Error> for ConfigError {
+    fn from(error: globset::Error) -> Self {
+        ConfigError::RejectedNames(error)
+    }
+}
 
 /// Everything `MountCore` needs to know. Built by the CLI from flags and an optional TOML file.
 #[derive(Debug, Clone)]
@@ -92,9 +136,10 @@ impl MountConfig {
         }
     }
 
-    /// Applies a TOML `--config` file. Zero TTLs are rejected: TTL 0 made `ls -l` on 20k
-    /// entries take 100k requests in the spike.
-    pub fn apply(&mut self, settings: MountSettings) -> Result<(), String> {
+    /// Applies a TOML `--config` file. A value that would break the mount is refused, naming
+    /// its key; the other values are taken as given (each field of `MountSettings` says what
+    /// 0 means).
+    pub fn apply(&mut self, settings: MountSettings) -> Result<(), ConfigError> {
         if let Some(ms) = settings.attr_ttl_ms {
             self.attr_ttl = Duration::from_millis(greater_than_zero("attr_ttl_ms", ms)?);
         }
@@ -114,9 +159,7 @@ impl MountConfig {
         if let Some(bytes) = settings.range_chunk_bytes {
             let bytes = greater_than_zero("range_chunk_bytes", bytes)?;
             if bytes > MAX_RANGE_CHUNK_BYTES {
-                return Err(format!(
-                    "range_chunk_bytes must be at most {MAX_RANGE_CHUNK_BYTES}"
-                ));
+                return Err(ConfigError::RangeChunkTooLarge);
             }
             self.range_chunk_bytes = bytes;
         }
@@ -130,15 +173,15 @@ impl MountConfig {
             self.shutdown_flush_deadline = Duration::from_secs(secs);
         }
         if let Some(patterns) = settings.rejected_names {
-            self.rejected_names = RejectedNames::new(&patterns).map_err(|e| e.to_string())?;
+            self.rejected_names = RejectedNames::new(&patterns)?;
         }
         Ok(())
     }
 }
 
-fn greater_than_zero(setting: &str, value: u64) -> Result<u64, String> {
+fn greater_than_zero(setting: &'static str, value: u64) -> Result<u64, ConfigError> {
     if value == 0 {
-        return Err(format!("{setting} must be greater than 0"));
+        return Err(ConfigError::Zero(setting));
     }
     Ok(value)
 }
@@ -147,14 +190,23 @@ fn greater_than_zero(setting: &str, value: u64) -> Result<u64, String> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MountSettings {
+    /// Above 0: TTL 0 made `ls -l` on 20k entries take 100k requests in the spike.
     pub attr_ttl_ms: Option<u64>,
+    /// 0: "not found" is not cached by the kernel.
     pub negative_ttl_ms: Option<u64>,
+    /// Above 0, for the same reason as `attr_ttl_ms`.
     pub metadata_freshness_ms: Option<u64>,
+    /// 0: nothing is kept in the content cache.
     pub cache_capacity_bytes: Option<u64>,
+    /// 0: every non-empty file is read by ranges.
     pub whole_file_max_bytes: Option<u64>,
+    /// Above 0 and at most `MAX_RANGE_CHUNK_BYTES` (one ranged read is held in memory).
     pub range_chunk_bytes: Option<u64>,
+    /// 0: no read-ahead.
     pub read_ahead_chunks: Option<usize>,
+    /// 0 counts as 1: at least one request must be able to go out.
     pub max_in_flight: Option<usize>,
+    /// 0: dirty buffers get no time to upload when the mount stops.
     pub shutdown_flush_deadline_secs: Option<u64>,
     pub rejected_names: Option<Vec<String>>,
 }
@@ -174,11 +226,11 @@ mod tests {
             range_chunk_bytes: Some(MAX_RANGE_CHUNK_BYTES + 1),
             ..Default::default()
         };
+        let refused = c.apply(too_big).unwrap_err();
+        assert!(matches!(refused, ConfigError::RangeChunkTooLarge));
         assert_eq!(
-            c.apply(too_big),
-            Err(format!(
-                "range_chunk_bytes must be at most {MAX_RANGE_CHUNK_BYTES}"
-            ))
+            refused.to_string(),
+            format!("range_chunk_bytes must be at most {MAX_RANGE_CHUNK_BYTES}")
         );
         c.apply(MountSettings {
             range_chunk_bytes: Some(MAX_RANGE_CHUNK_BYTES),
@@ -211,13 +263,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(c.attr_ttl, Duration::from_millis(500));
-        assert_eq!(
-            c.apply(MountSettings {
+        let refused = c
+            .apply(MountSettings {
                 attr_ttl_ms: Some(0),
                 ..Default::default()
-            }),
-            Err("attr_ttl_ms must be greater than 0".into())
-        );
+            })
+            .unwrap_err();
+        assert!(matches!(refused, ConfigError::Zero("attr_ttl_ms")));
+        assert_eq!(refused.to_string(), "attr_ttl_ms must be greater than 0");
+    }
+
+    #[test]
+    fn a_bad_rejected_names_pattern_keeps_the_glob_error() {
+        let glob_error = RejectedNames::new(&["a[".to_owned()]).unwrap_err();
+        let refused = config()
+            .apply(MountSettings {
+                rejected_names: Some(vec!["a[".to_owned()]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(refused, ConfigError::RejectedNames(_)));
+        assert_eq!(refused.to_string(), glob_error.to_string());
     }
 
     #[test]

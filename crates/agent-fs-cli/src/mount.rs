@@ -70,7 +70,7 @@ fn mount_config(connection: &Connection, args: &MountArgs) -> anyhow::Result<Mou
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let settings: MountSettings =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        config.apply(settings).map_err(anyhow::Error::msg)?;
+        config.apply(settings)?;
     }
     Ok(config)
 }
