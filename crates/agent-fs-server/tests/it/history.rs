@@ -5,6 +5,7 @@ use agent_fs_proto::api::{
     PutAnchorRequest, RestoreRequest, SetAclRequest, TenantSettings, VersionsResponse,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{ChangeId, NodeId, Version};
 use agent_fs_proto::types::{ChangeOp, EntryMeta};
 use agent_fs_proto::wire::CONTEXT_HEADER;
 use agent_fs_server::store::access::OUTSIDE_PATHS;
@@ -551,7 +552,7 @@ async fn restore(actor: Actor<'_>, body: &RestoreRequest) -> reqwest::Response {
         .unwrap()
 }
 
-fn snapshot_url(path: &str, change_id: i64) -> String {
+fn snapshot_url(path: &str, change_id: ChangeId) -> String {
     format!("{}?at_change={change_id}", Actor::file_url(path))
 }
 
@@ -670,7 +671,7 @@ async fn restore_checks_versions_and_snapshot_visibility() {
     let restore_first = |path: Option<&str>, if_version: Option<i64>| RestoreRequest {
         change_id: first,
         path: path.map(p),
-        if_version,
+        if_version: if_version.map(Version::new),
     };
 
     let stale = restore(app.root(), &restore_first(None, Some(1))).await;
@@ -771,7 +772,7 @@ struct FencedSnapshots {
     app: TestApp,
     fenced: String,
     /// `(node id, first change id)` of the live and of the gone file.
-    outside: [(uuid::Uuid, i64); 2],
+    outside: [(NodeId, ChangeId); 2],
 }
 
 async fn fenced_snapshots() -> FencedSnapshots {
@@ -788,7 +789,7 @@ async fn fenced_snapshots() -> FencedSnapshots {
     app.with_token(&fenced)
         .seed_text("/kept/allowed/own.md", "mine")
         .await;
-    let mut outside = [(uuid::Uuid::nil(), 0); 2];
+    let mut outside = [(NodeId::new(uuid::Uuid::nil()), ChangeId::new(0)); 2];
     for (slot, entry) in outside.iter_mut().zip([&live, &gone]) {
         let node_id = entry.node_id.unwrap();
         let first: VersionsResponse =
@@ -959,11 +960,11 @@ async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
     );
 }
 
-async fn versions_by_node(actor: Actor<'_>, node_id: uuid::Uuid) -> reqwest::Response {
+async fn versions_by_node(actor: Actor<'_>, node_id: NodeId) -> reqwest::Response {
     versions(actor, &[("node_id", node_id.to_string())]).await
 }
 
-async fn node_id_of(app: &TestApp, path: &str, body: &str) -> uuid::Uuid {
+async fn node_id_of(app: &TestApp, path: &str, body: &str) -> NodeId {
     let created: EntryMeta = app.root().put_text(path, body).await.json().await.unwrap();
     created.node_id.unwrap()
 }
@@ -990,7 +991,7 @@ async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
         204
     );
 
-    for node in [moved_in, live, deleted, uuid::Uuid::new_v4()] {
+    for node in [moved_in, live, deleted, NodeId::new_v4()] {
         common::assert_refused(
             versions_by_node(app.user("alice"), node).await,
             404,

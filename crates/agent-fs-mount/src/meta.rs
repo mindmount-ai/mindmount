@@ -142,17 +142,18 @@ impl MetaCache {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_proto::ids::Version;
     use agent_fs_testkit::p;
 
     use super::*;
 
-    fn record(version: i64) -> Fresh<EntryMeta> {
+    fn record(version: Version) -> Fresh<EntryMeta> {
         let mut meta = EntryMeta::implicit_dir(p("/f"), true);
         meta.version = Some(version);
         Fresh::assumed(meta)
     }
 
-    fn version(meta: Option<EntryMeta>) -> Option<i64> {
+    fn version(meta: Option<EntryMeta>) -> Option<Version> {
         meta.and_then(|meta| meta.version)
     }
 
@@ -161,20 +162,29 @@ mod tests {
         let mut cache = MetaCache::new(Duration::from_secs(1));
         let earlier = Instant::now();
         let later = earlier + Duration::from_millis(10);
-        cache.put_at(p("/f"), record(2), later);
-        assert_eq!(version(cache.put_at(p("/f"), record(1), earlier)), Some(2));
-        assert_eq!(version(cache.put_at(p("/f"), record(3), later)), Some(3));
+        cache.put_at(p("/f"), record(Version::new(2)), later);
+        assert_eq!(
+            version(cache.put_at(p("/f"), record(Version::new(1)), earlier)),
+            Some(Version::new(2))
+        );
+        assert_eq!(
+            version(cache.put_at(p("/f"), record(Version::new(3)), later)),
+            Some(Version::new(3))
+        );
     }
 
     #[test]
     fn an_answer_sent_before_an_own_change_is_dropped() {
         let mut cache = MetaCache::new(Duration::from_secs(1));
         let sent = Instant::now();
-        cache.put_own(p("/f"), record(8), Instant::now());
-        assert_eq!(version(cache.put_at(p("/f"), record(7), sent)), Some(8));
+        cache.put_own(p("/f"), record(Version::new(8)), Instant::now());
+        assert_eq!(
+            version(cache.put_at(p("/f"), record(Version::new(7)), sent)),
+            Some(Version::new(8))
+        );
         assert!(!cache.absent_at(&p("/f"), sent));
         cache.own_change(&p("/g"), Scope::Path, Instant::now());
-        assert_eq!(cache.put_at(p("/g"), record(1), sent), None);
+        assert_eq!(cache.put_at(p("/g"), record(Version::new(1)), sent), None);
         assert!(cache.latest(&p("/g")).is_none());
     }
 
@@ -182,22 +192,28 @@ mod tests {
     fn a_folder_rename_outdates_answers_for_everything_below_it() {
         let mut cache = MetaCache::new(Duration::from_secs(1));
         let sent = Instant::now();
-        cache.put_at(p("/d/x"), record(1), sent);
+        cache.put_at(p("/d/x"), record(Version::new(1)), sent);
         cache.own_change(&p("/d"), Scope::Subtree, Instant::now());
         assert!(cache.latest(&p("/d/x")).is_none());
-        assert_eq!(cache.put_at(p("/d/x"), record(1), sent), None);
+        assert_eq!(cache.put_at(p("/d/x"), record(Version::new(1)), sent), None);
         cache.own_change(&p("/e"), Scope::Path, Instant::now());
-        assert_eq!(version(cache.put_at(p("/e/y"), record(1), sent)), Some(1));
+        assert_eq!(
+            version(cache.put_at(p("/e/y"), record(Version::new(1)), sent)),
+            Some(Version::new(1))
+        );
     }
 
     #[test]
     fn a_change_outdates_answers_about_the_folders_above_it() {
         let mut cache = MetaCache::new(Duration::from_secs(1));
         let sent = Instant::now();
-        cache.put_at(p("/a"), record(1), sent);
+        cache.put_at(p("/a"), record(Version::new(1)), sent);
         cache.own_change_above(&p("/a/b/f"), Instant::now());
         assert!(cache.latest(&p("/a")).is_none());
-        assert_eq!(cache.put_at(p("/a/b"), record(1), sent), None);
-        assert_eq!(version(cache.put_at(p("/a/b/f"), record(1), sent)), Some(1));
+        assert_eq!(cache.put_at(p("/a/b"), record(Version::new(1)), sent), None);
+        assert_eq!(
+            version(cache.put_at(p("/a/b/f"), record(Version::new(1)), sent)),
+            Some(Version::new(1))
+        );
     }
 }

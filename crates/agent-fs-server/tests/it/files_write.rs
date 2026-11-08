@@ -1,6 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::Version;
 use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
 
 use agent_fs_proto::types::EntryMeta;
@@ -16,7 +17,7 @@ async fn creates_then_updates_with_versions_and_audit() {
     assert_eq!(created.status(), 201);
     let etag = created.headers()["etag"].to_str().unwrap().to_owned();
     let entry: EntryMeta = created.json().await.unwrap();
-    assert_eq!(entry.version, Some(1));
+    assert_eq!(entry.version, Some(Version::new(1)));
     assert_eq!(entry.size_bytes, Some(3));
     assert_eq!(entry.media_type.as_deref(), Some("text/markdown"));
 
@@ -29,7 +30,10 @@ async fn creates_then_updates_with_versions_and_audit() {
         .await
         .unwrap();
     assert_eq!(updated.status(), 200);
-    assert_eq!(updated.json::<EntryMeta>().await.unwrap().version, Some(2));
+    assert_eq!(
+        updated.json::<EntryMeta>().await.unwrap().version,
+        Some(Version::new(2))
+    );
 
     assert_eq!(
         count(

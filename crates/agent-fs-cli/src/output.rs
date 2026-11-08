@@ -191,6 +191,7 @@ impl Text for Written {
 #[cfg(test)]
 pub(crate) mod tests {
     use agent_fs_proto::error::ErrorCode;
+    use agent_fs_proto::ids::Version;
     use serde::de::DeserializeOwned;
     use serde_json::json;
 
@@ -301,7 +302,7 @@ pub(crate) mod tests {
     #[test]
     fn a_write_shows_its_version_or_says_it_is_unknown() {
         let mut entry = EntryMeta::implicit_dir(FsPath::parse("/a.md").unwrap(), true);
-        entry.version = Some(3);
+        entry.version = Some(Version::new(3));
         assert_eq!(
             printed(false, &Written(entry.clone())),
             "/a.md (version 3)\n"

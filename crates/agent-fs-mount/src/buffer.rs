@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_fs_client::reqwest;
+use agent_fs_proto::ids::ETag;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -247,7 +248,7 @@ pub struct WriteState {
     /// False for a plain create not uploaded yet (its upload uses `If-None-Match: *`).
     pub on_server: bool,
     /// The condition of the next save (spec "The base ETag").
-    pub base_etag: Option<String>,
+    pub base_etag: Option<ETag>,
     pub handles: u32,
     status: SaveStatus,
     /// A `write` changed the buffer since the last successful upload. A truncate or a plain
@@ -262,7 +263,7 @@ pub struct WriteState {
 impl WriteState {
     /// A clean whole-file state of a file on the server, with one handle; callers adjust
     /// the fields that differ (a plain create is dirty and not on the server yet).
-    pub fn new(ino: Ino, buffer: WriteBuffer, base_etag: Option<String>) -> Self {
+    pub fn new(ino: Ino, buffer: WriteBuffer, base_etag: Option<ETag>) -> Self {
         let state = Self {
             ino,
             buffer,
@@ -332,7 +333,7 @@ impl WriteState {
     }
 
     /// An upload saved the buffer as the server's version `etag`, the base of the next save.
-    pub fn mark_saved(&mut self, etag: Option<String>) {
+    pub fn mark_saved(&mut self, etag: Option<ETag>) {
         self.mark_clean();
         self.on_server = true;
         self.base_etag = etag;

@@ -1,6 +1,7 @@
 use std::io;
 use std::sync::Arc;
 
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use bytes::Bytes;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
@@ -59,9 +60,9 @@ impl MountCore {
     }
 
     /// Spec "The base ETag": the content this mount last served, else the current ETag.
-    pub(crate) fn base_etag_for(&self, ino: Ino, current: Option<&str>) -> Option<String> {
+    pub(crate) fn base_etag_for(&self, ino: Ino, current: Option<&ETag>) -> Option<ETag> {
         let served = self.inner.files.base_etag(ino);
-        served.or_else(|| current.map(str::to_owned))
+        served.or_else(|| current.cloned())
     }
 
     /// A failure of this mount's own disk (a write buffer), such as `ENOSPC`: always worth a
@@ -174,7 +175,7 @@ impl MountCore {
             Kind::Symlink => return Err(Errno::EINVAL),
             Kind::File => {}
         }
-        let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
+        let base_etag = self.base_etag_for(ino, meta.etag.as_ref());
         let mut buffer = self.new_buffer(&path)?;
         let etag = meta.etag.clone().ok_or(Errno::EIO)?;
         self.load_into(&path, &etag, size.min(file_size(&meta)), &mut buffer)

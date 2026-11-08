@@ -3,8 +3,8 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
+use crate::ids::{ChangeId, NodeId};
 use crate::types::ChangeOp;
 
 pub const TENANT_HEADER: &str = "x-agent-fs-tenant";
@@ -64,7 +64,7 @@ pub struct ChangesQuery {
     pub until: Option<DateTime<Utc>>,
     pub actor: Option<String>,
     pub op: Option<ChangeOp>,
-    pub cursor: Option<i64>,
+    pub cursor: Option<ChangeId>,
     pub limit: Option<usize>,
 }
 
@@ -87,7 +87,7 @@ pub struct TreeQuery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionsQuery {
     pub path: Option<String>,
-    pub node_id: Option<Uuid>,
+    pub node_id: Option<NodeId>,
 }
 
 #[cfg(test)]
@@ -162,7 +162,7 @@ mod tests {
                 "versions by node id",
                 encoded(VersionsQuery {
                     path: None,
-                    node_id: Some(Uuid::from_u128(1)),
+                    node_id: Some(NodeId::new(uuid::Uuid::from_u128(1))),
                 }),
                 "node_id=00000000-0000-0000-0000-000000000001",
             ),
@@ -175,7 +175,7 @@ mod tests {
                     until: Some(at("2026-01-02T04:05:06Z")),
                     actor: Some("ann".into()),
                     op: Some(ChangeOp::Write),
-                    cursor: Some(7),
+                    cursor: Some(ChangeId::new(7)),
                     limit: Some(10),
                 }),
                 "path=%2Fa&recursive=true&since=2026-01-02T03%3A04%3A05Z\

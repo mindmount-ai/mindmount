@@ -1,5 +1,4 @@
 use agent_fs_proto::api::LookupRequest;
-use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::types::EntryMeta;
 
 use crate::app::AppState;
@@ -19,13 +18,7 @@ pub async fn lookup(
     caller: &Caller,
     request: &LookupRequest,
 ) -> AppResult<Vec<EntryMeta>> {
-    let ids: Vec<NodeId> = request
-        .node_ids
-        .iter()
-        .flatten()
-        .copied()
-        .map(NodeId::new)
-        .collect();
+    let ids = request.node_ids.as_deref().unwrap_or_default();
     let keys = request.external_keys.as_deref().unwrap_or_default();
     let max = state.config.limits.batch.batch_max_paths;
     if ids.len() + keys.len() > max {
@@ -45,7 +38,7 @@ pub async fn lookup(
          ORDER BY n.path",
     )))
     .bind(tenant)
-    .bind(&ids)
+    .bind(ids)
     .bind(keys)
     .bind(readable.as_deref())
     .fetch_all(&mut *tx)

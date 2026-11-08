@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use agent_fs_client::Client;
 use agent_fs_client::reqwest::Response;
 use agent_fs_client::reqwest::header::{CONTENT_TYPE, ETAG};
+use agent_fs_proto::ids::ChangeId;
 use agent_fs_proto::path::FsPath;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -80,7 +81,7 @@ pub async fn cat(
     let mut failed = false;
     for path in paths {
         let response = match at {
-            Some(change_id) => client.read_at(&path, change_id).await,
+            Some(change_id) => client.read_at(&path, ChangeId::new(change_id)).await,
             None => client.read_response(&path).await,
         };
         let response = match response {

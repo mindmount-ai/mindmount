@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use agent_fs_proto::api::{EditRequest, MoveRequest};
 use agent_fs_proto::error::{ApiError, ErrorCode};
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
@@ -396,8 +397,8 @@ impl Actor<'_> {
 }
 
 /// The response's `ETag` header.
-pub fn etag_of(response: &reqwest::Response) -> String {
-    response.headers()["etag"].to_str().unwrap().to_owned()
+pub fn etag_of(response: &reqwest::Response) -> ETag {
+    ETag::from(response.headers()["etag"].to_str().unwrap())
 }
 
 /// Runs a `SELECT count(*)` query in the app's tenant, under row-level security.

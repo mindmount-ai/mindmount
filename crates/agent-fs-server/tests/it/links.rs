@@ -2,6 +2,7 @@ use crate::common;
 
 use agent_fs_proto::api::{CreateLinkRequest, LookupRequest, LookupResponse, TreeResponse};
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, count};
@@ -404,7 +405,7 @@ async fn list_paths(actor: &Actor<'_>, path: &str) -> Vec<String> {
         .collect()
 }
 
-async fn lookup_paths(actor: &Actor<'_>, ids: Vec<uuid::Uuid>) -> Vec<String> {
+async fn lookup_paths(actor: &Actor<'_>, ids: Vec<NodeId>) -> Vec<String> {
     let response = actor
         .request(Method::POST, "/v1/lookup")
         .json(&LookupRequest {
@@ -425,7 +426,7 @@ async fn lookup_paths(actor: &Actor<'_>, ids: Vec<uuid::Uuid>) -> Vec<String> {
 
 /// `/team` is an anchor alice cannot read, with readable content below it; `/vault` is an
 /// anchor she cannot read with nothing readable below it. Both are linked from `/pub`.
-async fn links_to_unreadable_anchors(app: &TestApp) -> Vec<uuid::Uuid> {
+async fn links_to_unreadable_anchors(app: &TestApp) -> Vec<NodeId> {
     app.root().seed_text("/team/shared/f.md", "x").await;
     app.root().seed_text("/vault/v.md", "x").await;
     app.db_make_carrier("/team", &[("user", "bob", true, true)])

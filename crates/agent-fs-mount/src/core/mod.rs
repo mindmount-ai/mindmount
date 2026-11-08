@@ -303,7 +303,7 @@ impl MountCore {
         let mut attr = Attr::from_meta(ino, meta, text.as_deref(), self.owner());
         // This mount's own save is not a change: the version it produced keeps the time
         // the change was made here, not the server's time of the upload.
-        if let Some(changed_at) = self.inner.files.saved_change_at(ino, meta.etag.as_deref()) {
+        if let Some(changed_at) = self.inner.files.saved_change_at(ino, meta.etag.as_ref()) {
             attr.mtime = changed_at;
         }
         self.show_unsaved_write(&mut attr);

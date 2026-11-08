@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_fs_client::Fetched;
+use agent_fs_proto::ids::{ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, parse_etag};
+use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
-use uuid::Uuid;
 
 use crate::attr::{Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::WriteState;
@@ -29,9 +29,9 @@ pub(crate) enum ReadSource {
 }
 
 pub(crate) struct RangedFile {
-    pub node_id: Uuid,
-    pub version: i64,
-    pub etag: String,
+    pub node_id: NodeId,
+    pub version: Version,
+    pub etag: ETag,
     pub size: u64,
     /// Where the previous read ended: a read starting here is sequential.
     pub next_sequential: AtomicU64,
@@ -146,7 +146,7 @@ impl MountCore {
         cached: Option<CachedWhole>,
         recorded: Option<ContentKey>,
     ) -> Result<Opened, Errno> {
-        let if_none_match = cached.as_ref().map(|cached| cached.etag.as_str());
+        let if_none_match = cached.as_ref().map(|cached| &cached.etag);
         let (key, etag, file) = match self.get_whole(path, if_none_match).await? {
             Fetched::Content { bytes, etag } => {
                 self.store_whole(ino, path, recorded, &bytes, etag)?
@@ -180,7 +180,7 @@ impl MountCore {
     async fn get_whole(
         &self,
         path: &FsPath,
-        if_none_match: Option<&str>,
+        if_none_match: Option<&ETag>,
     ) -> Result<Fetched, Errno> {
         self.inner
             .remote
@@ -197,9 +197,9 @@ impl MountCore {
         path: &FsPath,
         recorded: Option<ContentKey>,
         bytes: &[u8],
-        etag: String,
-    ) -> Result<(ContentKey, String, std::fs::File), Errno> {
-        let (node, version) = parse_etag(&etag).ok_or_else(|| {
+        etag: ETag,
+    ) -> Result<(ContentKey, ETag, std::fs::File), Errno> {
+        let (node, version) = etag.current_version().ok_or_else(|| {
             self.log_failure(
                 Op::Read,
                 path,
@@ -228,13 +228,7 @@ impl MountCore {
             .filter(|cached| self.inner.content.contains(&cached.key))
     }
 
-    fn install_whole(
-        &self,
-        ino: Ino,
-        key: ContentKey,
-        etag: String,
-        file: std::fs::File,
-    ) -> Opened {
+    fn install_whole(&self, ino: Ino, key: ContentKey, etag: ETag, file: std::fs::File) -> Opened {
         let keep_cache = self.keep_kernel_cache_for(ino, key, &etag);
         self.inner.files.set_cached(ino, key, etag);
         let fh = self.insert_handle(Handle::Read {
@@ -247,7 +241,7 @@ impl MountCore {
     /// Records the version served to the program (the base of a later save) and decides
     /// whether the kernel's copy is still that version. A different version drops the
     /// kernel's attributes (so the size is re-read) and, by not keeping the cache, its pages.
-    pub(crate) fn keep_kernel_cache_for(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
+    pub(crate) fn keep_kernel_cache_for(&self, ino: Ino, key: ContentKey, etag: &ETag) -> bool {
         match self.inner.files.note_served(ino, key, etag) {
             KernelCopy::Current => true,
             KernelCopy::Outdated => {

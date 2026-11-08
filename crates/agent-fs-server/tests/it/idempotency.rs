@@ -5,6 +5,7 @@ use crate::common;
 
 use agent_fs_proto::api::{MoveRequest, MoveResponse};
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{ETag, Version};
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use common::{Actor, TestApp, count, etag_of, p};
@@ -18,14 +19,14 @@ fn keyed(builder: RequestBuilder, key: Uuid) -> RequestBuilder {
 async fn put_if_match(
     actor: &Actor<'_>,
     path: &str,
-    etag: &str,
+    etag: &ETag,
     body: &str,
     key: Uuid,
 ) -> Response {
     keyed(
         actor
             .request(Method::PUT, &Actor::file_url(path))
-            .header("if-match", etag)
+            .header("if-match", etag.as_str())
             .body(body.to_owned()),
         key,
     )
@@ -34,11 +35,11 @@ async fn put_if_match(
     .unwrap()
 }
 
-async fn delete_if_match(actor: &Actor<'_>, path: &str, etag: &str, key: Uuid) -> Response {
+async fn delete_if_match(actor: &Actor<'_>, path: &str, etag: &ETag, key: Uuid) -> Response {
     keyed(
         actor
             .request(Method::DELETE, &Actor::file_url(path))
-            .header("if-match", etag),
+            .header("if-match", etag.as_str()),
         key,
     )
     .send()
@@ -151,7 +152,7 @@ async fn a_retried_put_replays_the_first_result_and_writes_once() {
     assert_eq!(etag_of(&retry), first_etag);
     let retry_entry: EntryMeta = retry.json().await.unwrap();
     assert_eq!(retry_entry.etag, first_entry.etag);
-    assert_eq!(retry_entry.version, Some(2));
+    assert_eq!(retry_entry.version, Some(Version::new(2)));
     assert_eq!(
         count(&app, "SELECT count(*) FROM changes WHERE path = '/k.md'").await,
         2

@@ -2,8 +2,9 @@ use std::io;
 use std::sync::Arc;
 
 use agent_fs_client::{WriteCondition, reqwest};
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, parse_etag};
+use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -186,7 +187,7 @@ impl MountCore {
             Kind::Symlink => return Err(Errno::ELOOP),
             Kind::File => {}
         }
-        let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
+        let base_etag = self.base_etag_for(ino, meta.etag.as_ref());
         let mut buffer = self.new_buffer(&path)?;
         if mode.truncate {
             let mut state = WriteState::new(ino, buffer, base_etag);
@@ -218,7 +219,7 @@ impl MountCore {
     pub(crate) async fn load_into(
         &self,
         path: &FsPath,
-        etag: &str,
+        etag: &ETag,
         len: u64,
         buffer: &mut WriteBuffer,
     ) -> Result<(), Errno> {
@@ -227,7 +228,7 @@ impl MountCore {
         if len == 0 {
             return Ok(());
         }
-        if let Some((node, version)) = parse_etag(etag)
+        if let Some((node, version)) = etag.current_version()
             && let Some(mut file) = self.inner.content.get(&ContentKey::whole(node, version))
         {
             return buffer.copy_from(&mut file, len).map_err(local);

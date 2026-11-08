@@ -16,6 +16,7 @@ use agent_fs_proto::api::{
     VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{ChangeId, ETag, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
@@ -210,7 +211,7 @@ async fn concurrent_if_match_writes_have_exactly_one_winner() {
         async move {
             actor
                 .request(Method::PUT, &Actor::file_url("/c.md"))
-                .header("if-match", etag)
+                .header("if-match", etag.as_str())
                 .body(format!("v{i}"))
                 .send()
                 .await
@@ -238,7 +239,7 @@ async fn edit(app: &TestApp, old: &str, new: &str, if_version: Option<i64>) -> u
         old: old.into(),
         new: new.into(),
         replace_all: false,
-        if_version,
+        if_version: if_version.map(Version::new),
     };
     app.root()
         .request(Method::POST, "/v1/edit")
@@ -483,7 +484,7 @@ async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
 
 /// A blob file whose first version lives only in a snapshot, aged past the sweep's grace.
 /// Returns the snapshot's change id.
-async fn blob_only_in_a_snapshot(app: &TestApp) -> i64 {
+async fn blob_only_in_a_snapshot(app: &TestApp) -> ChangeId {
     app.anchor("/kept", Some(true)).await;
     for fill in [5u8, 6] {
         let response = app
@@ -509,7 +510,7 @@ async fn blob_only_in_a_snapshot(app: &TestApp) -> i64 {
     versions.versions.last().unwrap().change_id
 }
 
-async fn restore_in_place(app: &TestApp, change_id: i64) -> reqwest::Response {
+async fn restore_in_place(app: &TestApp, change_id: ChangeId) -> reqwest::Response {
     let body = RestoreRequest {
         change_id,
         path: None,
@@ -676,7 +677,7 @@ async fn if_match_reads_racing_a_write_never_mix_versions() {
         async move {
             let response = actor
                 .request(Method::GET, &Actor::file_url("/m.md"))
-                .header("if-match", etag)
+                .header("if-match", etag.as_str())
                 .send()
                 .await
                 .unwrap();
@@ -714,7 +715,7 @@ async fn a_retry_racing_its_first_attempt_answers_the_same_result() {
         async move {
             let response = actor
                 .request(Method::PUT, &Actor::file_url("/c.md"))
-                .header("if-match", etag)
+                .header("if-match", etag.as_str())
                 .header(IDEMPOTENCY_KEY_HEADER, key.to_string())
                 .body("v1")
                 .send()
@@ -728,7 +729,7 @@ async fn a_retry_racing_its_first_attempt_answers_the_same_result() {
     assert_eq!(first, second);
 }
 
-async fn conditional_replace(app: &TestApp, target_etag: String) -> u16 {
+async fn conditional_replace(app: &TestApp, target_etag: ETag) -> u16 {
     let body = MoveRequest {
         from: p("/tmp.md"),
         to: p("/t.md"),
@@ -745,10 +746,10 @@ async fn conditional_replace(app: &TestApp, target_etag: String) -> u16 {
         .as_u16()
 }
 
-async fn write_if_match(app: &TestApp, etag: String) -> u16 {
+async fn write_if_match(app: &TestApp, etag: ETag) -> u16 {
     app.root()
         .request(Method::PUT, &Actor::file_url("/t.md"))
-        .header("if-match", etag)
+        .header("if-match", etag.as_str())
         .body("written")
         .send()
         .await
@@ -800,7 +801,7 @@ async fn concurrent_appends_with_one_version_have_exactly_one_winner() {
                     Method::POST,
                     &format!("{}?append", Actor::file_url("/log.md")),
                 )
-                .header("if-match", etag)
+                .header("if-match", etag.as_str())
                 .body(format!("+{i}"))
                 .send()
                 .await

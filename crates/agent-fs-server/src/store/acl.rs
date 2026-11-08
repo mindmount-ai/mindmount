@@ -6,7 +6,6 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use serde_json::json;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{Access, readable_carrier_ids};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
@@ -294,7 +293,7 @@ pub async fn set_acl(
                 Ok(AclResponse {
                     path: path.clone(),
                     carrier_path: resolved.physical.clone(),
-                    carrier_id: Uuid::from(carrier_id),
+                    carrier_id,
                     explicit: true,
                     entries: entries.to_vec(),
                 })
@@ -457,16 +456,13 @@ pub async fn get_readable_ids(
         },
         (None, Some(ids)) => ReadableIdsResponse {
             all: false,
-            ids: ids.into_iter().map(Uuid::from).collect(),
+            ids,
             paths: None,
         },
         (Some(allowed), readable) => ReadableIdsResponse {
             all: false,
             ids: readable_carriers_within_paths(&mut tx, tenant, readable.as_deref(), allowed)
-                .await?
-                .into_iter()
-                .map(Uuid::from)
-                .collect(),
+                .await?,
             paths: Some(allowed.clone()),
         },
     };
@@ -500,7 +496,7 @@ pub async fn get_acl(
     Ok(AclResponse {
         path: path.clone(),
         carrier_path: stored_path(&carrier_node.path)?,
-        carrier_id: Uuid::from(carrier_node.id),
+        carrier_id: carrier_node.id.as_carrier(),
         explicit: resolved.node.is_some_and(|node| node.id == carrier_node.id),
         entries,
     })

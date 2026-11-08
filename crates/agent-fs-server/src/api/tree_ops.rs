@@ -2,7 +2,6 @@ use agent_fs_proto::api::{
     DeleteFolderRequest, DeleteFolderResponse, EditRequest, MoveRequest, MoveResponse,
     SetMetadataRequest,
 };
-use agent_fs_proto::ids::ETag;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -23,7 +22,7 @@ use crate::store::moves::{MoveOptions, move_path};
 use crate::store::preconditions::Precondition;
 
 fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
-    let Some(tag) = body.target_if_match.as_deref() else {
+    let Some(tag) = body.target_if_match.as_ref() else {
         return Ok(Precondition::None);
     };
     if !body.overwrite {
@@ -31,8 +30,7 @@ fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
             "target_if_match needs overwrite: true",
         ));
     }
-    ETag::from(tag)
-        .current_version()
+    tag.current_version()
         .map(|(node_id, version)| Precondition::IfMatch { node_id, version })
         .ok_or_else(|| AppError::invalid_request("malformed target_if_match"))
 }

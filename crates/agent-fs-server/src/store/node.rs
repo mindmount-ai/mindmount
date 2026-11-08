@@ -4,7 +4,6 @@ use agent_fs_proto::types::{EntryMeta, NodeKind};
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
-use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
@@ -149,18 +148,18 @@ impl NodeRow {
             name: shown_path.name().to_owned(),
             kind: self.kind,
             implicit: false,
-            node_id: Some(Uuid::from(self.id)),
+            node_id: Some(self.id),
             size_bytes: self.size_bytes,
             media_type: self.media_type.clone(),
-            version: Some(self.version.get()),
-            etag: Some(ETag::current(self.id, self.version).to_string()),
+            version: Some(self.version),
+            etag: Some(ETag::current(self.id, self.version)),
             content_sha256: self.content_sha256.map(|sha| sha.to_hex()),
             created_at: Some(self.created_at),
             created_by: Some(self.created_by.clone()),
             modified_at: Some(self.modified_at),
             modified_by: Some(self.modified_by.clone()),
             can_write,
-            acl_id: Some(Uuid::from(self.carrier_id)),
+            acl_id: Some(self.carrier_id),
             link_target: self.target.as_ref().map(|target| target.path.clone()),
             traverse: self.traverse,
             metadata: Some(self.metadata.clone()),

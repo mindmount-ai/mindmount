@@ -1,3 +1,5 @@
+use agent_fs_proto::ids::ETag;
+
 use crate::attr::{Ino, Kind};
 use crate::errno::Errno;
 
@@ -7,7 +9,7 @@ pub(crate) enum RenameTarget {
     Free,
     File {
         ino: Option<Ino>,
-        etag: Option<String>,
+        etag: Option<ETag>,
     },
     Folder,
     /// A new file that exists only in this mount (not uploaded yet). The server has nothing
@@ -28,7 +30,7 @@ pub(crate) enum ReplacePlan {
     /// The move replaces the server file at the destination, conditional on its base ETag.
     ReplaceFile {
         ino: Option<Ino>,
-        etag: Option<String>,
+        etag: Option<ETag>,
     },
 }
 
@@ -60,14 +62,14 @@ mod tests {
     fn server_file() -> RenameTarget {
         RenameTarget::File {
             ino: Some(TARGET_INO),
-            etag: Some("\"n:3\"".to_owned()),
+            etag: Some(ETag::from("\"n:3\"")),
         }
     }
 
     fn replaces_server_file() -> ReplacePlan {
         ReplacePlan::ReplaceFile {
             ino: Some(TARGET_INO),
-            etag: Some("\"n:3\"".to_owned()),
+            etag: Some(ETag::from("\"n:3\"")),
         }
     }
 

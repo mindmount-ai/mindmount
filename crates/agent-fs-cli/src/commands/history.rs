@@ -2,6 +2,7 @@ use std::io::{self, Write};
 
 use agent_fs_client::Client;
 use agent_fs_proto::api::{ChangesResponse, RestoreRequest, VersionsResponse};
+use agent_fs_proto::ids::{ChangeId, Version};
 use agent_fs_proto::path::FsPath;
 use clap::Subcommand;
 
@@ -46,9 +47,9 @@ impl Respond for HistoryCommand {
                 if_version,
             } => {
                 let request = RestoreRequest {
-                    change_id,
+                    change_id: ChangeId::new(change_id),
                     path: to,
-                    if_version,
+                    if_version: if_version.map(Version::new),
                 };
                 printer.print(&Written(client.restore(&request).await?))
             }
@@ -103,6 +104,7 @@ impl Text for VersionsResponse {
 mod tests {
     use agent_fs_client::Uuid;
     use agent_fs_proto::api::{ChangeEntry, VersionEntry};
+    use agent_fs_proto::ids::{NodeId, OperationId};
     use agent_fs_proto::types::ChangeOp;
     use chrono::{DateTime, Utc};
     use serde_json::json;
@@ -123,9 +125,9 @@ mod tests {
     /// A change by `actor`; `path: None` is a change the caller may not see.
     fn change(actor: &str, op: ChangeOp, path: Option<&str>) -> ChangeEntry {
         ChangeEntry {
-            id: 1,
-            operation_id: Uuid::nil(),
-            node_id: Uuid::nil(),
+            id: ChangeId::new(1),
+            operation_id: OperationId::new(Uuid::nil()),
+            node_id: NodeId::new(Uuid::nil()),
             op,
             path: path.map(|raw| FsPath::parse(raw).unwrap()),
             old_path: None,
@@ -141,7 +143,7 @@ mod tests {
 
     fn version(change_id: i64, op: ChangeOp, size_bytes: i64) -> VersionEntry {
         VersionEntry {
-            change_id,
+            change_id: ChangeId::new(change_id),
             op,
             created_at: at(),
             actor: "ann".to_owned(),
@@ -172,7 +174,7 @@ mod tests {
             next_cursor,
         };
         assert_eq!(
-            noticed(false, &page(Some(8))),
+            noticed(false, &page(Some(ChangeId::new(8)))),
             "more changes exist; raise -n or narrow the query\n"
         );
         assert_eq!(noticed(false, &page(None)), "");
@@ -181,7 +183,7 @@ mod tests {
     #[test]
     fn versions_print_change_op_time_actor_and_size() {
         let versions = VersionsResponse {
-            node_id: Uuid::nil(),
+            node_id: NodeId::new(Uuid::nil()),
             versions: vec![
                 version(42, ChangeOp::Write, 5),
                 version(7, ChangeOp::Create, 3),

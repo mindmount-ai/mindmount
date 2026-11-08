@@ -8,6 +8,7 @@ use agent_fs_proto::api::{
     SetAclRequest, SetMetadataRequest, TenantSettings,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::ChangeId;
 use agent_fs_proto::types::NodeKind;
 use agent_fs_proto::wire::TreeQuery;
 use common::{TestApp, p};
@@ -77,7 +78,10 @@ async fn read_at_an_unknown_change_is_not_found() {
     let app = TestApp::spawn().await;
     let fs = root(&app);
     fs.put(&p("/s.md"), "now", None).await.unwrap();
-    let error = fs.read_at(&p("/s.md"), i64::MAX).await.unwrap_err();
+    let error = fs
+        .read_at(&p("/s.md"), ChangeId::new(i64::MAX))
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::NotFound), "{error:?}");
 }
 

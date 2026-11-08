@@ -1,4 +1,5 @@
 use agent_fs_client::{ClientError, WriteCondition};
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use uuid::Uuid;
@@ -133,7 +134,7 @@ impl MountCore {
             }
             UploadOutcome::Conflict => {
                 state.mark_lost();
-                let detail = self.conflict_detail(path, state.base_etag.as_deref()).await;
+                let detail = self.conflict_detail(path, state.base_etag.as_ref()).await;
                 Err(self.log_failure(Op::Save, path, Errno::ESTALE, &detail))
             }
             UploadOutcome::OutcomeUnknown(error) => {
@@ -275,14 +276,14 @@ impl MountCore {
     }
 
     /// For the error log: base and current versions, and who changed the file when.
-    async fn conflict_detail(&self, path: &FsPath, base: Option<&str>) -> String {
-        let base = base.unwrap_or("none");
+    async fn conflict_detail(&self, path: &FsPath, base: Option<&ETag>) -> String {
+        let base = base.map_or("none", ETag::as_str);
         match self.inner.remote.stat(path).await {
             Ok(current) => {
                 let current = current.into_inner();
                 format!(
                     "base={base} current={} by={} at={}",
-                    current.etag.unwrap_or_default(),
+                    current.etag.as_ref().map_or("", ETag::as_str),
                     current.modified_by.unwrap_or_default(),
                     current
                         .modified_at

@@ -1,11 +1,12 @@
 use std::io::{self, Write};
 
+use agent_fs_client::Client;
 use agent_fs_client::reqwest::Body;
-use agent_fs_client::{Client, Uuid};
 use agent_fs_proto::api::{
     DeleteFolderResponse, EditRequest, LookupRequest, LookupResponse, MoveResponse,
     SetMetadataRequest, TreeResponse,
 };
+use agent_fs_proto::ids::{NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use agent_fs_proto::wire::TreeQuery;
@@ -80,7 +81,7 @@ pub enum FileCommand {
     #[command(group(clap::ArgGroup::new("by").required(true).multiple(true).args(["ids", "keys"])))]
     Lookup {
         #[arg(long = "id")]
-        ids: Vec<Uuid>,
+        ids: Vec<NodeId>,
         #[arg(long = "key")]
         keys: Vec<String>,
     },
@@ -158,7 +159,7 @@ impl Respond for FileCommand {
                     old,
                     new,
                     replace_all,
-                    if_version,
+                    if_version: if_version.map(Version::new),
                 };
                 printer.print(&Written(client.edit(&request).await?))
             }
@@ -184,7 +185,7 @@ impl Respond for FileCommand {
                 let request = SetMetadataRequest {
                     path,
                     metadata,
-                    if_version,
+                    if_version: if_version.map(Version::new),
                 };
                 printer.print(&Written(client.set_metadata(&request).await?))
             }
@@ -234,7 +235,10 @@ impl Text for EntryMeta {
         let optional: [(&str, Option<String>); 12] = [
             ("size_bytes", self.size_bytes.map(|v| v.to_string())),
             ("version", self.version.map(|v| v.to_string())),
-            ("etag", self.etag.clone()),
+            (
+                "etag",
+                self.etag.as_ref().map(|tag| tag.as_str().to_owned()),
+            ),
             ("media_type", self.media_type.clone()),
             ("content_sha256", self.content_sha256.clone()),
             ("created_at", self.created_at.map(|t| t.to_rfc3339())),

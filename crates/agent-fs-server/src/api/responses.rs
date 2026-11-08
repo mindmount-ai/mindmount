@@ -15,8 +15,8 @@ const NDJSON: &str = "application/x-ndjson";
 pub fn entry_response(status: StatusCode, entry: EntryMeta) -> Response {
     let etag = entry
         .etag
-        .as_deref()
-        .and_then(|etag| HeaderValue::from_str(etag).ok());
+        .as_ref()
+        .and_then(|etag| HeaderValue::from_str(etag.as_str()).ok());
     let mut response = (status, Json(entry)).into_response();
     if let Some(etag) = etag {
         response.headers_mut().insert(header::ETAG, etag);

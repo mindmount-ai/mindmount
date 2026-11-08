@@ -9,7 +9,6 @@ use agent_fs_proto::types::EntryMeta;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{Access, Need, check_requested_path, paths_allow};
 use super::audit::ChangeOp;
@@ -147,7 +146,7 @@ pub async fn list_changes(
     // are all hidden below does not end the listing early.
     let has_more = rows.len() > filter.limit;
     rows.truncate(filter.limit);
-    let next_cursor = rows.last().filter(|_| has_more).map(|row| row.id.get());
+    let next_cursor = rows.last().filter(|_| has_more).map(|row| row.id);
 
     let mut changes = Vec::with_capacity(rows.len());
     let scope = ChangeScope {
@@ -220,9 +219,9 @@ fn visible_entry(
         conceal_link_target(caller, &mut context)?;
     }
     Ok(Some(ChangeEntry {
-        id: row.id.get(),
-        operation_id: Uuid::from(row.operation_id),
-        node_id: Uuid::from(row.node_id),
+        id: row.id,
+        operation_id: row.operation_id,
+        node_id: row.node_id,
         redacted,
         path: show_path.then_some(path),
         old_path: old_path.filter(|_| show_old_path),
@@ -407,7 +406,7 @@ pub async fn list_versions(
     for row in rows {
         if recorded_path_allowed(caller, &row.recorded_path)? {
             versions.push(VersionEntry {
-                change_id: row.change_id.get(),
+                change_id: row.change_id,
                 op: row.op,
                 created_at: row.created_at,
                 actor: row.actor,
@@ -419,10 +418,7 @@ pub async fn list_versions(
     if versions.is_empty() && path.is_none() {
         return Err(AppError::new(ErrorCode::NotFound, "file not found"));
     }
-    Ok(VersionsResponse {
-        node_id: Uuid::from(node_id),
-        versions,
-    })
+    Ok(VersionsResponse { node_id, versions })
 }
 
 /// Writes snapshot `body.change_id` to `body.path`, or over the file's current path, through
@@ -436,18 +432,17 @@ pub async fn restore(
         check_requested_path(&op.caller, path)?;
     }
     let mut tx = state.db.tenant_tx(op.tenant).await?;
-    let if_version = body.if_version.map(Version::new);
-    let snapshot = load_snapshot(&mut tx, &mut op.access(), ChangeId::new(body.change_id)).await?;
+    let snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {
-        Some(path) => (path.clone(), Precondition::if_version(if_version)),
+        Some(path) => (path.clone(), Precondition::if_version(body.if_version)),
         None => {
             let (path, version) =
                 current_location(&mut tx, op.tenant, &op.caller, snapshot.node_id).await?;
             let precondition = Precondition::IfMatch {
                 node_id: snapshot.node_id,
-                version: if_version.unwrap_or(version),
+                version: body.if_version.unwrap_or(version),
             };
             (path, precondition)
         }
@@ -538,6 +533,8 @@ pub async fn touch_snapshot_blob(
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    use uuid::Uuid;
 
     use super::*;
     use crate::auth::Scopes;

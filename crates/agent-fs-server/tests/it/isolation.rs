@@ -16,6 +16,7 @@ use agent_fs_proto::api::{
     TreeResponse, VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{CarrierId, ChangeId};
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use reqwest::{Method, RequestBuilder, Response};
@@ -89,8 +90,8 @@ struct TenantAState {
     secret: EntryMeta,
     keyed: EntryMeta,
     blob: EntryMeta,
-    change_id: i64,
-    carrier_ids: Vec<Uuid>,
+    change_id: ChangeId,
+    carrier_ids: Vec<CarrierId>,
     change_count: usize,
 }
 
@@ -159,8 +160,7 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
             can_write: true,
         }],
     };
-    let carrier_id: AclResponse =
-        json_of(a.request(Method::PUT, "/v1/acl", "/v1/acl").json(&acl)).await;
+    let acl: AclResponse = json_of(a.request(Method::PUT, "/v1/acl", "/v1/acl").json(&acl)).await;
     let _: TenantSettings = json_of(
         a.request(Method::PUT, "/v1/tenant/settings", "/v1/tenant/settings")
             .json(&SETTINGS_A),
@@ -182,7 +182,7 @@ async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
         keyed: written.items[0].clone(),
         blob,
         change_id: versions.versions[0].change_id,
-        carrier_ids: vec![carrier_id.carrier_id, root_acl.carrier_id],
+        carrier_ids: vec![acl.carrier_id, root_acl.carrier_id],
         change_count: changes.changes.len(),
     }
 }
@@ -248,7 +248,7 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
             "/v1/files/{*path}",
             &format!("{}?append", Actor::file_url(SECRET_PATH)),
         )
-        .header("if-match", a.secret.etag.clone().unwrap())
+        .header("if-match", a.secret.etag.as_ref().unwrap().as_str())
         .body("x");
     // append to A's file
     common::assert_refused(sent(append).await, 404, ErrorCode::NotFound).await;

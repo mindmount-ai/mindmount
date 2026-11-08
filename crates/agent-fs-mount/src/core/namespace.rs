@@ -1,3 +1,4 @@
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use uuid::Uuid;
 
@@ -132,7 +133,7 @@ impl MountCore {
             return Err(Errno::EISDIR);
         }
         let base = match ino {
-            Some(ino) => self.base_etag_for(ino, meta.etag.as_deref()),
+            Some(ino) => self.base_etag_for(ino, meta.etag.as_ref()),
             None => meta.etag.clone(),
         };
         self.inner
@@ -201,7 +202,7 @@ impl MountCore {
             ReplacePlan::KeepTarget => (false, None),
             ReplacePlan::ReplaceFile { ino, etag } => {
                 let base = match ino {
-                    Some(ino) => self.base_etag_for(ino, etag.as_deref()),
+                    Some(ino) => self.base_etag_for(ino, etag.as_ref()),
                     None => etag,
                 };
                 (true, base)
@@ -272,7 +273,7 @@ impl MountCore {
         from: &FsPath,
         to: &FsPath,
         overwrite: bool,
-        target_if_match: Option<String>,
+        target_if_match: Option<ETag>,
     ) -> Result<(), Errno> {
         let result = self
             .inner

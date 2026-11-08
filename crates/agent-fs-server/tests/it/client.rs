@@ -12,6 +12,7 @@ use agent_fs_proto::api::{
     EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest, ReadBatchRequest,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{ETag, Version};
 use axum::Router;
 use axum::body::Body as AxumBody;
 use axum::extract::Request;
@@ -96,7 +97,7 @@ async fn round_trips_every_file_operation() {
         .put(&p("/docs/a.md"), "hello world", Some("text/markdown"))
         .await
         .unwrap();
-    assert_eq!(created.version, Some(1));
+    assert_eq!(created.version, Some(Version::new(1)));
     assert_eq!(
         fs.read(&p("/docs/a.md")).await.unwrap().as_ref(),
         b"hello world"
@@ -121,7 +122,7 @@ async fn round_trips_every_file_operation() {
         replace_all: false,
         if_version: None,
     };
-    assert_eq!(fs.edit(&edit).await.unwrap().version, Some(2));
+    assert_eq!(fs.edit(&edit).await.unwrap().version, Some(Version::new(2)));
     fs.move_path(&p("/docs/a.md"), &p("/docs/b.md"), false)
         .await
         .unwrap();
@@ -568,9 +569,9 @@ async fn conditional_and_ranged_reads() {
     assert_eq!(stale.code(), Some(ErrorCode::VersionConflict));
 }
 
-fn if_match(tag: &str) -> WriteOptions {
+fn if_match(tag: &ETag) -> WriteOptions {
     WriteOptions {
-        condition: WriteCondition::IfMatch(tag.to_owned()),
+        condition: WriteCondition::IfMatch(tag.clone()),
         ..WriteOptions::default()
     }
 }
@@ -586,7 +587,7 @@ async fn conditional_writes_report_conflicts() {
         .put_with(&p("/w.md"), "v2".into(), &if_match(&etag))
         .await
         .unwrap();
-    assert_eq!(second.version, Some(2));
+    assert_eq!(second.version, Some(Version::new(2)));
     let stale = fs
         .put_with(&p("/w.md"), "v3".into(), &if_match(&etag))
         .await
@@ -714,7 +715,7 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
         .put_with(&p("/l.md"), "v2".into(), &options)
         .await
         .unwrap();
-    assert_eq!(written.version, Some(2));
+    assert_eq!(written.version, Some(Version::new(2)));
     assert_eq!(lost.load(Ordering::SeqCst), 2);
 
     let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::POST, Loss::Status).await;
@@ -724,12 +725,12 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
             &p("/l.md"),
             "+".into(),
             2,
-            written.etag.as_deref().unwrap(),
+            written.etag.as_ref().unwrap(),
             Uuid::new_v4(),
         )
         .await
         .unwrap();
-    assert_eq!(appended.version, Some(3));
+    assert_eq!(appended.version, Some(Version::new(3)));
     assert_eq!(direct.read(&p("/l.md")).await.unwrap().as_ref(), b"v2+");
 
     let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::DELETE, Loss::Status).await;
@@ -765,7 +766,11 @@ async fn a_keyed_write_whose_response_body_is_cut_is_answered_by_the_retry() {
         .put_with(&p("/c.md"), "v2".into(), &options)
         .await
         .unwrap();
-    assert_eq!(written.version, Some(2), "the replayed first result");
+    assert_eq!(
+        written.version,
+        Some(Version::new(2)),
+        "the replayed first result"
+    );
     assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice, applied once");
     assert_eq!(direct.read(&p("/c.md")).await.unwrap().as_ref(), b"v2");
 }
