@@ -221,6 +221,13 @@ impl MountCore {
             .ok_or(Errno::ENOENT)
     }
 
+    /// The path to name in an error line about `ino`. An inode that left the table meanwhile
+    /// (rare: a live write's file forgotten) is named by the mount root.
+    pub(crate) fn path_for_log(&self, ino: Ino) -> FsPath {
+        self.path_of(ino)
+            .unwrap_or_else(|_| self.inner.config.root.clone())
+    }
+
     pub(crate) fn child_path(&self, parent: Ino, name: &str) -> Result<FsPath, Errno> {
         self.path_of(parent)?.join(name).map_err(join_errno)
     }

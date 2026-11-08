@@ -289,17 +289,10 @@ impl MountCore {
         let Some(content) = item.content.take() else {
             return;
         };
-        let Some((node, version)) = item
-            .meta
-            .as_ref()
-            .and_then(|meta| meta.node_id.zip(meta.version))
-        else {
+        let Some(key) = item.meta.as_ref().and_then(ContentKey::whole_of) else {
             return;
         };
-        let _ = self
-            .inner
-            .content
-            .insert(ContentKey::whole(node, version), content.as_bytes());
+        let _ = self.inner.content.insert(key, content.as_bytes());
     }
 }
 

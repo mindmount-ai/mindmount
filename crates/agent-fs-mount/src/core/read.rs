@@ -155,10 +155,7 @@ impl MountCore {
     /// otherwise `GET` with `If-None-Match`. `meta` is always fresh here (`meta_for_open`),
     /// so a file that grew past `whole_file_max_bytes` never reaches this whole-body `GET`.
     async fn open_whole(&self, ino: Ino, path: &FsPath, meta: &EntryMeta) -> Result<Opened, Errno> {
-        let recorded = meta
-            .node_id
-            .zip(meta.version)
-            .map(|(node, version)| ContentKey::whole(node, version));
+        let recorded = ContentKey::whole_of(meta);
         if let (Some(key), Some(etag)) = (recorded, meta.etag.clone())
             && let Some(file) = self.inner.content.get(&key)
         {
@@ -358,9 +355,7 @@ impl MountCore {
     /// Only reads the program made are logged; joined readers of one failed fetch repeat
     /// the same line, which the error log drops.
     fn log_read_failure(&self, ino: Ino, failure: ChunkFailure) -> Errno {
-        let path = self
-            .path_of(ino)
-            .unwrap_or_else(|_| self.inner.config.root.clone());
+        let path = self.path_for_log(ino);
         self.log_failure(Op::Read, &path, failure.errno, &failure.detail)
     }
 

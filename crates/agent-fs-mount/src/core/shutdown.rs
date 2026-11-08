@@ -74,7 +74,7 @@ impl MountCore {
     }
 
     fn record_unsaved(&self, ino: Ino, report: &mut ShutdownReport) {
-        let path = self.path_of(ino).unwrap_or_else(|_| FsPath::root());
+        let path = self.path_for_log(ino);
         self.inner
             .errors
             .record("shutdown", &path, Errno::EIO, NOT_SAVED_DETAIL);

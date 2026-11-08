@@ -174,10 +174,7 @@ impl MountCore {
     }
 
     fn buffer_failure_of(&self, ino: Ino, error: &io::Error) -> Errno {
-        let path = self
-            .path_of(ino)
-            .unwrap_or_else(|_| self.inner.config.root.clone());
-        self.buffer_failure(&path, error)
+        self.buffer_failure(&self.path_for_log(ino), error)
     }
 
     fn new_buffer(&self, path: &FsPath) -> Result<WriteBuffer, Errno> {
@@ -403,9 +400,7 @@ impl MountCore {
         check_file_size(offset.saturating_add(data.len() as u64))?;
         let (ino, shared) = self.write_handle_state(fh).inspect_err(|_| {
             if let Some(ino) = self.inner.released_writes.take(fh) {
-                let path = self
-                    .path_of(ino)
-                    .unwrap_or_else(|_| self.inner.config.root.clone());
+                let path = self.path_for_log(ino);
                 self.inner
                     .errors
                     .record("write", &path, Errno::EBADF, WRITE_AFTER_RELEASE);
@@ -712,10 +707,7 @@ impl MountCore {
     ) {
         let changed_at = state.facts().unsaved_change_at();
         state.mark_saved(meta.etag.clone());
-        let version = meta
-            .node_id
-            .zip(meta.version)
-            .map(|(node, version)| ContentKey::whole(node, version));
+        let version = ContentKey::whole_of(&meta);
         match state.mode() {
             BufferMode::Append { .. } => {
                 if let Err(error) = state.rebase_append(file_size(&meta), sent_len) {
@@ -751,14 +743,12 @@ impl MountCore {
         let len = state.buffer().len();
         let fits =
             len <= self.inner.config.whole_file_max_bytes && len <= self.inner.content.capacity();
-        let (Some((node, version)), Some(etag)) = (meta.node_id.zip(meta.version), &meta.etag)
-        else {
+        let (Some(key), Some(etag)) = (ContentKey::whole_of(meta), &meta.etag) else {
             return;
         };
         if !fits {
             return;
         }
-        let key = ContentKey::whole(node, version);
         if self
             .inner
             .content
