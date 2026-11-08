@@ -242,12 +242,9 @@ pub async fn run_once(state: &AppState) -> AppResult<()> {
 async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
     let jobs = &state.config.jobs;
     let pruned = prune_snapshots(state, tenant).await?;
-    let unreferenced_grace = Duration::from_secs(jobs.unreferenced_grace_secs);
-    let swept = sweep_unreferenced_blobs(state, tenant, unreferenced_grace).await?;
-    let orphan_grace = Duration::from_secs(jobs.orphan_grace_secs);
-    let orphans = sweep_orphan_objects(state, tenant, orphan_grace).await?;
-    let idempotency_retention = Duration::from_secs(jobs.idempotency_retention_secs);
-    let keys = prune_idempotency_keys(state, tenant, idempotency_retention).await?;
+    let swept = sweep_unreferenced_blobs(state, tenant, jobs.unreferenced_grace).await?;
+    let orphans = sweep_orphan_objects(state, tenant, jobs.orphan_grace).await?;
+    let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
     if pruned > 0 || swept > 0 || orphans > 0 || keys > 0 {
         tracing::info!(%tenant, pruned, swept, orphans, keys, "background jobs");
     }
@@ -260,8 +257,7 @@ pub fn spawn(state: AppState) {
         return;
     }
     tokio::spawn(async move {
-        let period = Duration::from_secs(state.config.jobs.interval_secs);
-        let mut interval = tokio::time::interval(period);
+        let mut interval = tokio::time::interval(state.config.jobs.interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             interval.tick().await;

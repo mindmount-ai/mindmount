@@ -9,7 +9,6 @@ use crate::common;
 
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::future::Future;
-use std::time::Duration;
 
 use agent_fs_proto::api::{
     AclEntry, EditRequest, MoveRequest, PrincipalType, RestoreRequest, SetAclRequest,
@@ -532,7 +531,7 @@ async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
     let tenant = app.tenant_id().await;
-    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+    let grace = app.state.config.jobs.unreferenced_grace;
 
     let held = hold_path_lock(&app, "/kept/r.bin").await;
     let sweep_while_parked = async {
@@ -571,7 +570,7 @@ async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
     let tenant = app.tenant_id().await;
-    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+    let grace = app.state.config.jobs.unreferenced_grace;
 
     let mut sweep = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query("DELETE FROM snapshots WHERE tenant_id = $1")

@@ -83,7 +83,7 @@ async fn blobs_inside_the_grace_period_are_kept() {
     put_blob(&app, "/drop.bin", 7).await;
     app.root().delete_file("/drop.bin").await;
     let tenant = app.tenant_id().await;
-    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+    let grace = app.state.config.jobs.unreferenced_grace;
 
     assert_eq!(
         sweep_unreferenced_blobs(&app.state, tenant, grace)
@@ -230,7 +230,7 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     };
     let age_blobs =
         "UPDATE blobs SET last_used_at = now() - interval '2 hours' WHERE tenant_id = $1";
-    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+    let grace = app.state.config.jobs.unreferenced_grace;
 
     app.owner_sql(age_blobs).await;
     let mut restoring = app.state.db.tenant_tx(tenant).await.unwrap();

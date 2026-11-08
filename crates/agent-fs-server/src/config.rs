@@ -537,23 +537,33 @@ impl DatabaseLimits {
 #[serde(default)]
 pub struct JobsConfig {
     pub enabled: bool,
-    pub interval_secs: u64,
-    pub unreferenced_grace_secs: u64,
-    pub orphan_grace_secs: u64,
+    #[serde(rename = "interval_secs", deserialize_with = "duration_from_secs")]
+    pub interval: Duration,
+    #[serde(
+        rename = "unreferenced_grace_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub unreferenced_grace: Duration,
+    #[serde(rename = "orphan_grace_secs", deserialize_with = "duration_from_secs")]
+    pub orphan_grace: Duration,
     /// How long a keyed write's result is replayed to a retry.
-    pub idempotency_retention_secs: u64,
+    #[serde(
+        rename = "idempotency_retention_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub idempotency_retention: Duration,
 }
 
-const IDEMPOTENCY_RETENTION_SECS: u64 = 86_400;
+const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(86_400);
 
 impl Default for JobsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval_secs: 300,
-            unreferenced_grace_secs: 3_600,
-            orphan_grace_secs: 86_400,
-            idempotency_retention_secs: IDEMPOTENCY_RETENTION_SECS,
+            interval: Duration::from_secs(300),
+            unreferenced_grace: Duration::from_secs(3_600),
+            orphan_grace: Duration::from_secs(86_400),
+            idempotency_retention: IDEMPOTENCY_RETENTION,
         }
     }
 }
@@ -561,7 +571,7 @@ impl Default for JobsConfig {
 impl JobsConfig {
     /// `tokio::time::interval` panics on a zero period.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.interval_secs == 0 {
+        if self.interval.is_zero() {
             return Err(ConfigError::ZeroJobInterval);
         }
         Ok(())
@@ -962,6 +972,11 @@ mod tests {
             )?;
             let config = Config::load(Some(Path::new("agent-fs.toml")))?;
             assert_eq!(config.auth.issuers.len(), 3);
+            assert!(!config.jobs.enabled);
+            assert_eq!(config.jobs.interval, Duration::from_secs(7));
+            assert_eq!(config.jobs.unreferenced_grace, Duration::from_secs(8));
+            assert_eq!(config.jobs.orphan_grace, Duration::from_secs(9));
+            assert_eq!(config.jobs.idempotency_retention, Duration::from_secs(10));
             assert!(matches!(
                 config.auth.issuers[0].keys,
                 IssuerKeys::PublicKeyFile(_)

@@ -1,7 +1,5 @@
 //! Results of keyed writes, replayed to a retry whose first attempt already succeeded.
 
-use std::time::Duration;
-
 use agent_fs_proto::path::FsPath;
 use serde::Serialize;
 use sqlx::PgConnection;
@@ -165,7 +163,7 @@ pub async fn recall(
     let Some(key) = op.ctx.idempotency_key else {
         return Ok(None);
     };
-    let retention = Duration::from_secs(state.config.jobs.idempotency_retention_secs);
+    let retention = state.config.jobs.idempotency_retention;
     let mut tx = state.db.tenant_read_tx(op.tenant).await?;
     if !still_writable(state, &mut tx, op.tenant, &op.caller, keyed).await? {
         tx.rollback().await?;
