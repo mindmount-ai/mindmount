@@ -124,7 +124,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 
 | ID | Area | Bug | Effect / where |
 |---|---|---|---|
-| X-1 | proto | `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/` (expected `/z`) | `crates/agent-fs-proto/src/path.rs:194-205` `rebase`. Latent: no caller rebases the root itself today. Fix: when `self == from`, return `to.clone()`, and add a test. Evidence: P-T04 in `docs/specs/2026-11-07-agent-fs-quality-review.md` |
+| X-1 | proto | **Fixed** (wave 1). `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/` (expected `/z`) | `crates/agent-fs-proto/src/path.rs:194-205` `rebase`. Latent: no caller rebases the root itself today. Fix: when `self == from`, return `to.clone()`, and add a test. Evidence: P-T04 in `docs/specs/2026-11-07-agent-fs-quality-review.md` |
 | X-2 | server | Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/agent-fs-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
 | X-3 | docs | **Fixed** (wave 1). README "Development tokens" (line 80) says a new tenant's root has no ACL entries; in fact the root grants `tenant:*` read and write | The playground README is right |
 | X-4 | mount | **Fixed.** The mount panicked with "No CA certificates were loaded" on a box without `ca-certificates` | **Fixed** by plan task T11 and theme 3: `Client::new` returns a `Result`, and the CLI and mount fail with `cannot build the HTTP client` (`ClientError::Build`). Bundling roots is not done. Confirm in docker without `ca-certificates` |

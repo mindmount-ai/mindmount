@@ -192,14 +192,15 @@ impl FsPath {
 
     /// Replaces the `from` prefix with `to`. The caller guarantees `self` is within `from`.
     pub fn rebase(&self, from: &FsPath, to: &FsPath) -> FsPath {
+        // Checked first: the root's rest is "/", not empty, and would end the result in "/".
+        if self == from {
+            return to.clone();
+        }
         let rest = if from.is_root() {
             &self.0[..]
         } else {
             &self.0[from.0.len()..]
         };
-        if rest.is_empty() {
-            return to.clone();
-        }
         let base = if to.is_root() { "" } else { to.as_str() };
         FsPath(format!("{base}{rest}"))
     }
@@ -474,6 +475,17 @@ mod tests {
         // A read-batch whose prefix resolves to `/`: rows are rebased from the root.
         assert_eq!(p("/a/b").rebase(&root, &p("/z")), p("/z/a/b"));
         assert_eq!(p("/a").rebase(&root, &root), p("/a"));
+    }
+
+    /// A path rebased from itself is the target, the root included: the root's rest is "/",
+    /// which must not be appended to the target.
+    #[test]
+    fn the_root_rebased_from_itself_is_the_target() {
+        let root = FsPath::root();
+        assert_eq!(root.rebase(&root, &p("/z")), p("/z"));
+        assert_eq!(root.try_rebase(&root, &p("/z")), Ok(p("/z")));
+        assert_eq!(root.rebase(&root, &root), root);
+        assert_eq!(p("/a").rebase(&p("/a"), &p("/z")), p("/z"));
     }
 
     #[test]
