@@ -98,6 +98,7 @@ impl WriteOutcome {
     }
 }
 
+/// A row of the `nodes_below` query: the new path it answers for and the node found below it.
 #[derive(sqlx::FromRow)]
 struct NodeBelowRow {
     new_path: String,

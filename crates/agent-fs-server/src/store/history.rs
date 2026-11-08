@@ -484,16 +484,17 @@ pub async fn restore(
     Ok(outcome.node.to_entry_after_change(&destination))
 }
 
-/// The default restore destination: where the snapshot's node lives now, at the version read
-/// here. A deleted file needs an explicit destination, and so does a file moved outside the
-/// token's `paths`: the caller cannot tell the two apart, since the snapshot itself is
-/// visible to them either way.
+/// A node's current path and version.
 #[derive(sqlx::FromRow)]
 struct CurrentLocation {
     path: FsPath,
     version: Version,
 }
 
+/// The default restore destination: where the snapshot's node lives now, at the version read
+/// here. A deleted file needs an explicit destination, and so does a file moved outside the
+/// token's `paths`: the caller cannot tell the two apart, since the snapshot itself is
+/// visible to them either way.
 async fn current_location(
     conn: &mut PgConnection,
     tenant: TenantId,
