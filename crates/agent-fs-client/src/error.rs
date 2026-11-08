@@ -23,7 +23,7 @@ pub enum ClientError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("cannot read the token file")]
+    #[error("cannot read the token file: {0}")]
     TokenFile(#[source] std::io::Error),
     #[error("the token file does not hold a valid header value")]
     InvalidToken,

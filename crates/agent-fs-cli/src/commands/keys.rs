@@ -59,7 +59,7 @@ fn write_key(path: &Path, pem: &str, mode: u32, replace: bool) -> anyhow::Result
     }
     let mut file = options
         .open(path)
-        .with_context(|| format!("writing {}", path.display()))?;
+        .with_context(|| format!("creating {}", path.display()))?;
     file.set_permissions(Permissions::from_mode(mode))
         .with_context(|| format!("setting permissions on {}", path.display()))?;
     file.write_all(pem.as_bytes())
