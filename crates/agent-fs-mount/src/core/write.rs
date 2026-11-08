@@ -196,38 +196,14 @@ impl MountCore {
         self.check_create_name(&parent_path, name)?;
         let path = parent_path.join(name).map_err(join_errno)?;
 
-        let mut state = WriteState::new(0, self.new_buffer(&path)?, None);
-        let (ino, server_record) = if mode.exclusive {
-            let meta = self
-                .inner
-                .remote
-                .put(
-                    &path,
-                    reqwest::Body::from(Bytes::new()),
-                    Some(0),
-                    WriteCondition::IfAbsent,
-                    Uuid::new_v4(),
-                )
-                .await
-                .map_err(|error| {
-                    self.remote_failure(Op::ExclusiveCreate, &path, &error, RecordOnFailure::Keep)
-                })?;
-            state.base_etag = meta.etag.clone();
-            let record = meta.clone().into_inner();
-            self.apply_own_change(&path, OwnChange::Created { meta });
-            let ino = self.inner.inodes.lock().unwrap().ino_for(&path, Kind::File);
-            (ino, Some(record))
+        let buffer = self.new_buffer(&path)?;
+        let (state, server_record) = if mode.exclusive {
+            let (state, record) = self.create_exclusive(&path, buffer).await?;
+            (state, Some(record))
         } else {
-            state.mark_dirty();
-            state.on_server = false;
-            let ino = self.inner.inodes.lock().unwrap().add_local(
-                &path,
-                Kind::File,
-                Origin::PendingCreate,
-            );
-            (ino, None)
+            (self.create_local(&path, buffer), None)
         };
-        state.ino = ino;
+        let ino = state.ino;
         // Installing a write state happens under the file's InodeLock (Concurrency model
         // rule 1), even though a new name rarely has one yet.
         let inode = self.lock_inode(ino).await;
@@ -246,6 +222,48 @@ impl MountCore {
             }
         };
         Ok((self.entry(attr), Opened::fresh(fh)))
+    }
+
+    /// `O_EXCL`: a `PUT` with `If-None-Match: *` creates the empty file on the server now.
+    /// Its answer is the base of the next save and the record `create` answers with.
+    async fn create_exclusive(
+        &self,
+        path: &FsPath,
+        buffer: WriteBuffer,
+    ) -> Result<(WriteState, EntryMeta), Errno> {
+        let meta = self
+            .inner
+            .remote
+            .put(
+                path,
+                reqwest::Body::from(Bytes::new()),
+                Some(0),
+                WriteCondition::IfAbsent,
+                Uuid::new_v4(),
+            )
+            .await
+            .map_err(|error| {
+                self.remote_failure(Op::ExclusiveCreate, path, &error, RecordOnFailure::Keep)
+            })?;
+        let base_etag = meta.etag.clone();
+        let record = meta.clone().into_inner();
+        self.apply_own_change(path, OwnChange::Created { meta });
+        let ino = self.inner.inodes.lock().unwrap().ino_for(path, Kind::File);
+        Ok((WriteState::new(ino, buffer, base_etag), record))
+    }
+
+    /// A plain create: an empty, dirty file that only this mount knows until its first upload.
+    fn create_local(&self, path: &FsPath, buffer: WriteBuffer) -> WriteState {
+        let ino =
+            self.inner
+                .inodes
+                .lock()
+                .unwrap()
+                .add_local(path, Kind::File, Origin::PendingCreate);
+        let mut state = WriteState::new(ino, buffer, None);
+        state.mark_dirty();
+        state.on_server = false;
+        state
     }
 
     /// Spec "Writing": every write handle on a file in this mount shares one buffer. The
