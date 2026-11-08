@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
@@ -24,6 +25,7 @@ pub(super) use release::ReleasedWrites;
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
 const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
 const APPEND_WITHOUT_BASE: &str = "append buffer has no base version";
+const RECORD_WITHOUT_ETAG: &str = "record has no ETag";
 
 /// The state's lock, once the state is known not to be lost: a rejected save's handles fail
 /// with `ESTALE` (spec "Lost saves").
@@ -63,6 +65,14 @@ impl MountCore {
     pub(crate) fn base_etag_for(&self, ino: Ino, current: Option<&ETag>) -> Option<ETag> {
         let served = self.inner.files.base_etag(ino);
         served.or_else(|| current.cloned())
+    }
+
+    /// The version a file's record names. A file record without one breaks the protocol: no
+    /// version can be loaded or replaced, so it is `EIO`, logged.
+    pub(super) fn etag_of(&self, path: &FsPath, meta: &EntryMeta) -> Result<ETag, Errno> {
+        meta.etag
+            .clone()
+            .ok_or_else(|| self.log_failure(Op::Load, path, Errno::EIO, RECORD_WITHOUT_ETAG))
     }
 
     /// A failure of this mount's own disk (a write buffer), such as `ENOSPC`: always worth a
@@ -177,7 +187,7 @@ impl MountCore {
         }
         let base_etag = self.base_etag_for(ino, meta.etag.as_ref());
         let mut buffer = self.new_buffer(&path)?;
-        let etag = meta.etag.clone().ok_or(Errno::EIO)?;
+        let etag = self.etag_of(&path, &meta)?;
         self.load_into(&path, &etag, size.min(file_size(&meta)), &mut buffer)
             .await?;
         let mut state = WriteState::new(ino, buffer, base_etag);

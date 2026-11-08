@@ -292,7 +292,9 @@ impl MountCore {
         let Some(key) = item.meta.as_ref().and_then(ContentKey::whole_of) else {
             return;
         };
-        let _ = self.inner.content.insert(key, content.as_bytes());
+        if let Err(error) = self.inner.content.insert(key, content.as_bytes()) {
+            tracing::debug!(%error, ?key, "caching inline content failed");
+        }
     }
 }
 

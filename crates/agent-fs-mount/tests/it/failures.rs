@@ -133,6 +133,13 @@ async fn shutdown_reports_what_it_could_not_save_and_keeps_the_buffer() {
     assert_eq!((report.saved, report.failed.len()), (0, 1));
     assert_eq!(report.failed[0].as_str(), "/stuck.txt");
     assert!(h.core.error_log_text().contains("shutdown /stuck.txt"));
+    assert!(
+        h.core
+            .error_log_text()
+            .contains("not saved before shutdown: the save failed with EIO"),
+        "{}",
+        h.core.error_log_text()
+    );
     proxy.set(Mode::Pass);
     h.core.flush(fh).await.unwrap();
     assert_eq!(h.server_bytes("/stuck.txt").await, b"stuck");
@@ -150,6 +157,13 @@ async fn shutdown_gives_up_at_the_deadline_while_a_flush_hangs() {
     let report = h.core.shutdown(Duration::from_millis(300)).await;
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(report.failed.len(), 1);
+    assert!(
+        h.core
+            .error_log_text()
+            .contains("not saved before shutdown: the deadline passed"),
+        "{}",
+        h.core.error_log_text()
+    );
     assert!(flushing.await.unwrap().is_err());
 }
 

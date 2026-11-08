@@ -265,13 +265,13 @@ impl MountCore {
         if !fits {
             return;
         }
-        if self
+        match self
             .inner
             .content
             .insert_from(key, state.buffer().file(), len)
-            .is_ok()
         {
-            self.inner.files.set_cached(state.ino, key, etag.clone());
+            Ok(_) => self.inner.files.set_cached(state.ino, key, etag.clone()),
+            Err(error) => tracing::debug!(%error, ?key, "caching a saved file failed"),
         }
     }
 

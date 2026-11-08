@@ -199,7 +199,7 @@ impl MountCore {
             return Ok(self.install_write(inode, state));
         }
         // Pinned to the version this open saw (`meta`), never the whole file in memory.
-        let etag = meta.etag.clone().ok_or(Errno::EIO)?;
+        let etag = self.etag_of(&path, &meta)?;
         self.load_into(&path, &etag, file_size(&meta), &mut buffer)
             .await?;
         if !mode.read {
