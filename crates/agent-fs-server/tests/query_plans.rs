@@ -20,9 +20,9 @@ use agent_fs_server::store::listing::{
 };
 use agent_fs_server::store::moves::LINKS_IN_SUBTREE_SQL;
 use agent_fs_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
-use agent_fs_server::store::search::{
-    BASENAME_PAGE_SQL, GREP_PAGE_SQL, RANGE_PAGE_SQL, SCOPES_SQL,
-};
+use agent_fs_server::store::search::SCOPES_SQL;
+use agent_fs_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
+use agent_fs_server::store::search::grep::GREP_PAGE_SQL;
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
 use serde_json::Value;
