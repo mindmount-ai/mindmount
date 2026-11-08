@@ -15,7 +15,7 @@ use crate::remote::Fresh;
 
 const TEST_OWNER: EntryOwner = EntryOwner {
     uid: 1000,
-    gid: 1000,
+    gid: 1001,
 };
 
 /// Nothing listens here: an offline core's tests send no request.

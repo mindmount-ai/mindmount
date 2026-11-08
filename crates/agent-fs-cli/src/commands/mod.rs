@@ -35,7 +35,7 @@ pub trait Respond {
     async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()>;
 }
 
-/// The commands that talk to the file API. `run` answers them with one client; nothing else
+/// The commands that talk to the file API. `respond` answers them with one client; nothing else
 /// builds one.
 #[derive(Subcommand)]
 pub enum ApiCommand {

@@ -46,10 +46,6 @@ impl Sha256 {
         Self(bytes)
     }
 
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
     /// Lowercase hex, as `content_sha256` carries it on the wire.
     pub fn to_hex(&self) -> String {
         hex::encode(self.0)

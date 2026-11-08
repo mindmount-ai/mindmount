@@ -61,7 +61,7 @@ pub fn short_freshness(config: &mut MountConfig) {
 
 const TEST_OWNER: EntryOwner = EntryOwner {
     uid: 1000,
-    gid: 1000,
+    gid: 1001,
 };
 
 /// How long `wait_until` waits before it fails the test.

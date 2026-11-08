@@ -80,7 +80,7 @@ pub async fn tree(
             let physical = folder
                 .physical
                 .join(&child.name)
-                .map_err(|error| AppError::internal_from("parsing a stored path", error))?;
+                .map_err(|error| AppError::internal_from("joining a stored path", error))?;
             let (entry, next) = visit_child(&folder, child, shown, physical, depth, &mut visited);
             entries.push(entry);
             queue.extend(next);

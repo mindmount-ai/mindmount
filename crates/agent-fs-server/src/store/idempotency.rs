@@ -120,14 +120,14 @@ pub fn to_json<T: Serialize>(value: &T) -> AppResult<serde_json::Value> {
         .map_err(|error| AppError::internal_from("encoding a value as JSON", error))
 }
 
-/// Records the answer to `operation`, which `request` carries a key for, in the operation's
+/// Records the answer to `keyed`, which `request` carries a key for, in the operation's
 /// transaction. A key that is already recorded refuses the operation (rolling it back), so
 /// that its handler replays the first result: one key names one operation.
 pub async fn remember(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
-    operation: KeyedOperation<'_>,
+    keyed: KeyedOperation<'_>,
     outcome: KeyedOutcome,
     body: Option<&serde_json::Value>,
 ) -> AppResult<()> {
@@ -138,8 +138,8 @@ pub async fn remember(
         .bind(tenant)
         .bind(key)
         .bind(&request.actor)
-        .bind(operation.name())
-        .bind(operation.stored_paths())
+        .bind(keyed.name())
+        .bind(keyed.stored_paths())
         .bind(outcome.stored())
         .bind(body)
         .execute(&mut *conn)

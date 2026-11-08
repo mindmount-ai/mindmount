@@ -75,9 +75,7 @@ pub async fn release_lead(mut conn: PoolConnection<Postgres>) -> AppResult<()> {
         .execute(&mut *conn)
         .await;
     if let Err(error) = unlocked {
-        if let Err(close_error) = conn.close().await {
-            tracing::warn!(error = %close_error, "could not close the job leader connection");
-        }
+        abandon_lead(conn).await;
         return Err(error).db("release_lead");
     }
     Ok(())
