@@ -14,6 +14,7 @@ use super::responses::entry_response;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{Conflict, NotFound, PayloadTooLarge, PreconditionFailed};
+use crate::openapi::params::{ContextHeader, IdempotencyHeader};
 use crate::store::access::check_requested_path;
 use crate::store::edit::{edit_file, set_metadata};
 use crate::store::folders::delete_folder;
@@ -37,7 +38,7 @@ fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
 
 #[utoipa::path(
     post, path = "/v1/move",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
+    params(ContextHeader, IdempotencyHeader),
     request_body = agent_fs_proto::api::MoveRequest,
     responses((status = 200, body = agent_fs_proto::api::MoveResponse), NotFound, Conflict, PreconditionFailed),
     tag = "tree"
@@ -72,7 +73,7 @@ pub async fn move_handler(
 
 #[utoipa::path(
     post, path = "/v1/delete-folder",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::DeleteFolderRequest,
     responses((status = 200, body = agent_fs_proto::api::DeleteFolderResponse), NotFound, Conflict),
     tag = "tree"
@@ -93,7 +94,7 @@ pub async fn delete_folder_handler(
 
 #[utoipa::path(
     post, path = "/v1/edit",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::EditRequest,
     responses((status = 200, body = agent_fs_proto::types::EntryMeta), NotFound, Conflict, PayloadTooLarge),
     tag = "tree"
@@ -113,7 +114,7 @@ pub async fn edit_handler(
 
 #[utoipa::path(
     patch, path = "/v1/metadata",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::SetMetadataRequest,
     responses((status = 200, body = agent_fs_proto::types::EntryMeta), NotFound, Conflict),
     tag = "tree"

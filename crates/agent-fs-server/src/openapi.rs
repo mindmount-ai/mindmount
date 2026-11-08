@@ -74,6 +74,42 @@ pub mod error_responses {
     pub struct PayloadTooLarge(pub ApiError);
 }
 
+/// Parameters many operations share, defined once. A handler lists them in `params(..)`
+/// next to its own tuples, e.g. `params(FilePath, ContextHeader)`.
+pub mod params {
+    use utoipa::IntoParams;
+
+    #[derive(IntoParams)]
+    #[into_params(parameter_in = Header)]
+    pub struct ContextHeader {
+        /// JSON audit context recorded with the change
+        #[param(rename = "x-agent-fs-context")]
+        pub context: Option<String>,
+    }
+
+    #[derive(IntoParams)]
+    #[into_params(parameter_in = Header)]
+    pub struct IdempotencyHeader {
+        /// UUID naming this operation; a retry with the same key gets the first attempt's result
+        #[param(rename = "idempotency-key")]
+        pub key: Option<String>,
+    }
+
+    #[derive(IntoParams)]
+    #[into_params(parameter_in = Path)]
+    pub struct FilePath {
+        /// File path without the leading slash, percent-encoded per segment
+        pub path: String,
+    }
+
+    #[derive(IntoParams)]
+    #[into_params(parameter_in = Query)]
+    pub struct QueryPath {
+        /// Absolute path
+        pub path: String,
+    }
+}
+
 pub async fn openapi_json() -> axum::Json<utoipa::openapi::OpenApi> {
     axum::Json(ApiDoc::openapi())
 }

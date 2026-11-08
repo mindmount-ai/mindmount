@@ -16,6 +16,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{BadRequest, Conflict, Forbidden, NotFound};
+use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::access::check_requested_path;
 use crate::store::acl::{get_acl, get_readable_ids, remove_acl, set_acl};
 use crate::store::anchors::{delete_anchor, put_anchor};
@@ -63,7 +64,7 @@ pub async fn put_settings(
 
 #[utoipa::path(
     put, path = "/v1/acl",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::SetAclRequest,
     responses((status = 200, body = agent_fs_proto::api::AclResponse), Forbidden, NotFound),
     tag = "admin"
@@ -84,7 +85,7 @@ pub async fn put_acl(
 
 #[utoipa::path(
     delete, path = "/v1/acl",
-    params(("path" = String, Query, description = "Absolute path"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(QueryPath, ContextHeader),
     responses((status = 204, description = "The path inherits its ACL again"), Forbidden, NotFound),
     tag = "admin"
 )]
@@ -104,7 +105,7 @@ pub async fn delete_acl(
 
 #[utoipa::path(
     put, path = "/v1/anchors",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::PutAnchorRequest,
     responses((status = 200, body = agent_fs_proto::types::EntryMeta), Forbidden, Conflict),
     tag = "admin"
@@ -133,7 +134,7 @@ pub async fn put_anchor_handler(
 
 #[utoipa::path(
     delete, path = "/v1/anchors",
-    params(("path" = String, Query, description = "Absolute path"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(QueryPath, ContextHeader),
     responses((status = 204, description = "Anchor removed"), Forbidden, NotFound),
     tag = "admin"
 )]
@@ -153,7 +154,7 @@ pub async fn delete_anchor_handler(
 
 #[utoipa::path(
     post, path = "/v1/links",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::CreateLinkRequest,
     responses((status = 201, body = agent_fs_proto::types::EntryMeta), Forbidden, Conflict),
     tag = "admin"
@@ -183,7 +184,7 @@ pub async fn create_link_handler(
 
 #[utoipa::path(
     delete, path = "/v1/links",
-    params(("path" = String, Query, description = "Absolute path"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(QueryPath, ContextHeader),
     responses((status = 204, description = "Link removed"), Forbidden, NotFound),
     tag = "admin"
 )]
@@ -203,7 +204,7 @@ pub async fn delete_link_handler(
 
 #[utoipa::path(
     get, path = "/v1/acl",
-    params(("path" = String, Query, description = "Absolute path")),
+    params(QueryPath),
     responses((status = 200, body = agent_fs_proto::api::AclResponse), Forbidden, NotFound),
     tag = "admin"
 )]

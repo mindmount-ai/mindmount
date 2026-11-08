@@ -12,6 +12,7 @@ use crate::app::AppState;
 use crate::config::bounded;
 use crate::error::AppResult;
 use crate::openapi::error_responses::{Conflict, NotFound};
+use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::history::{ChangesFilter, list_changes, list_versions, restore};
 
 const DEFAULT_CHANGES_LIMIT: usize = 100;
@@ -19,7 +20,7 @@ const MAX_CHANGES_LIMIT: usize = 1_000;
 
 #[utoipa::path(
     get, path = "/v1/changes",
-    params(("path" = String, Query, description = "Absolute path"), ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<ChangeOp>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
+    params(QueryPath, ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<ChangeOp>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
     responses((status = 200, body = agent_fs_proto::api::ChangesResponse), NotFound, (status = 503, description = "The query ran out of the search time budget; narrow it and retry", body = agent_fs_proto::error::ApiError)),
     tag = "history"
 )]
@@ -60,7 +61,7 @@ pub async fn versions_handler(
 
 #[utoipa::path(
     post, path = "/v1/restore",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::RestoreRequest,
     responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 400, description = "Restore in place, but the file has no current path the caller may use; set `path`", body = agent_fs_proto::error::ApiError), NotFound, Conflict, (status = 412, description = "In place: the file changed, or another file took its path, since the snapshot was read", body = agent_fs_proto::error::ApiError)),
     tag = "history"

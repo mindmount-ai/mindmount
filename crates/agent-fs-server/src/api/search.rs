@@ -10,6 +10,7 @@ use crate::app::AppState;
 use crate::config::bounded;
 use crate::error::AppResult;
 use crate::openapi::error_responses::{BadRequest, NotFound};
+use crate::openapi::params::QueryPath;
 use crate::store::search::{glob, grep};
 use crate::store::tree::tree;
 
@@ -44,7 +45,7 @@ pub async fn grep_handler(
 
 #[utoipa::path(
     get, path = "/v1/tree",
-    params(("path" = String, Query, description = "Absolute path"), ("depth" = Option<u32>, Query), ("per_dir" = Option<usize>, Query), ("limit" = Option<usize>, Query)),
+    params(QueryPath, ("depth" = Option<u32>, Query), ("per_dir" = Option<usize>, Query), ("limit" = Option<usize>, Query)),
     responses((status = 200, body = agent_fs_proto::api::TreeResponse), NotFound),
     tag = "search"
 )]

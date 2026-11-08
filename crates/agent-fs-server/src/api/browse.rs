@@ -7,6 +7,7 @@ use super::extract::{ReadScope, Tenant, parse_query_path};
 use crate::app::AppState;
 use crate::error::AppResult;
 use crate::openapi::error_responses::NotFound;
+use crate::openapi::params::QueryPath;
 use crate::store::access::check_requested_path;
 use crate::store::listing::list_page;
 use crate::store::node::stat as stat_node;
@@ -15,7 +16,7 @@ use crate::store::node::stat as stat_node;
 /// only when the caller can see its target; links before it are followed.
 #[utoipa::path(
     get, path = "/v1/stat",
-    params(("path" = String, Query, description = "Absolute path")),
+    params(QueryPath),
     responses((status = 200, body = agent_fs_proto::types::EntryMeta), NotFound),
     tag = "browse"
 )]
@@ -31,7 +32,7 @@ pub async fn stat(
 
 #[utoipa::path(
     get, path = "/v1/list",
-    params(("path" = String, Query, description = "Absolute path"), ("cursor" = Option<String>, Query), ("limit" = Option<usize>, Query)),
+    params(QueryPath, ("cursor" = Option<String>, Query), ("limit" = Option<usize>, Query)),
     responses((status = 200, body = agent_fs_proto::types::ListResponse), NotFound),
     tag = "browse"
 )]
