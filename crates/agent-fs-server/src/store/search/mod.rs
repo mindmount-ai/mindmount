@@ -200,7 +200,7 @@ async fn scope_verdict(
     match root.access.target_visible(conn, &target).await {
         Ok(true) => Ok(ScopeVerdict::Allowed),
         Ok(false) => Ok(ScopeVerdict::Dropped),
-        Err(error) if ran_out_of_time(&error, deadline) => Ok(ScopeVerdict::OutOfTime),
+        Err(error) if ran_out_of_time(&error) => Ok(ScopeVerdict::OutOfTime),
         Err(error) => Err(error),
     }
 }

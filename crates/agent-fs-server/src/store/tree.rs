@@ -144,7 +144,7 @@ async fn list_folder(
     }
     match visible_listing(conn, access, &folder.physical, per_dir).await {
         Ok(listing) => Ok(Some(listing)),
-        Err(error) if ran_out_of_time(&error, deadline) => Ok(None),
+        Err(error) if ran_out_of_time(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }

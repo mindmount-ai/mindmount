@@ -25,6 +25,22 @@ async fn retryable_database_errors_are_unavailable_with_retry_after() {
 }
 
 #[tokio::test]
+async fn only_a_cancelled_statement_is_marked_as_a_timeout() {
+    let pool = common::app_pool().await;
+    for sqlstate in RETRYABLE_SQLSTATES {
+        let error = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DO $$ BEGIN RAISE EXCEPTION 'raised by test' USING ERRCODE = '{sqlstate}'; END $$"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        let marked = AppError::from(error).is_statement_timeout();
+        assert_eq!(marked, sqlstate == "57014", "{sqlstate}");
+    }
+    assert!(!AppError::from(sqlx::Error::PoolTimedOut).is_statement_timeout());
+}
+
+#[tokio::test]
 async fn other_database_errors_stay_internal() {
     let pool = common::app_pool().await;
     let error = sqlx::query("SELECT 1 / 0")
