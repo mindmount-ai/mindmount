@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
@@ -204,6 +205,7 @@ async fn remember_write(
     outcome: &WriteOutcome,
     requested: &FsPath,
     kind: WriteKind,
+    retention: Duration,
 ) -> AppResult<()> {
     if request.idempotency_key.is_none() {
         return Ok(());
@@ -217,6 +219,7 @@ async fn remember_write(
         operation,
         outcome.keyed_outcome(),
         Some(&body),
+        retention,
     )
     .await
 }
@@ -229,6 +232,7 @@ pub async fn commit_write(
     op: &Operation,
     write: &WriteRequest<'_>,
 ) -> AppResult<WriteOutcome> {
+    let retention = state.config.jobs.idempotency_retention;
     let target = LockPath {
         path: write.path,
         follow: FollowFinal::Yes,
@@ -243,7 +247,10 @@ pub async fn commit_write(
                 let mut access = op.access();
                 access.check_single_file_write(tx, resolved).await?;
                 let outcome = write_locked(tx, op, write, resolved).await?;
-                remember_write(tx, op.tenant, &op.ctx, &outcome, write.path, write.kind).await?;
+                remember_write(
+                    tx, op.tenant, &op.ctx, &outcome, write.path, write.kind, retention,
+                )
+                .await?;
                 Ok(outcome)
             })
         },

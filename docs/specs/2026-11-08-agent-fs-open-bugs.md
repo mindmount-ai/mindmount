@@ -102,7 +102,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-39 | Low | server | **Fixed** (wave 1). Readable-carrier membership is a linear scan, repeated for each row or link (now centralised in `Readable::allows`) | Reads get slower as a user's ACL entries grow. |
 | B-40 | Low | server | An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
 | B-41 | Low | server | Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
-| B-42 | Low | server | An idempotency key past retention but not yet pruned turns a new operation into a 409 | A client reusing an old key gets 409 instead of a new run. |
+| B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 409 instead of a new run. |
 | B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
 | B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
 | B-45 | Low | testkit/server | `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
