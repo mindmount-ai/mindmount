@@ -168,9 +168,24 @@ impl ContentCache {
         self.index.lock().unwrap().sizes.contains(key)
     }
 
+    /// The cached file of `key`. An entry whose file cannot be opened is dropped, so the next
+    /// read fetches the content again instead of missing it forever. The file is opened under
+    /// the index lock, which `store` and `evict` also hold while they rename or unlink.
     pub fn get(&self, key: &ContentKey) -> Option<File> {
-        self.index.lock().unwrap().sizes.touch(key)?;
-        File::open(self.dir.join(key.file_name())).ok()
+        let mut index = self.index.lock().unwrap();
+        index.sizes.touch(key)?;
+        let path = self.dir.join(key.file_name());
+        match File::open(&path) {
+            Ok(file) => Some(file),
+            Err(_) => {
+                if let Some(size) = index.sizes.remove(key) {
+                    index.used -= size;
+                }
+                // A file that exists but cannot be opened would otherwise stay on disk uncounted.
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
     }
 
     pub fn insert(&self, key: ContentKey, bytes: &[u8]) -> io::Result<File> {
@@ -207,8 +222,10 @@ impl ContentCache {
             std::fs::remove_file(&temp)?;
             return Ok(file);
         }
-        std::fs::rename(&temp, self.dir.join(key.file_name()))?;
         let mut index = self.index.lock().unwrap();
+        // Under the index lock: a concurrent `evict` of the same key unlinks its file under this
+        // lock too, so it cannot remove the file renamed in here after the insert below.
+        std::fs::rename(&temp, self.dir.join(key.file_name()))?;
         if let Some(old_size) = index.sizes.insert(key, size) {
             index.used -= old_size;
         }
@@ -288,6 +305,21 @@ mod tests {
                 .get(&ContentKey::whole(node, Version::new(2)))
                 .is_none()
         );
+    }
+
+    /// An index entry whose file is gone (the rename race, or anything that removes the file)
+    /// must not stay cached: the next read fetches the content again.
+    #[test]
+    fn an_entry_whose_file_is_gone_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ContentCache::new(dir.path().join("c"), 1024).unwrap();
+        let key = ContentKey::whole(NodeId::new_v4(), Version::new(1));
+        cache.insert(key, b"one").unwrap();
+        std::fs::remove_file(dir.path().join("c").join(key.file_name())).unwrap();
+
+        assert!(cache.get(&key).is_none());
+        assert!(!cache.contains(&key), "a later read fetches it again");
+        assert_eq!(cache.used_bytes(), 0);
     }
 
     #[test]
