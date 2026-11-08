@@ -9,7 +9,7 @@ use futures::stream::BoxStream;
 use uuid::Uuid;
 
 use crate::config::{BlobBackend, BlobConfig, UploadLimits};
-use crate::error::AppError;
+use crate::error::{AppError, error_chain};
 pub use s3::S3BlobStore;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -49,18 +49,19 @@ const STORAGE_UNAVAILABLE: &str = "object storage unavailable";
 pub enum BlobError {
     #[error("object not found")]
     NotFound,
-    #[error("object storage error: {0}")]
-    Storage(String),
+    #[error("object storage error")]
+    Storage(#[source] object_store::Error),
 }
 
 impl From<BlobError> for AppError {
     fn from(error: BlobError) -> Self {
         match error {
             BlobError::NotFound => AppError::internal("blob object missing from storage"),
-            BlobError::Storage(message) => {
-                // The message can name the endpoint, the bucket and tenant-bearing keys.
-                tracing::error!(%message, "object storage error");
-                AppError::unavailable(STORAGE_UNAVAILABLE)
+            BlobError::Storage(source) => {
+                // The cause can name the endpoint, the bucket and tenant-bearing keys: it
+                // goes to the log, never to the client.
+                tracing::error!(error = %error_chain(&source), "object storage error");
+                AppError::unavailable(STORAGE_UNAVAILABLE).with_source(source)
             }
         }
     }
@@ -140,9 +141,14 @@ mod tests {
     #[test]
     fn storage_errors_do_not_reach_the_client() {
         let detail = "dispatch failure: http://s3.internal:9000/bucket/agent-fs/tenants/t1/blobs/k";
-        let error = AppError::from(BlobError::Storage(detail.to_owned()));
+        let cause = object_store::Error::Generic {
+            store: "S3",
+            source: detail.into(),
+        };
+        let error = AppError::from(BlobError::Storage(cause));
         assert_eq!(error.code, ErrorCode::Unavailable);
         assert!(error.retry_after_secs.is_some());
         assert_eq!(error.message, "object storage unavailable");
+        assert!(error.report().contains(detail), "{}", error.report());
     }
 }

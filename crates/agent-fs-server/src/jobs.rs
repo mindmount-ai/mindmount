@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppResult, error_chain};
 
 /// "agentfs1": the session advisory lock that elects the job runner.
 const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
@@ -103,7 +103,7 @@ pub async fn sweep_unreferenced_blobs(
         for key in keys {
             let key = BlobKey::from_stored(key);
             if let Err(error) = state.blobs.delete(&key).await {
-                tracing::warn!(%error, key = key.as_str(), "object delete failed; the orphan sweep will retry");
+                tracing::warn!(error = %error_chain(&error), key = key.as_str(), "object delete failed; the orphan sweep will retry");
             }
         }
         if locked < SWEEP_BATCH {
@@ -174,7 +174,7 @@ pub async fn sweep_orphan_objects(
             match state.blobs.delete(key).await {
                 Ok(()) => deleted += 1,
                 Err(error) => {
-                    tracing::warn!(%error, key = key.as_str(), "orphan delete failed; the next pass will retry");
+                    tracing::warn!(error = %error_chain(&error), key = key.as_str(), "orphan delete failed; the next pass will retry");
                 }
             }
         }

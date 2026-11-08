@@ -167,7 +167,7 @@ impl NodeRow {
 }
 
 pub(crate) fn stored_path(raw: &str) -> AppResult<FsPath> {
-    FsPath::parse(raw).map_err(|_| AppError::internal("invalid stored path"))
+    FsPath::parse(raw).map_err(|error| AppError::internal_from("parsing a stored path", error))
 }
 
 /// A `SELECT` of `NODE_COLUMNS` over the tenant's (`$1`) nodes. `condition` follows the tenant

@@ -29,7 +29,7 @@ pub fn ndjson<T: Serialize>(lines: &[T]) -> AppResult<Response> {
     let mut body = Vec::new();
     for line in lines {
         serde_json::to_writer(&mut body, line)
-            .map_err(|error| AppError::internal(error.to_string()))?;
+            .map_err(|error| AppError::internal_from("writing an NDJSON line", error))?;
         body.push(b'\n');
     }
     let mut response = body.into_response();

@@ -324,7 +324,10 @@ impl BlobStore for FailingDelete {
     }
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
         if *key == self.failing {
-            return Err(BlobError::Storage("injected delete failure".into()));
+            return Err(BlobError::Storage(object_store::Error::Generic {
+                store: "test",
+                source: "injected delete failure".into(),
+            }));
         }
         self.inner.delete(key).await
     }

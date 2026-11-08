@@ -47,7 +47,7 @@ pub async fn get(db: &Db, tenant: Uuid) -> AppResult<TenantSettings> {
         .fetch_one(db.pool())
         .await?;
     serde_json::from_value(value)
-        .map_err(|error| AppError::internal(format!("bad stored settings: {error}")))
+        .map_err(|error| AppError::internal_from("decoding the stored settings", error))
 }
 
 /// Validates and stores `settings`, then drops the cached copy so the next request sees them.

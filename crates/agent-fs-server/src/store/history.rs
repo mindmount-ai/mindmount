@@ -453,9 +453,9 @@ pub async fn restore(
         .content_sha256
         .as_slice()
         .try_into()
-        .map_err(|_| AppError::internal("snapshot hash is not 32 bytes"))?;
+        .map_err(|error| AppError::internal_from("reading a snapshot hash", error))?;
     let size = u64::try_from(snapshot.size_bytes)
-        .map_err(|_| AppError::internal("snapshot size is negative"))?;
+        .map_err(|error| AppError::internal_from("reading a snapshot size", error))?;
     let content = Ingested {
         stored,
         sha256,

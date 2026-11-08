@@ -22,7 +22,7 @@ pub struct S3BlobStore {
 fn map_error(error: object_store::Error) -> BlobError {
     match error {
         object_store::Error::NotFound { .. } => BlobError::NotFound,
-        other => BlobError::Storage(other.to_string()),
+        other => BlobError::Storage(other),
     }
 }
 

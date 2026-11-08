@@ -110,7 +110,8 @@ impl KeyedOutcome {
 }
 
 pub fn to_json<T: Serialize>(value: &T) -> AppResult<serde_json::Value> {
-    serde_json::to_value(value).map_err(|error| AppError::internal(error.to_string()))
+    serde_json::to_value(value)
+        .map_err(|error| AppError::internal_from("encoding a value as JSON", error))
 }
 
 /// Records the answer to `operation`, which `request` carries a key for, in the operation's

@@ -85,5 +85,6 @@ fn replayed(remembered: Remembered, operation: KeyedOperation<'_>) -> AppResult<
 
 fn stored_body<T: DeserializeOwned>(body: Option<serde_json::Value>) -> AppResult<T> {
     let body = body.ok_or_else(|| AppError::internal("recorded result has no body"))?;
-    serde_json::from_value(body).map_err(|error| AppError::internal(error.to_string()))
+    serde_json::from_value(body)
+        .map_err(|error| AppError::internal_from("decoding a recorded result", error))
 }

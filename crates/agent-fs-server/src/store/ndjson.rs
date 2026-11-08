@@ -24,6 +24,6 @@ impl std::io::Write for ByteCount {
 pub(crate) fn line_bytes<T: serde::Serialize>(line: &T) -> AppResult<usize> {
     let mut count = ByteCount::default();
     serde_json::to_writer(&mut count, line)
-        .map_err(|error| AppError::internal(error.to_string()))?;
+        .map_err(|error| AppError::internal_from("measuring an NDJSON line", error))?;
     Ok(count.0 + LINE_TERMINATOR_BYTES)
 }
