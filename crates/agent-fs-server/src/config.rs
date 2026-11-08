@@ -621,12 +621,13 @@ fn deserialize_optional_url<'de, D: Deserializer<'de>>(
 }
 
 impl BlobConfig {
-    /// The endpoint as object storage clients take it. `Url` always writes a bare host with a
-    /// trailing `/`, which would give `//bucket` in path-style requests.
+    /// The endpoint as configured. `Url` writes an empty path as `/`, which would give
+    /// `//bucket` in path-style requests, so that one `/` is dropped.
     pub fn endpoint_str(&self) -> Option<&str> {
-        self.endpoint
-            .as_ref()
-            .map(|url| url.as_str().trim_end_matches('/'))
+        self.endpoint.as_ref().map(|url| match url.path() {
+            "/" => url.as_str().strip_suffix('/').unwrap_or(url.as_str()),
+            _ => url.as_str(),
+        })
     }
 
     /// Object keys are `{prefix}/tenants/…`. The orphan sweep matches listed keys against
@@ -927,7 +928,7 @@ mod tests {
         });
     }
 
-    /// The key names an operator writes today, in a file and in the environment.
+    /// The key names an operator writes today in a config file.
     #[test]
     fn todays_config_keys_still_load() {
         Jail::expect_with(|jail| {
@@ -971,6 +972,9 @@ mod tests {
                 IssuerKeys::Hs256Env(_)
             ));
             assert_eq!(config.blobs.endpoint_str(), Some("http://localhost:9000"));
+            jail.set_env("AGENT_FS_BLOBS__ENDPOINT", "http://h/p/");
+            let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+            assert_eq!(config.blobs.endpoint_str(), Some("http://h/p/"));
             Ok(())
         });
     }
@@ -1012,7 +1016,13 @@ mod tests {
         Jail::expect_with(|jail| {
             jail.create_file("agent-fs.toml", MINIMAL)?;
             jail.set_env("AGENT_FS_BLOBS__ENDPOINT", "not a url");
-            assert!(Config::load(Some(Path::new("agent-fs.toml"))).is_err());
+            let error = Config::load(Some(Path::new("agent-fs.toml")))
+                .expect_err("an endpoint that is not a URL is rejected");
+            // Figment names a key from the environment in upper case.
+            assert!(
+                error.to_string().to_lowercase().contains("blobs.endpoint"),
+                "{error}"
+            );
             Ok(())
         });
     }
