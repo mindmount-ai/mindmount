@@ -11,7 +11,7 @@ use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::bounded;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 const DEFAULT_LIST_LIMIT: usize = 100;
 
@@ -96,7 +96,8 @@ pub async fn list_children(
         // in some runs.
         .persistent(false)
         .fetch_all(&mut *conn)
-        .await?;
+        .await
+        .db("list_children")?;
 
     let candidates = displaced_folder_candidates(&walked, after);
     let found = existing_folders(conn, tenant, folder, readable, &candidates).await?;
@@ -173,14 +174,15 @@ async fn existing_folders(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_scalar(EXISTING_FOLDERS_SQL)
+    sqlx::query_scalar(EXISTING_FOLDERS_SQL)
         .bind(tenant)
         .bind(&names)
         .bind(&lows)
         .bind(&highs)
         .bind(readable)
         .fetch_all(&mut *conn)
-        .await?)
+        .await
+        .db("existing_folders")
 }
 
 /// A listed child as the caller may see it.
@@ -263,13 +265,14 @@ pub async fn has_readable_descendant(
         return has_descendants(conn, tenant, folder).await;
     };
     let (lo, hi) = folder.descendant_bounds();
-    Ok(sqlx::query_scalar(READABLE_DESCENDANTS_SQL)
+    sqlx::query_scalar(READABLE_DESCENDANTS_SQL)
         .bind(tenant)
         .bind(lo)
         .bind(hi)
         .bind(readable)
         .fetch_one(&mut *conn)
-        .await?)
+        .await
+        .db("has_readable_descendant")
 }
 
 /// One page of the folder at `path`: the children after `cursor`, at most `limit` of them

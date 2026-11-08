@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, paths_allow};
 use crate::store::external_key::validate_external_key;
 use crate::store::node::{NodeRow, select_nodes, stored_path};
@@ -42,7 +42,8 @@ pub async fn lookup(
     .bind(keys)
     .bind(readable.as_deref())
     .fetch_all(&mut *tx)
-    .await?;
+    .await
+    .db("lookup")?;
 
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {

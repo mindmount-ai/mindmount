@@ -15,7 +15,7 @@ use super::resolver::FollowFinal;
 use super::write::{WriteKind, WriteRequest, delete_orphaned_upload, write_locked};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{IngestLimits, ingest};
 
 const SET_METADATA_SQL: &str =
@@ -172,7 +172,8 @@ pub async fn set_metadata(
                     .bind(&body.metadata)
                     .bind(&request.actor)
                     .execute(&mut *tx)
-                    .await?;
+                    .await
+                    .db("set_metadata")?;
                 record_change(
                     tx,
                     tenant,

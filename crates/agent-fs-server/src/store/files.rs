@@ -14,7 +14,7 @@ use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 pub const READ_CONTENT_SQL: &str = "SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2";
 
@@ -23,11 +23,12 @@ pub async fn read_inline_content(
     tenant: Uuid,
     node_id: Uuid,
 ) -> AppResult<String> {
-    Ok(sqlx::query_scalar(READ_CONTENT_SQL)
+    sqlx::query_scalar(READ_CONTENT_SQL)
         .bind(tenant)
         .bind(node_id)
         .fetch_one(&mut *conn)
-        .await?)
+        .await
+        .db("read_inline_content")
 }
 
 /// Current content as text: inline, or a UTF-8 blob no larger than `max_blob_bytes`.
@@ -120,7 +121,8 @@ pub async fn delete_file_locked(
     .bind(tenant)
     .bind(node.id)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("delete_file_locked")?;
     delete_node(conn, tenant, node.id).await?;
     record_change(
         conn,

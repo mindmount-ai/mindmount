@@ -14,7 +14,7 @@ use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 /// `(id, path, carrier)` of every link whose target sits in a subtree. Driven by the
 /// `(tenant_id, path)` range on the target side, then `nodes_target`. `$2` is the subtree
@@ -67,7 +67,8 @@ async fn links_into_from_outside(
         .bind(&lower)
         .bind(&upper)
         .fetch_all(&mut *conn)
-        .await?;
+        .await
+        .db("links_into_from_outside")?;
     let inside: HashSet<Uuid> = rows.iter().map(|row| row.id).collect();
     Ok(links
         .into_iter()
@@ -86,7 +87,8 @@ async fn delete_subtree(conn: &mut PgConnection, tenant: Uuid, root: &FsPath) ->
     .bind(&lower)
     .bind(&upper)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .db("delete_subtree")?;
     Ok(())
 }
 

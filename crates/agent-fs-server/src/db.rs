@@ -3,7 +3,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::error::AppResult;
+use crate::error::{AppResult, DbContext};
 
 pub static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
@@ -76,7 +76,8 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
-            .await?;
+            .await
+            .db("tenant_read_tx")?;
         scope_to_tenant(&mut tx, tenant).await?;
         Ok(tx)
     }
@@ -89,7 +90,8 @@ pub(crate) async fn scope_to_tenant(
     sqlx::query("SELECT set_config('agent_fs.tenant', $1, true)")
         .bind(tenant.to_string())
         .execute(&mut **tx)
-        .await?;
+        .await
+        .db("scope_to_tenant")?;
     Ok(())
 }
 

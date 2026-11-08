@@ -3,7 +3,7 @@ use std::time::Instant;
 use sqlx::PgConnection;
 
 use crate::config::SearchLimits;
-use crate::error::{AppError, AppResult, is_statement_timeout};
+use crate::error::{AppError, AppResult, DbContext, is_statement_timeout};
 
 /// When a search, tree walk or change-log read that starts now must stop.
 pub fn search_deadline(limits: &SearchLimits) -> Instant {
@@ -31,7 +31,8 @@ pub async fn limit_statement_time(
     sqlx::query("SELECT set_config('statement_timeout', $1, true)")
         .bind(millis)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db("limit_statement_time")?;
     Ok(BudgetOutcome::Within)
 }
 

@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::Limits;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::Access;
 use crate::store::advisory_locks::lock_paths;
 use crate::store::audit::{
@@ -199,7 +199,8 @@ async fn locked_versions(
     .bind(tenant)
     .bind(&ids)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("locked_versions")?;
     Ok(rows.into_iter().collect())
 }
 
@@ -222,7 +223,8 @@ async fn key_holders(
     .bind(tenant)
     .bind(&keys)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("key_holders")?;
     Ok(rows.into_iter().collect())
 }
 
@@ -342,7 +344,7 @@ async fn write_nodes(
                 AppError::unavailable("an external key changed during the batch; retry")
             }));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(AppError::from_db("apply_writes", error)),
     };
     Ok(prepared
         .iter()

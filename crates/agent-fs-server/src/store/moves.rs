@@ -17,7 +17,7 @@ use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 
 /// `(link path, target path, target carrier)` for the links that sit in a subtree. Driven by
 /// the `(tenant_id, path)` range on the link side. `$2` is the subtree root, `$3`/`$4` its
@@ -121,7 +121,7 @@ async fn any_descendant(
     root: &FsPath,
 ) -> AppResult<Option<(Uuid, String)>> {
     let (lower, upper) = root.descendant_bounds();
-    Ok(sqlx::query_as(
+    sqlx::query_as(
         "SELECT acl_node_id, path FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
          LIMIT 1",
     )
@@ -129,7 +129,8 @@ async fn any_descendant(
     .bind(lower)
     .bind(upper)
     .fetch_optional(&mut *conn)
-    .await?)
+    .await
+    .db("any_descendant")
 }
 
 /// Decides what the caller may learn about the destination. Something they cannot see
@@ -213,7 +214,8 @@ async fn apply_rebase(
     .bind(rebase.destination_carrier)
     .bind(&rebase.inner_carriers)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .db("apply_rebase")?;
     sqlx::query(concat!(
         "UPDATE nodes SET path = $5 || substr(path, length($2) + 1),
                           modified_by = $6, modified_at = now()
@@ -227,7 +229,8 @@ async fn apply_rebase(
     .bind(rebase.destination.as_str())
     .bind(actor)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .db("apply_rebase")?;
     Ok(())
 }
 
@@ -247,7 +250,8 @@ async fn reject_link_inside_its_target(
         .bind(&lower)
         .bind(&upper)
         .fetch_all(&mut *conn)
-        .await?;
+        .await
+        .db("reject_link_inside_its_target")?;
     for (link, target, target_carrier) in pairs {
         let target = stored_path(&target)?;
         if stored_path(&link)?.is_same_or_descendant_of(&target) {

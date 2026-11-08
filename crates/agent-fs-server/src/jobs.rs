@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::db::Db;
-use crate::error::{AppResult, error_chain};
+use crate::error::{AppResult, DbContext, error_chain};
 
 /// "agentfs1": the session advisory lock that elects the job runner.
 const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
@@ -56,7 +56,8 @@ pub async fn try_lead(db: &Db) -> AppResult<Option<PoolConnection<Postgres>>> {
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(LEADER_LOCK_KEY)
         .fetch_one(&mut *conn)
-        .await?;
+        .await
+        .db("try_lead")?;
     Ok(acquired.then_some(conn))
 }
 
@@ -71,7 +72,7 @@ pub async fn release_lead(mut conn: PoolConnection<Postgres>) -> AppResult<()> {
         if let Err(close_error) = conn.close().await {
             tracing::warn!(error = %close_error, "could not close the job leader connection");
         }
-        return Err(error.into());
+        return Err(error).db("release_lead");
     }
     Ok(())
 }
@@ -85,7 +86,8 @@ pub(crate) async fn database_cutoff(
     let cutoff = sqlx::query_scalar("SELECT now() - make_interval(secs => $1)")
         .bind(grace.as_secs_f64())
         .fetch_one(conn)
-        .await?;
+        .await
+        .db("database_cutoff")?;
     Ok(cutoff)
 }
 
@@ -125,7 +127,8 @@ async fn delete_unreferenced_batch(
         .bind(cutoff)
         .bind(SWEEP_BATCH as i64)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("delete_unreferenced_batch")?;
     if locked.is_empty() {
         tx.rollback().await?;
         return Ok((Vec::new(), 0));
@@ -135,7 +138,8 @@ async fn delete_unreferenced_batch(
         .bind(&locked)
         .bind(cutoff)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("delete_unreferenced_batch")?;
     tx.commit().await?;
     Ok((keys, locked.len()))
 }
@@ -163,7 +167,8 @@ pub async fn sweep_orphan_objects(
         .bind(tenant)
         .bind(&keys)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("sweep_orphan_objects")?;
         tx.rollback().await?;
         // Both sides in canonical form: a listing names keys the way object storage does.
         let known: HashSet<String> = known
@@ -193,7 +198,8 @@ pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
         .bind(cutoff)
         .bind(i64::from(settings.snapshot_keep_last))
         .execute(&mut *tx)
-        .await?
+        .await
+        .db("prune_snapshots")?
         .rows_affected();
     tx.commit().await?;
     Ok(pruned)
@@ -211,7 +217,8 @@ pub async fn prune_idempotency_keys(
         .bind(tenant)
         .bind(cutoff)
         .execute(&mut *tx)
-        .await?
+        .await
+        .db("prune_idempotency_keys")?
         .rows_affected();
     tx.commit().await?;
     Ok(pruned)
@@ -221,7 +228,8 @@ pub async fn prune_idempotency_keys(
 pub async fn run_once(state: &AppState) -> AppResult<()> {
     let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tenants")
         .fetch_all(state.db.pool())
-        .await?;
+        .await
+        .db("list_tenants")?;
     for tenant in tenants {
         if let Err(error) = run_for_tenant(state, tenant).await {
             tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");

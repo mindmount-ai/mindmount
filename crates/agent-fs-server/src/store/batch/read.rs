@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::Limits;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, Need, Perm, check_requested_path};
 use crate::store::ndjson::line_bytes;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
@@ -203,7 +203,8 @@ async fn inline_lengths(
     .bind(tenant)
     .bind(ids)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("inline_lengths")?;
     Ok(rows
         .into_iter()
         .map(|(id, length)| (id, usize::try_from(length).unwrap_or(0)))
@@ -223,7 +224,8 @@ async fn inline_contents(
     .bind(tenant)
     .bind(ids)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("inline_contents")?;
     Ok(rows.into_iter().collect())
 }
 
@@ -468,7 +470,8 @@ async fn read_prefix(
         .bind(PREFIX_PAGE)
         .bind(kinds)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("read_prefix")?;
         let Some(last) = page.last() else { break };
         // Rows left out below (hidden links) still advance the walk; only a short page ends it.
         after = last.node.path.clone();

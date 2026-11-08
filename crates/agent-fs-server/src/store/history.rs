@@ -21,7 +21,7 @@ use super::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::BlobKey;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
@@ -310,7 +310,8 @@ pub(crate) async fn visible_snapshot(
         .bind(access.tenant)
         .bind(change_id)
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .db("visible_snapshot")?;
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
@@ -392,7 +393,8 @@ pub async fn list_versions(
         .bind(node_id)
         .bind(readable.as_deref())
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("list_versions")?;
     tx.rollback().await?;
 
     let mut versions = Vec::with_capacity(rows.len());
@@ -494,7 +496,8 @@ async fn current_location(
             .bind(tenant)
             .bind(node_id)
             .fetch_optional(&mut *conn)
-            .await?;
+            .await
+            .db("current_location")?;
     let no_current_path = || AppError::invalid_request("the file has no current path; set path");
     let (current, version) = current.ok_or_else(no_current_path)?;
     let path = stored_path(&current)?;
@@ -523,7 +526,8 @@ pub async fn touch_snapshot_blob(
     .bind(tenant)
     .bind(sha256)
     .fetch_optional(&mut *conn)
-    .await?
+    .await
+    .db("touch_snapshot_blob")?
     .ok_or_else(change_not_found)?;
     Ok(BlobKey::from_stored(key))
 }

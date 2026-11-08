@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::config::TenantDefaults;
 use crate::db::{Db, scope_to_tenant};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::settings;
 
 pub const SYSTEM_ACTOR: &str = "system";
@@ -92,12 +92,11 @@ impl TenantRegistry {
 }
 
 async fn find(db: &Db, external_id: &str) -> AppResult<Option<Uuid>> {
-    Ok(
-        sqlx::query_scalar("SELECT id FROM tenants WHERE external_id = $1")
-            .bind(external_id)
-            .fetch_optional(db.pool())
-            .await?,
-    )
+    sqlx::query_scalar("SELECT id FROM tenants WHERE external_id = $1")
+        .bind(external_id)
+        .fetch_optional(db.pool())
+        .await
+        .db("find")
 }
 
 /// Inserts the tenant, its root anchor, and `tenant:* read+write` in one transaction.
@@ -111,7 +110,8 @@ async fn create(db: &Db, external_id: &str) -> AppResult<Uuid> {
     .bind(Uuid::new_v4())
     .bind(external_id)
     .fetch_optional(&mut *tx)
-    .await?;
+    .await
+    .db("create")?;
     let Some(tenant) = inserted else {
         tx.rollback().await?;
         return find(db, external_id)
@@ -129,7 +129,8 @@ async fn create(db: &Db, external_id: &str) -> AppResult<Uuid> {
     .bind(root)
     .bind(SYSTEM_ACTOR)
     .execute(&mut *tx)
-    .await?;
+    .await
+    .db("create")?;
     sqlx::query(
         "INSERT INTO acl_entries (tenant_id, acl_node_id, principal_type, principal_id, can_read, can_write, granted_by)
          VALUES ($1, $2, 'tenant', '*', true, true, $3)",
@@ -138,7 +139,7 @@ async fn create(db: &Db, external_id: &str) -> AppResult<Uuid> {
     .bind(root)
     .bind(SYSTEM_ACTOR)
     .execute(&mut *tx)
-    .await?;
+    .await.db("create")?;
     tx.commit().await?;
     Ok(tenant)
 }
