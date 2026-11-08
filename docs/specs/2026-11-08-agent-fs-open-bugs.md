@@ -102,7 +102,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-39 | Low | server | **Fixed** (wave 1). Readable-carrier membership is a linear scan, repeated for each row or link (now centralised in `Readable::allows`) | Reads get slower as a user's ACL entries grow. |
 | B-40 | Low | server | An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
 | B-41 | Low | server | Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
-| B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 409 instead of a new run. |
+| B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 412 instead of a new run. |
 | B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
 | B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
 | B-45 | Low | testkit/server | `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
@@ -124,7 +124,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 
 | ID | Area | Bug | Effect / where |
 |---|---|---|---|
-| X-1 | proto | **Fixed** (wave 1). `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/` (expected `/z`) | `crates/agent-fs-proto/src/path.rs:194-205` `rebase`. Latent: no caller rebases the root itself today. Fix: when `self == from`, return `to.clone()`, and add a test. Evidence: P-T04 in `docs/specs/2026-11-07-agent-fs-quality-review.md` |
+| X-1 | proto | **Fixed** (wave 1). `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/` (expected `/z`) | `FsPath::rebase` in `crates/agent-fs-proto/src/path.rs`. Fixed by an early return in `FsPath::rebase` when `self == from`; test `path::tests::the_root_rebased_from_itself_is_the_target`. Evidence: P-T04 in `docs/specs/2026-11-07-agent-fs-quality-review.md` |
 | X-2 | server | Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/agent-fs-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
 | X-3 | docs | **Fixed** (wave 1). README "Development tokens" (line 80) says a new tenant's root has no ACL entries; in fact the root grants `tenant:*` read and write | The playground README is right |
 | X-4 | mount | **Fixed.** The mount panicked with "No CA certificates were loaded" on a box without `ca-certificates` | **Fixed** by plan task T11 and theme 3: `Client::new` returns a `Result`, and the CLI and mount fail with `cannot build the HTTP client` (`ClientError::Build`). Bundling roots is not done. Confirm in docker without `ca-certificates` |
@@ -520,6 +520,8 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
 ### B-13: Batch write inserts snapshots one statement per item while holding the batch's locks
 
+**Status:** fixed in wave 1 (96e9469): `record_snapshots` inserts all of a batch's snapshots in one `unnest` statement; test `a_batch_stores_the_same_snapshots_as_puts`.
+
 **Where now:** Batch write inserts snapshots one statement per item under the batch's locks. `server/src/store/batch/write.rs:507-529` (loop with `record_snapshot`, `store/audit.rs:279-301`). `record_changes` (`audit.rs:222-267`) is already `unnest`-based
 
 **Verified 0e55cae:** OPEN. Fix as written: `record_snapshots(conn, tenant, &[SnapshotRecord])` with `unnest`, called once. No wire change. It matters only with snapshots on. Size S.
@@ -610,6 +612,8 @@ _Source: first pass, `workspace.md`, [MEDIUM]_
 - confidence: high
 
 ### B-17: No jitter in retry backoff
+
+**Status:** fixed in wave 1 (04a7e6e): retry pauses are jittered into [0.5, 1.0] of the delay; tests `jitter_keeps_a_pause_between_half_and_all_of_it`, `backoff_varies_between_runs`.
 
 **Where now:** No jitter in retry backoff. `client/src/config.rs:12` `DEFAULT_RETRY_DELAYS_MS = [100, 400, 1_600]`, `:27`. `transport.rs` delays iterator. No `rand` dependency in the client
 
@@ -719,6 +723,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - confidence: high
 
 ### B-23: Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`)
+
+**Status:** fixed in wave 1 (82df088): a stdout write's `BrokenPipe` becomes `StdoutClosed`, and `main` exits 0 quietly (except when an earlier path already failed, which keeps exit 1); tests `a_closed_stdout_ends_the_command_quietly`, `a_closed_stdout_after_a_failed_path_still_exits_1`.
 
 **Where now:** Closed stdout (EPIPE) exits 1. `cli/src/output.rs:~48` `Printer::print`, `cat.rs` `stream_to_stdout`. `rg BrokenPipe crates/agent-fs-cli/src` finds nothing
 
@@ -870,6 +876,8 @@ _Source: first pass, `mount-rest.md`, [LOW]_
 
 ### B-29: Content cache: rename outside the index lock can leave an index entry with no file, and a failed open keeps it
 
+**Status:** fixed in wave 1 (aaa0593): the content cache renames under its index lock and a failed open drops the entry; test `an_entry_whose_file_is_gone_is_dropped`.
+
 **Where now:** Content cache rename outside the index lock. `mount/src/content.rs:200` `std::fs::rename(&temp, ..)` before `index.lock()` at `:201`. `:169-172` `get` (touch, then `File::open(..).ok()`). `:210-223` `evict`
 
 **Verified 0e55cae:** OPEN. The race is still valid (two opens of the same version both GET; only chunk fetches are joined). Fix as written: rename under the index lock; in `get`, on an open error remove the key and subtract its size from `used`. Size S. Add a unit test in `content.rs`.
@@ -892,6 +900,8 @@ _Source: first pass, `mount-rest.md`, [LOW]_
 - confidence: medium
 
 ### B-30: A second SIGINT/SIGTERM during shutdown is swallowed
+
+**Status:** fixed in wave 1 (495aef1): a second signal during shutdown forces exit; tests `a_second_signal_cuts_a_hanging_shutdown_short`, `without_a_second_signal_the_shutdown_completes`.
 
 **Where now:** Second SIGINT/SIGTERM during shutdown swallowed. `mount/src/runner.rs:78-91` `block_on(shut_down(..))` with no signal listener, `:162-167` `ending`, `:252-264` `termination`
 
@@ -1140,6 +1150,8 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 
 ### B-39: Readable-carrier membership is a linear scan, repeated for each row or link
 
+**Status:** fixed in wave 1 (28320f3): readable carriers are sorted once and `Readable::allows` does a binary search; test `allows_finds_every_carrier_of_an_unsorted_list`.
+
 **Where now:** Readable-carrier membership is a linear scan. `server/src/store/access.rs:39-45` `Readable::allows` (`ids.contains(&carrier)` on `Only(Arc<[CarrierId]>)`). Callers `access.rs:405`, `:460`, `history.rs:195`, `write.rs:192`. Built in `readable_carrier_ids`, `access.rs:520-541`
 
 **Verified 0e55cae:** OPEN-CHANGED, location. Theme 3 centralised the check, so the fix now lives in one place. Smaller option: sort the ids once in `readable_carrier_ids` and `binary_search` in `allows` (derive `Ord` on `CarrierId`). Or keep a `HashSet` beside the slice. Size S.
@@ -1215,7 +1227,9 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 - **Casts:** `deleted as u64`, `page.len() as i64`, `content.len() as i64` (bounded by inline max) are safe. `octet_length` → `usize::try_from` is safe. `size_bytes.unwrap_or(0) as u64` in files.rs:51 would only reject the edit if a size were negative, and writers never store one. The HashMap indexes in batch/write.rs:312/352/482/500 rely on invariants that hold: RETURNING path equals the bound path, and fetched ids come from the same transaction.
 - **external_key / budget / blob_rows:** the conflict detection matches partition index names. The statement timeout is tx-local and SQLSTATE 57014 is told apart from other errors. `claim_blob`'s upsert row lock against the sweep is correct.
 
-### B-42: An idempotency key past retention but not yet pruned turns a new operation into a 409
+### B-42: An idempotency key past retention but not yet pruned turns a new operation into a 412
+
+**Status:** fixed in wave 1 (9bbfc58): `remember` takes over an expired key, so a new operation runs and a live key still answers 412 `version_conflict`; test `an_expired_key_can_name_a_new_operation`.
 
 **Where now:** Idempotency key past retention but not pruned gives 409. `server/src/store/idempotency.rs:17-19` `REMEMBER_SQL` (`ON CONFLICT (tenant_id, key) DO NOTHING`), `:126-152` `remember`, `:23-25` `RECALL_SQL`. Prune at `jobs.rs:56-57`
 
@@ -1505,6 +1519,8 @@ _Source: first pass, `mount-rest.md`_
 
 ### X-1: `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/`
 
+**Status:** fixed in wave 1 (10bf400): early return in `FsPath::rebase` when `self == from`; test `path::tests::the_root_rebased_from_itself_is_the_target`.
+
 **Where now:** `crates/agent-fs-proto/src/path.rs:194-205` `rebase`
 
 **Verified 0e55cae:** OPEN, description accurate. When `self == from == root`, `rest` is `"/"` (non-empty), so the early `rest.is_empty()` return does not fire and the result is `/z/`. The tests at `path.rs:459-477` cover other cases but not `root.rebase(&root, &p("/z"))`. Fix: `if self == from { return to.clone(); }` at the top; `try_rebase` inherits it. Add that test. Size S. Latent.
@@ -1516,6 +1532,8 @@ _Source: first pass, `mount-rest.md`_
 **Verified 0e55cae:** OPEN-CHANGED, only one of the two sites is a bug. `:493` (`shown`) goes into the item line and, for the last item, into `next_cursor`. `:427` is used only as the SQL bound `after`; it is never parsed or sent, so it is harmless. Fix at `:493`: `let Ok(shown) = row.node.path.try_rebase(&resolved.physical, prefix) else { continue };`. Paging is unaffected (`after` advances by the physical path at `:482`). `try_rebase` exists (`proto/src/path.rs:209-215`). Fix together with B-15 and B-41 (one skip policy).
 
 ### X-3: README "Development tokens" says a new tenant's root has no ACL entries
+
+**Status:** fixed in wave 1 (ec1487b): the README now says the root grants `tenant:*` read and write.
 
 **Where now:** `README.md:80`
 
