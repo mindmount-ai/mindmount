@@ -26,12 +26,11 @@ impl MountCore {
         {
             return Err(Errno::EEXIST);
         }
-        let ino =
-            self.inner
-                .inodes
-                .lock()
-                .unwrap()
-                .add_local(&path, Kind::Dir, Origin::LocalFolder);
+        let ino = self
+            .inner
+            .inodes
+            .lock()
+            .add_local(&path, Kind::Dir, Origin::LocalFolder);
         Ok(self.entry(self.local_attr(ino, Kind::Dir, 0)))
     }
 
@@ -42,7 +41,7 @@ impl MountCore {
         refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
         let (known, origin, has_local_entries) = {
-            let inodes = self.inner.inodes.lock().unwrap();
+            let inodes = self.inner.inodes.lock();
             let ino = inodes.find(&path);
             (
                 ino.is_some(),
@@ -55,7 +54,7 @@ impl MountCore {
             return Err(Errno::ENOTEMPTY);
         }
         if origin == Some(Origin::LocalFolder) {
-            self.inner.inodes.lock().unwrap().remove_local(&path);
+            self.inner.inodes.lock().remove_local(&path);
             return Ok(());
         }
         let Some(meta) = self.fetch_meta(&path).await? else {
@@ -85,7 +84,7 @@ impl MountCore {
     /// `rmdir` of a folder the server no longer has: one this mount emptied (`rm -r`), or
     /// one the kernel still knows that was emptied elsewhere, is simply forgotten.
     fn forget_vanished_folder(&self, path: &FsPath, known: bool) -> Result<(), Errno> {
-        let mut inodes = self.inner.inodes.lock().unwrap();
+        let mut inodes = self.inner.inodes.lock();
         let emptied_here = inodes.take_emptied(path);
         if !emptied_here && !known {
             return Err(Errno::ENOENT);
@@ -101,7 +100,7 @@ impl MountCore {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
-        let ino = self.inner.inodes.lock().unwrap().find(&path);
+        let ino = self.inner.inodes.lock().find(&path);
         let inode = match ino {
             Some(ino) => Some(self.lock_inode(ino).await),
             None => None,
@@ -113,7 +112,7 @@ impl MountCore {
         match origin {
             Some(Origin::LocalFolder) => return Err(Errno::EISDIR),
             Some(Origin::PendingCreate) => {
-                self.inner.inodes.lock().unwrap().detach(&path);
+                self.inner.inodes.lock().detach(&path);
                 self.forget_orphaned_file(ino.expect("an origin comes from a known inode"));
                 return Ok(());
             }
@@ -171,7 +170,7 @@ impl MountCore {
         }
 
         let (source_ino, target_ino) = {
-            let inodes = self.inner.inodes.lock().unwrap();
+            let inodes = self.inner.inodes.lock();
             (inodes.find(&from), inodes.find(&to))
         };
         // Concurrency model rule 1: both files' uploads finish first, and none starts until
@@ -293,7 +292,7 @@ impl MountCore {
     /// Files with a write state at or below `folder`, other than `folder` itself.
     fn writers_below(&self, folder: &FsPath) -> Vec<Ino> {
         let writers = self.inner.files.written_files();
-        let inodes = self.inner.inodes.lock().unwrap();
+        let inodes = self.inner.inodes.lock();
         writers
             .into_iter()
             .filter(|ino| {
@@ -320,7 +319,7 @@ impl MountCore {
             RenameTarget::Folder
         } else {
             RenameTarget::File {
-                ino: self.inner.inodes.lock().unwrap().find(to),
+                ino: self.inner.inodes.lock().find(to),
                 etag: meta.etag,
             }
         })
@@ -329,7 +328,7 @@ impl MountCore {
     fn local_target(&self, to: &FsPath, kind: Kind) -> RenameTarget {
         match kind {
             Kind::Dir => RenameTarget::LocalFolder {
-                empty: !self.inner.inodes.lock().unwrap().has_local_descendants(to),
+                empty: !self.inner.inodes.lock().has_local_descendants(to),
             },
             Kind::File | Kind::Symlink => RenameTarget::LocalFile,
         }

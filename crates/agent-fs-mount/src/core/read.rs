@@ -106,7 +106,7 @@ impl MountCore {
     }
 
     pub async fn release(&self, fh: Fh) {
-        let handle = self.inner.handles.lock().unwrap().remove(&fh);
+        let handle = self.inner.handles.remove(fh);
         if let Some(Handle::Write { ino, state, .. }) = handle {
             self.inner.released_writes.remember(fh, ino);
             self.release_write(ino, state).await;
@@ -214,7 +214,7 @@ impl MountCore {
         if Some(key) != recorded {
             // The record, and the size the kernel got from it, describe another version:
             // re-stat on the next getattr, so the new bytes are never cut to the old size.
-            self.inner.meta.lock().unwrap().invalidate(path);
+            self.inner.meta.lock().invalidate(path);
             self.inner.notifier.inval_inode(ino);
         }
         let file =
@@ -456,7 +456,7 @@ impl MountCore {
             Err(error) => {
                 let errno = errno_for(&error, Op::Read);
                 let detail = if errno == Errno::ESTALE {
-                    self.inner.meta.lock().unwrap().invalidate(&path);
+                    self.inner.meta.lock().invalidate(&path);
                     format!("changed since open (opened at {})", file.etag)
                 } else {
                     error.to_string()

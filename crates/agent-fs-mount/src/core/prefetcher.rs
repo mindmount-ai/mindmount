@@ -11,8 +11,8 @@ use agent_fs_proto::api::ReadBatchItem;
 use agent_fs_proto::path::FsPath;
 
 use super::MountCore;
+use super::tables::Metadata;
 use crate::content::ContentKey;
-use crate::meta::MetaCache;
 use crate::prefetch::{RecursiveDetector, SUBTREE_RETRY_BACKOFF, SubtreeSnapshot};
 
 /// The prefetch state, behind one lock. Lock order: this, then `meta` (`install`) or a
@@ -165,13 +165,12 @@ impl SubtreePrefetcher {
     /// Publishes a subtree read. Every change this mount made since the read was sent is
     /// applied to it first (per path, so the rest stays usable); one at or above its root
     /// makes it useless.
-    pub fn install(&self, snapshot: SubtreeSnapshot, meta: &Mutex<MetaCache>) {
+    pub fn install(&self, snapshot: SubtreeSnapshot, meta: &Metadata) {
         let mut state = self.lock();
         // Read under the prefetch lock: a change logged after this invalidates the read
         // once it is published (`apply_own_change`).
         let changes_since: Vec<FsPath> = meta
             .lock()
-            .unwrap()
             .own_changes()
             .changes_since(snapshot.taken())
             .cloned()
@@ -244,7 +243,6 @@ impl MountCore {
             .inner
             .meta
             .lock()
-            .unwrap()
             .latest(root)
             .is_none_or(|meta| meta.can_write);
         let mut items = Vec::new();

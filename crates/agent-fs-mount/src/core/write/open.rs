@@ -86,18 +86,17 @@ impl MountCore {
         let base_etag = meta.etag.clone();
         let record = meta.clone().into_inner();
         self.apply_own_change(path, OwnChange::Created { meta });
-        let ino = self.inner.inodes.lock().unwrap().ino_for(path, Kind::File);
+        let ino = self.inner.inodes.lock().ino_for(path, Kind::File);
         Ok((WriteState::new(ino, buffer, base_etag), record))
     }
 
     /// A plain create: an empty, dirty file that only this mount knows until its first upload.
     fn create_local(&self, path: &FsPath, buffer: WriteBuffer) -> WriteState {
-        let ino =
-            self.inner
-                .inodes
-                .lock()
-                .unwrap()
-                .add_local(path, Kind::File, Origin::PendingCreate);
+        let ino = self
+            .inner
+            .inodes
+            .lock()
+            .add_local(path, Kind::File, Origin::PendingCreate);
         let mut state = WriteState::new(ino, buffer, None);
         state.mark_dirty();
         state.on_server = false;

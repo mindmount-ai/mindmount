@@ -104,7 +104,7 @@ impl MountCore {
     /// The root's record is stale and the server is known to be unreachable: the background
     /// refresh, or any request that succeeds, ends that.
     fn root_needs_asking_while_down(&self, root: &FsPath) -> bool {
-        if self.inner.meta.lock().unwrap().fresh(root).is_some() {
+        if self.inner.meta.lock().fresh(root).is_some() {
             return false;
         }
         self.inner.remote.health().is_known_down()
@@ -128,7 +128,7 @@ impl MountCore {
 
     /// The root's last record, however old, without storing anything.
     fn last_known_root_attr(&self, root: &FsPath) -> Attr {
-        let latest = self.inner.meta.lock().unwrap().latest(root).cloned();
+        let latest = self.inner.meta.lock().latest(root).cloned();
         match latest {
             Some(meta) if Kind::of(&meta) == Kind::Dir => self.attr_of(root, &meta),
             _ => self.default_root_attr(),
@@ -137,7 +137,7 @@ impl MountCore {
 
     pub async fn readlink(&self, ino: Ino) -> Result<String, Errno> {
         let path = self.path_of(ino)?;
-        let latest = self.inner.meta.lock().unwrap().latest(&path).cloned();
+        let latest = self.inner.meta.lock().latest(&path).cloned();
         let meta = match latest {
             Some(meta) => meta,
             None => self.existing_meta(&path).await?,

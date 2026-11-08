@@ -65,7 +65,6 @@ impl MountCore {
             self.inner
                 .inodes
                 .lock()
-                .unwrap()
                 .note_emptied_above(path, destination.as_ref());
         }
         for changed_path in &changed {
@@ -79,7 +78,7 @@ impl MountCore {
     /// Records and logs the change (and the folders above it) under one metadata lock.
     fn apply_to_meta(&self, path: &FsPath, change: OwnChange, changed: &[FsPath]) {
         let reaches_folders_above = change.reaches_folders_above();
-        let mut meta = self.inner.meta.lock().unwrap();
+        let mut meta = self.inner.meta.lock();
         // Stamped under the lock, so changes are logged in the order of their times.
         let at = Instant::now();
         match change {
@@ -104,22 +103,20 @@ impl MountCore {
     fn apply_to_inodes(&self, path: &FsPath, change: &OwnChange) -> Option<Ino> {
         match change {
             OwnChange::Created { meta } | OwnChange::Wrote { meta } => {
-                self.inner.inodes.lock().unwrap().mark_on_server(path);
+                self.inner.inodes.lock().mark_on_server(path);
                 // Assigns the inode and remembers the attributes an orphan reports later.
                 self.attr_of(path, meta);
                 None
             }
-            OwnChange::Removed => self.inner.inodes.lock().unwrap().detach(path),
+            OwnChange::Removed => self.inner.inodes.lock().detach(path),
             OwnChange::Moved { to } => {
-                let mut inodes = self.inner.inodes.lock().unwrap();
+                let mut inodes = self.inner.inodes.lock();
                 // The server now has `to`, so a folder made by `mkdir` above it exists there
                 // too and must be listed from the server (else the moved entry is hidden).
                 inodes.mark_on_server(to);
                 inodes.rename(path, to)
             }
-            OwnChange::MovedLocalFolder { to } => {
-                self.inner.inodes.lock().unwrap().rename(path, to)
-            }
+            OwnChange::MovedLocalFolder { to } => self.inner.inodes.lock().rename(path, to),
         }
     }
 }

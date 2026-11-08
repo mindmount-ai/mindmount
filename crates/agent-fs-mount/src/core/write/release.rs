@@ -76,7 +76,7 @@ impl MountCore {
                 }
                 self.commit(&inode, &mut state).await
             }
-            Err(_) if self.inner.handles.lock().unwrap().contains_key(&fh) => Ok(()),
+            Err(_) if self.inner.handles.contains(fh) => Ok(()),
             Err(errno) => Err(errno),
         }
     }
@@ -121,7 +121,7 @@ impl MountCore {
                 origin: Origin::PendingCreate,
             } = &binding
         {
-            self.inner.inodes.lock().unwrap().detach(path);
+            self.inner.inodes.lock().detach(path);
         }
         self.forget_orphaned_file(ino);
     }
