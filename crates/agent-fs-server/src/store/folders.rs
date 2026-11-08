@@ -11,7 +11,7 @@ use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::stored_path;
 use super::resolver::{FollowFinal, Resolved};
-use super::subtree::{SubtreeRow, subtree};
+use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -19,9 +19,12 @@ use crate::error::{AppError, AppResult};
 /// `(id, path, carrier)` of every link whose target sits in a subtree. Driven by the
 /// `(tenant_id, path)` range on the target side, then `nodes_target`. `$2` is the subtree
 /// root, `$3`/`$4` its descendant bounds.
-pub const LINKS_INTO_SUBTREE_SQL: &str = "SELECT l.id, l.path, l.acl_node_id FROM nodes t
+pub const LINKS_INTO_SUBTREE_SQL: &str = concat!(
+    "SELECT l.id, l.path, l.acl_node_id FROM nodes t
  JOIN nodes l ON l.tenant_id = t.tenant_id AND l.target_id = t.id
- WHERE t.tenant_id = $1 AND (t.path = $2 OR (t.path > $3 AND t.path < $4))";
+ WHERE t.tenant_id = $1 AND ",
+    in_subtree!("t.path")
+);
 
 #[derive(sqlx::FromRow)]
 struct LinkRow {
@@ -81,9 +84,10 @@ async fn links_into_from_outside(
 
 async fn delete_subtree(conn: &mut PgConnection, tenant: Uuid, root: &FsPath) -> AppResult<()> {
     let (lower, upper) = root.descendant_bounds();
-    sqlx::query(
-        "DELETE FROM nodes WHERE tenant_id = $1 AND (path = $2 OR (path > $3 AND path < $4))",
-    )
+    sqlx::query(concat!(
+        "DELETE FROM nodes WHERE tenant_id = $1 AND ",
+        in_subtree!("path")
+    ))
     .bind(tenant)
     .bind(root.as_str())
     .bind(&lower)

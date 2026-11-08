@@ -8,6 +8,25 @@ use uuid::Uuid;
 use super::access::Access;
 use crate::error::{AppError, AppResult};
 
+/// SQL: `column` is the subtree root `$2` or lies strictly between its descendant bounds `$3`
+/// and `$4` (`FsPath::descendant_bounds`). The bounds are bound parameters, never expressions
+/// like `$2 || '/'`: under row-level security an index condition must compare against a
+/// parameter or a column.
+macro_rules! in_subtree {
+    ($column:literal) => {
+        concat!(
+            "(",
+            $column,
+            " = $2 OR (",
+            $column,
+            " > $3 AND ",
+            $column,
+            " < $4))"
+        )
+    };
+}
+pub(crate) use in_subtree;
+
 /// A node at or under a subtree root, with what tree operations need to check and audit it.
 #[derive(sqlx::FromRow)]
 pub struct SubtreeRow {
@@ -26,10 +45,12 @@ pub async fn subtree(
     root: &FsPath,
 ) -> AppResult<Vec<SubtreeRow>> {
     let (lower, upper) = root.descendant_bounds();
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(concat!(
         "SELECT id, path, kind, acl_node_id, content_sha256, size_bytes FROM nodes
-         WHERE tenant_id = $1 AND (path = $2 OR (path > $3 AND path < $4)) ORDER BY path",
-    )
+         WHERE tenant_id = $1 AND ",
+        in_subtree!("path"),
+        " ORDER BY path"
+    ))
     .bind(tenant)
     .bind(root.as_str())
     .bind(lower)

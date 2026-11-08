@@ -14,7 +14,7 @@ use super::locks::lock_paths;
 use super::node::{locked_version, stored_path};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
-use super::subtree::{SubtreeRow, subtree};
+use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -22,9 +22,12 @@ use crate::error::{AppError, AppResult};
 /// `(link path, target path, target carrier)` for the links that sit in a subtree. Driven by
 /// the `(tenant_id, path)` range on the link side. `$2` is the subtree root, `$3`/`$4` its
 /// descendant bounds.
-pub const LINKS_IN_SUBTREE_SQL: &str = "SELECT l.path, t.path, t.acl_node_id FROM nodes l
+pub const LINKS_IN_SUBTREE_SQL: &str = concat!(
+    "SELECT l.path, t.path, t.acl_node_id FROM nodes l
  JOIN nodes t ON t.tenant_id = l.tenant_id AND t.id = l.target_id
- WHERE l.tenant_id = $1 AND l.kind = 'link' AND (l.path = $2 OR (l.path > $3 AND l.path < $4))";
+ WHERE l.tenant_id = $1 AND l.kind = 'link' AND ",
+    in_subtree!("l.path")
+);
 
 /// Both paths of a move, resolved and locked in one transaction.
 struct LockedMove {
@@ -198,11 +201,11 @@ async fn apply_rebase(
     actor: &str,
 ) -> AppResult<()> {
     let (lower, upper) = rebase.source.descendant_bounds();
-    sqlx::query(
-        "UPDATE nodes SET acl_node_id = $5
-         WHERE tenant_id = $1 AND (path = $2 OR (path > $3 AND path < $4))
-           AND NOT (acl_node_id = ANY($6::uuid[]))",
-    )
+    sqlx::query(concat!(
+        "UPDATE nodes SET acl_node_id = $5 WHERE tenant_id = $1 AND ",
+        in_subtree!("path"),
+        " AND NOT (acl_node_id = ANY($6::uuid[]))"
+    ))
     .bind(tenant)
     .bind(rebase.source.as_str())
     .bind(&lower)
@@ -211,11 +214,12 @@ async fn apply_rebase(
     .bind(&rebase.inner_carriers)
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE nodes SET path = $5 || substr(path, length($2) + 1),
                           modified_by = $6, modified_at = now()
-         WHERE tenant_id = $1 AND (path = $2 OR (path > $3 AND path < $4))",
-    )
+             WHERE tenant_id = $1 AND ",
+        in_subtree!("path")
+    ))
     .bind(tenant)
     .bind(rebase.source.as_str())
     .bind(&lower)
