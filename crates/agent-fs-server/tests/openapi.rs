@@ -366,6 +366,24 @@ async fn request_spans_carry_the_request_id() {
     assert!(recorded.contains(&generated_id), "{recorded:?}");
 }
 
+/// The tenant's UUID is on the request span, never the principal, which is a caller name.
+#[tokio::test]
+async fn request_spans_record_the_tenant_id() {
+    recorded_span_fields();
+    let app = common::TestApp::spawn().await;
+    let tenant = app.tenant_id().await.to_string();
+    let stat = app
+        .root()
+        .request(Method::GET, "/v1/stat?path=/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stat.status(), 200);
+
+    let recorded = recorded_values("tenant");
+    assert!(recorded.contains(&tenant), "{recorded:?}");
+}
+
 const MAX_REQUEST_ID_BYTES: usize = 128;
 
 /// Logs and traces name the route template, never the requested file path or query values.

@@ -22,7 +22,7 @@ pub struct S3BlobStore {
 fn map_error(error: object_store::Error) -> BlobError {
     match error {
         object_store::Error::NotFound { .. } => BlobError::NotFound,
-        other => BlobError::Storage(other.to_string()),
+        other => BlobError::Storage(other),
     }
 }
 
@@ -33,10 +33,10 @@ impl S3BlobStore {
             .with_bucket_name(&config.bucket)
             .with_region(&config.region)
             .with_virtual_hosted_style_request(!config.force_path_style);
-        if let Some(endpoint) = &config.endpoint {
+        if let (Some(url), Some(endpoint)) = (&config.endpoint, config.endpoint_str()) {
             builder = builder
                 .with_endpoint(endpoint)
-                .with_allow_http(endpoint.starts_with("http://"));
+                .with_allow_http(url.scheme() == "http");
         }
         let store = builder.build().map_err(map_error)?;
         Ok(Self {

@@ -1,5 +1,5 @@
 use agent_fs_client::{Auth, Client};
-use clap::Args;
+use clap::{Args, Subcommand};
 
 use crate::output::Printer;
 
@@ -35,6 +35,42 @@ pub trait Respond {
     async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()>;
 }
 
+/// The commands that talk to the file API. `respond` answers them with one client; nothing else
+/// builds one.
+#[derive(Subcommand)]
+pub enum ApiCommand {
+    #[command(flatten)]
+    Admin(AdminCommand),
+    #[command(flatten)]
+    File(FileCommand),
+    #[command(flatten)]
+    Search(SearchCommand),
+    #[command(flatten)]
+    History(HistoryCommand),
+}
+
+impl ApiCommand {
+    /// The usage rules clap cannot express, checked before anything runs.
+    pub fn check_usage(&self) -> Result<(), String> {
+        match self {
+            Self::Admin(command) => command.check_usage(),
+            Self::File(command) => command.check_usage(),
+            Self::Search(_) | Self::History(_) => Ok(()),
+        }
+    }
+}
+
+impl Respond for ApiCommand {
+    async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()> {
+        match self {
+            Self::Admin(command) => command.respond(client, printer).await,
+            Self::File(command) => command.respond(client, printer).await,
+            Self::Search(command) => command.respond(client, printer).await,
+            Self::History(command) => command.respond(client, printer).await,
+        }
+    }
+}
+
 #[derive(Args, Clone)]
 pub struct Connection {
     #[arg(
@@ -65,7 +101,7 @@ impl Connection {
         }
     }
 
-    pub fn client(&self) -> Client {
-        Client::new(self.server.clone(), self.auth())
+    pub fn client(&self) -> anyhow::Result<Client> {
+        Ok(Client::new(self.server.clone(), self.auth())?)
     }
 }

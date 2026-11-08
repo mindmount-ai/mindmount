@@ -1,18 +1,18 @@
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
+use crate::store::ids::TenantId;
 
 /// The entry for the node at `path`. A link in the final segment is reported itself (lstat),
 /// and only when the caller can see its target; links before it are followed.
 pub async fn stat(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     path: &FsPath,
 ) -> AppResult<EntryMeta> {
@@ -29,13 +29,13 @@ pub async fn stat(
                 .link_target_perm(&mut tx, link)
                 .await?
                 .ok_or_else(|| AppError::not_found(path))?;
-            link.to_entry(path, target_perm.write)
+            link.to_entry(path, target_perm)
         }
-        Target::Entry(file, perm) => file.to_entry(path, perm.write),
+        Target::Entry(file, perm) => file.to_entry(path, perm),
         // An anchor the caller cannot read shows exactly as `list` shows it: an implicit
         // folder.
         Target::Folder(perm) => match &resolved.node {
-            Some(anchor) if perm.read => anchor.to_entry(path, perm.write),
+            Some(anchor) if perm.read => anchor.to_entry(path, perm),
             _ => EntryMeta::implicit_dir(path.clone(), perm.write),
         },
         Target::Hidden => return Err(AppError::not_found(path)),

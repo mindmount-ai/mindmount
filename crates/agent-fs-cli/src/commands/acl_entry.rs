@@ -48,11 +48,7 @@ pub fn entry_line(entry: &AclEntry) -> String {
         (false, true) => "w",
         (false, false) => "-",
     };
-    format!(
-        "{}:{}\t{access}",
-        entry.principal_type.as_str(),
-        entry.principal_id
-    )
+    format!("{}:{}\t{access}", entry.principal_type, entry.principal_id)
 }
 
 #[cfg(test)]

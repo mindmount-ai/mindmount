@@ -2,7 +2,7 @@ use crate::common;
 
 use std::time::{Duration, Instant};
 
-use agent_fs_mount::attr::ROOT_INO;
+use agent_fs_mount::attr::{Fh, ROOT_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::names::STATUS_DIR_NAME;
 use agent_fs_mount::remote::RequestKind;
@@ -11,7 +11,7 @@ use common::proxy::Mode;
 use common::{Harness, PAST_FRESHNESS, short_freshness, write_mode};
 
 /// A new file `name` in the mount root holding `content`, not uploaded yet.
-async fn dirty_file(h: &Harness, name: &str, content: &'static [u8]) -> u64 {
+async fn dirty_file(h: &Harness, name: &str, content: &'static [u8]) -> Fh {
     let (root, _) = h.parent_and_name("/x").await;
     let (_, opened) = h.core.create(root, name, write_mode()).await.unwrap();
     h.core
@@ -133,6 +133,13 @@ async fn shutdown_reports_what_it_could_not_save_and_keeps_the_buffer() {
     assert_eq!((report.saved, report.failed.len()), (0, 1));
     assert_eq!(report.failed[0].as_str(), "/stuck.txt");
     assert!(h.core.error_log_text().contains("shutdown /stuck.txt"));
+    assert!(
+        h.core
+            .error_log_text()
+            .contains("not saved before shutdown: the save failed with EIO"),
+        "{}",
+        h.core.error_log_text()
+    );
     proxy.set(Mode::Pass);
     h.core.flush(fh).await.unwrap();
     assert_eq!(h.server_bytes("/stuck.txt").await, b"stuck");
@@ -150,6 +157,13 @@ async fn shutdown_gives_up_at_the_deadline_while_a_flush_hangs() {
     let report = h.core.shutdown(Duration::from_millis(300)).await;
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(report.failed.len(), 1);
+    assert!(
+        h.core
+            .error_log_text()
+            .contains("not saved before shutdown: the deadline passed"),
+        "{}",
+        h.core.error_log_text()
+    );
     assert!(flushing.await.unwrap().is_err());
 }
 

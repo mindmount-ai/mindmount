@@ -4,22 +4,24 @@ use agent_fs_proto::api::{
     ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary, ReadBatchTarget,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::Limits;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, Need, Perm, check_requested_path};
+use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
-use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
+use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
 use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
+use crate::store::sql_count;
 
 /// Files fetched per query while walking a prefix.
-const PREFIX_PAGE: i64 = 200;
+const PREFIX_PAGE: usize = 200;
 
 struct ResponseBudget {
     remaining_bytes: usize,
@@ -62,7 +64,7 @@ impl ResponseBudget {
 /// `prefix`, followed by a summary line. The caller must hold `fs:read`.
 pub async fn read_batch(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &ReadBatchRequest,
 ) -> AppResult<Vec<ReadBatchLine>> {
@@ -110,7 +112,7 @@ pub async fn read_batch(
             }
             None => None,
         },
-        _ => None,
+        (ReadBatchTarget::Prefix(_), true) | (ReadBatchTarget::Paths(_), _) => None,
     };
     lines.push(ReadBatchLine::Summary(ReadBatchSummary {
         complete: budget.complete,
@@ -185,25 +187,28 @@ async fn readable_file(
     access: &mut Access<'_>,
     resolved: AppResult<Resolved>,
 ) -> AppResult<(NodeRow, Perm)> {
-    access
-        .check_existing_file(conn, &resolved?, Need::Read)
-        .await
+    let resolved = resolved?;
+    let (file, perm) = access
+        .check_existing_file(conn, &resolved, Need::Read)
+        .await?;
+    Ok((file.clone(), perm))
 }
 
 /// Byte lengths of the inline contents among `ids`; blob files have none.
 async fn inline_lengths(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, usize>> {
-    let rows: Vec<(Uuid, i32)> = sqlx::query_as(
+    tenant: TenantId,
+    ids: &[NodeId],
+) -> AppResult<HashMap<NodeId, usize>> {
+    let rows: Vec<(NodeId, i32)> = sqlx::query_as(
         "SELECT id, octet_length(content) FROM nodes
          WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
     )
     .bind(tenant)
     .bind(ids)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("inline_lengths")?;
     Ok(rows
         .into_iter()
         .map(|(id, length)| (id, usize::try_from(length).unwrap_or(0)))
@@ -213,17 +218,18 @@ async fn inline_lengths(
 /// The inline contents among `ids`.
 async fn inline_contents(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, String>> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+    tenant: TenantId,
+    ids: &[NodeId],
+) -> AppResult<HashMap<NodeId, String>> {
+    let rows: Vec<(NodeId, String)> = sqlx::query_as(
         "SELECT id, content FROM nodes
          WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
     )
     .bind(tenant)
     .bind(ids)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("inline_contents")?;
     Ok(rows.into_iter().collect())
 }
 
@@ -233,7 +239,7 @@ enum Candidate<'a> {
     Entry {
         shown: FsPath,
         node: &'a NodeRow,
-        can_write: bool,
+        perm: Perm,
         /// Byte length of the inline content; `None` for a blob file.
         content_bytes: Option<usize>,
     },
@@ -252,27 +258,28 @@ impl Candidate<'_> {
         }
     }
 
-    fn inline_id(&self) -> Option<Uuid> {
+    fn inline_id(&self) -> Option<NodeId> {
         match self {
             Self::Entry {
                 node,
                 content_bytes: Some(_),
                 ..
             } => Some(node.id),
-            _ => None,
+            Self::Entry {
+                content_bytes: None,
+                ..
+            }
+            | Self::Failed(..) => None,
         }
     }
 
-    fn into_line(self, contents: &mut HashMap<Uuid, String>) -> ReadBatchLine {
+    fn into_line(self, contents: &mut HashMap<NodeId, String>) -> ReadBatchLine {
         match self {
             Self::Failed(path, code) => failed_item(&path, code),
             Self::Entry {
-                shown,
-                node,
-                can_write,
-                ..
+                shown, node, perm, ..
             } => ReadBatchLine::Item(Box::new(ReadBatchItem {
-                meta: Some(node.to_entry(&shown, can_write)),
+                meta: Some(node.to_entry(&shown, perm)),
                 path: shown,
                 content: contents.remove(&node.id),
                 error: None,
@@ -286,7 +293,7 @@ impl Candidate<'_> {
 /// lines past them cannot fit either.
 async fn fill_lines(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     candidates: Vec<Candidate<'_>>,
     budget: &mut ResponseBudget,
 ) -> AppResult<Vec<ReadBatchLine>> {
@@ -301,7 +308,7 @@ async fn fill_lines(
             None => false,
         })
         .count();
-    let ids: Vec<Uuid> = candidates[..fitting]
+    let ids: Vec<NodeId> = candidates[..fitting]
         .iter()
         .filter_map(Candidate::inline_id)
         .collect();
@@ -324,7 +331,7 @@ async fn fill_lines(
 
 async fn read_paths(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     paths: &[FsPath],
     inline_max: Option<u64>,
@@ -365,7 +372,7 @@ async fn read_paths(
         };
         outcomes.push(outcome);
     }
-    let file_ids: Vec<Uuid> = outcomes
+    let file_ids: Vec<NodeId> = outcomes
         .iter()
         .filter_map(|outcome| outcome.as_ref().ok().map(|(node, _)| node.id))
         .collect();
@@ -379,7 +386,7 @@ async fn read_paths(
             Ok((node, perm)) => Candidate::Entry {
                 shown: path.clone(),
                 node,
-                can_write: perm.write,
+                perm: *perm,
                 content_bytes: lengths
                     .get(&node.id)
                     .copied()
@@ -426,7 +433,7 @@ fn walk_start(cursor: Option<&str>, prefix: &FsPath, physical: &FsPath) -> AppRe
 /// way to it must be readable.
 async fn read_prefix(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &ReadBatchRequest,
     prefix: &FsPath,
@@ -464,15 +471,16 @@ async fn read_prefix(
         .bind(tenant)
         .bind(&after)
         .bind(&upper)
-        .bind(readable.as_deref())
-        .bind(PREFIX_PAGE)
+        .bind(readable.sql_filter())
+        .bind(sql_count(PREFIX_PAGE))
         .bind(kinds)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("read_prefix")?;
         let Some(last) = page.last() else { break };
         // Rows left out below (hidden links) still advance the walk; only a short page ends it.
-        after = last.node.path.clone();
-        let full_page = page.len() as i64 == PREFIX_PAGE;
+        after = last.node.path.as_str().to_owned();
+        let full_page = page.len() == PREFIX_PAGE;
 
         let mut candidates = Vec::with_capacity(page.len());
         for row in &page {
@@ -480,11 +488,11 @@ async fn read_prefix(
             if !access.can_see_target(&mut tx, &row.node).await? {
                 continue;
             }
-            let can_write = access.perm(&mut tx, row.node.acl_node_id).await?.write;
+            let perm = access.perm(&mut tx, row.node.carrier_id).await?;
             candidates.push(Candidate::Entry {
-                shown: stored_path(&row.node.path)?.rebase(&resolved.physical, prefix),
+                shown: row.node.path.rebase(&resolved.physical, prefix),
                 node: &row.node,
-                can_write,
+                perm,
                 content_bytes: row
                     .content_bytes
                     .map(|bytes| usize::try_from(bytes).unwrap_or(0))

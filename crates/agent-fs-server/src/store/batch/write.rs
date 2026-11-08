@@ -1,26 +1,25 @@
 use std::collections::{HashMap, HashSet};
 
 use agent_fs_proto::api::WriteBatchItem;
+use agent_fs_proto::ids::{CarrierId, ChangeId, NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
-use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::config::Limits;
-use crate::error::{AppError, AppResult};
-use crate::store::access::Access;
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::advisory_locks::lock_paths;
 use crate::store::audit::{
     ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
 };
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::{is_external_key_violation, validate_external_key};
+use crate::store::ids::{Sha256, TenantId};
 use crate::store::locking::{LockTarget, Locked, with_locked_retry};
 use crate::store::media::guess_media_type;
 use crate::store::node::{NodeRow, fetch_nodes};
+use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
 use crate::store::write::{NEW_FILE_COLUMNS, WriteKind, nodes_below, reject_nodes_below};
@@ -96,27 +95,21 @@ fn validate_items(items: &[WriteBatchItem], limits: &Limits, inline_max: usize) 
 /// The caller must hold `fs:write` and have run `check_requested_path` on every item.
 pub async fn write_batch(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     items: &[WriteBatchItem],
 ) -> AppResult<Vec<EntryMeta>> {
     let limits = &state.config.limits;
-    let inline_max = state.settings(tenant).await?.inline_text_max_bytes;
+    let inline_max = state.settings(op.tenant).await?.inline_text_max_bytes;
     validate_items(items, limits, inline_max)?;
     let paths: Vec<FsPath> = items.iter().map(|item| item.path.clone()).collect();
 
     let lock = LockBatch { paths: &paths };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         lock,
         "the batch",
-        |Locked { tx, resolved, .. }| {
-            Box::pin(write_locked_batch(
-                tx, tenant, caller, request, items, resolved,
-            ))
-        },
+        |Locked { tx, resolved, .. }| Box::pin(write_locked_batch(tx, op, items, resolved)),
     )
     .await
 }
@@ -133,7 +126,7 @@ impl LockTarget for LockBatch<'_> {
     async fn resolve_and_lock(
         &self,
         conn: &mut PgConnection,
-        tenant: Uuid,
+        tenant: TenantId,
         max_hops: u8,
     ) -> AppResult<Option<Vec<Resolved>>> {
         let first = resolve_batch(conn, tenant, self.paths, max_hops).await?;
@@ -167,15 +160,12 @@ struct Prepared<'a> {
     index: usize,
     item: &'a WriteBatchItem,
     resolved: &'a Resolved,
-    sha: [u8; 32],
-    existing: Option<Uuid>,
+    sha: Sha256,
+    size: i64,
+    existing: Option<NodeId>,
 }
 
 impl Prepared<'_> {
-    fn size(&self) -> i64 {
-        self.item.content.len() as i64
-    }
-
     fn media_type(&self) -> Option<String> {
         self.item
             .media_type
@@ -186,27 +176,34 @@ impl Prepared<'_> {
 
 async fn locked_versions(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     resolved: &[Resolved],
-) -> AppResult<HashMap<Uuid, i64>> {
-    let ids: Vec<Uuid> = resolved
+) -> AppResult<HashMap<NodeId, Version>> {
+    let ids: Vec<NodeId> = resolved
         .iter()
         .filter_map(|r| r.node.as_ref().map(|node| node.id))
         .collect();
-    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+    let rows: Vec<(NodeId, Version)> = sqlx::query_as(
         "SELECT id, version FROM nodes WHERE tenant_id = $1 AND id = ANY($2) FOR UPDATE",
     )
     .bind(tenant)
     .bind(&ids)
     .fetch_all(&mut *conn)
-    .await?;
+    .await
+    .db("locked_versions")?;
     Ok(rows.into_iter().collect())
+}
+
+#[derive(sqlx::FromRow)]
+struct KeyHolder {
+    external_key: String,
+    path: String,
 }
 
 /// Path of the node holding each of the batch's external keys.
 async fn key_holders(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     items: &[WriteBatchItem],
 ) -> AppResult<HashMap<String, String>> {
     let keys: Vec<&str> = items
@@ -216,14 +213,18 @@ async fn key_holders(
     if keys.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<KeyHolder> = sqlx::query_as(
         "SELECT external_key, path FROM nodes WHERE tenant_id = $1 AND external_key = ANY($2)",
     )
     .bind(tenant)
     .bind(&keys)
     .fetch_all(&mut *conn)
-    .await?;
-    Ok(rows.into_iter().collect())
+    .await
+    .db("key_holders")?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.external_key, row.path))
+        .collect())
 }
 
 /// The first item whose key belongs to a node at another path.
@@ -246,27 +247,25 @@ fn key_conflict(
 
 async fn write_locked_batch(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     items: &[WriteBatchItem],
     resolved: &[Resolved],
 ) -> AppResult<Vec<EntryMeta>> {
-    let mut access = Access::new(tenant, caller);
+    let mut access = op.access();
     let readable = access.readable(conn).await?;
     let new_paths: Vec<&FsPath> = resolved
         .iter()
         .filter(|r| r.node.is_none())
         .map(|r| &r.physical)
         .collect();
-    let below = nodes_below(conn, tenant, &new_paths, readable.as_deref()).await?;
+    let below = nodes_below(conn, op.tenant, &new_paths, &readable).await?;
     for (index, r) in resolved.iter().enumerate() {
         let below = below.get(r.physical.as_str());
         access
             .check_file_write(conn, r, below)
             .await
             .map_err(at(index))?;
-        reject_nodes_below(r, below, readable.as_deref()).map_err(at(index))?;
+        reject_nodes_below(r, below, &readable).map_err(at(index))?;
     }
     reject_shared_physical(resolved)?;
     // Links can make two items nest physically although their requested paths do not
@@ -275,7 +274,7 @@ async fn write_locked_batch(
         return Err(AppError::is_a_directory(&resolved[index].requested).with_item_index(index));
     }
 
-    let versions = locked_versions(conn, tenant, resolved).await?;
+    let versions = locked_versions(conn, op.tenant, resolved).await?;
     for (index, (item, r)) in items.iter().zip(resolved).enumerate() {
         let current = r
             .node
@@ -285,7 +284,8 @@ async fn write_locked_batch(
             .check(current)
             .map_err(at(index))?;
     }
-    if let Some(conflict) = key_conflict(items, resolved, &key_holders(conn, tenant, items).await?)
+    if let Some(conflict) =
+        key_conflict(items, resolved, &key_holders(conn, op.tenant, items).await?)
     {
         return Err(conflict);
     }
@@ -294,26 +294,42 @@ async fn write_locked_batch(
         .iter()
         .zip(resolved)
         .enumerate()
-        .map(|(index, (item, r))| Prepared {
-            index,
-            item,
-            resolved: r,
-            sha: Sha256::digest(item.content.as_bytes()).into(),
-            existing: r.node.as_ref().map(|node| node.id),
+        .map(|(index, (item, r))| {
+            let size = i64::try_from(item.content.len())
+                .map_err(|_| {
+                    AppError::too_large("file size does not fit in a signed 64-bit integer")
+                })
+                .map_err(at(index))?;
+            Ok(Prepared {
+                index,
+                item,
+                resolved: r,
+                sha: Sha256::of(item.content.as_bytes()),
+                size,
+                existing: r.node.as_ref().map(|node| node.id),
+            })
         })
-        .collect();
-    let node_ids = write_nodes(conn, tenant, request, items, resolved, &prepared).await?;
-    let nodes: HashMap<Uuid, NodeRow> = fetch_nodes(conn, tenant, &node_ids)
+        .collect::<AppResult<_>>()?;
+    let node_ids = write_nodes(conn, op.tenant, &op.ctx, items, resolved, &prepared).await?;
+    let nodes: HashMap<NodeId, NodeRow> = fetch_nodes(conn, op.tenant, &node_ids)
         .await?
         .into_iter()
         .map(|node| (node.id, node))
         .collect();
-    record_batch(conn, tenant, request, &prepared, &node_ids, &nodes).await?;
-    Ok(prepared
+    record_batch(conn, op.tenant, &op.ctx, &prepared, &node_ids, &nodes).await?;
+    prepared
         .iter()
         .zip(&node_ids)
-        .map(|(p, id)| nodes[id].to_entry(&p.item.path, true))
-        .collect())
+        .map(|(p, id)| Ok(batch_row(&nodes, id)?.to_entry_after_change(&p.item.path)))
+        .collect()
+}
+
+/// The row of a node this batch just wrote. A missing one is a database or RLS surprise: a
+/// 500, not a panic.
+fn batch_row<'n>(nodes: &'n HashMap<NodeId, NodeRow>, id: &NodeId) -> AppResult<&'n NodeRow> {
+    nodes
+        .get(id)
+        .ok_or_else(|| AppError::internal("a batch node is missing after its write"))
 }
 
 /// Updates and inserts in a savepoint, so that a key claimed by a concurrent write after the
@@ -321,12 +337,12 @@ async fn write_locked_batch(
 /// security hides the key from the error detail), so the holders are read again.
 async fn write_nodes(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     items: &[WriteBatchItem],
     resolved: &[Resolved],
     prepared: &[Prepared<'_>],
-) -> AppResult<Vec<Uuid>> {
+) -> AppResult<Vec<NodeId>> {
     let (updates, inserts): (Vec<&Prepared>, Vec<&Prepared>) =
         prepared.iter().partition(|p| p.existing.is_some());
     let mut savepoint = conn.begin().await?;
@@ -342,43 +358,46 @@ async fn write_nodes(
                 AppError::unavailable("an external key changed during the batch; retry")
             }));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(AppError::from_db("apply_writes", error)),
     };
-    Ok(prepared
+    prepared
         .iter()
-        .map(|p| {
-            p.existing
-                .unwrap_or_else(|| inserted[p.resolved.physical.as_str()])
+        .map(|p| match p.existing {
+            Some(id) => Ok(id),
+            None => inserted
+                .get(p.resolved.physical.as_str())
+                .copied()
+                .ok_or_else(|| AppError::internal("an inserted batch node has no id")),
         })
-        .collect())
+        .collect()
 }
 
 /// The updates, then the inserts (keyed by physical path to their new ids): what the savepoint
 /// holds.
 async fn apply_writes(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     updates: &[&Prepared<'_>],
     inserts: &[&Prepared<'_>],
-) -> Result<HashMap<String, Uuid>, sqlx::Error> {
+) -> Result<HashMap<String, NodeId>, sqlx::Error> {
     apply_updates(conn, tenant, request, updates).await?;
     apply_inserts(conn, tenant, request, inserts).await
 }
 
 async fn apply_updates(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     updates: &[&Prepared<'_>],
 ) -> Result<(), sqlx::Error> {
     if updates.is_empty() {
         return Ok(());
     }
-    let ids: Vec<Uuid> = updates.iter().filter_map(|p| p.existing).collect();
+    let ids: Vec<NodeId> = updates.iter().filter_map(|p| p.existing).collect();
     let contents: Vec<&str> = updates.iter().map(|p| p.item.content.as_str()).collect();
-    let shas: Vec<&[u8]> = updates.iter().map(|p| p.sha.as_slice()).collect();
-    let sizes: Vec<i64> = updates.iter().map(|p| p.size()).collect();
+    let shas: Vec<Sha256> = updates.iter().map(|p| p.sha).collect();
+    let sizes: Vec<i64> = updates.iter().map(|p| p.size).collect();
     let media: Vec<Option<String>> = updates.iter().map(|p| p.media_type()).collect();
     let metadata: Vec<Option<&serde_json::Value>> =
         updates.iter().map(|p| p.item.metadata.as_ref()).collect();
@@ -412,10 +431,10 @@ async fn apply_updates(
 /// Inserts every new file, keyed by physical path to its new id.
 async fn apply_inserts(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     inserts: &[&Prepared<'_>],
-) -> Result<HashMap<String, Uuid>, sqlx::Error> {
+) -> Result<HashMap<String, NodeId>, sqlx::Error> {
     if inserts.is_empty() {
         return Ok(HashMap::new());
     }
@@ -423,10 +442,10 @@ async fn apply_inserts(
         .iter()
         .map(|p| p.resolved.physical.as_str())
         .collect();
-    let carriers: Vec<Uuid> = inserts.iter().map(|p| p.resolved.carrier_id).collect();
+    let carriers: Vec<CarrierId> = inserts.iter().map(|p| p.resolved.carrier_id).collect();
     let contents: Vec<&str> = inserts.iter().map(|p| p.item.content.as_str()).collect();
-    let shas: Vec<&[u8]> = inserts.iter().map(|p| p.sha.as_slice()).collect();
-    let sizes: Vec<i64> = inserts.iter().map(|p| p.size()).collect();
+    let shas: Vec<Sha256> = inserts.iter().map(|p| p.sha).collect();
+    let sizes: Vec<i64> = inserts.iter().map(|p| p.size).collect();
     let media: Vec<Option<String>> = inserts.iter().map(|p| p.media_type()).collect();
     let metadata: Vec<Option<&serde_json::Value>> =
         inserts.iter().map(|p| p.item.metadata.as_ref()).collect();
@@ -434,7 +453,7 @@ async fn apply_inserts(
         .iter()
         .map(|p| p.item.external_key.as_deref())
         .collect();
-    let rows: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let rows: Vec<(String, NodeId)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO nodes ({NEW_FILE_COLUMNS})
          SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, NULL::bytea, u.sha, u.size, u.media,
                 coalesce(u.meta, '{{}}'::jsonb), $10, $10
@@ -461,27 +480,27 @@ async fn apply_inserts(
 /// policy.
 async fn record_batch(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     prepared: &[Prepared<'_>],
-    node_ids: &[Uuid],
-    nodes: &HashMap<Uuid, NodeRow>,
+    node_ids: &[NodeId],
+    nodes: &HashMap<NodeId, NodeRow>,
 ) -> AppResult<()> {
     let records: Vec<ChangeRecord> = prepared
         .iter()
         .zip(node_ids)
         .map(|(p, id)| {
-            ChangeRecord::content(
+            Ok(ChangeRecord::content(
                 WriteKind::Replace.change_op(p.existing.is_none()),
                 *id,
                 &p.resolved.physical,
-                nodes[id].acl_node_id,
-                &p.sha,
-                p.size(),
-            )
+                batch_row(nodes, id)?.carrier_id,
+                p.sha,
+                p.size,
+            ))
         })
-        .collect();
-    let change_ids: HashMap<Uuid, i64> = record_changes(conn, tenant, request, &records)
+        .collect::<AppResult<_>>()?;
+    let change_ids: HashMap<NodeId, ChangeId> = record_changes(conn, tenant, request, &records)
         .await?
         .into_iter()
         .collect();
@@ -489,17 +508,20 @@ async fn record_batch(
         if !p.resolved.keeps_snapshots {
             continue;
         }
+        let change_id = *change_ids
+            .get(id)
+            .ok_or_else(|| AppError::internal("a batch change has no id"))?;
         record_snapshot(
             conn,
             tenant,
             &SnapshotRecord {
-                change_id: change_ids[id],
+                change_id,
                 node_id: *id,
-                acl_node_id: nodes[id].acl_node_id,
+                carrier_id: batch_row(nodes, id)?.carrier_id,
                 content: Some(&p.item.content),
                 blob_sha256: None,
-                content_sha256: &p.sha,
-                size_bytes: p.size(),
+                content_sha256: p.sha,
+                size_bytes: p.size,
             },
         )
         .await

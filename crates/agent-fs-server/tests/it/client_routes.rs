@@ -8,13 +8,14 @@ use agent_fs_proto::api::{
     SetAclRequest, SetMetadataRequest, TenantSettings,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::ChangeId;
 use agent_fs_proto::types::NodeKind;
 use agent_fs_proto::wire::TreeQuery;
 use common::{TestApp, p};
 use futures::StreamExt;
 
 fn root(app: &TestApp) -> Client {
-    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone()))
+    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
 }
 
 /// A non-admin user: open mode gives a principal `fs:read fs:write` by default.
@@ -23,6 +24,7 @@ fn user(app: &TestApp, principal: &str) -> Client {
         app.base_url.clone(),
         Auth::open_as(app.tenant.clone(), principal, &[]),
     )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -32,7 +34,7 @@ async fn tree_walks_the_folder_breadth_first() {
     fs.put(&p("/t/a.md"), "a", None).await.unwrap();
     fs.put(&p("/t/sub/b.md"), "b", None).await.unwrap();
     let query = TreeQuery {
-        path: "/t".into(),
+        path: p("/t"),
         depth: None,
         per_dir: None,
         limit: None,
@@ -77,7 +79,10 @@ async fn read_at_an_unknown_change_is_not_found() {
     let app = TestApp::spawn().await;
     let fs = root(&app);
     fs.put(&p("/s.md"), "now", None).await.unwrap();
-    let error = fs.read_at(&p("/s.md"), i64::MAX).await.unwrap_err();
+    let error = fs
+        .read_at(&p("/s.md"), ChangeId::new(i64::MAX))
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::NotFound), "{error:?}");
 }
 

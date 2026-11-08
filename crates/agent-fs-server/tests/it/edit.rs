@@ -2,6 +2,7 @@ use crate::common;
 
 use agent_fs_proto::api::{EditRequest, SetMetadataRequest, TenantSettings};
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::Version;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
@@ -19,7 +20,7 @@ fn edit(
         old: old.into(),
         new: new.into(),
         replace_all,
-        if_version,
+        if_version: if_version.map(Version::new),
     }
 }
 
@@ -34,7 +35,10 @@ async fn replaces_exactly_one_occurrence() {
     let response = send(app.root(), &edit("/a.md", "beta", "BETA", false, None)).await;
     assert_eq!(response.status(), 200);
     assert!(response.headers().contains_key("etag"));
-    assert_eq!(response.json::<EntryMeta>().await.unwrap().version, Some(2));
+    assert_eq!(
+        response.json::<EntryMeta>().await.unwrap().version,
+        Some(Version::new(2))
+    );
     assert_eq!(
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "alpha BETA gamma"
@@ -281,7 +285,7 @@ fn set_metadata(
     SetMetadataRequest {
         path: FsPath::parse(path).unwrap(),
         metadata,
-        if_version,
+        if_version: if_version.map(Version::new),
     }
 }
 
@@ -307,7 +311,7 @@ async fn metadata_patch_replaces_bumps_version_and_audits() {
     assert_eq!(response.status(), 200);
     assert!(response.headers().contains_key("etag"));
     let entry: EntryMeta = response.json().await.unwrap();
-    assert_eq!(entry.version, Some(2));
+    assert_eq!(entry.version, Some(Version::new(2)));
     assert_eq!(entry.metadata.unwrap()["tags"][0], "a");
     assert_eq!(
         count(&app, "SELECT count(*) FROM changes WHERE op = 'metadata'").await,
@@ -352,7 +356,7 @@ async fn metadata_must_be_an_object_within_the_size_limit() {
     .await;
     assert_eq!(
         stat(&app, "/m.md").await.version,
-        Some(1),
+        Some(Version::new(1)),
         "rejected patches change nothing"
     );
 }
@@ -403,7 +407,10 @@ async fn a_hidden_link_does_not_patch_or_reveal_its_target() {
         let response = patch_metadata(app.user("alice"), &body).await;
         common::assert_refused(response, 404, ErrorCode::NotFound).await;
     }
-    assert_eq!(stat(&app, "/shared/f.md").await.version, Some(1));
+    assert_eq!(
+        stat(&app, "/shared/f.md").await.version,
+        Some(Version::new(1))
+    );
 }
 
 #[tokio::test]
@@ -448,5 +455,5 @@ async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
         .json()
         .await
         .unwrap();
-    assert_eq!(untouched.version, Some(1));
+    assert_eq!(untouched.version, Some(Version::new(1)));
 }

@@ -1,3 +1,5 @@
+use agent_fs_proto::ids::ETag;
+
 use crate::attr::{Ino, Kind};
 use crate::errno::Errno;
 
@@ -7,7 +9,7 @@ pub(crate) enum RenameTarget {
     Free,
     File {
         ino: Option<Ino>,
-        etag: Option<String>,
+        etag: Option<ETag>,
     },
     Folder,
     /// A new file that exists only in this mount (not uploaded yet). The server has nothing
@@ -28,8 +30,30 @@ pub(crate) enum ReplacePlan {
     /// The move replaces the server file at the destination, conditional on its base ETag.
     ReplaceFile {
         ino: Option<Ino>,
-        etag: Option<String>,
+        etag: Option<ETag>,
     },
+}
+
+/// What `rename` moves, resolved once its locks are held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenameSource {
+    /// A folder that exists only in this mount (made by `mkdir`, or emptied here): moved
+    /// in the inode table, with no server move.
+    LocalFolder,
+    /// A file not uploaded yet: uploaded first, then moved on the server.
+    PendingCreate(Ino),
+    /// An entry the server has, of this kind.
+    Server(Kind),
+}
+
+impl RenameSource {
+    pub fn kind(&self) -> Kind {
+        match self {
+            RenameSource::LocalFolder => Kind::Dir,
+            RenameSource::PendingCreate(_) => Kind::File,
+            RenameSource::Server(kind) => *kind,
+        }
+    }
 }
 
 /// Spec "Rename": whether a source of `source_kind` may take the destination's name, and
@@ -55,19 +79,19 @@ pub(crate) fn replace_plan(source_kind: Kind, target: RenameTarget) -> Result<Re
 mod tests {
     use super::*;
 
-    const TARGET_INO: Ino = 40;
+    const TARGET_INO: Ino = Ino(40);
 
     fn server_file() -> RenameTarget {
         RenameTarget::File {
             ino: Some(TARGET_INO),
-            etag: Some("\"n:3\"".to_owned()),
+            etag: Some(ETag::from("\"n:3\"")),
         }
     }
 
     fn replaces_server_file() -> ReplacePlan {
         ReplacePlan::ReplaceFile {
             ino: Some(TARGET_INO),
-            etag: Some("\"n:3\"".to_owned()),
+            etag: Some(ETag::from("\"n:3\"")),
         }
     }
 
@@ -143,5 +167,12 @@ mod tests {
             replace_plan(Kind::Dir, RenameTarget::LocalFile),
             Err(Errno::ENOTDIR)
         );
+    }
+
+    #[test]
+    fn a_rename_source_knows_its_kind() {
+        assert_eq!(RenameSource::LocalFolder.kind(), Kind::Dir);
+        assert_eq!(RenameSource::PendingCreate(TARGET_INO).kind(), Kind::File);
+        assert_eq!(RenameSource::Server(Kind::Symlink).kind(), Kind::Symlink);
     }
 }

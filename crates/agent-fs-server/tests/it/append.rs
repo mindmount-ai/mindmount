@@ -4,6 +4,7 @@
 use crate::common;
 
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{ETag, Version};
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use agent_fs_server::blobs::BlobKey;
@@ -31,10 +32,10 @@ async fn append(
 async fn appending_extends_inline_text() {
     let app = TestApp::spawn().await;
     let etag = etag_of(&app.root().put_text("/log.md", "a\n").await);
-    let appended = append(&app.root(), "/log.md", Some(&etag), "b\n").await;
+    let appended = append(&app.root(), "/log.md", Some(etag.as_str()), "b\n").await;
     assert_eq!(appended.status(), 200);
     let entry: EntryMeta = appended.json().await.unwrap();
-    assert_eq!(entry.version, Some(2));
+    assert_eq!(entry.version, Some(Version::new(2)));
     assert_eq!(entry.size_bytes, Some(4));
     assert_eq!(
         app.root().get_file("/log.md").await.text().await.unwrap(),
@@ -63,7 +64,13 @@ async fn appending_past_the_inline_limit_or_a_nul_byte_makes_a_blob() {
     let app = TestApp::spawn().await;
     let big = "x".repeat(250 * 1024);
     let etag = etag_of(&app.root().put_text("/big.md", &big).await);
-    let appended = append(&app.root(), "/big.md", Some(&etag), "y".repeat(10 * 1024)).await;
+    let appended = append(
+        &app.root(),
+        "/big.md",
+        Some(etag.as_str()),
+        "y".repeat(10 * 1024),
+    )
+    .await;
     assert_eq!(appended.status(), 200);
     let body = app.root().get_file("/big.md").await.text().await.unwrap();
     assert_eq!(body.len(), 260 * 1024);
@@ -71,7 +78,7 @@ async fn appending_past_the_inline_limit_or_a_nul_byte_makes_a_blob() {
 
     let etag = etag_of(&app.root().put_text("/nul.md", "text").await);
     assert_eq!(
-        append(&app.root(), "/nul.md", Some(&etag), vec![0u8])
+        append(&app.root(), "/nul.md", Some(etag.as_str()), vec![0u8])
             .await
             .status(),
         200
@@ -82,7 +89,7 @@ async fn appending_past_the_inline_limit_or_a_nul_byte_makes_a_blob() {
     );
 }
 
-async fn put_blob(app: &TestApp, path: &str) -> String {
+async fn put_blob(app: &TestApp, path: &str) -> ETag {
     etag_of(
         &app.root()
             .request(Method::PUT, &Actor::file_url(path))
@@ -98,7 +105,7 @@ async fn appending_to_a_blob_file() {
     let app = TestApp::spawn().await;
     let etag = put_blob(&app, "/b.bin").await;
     assert_eq!(
-        append(&app.root(), "/b.bin", Some(&etag), vec![2u8; 10])
+        append(&app.root(), "/b.bin", Some(etag.as_str()), vec![2u8; 10])
             .await
             .status(),
         200
@@ -112,7 +119,7 @@ async fn appending_to_a_blob_file() {
 async fn a_blob_that_cannot_be_read_back_is_a_server_error_not_a_bad_request() {
     let app = TestApp::spawn().await;
     let etag = put_blob(&app, "/b.bin").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let key: String = sqlx::query_scalar("SELECT object_key FROM blobs")
         .fetch_one(&mut *tx)
@@ -125,7 +132,7 @@ async fn a_blob_that_cannot_be_read_back_is_a_server_error_not_a_bad_request() {
         .await
         .unwrap();
 
-    let response = append(&app.root(), "/b.bin", Some(&etag), "more").await;
+    let response = append(&app.root(), "/b.bin", Some(etag.as_str()), "more").await;
     assert_eq!(response.status(), 500);
 }
 
@@ -150,7 +157,7 @@ async fn append_needs_a_current_if_match() {
     common::assert_refused(create_only, 400, ErrorCode::InvalidRequest).await;
     app.root().seed_text("/f.md", "changed").await;
     common::assert_refused(
-        append(&app.root(), "/f.md", Some(&etag), "b").await,
+        append(&app.root(), "/f.md", Some(etag.as_str()), "b").await,
         412,
         ErrorCode::VersionConflict,
     )
@@ -178,7 +185,13 @@ async fn append_answers_like_a_read_for_what_is_not_a_writable_file() {
     let etag = etag_of(&app.root().put_text("/private/s.md", "a").await);
     app.restrict("/private", "bob").await;
     common::assert_refused(
-        append(&app.user("alice"), "/private/s.md", Some(&etag), "b").await,
+        append(
+            &app.user("alice"),
+            "/private/s.md",
+            Some(etag.as_str()),
+            "b",
+        )
+        .await,
         404,
         ErrorCode::NotFound,
     )
@@ -198,7 +211,7 @@ async fn append_answers_like_a_read_for_what_is_not_a_writable_file() {
 async fn append_beyond_the_file_size_limit_is_413() {
     let app = TestApp::spawn_with(|config| config.limits.upload.max_file_bytes = 100).await;
     let etag = etag_of(&app.root().put_text("/f.md", &"a".repeat(90)).await);
-    let response = append(&app.root(), "/f.md", Some(&etag), "b".repeat(20)).await;
+    let response = append(&app.root(), "/f.md", Some(etag.as_str()), "b".repeat(20)).await;
     common::assert_refused(response, 413, ErrorCode::TooLarge).await;
 }
 
@@ -210,7 +223,7 @@ async fn a_retried_append_replays_and_appends_once() {
     let send = || {
         app.root()
             .request(Method::POST, &append_url("/log.md"))
-            .header("if-match", &etag)
+            .header("if-match", etag.as_str())
             .header(IDEMPOTENCY_KEY_HEADER, &key)
             .body("b")
             .send()
@@ -234,7 +247,7 @@ async fn a_put_reusing_an_appends_key_is_not_replayed_the_appends_result() {
     let appended = app
         .root()
         .request(Method::POST, &append_url("/log.md"))
-        .header("if-match", &etag)
+        .header("if-match", etag.as_str())
         .header(IDEMPOTENCY_KEY_HEADER, &key)
         .body("b")
         .send()
@@ -244,7 +257,7 @@ async fn a_put_reusing_an_appends_key_is_not_replayed_the_appends_result() {
     let put = app
         .root()
         .request(Method::PUT, &Actor::file_url("/log.md"))
-        .header("if-match", &etag)
+        .header("if-match", etag.as_str())
         .header(IDEMPOTENCY_KEY_HEADER, &key)
         .body("c")
         .send()

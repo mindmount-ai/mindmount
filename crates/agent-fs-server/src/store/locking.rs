@@ -4,12 +4,12 @@ use std::time::Duration;
 use agent_fs_proto::path::FsPath;
 use futures::future::BoxFuture;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::advisory_locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
+use crate::store::ids::TenantId;
 
 /// The spec's limit on resolving again when a link or ancestor moved between resolve and lock.
 const MAX_RESOLVE_ATTEMPTS: usize = 3;
@@ -26,7 +26,7 @@ pub(crate) trait LockTarget {
     async fn resolve_and_lock(
         &self,
         conn: &mut PgConnection,
-        tenant: Uuid,
+        tenant: TenantId,
         max_hops: u8,
     ) -> AppResult<Option<Self::Locked>>;
 }
@@ -43,7 +43,7 @@ impl LockTarget for LockPath<'_> {
     async fn resolve_and_lock(
         &self,
         conn: &mut PgConnection,
-        tenant: Uuid,
+        tenant: TenantId,
         max_hops: u8,
     ) -> AppResult<Option<Resolved>> {
         let first = resolve(conn, tenant, self.path, self.follow, max_hops).await?;
@@ -74,7 +74,7 @@ pub(crate) struct Locked<'c, 'env: 'c, V> {
 /// An error from `body` drops the transaction, which rolls it back.
 pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     target: L,
     op: &'static str,
     mut body: impl for<'c> FnMut(Locked<'c, 'env, L::Locked>) -> BoxFuture<'c, AppResult<T>>,
@@ -106,7 +106,9 @@ pub(crate) async fn with_locked_retry<'env, L: LockTarget, T>(
 fn resolve_retry_delay(attempt: usize) -> Duration {
     match attempt.checked_sub(1) {
         None => Duration::ZERO,
-        Some(retry) => RESOLVE_RETRY_BASE_DELAY * 2u32.pow(retry as u32),
+        Some(retry) => {
+            RESOLVE_RETRY_BASE_DELAY * 2u32.saturating_pow(u32::try_from(retry).unwrap_or(u32::MAX))
+        }
     }
 }
 

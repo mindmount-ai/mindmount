@@ -46,9 +46,18 @@ impl Scopes {
     }
 }
 
+/// What authentication establishes: the tenant the token or the identity headers name, by
+/// its external id, and the caller inside it. The extractors resolve the external id to a
+/// `TenantId` once; from then on only that id travels, so the tenant is never carried in two
+/// forms.
+#[derive(Debug, Clone)]
+pub struct Identity {
+    pub tenant_external_id: String,
+    pub caller: Caller,
+}
+
 #[derive(Debug, Clone)]
 pub struct Caller {
-    pub tenant: String,
     pub principal: String,
     pub groups: Vec<String>,
     pub scopes: Scopes,
@@ -59,9 +68,8 @@ pub struct Caller {
 impl Caller {
     /// Open mode without identity headers: every scope and no path restriction, so the
     /// caller bypasses the ACL like any `fs:admin` caller.
-    pub fn root(tenant: String) -> Self {
+    pub fn root() -> Self {
         Self {
-            tenant,
             principal: ROOT_PRINCIPAL.to_owned(),
             groups: Vec::new(),
             scopes: Scopes::all(),
@@ -101,7 +109,7 @@ impl Caller {
 
 #[async_trait::async_trait]
 pub trait Authenticate: Send + Sync {
-    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller>;
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Identity>;
     fn mode(&self) -> AuthMode;
 }
 

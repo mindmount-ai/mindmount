@@ -72,15 +72,15 @@ mod tests {
     #[tokio::test]
     async fn a_second_locker_waits_until_the_first_guard_drops() {
         let locks = Arc::new(InodeLocks::default());
-        let first = locks.lock(7).await;
+        let first = locks.lock(Ino(7)).await;
         let waiter = tokio::spawn({
             let locks = locks.clone();
-            async move { locks.lock(7).await }
+            async move { locks.lock(Ino(7)).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiter.is_finished());
         drop(first);
-        assert_eq!(waiter.await.unwrap().ino(), 7);
+        assert_eq!(waiter.await.unwrap().ino(), Ino(7));
     }
 
     #[tokio::test]
@@ -90,7 +90,7 @@ mod tests {
             let locks = locks.clone();
             async move {
                 for _ in 0..200 {
-                    drop(locks.lock_all(&[3, 9, 3]).await);
+                    drop(locks.lock_all(&[Ino(3), Ino(9), Ino(3)]).await);
                 }
             }
         });
@@ -98,7 +98,7 @@ mod tests {
             let locks = locks.clone();
             async move {
                 for _ in 0..200 {
-                    drop(locks.lock_all(&[9, 3]).await);
+                    drop(locks.lock_all(&[Ino(9), Ino(3)]).await);
                 }
             }
         });

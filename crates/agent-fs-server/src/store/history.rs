@@ -2,27 +2,29 @@ use agent_fs_proto::api::{
     ChangeEntry, ChangesResponse, RestoreRequest, VersionEntry, VersionsResponse,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{CarrierId, ChangeId, NodeId, OperationId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
-use super::access::{Access, Need, check_requested_path, paths_allow};
-use super::audit::{ChangeOp, RequestContext};
+use super::access::{Access, Need, Readable, check_requested_path, paths_allow};
+use super::audit::{AuditContext, ChangeOp};
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
+use super::links::LinkAuditFields;
 use super::media::guess_media_type;
-use super::node::stored_path;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
 use super::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::BlobKey;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
+use crate::store::ids::{Sha256, TenantId};
+use crate::store::operation::Operation;
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
 /// visible when its recorded carrier is readable AND the node's current carrier is readable
@@ -52,9 +54,6 @@ ORDER BY c.id DESC
 LIMIT $12
 "#;
 
-/// The context field of a `link` row that names the target's physical path.
-const LINK_TARGET_FIELD: &str = "target";
-
 pub struct ChangesFilter {
     pub path: FsPath,
     pub recursive: bool,
@@ -62,22 +61,24 @@ pub struct ChangesFilter {
     pub until: Option<DateTime<Utc>>,
     pub actor: Option<String>,
     pub op: Option<ChangeOp>,
-    pub cursor: Option<i64>,
+    pub cursor: Option<ChangeId>,
     pub limit: usize,
 }
 
 #[derive(sqlx::FromRow)]
 struct ChangeRow {
-    id: i64,
-    operation_id: Uuid,
-    node_id: Uuid,
+    id: ChangeId,
+    operation_id: OperationId,
+    node_id: NodeId,
     op: ChangeOp,
-    path: String,
-    old_path: Option<String>,
-    acl_node_id: Uuid,
-    old_acl_node_id: Option<Uuid>,
-    current_acl: Option<Uuid>,
-    content_sha256: Option<Vec<u8>>,
+    path: FsPath,
+    old_path: Option<FsPath>,
+    #[sqlx(rename = "acl_node_id")]
+    carrier_id: CarrierId,
+    #[sqlx(rename = "old_acl_node_id")]
+    old_carrier_id: Option<CarrierId>,
+    current_acl: Option<CarrierId>,
+    content_sha256: Option<Sha256>,
     size_bytes: Option<i64>,
     actor: String,
     context: Option<Value>,
@@ -91,7 +92,7 @@ struct ChangeRow {
 /// paths stays queryable.
 pub async fn list_changes(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     filter: &ChangesFilter,
 ) -> AppResult<ChangesResponse> {
@@ -126,7 +127,7 @@ pub async fn list_changes(
         .bind(&filter.actor)
         .bind(filter.op)
         .bind(filter.cursor)
-        .bind(readable.as_deref())
+        .bind(readable.sql_filter())
         .bind(
             i64::try_from(filter.limit)
                 .unwrap_or(i64::MAX)
@@ -150,7 +151,7 @@ pub async fn list_changes(
         recursive: filter.recursive,
     };
     for row in rows {
-        if let Some(entry) = visible_entry(caller, readable.as_deref(), &scope, row)? {
+        if let Some(entry) = visible_entry(caller, &readable, &scope, row)? {
             changes.push(entry);
         }
     }
@@ -187,19 +188,19 @@ impl ChangeScope<'_> {
 /// may name it), and a `link` row's target unless the caller may see it.
 fn visible_entry(
     caller: &Caller,
-    readable: Option<&[Uuid]>,
+    readable: &Readable,
     scope: &ChangeScope<'_>,
     row: ChangeRow,
 ) -> AppResult<Option<ChangeEntry>> {
-    let can_read = |carrier: Uuid| readable.is_none_or(|ids| ids.contains(&carrier));
-    let path = stored_path(&row.path)?;
-    let old_path = row.old_path.as_deref().map(stored_path).transpose()?;
+    let can_read = |carrier_id: CarrierId| readable.allows(carrier_id);
+    let path = row.path;
+    let old_path = row.old_path;
 
-    let show_path = can_read(row.acl_node_id)
+    let show_path = can_read(row.carrier_id)
         && row.current_acl.is_none_or(can_read)
         && paths_allow(caller, &[&path]);
     let show_old_path = row.op == ChangeOp::Move
-        && row.old_acl_node_id.is_some_and(can_read)
+        && row.old_carrier_id.is_some_and(can_read)
         && old_path
             .as_ref()
             .is_some_and(|old| paths_allow(caller, &[old]));
@@ -222,7 +223,7 @@ fn visible_entry(
         path: show_path.then_some(path),
         old_path: old_path.filter(|_| show_old_path),
         op: row.op,
-        content_sha256: row.content_sha256.as_deref().map(hex::encode),
+        content_sha256: row.content_sha256.map(|sha| sha.to_hex()),
         size_bytes: row.size_bytes,
         actor: row.actor,
         context,
@@ -235,35 +236,49 @@ fn visible_entry(
 /// unless the target is visible. Without the target's current state at hand, it is kept
 /// only for callers who bypass the ACL, and only inside the token's `paths`.
 fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResult<()> {
-    let Some(Value::Object(fields)) = context else {
+    let Some(stored) = context.take() else {
         return Ok(());
     };
-    let Some(target) = fields.get(LINK_TARGET_FIELD) else {
-        return Ok(());
-    };
-    let target = target.as_str().map(stored_path).transpose()?;
-    let shown =
-        caller.bypasses_acl() && target.is_some_and(|target| paths_allow(caller, &[&target]));
+    let mut read: AuditContext<LinkAuditFields> = serde_json::from_value(stored)
+        .map_err(|error| AppError::internal_from("reading a link row's context", error))?;
+    let shown = caller.bypasses_acl()
+        && read
+            .fields
+            .target
+            .as_ref()
+            .is_some_and(|target| paths_allow(caller, &[target]));
     if !shown {
-        fields.remove(LINK_TARGET_FIELD);
+        read.fields.target = None;
     }
+    *context = Some(
+        serde_json::to_value(read)
+            .map_err(|error| AppError::internal_from("writing a link row's context", error))?,
+    );
     Ok(())
 }
 
 /// A file's content as one change left it, with where and under which carrier it was taken.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SnapshotRow {
-    pub change_id: i64,
-    pub node_id: Uuid,
+    pub change_id: ChangeId,
+    pub node_id: NodeId,
     /// The node's carrier when the snapshot was taken.
-    pub acl_node_id: Uuid,
-    pub recorded_path: String,
+    #[sqlx(rename = "acl_node_id")]
+    pub carrier_id: CarrierId,
+    pub recorded_path: FsPath,
     pub content: Option<String>,
-    pub blob_sha256: Option<Vec<u8>>,
-    pub content_sha256: Vec<u8>,
+    pub blob_sha256: Option<Sha256>,
+    pub content_sha256: Sha256,
     pub size_bytes: i64,
     /// The node's carrier now; `None` once the node is deleted.
-    pub current_acl: Option<Uuid>,
+    pub current_acl: Option<CarrierId>,
+}
+
+impl SnapshotRow {
+    /// The size the snapshot recorded; never negative (see `NodeRow::size`).
+    pub fn size(&self) -> u64 {
+        u64::try_from(self.size_bytes).unwrap_or(0)
+    }
 }
 
 pub const SNAPSHOT_SQL: &str = "
@@ -293,8 +308,8 @@ fn change_not_found() -> AppError {
 
 /// Whether the token's `paths` cover where the snapshot was taken. Applies to `fs:admin`
 /// too: admin bypasses the ACL, never `paths`.
-fn recorded_path_allowed(caller: &Caller, recorded_path: &str) -> AppResult<bool> {
-    Ok(paths_allow(caller, &[&stored_path(recorded_path)?]))
+fn recorded_path_allowed(caller: &Caller, recorded_path: &FsPath) -> bool {
+    paths_allow(caller, &[recorded_path])
 }
 
 /// Snapshot `change_id`, or `None` when it does not exist or the caller may not see it: its
@@ -304,20 +319,21 @@ fn recorded_path_allowed(caller: &Caller, recorded_path: &str) -> AppResult<bool
 pub(crate) async fn visible_snapshot(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
-    change_id: i64,
+    change_id: ChangeId,
 ) -> AppResult<Option<SnapshotRow>> {
     let snapshot: Option<SnapshotRow> = sqlx::query_as(SNAPSHOT_SQL)
         .bind(access.tenant)
         .bind(change_id)
         .fetch_optional(&mut *conn)
-        .await?;
+        .await
+        .db("visible_snapshot")?;
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
-    if !recorded_path_allowed(access.caller, &snapshot.recorded_path)? {
+    if !recorded_path_allowed(access.caller, &snapshot.recorded_path) {
         return Ok(None);
     }
-    if !access.can_read(conn, snapshot.acl_node_id).await? {
+    if !access.can_read(conn, snapshot.carrier_id).await? {
         return Ok(None);
     }
     if let Some(current) = snapshot.current_acl
@@ -332,7 +348,7 @@ pub(crate) async fn visible_snapshot(
 async fn load_snapshot(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
-    change_id: i64,
+    change_id: ChangeId,
 ) -> AppResult<SnapshotRow> {
     visible_snapshot(conn, access, change_id)
         .await?
@@ -341,23 +357,23 @@ async fn load_snapshot(
 
 #[derive(sqlx::FromRow)]
 struct VersionRow {
-    change_id: i64,
+    change_id: ChangeId,
     op: ChangeOp,
-    recorded_path: String,
+    recorded_path: FsPath,
     created_at: DateTime<Utc>,
     actor: String,
     size_bytes: i64,
-    content_sha256: Vec<u8>,
+    content_sha256: Sha256,
 }
 
 /// The snapshots of the file at `path`, or of the node `node_id` (which also reaches deleted
 /// files), newest first. Snapshots the caller may not see are left out.
 pub async fn list_versions(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     path: Option<&FsPath>,
-    node_id: Option<Uuid>,
+    node_id: Option<NodeId>,
 ) -> AppResult<VersionsResponse> {
     if let Some(path) = path {
         check_requested_path(caller, path)?;
@@ -390,21 +406,22 @@ pub async fn list_versions(
     let rows: Vec<VersionRow> = sqlx::query_as(VERSIONS_SQL)
         .bind(tenant)
         .bind(node_id)
-        .bind(readable.as_deref())
+        .bind(readable.sql_filter())
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("list_versions")?;
     tx.rollback().await?;
 
     let mut versions = Vec::with_capacity(rows.len());
     for row in rows {
-        if recorded_path_allowed(caller, &row.recorded_path)? {
+        if recorded_path_allowed(caller, &row.recorded_path) {
             versions.push(VersionEntry {
                 change_id: row.change_id,
                 op: row.op,
                 created_at: row.created_at,
                 actor: row.actor,
                 size_bytes: row.size_bytes,
-                content_sha256: hex::encode(row.content_sha256),
+                content_sha256: row.content_sha256.to_hex(),
             });
         }
     }
@@ -418,23 +435,21 @@ pub async fn list_versions(
 /// the locked write path (`commit_write`), which checks write access at the destination.
 pub async fn restore(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     body: &RestoreRequest,
 ) -> AppResult<EntryMeta> {
     if let Some(path) = &body.path {
-        check_requested_path(caller, path)?;
+        check_requested_path(&op.caller, path)?;
     }
-    let mut tx = state.db.tenant_tx(tenant).await?;
-    let snapshot = load_snapshot(&mut tx, &mut Access::new(tenant, caller), body.change_id).await?;
+    let mut tx = state.db.tenant_tx(op.tenant).await?;
+    let snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {
         Some(path) => (path.clone(), Precondition::if_version(body.if_version)),
         None => {
             let (path, version) =
-                current_location(&mut tx, tenant, caller, snapshot.node_id).await?;
+                current_location(&mut tx, op.tenant, &op.caller, snapshot.node_id).await?;
             let precondition = Precondition::IfMatch {
                 node_id: snapshot.node_id,
                 version: body.if_version.unwrap_or(version),
@@ -444,21 +459,16 @@ pub async fn restore(
     };
     let stored = match (&snapshot.content, &snapshot.blob_sha256) {
         (Some(text), _) => Stored::Inline(text.clone()),
-        (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, tenant, sha).await?),
+        (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, op.tenant, sha).await?),
         (None, None) => return Err(AppError::internal("snapshot has no content")),
     };
     tx.commit().await?;
 
-    let sha256: [u8; 32] = snapshot
-        .content_sha256
-        .as_slice()
-        .try_into()
-        .map_err(|_| AppError::internal("snapshot hash is not 32 bytes"))?;
     let size = u64::try_from(snapshot.size_bytes)
-        .map_err(|_| AppError::internal("snapshot size is negative"))?;
+        .map_err(|error| AppError::internal_from("reading a snapshot size", error))?;
     let content = Ingested {
         stored,
-        sha256,
+        sha256: snapshot.content_sha256,
         size,
     };
     let write = WriteRequest {
@@ -472,11 +482,18 @@ pub async fn restore(
         precondition,
         kind: WriteKind::Restore,
     };
-    let outcome = commit_write(state, tenant, caller, request, &write).await?;
+    let outcome = commit_write(state, op, &write).await?;
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
     }
-    Ok(outcome.node.to_entry(&destination, true))
+    Ok(outcome.node.to_entry_after_change(&destination))
+}
+
+/// A node's current path and version.
+#[derive(sqlx::FromRow)]
+struct CurrentLocation {
+    path: FsPath,
+    version: Version,
 }
 
 /// The default restore destination: where the snapshot's node lives now, at the version read
@@ -485,19 +502,19 @@ pub async fn restore(
 /// visible to them either way.
 async fn current_location(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
-    node_id: Uuid,
-) -> AppResult<(FsPath, i64)> {
-    let current: Option<(String, i64)> =
+    node_id: NodeId,
+) -> AppResult<(FsPath, Version)> {
+    let current: Option<CurrentLocation> =
         sqlx::query_as("SELECT path, version FROM nodes WHERE tenant_id = $1 AND id = $2")
             .bind(tenant)
             .bind(node_id)
             .fetch_optional(&mut *conn)
-            .await?;
+            .await
+            .db("current_location")?;
     let no_current_path = || AppError::invalid_request("the file has no current path; set path");
-    let (current, version) = current.ok_or_else(no_current_path)?;
-    let path = stored_path(&current)?;
+    let CurrentLocation { path, version } = current.ok_or_else(no_current_path)?;
     if !paths_allow(caller, &[&path]) {
         return Err(no_current_path());
     }
@@ -513,8 +530,8 @@ async fn current_location(
 /// snapshot in between) is gone with the snapshot: the answer is `not_found`.
 pub async fn touch_snapshot_blob(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    sha256: &[u8],
+    tenant: TenantId,
+    sha256: &Sha256,
 ) -> AppResult<BlobKey> {
     let key: String = sqlx::query_scalar(
         "UPDATE blobs SET last_used_at = now() WHERE tenant_id = $1 AND sha256 = $2
@@ -523,21 +540,25 @@ pub async fn touch_snapshot_blob(
     .bind(tenant)
     .bind(sha256)
     .fetch_optional(&mut *conn)
-    .await?
+    .await
+    .db("touch_snapshot_blob")?
     .ok_or_else(change_not_found)?;
     Ok(BlobKey::from_stored(key))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
+
+    use uuid::Uuid;
 
     use super::*;
     use crate::auth::Scopes;
 
     fn alice() -> Caller {
         Caller {
-            tenant: "t".into(),
             principal: "alice".into(),
             groups: Vec::new(),
             scopes: Scopes::parse("fs:read"),
@@ -546,16 +567,16 @@ mod tests {
     }
 
     /// A move from `/team/x.md` (carrier `team`) to `/pub/x.md` (carrier `public`).
-    fn move_row(public: Uuid, team: Uuid) -> ChangeRow {
+    fn move_row(public: CarrierId, team: CarrierId) -> ChangeRow {
         ChangeRow {
-            id: 1,
-            operation_id: Uuid::nil(),
-            node_id: Uuid::nil(),
+            id: ChangeId::new(1),
+            operation_id: OperationId::new(Uuid::nil()),
+            node_id: NodeId::new(Uuid::nil()),
             op: ChangeOp::Move,
-            path: "/pub/x.md".into(),
-            old_path: Some("/team/x.md".into()),
-            acl_node_id: public,
-            old_acl_node_id: Some(team),
+            path: FsPath::parse("/pub/x.md").unwrap(),
+            old_path: Some(FsPath::parse("/team/x.md").unwrap()),
+            carrier_id: public,
+            old_carrier_id: Some(team),
             current_acl: None,
             content_sha256: None,
             size_bytes: None,
@@ -567,8 +588,26 @@ mod tests {
     }
 
     #[test]
+    fn a_link_rows_context_round_trips_through_its_type() {
+        let written = AuditContext {
+            fields: LinkAuditFields {
+                target: Some(FsPath::parse("/t").unwrap()),
+                traverse: true,
+            },
+            caller_context: Some(json!({ "note": "n" })),
+        };
+        let stored = serde_json::to_value(&written).unwrap();
+        assert_eq!(
+            stored,
+            json!({ "target": "/t", "traverse": true, "caller_context": { "note": "n" } })
+        );
+        let read: AuditContext<LinkAuditFields> = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.fields.target, Some(FsPath::parse("/t").unwrap()));
+    }
+
+    #[test]
     fn a_hidden_side_is_redacted_with_the_context() {
-        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let (public, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let pub_path = FsPath::parse("/pub").unwrap();
         let scope = ChangeScope {
             path: &pub_path,
@@ -576,7 +615,7 @@ mod tests {
         };
         let entry = visible_entry(
             &alice(),
-            Some(&[public][..]),
+            &Readable::Only(Arc::from([public])),
             &scope,
             move_row(public, team),
         )
@@ -590,7 +629,7 @@ mod tests {
 
     #[test]
     fn a_row_matched_only_by_its_hidden_side_is_not_returned() {
-        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let (public, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let team_path = FsPath::parse("/team").unwrap();
         let scope = ChangeScope {
             path: &team_path,
@@ -598,7 +637,7 @@ mod tests {
         };
         let entry = visible_entry(
             &alice(),
-            Some(&[public][..]),
+            &Readable::Only(Arc::from([public])),
             &scope,
             move_row(public, team),
         )
@@ -608,15 +647,15 @@ mod tests {
 
     #[test]
     fn a_caller_who_reads_both_sides_sees_the_whole_row() {
-        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let (public, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let team_path = FsPath::parse("/team").unwrap();
         let scope = ChangeScope {
             path: &team_path,
             recursive: true,
         };
         let entry = visible_entry(
-            &Caller::root("t".into()),
-            None,
+            &Caller::root(),
+            &Readable::All,
             &scope,
             move_row(public, team),
         )

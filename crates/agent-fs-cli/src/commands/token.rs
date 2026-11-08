@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
+use agent_fs_proto::path::FsPath;
 use agent_fs_server::auth::dev::{TokenRequest, mint_token};
+use anyhow::Context;
 use clap::{Args, Subcommand};
 
 use super::{DEV_AUDIENCE, DEV_ISSUER, DEV_SCOPE, DEV_TOKEN_TTL_SECONDS};
@@ -31,7 +33,7 @@ pub struct MintArgs {
     #[arg(long, default_value = DEV_SCOPE)]
     scope: String,
     #[arg(long, value_delimiter = ',')]
-    paths: Option<Vec<String>>,
+    paths: Option<Vec<FsPath>>,
     #[arg(long, default_value_t = DEV_TOKEN_TTL_SECONDS)]
     ttl: u32,
 }
@@ -39,6 +41,8 @@ pub struct MintArgs {
 impl TokenCommand {
     pub async fn run(self) -> anyhow::Result<()> {
         let Self::Mint { args } = self;
+        let key = std::fs::read_to_string(&args.key)
+            .with_context(|| format!("reading the signing key {}", args.key.display()))?;
         let request = TokenRequest {
             issuer: args.issuer,
             audience: args.audience,
@@ -46,13 +50,12 @@ impl TokenCommand {
             subject: args.sub,
             groups: args.groups,
             scope: args.scope,
-            paths: args.paths,
+            paths: args
+                .paths
+                .map(|paths| paths.iter().map(|path| path.as_str().to_owned()).collect()),
             expires_at: chrono::Utc::now().timestamp() + i64::from(args.ttl),
         };
-        println!(
-            "{}",
-            mint_token(&std::fs::read_to_string(args.key)?, &request)?
-        );
+        println!("{}", mint_token(&key, &request)?);
         Ok(())
     }
 }
@@ -79,6 +82,50 @@ mod tests {
             panic!("parsed as another command");
         };
         assert_eq!(args.tenant, "acme");
+    }
+
+    #[test]
+    fn mint_refuses_a_relative_path_at_parse_time() {
+        let refused = Cli::try_parse_from([
+            "agent-fs",
+            "token",
+            "mint",
+            "--key",
+            "k",
+            "--tenant",
+            "t",
+            "--sub",
+            "s",
+            "--paths",
+            "relative/dir",
+        ])
+        .err()
+        .expect("a relative path is refused");
+        assert_eq!(refused.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[tokio::test]
+    async fn a_missing_key_file_is_named_in_the_error() {
+        let cli = Cli::try_parse_from([
+            "agent-fs",
+            "token",
+            "mint",
+            "--key",
+            "/no/such/issuer.key",
+            "--tenant",
+            "t",
+            "--sub",
+            "s",
+        ])
+        .unwrap();
+        let Command::Token { command } = cli.command else {
+            panic!("parsed as another command");
+        };
+        let error = command.run().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("/no/such/issuer.key"),
+            "{error:#}"
+        );
     }
 
     #[test]

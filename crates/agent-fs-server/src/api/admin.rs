@@ -4,14 +4,13 @@ use agent_fs_proto::api::{
 };
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
+use agent_fs_proto::wire::PathQuery;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 
-use super::extract::{
-    AdminMutation, AdminScope, Mutation, PathQuery, ReadScope, Tenant, parse_query_path,
-};
+use super::extract::{AdminMutation, AdminScope, Mutation, ReadScope, Tenant, parse_query_path};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -71,16 +70,11 @@ pub async fn put_settings(
 )]
 pub async fn put_acl(
     State(state): State<AppState>,
-    AdminMutation(Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }): AdminMutation,
+    AdminMutation(Mutation(op)): AdminMutation,
     Json(body): Json<SetAclRequest>,
 ) -> AppResult<Json<AclResponse>> {
-    check_requested_path(&caller, &body.path)?;
-    Ok(Json(
-        set_acl(&state, tenant, &caller, &ctx, &body.path, &body.entries).await?,
-    ))
+    check_requested_path(&op.caller, &body.path)?;
+    Ok(Json(set_acl(&state, &op, &body.path, &body.entries).await?))
 }
 
 #[utoipa::path(
@@ -91,15 +85,12 @@ pub async fn put_acl(
 )]
 pub async fn delete_acl(
     State(state): State<AppState>,
-    AdminMutation(Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }): AdminMutation,
-    Query(query): Query<PathQuery>,
+    AdminMutation(Mutation(op)): AdminMutation,
+    Query(query): Query<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&caller, &path)?;
-    remove_acl(&state, tenant, &caller, &ctx, &path).await?;
+    check_requested_path(&op.caller, &path)?;
+    remove_acl(&state, &op, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -112,19 +103,14 @@ pub async fn delete_acl(
 )]
 pub async fn put_anchor_handler(
     State(state): State<AppState>,
-    AdminMutation(Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }): AdminMutation,
+    AdminMutation(Mutation(op)): AdminMutation,
     Json(body): Json<PutAnchorRequest>,
 ) -> AppResult<Json<EntryMeta>> {
-    check_requested_path(&caller, &body.path)?;
+    check_requested_path(&op.caller, &body.path)?;
     Ok(Json(
         put_anchor(
             &state,
-            tenant,
-            &caller,
-            &ctx,
+            &op,
             &body.path,
             SnapshotPolicy::from(body.snapshots),
         )
@@ -140,15 +126,12 @@ pub async fn put_anchor_handler(
 )]
 pub async fn delete_anchor_handler(
     State(state): State<AppState>,
-    AdminMutation(Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }): AdminMutation,
-    Query(query): Query<PathQuery>,
+    AdminMutation(Mutation(op)): AdminMutation,
+    Query(query): Query<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&caller, &path)?;
-    delete_anchor(&state, tenant, &caller, &ctx, &path).await?;
+    check_requested_path(&op.caller, &path)?;
+    delete_anchor(&state, &op, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -161,24 +144,12 @@ pub async fn delete_anchor_handler(
 )]
 pub async fn create_link_handler(
     State(state): State<AppState>,
-    AdminMutation(Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }): AdminMutation,
+    AdminMutation(Mutation(op)): AdminMutation,
     Json(body): Json<CreateLinkRequest>,
 ) -> AppResult<(StatusCode, Json<EntryMeta>)> {
-    check_requested_path(&caller, &body.path)?;
-    check_requested_path(&caller, &body.target)?;
-    let entry = create_link(
-        &state,
-        tenant,
-        &caller,
-        &ctx,
-        &body.path,
-        &body.target,
-        body.traverse,
-    )
-    .await?;
+    check_requested_path(&op.caller, &body.path)?;
+    check_requested_path(&op.caller, &body.target)?;
+    let entry = create_link(&state, &op, &body.path, &body.target, body.traverse).await?;
     Ok((StatusCode::CREATED, Json(entry)))
 }
 
@@ -190,15 +161,12 @@ pub async fn create_link_handler(
 )]
 pub async fn delete_link_handler(
     State(state): State<AppState>,
-    AdminMutation(Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }): AdminMutation,
-    Query(query): Query<PathQuery>,
+    AdminMutation(Mutation(op)): AdminMutation,
+    Query(query): Query<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
-    check_requested_path(&caller, &path)?;
-    delete_link(&state, tenant, &caller, &ctx, &path).await?;
+    check_requested_path(&op.caller, &path)?;
+    delete_link(&state, &op, &path).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -211,7 +179,7 @@ pub async fn delete_link_handler(
 pub async fn read_acl(
     State(state): State<AppState>,
     AdminScope(Tenant { id: tenant, caller }): AdminScope,
-    Query(query): Query<PathQuery>,
+    Query(query): Query<PathQuery<String>>,
 ) -> AppResult<Json<AclResponse>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;

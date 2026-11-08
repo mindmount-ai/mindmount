@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use agent_fs_proto::ids::ETag;
+
 use crate::attr::Ino;
 use crate::buffer::{WriteFacts, WriteState};
 use crate::content::ContentKey;
@@ -13,7 +15,7 @@ use crate::content::ContentKey;
 #[derive(Clone)]
 pub(crate) struct CachedWhole {
     pub key: ContentKey,
-    pub etag: String,
+    pub etag: ETag,
 }
 
 /// A file's write state, with the facts that are read without its lock.
@@ -36,14 +38,14 @@ pub(crate) enum KernelCopy {
 
 /// A version this mount saved, and when its content changed here.
 struct SavedChange {
-    etag: String,
+    etag: ETag,
     changed_at: SystemTime,
 }
 
 #[derive(Default)]
 struct FileState {
     /// ETag of the content this mount last served for the file: the base of a later save.
-    served_etag: Option<String>,
+    served_etag: Option<ETag>,
     /// The whole version whose pages and size the kernel may hold for this inode.
     kernel_version: Option<ContentKey>,
     /// The whole version cached on disk for this inode.
@@ -64,12 +66,12 @@ pub(crate) struct FileTable {
 impl FileTable {
     /// Records that the program was served version `key` with `etag` (the base of a later
     /// save), and says whether the kernel's copy is still that version.
-    pub fn note_served(&self, ino: Ino, key: ContentKey, etag: &str) -> KernelCopy {
+    pub fn note_served(&self, ino: Ino, key: ContentKey, etag: &ETag) -> KernelCopy {
         let version = ContentKey::whole(key.node_id, key.version);
         let previous = {
             let mut files = self.files.lock().unwrap();
             let file = files.entry(ino).or_default();
-            file.served_etag = Some(etag.to_owned());
+            file.served_etag = Some(etag.clone());
             file.kernel_version.replace(version)
         };
         match previous {
@@ -80,7 +82,7 @@ impl FileTable {
     }
 
     /// A save based on `etag` is the next one: the content this mount shows is that version.
-    pub fn set_served_etag(&self, ino: Ino, etag: Option<String>) {
+    pub fn set_served_etag(&self, ino: Ino, etag: Option<ETag>) {
         self.files
             .lock()
             .unwrap()
@@ -94,7 +96,7 @@ impl FileTable {
     pub fn note_saved_from_kernel(
         &self,
         ino: Ino,
-        etag: Option<String>,
+        etag: Option<ETag>,
         version: Option<ContentKey>,
     ) {
         let mut files = self.files.lock().unwrap();
@@ -104,7 +106,7 @@ impl FileTable {
     }
 
     /// This mount's save produced version `etag` from a change made at `changed_at`.
-    pub fn remember_saved_change(&self, ino: Ino, etag: String, changed_at: SystemTime) {
+    pub fn remember_saved_change(&self, ino: Ino, etag: ETag, changed_at: SystemTime) {
         self.files
             .lock()
             .unwrap()
@@ -114,14 +116,14 @@ impl FileTable {
     }
 
     /// When the content of version `etag` changed, if this mount's own save produced it.
-    pub fn saved_change_at(&self, ino: Ino, etag: Option<&str>) -> Option<SystemTime> {
+    pub fn saved_change_at(&self, ino: Ino, etag: Option<&ETag>) -> Option<SystemTime> {
         let files = self.files.lock().unwrap();
         let saved = files.get(&ino)?.saved_change.as_ref()?;
-        (Some(saved.etag.as_str()) == etag).then_some(saved.changed_at)
+        (Some(&saved.etag) == etag).then_some(saved.changed_at)
     }
 
     /// The ETag of the content this mount last served for the file.
-    pub fn base_etag(&self, ino: Ino) -> Option<String> {
+    pub fn base_etag(&self, ino: Ino) -> Option<ETag> {
         self.files
             .lock()
             .unwrap()
@@ -130,7 +132,7 @@ impl FileTable {
     }
 
     /// Remembers `key` (with its ETag) as the whole version last cached for the file.
-    pub fn set_cached(&self, ino: Ino, key: ContentKey, etag: String) {
+    pub fn set_cached(&self, ino: Ino, key: ContentKey, etag: ETag) {
         self.files.lock().unwrap().entry(ino).or_default().cached = Some(CachedWhole { key, etag });
     }
 
@@ -207,20 +209,21 @@ impl FileTable {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_proto::ids::{NodeId, Version};
     use uuid::Uuid;
 
     use crate::buffer::WriteBuffer;
 
     use super::*;
 
-    const INO: Ino = 7;
+    const INO: Ino = Ino(7);
 
-    fn key(version: i64) -> ContentKey {
-        ContentKey::whole(Uuid::nil(), version)
+    fn key(version: Version) -> ContentKey {
+        ContentKey::whole(NodeId::new(Uuid::nil()), version)
     }
 
     fn installed(dir: &tempfile::TempDir) -> InstalledWrite {
-        let state = WriteState::new(INO, WriteBuffer::new(dir.path()).unwrap(), None);
+        let state = WriteState::on_server(INO, WriteBuffer::new(dir.path()).unwrap(), None);
         InstalledWrite {
             facts: state.facts(),
             state: Arc::new(tokio::sync::Mutex::new(state)),
@@ -230,50 +233,65 @@ mod tests {
     #[test]
     fn the_first_version_served_finds_no_kernel_copy() {
         let table = FileTable::default();
-        assert_eq!(table.note_served(INO, key(1), "e1"), KernelCopy::Unknown);
+        assert_eq!(
+            table.note_served(INO, key(Version::new(1)), &ETag::from("e1")),
+            KernelCopy::Unknown
+        );
     }
 
     #[test]
     fn serving_the_same_version_again_keeps_the_kernel_copy() {
         let table = FileTable::default();
-        table.note_served(INO, key(1), "e1");
-        let chunk = ContentKey::chunk(Uuid::nil(), 1, 3);
-        assert_eq!(table.note_served(INO, chunk, "e1"), KernelCopy::Current);
+        table.note_served(INO, key(Version::new(1)), &ETag::from("e1"));
+        let chunk = ContentKey::chunk(NodeId::new(Uuid::nil()), Version::new(1), 3);
+        assert_eq!(
+            table.note_served(INO, chunk, &ETag::from("e1")),
+            KernelCopy::Current
+        );
     }
 
     #[test]
     fn serving_another_version_outdates_the_kernel_copy() {
         let table = FileTable::default();
-        table.note_served(INO, key(1), "e1");
-        assert_eq!(table.note_served(INO, key(2), "e2"), KernelCopy::Outdated);
+        table.note_served(INO, key(Version::new(1)), &ETag::from("e1"));
+        assert_eq!(
+            table.note_served(INO, key(Version::new(2)), &ETag::from("e2")),
+            KernelCopy::Outdated
+        );
     }
 
     #[test]
     fn the_base_etag_is_the_last_one_served() {
         let table = FileTable::default();
         assert_eq!(table.base_etag(INO), None);
-        table.note_served(INO, key(1), "e1");
-        assert_eq!(table.base_etag(INO).as_deref(), Some("e1"));
-        table.set_served_etag(INO, Some("e2".to_owned()));
-        assert_eq!(table.base_etag(INO).as_deref(), Some("e2"));
+        table.note_served(INO, key(Version::new(1)), &ETag::from("e1"));
+        assert_eq!(table.base_etag(INO), Some(ETag::from("e1")));
+        table.set_served_etag(INO, Some(ETag::from("e2")));
+        assert_eq!(table.base_etag(INO), Some(ETag::from("e2")));
     }
 
     #[test]
     fn a_save_from_the_kernels_pages_makes_them_current() {
         let table = FileTable::default();
-        table.note_served(INO, key(1), "e1");
-        table.note_saved_from_kernel(INO, Some("e2".to_owned()), Some(key(2)));
-        assert_eq!(table.base_etag(INO).as_deref(), Some("e2"));
-        assert_eq!(table.note_served(INO, key(2), "e2"), KernelCopy::Current);
+        table.note_served(INO, key(Version::new(1)), &ETag::from("e1"));
+        table.note_saved_from_kernel(INO, Some(ETag::from("e2")), Some(key(Version::new(2))));
+        assert_eq!(table.base_etag(INO), Some(ETag::from("e2")));
+        assert_eq!(
+            table.note_served(INO, key(Version::new(2)), &ETag::from("e2")),
+            KernelCopy::Current
+        );
     }
 
     #[test]
     fn set_cached_remembers_the_cached_whole_version() {
         let table = FileTable::default();
         assert!(table.cached(INO).is_none());
-        table.set_cached(INO, key(3), "e3".to_owned());
+        table.set_cached(INO, key(Version::new(3)), ETag::from("e3"));
         let cached = table.cached(INO).expect("cached");
-        assert_eq!((cached.key, cached.etag.as_str()), (key(3), "e3"));
+        assert_eq!(
+            (cached.key, cached.etag.as_str()),
+            (key(Version::new(3)), "e3")
+        );
     }
 
     #[test]

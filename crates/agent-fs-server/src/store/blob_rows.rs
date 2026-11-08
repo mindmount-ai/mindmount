@@ -1,16 +1,16 @@
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use crate::blobs::BlobKey;
-use crate::error::AppResult;
+use crate::error::{AppResult, DbContext};
+use crate::store::ids::{Sha256, TenantId};
 
 /// Writer side of the blob lifecycle. Must run inside the write transaction, before the node
 /// row references the blob. The upsert locks the `blobs` row until commit, so the
 /// unreferenced-blob sweep (`FOR UPDATE SKIP LOCKED`) can't collect it meanwhile.
 pub async fn claim_blob(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    sha256: &[u8],
+    tenant: TenantId,
+    sha256: &Sha256,
     uploaded_key: &BlobKey,
     size: i64,
 ) -> AppResult<BlobKey> {
@@ -24,20 +24,22 @@ pub async fn claim_blob(
     .bind(uploaded_key.as_str())
     .bind(size)
     .fetch_one(&mut *conn)
-    .await?;
+    .await
+    .db("claim_blob")?;
     Ok(BlobKey::from_stored(key))
 }
 
 pub async fn blob_object_key(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    sha256: &[u8],
+    tenant: TenantId,
+    sha256: &Sha256,
 ) -> AppResult<BlobKey> {
     let key: String =
         sqlx::query_scalar("SELECT object_key FROM blobs WHERE tenant_id = $1 AND sha256 = $2")
             .bind(tenant)
             .bind(sha256)
             .fetch_one(&mut *conn)
-            .await?;
+            .await
+            .db("blob_object_key")?;
     Ok(BlobKey::from_stored(key))
 }

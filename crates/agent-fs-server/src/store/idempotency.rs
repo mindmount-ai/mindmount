@@ -1,19 +1,18 @@
 //! Results of keyed writes, replayed to a retry whose first attempt already succeeded.
 
-use std::time::Duration;
-
 use agent_fs_proto::path::FsPath;
 use serde::Serialize;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{Access, Need};
 use super::audit::RequestContext;
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::jobs::database_cutoff;
+use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
      (tenant_id, key, actor, operation, paths, status, body)
@@ -21,9 +20,16 @@ pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
 
 /// `$6` is the oldest `created_at` still replayed, computed first and bound (row-level
 /// security index rule).
-pub const RECALL_SQL: &str = "SELECT status, body FROM idempotency_keys
+pub const RECALL_SQL: &str = "SELECT status AS outcome, body FROM idempotency_keys
  WHERE tenant_id = $1 AND key = $2 AND actor = $3 AND operation = $4 AND paths = $5
    AND created_at > $6";
+
+/// A row of `RECALL_SQL`: the stored outcome code and the recorded body.
+#[derive(sqlx::FromRow)]
+struct RecalledRow {
+    outcome: i16,
+    body: Option<serde_json::Value>,
+}
 
 /// A keyed operation and the paths it names. A result is replayed only to a retry of the
 /// same operation on the same paths.
@@ -110,17 +116,18 @@ impl KeyedOutcome {
 }
 
 pub fn to_json<T: Serialize>(value: &T) -> AppResult<serde_json::Value> {
-    serde_json::to_value(value).map_err(|error| AppError::internal(error.to_string()))
+    serde_json::to_value(value)
+        .map_err(|error| AppError::internal_from("encoding a value as JSON", error))
 }
 
-/// Records the answer to `operation`, which `request` carries a key for, in the operation's
+/// Records the answer to `keyed`, which `request` carries a key for, in the operation's
 /// transaction. A key that is already recorded refuses the operation (rolling it back), so
 /// that its handler replays the first result: one key names one operation.
 pub async fn remember(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
-    operation: KeyedOperation<'_>,
+    keyed: KeyedOperation<'_>,
     outcome: KeyedOutcome,
     body: Option<&serde_json::Value>,
 ) -> AppResult<()> {
@@ -131,12 +138,13 @@ pub async fn remember(
         .bind(tenant)
         .bind(key)
         .bind(&request.actor)
-        .bind(operation.name())
-        .bind(operation.stored_paths())
+        .bind(keyed.name())
+        .bind(keyed.stored_paths())
         .bind(outcome.stored())
         .bind(body)
         .execute(&mut *conn)
-        .await?
+        .await
+        .db("remember")?
         .rows_affected();
     if inserted == 0 {
         return Err(AppError::version_conflict("idempotency key already used"));
@@ -150,60 +158,59 @@ pub struct Remembered {
     pub body: Option<serde_json::Value>,
 }
 
-/// The result `request`'s caller recorded under its key for this same `operation` within the
+/// The result `op`'s caller recorded under its key for this same `keyed` operation within the
 /// retention window, provided the caller still has write access to every path it names.
 /// Access is settled first, so a replay never answers where the operation itself would now
 /// answer `not_found` or `forbidden`.
 pub async fn recall(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
-    operation: KeyedOperation<'_>,
+    op: &Operation,
+    keyed: KeyedOperation<'_>,
 ) -> AppResult<Option<Remembered>> {
-    let Some(key) = request.idempotency_key else {
+    let Some(key) = op.ctx.idempotency_key else {
         return Ok(None);
     };
-    let retention = Duration::from_secs(state.config.jobs.idempotency_retention_secs);
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
-    if !still_writable(state, &mut tx, tenant, caller, operation).await? {
+    let retention = state.config.jobs.idempotency_retention;
+    let mut tx = state.db.tenant_read_tx(op.tenant).await?;
+    if !still_writable(state, &mut tx, op.tenant, &op.caller, keyed).await? {
         tx.rollback().await?;
         return Ok(None);
     }
     let cutoff = database_cutoff(&mut tx, retention).await?;
-    let row: Option<(i16, Option<serde_json::Value>)> = sqlx::query_as(RECALL_SQL)
-        .bind(tenant)
+    let row: Option<RecalledRow> = sqlx::query_as(RECALL_SQL)
+        .bind(op.tenant)
         .bind(key)
-        .bind(&request.actor)
-        .bind(operation.name())
-        .bind(operation.stored_paths())
+        .bind(&op.ctx.actor)
+        .bind(keyed.name())
+        .bind(keyed.stored_paths())
         .bind(cutoff)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await
+        .db("recall")?;
     tx.rollback().await?;
-    row.map(|(stored, body)| {
+    row.map(|row| {
         Ok(Remembered {
-            outcome: KeyedOutcome::from_stored(stored)?,
-            body,
+            outcome: KeyedOutcome::from_stored(row.outcome)?,
+            body: row.body,
         })
     })
     .transpose()
 }
 
-/// Whether the caller passes the route and write checks on every path `operation` names. An
+/// Whether the caller passes the route and write checks on every path `keyed` names. An
 /// access answer (`forbidden`, `not_found`, a structural or link error) means no replay, so
 /// the operation's own error stands; a system failure propagates, so a retry stays possible.
 async fn still_writable(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
-    operation: KeyedOperation<'_>,
+    keyed: KeyedOperation<'_>,
 ) -> AppResult<bool> {
     let max_hops = state.config.limits.links.max_link_hops;
     let mut access = Access::new(tenant, caller);
-    for path in operation.paths() {
-        match check_writable(conn, &mut access, path, operation.follow_final(), max_hops).await {
+    for path in keyed.paths() {
+        match check_writable(conn, &mut access, path, keyed.follow_final(), max_hops).await {
             Ok(()) => {}
             Err(error) if error.is_system_failure() => return Err(error),
             Err(_) => return Ok(false),

@@ -7,19 +7,25 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, Postgres};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
-use uuid::Uuid;
+use tracing::Instrument;
 
 use crate::app::AppState;
 use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::db::Db;
-use crate::error::AppResult;
+use crate::error::{AppResult, DbContext, error_chain};
+use crate::store::ids::{Sha256, TenantId};
+use crate::store::sql_count;
 
 /// "agentfs1": the session advisory lock that elects the job runner.
 const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
 const SWEEP_BATCH: usize = 1_000;
 const ORPHAN_CHECK_CHUNK: usize = 1_000;
 const SECS_PER_DAY: u64 = 86_400;
+/// A pass in progress gets this long to finish when the server shuts down.
+const JOBS_STOP_GRACE: Duration = Duration::from_secs(20);
 
 /// Locks candidates without waiting: a row a writer is claiming (`claim_blob`) or restore is
 /// touching (`touch_snapshot_blob`) is skipped, not collected.
@@ -56,7 +62,8 @@ pub async fn try_lead(db: &Db) -> AppResult<Option<PoolConnection<Postgres>>> {
     let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(LEADER_LOCK_KEY)
         .fetch_one(&mut *conn)
-        .await?;
+        .await
+        .db("try_lead")?;
     Ok(acquired.then_some(conn))
 }
 
@@ -68,10 +75,8 @@ pub async fn release_lead(mut conn: PoolConnection<Postgres>) -> AppResult<()> {
         .execute(&mut *conn)
         .await;
     if let Err(error) = unlocked {
-        if let Err(close_error) = conn.close().await {
-            tracing::warn!(error = %close_error, "could not close the job leader connection");
-        }
-        return Err(error.into());
+        abandon_lead(conn).await;
+        return Err(error).db("release_lead");
     }
     Ok(())
 }
@@ -85,7 +90,8 @@ pub(crate) async fn database_cutoff(
     let cutoff = sqlx::query_scalar("SELECT now() - make_interval(secs => $1)")
         .bind(grace.as_secs_f64())
         .fetch_one(conn)
-        .await?;
+        .await
+        .db("database_cutoff")?;
     Ok(cutoff)
 }
 
@@ -93,7 +99,7 @@ pub(crate) async fn database_cutoff(
 /// leaves an orphan for `sweep_orphan_objects`.
 pub async fn sweep_unreferenced_blobs(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     grace: Duration,
 ) -> AppResult<usize> {
     let mut swept = 0;
@@ -103,7 +109,7 @@ pub async fn sweep_unreferenced_blobs(
         for key in keys {
             let key = BlobKey::from_stored(key);
             if let Err(error) = state.blobs.delete(&key).await {
-                tracing::warn!(%error, key = key.as_str(), "object delete failed; the orphan sweep will retry");
+                tracing::warn!(error = %error_chain(&error), key = key.as_str(), "object delete failed; the orphan sweep will retry");
             }
         }
         if locked < SWEEP_BATCH {
@@ -115,17 +121,18 @@ pub async fn sweep_unreferenced_blobs(
 /// Returns the deleted rows' object keys and how many rows were locked.
 async fn delete_unreferenced_batch(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     grace: Duration,
 ) -> AppResult<(Vec<String>, usize)> {
     let mut tx = state.db.tenant_tx(tenant).await?;
     let cutoff = database_cutoff(&mut tx, grace).await?;
-    let locked: Vec<Vec<u8>> = sqlx::query_scalar(LOCK_UNREFERENCED_SQL)
+    let locked: Vec<Sha256> = sqlx::query_scalar(LOCK_UNREFERENCED_SQL)
         .bind(tenant)
         .bind(cutoff)
-        .bind(SWEEP_BATCH as i64)
+        .bind(sql_count(SWEEP_BATCH))
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("delete_unreferenced_batch")?;
     if locked.is_empty() {
         tx.rollback().await?;
         return Ok((Vec::new(), 0));
@@ -135,7 +142,8 @@ async fn delete_unreferenced_batch(
         .bind(&locked)
         .bind(cutoff)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("delete_unreferenced_batch")?;
     tx.commit().await?;
     Ok((keys, locked.len()))
 }
@@ -145,7 +153,7 @@ async fn delete_unreferenced_batch(
 /// were deleted; an object whose delete fails is logged and left for the next pass.
 pub async fn sweep_orphan_objects(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     grace: Duration,
 ) -> AppResult<usize> {
     let prefix = tenant_blob_prefix(&state.config.blobs.prefix, tenant);
@@ -163,7 +171,8 @@ pub async fn sweep_orphan_objects(
         .bind(tenant)
         .bind(&keys)
         .fetch_all(&mut *tx)
-        .await?;
+        .await
+        .db("sweep_orphan_objects")?;
         tx.rollback().await?;
         // Both sides in canonical form: a listing names keys the way object storage does.
         let known: HashSet<String> = known
@@ -174,7 +183,7 @@ pub async fn sweep_orphan_objects(
             match state.blobs.delete(key).await {
                 Ok(()) => deleted += 1,
                 Err(error) => {
-                    tracing::warn!(%error, key = key.as_str(), "orphan delete failed; the next pass will retry");
+                    tracing::warn!(error = %error_chain(&error), key = key.as_str(), "orphan delete failed; the next pass will retry");
                 }
             }
         }
@@ -183,7 +192,7 @@ pub async fn sweep_orphan_objects(
 }
 
 /// `snapshot_retention_days = 0` keeps only the last `snapshot_keep_last` per file.
-pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
+pub async fn prune_snapshots(state: &AppState, tenant: TenantId) -> AppResult<u64> {
     let settings = state.settings(tenant).await?;
     let retention = Duration::from_secs(u64::from(settings.snapshot_retention_days) * SECS_PER_DAY);
     let mut tx = state.db.tenant_tx(tenant).await?;
@@ -193,7 +202,8 @@ pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
         .bind(cutoff)
         .bind(i64::from(settings.snapshot_keep_last))
         .execute(&mut *tx)
-        .await?
+        .await
+        .db("prune_snapshots")?
         .rows_affected();
     tx.commit().await?;
     Ok(pruned)
@@ -202,7 +212,7 @@ pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
 /// Deletes idempotency results older than `retention`; returns how many.
 pub async fn prune_idempotency_keys(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     retention: Duration,
 ) -> AppResult<u64> {
     let mut tx = state.db.tenant_tx(tenant).await?;
@@ -211,7 +221,8 @@ pub async fn prune_idempotency_keys(
         .bind(tenant)
         .bind(cutoff)
         .execute(&mut *tx)
-        .await?
+        .await
+        .db("prune_idempotency_keys")?
         .rows_affected();
     tx.commit().await?;
     Ok(pruned)
@@ -219,48 +230,79 @@ pub async fn prune_idempotency_keys(
 
 /// Every tenant, every job. One tenant's failure is logged and does not stop the others.
 pub async fn run_once(state: &AppState) -> AppResult<()> {
-    let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tenants")
+    let tenants: Vec<TenantId> = sqlx::query_scalar("SELECT id FROM tenants")
         .fetch_all(state.db.pool())
-        .await?;
+        .await
+        .db("list_tenants")?;
     for tenant in tenants {
         if let Err(error) = run_for_tenant(state, tenant).await {
-            tracing::warn!(%error, %tenant, "background jobs failed for a tenant");
+            tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
         }
     }
     Ok(())
 }
 
 /// Pruning runs first, so blobs it frees are collected once their grace period has passed.
-async fn run_for_tenant(state: &AppState, tenant: Uuid) -> AppResult<()> {
+#[tracing::instrument(skip_all, fields(%tenant))]
+async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
     let jobs = &state.config.jobs;
     let pruned = prune_snapshots(state, tenant).await?;
-    let unreferenced_grace = Duration::from_secs(jobs.unreferenced_grace_secs);
-    let swept = sweep_unreferenced_blobs(state, tenant, unreferenced_grace).await?;
-    let orphan_grace = Duration::from_secs(jobs.orphan_grace_secs);
-    let orphans = sweep_orphan_objects(state, tenant, orphan_grace).await?;
-    let idempotency_retention = Duration::from_secs(jobs.idempotency_retention_secs);
-    let keys = prune_idempotency_keys(state, tenant, idempotency_retention).await?;
+    let swept = sweep_unreferenced_blobs(state, tenant, jobs.unreferenced_grace).await?;
+    let orphans = sweep_orphan_objects(state, tenant, jobs.orphan_grace).await?;
+    let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
     if pruned > 0 || swept > 0 || orphans > 0 || keys > 0 {
-        tracing::info!(%tenant, pruned, swept, orphans, keys, "background jobs");
+        tracing::info!(pruned, swept, orphans, keys, "background jobs");
     }
     Ok(())
 }
 
-/// The periodic loop. Only `app::serve` starts it.
-pub fn spawn(state: AppState) {
-    if !state.config.jobs.enabled {
-        return;
+/// The running periodic loop, so shutdown can end it between passes.
+pub struct JobsHandle {
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl JobsHandle {
+    /// Ends the loop after the pass in progress (at most `JOBS_STOP_GRACE`), then returns. An
+    /// abandoned pass's leader session ends when the process exits, which releases the lock.
+    pub async fn stop(self) {
+        let _ = self.stop.send(true);
+        let abort = self.task.abort_handle();
+        match tokio::time::timeout(JOBS_STOP_GRACE, self.task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "the background jobs loop ended abnormally"),
+            Err(_) => {
+                tracing::warn!("a background pass did not finish in time; abandoning it");
+                abort.abort();
+            }
+        }
     }
-    tokio::spawn(async move {
-        let period = Duration::from_secs(state.config.jobs.interval_secs);
-        let mut interval = tokio::time::interval(period);
+}
+
+/// The periodic loop, or `None` when jobs are disabled. Only `app::serve` starts it. The stop
+/// signal is checked between passes only, so a running pass finishes and releases the lock.
+pub fn spawn(state: AppState) -> Option<JobsHandle> {
+    if !state.config.jobs.enabled {
+        return None;
+    }
+    let (stop, mut stopped) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(state.config.jobs.interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                // The first tick is ready at once; a requested stop must never start a pass.
+                biased;
+                _ = stopped.changed() => return,
+                _ = interval.tick() => {}
+            }
             let pass_state = state.clone();
-            lead_pass(&state.db, async move { run_once(&pass_state).await }).await;
+            let pass = async move { run_once(&pass_state).await }
+                .instrument(tracing::info_span!("jobs_pass"));
+            lead_pass(&state.db, pass).await;
         }
     });
+    Some(JobsHandle { stop, task })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,19 +326,19 @@ pub async fn lead_pass(
         Ok(Some(leader)) => leader,
         Ok(None) => return PassOutcome::NotLeader,
         Err(error) => {
-            tracing::warn!(%error, "could not try the job leader lock");
+            tracing::warn!(error = %error.report(), "could not try the job leader lock");
             return PassOutcome::NotLeader;
         }
     };
     match tokio::spawn(pass).await {
         Ok(Ok(())) => {
             if let Err(error) = release_lead(leader).await {
-                tracing::warn!(%error, "failed to release the job leader lock");
+                tracing::warn!(error = %error.report(), "failed to release the job leader lock");
             }
             PassOutcome::Completed
         }
         Ok(Err(error)) => {
-            tracing::warn!(%error, "background jobs failed");
+            tracing::warn!(error = %error.report(), "background jobs failed");
             abandon_lead(leader).await;
             PassOutcome::Failed
         }

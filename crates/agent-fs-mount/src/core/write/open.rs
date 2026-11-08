@@ -2,13 +2,14 @@ use std::io;
 use std::sync::Arc;
 
 use agent_fs_client::{WriteCondition, reqwest};
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, parse_etag};
+use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
-use crate::attr::{Entry, Ino, Kind, OpenMode, Opened, file_size};
+use crate::attr::{Entry, Fh, Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::{WriteBuffer, WriteState};
 use crate::content::ContentKey;
 use crate::core::virtual_node::refuse_virtual;
@@ -16,7 +17,8 @@ use crate::core::{Handle, MountCore, OwnChange, RecordOnFailure};
 use crate::errno::{Errno, Op};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
-use crate::names::join_errno;
+
+use super::RECORD_WITHOUT_ETAG;
 
 impl MountCore {
     /// Spec "Creating": a plain create lives in this mount until its first upload; an
@@ -32,7 +34,7 @@ impl MountCore {
         refuse_virtual(parent, name)?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
-        let path = parent_path.join(name).map_err(join_errno)?;
+        let path = parent_path.join(name)?;
 
         let buffer = self.new_buffer(&path)?;
         let (state, server_record) = if mode.exclusive {
@@ -41,13 +43,13 @@ impl MountCore {
         } else {
             (self.create_local(&path, buffer), None)
         };
-        let ino = state.ino;
+        let ino = state.ino();
         // Installing a write state happens under the file's InodeLock (Concurrency model
         // rule 1), even though a new name rarely has one yet.
         let inode = self.lock_inode(ino).await;
         self.inner
             .files
-            .set_served_etag(ino, state.base_etag.clone());
+            .set_served_etag(ino, state.base_etag().cloned());
         let state = self.install_write(&inode, state);
         let fh = self.insert_write_handle(ino, state, mode);
         // The kernel caches this answer: it carries the times later `getattr`s report.
@@ -86,22 +88,18 @@ impl MountCore {
         let base_etag = meta.etag.clone();
         let record = meta.clone().into_inner();
         self.apply_own_change(path, OwnChange::Created { meta });
-        let ino = self.inner.inodes.lock().unwrap().ino_for(path, Kind::File);
-        Ok((WriteState::new(ino, buffer, base_etag), record))
+        let ino = self.inner.inodes.lock().ino_for(path, Kind::File);
+        Ok((WriteState::on_server(ino, buffer, base_etag), record))
     }
 
     /// A plain create: an empty, dirty file that only this mount knows until its first upload.
     fn create_local(&self, path: &FsPath, buffer: WriteBuffer) -> WriteState {
-        let ino =
-            self.inner
-                .inodes
-                .lock()
-                .unwrap()
-                .add_local(path, Kind::File, Origin::PendingCreate);
-        let mut state = WriteState::new(ino, buffer, None);
-        state.mark_dirty();
-        state.on_server = false;
-        state
+        let ino = self
+            .inner
+            .inodes
+            .lock()
+            .add_local(path, Kind::File, Origin::PendingCreate);
+        WriteState::plain_create(ino, buffer)
     }
 
     /// Spec "Writing": every write handle on a file in this mount shares one buffer. The
@@ -144,7 +142,7 @@ impl MountCore {
         ino: Ino,
         state: Arc<AsyncMutex<WriteState>>,
         mode: OpenMode,
-    ) -> u64 {
+    ) -> Fh {
         self.insert_handle(Handle::Write {
             ino,
             state,
@@ -160,13 +158,13 @@ impl MountCore {
         state: &mut WriteState,
         mode: OpenMode,
     ) -> Result<(), Errno> {
-        debug_assert_eq!(inode.ino(), state.ino);
+        debug_assert_eq!(inode.ino(), state.ino());
         if mode.truncate {
             self.truncate_buffer(inode, state, 0).await?;
         } else if mode.read {
             self.switch_to_whole(state).await?;
         }
-        state.handles += 1;
+        state.join_handle();
         Ok(())
     }
 
@@ -186,29 +184,32 @@ impl MountCore {
             Kind::Symlink => return Err(Errno::ELOOP),
             Kind::File => {}
         }
-        let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
+        let base_etag = self.base_etag_for(ino, meta.etag.as_ref());
         let mut buffer = self.new_buffer(&path)?;
         if mode.truncate {
-            let mut state = WriteState::new(ino, buffer, base_etag);
-            state.mark_dirty();
+            let state = WriteState::truncated(ino, buffer, base_etag);
             return Ok(self.install_write(inode, state));
         }
         if mode.append && !mode.read {
-            let mut state = WriteState::new(ino, buffer, base_etag);
-            state.start_append(file_size(&meta));
+            // An append is conditional on its base, so a record without a version cannot be
+            // appended to.
+            let Some(base_etag) = base_etag else {
+                return Err(self.log_failure(Op::Append, &path, Errno::EIO, RECORD_WITHOUT_ETAG));
+            };
+            let state = WriteState::appending(ino, buffer, file_size(&meta), base_etag);
             return Ok(self.install_write(inode, state));
         }
         // Pinned to the version this open saw (`meta`), never the whole file in memory.
-        let etag = meta.etag.clone().ok_or(Errno::EIO)?;
+        let etag = self.etag_of(&path, &meta)?;
         self.load_into(&path, &etag, file_size(&meta), &mut buffer)
             .await?;
         if !mode.read {
-            return Ok(self.install_write(inode, WriteState::new(ino, buffer, base_etag)));
+            return Ok(self.install_write(inode, WriteState::on_server(ino, buffer, base_etag)));
         }
         // A readable handle shows the program this version: the mount (one actor) has read
         // it, so it is the base of the next save.
         self.inner.files.set_served_etag(ino, Some(etag.clone()));
-        Ok(self.install_write(inode, WriteState::new(ino, buffer, Some(etag))))
+        Ok(self.install_write(inode, WriteState::on_server(ino, buffer, Some(etag))))
     }
 
     /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when
@@ -218,7 +219,7 @@ impl MountCore {
     pub(crate) async fn load_into(
         &self,
         path: &FsPath,
-        etag: &str,
+        etag: &ETag,
         len: u64,
         buffer: &mut WriteBuffer,
     ) -> Result<(), Errno> {
@@ -227,7 +228,7 @@ impl MountCore {
         if len == 0 {
             return Ok(());
         }
-        if let Some((node, version)) = parse_etag(etag)
+        if let Some((node, version)) = etag.current_version()
             && let Some(mut file) = self.inner.content.get(&ContentKey::whole(node, version))
         {
             return buffer.copy_from(&mut file, len).map_err(local);

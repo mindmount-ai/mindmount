@@ -1,12 +1,9 @@
 use std::time::Instant;
 
-use agent_fs_proto::error::ErrorCode;
 use sqlx::PgConnection;
 
 use crate::config::SearchLimits;
-use crate::error::{AppError, AppResult};
-
-const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
+use crate::error::{AppError, AppResult, DbContext, is_statement_timeout};
 
 /// When a search, tree walk or change-log read that starts now must stop.
 pub fn search_deadline(limits: &SearchLimits) -> Instant {
@@ -34,7 +31,8 @@ pub async fn limit_statement_time(
     sqlx::query("SELECT set_config('statement_timeout', $1, true)")
         .bind(millis)
         .execute(&mut *conn)
-        .await?;
+        .await
+        .db("limit_statement_time")?;
     Ok(BudgetOutcome::Within)
 }
 
@@ -48,14 +46,8 @@ pub fn within_budget<T>(result: Result<T, sqlx::Error>) -> AppResult<Option<T>> 
     }
 }
 
-fn is_statement_timeout(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|db| db.code())
-        .is_some_and(|code| code == STATEMENT_TIMEOUT_SQLSTATE)
-}
-
-/// A statement timeout already turned into an `AppError` (a 503) by a shared helper.
-pub fn ran_out_of_time(error: &AppError, deadline: Instant) -> bool {
-    error.code == ErrorCode::Unavailable && Instant::now() >= deadline
+/// A statement timeout that a shared helper already turned into an `AppError`. `From<sqlx::Error>`
+/// marks it, so a pool timeout or any other 503 is not mistaken for a spent budget.
+pub fn ran_out_of_time(error: &AppError) -> bool {
+    error.is_statement_timeout()
 }

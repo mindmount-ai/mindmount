@@ -6,13 +6,13 @@ use agent_fs_proto::error::ErrorCode;
 use agent_fs_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, build_blob_store,
 };
+use agent_fs_server::error::AppError;
 use agent_fs_server::ingest::{IngestLimits, Stored, ingest};
+use agent_fs_server::store::ids::{Sha256, TenantId};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
 
@@ -28,16 +28,12 @@ fn limits(inline_max: usize, max_file_bytes: u64) -> IngestLimits {
 fn chunks(
     data: &[u8],
     size: usize,
-) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Unpin {
+) -> impl futures::Stream<Item = Result<Bytes, AppError>> + Unpin {
     futures::stream::iter(
         data.chunks(size)
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect::<Vec<_>>(),
     )
-}
-
-fn sha(data: &[u8]) -> [u8; 32] {
-    Sha256::digest(data).into()
 }
 
 fn real_store() -> Arc<dyn BlobStore> {
@@ -138,7 +134,7 @@ async fn small_text_is_inline_and_hashed() {
     let result = ingest(
         chunks(data, 3),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         None,
         &slots,
@@ -146,7 +142,7 @@ async fn small_text_is_inline_and_hashed() {
     .await
     .unwrap();
     assert!(matches!(result.stored, Stored::Inline(ref text) if text == "hello ünïcode"));
-    assert_eq!(result.sha256, sha(data));
+    assert_eq!(result.sha256, Sha256::of(data));
     assert_eq!(result.size, data.len() as u64);
 }
 
@@ -159,7 +155,7 @@ async fn binary_and_large_text_become_blobs() {
     let result = ingest(
         chunks(&binary, 2),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         None,
         &slots,
@@ -172,7 +168,7 @@ async fn binary_and_large_text_become_blobs() {
     let result = ingest(
         chunks(large.as_bytes(), 700),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         None,
         &slots,
@@ -191,7 +187,7 @@ async fn binary_and_large_text_become_blobs() {
         .await
         .unwrap();
     assert_eq!(stored, large.as_bytes());
-    assert_eq!(result.sha256, sha(large.as_bytes()));
+    assert_eq!(result.sha256, Sha256::of(large.as_bytes()));
 }
 
 #[tokio::test]
@@ -202,7 +198,7 @@ async fn utf8_with_nul_becomes_a_blob() {
     let result = ingest(
         chunks(data, 3),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         None,
         &slots,
@@ -232,12 +228,11 @@ async fn writes_to_the_blob_store_never_exceed_the_part_size() {
         part_bytes: 1000,
         ..limits(10, 1 << 20)
     };
-    let one_big_chunk =
-        futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(data.clone()))]);
+    let one_big_chunk = futures::stream::iter(vec![Ok::<_, AppError>(Bytes::from(data.clone()))]);
     let result = ingest(
         one_big_chunk,
         &store,
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &small_parts,
         None,
         &slots,
@@ -257,7 +252,7 @@ async fn oversized_upload_is_rejected_while_streaming() {
     let error = ingest(
         chunks(&data, 1000),
         &store,
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(100, 5_000),
         None,
         &slots,
@@ -275,9 +270,9 @@ async fn digest_mismatch_is_rejected() {
     let error = ingest(
         chunks(b"abc", 3),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
-        Some([0; 32]),
+        Some(Sha256::from_bytes([0; 32])),
         &slots,
     )
     .await
@@ -293,9 +288,9 @@ async fn digest_mismatch_on_a_blob_completes_no_object() {
     let error = ingest(
         chunks(&data, 700),
         &store,
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(100, 1 << 20),
-        Some([0; 32]),
+        Some(Sha256::from_bytes([0; 32])),
         &slots,
     )
     .await
@@ -310,12 +305,14 @@ async fn interrupted_stream_fails_and_aborts() {
     let slots = Semaphore::new(1);
     let body = futures::stream::iter(vec![
         Ok(Bytes::from(vec![b'x'; 2000])),
-        Err(std::io::Error::other("connection reset")),
+        Err(AppError::invalid_request(
+            "upload interrupted: connection reset",
+        )),
     ]);
     let error = ingest(
         body,
         &store,
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(100, 1 << 20),
         None,
         &slots,
@@ -323,5 +320,29 @@ async fn interrupted_stream_fails_and_aborts() {
     .await
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_upload_aborted(&store);
+}
+
+/// A fault of the source that is not the client's (the current content of an append)
+/// reaches the caller as it is, not as a 400.
+#[tokio::test]
+async fn a_storage_error_in_the_stream_passes_through_unchanged() {
+    let store = RecordingStore::new();
+    let slots = Semaphore::new(1);
+    let body = futures::stream::iter(vec![
+        Ok(Bytes::from(vec![b'x'; 2000])),
+        Err(AppError::unavailable("object storage unavailable")),
+    ]);
+    let error = ingest(
+        body,
+        &store,
+        TenantId::new_v4(),
+        &limits(100, 1 << 20),
+        None,
+        &slots,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
     assert_upload_aborted(&store);
 }

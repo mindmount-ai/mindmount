@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use agent_fs_server::app::serve_on;
-use agent_fs_server::auth::{Authenticate, Caller};
+use agent_fs_server::auth::{Authenticate, Identity};
 use agent_fs_server::config::AuthMode;
 use agent_fs_server::error::AppResult;
 use axum::http::HeaderMap;
@@ -327,7 +327,7 @@ struct CountingAuthenticator {
 
 #[async_trait::async_trait]
 impl Authenticate for CountingAuthenticator {
-    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Identity> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.authenticate(headers).await
     }

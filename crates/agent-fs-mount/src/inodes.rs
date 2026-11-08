@@ -72,7 +72,7 @@ impl InodeTable {
             return ino;
         }
         let ino = self.next;
-        self.next += 1;
+        self.next.0 += 1;
         self.by_path.insert(path.clone(), ino);
         self.by_ino.insert(
             ino,

@@ -12,6 +12,7 @@ use agent_fs_proto::api::{
     EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest, ReadBatchRequest,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{ETag, Version};
 use axum::Router;
 use axum::body::Body as AxumBody;
 use axum::extract::Request;
@@ -20,7 +21,7 @@ use axum::response::IntoResponse;
 use common::{ADMIN_SCOPES, TestApp, p};
 
 fn client(app: &TestApp) -> Client {
-    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone()))
+    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
 }
 
 #[tokio::test]
@@ -43,7 +44,8 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
         },
         ..Default::default()
     };
-    let fs = Client::with_config(format!("http://{addr}"), Auth::Bearer("t".into()), config);
+    let fs =
+        Client::with_config(format!("http://{addr}"), Auth::Bearer("t".into()), config).unwrap();
     let started = std::time::Instant::now();
 
     let edit = fs
@@ -96,7 +98,7 @@ async fn round_trips_every_file_operation() {
         .put(&p("/docs/a.md"), "hello world", Some("text/markdown"))
         .await
         .unwrap();
-    assert_eq!(created.version, Some(1));
+    assert_eq!(created.version, Some(Version::new(1)));
     assert_eq!(
         fs.read(&p("/docs/a.md")).await.unwrap().as_ref(),
         b"hello world"
@@ -121,7 +123,7 @@ async fn round_trips_every_file_operation() {
         replace_all: false,
         if_version: None,
     };
-    assert_eq!(fs.edit(&edit).await.unwrap().version, Some(2));
+    assert_eq!(fs.edit(&edit).await.unwrap().version, Some(Version::new(2)));
     fs.move_path(&p("/docs/a.md"), &p("/docs/b.md"), false)
         .await
         .unwrap();
@@ -281,7 +283,7 @@ async fn reads_retry_transient_failures() {
         }
     })
     .await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"ok");
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
@@ -289,7 +291,7 @@ async fn reads_retry_transient_failures() {
 #[tokio::test]
 async fn reads_give_up_after_the_attempt_limit() {
     let (url, seen) = stub(|_, _| unavailable()).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     let error = fs.read(&p("/a")).await.unwrap_err();
     assert_eq!(error.status(), Some(503));
     assert_eq!(seen.lock().unwrap().len(), 3);
@@ -298,7 +300,7 @@ async fn reads_give_up_after_the_attempt_limit() {
 #[tokio::test]
 async fn client_errors_are_not_retried() {
     let (url, seen) = stub(|_, _| (StatusCode::NOT_FOUND, String::new())).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap_err().status(), Some(404));
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
@@ -306,7 +308,7 @@ async fn client_errors_are_not_retried() {
 #[tokio::test]
 async fn unconditional_writes_are_not_retried() {
     let (url, seen) = stub(|_, _| unavailable()).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(
         fs.put(&p("/a"), "x", None).await.unwrap_err().status(),
         Some(503)
@@ -325,7 +327,7 @@ async fn a_slow_metadata_call_times_out() {
         request_timeout: Duration::from_millis(100),
         ..fast_config(1)
     };
-    let fs = Client::with_config(url, open_auth(), config);
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
     let started = std::time::Instant::now();
     let error = fs.stat(&p("/a")).await.unwrap_err();
     assert!(matches!(error, ClientError::Timeout), "{error:?}");
@@ -344,7 +346,7 @@ async fn a_search_outlives_the_metadata_deadline() {
         search_timeout: Duration::from_secs(2),
         ..fast_config(1)
     };
-    let fs = Client::with_config(url, open_auth(), config);
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
     let glob = fs
         .glob(&GlobRequest {
             path: p("/"),
@@ -393,7 +395,7 @@ async fn a_changed_token_file_is_read_again() {
     let file = token_file.0.clone();
     let valid = issuer.token(&app.tenant, "agent", ADMIN_SCOPES, None);
     std::fs::write(&file, &valid).unwrap();
-    let fs = Client::new(app.base_url.clone(), Auth::TokenFile(file.clone()));
+    let fs = Client::new(app.base_url.clone(), Auth::TokenFile(file.clone())).unwrap();
     fs.stat(&p("/")).await.unwrap();
 
     write_with_mtime(&file, "not-a-token", at_second(1));
@@ -417,7 +419,7 @@ async fn a_401_reads_the_token_file_again_and_retries_once() {
     let file = token_file.0.clone();
     std::fs::write(&file, "old").unwrap();
     let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
-    let fs = Client::with_config(url, Auth::TokenFile(file.clone()), fast_config(1));
+    let fs = Client::with_config(url, Auth::TokenFile(file.clone()), fast_config(1)).unwrap();
 
     assert_eq!(fs.read(&p("/a")).await.unwrap_err().status(), Some(401));
     assert_eq!(*seen.lock().unwrap(), ["Bearer old", "Bearer old"]);
@@ -477,7 +479,7 @@ async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicU
 #[tokio::test]
 async fn a_body_cut_off_after_the_headers_is_retried() {
     let (url, served) = breaks_after_headers(2, Break::Cut).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
     assert_eq!(served.load(Ordering::SeqCst), 3);
 }
@@ -489,7 +491,7 @@ async fn a_body_that_stalls_after_the_headers_is_retried() {
         stall_timeout: Duration::from_millis(200),
         ..fast_config(2)
     };
-    let fs = Client::with_config(url, open_auth(), config);
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
@@ -497,7 +499,7 @@ async fn a_body_that_stalls_after_the_headers_is_retried() {
 #[tokio::test]
 async fn an_unconditional_write_is_not_retried_after_a_cut_body() {
     let (url, served) = breaks_after_headers(1, Break::Cut).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     let error = fs.put(&p("/a"), "x", None).await.unwrap_err();
     assert!(matches!(error, ClientError::Http(_)), "{error:?}");
     assert_eq!(served.load(Ordering::SeqCst), 1);
@@ -517,7 +519,7 @@ async fn an_upload_may_take_longer_than_the_stall_timeout_to_be_answered() {
         stall_timeout: Duration::from_millis(200),
         ..fast_config(1)
     };
-    let fs = Client::with_config(url, open_auth(), config);
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
     let started = std::time::Instant::now();
     fs.put(&p("/a"), "x", None).await.unwrap();
     assert!(started.elapsed() > Duration::from_millis(500));
@@ -568,9 +570,9 @@ async fn conditional_and_ranged_reads() {
     assert_eq!(stale.code(), Some(ErrorCode::VersionConflict));
 }
 
-fn if_match(tag: &str) -> WriteOptions {
+fn if_match(tag: &ETag) -> WriteOptions {
     WriteOptions {
-        condition: WriteCondition::IfMatch(tag.to_owned()),
+        condition: WriteCondition::IfMatch(tag.clone()),
         ..WriteOptions::default()
     }
 }
@@ -586,7 +588,7 @@ async fn conditional_writes_report_conflicts() {
         .put_with(&p("/w.md"), "v2".into(), &if_match(&etag))
         .await
         .unwrap();
-    assert_eq!(second.version, Some(2));
+    assert_eq!(second.version, Some(Version::new(2)));
     let stale = fs
         .put_with(&p("/w.md"), "v3".into(), &if_match(&etag))
         .await
@@ -690,6 +692,7 @@ fn through(proxy: &str, app: &TestApp) -> Client {
         Auth::open(app.tenant.clone()),
         fast_config(3),
     )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -714,7 +717,7 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
         .put_with(&p("/l.md"), "v2".into(), &options)
         .await
         .unwrap();
-    assert_eq!(written.version, Some(2));
+    assert_eq!(written.version, Some(Version::new(2)));
     assert_eq!(lost.load(Ordering::SeqCst), 2);
 
     let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::POST, Loss::Status).await;
@@ -724,12 +727,12 @@ async fn a_lost_write_response_is_answered_by_the_retry() {
             &p("/l.md"),
             "+".into(),
             2,
-            written.etag.as_deref().unwrap(),
+            written.etag.as_ref().unwrap(),
             Uuid::new_v4(),
         )
         .await
         .unwrap();
-    assert_eq!(appended.version, Some(3));
+    assert_eq!(appended.version, Some(Version::new(3)));
     assert_eq!(direct.read(&p("/l.md")).await.unwrap().as_ref(), b"v2+");
 
     let (proxy, _) = lossy_proxy(app.base_url.clone(), Method::DELETE, Loss::Status).await;
@@ -765,7 +768,11 @@ async fn a_keyed_write_whose_response_body_is_cut_is_answered_by_the_retry() {
         .put_with(&p("/c.md"), "v2".into(), &options)
         .await
         .unwrap();
-    assert_eq!(written.version, Some(2), "the replayed first result");
+    assert_eq!(
+        written.version,
+        Some(Version::new(2)),
+        "the replayed first result"
+    );
     assert_eq!(seen.load(Ordering::SeqCst), 2, "sent twice, applied once");
     assert_eq!(direct.read(&p("/c.md")).await.unwrap().as_ref(), b"v2");
 }

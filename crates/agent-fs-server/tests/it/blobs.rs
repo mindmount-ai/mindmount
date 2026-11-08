@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use agent_fs_server::blobs::{BlobKey, ByteRange, build_blob_store};
 use agent_fs_server::config::{BlobBackend, BlobConfig, UploadLimits};
+use agent_fs_server::store::ids::TenantId;
 use bytes::Bytes;
 use futures::TryStreamExt;
-use uuid::Uuid;
 
 fn store() -> std::sync::Arc<dyn agent_fs_server::blobs::BlobStore> {
     let env = common::env();
@@ -14,7 +14,7 @@ fn store() -> std::sync::Arc<dyn agent_fs_server::blobs::BlobStore> {
         backend: BlobBackend::S3,
         bucket: env.bucket.clone(),
         region: "us-east-1".into(),
-        endpoint: Some(env.s3_endpoint.clone()),
+        endpoint: Some(env.s3_endpoint.parse().expect("the S3 endpoint is a URL")),
         force_path_style: true,
         prefix: "test".into(),
     };
@@ -28,7 +28,7 @@ fn pattern(len: usize) -> Vec<u8> {
 #[tokio::test]
 async fn uploads_in_parts_and_reads_back() {
     let store = store();
-    let key = BlobKey::for_new_blob("test", Uuid::new_v4());
+    let key = BlobKey::for_new_blob("test", TenantId::new_v4());
     let data = pattern(20 * 1024 * 1024);
 
     let mut upload = store.start_upload(&key).await.unwrap();
@@ -69,7 +69,7 @@ async fn uploads_in_parts_and_reads_back() {
 #[tokio::test]
 async fn abort_leaves_no_object() {
     let store = store();
-    let key = BlobKey::for_new_blob("test", Uuid::new_v4());
+    let key = BlobKey::for_new_blob("test", TenantId::new_v4());
     let mut upload = store.start_upload(&key).await.unwrap();
     upload.write(Bytes::from_static(b"partial")).await.unwrap();
     upload.abort().await.unwrap();
@@ -79,7 +79,7 @@ async fn abort_leaves_no_object() {
 #[tokio::test]
 async fn delete_is_idempotent_and_presign_names_the_key() {
     let store = store();
-    let key = BlobKey::for_new_blob("test", Uuid::new_v4());
+    let key = BlobKey::for_new_blob("test", TenantId::new_v4());
     let mut upload = store.start_upload(&key).await.unwrap();
     upload.write(Bytes::from_static(b"hello")).await.unwrap();
     upload.finish().await.unwrap();

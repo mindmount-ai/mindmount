@@ -3,10 +3,10 @@ use std::time::Instant;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-use crate::attr::{Attr, DirItem, Ino, Kind, ROOT_INO};
+use crate::attr::{Attr, DirItem, Fh, Ino, Kind, ROOT_INO};
 use crate::errno::{Errno, Op, is_not_found};
 use crate::inodes::Origin;
-use crate::names::{STATUS_DIR_NAME, join_errno};
+use crate::names::STATUS_DIR_NAME;
 use crate::remote::Fresh;
 
 use super::{MountCore, RecordOnFailure, VirtualNode};
@@ -20,7 +20,7 @@ struct Listed {
 impl MountCore {
     /// Lists the folder now (spec: each `opendir` re-lists) and keeps the result for
     /// `readdir`/`readdirplus`, which page through it by offset.
-    pub async fn opendir(&self, ino: Ino) -> Result<u64, Errno> {
+    pub async fn opendir(&self, ino: Ino) -> Result<Fh, Errno> {
         let mut entries = if VirtualNode::from_ino(ino) == Some(VirtualNode::StatusDir) {
             VirtualNode::STATUS_DIR_FILES
                 .into_iter()
@@ -60,13 +60,13 @@ impl MountCore {
             })
             .collect();
         let fh = self.new_fh();
-        self.inner.dirs.lock().unwrap().insert(fh, items);
+        self.inner.dirs.insert(fh, items);
         Ok(fh)
     }
 
     /// Every item from `offset` on (tests and small listings; the adapter pages with
     /// `readdir_each`).
-    pub fn readdir(&self, fh: u64, offset: u64) -> Result<Vec<DirItem>, Errno> {
+    pub fn readdir(&self, fh: Fh, offset: u64) -> Result<Vec<DirItem>, Errno> {
         let mut items = Vec::new();
         self.readdir_each(fh, offset, |item| {
             items.push(item.clone());
@@ -79,28 +79,30 @@ impl MountCore {
     /// reply buffer is full), so one call copies only what fits in one reply.
     pub fn readdir_each(
         &self,
-        fh: u64,
+        fh: Fh,
         offset: u64,
         mut add: impl FnMut(&DirItem) -> bool,
     ) -> Result<(), Errno> {
-        let dirs = self.inner.dirs.lock().unwrap();
-        let items = dirs.get(&fh).ok_or(Errno::EBADF)?;
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        for item in items.iter().skip(start) {
-            if add(item) {
-                break;
-            }
-        }
-        Ok(())
+        self.inner
+            .dirs
+            .visit(fh, |items| {
+                for item in items.iter().skip(start) {
+                    if add(item) {
+                        break;
+                    }
+                }
+            })
+            .ok_or(Errno::EBADF)
     }
 
-    pub fn releasedir(&self, fh: u64) {
-        self.inner.dirs.lock().unwrap().remove(&fh);
+    pub fn releasedir(&self, fh: Fh) {
+        self.inner.dirs.remove(fh);
     }
 
     async fn folder_entries(&self, ino: Ino) -> Result<Vec<Listed>, Errno> {
         let (path, kind, origin) = {
-            let inodes = self.inner.inodes.lock().unwrap();
+            let inodes = self.inner.inodes.lock();
             let inode = inodes.get(ino).ok_or(Errno::ENOENT)?;
             (inode.path.clone(), inode.kind, inode.origin)
         };
@@ -117,11 +119,7 @@ impl MountCore {
         if self.lists_anything_on_server(&path, &entries) {
             // The folder, and so every folder above it, holds something on the server now:
             // should another client empty them later, they vanish (spec "Folders").
-            self.inner
-                .inodes
-                .lock()
-                .unwrap()
-                .forget_emptied_up_to(&path);
+            self.inner.inodes.lock().forget_emptied_up_to(&path);
         }
         self.keep_emptied_children(&path, &entries);
         self.adopt_local_folders_on_server(&path, &entries);
@@ -185,7 +183,7 @@ impl MountCore {
         if self.is_status_folder(folder, &meta.name) {
             return Ok(());
         }
-        let child = folder.join(&meta.name).map_err(join_errno)?;
+        let child = folder.join(&meta.name)?;
         let name = meta.name.clone();
         let attr = self.record_meta(&child, meta, sent_at);
         entries.push(Listed { name, attr });
@@ -201,18 +199,14 @@ impl MountCore {
     /// stored is on the server, so its note goes. A listed one without a record was answered
     /// before this mount's own change, which may have emptied it since: the note stays.
     fn keep_emptied_children(&self, folder: &FsPath, entries: &[Listed]) {
-        let noted = self.inner.inodes.lock().unwrap().emptied_children(folder);
+        let noted = self.inner.inodes.lock().emptied_children(folder);
         for child in noted {
             if !entries.iter().any(|listed| listed.name == child.name()) {
                 self.keep_emptied_folder(&child);
                 continue;
             }
             if self.has_record(&child) {
-                self.inner
-                    .inodes
-                    .lock()
-                    .unwrap()
-                    .forget_emptied_up_to(&child);
+                self.inner.inodes.lock().forget_emptied_up_to(&child);
             }
         }
     }
@@ -220,7 +214,7 @@ impl MountCore {
     /// A listed entry whose record was stored was answered after this mount's own changes
     /// (an outdated answer is not stored), so it is on the server now.
     fn has_record(&self, path: &FsPath) -> bool {
-        self.inner.meta.lock().unwrap().latest(path).is_some()
+        self.inner.meta.lock().latest(path).is_some()
     }
 
     fn lists_anything_on_server(&self, folder: &FsPath, entries: &[Listed]) -> bool {
@@ -234,7 +228,7 @@ impl MountCore {
     /// A local folder the listing shows as a server folder (another client wrote inside it)
     /// is listed from the server from now on, so their files show up.
     fn adopt_local_folders_on_server(&self, folder: &FsPath, entries: &[Listed]) {
-        let locals = self.inner.inodes.lock().unwrap().local_children(folder);
+        let locals = self.inner.inodes.lock().local_children(folder);
         for ino in locals {
             let Ok(child) = self.path_of(ino) else {
                 continue;
@@ -243,17 +237,13 @@ impl MountCore {
                 .iter()
                 .any(|listed| listed.name == child.name() && listed.attr.kind == Kind::Dir);
             if listed_as_folder && self.has_record(&child) {
-                self.inner
-                    .inodes
-                    .lock()
-                    .unwrap()
-                    .mark_folder_on_server(&child);
+                self.inner.inodes.lock().mark_folder_on_server(&child);
             }
         }
     }
 
     fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<Listed>) {
-        let locals = self.inner.inodes.lock().unwrap().local_children(path);
+        let locals = self.inner.inodes.lock().local_children(path);
         for ino in locals {
             let Ok(child) = self.path_of(ino) else {
                 continue;
@@ -276,7 +266,7 @@ impl MountCore {
         if ino == ROOT_INO || VirtualNode::from_ino(ino) == Some(VirtualNode::StatusDir) {
             return ROOT_INO;
         }
-        let inodes = self.inner.inodes.lock().unwrap();
+        let inodes = self.inner.inodes.lock();
         inodes
             .get(ino)
             .and_then(|inode| inode.path.parent())

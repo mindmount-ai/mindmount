@@ -1,11 +1,13 @@
 use std::io::{self, Write};
+use std::path::PathBuf;
 
+use agent_fs_client::Client;
 use agent_fs_client::reqwest::Body;
-use agent_fs_client::{Client, Uuid};
 use agent_fs_proto::api::{
     DeleteFolderResponse, EditRequest, LookupRequest, LookupResponse, MoveResponse,
     SetMetadataRequest, TreeResponse,
 };
+use agent_fs_proto::ids::{NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use agent_fs_proto::wire::TreeQuery;
@@ -29,7 +31,7 @@ pub enum FileCommand {
         at: Option<i64>,
     },
     /// Upload a local file ("-" for stdin).
-    Put { local: String, remote: FsPath },
+    Put { local: PathBuf, remote: FsPath },
     /// Move or rename.
     Mv {
         from: FsPath,
@@ -80,7 +82,7 @@ pub enum FileCommand {
     #[command(group(clap::ArgGroup::new("by").required(true).multiple(true).args(["ids", "keys"])))]
     Lookup {
         #[arg(long = "id")]
-        ids: Vec<Uuid>,
+        ids: Vec<NodeId>,
         #[arg(long = "key")]
         keys: Vec<String>,
     },
@@ -116,12 +118,12 @@ impl Respond for FileCommand {
             }
             Self::Cat { paths, at } => super::cat::cat(client, printer, paths, at).await,
             Self::Put { local, remote } => {
-                let body = if local == STDIN_MARKER {
+                let body = if local.as_os_str() == STDIN_MARKER {
                     Body::wrap_stream(ReaderStream::new(tokio::io::stdin()))
                 } else {
                     let file = tokio::fs::File::open(&local)
                         .await
-                        .with_context(|| format!("cannot open local file {local}"))?;
+                        .with_context(|| format!("cannot open local file {}", local.display()))?;
                     Body::wrap_stream(ReaderStream::new(file))
                 };
                 printer.print(&Written(client.put(&remote, body, None).await?))
@@ -139,7 +141,7 @@ impl Respond for FileCommand {
                 limit,
             } => {
                 let query = TreeQuery {
-                    path: path.as_str().to_owned(),
+                    path,
                     depth,
                     per_dir,
                     limit,
@@ -158,7 +160,7 @@ impl Respond for FileCommand {
                     old,
                     new,
                     replace_all,
-                    if_version,
+                    if_version: if_version.map(Version::new),
                 };
                 printer.print(&Written(client.edit(&request).await?))
             }
@@ -184,7 +186,7 @@ impl Respond for FileCommand {
                 let request = SetMetadataRequest {
                     path,
                     metadata,
-                    if_version,
+                    if_version: if_version.map(Version::new),
                 };
                 printer.print(&Written(client.set_metadata(&request).await?))
             }
@@ -215,7 +217,7 @@ impl Text for ListResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
-            writeln!(out, "{}\t{size}\t{}", entry.kind.as_str(), entry.name)?;
+            writeln!(out, "{}\t{size}\t{}", entry.kind, entry.name)?;
         }
         Ok(())
     }
@@ -230,11 +232,14 @@ impl Text for MoveResponse {
 impl Text for EntryMeta {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         writeln!(out, "path\t{}", self.path)?;
-        writeln!(out, "kind\t{}", self.kind.as_str())?;
+        writeln!(out, "kind\t{}", self.kind)?;
         let optional: [(&str, Option<String>); 12] = [
             ("size_bytes", self.size_bytes.map(|v| v.to_string())),
             ("version", self.version.map(|v| v.to_string())),
-            ("etag", self.etag.clone()),
+            (
+                "etag",
+                self.etag.as_ref().map(|tag| tag.as_str().to_owned()),
+            ),
             ("media_type", self.media_type.clone()),
             ("content_sha256", self.content_sha256.clone()),
             ("created_at", self.created_at.map(|t| t.to_rfc3339())),
@@ -295,7 +300,7 @@ impl Text for LookupResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
-            writeln!(out, "{}\t{size}\t{}", entry.kind.as_str(), entry.path)?;
+            writeln!(out, "{}\t{size}\t{}", entry.kind, entry.path)?;
         }
         Ok(())
     }

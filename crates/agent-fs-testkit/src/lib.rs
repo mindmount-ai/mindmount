@@ -14,7 +14,7 @@ use agent_fs_server::app::{AppState, build_state, serve_on};
 use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use agent_fs_server::config::{
     AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, IssuerConfig,
-    JobsConfig, Limits,
+    IssuerKeys, JobsConfig, Limits,
 };
 use sqlx::PgPool;
 use testcontainers_modules::postgres::Postgres;
@@ -185,7 +185,7 @@ pub fn test_config() -> Config {
             backend: BlobBackend::S3,
             bucket: env.bucket.clone(),
             region: AWS_TEST_REGION.into(),
-            endpoint: Some(env.s3_endpoint.clone()),
+            endpoint: Some(env.s3_endpoint.parse().expect("the S3 endpoint is a URL")),
             force_path_style: true,
             prefix: "agent-fs".into(),
         },
@@ -237,6 +237,7 @@ impl TestServer {
     /// Root in this tenant: no identity headers, so the ACL does not apply.
     pub fn client(&self) -> Client {
         Client::new(self.base_url.clone(), Auth::open(self.tenant.clone()))
+            .expect("the HTTP client builds")
     }
 
     pub fn client_as(&self, principal: &str, groups: &[&str]) -> Client {
@@ -244,6 +245,7 @@ impl TestServer {
             self.base_url.clone(),
             Auth::open_as(self.tenant.clone(), principal, groups),
         )
+        .expect("the HTTP client builds")
     }
 
     /// `entries`: (principal type, id, can_read, can_write).
@@ -388,9 +390,7 @@ impl TestServer {
                 issuers: vec![IssuerConfig {
                     issuer: JWT_ISSUER.to_owned(),
                     audience: JWT_AUDIENCE.to_owned(),
-                    jwks_url: None,
-                    public_key_file: Some(public_key.0.clone()),
-                    hs256_secret_env: None,
+                    keys: IssuerKeys::PublicKeyFile(public_key.0.clone()),
                 }],
                 allow_hs256: false,
             };

@@ -10,20 +10,20 @@ use agent_fs_proto::wire::routes::FILES_PREFIX;
 use axum::extract::{FromRequestParts, OriginalUri};
 use axum::http::Uri;
 use axum::http::request::Parts;
-use serde::Deserialize;
 use uuid::Uuid;
 
 use super::headers::request_context;
 use super::idempotency::idempotency_key;
 use crate::app::AppState;
-use crate::auth::Caller;
+use crate::auth::{Caller, Identity};
 use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;
-use crate::store::audit::RequestContext;
+use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 /// The authenticated caller and the id of their tenant.
 pub struct Tenant {
-    pub id: Uuid,
+    pub id: TenantId,
     pub caller: Caller,
 }
 
@@ -34,9 +34,13 @@ impl Tenant {
         state: &AppState,
         require: fn(&Caller) -> AppResult<()>,
     ) -> AppResult<Self> {
-        let caller = Caller::from_request_parts(parts, state).await?;
+        let Identity {
+            tenant_external_id,
+            caller,
+        } = Identity::from_request_parts(parts, state).await?;
         require(&caller)?;
-        let id = state.tenant_id(&caller).await?;
+        let id = state.tenant_id(&tenant_external_id).await?;
+        tracing::Span::current().record("tenant", tracing::field::display(id));
         Ok(Self { id, caller })
     }
 }
@@ -67,11 +71,8 @@ impl FromRequestParts<AppState> for AdminScope {
     }
 }
 
-/// A change by a caller whose token holds `fs:write`, with its audit context.
-pub struct Mutation {
-    pub tenant: Tenant,
-    pub ctx: RequestContext,
-}
+/// A change by a caller whose token holds `fs:write`: the store operation it starts.
+pub struct Mutation(pub Operation);
 
 impl Mutation {
     async fn with_scope(
@@ -79,17 +80,13 @@ impl Mutation {
         state: &AppState,
         require: fn(&Caller) -> AppResult<()>,
     ) -> AppResult<Self> {
-        let tenant = Tenant::with_scope(parts, state, require).await?;
-        let ctx = request_context(state, &tenant.caller, &parts.headers)?;
-        Ok(Self { tenant, ctx })
-    }
-
-    /// The same change, recorded under `key` so a retry can replay it.
-    pub fn with_idempotency_key(self, key: Option<Uuid>) -> Self {
-        Self {
-            ctx: self.ctx.with_idempotency_key(key),
-            ..self
-        }
+        let Tenant { id, caller } = Tenant::with_scope(parts, state, require).await?;
+        let ctx = request_context(state, &caller, &parts.headers)?;
+        Ok(Self(Operation {
+            tenant: id,
+            caller,
+            ctx,
+        }))
     }
 }
 
@@ -133,7 +130,7 @@ impl FromRequestParts<AppState> for FsPathParam {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
-        let caller = Caller::from_request_parts(parts, state).await?;
+        let Identity { caller, .. } = Identity::from_request_parts(parts, state).await?;
         let OriginalUri(uri) = OriginalUri::from_request_parts(parts, state)
             .await
             .unwrap_or_else(|never| match never {});
@@ -149,12 +146,6 @@ impl FromRequestParts<AppState> for FsPathParam {
 fn path_from_uri(uri: &Uri) -> AppResult<FsPath> {
     let tail = uri.path().strip_prefix(FILES_PREFIX).unwrap_or("");
     FsPath::from_url_tail(tail).map_err(AppError::invalid_path)
-}
-
-/// `?path=` for endpoints that address one path.
-#[derive(Deserialize)]
-pub struct PathQuery {
-    pub path: String,
 }
 
 pub fn parse_query_path(raw: &str) -> AppResult<FsPath> {

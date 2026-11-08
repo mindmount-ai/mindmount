@@ -14,12 +14,13 @@ use tower_http::trace::TraceLayer;
 use tracing::Span;
 use uuid::Uuid;
 
-use crate::auth::{Authenticate, Caller, build_authenticator};
+use crate::auth::{Authenticate, Identity, build_authenticator};
 use crate::blobs::{BlobStore, build_blob_store};
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
 use crate::store::access::Access;
+use crate::store::ids::TenantId;
 use crate::tenancy::{EffectiveSettings, TenantRegistry};
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -37,18 +38,18 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn tenant_id(&self, caller: &Caller) -> AppResult<Uuid> {
-        self.tenants.resolve(&self.db, &caller.tenant).await
+    pub async fn tenant_id(&self, external_id: &str) -> AppResult<TenantId> {
+        self.tenants.resolve(&self.db, external_id).await
     }
 
-    pub async fn settings(&self, tenant: Uuid) -> AppResult<EffectiveSettings> {
+    pub async fn settings(&self, tenant: TenantId) -> AppResult<EffectiveSettings> {
         self.tenants
             .settings(&self.db, tenant, &self.config.limits.tenant_defaults)
             .await
     }
 }
 
-impl FromRequestParts<AppState> for Caller {
+impl FromRequestParts<AppState> for Identity {
     type Rejection = AppError;
 
     async fn from_request_parts(
@@ -57,12 +58,12 @@ impl FromRequestParts<AppState> for Caller {
     ) -> Result<Self, Self::Rejection> {
         // The concealment middleware, or an earlier extractor of this request, has usually
         // authenticated already; a token is verified once.
-        if let Some(caller) = parts.extensions.get::<Caller>() {
-            return Ok(caller.clone());
+        if let Some(identity) = parts.extensions.get::<Identity>() {
+            return Ok(identity.clone());
         }
-        let caller = state.auth.authenticate(&parts.headers).await?;
-        parts.extensions.insert(caller.clone());
-        Ok(caller)
+        let identity = state.auth.authenticate(&parts.headers).await?;
+        parts.extensions.insert(identity.clone());
+        Ok(identity)
     }
 }
 
@@ -126,7 +127,7 @@ async fn request_id(mut request: Request, next: Next) -> Response {
 /// be allowed to see. The caller gets the answer the route they asked about would give
 /// (`obstruction_answer`); when that cannot be decided, the path does not exist for them.
 ///
-/// The caller is authenticated here and left in the request extensions, where the `Caller`
+/// The caller is authenticated here and left in the request extensions, where the `Identity`
 /// extractor finds it, so a token is verified once. A failed authentication is not kept:
 /// the extractor repeats it and answers with its error.
 async fn conceal_obstructions(
@@ -134,32 +135,39 @@ async fn conceal_obstructions(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let caller = state.auth.authenticate(request.headers()).await.ok();
-    if let Some(caller) = &caller {
-        request.extensions_mut().insert(caller.clone());
+    let identity = state.auth.authenticate(request.headers()).await.ok();
+    if let Some(identity) = &identity {
+        request.extensions_mut().insert(identity.clone());
     }
     let response = next.run(request).await;
     let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
         return response;
     };
-    let Some(caller) = caller else {
+    let Some(identity) = identity else {
         return obstruction.concealed().into_response();
     };
-    match answer_for_caller(&state, &caller, &obstruction).await {
+    match answer_for_caller(&state, &identity, &obstruction).await {
         Ok(None) => response,
         Ok(Some(answer)) => answer.into_response(),
-        Err(_) => obstruction.concealed().into_response(),
+        Err(error) => concealed_after_failure(&obstruction, &error),
     }
+}
+
+/// The answer could not be decided (a database outage, a pool timeout). The safe answer is
+/// `not_found`, but without this line an outage would read as a run of 404s.
+fn concealed_after_failure(obstruction: &Obstruction, error: &AppError) -> Response {
+    tracing::warn!(error = %error.report(), "could not decide the obstruction answer; concealing");
+    obstruction.concealed().into_response()
 }
 
 async fn answer_for_caller(
     state: &AppState,
-    caller: &Caller,
+    identity: &Identity,
     obstruction: &Obstruction,
 ) -> AppResult<Option<AppError>> {
-    let tenant = state.tenant_id(caller).await?;
+    let tenant = state.tenant_id(&identity.tenant_external_id).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    Access::new(tenant, caller)
+    Access::new(tenant, &identity.caller)
         .obstruction_answer(&mut tx, obstruction)
         .await
 }
@@ -177,6 +185,7 @@ fn request_span(request: &Request) -> Span {
         "request",
         method = %request.method(),
         route = tracing::field::Empty,
+        tenant = tracing::field::Empty,
         request_id,
     )
 }
@@ -225,8 +234,12 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     tracing::info!(addr = %config.listen_addr, "agent-fs listening");
     let state = build_state(config).await?;
     warn_if_isolation_is_bypassed(&state.db).await;
-    crate::jobs::spawn(state.clone());
-    serve_on(listener, state).await
+    let jobs = crate::jobs::spawn(state.clone());
+    let served = serve_on(listener, state).await;
+    if let Some(jobs) = jobs {
+        jobs.stop().await;
+    }
+    served
 }
 
 async fn warn_if_isolation_is_bypassed(db: &Db) {
@@ -270,6 +283,10 @@ async fn shutdown_signal() {
 mod tests {
     use std::time::Duration;
 
+    use agent_fs_proto::ids::CarrierId;
+    use agent_fs_proto::path::FsPath;
+    use axum::http::StatusCode;
+
     use super::*;
 
     const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
@@ -290,5 +307,24 @@ mod tests {
         tokio::time::timeout(SHUTDOWN_WAIT, shutdown)
             .await
             .expect("SIGTERM ends the wait for shutdown");
+    }
+
+    #[test]
+    fn a_failed_obstruction_answer_is_logged_and_the_caller_sees_not_found() {
+        let path = FsPath::parse("/a/b/c").unwrap();
+        let obstruction = Obstruction {
+            requested: path.clone(),
+            link_carriers: vec![CarrierId::new_v4()],
+            physical: path.clone(),
+            node_carrier: CarrierId::new_v4(),
+            path,
+            item_index: None,
+        };
+        let failure = AppError::from(sqlx::Error::PoolTimedOut);
+        let (response, log) =
+            crate::log_capture::capture_logs(|| concealed_after_failure(&obstruction, &failure));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(log.contains("concealing"), "{log}");
+        assert!(log.contains("database"), "{log}");
     }
 }

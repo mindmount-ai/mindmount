@@ -1,12 +1,12 @@
 //! A tenant's stored settings: the overrides of the server-wide defaults.
 
 use agent_fs_proto::api::TenantSettings;
-use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::config::TenantDefaults;
 use crate::db::Db;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 use super::idempotency::to_json;
 
@@ -41,24 +41,26 @@ impl ValidateSettings for TenantSettings {
     }
 }
 
-pub async fn get(db: &Db, tenant: Uuid) -> AppResult<TenantSettings> {
+pub async fn get(db: &Db, tenant: TenantId) -> AppResult<TenantSettings> {
     let value: serde_json::Value = sqlx::query_scalar("SELECT settings FROM tenants WHERE id = $1")
         .bind(tenant)
         .fetch_one(db.pool())
-        .await?;
+        .await
+        .db("get")?;
     serde_json::from_value(value)
-        .map_err(|error| AppError::internal(format!("bad stored settings: {error}")))
+        .map_err(|error| AppError::internal_from("decoding the stored settings", error))
 }
 
 /// Validates and stores `settings`, then drops the cached copy so the next request sees them.
-pub async fn put(state: &AppState, tenant: Uuid, settings: &TenantSettings) -> AppResult<()> {
+pub async fn put(state: &AppState, tenant: TenantId, settings: &TenantSettings) -> AppResult<()> {
     settings.validate(&state.config.limits.tenant_defaults)?;
     let stored = to_json(settings)?;
     sqlx::query("UPDATE tenants SET settings = $2 WHERE id = $1")
         .bind(tenant)
         .bind(stored)
         .execute(state.db.pool())
-        .await?;
+        .await
+        .db("put")?;
     state.tenants.invalidate_settings(tenant);
     Ok(())
 }

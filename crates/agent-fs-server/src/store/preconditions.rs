@@ -1,4 +1,4 @@
-use uuid::Uuid;
+use agent_fs_proto::ids::{NodeId, Version};
 
 use crate::error::{AppError, AppResult};
 
@@ -11,12 +11,12 @@ pub enum Precondition {
     #[default]
     None,
     IfMatch {
-        node_id: Uuid,
-        version: i64,
+        node_id: NodeId,
+        version: Version,
     },
     CreateOnly,
     /// The target must exist at exactly this version.
-    IfVersion(i64),
+    IfVersion(Version),
 }
 
 impl Precondition {
@@ -26,22 +26,22 @@ impl Precondition {
     }
 
     /// `IfVersion` when the request names a version; no condition otherwise.
-    pub fn if_version(version: Option<i64>) -> Self {
+    pub fn if_version(version: Option<Version>) -> Self {
         version.map_or(Self::None, Self::IfVersion)
     }
 
     /// Checks the file at a path against `existing`: its id and locked version, or `None`
     /// when the path is free.
-    pub fn check(self, existing: Option<(Uuid, i64)>) -> AppResult<()> {
+    pub fn check(self, existing: Option<(NodeId, Version)>) -> AppResult<()> {
         self.check_named(FILE, existing)
     }
 
     /// `check` for the file a move would replace.
-    pub fn check_destination(self, existing: Option<(Uuid, i64)>) -> AppResult<()> {
+    pub fn check_destination(self, existing: Option<(NodeId, Version)>) -> AppResult<()> {
         self.check_named(DESTINATION, existing)
     }
 
-    fn check_named(self, subject: &str, existing: Option<(Uuid, i64)>) -> AppResult<()> {
+    fn check_named(self, subject: &str, existing: Option<(NodeId, Version)>) -> AppResult<()> {
         let changed = || {
             Err(AppError::version_conflict(format!(
                 "{subject} changed since it was read"
@@ -79,7 +79,8 @@ mod tests {
 
     use super::*;
 
-    const VERSION: i64 = 3;
+    const VERSION: Version = Version::new(3);
+    const NEXT_VERSION: Version = Version::new(4);
 
     fn assert_conflict(result: AppResult<()>, message: &str) {
         let error = result.expect_err("the precondition should fail");
@@ -87,7 +88,7 @@ mod tests {
         assert_eq!(error.message, message);
     }
 
-    fn if_match(node_id: Uuid) -> Precondition {
+    fn if_match(node_id: NodeId) -> Precondition {
         Precondition::IfMatch {
             node_id,
             version: VERSION,
@@ -96,7 +97,7 @@ mod tests {
 
     #[test]
     fn unconditional_accepts_anything() {
-        let id = Uuid::new_v4();
+        let id = NodeId::new_v4();
         assert!(Precondition::None.check(None).is_ok());
         assert!(Precondition::None.check(Some((id, VERSION))).is_ok());
         assert!(Precondition::None.check_destination(None).is_ok());
@@ -106,34 +107,34 @@ mod tests {
     fn create_only_needs_a_free_path() {
         assert!(Precondition::CreateOnly.check(None).is_ok());
         assert_conflict(
-            Precondition::CreateOnly.check(Some((Uuid::new_v4(), VERSION))),
+            Precondition::CreateOnly.check(Some((NodeId::new_v4(), VERSION))),
             "file already exists",
         );
     }
 
     #[test]
     fn if_match_needs_the_same_node_at_the_same_version() {
-        let id = Uuid::new_v4();
+        let id = NodeId::new_v4();
         assert!(if_match(id).check(Some((id, VERSION))).is_ok());
         assert_conflict(if_match(id).check(None), "file does not exist");
         assert_conflict(
-            if_match(id).check(Some((id, VERSION + 1))),
+            if_match(id).check(Some((id, NEXT_VERSION))),
             "file changed since it was read",
         );
         assert_conflict(
-            if_match(id).check(Some((Uuid::new_v4(), VERSION))),
+            if_match(id).check(Some((NodeId::new_v4(), VERSION))),
             "file changed since it was read",
         );
     }
 
     #[test]
     fn if_version_needs_the_same_version() {
-        let id = Uuid::new_v4();
+        let id = NodeId::new_v4();
         let precondition = Precondition::IfVersion(VERSION);
         assert!(precondition.check(Some((id, VERSION))).is_ok());
         assert_conflict(precondition.check(None), "file does not exist");
         assert_conflict(
-            precondition.check(Some((id, VERSION + 1))),
+            precondition.check(Some((id, NEXT_VERSION))),
             "file changed since it was read",
         );
     }
@@ -149,14 +150,14 @@ mod tests {
 
     #[test]
     fn a_destination_is_named_as_one() {
-        let id = Uuid::new_v4();
+        let id = NodeId::new_v4();
         assert!(if_match(id).check_destination(Some((id, VERSION))).is_ok());
         assert_conflict(
             if_match(id).check_destination(None),
             "destination does not exist",
         );
         assert_conflict(
-            if_match(id).check_destination(Some((id, VERSION + 1))),
+            if_match(id).check_destination(Some((id, NEXT_VERSION))),
             "destination changed since it was read",
         );
     }

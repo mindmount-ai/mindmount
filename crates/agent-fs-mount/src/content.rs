@@ -5,19 +5,20 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use agent_fs_proto::ids::{NodeId, Version};
 use agent_fs_proto::types::EntryMeta;
 use uuid::Uuid;
 
 /// What a cached file holds: a whole version, or one range chunk of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ContentKey {
-    pub node_id: Uuid,
-    pub version: i64,
+    pub node_id: NodeId,
+    pub version: Version,
     pub chunk: Option<u64>,
 }
 
 impl ContentKey {
-    pub fn whole(node_id: Uuid, version: i64) -> Self {
+    pub fn whole(node_id: NodeId, version: Version) -> Self {
         Self {
             node_id,
             version,
@@ -33,7 +34,7 @@ impl ContentKey {
             .map(|(node, version)| Self::whole(node, version))
     }
 
-    pub fn chunk(node_id: Uuid, version: i64, index: u64) -> Self {
+    pub fn chunk(node_id: NodeId, version: Version, index: u64) -> Self {
         Self {
             node_id,
             version,
@@ -270,32 +271,44 @@ mod tests {
     fn stores_and_returns_content_by_version() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ContentCache::new(dir.path().join("c"), 1024).unwrap();
-        let node = Uuid::new_v4();
-        cache.insert(ContentKey::whole(node, 1), b"one").unwrap();
+        let node = NodeId::new_v4();
+        cache
+            .insert(ContentKey::whole(node, Version::new(1)), b"one")
+            .unwrap();
         assert_eq!(
-            read_all(cache.get(&ContentKey::whole(node, 1)).unwrap()),
+            read_all(
+                cache
+                    .get(&ContentKey::whole(node, Version::new(1)))
+                    .unwrap()
+            ),
             b"one"
         );
-        assert!(cache.get(&ContentKey::whole(node, 2)).is_none());
+        assert!(
+            cache
+                .get(&ContentKey::whole(node, Version::new(2)))
+                .is_none()
+        );
     }
 
     #[test]
     fn evicts_the_least_recently_used_entry() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ContentCache::new(dir.path().join("c"), 10).unwrap();
-        let node = Uuid::new_v4();
+        let node = NodeId::new_v4();
         cache
-            .insert(ContentKey::chunk(node, 1, 0), b"aaaa")
+            .insert(ContentKey::chunk(node, Version::new(1), 0), b"aaaa")
             .unwrap();
         cache
-            .insert(ContentKey::chunk(node, 1, 1), b"bbbb")
+            .insert(ContentKey::chunk(node, Version::new(1), 1), b"bbbb")
             .unwrap();
-        cache.get(&ContentKey::chunk(node, 1, 0)).unwrap(); // 0 is now the most recent
         cache
-            .insert(ContentKey::chunk(node, 1, 2), b"cccc")
+            .get(&ContentKey::chunk(node, Version::new(1), 0))
+            .unwrap(); // 0 is now the most recent
+        cache
+            .insert(ContentKey::chunk(node, Version::new(1), 2), b"cccc")
             .unwrap();
-        assert!(cache.contains(&ContentKey::chunk(node, 1, 0)));
-        assert!(!cache.contains(&ContentKey::chunk(node, 1, 1)));
+        assert!(cache.contains(&ContentKey::chunk(node, Version::new(1), 0)));
+        assert!(!cache.contains(&ContentKey::chunk(node, Version::new(1), 1)));
         assert!(cache.used_bytes() <= 10);
         assert_eq!(cache.evictions(), 1);
     }
@@ -304,7 +317,7 @@ mod tests {
     fn an_entry_larger_than_the_cache_is_returned_but_not_kept() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ContentCache::new(dir.path().join("c"), 2).unwrap();
-        let key = ContentKey::whole(Uuid::new_v4(), 1);
+        let key = ContentKey::whole(NodeId::new_v4(), Version::new(1));
         assert_eq!(read_all(cache.insert(key, b"large").unwrap()), b"large");
         assert!(!cache.contains(&key));
         assert_eq!(cache.used_bytes(), 0);

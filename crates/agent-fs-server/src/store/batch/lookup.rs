@@ -1,20 +1,20 @@
 use agent_fs_proto::api::LookupRequest;
 use agent_fs_proto::types::EntryMeta;
-use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, paths_allow};
 use crate::store::external_key::validate_external_key;
-use crate::store::node::{NodeRow, select_nodes, stored_path};
+use crate::store::ids::TenantId;
+use crate::store::node::{NodeRow, select_nodes};
 
 /// Nodes by id or external key, at their physical paths. A node is returned only when the
 /// caller can read its carrier and the token's paths cover it; a link, only when its target
 /// is visible (`Access::can_see_target`).
 pub async fn lookup(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &LookupRequest,
 ) -> AppResult<Vec<EntryMeta>> {
@@ -40,18 +40,18 @@ pub async fn lookup(
     .bind(tenant)
     .bind(ids)
     .bind(keys)
-    .bind(readable.as_deref())
+    .bind(readable.sql_filter())
     .fetch_all(&mut *tx)
-    .await?;
+    .await
+    .db("lookup")?;
 
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
-        let path = stored_path(&row.path)?;
-        if !paths_allow(caller, &[&path]) || !access.can_see_target(&mut tx, &row).await? {
+        if !paths_allow(caller, &[&row.path]) || !access.can_see_target(&mut tx, &row).await? {
             continue;
         }
-        let can_write = access.perm(&mut tx, row.acl_node_id).await?.write;
-        entries.push(row.to_entry(&path, can_write));
+        let perm = access.perm(&mut tx, row.carrier_id).await?;
+        entries.push(row.to_entry(&row.path, perm));
     }
     tx.commit().await?;
     Ok(entries)

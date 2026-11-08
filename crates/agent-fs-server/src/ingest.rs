@@ -2,13 +2,13 @@ use std::fmt::Display;
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 use crate::blobs::{BlobKey, BlobStore, BlobUpload};
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
+use crate::store::ids::{Sha256, TenantId};
 
 #[derive(Debug)]
 pub enum Stored {
@@ -19,7 +19,7 @@ pub enum Stored {
 #[derive(Debug)]
 pub struct Ingested {
     pub stored: Stored,
-    pub sha256: [u8; 32],
+    pub sha256: Sha256,
     pub size: u64,
 }
 
@@ -46,7 +46,7 @@ impl IngestLimits {
 }
 
 struct Progress {
-    hasher: Sha256,
+    hasher: sha2::Sha256,
     size: u64,
     max_file_bytes: u64,
 }
@@ -68,11 +68,13 @@ impl Progress {
 /// Valid UTF-8, but PostgreSQL `TEXT` cannot store it, so such content goes to a blob.
 const NUL: u8 = 0;
 
-fn interrupted(error: impl Display) -> AppError {
+/// A body that broke off mid-upload is the client's fault. A caller maps its client body
+/// stream with this; a stream with another source yields that source's own `AppError`.
+pub(crate) fn interrupted(error: impl Display) -> AppError {
     AppError::invalid_request(format!("upload interrupted: {error}"))
 }
 
-fn verify_digest(actual: &[u8; 32], expected: Option<[u8; 32]>) -> AppResult<()> {
+fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
     match expected {
         Some(expected) if &expected != actual => Err(AppError::invalid_request(
             "Content-Digest does not match the uploaded content",
@@ -85,20 +87,19 @@ fn verify_digest(actual: &[u8; 32], expected: Option<[u8; 32]>) -> AppResult<()>
 /// NUL byte, it is stored inline. Otherwise the buffered prefix and the rest of the stream go to object
 /// storage, hashed chunk by chunk. The multipart upload is aborted on every error path, so
 /// a failed ingest leaves no object behind.
-pub async fn ingest<S, E>(
+pub async fn ingest<S>(
     mut body: S,
     blobs: &dyn BlobStore,
-    tenant: Uuid,
+    tenant: TenantId,
     limits: &IngestLimits,
-    expected_sha256: Option<[u8; 32]>,
+    expected_sha256: Option<Sha256>,
     upload_slots: &Semaphore,
 ) -> AppResult<Ingested>
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    E: Display,
+    S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
     let mut progress = Progress {
-        hasher: Sha256::new(),
+        hasher: sha2::Sha256::new(),
         size: 0,
         max_file_bytes: limits.max_file_bytes,
     };
@@ -106,7 +107,7 @@ where
     let mut overflow: Option<Bytes> = None;
 
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(interrupted)?;
+        let chunk = chunk?;
         progress.absorb(&chunk)?;
         if head.len() + chunk.len() > limits.inline_max {
             overflow = Some(chunk);
@@ -118,7 +119,7 @@ where
     if overflow.is_none() && !head.contains(&NUL) {
         match String::from_utf8(head) {
             Ok(text) => {
-                let sha256: [u8; 32] = progress.hasher.finalize().into();
+                let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
                 verify_digest(&sha256, expected_sha256)?;
                 return Ok(Ingested {
                     stored: Stored::Inline(text),
@@ -145,7 +146,7 @@ where
         &mut progress,
     )
     .await;
-    let sha256: [u8; 32] = progress.hasher.finalize().into();
+    let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
     if let Err(error) = pumped.and_then(|()| verify_digest(&sha256, expected_sha256)) {
         let _ = upload.abort().await;
         return Err(error);
@@ -170,7 +171,7 @@ async fn write_in_parts(
     Ok(())
 }
 
-async fn pump<S, E>(
+async fn pump<S>(
     upload: &mut dyn BlobUpload,
     part_bytes: usize,
     head: Bytes,
@@ -179,15 +180,14 @@ async fn pump<S, E>(
     progress: &mut Progress,
 ) -> AppResult<()>
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    E: Display,
+    S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
     write_in_parts(upload, part_bytes, head).await?;
     if let Some(chunk) = overflow {
         write_in_parts(upload, part_bytes, chunk).await?;
     }
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(interrupted)?;
+        let chunk = chunk?;
         progress.absorb(&chunk)?;
         write_in_parts(upload, part_bytes, chunk).await?;
     }

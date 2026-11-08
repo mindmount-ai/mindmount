@@ -4,6 +4,7 @@ use agent_fs_proto::api::{
     AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::FsPath;
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
 use reqwest::Method;
@@ -473,7 +474,7 @@ async fn readable_ids_with_token(app: &TestApp, token: &str) -> ReadableIdsRespo
     response.json().await.unwrap()
 }
 
-async fn carrier_id_with_token(app: &TestApp, token: &str, path: &str) -> uuid::Uuid {
+async fn carrier_id_with_token(app: &TestApp, token: &str, path: &str) -> CarrierId {
     let response = app
         .client
         .get(app.url("/v1/acl"))
@@ -485,7 +486,7 @@ async fn carrier_id_with_token(app: &TestApp, token: &str, path: &str) -> uuid::
     response.json::<AclResponse>().await.unwrap().carrier_id
 }
 
-fn sorted(mut ids: Vec<uuid::Uuid>) -> Vec<uuid::Uuid> {
+fn sorted(mut ids: Vec<CarrierId>) -> Vec<CarrierId> {
     ids.sort();
     ids
 }

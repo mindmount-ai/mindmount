@@ -1,14 +1,15 @@
+use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_fs_client::Fetched;
+use agent_fs_proto::ids::{ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, parse_etag};
+use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
-use uuid::Uuid;
 
-use crate::attr::{Ino, Kind, OpenMode, Opened, file_size};
+use crate::attr::{Fh, Ino, Kind, OpenMode, Opened, file_size};
 use crate::buffer::WriteState;
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
@@ -17,6 +18,8 @@ use super::{
     CachedWhole, ChunkFailure, ChunkFetch, Handle, KernelCopy, MountCore, RecordOnFailure,
     VirtualNode,
 };
+
+const RECORD_WITHOUT_VERSION: &str = "the record names no node, version or ETag";
 
 #[derive(Clone)]
 pub(crate) enum ReadSource {
@@ -29,9 +32,9 @@ pub(crate) enum ReadSource {
 }
 
 pub(crate) struct RangedFile {
-    pub node_id: Uuid,
-    pub version: i64,
-    pub etag: String,
+    pub node_id: NodeId,
+    pub version: Version,
+    pub etag: ETag,
     pub size: u64,
     /// Where the previous read ended: a read starting here is sequential.
     pub next_sequential: AtomicU64,
@@ -77,7 +80,7 @@ impl MountCore {
         self.open_whole(ino, &path, &meta).await
     }
 
-    pub async fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Bytes, Errno> {
+    pub async fn read(&self, fh: Fh, offset: u64, size: u32) -> Result<Bytes, Errno> {
         match self.handle(fh)? {
             Handle::Virtual(bytes) => {
                 let start = (offset as usize).min(bytes.len());
@@ -85,9 +88,9 @@ impl MountCore {
                 Ok(bytes.slice(start..end))
             }
             Handle::Read {
+                ino,
                 source: ReadSource::Whole(file),
-                ..
-            } => read_at(&file, offset, size),
+            } => read_at(&file, offset, size).map_err(|error| self.cache_read_failure(ino, &error)),
             Handle::Read {
                 ino,
                 source: ReadSource::Ranged(file),
@@ -102,8 +105,8 @@ impl MountCore {
         }
     }
 
-    pub async fn release(&self, fh: u64) {
-        let handle = self.inner.handles.lock().unwrap().remove(&fh);
+    pub async fn release(&self, fh: Fh) {
+        let handle = self.inner.handles.remove(fh);
         if let Some(Handle::Write { ino, state, .. }) = handle {
             self.inner.released_writes.remember(fh, ino);
             self.release_write(ino, state).await;
@@ -146,7 +149,7 @@ impl MountCore {
         cached: Option<CachedWhole>,
         recorded: Option<ContentKey>,
     ) -> Result<Opened, Errno> {
-        let if_none_match = cached.as_ref().map(|cached| cached.etag.as_str());
+        let if_none_match = cached.as_ref().map(|cached| &cached.etag);
         let (key, etag, file) = match self.get_whole(path, if_none_match).await? {
             Fetched::Content { bytes, etag } => {
                 self.store_whole(ino, path, recorded, &bytes, etag)?
@@ -180,7 +183,7 @@ impl MountCore {
     async fn get_whole(
         &self,
         path: &FsPath,
-        if_none_match: Option<&str>,
+        if_none_match: Option<&ETag>,
     ) -> Result<Fetched, Errno> {
         self.inner
             .remote
@@ -197,9 +200,9 @@ impl MountCore {
         path: &FsPath,
         recorded: Option<ContentKey>,
         bytes: &[u8],
-        etag: String,
-    ) -> Result<(ContentKey, String, std::fs::File), Errno> {
-        let (node, version) = parse_etag(&etag).ok_or_else(|| {
+        etag: ETag,
+    ) -> Result<(ContentKey, ETag, std::fs::File), Errno> {
+        let (node, version) = etag.current_version().ok_or_else(|| {
             self.log_failure(
                 Op::Read,
                 path,
@@ -211,7 +214,7 @@ impl MountCore {
         if Some(key) != recorded {
             // The record, and the size the kernel got from it, describe another version:
             // re-stat on the next getattr, so the new bytes are never cut to the old size.
-            self.inner.meta.lock().unwrap().invalidate(path);
+            self.inner.meta.lock().invalidate(path);
             self.inner.notifier.inval_inode(ino);
         }
         let file =
@@ -228,13 +231,7 @@ impl MountCore {
             .filter(|cached| self.inner.content.contains(&cached.key))
     }
 
-    fn install_whole(
-        &self,
-        ino: Ino,
-        key: ContentKey,
-        etag: String,
-        file: std::fs::File,
-    ) -> Opened {
+    fn install_whole(&self, ino: Ino, key: ContentKey, etag: ETag, file: std::fs::File) -> Opened {
         let keep_cache = self.keep_kernel_cache_for(ino, key, &etag);
         self.inner.files.set_cached(ino, key, etag);
         let fh = self.insert_handle(Handle::Read {
@@ -247,7 +244,7 @@ impl MountCore {
     /// Records the version served to the program (the base of a later save) and decides
     /// whether the kernel's copy is still that version. A different version drops the
     /// kernel's attributes (so the size is re-read) and, by not keeping the cache, its pages.
-    pub(crate) fn keep_kernel_cache_for(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
+    pub(crate) fn keep_kernel_cache_for(&self, ino: Ino, key: ContentKey, etag: &ETag) -> bool {
         match self.inner.files.note_served(ino, key, etag) {
             KernelCopy::Current => true,
             KernelCopy::Outdated => {
@@ -264,7 +261,7 @@ impl MountCore {
         let (Some(node_id), Some(version), Some(etag)) =
             (meta.node_id, meta.version, meta.etag.clone())
         else {
-            return Err(Errno::EIO);
+            return Err(self.log_failure(Op::Read, &meta.path, Errno::EIO, RECORD_WITHOUT_VERSION));
         };
         let keep_cache =
             self.keep_kernel_cache_for(ino, ContentKey::whole(node_id, version), &etag);
@@ -325,6 +322,14 @@ impl MountCore {
     fn log_read_failure(&self, ino: Ino, failure: ChunkFailure) -> Errno {
         let path = self.path_for_log(ino);
         self.log_failure(Op::Read, &path, failure.errno, &failure.detail)
+    }
+
+    /// A cached whole copy this mount cannot read back (its own disk): `EIO`, logged with the
+    /// cause.
+    fn cache_read_failure(&self, ino: Ino, error: &io::Error) -> Errno {
+        let path = self.path_for_log(ino);
+        let detail = format!("the cached copy could not be read: {error}");
+        self.log_failure(Op::Read, &path, Errno::EIO, &detail)
     }
 
     /// Bytes `from..to` of one chunk: only those bytes from a cached chunk, else a slice of
@@ -407,7 +412,10 @@ impl MountCore {
     fn cache_chunk_in_background(&self, key: ContentKey, bytes: Bytes, fetch: Arc<ChunkFetch>) {
         let core = self.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = core.inner.content.insert(key, &bytes);
+            if let Err(error) = core.inner.content.insert(key, &bytes) {
+                // Only the next read of this chunk pays: it fetches the chunk again.
+                tracing::debug!(%error, ?key, "caching a range chunk failed");
+            }
             core.inner.chunk_fetches.finish(&key, &fetch);
         });
     }
@@ -448,7 +456,7 @@ impl MountCore {
             Err(error) => {
                 let errno = errno_for(&error, Op::Read);
                 let detail = if errno == Errno::ESTALE {
-                    self.inner.meta.lock().unwrap().invalidate(&path);
+                    self.inner.meta.lock().invalidate(&path);
                     format!("changed since open (opened at {})", file.etag)
                 } else {
                     error.to_string()
@@ -482,26 +490,40 @@ impl Drop for ForgetChunkFetch<'_> {
     }
 }
 
-fn unreadable_cached_chunk(errno: Errno) -> ChunkFailure {
+fn unreadable_cached_chunk(error: io::Error) -> ChunkFailure {
     ChunkFailure {
-        errno,
-        detail: "the cached chunk could not be read".to_owned(),
+        errno: Errno::EIO,
+        detail: format!("the cached chunk could not be read: {error}"),
     }
 }
 
 /// Up to `size` bytes at `offset`, fewer at the end of the file. An interrupted read is
-/// retried; any other error is `EIO`.
-pub(crate) fn read_at(file: &std::fs::File, offset: u64, size: u32) -> Result<Bytes, Errno> {
+/// retried; any other error is returned for the caller to log.
+pub(crate) fn read_at(file: &std::fs::File, offset: u64, size: u32) -> io::Result<Bytes> {
     let mut buffer = vec![0u8; size as usize];
     let mut filled = 0;
     while filled < buffer.len() {
         match file.read_at(&mut buffer[filled..], offset + filled as u64) {
             Ok(0) => break,
             Ok(n) => filled += n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(Errno::EIO),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
     buffer.truncate(filled);
     Ok(Bytes::from(buffer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file this mount cannot read back reports the system's own error, for the log.
+    #[test]
+    fn read_at_keeps_the_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let write_only = std::fs::File::create(dir.path().join("f")).unwrap();
+        let error = read_at(&write_only, 0, 4).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
 }

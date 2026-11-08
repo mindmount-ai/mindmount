@@ -10,20 +10,21 @@ use uuid::Uuid;
 
 use crate::config::{BlobBackend, BlobConfig, UploadLimits};
 use crate::error::AppError;
+use crate::store::ids::TenantId;
 pub use s3::S3BlobStore;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlobKey(String);
 
 /// Where a tenant's blob objects live (no trailing slash): the orphan sweep lists it.
-pub fn tenant_blob_prefix(prefix: &str, tenant: Uuid) -> String {
+pub fn tenant_blob_prefix(prefix: &str, tenant: TenantId) -> String {
     format!("{prefix}/tenants/{tenant}/blobs")
 }
 
 impl BlobKey {
     /// A fresh random key, in object storage's canonical form, so the key a listing returns
     /// is the key stored. Content is addressed by the `blobs` table, not by the key.
-    pub fn for_new_blob(prefix: &str, tenant: Uuid) -> Self {
+    pub fn for_new_blob(prefix: &str, tenant: TenantId) -> Self {
         let raw = format!("{}/{}", tenant_blob_prefix(prefix, tenant), Uuid::new_v4());
         Self(object_store::path::Path::from(raw).to_string())
     }
@@ -49,18 +50,18 @@ const STORAGE_UNAVAILABLE: &str = "object storage unavailable";
 pub enum BlobError {
     #[error("object not found")]
     NotFound,
-    #[error("object storage error: {0}")]
-    Storage(String),
+    #[error("object storage error")]
+    Storage(#[source] object_store::Error),
 }
 
 impl From<BlobError> for AppError {
     fn from(error: BlobError) -> Self {
         match error {
             BlobError::NotFound => AppError::internal("blob object missing from storage"),
-            BlobError::Storage(message) => {
-                // The message can name the endpoint, the bucket and tenant-bearing keys.
-                tracing::error!(%message, "object storage error");
-                AppError::unavailable(STORAGE_UNAVAILABLE)
+            BlobError::Storage(source) => {
+                // The cause can name the endpoint, the bucket and tenant-bearing keys: it is
+                // logged with the error (`AppError::report`) and never sent to the client.
+                AppError::unavailable(STORAGE_UNAVAILABLE).with_source(source)
             }
         }
     }
@@ -118,7 +119,7 @@ mod tests {
 
     #[test]
     fn stored_and_listed_keys_agree_for_every_valid_prefix() {
-        let tenant = Uuid::new_v4();
+        let tenant = TenantId::new_v4();
         for prefix in ["agent-fs", "a/b.c/d_e-1"] {
             let key = BlobKey::for_new_blob(prefix, tenant);
             assert_eq!(key.canonical(), key.as_str(), "{prefix}");
@@ -140,9 +141,30 @@ mod tests {
     #[test]
     fn storage_errors_do_not_reach_the_client() {
         let detail = "dispatch failure: http://s3.internal:9000/bucket/agent-fs/tenants/t1/blobs/k";
-        let error = AppError::from(BlobError::Storage(detail.to_owned()));
+        let cause = object_store::Error::Generic {
+            store: "S3",
+            source: detail.into(),
+        };
+        let error = AppError::from(BlobError::Storage(cause));
         assert_eq!(error.code, ErrorCode::Unavailable);
         assert!(error.retry_after_secs.is_some());
         assert_eq!(error.message, "object storage unavailable");
+        assert!(error.report().contains(detail), "{}", error.report());
+    }
+
+    #[test]
+    fn converting_a_storage_error_logs_nothing_and_rendering_it_logs_the_endpoint() {
+        use crate::log_capture::capture_logs;
+        use axum::response::IntoResponse;
+
+        let detail = "dispatch failure: http://s3.internal:9000/bucket";
+        let cause = object_store::Error::Generic {
+            store: "S3",
+            source: detail.into(),
+        };
+        let (error, converted) = capture_logs(|| AppError::from(BlobError::Storage(cause)));
+        assert!(converted.is_empty(), "{converted}");
+        let (_response, rendered) = capture_logs(|| error.into_response());
+        assert!(rendered.contains(detail), "{rendered}");
     }
 }

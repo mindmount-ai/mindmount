@@ -9,13 +9,13 @@ use crate::common;
 
 use agent_fs_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::future::Future;
-use std::time::Duration;
 
 use agent_fs_proto::api::{
     AclEntry, EditRequest, MoveRequest, PrincipalType, RestoreRequest, SetAclRequest,
     VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{ChangeId, ETag, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
@@ -37,7 +37,7 @@ const AGE_BLOBS_SQL: &str =
     "UPDATE blobs SET last_used_at = now() - interval '2 hours' WHERE tenant_id = $1";
 
 async fn paths(app: &TestApp) -> Vec<String> {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar("SELECT path FROM nodes")
         .fetch_all(&mut *tx)
@@ -47,7 +47,7 @@ async fn paths(app: &TestApp) -> Vec<String> {
 
 /// Invariant 2: no file is an ancestor of another node.
 async fn assert_no_file_ancestors(app: &TestApp) {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let files: Vec<String> = sqlx::query_scalar("SELECT path FROM nodes WHERE kind = 'file'")
         .fetch_all(&mut *tx)
@@ -66,7 +66,7 @@ async fn assert_no_file_ancestors(app: &TestApp) {
 
 /// Invariant 7: every blob a committed node or snapshot references has its object.
 async fn assert_referenced_blobs_have_objects(app: &TestApp) {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let keys: Vec<String> = sqlx::query_scalar(
         "SELECT b.object_key FROM blobs b
@@ -90,7 +90,7 @@ async fn assert_referenced_blobs_have_objects(app: &TestApp) {
 
 /// Holds the exclusive path lock that writers, moves and ACL changes at or under `path` need.
 async fn hold_path_lock(app: &TestApp, path: &str) -> Transaction<'static, Postgres> {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     lock_paths(&mut tx, tenant, &[p(path)], &[]).await.unwrap();
     tx
@@ -98,7 +98,7 @@ async fn hold_path_lock(app: &TestApp, path: &str) -> Transaction<'static, Postg
 
 /// Waits until `expected` requests are queued for the advisory lock on `path`.
 async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
-    let key = lock_key(app.tenant_uuid().await, path);
+    let key = lock_key(app.tenant_id().await, path);
     let what = format!("{expected} requests queued on {path}");
     common::wait_until(&what, async || {
         let waiting: i64 = sqlx::query_scalar(
@@ -210,7 +210,7 @@ async fn concurrent_if_match_writes_have_exactly_one_winner() {
         async move {
             actor
                 .request(Method::PUT, &Actor::file_url("/c.md"))
-                .header("if-match", etag)
+                .header("if-match", etag.as_str())
                 .body(format!("v{i}"))
                 .send()
                 .await
@@ -238,7 +238,7 @@ async fn edit(app: &TestApp, old: &str, new: &str, if_version: Option<i64>) -> u
         old: old.into(),
         new: new.into(),
         replace_all: false,
-        if_version,
+        if_version: if_version.map(Version::new),
     };
     app.root()
         .request(Method::POST, "/v1/edit")
@@ -483,7 +483,7 @@ async fn concurrent_batches_claiming_one_external_key_have_one_winner() {
 
 /// A blob file whose first version lives only in a snapshot, aged past the sweep's grace.
 /// Returns the snapshot's change id.
-async fn blob_only_in_a_snapshot(app: &TestApp) -> i64 {
+async fn blob_only_in_a_snapshot(app: &TestApp) -> ChangeId {
     app.anchor("/kept", Some(true)).await;
     for fill in [5u8, 6] {
         let response = app
@@ -509,7 +509,7 @@ async fn blob_only_in_a_snapshot(app: &TestApp) -> i64 {
     versions.versions.last().unwrap().change_id
 }
 
-async fn restore_in_place(app: &TestApp, change_id: i64) -> reqwest::Response {
+async fn restore_in_place(app: &TestApp, change_id: ChangeId) -> reqwest::Response {
     let body = RestoreRequest {
         change_id,
         path: None,
@@ -530,8 +530,8 @@ async fn restore_in_place(app: &TestApp, change_id: i64) -> reqwest::Response {
 async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
-    let tenant = app.tenant_uuid().await;
-    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+    let tenant = app.tenant_id().await;
+    let grace = app.state.config.jobs.unreferenced_grace;
 
     let held = hold_path_lock(&app, "/kept/r.bin").await;
     let sweep_while_parked = async {
@@ -569,8 +569,8 @@ async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
 async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
-    let tenant = app.tenant_uuid().await;
-    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+    let tenant = app.tenant_id().await;
+    let grace = app.state.config.jobs.unreferenced_grace;
 
     let mut sweep = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query("DELETE FROM snapshots WHERE tenant_id = $1")
@@ -676,7 +676,7 @@ async fn if_match_reads_racing_a_write_never_mix_versions() {
         async move {
             let response = actor
                 .request(Method::GET, &Actor::file_url("/m.md"))
-                .header("if-match", etag)
+                .header("if-match", etag.as_str())
                 .send()
                 .await
                 .unwrap();
@@ -714,7 +714,7 @@ async fn a_retry_racing_its_first_attempt_answers_the_same_result() {
         async move {
             let response = actor
                 .request(Method::PUT, &Actor::file_url("/c.md"))
-                .header("if-match", etag)
+                .header("if-match", etag.as_str())
                 .header(IDEMPOTENCY_KEY_HEADER, key.to_string())
                 .body("v1")
                 .send()
@@ -728,7 +728,7 @@ async fn a_retry_racing_its_first_attempt_answers_the_same_result() {
     assert_eq!(first, second);
 }
 
-async fn conditional_replace(app: &TestApp, target_etag: String) -> u16 {
+async fn conditional_replace(app: &TestApp, target_etag: ETag) -> u16 {
     let body = MoveRequest {
         from: p("/tmp.md"),
         to: p("/t.md"),
@@ -745,10 +745,10 @@ async fn conditional_replace(app: &TestApp, target_etag: String) -> u16 {
         .as_u16()
 }
 
-async fn write_if_match(app: &TestApp, etag: String) -> u16 {
+async fn write_if_match(app: &TestApp, etag: ETag) -> u16 {
     app.root()
         .request(Method::PUT, &Actor::file_url("/t.md"))
-        .header("if-match", etag)
+        .header("if-match", etag.as_str())
         .body("written")
         .send()
         .await
@@ -800,7 +800,7 @@ async fn concurrent_appends_with_one_version_have_exactly_one_winner() {
                     Method::POST,
                     &format!("{}?append", Actor::file_url("/log.md")),
                 )
-                .header("if-match", etag)
+                .header("if-match", etag.as_str())
                 .body(format!("+{i}"))
                 .send()
                 .await

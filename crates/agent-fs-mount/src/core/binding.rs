@@ -60,7 +60,7 @@ mod tests {
 
     use super::*;
 
-    const NEVER_HANDED_OUT: Ino = 9_999;
+    const NEVER_HANDED_OUT: Ino = Ino(9_999);
 
     #[test]
     fn a_named_inode_is_live_with_its_path_and_origin() {

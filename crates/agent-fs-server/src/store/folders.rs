@@ -1,20 +1,21 @@
 use std::collections::HashSet;
 
 use agent_fs_proto::api::DeleteFolderResponse;
+use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{LinkRow, stored_path};
+use super::node::LinkRow;
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
-use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 /// `(id, path, carrier)` of every link whose target sits in a subtree. Driven by the
 /// `(tenant_id, path)` range on the target side, then `nodes_target`. `$2` is the subtree
@@ -56,7 +57,7 @@ async fn check_folder_target(
 /// targets, so they are collected first for the audit.
 async fn links_into_from_outside(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     root: &FsPath,
     rows: &[SubtreeRow],
 ) -> AppResult<Vec<LinkRow>> {
@@ -67,15 +68,16 @@ async fn links_into_from_outside(
         .bind(&lower)
         .bind(&upper)
         .fetch_all(&mut *conn)
-        .await?;
-    let inside: HashSet<Uuid> = rows.iter().map(|row| row.id).collect();
+        .await
+        .db("links_into_from_outside")?;
+    let inside: HashSet<NodeId> = rows.iter().map(|row| row.id).collect();
     Ok(links
         .into_iter()
         .filter(|link| !inside.contains(&link.id))
         .collect())
 }
 
-async fn delete_subtree(conn: &mut PgConnection, tenant: Uuid, root: &FsPath) -> AppResult<()> {
+async fn delete_subtree(conn: &mut PgConnection, tenant: TenantId, root: &FsPath) -> AppResult<()> {
     let (lower, upper) = root.descendant_bounds();
     sqlx::query(concat!(
         "DELETE FROM nodes WHERE tenant_id = $1 AND ",
@@ -86,43 +88,32 @@ async fn delete_subtree(conn: &mut PgConnection, tenant: Uuid, root: &FsPath) ->
     .bind(&lower)
     .bind(&upper)
     .execute(&mut *conn)
-    .await?;
+    .await
+    .db("delete_subtree")?;
     Ok(())
 }
 
 /// `delete` for every deleted file or folder node, `unlink` for every removed link.
 async fn record_folder_delete(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     rows: &[SubtreeRow],
     outside_links: &[LinkRow],
 ) -> AppResult<()> {
-    let row_paths = rows
-        .iter()
-        .map(|row| stored_path(&row.path))
-        .collect::<AppResult<Vec<_>>>()?;
-    let link_paths = outside_links
-        .iter()
-        .map(|link| stored_path(&link.path))
-        .collect::<AppResult<Vec<_>>>()?;
-    let inside = rows
-        .iter()
-        .zip(&row_paths)
-        .map(|(row, path)| match row.kind {
-            NodeKind::Link => ChangeRecord::unlink(row.id, path, row.acl_node_id),
-            NodeKind::File | NodeKind::Dir => ChangeRecord::delete(
-                row.id,
-                path,
-                row.acl_node_id,
-                row.content_sha256.as_deref(),
-                row.size_bytes,
-            ),
-        });
+    let inside = rows.iter().map(|row| match row.kind {
+        NodeKind::Link => ChangeRecord::unlink(row.id, &row.path, row.carrier_id),
+        NodeKind::File | NodeKind::Dir => ChangeRecord::delete(
+            row.id,
+            &row.path,
+            row.carrier_id,
+            row.content_sha256,
+            row.size_bytes,
+        ),
+    });
     let outside = outside_links
         .iter()
-        .zip(&link_paths)
-        .map(|(link, path)| ChangeRecord::unlink(link.id, path, link.acl_node_id));
+        .map(|link| ChangeRecord::unlink(link.id, &link.path, link.carrier_id));
     let records: Vec<ChangeRecord<'_>> = inside.chain(outside).collect();
     record_changes(conn, tenant, request, &records).await?;
     Ok(())
@@ -134,9 +125,7 @@ async fn record_folder_delete(
 /// `check_requested_path`.
 pub async fn delete_folder(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     path: &FsPath,
 ) -> AppResult<DeleteFolderResponse> {
     let target = LockPath {
@@ -145,20 +134,20 @@ pub async fn delete_folder(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the delete",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let mut access = Access::new(tenant, caller);
+                let mut access = op.access();
                 check_folder_target(tx, &mut access, resolved).await?;
-                let rows = subtree(tx, tenant, &resolved.physical).await?;
+                let rows = subtree(tx, op.tenant, &resolved.physical).await?;
                 access.check_subtree_writable(tx, &rows).await?;
 
                 let outside_links =
-                    links_into_from_outside(tx, tenant, &resolved.physical, &rows).await?;
-                delete_subtree(tx, tenant, &resolved.physical).await?;
-                record_folder_delete(tx, tenant, request, &rows, &outside_links).await?;
+                    links_into_from_outside(tx, op.tenant, &resolved.physical, &rows).await?;
+                delete_subtree(tx, op.tenant, &resolved.physical).await?;
+                record_folder_delete(tx, op.tenant, &op.ctx, &rows, &outside_links).await?;
                 let deleted = rows.iter().filter(|row| row.kind == NodeKind::File).count();
                 Ok(DeleteFolderResponse {
                     deleted: deleted as u64,

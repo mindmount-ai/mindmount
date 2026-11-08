@@ -261,7 +261,7 @@ async fn if_match_on_a_read_serves_only_the_version_it_names() {
     let app = TestApp::spawn().await;
     let etag = etag_of(&app.root().put_text("/r.md", "0123456789").await);
 
-    let current = read_with(&app, Method::GET, "/r.md", &[("if-match", &etag)]).await;
+    let current = read_with(&app, Method::GET, "/r.md", &[("if-match", etag.as_str())]).await;
     assert_eq!(current.status(), 200);
     let any = read_with(&app, Method::GET, "/r.md", &[("if-match", "*")]).await;
     assert_eq!(any.status(), 200);
@@ -269,7 +269,7 @@ async fn if_match_on_a_read_serves_only_the_version_it_names() {
         &app,
         Method::GET,
         "/r.md",
-        &[("if-match", &etag), ("range", "bytes=2-4")],
+        &[("if-match", etag.as_str()), ("range", "bytes=2-4")],
     )
     .await;
     assert_eq!(ranged.status(), 206);
@@ -285,7 +285,7 @@ async fn if_match_on_a_read_serves_only_the_version_it_names() {
         let error: ApiError = stale.json().await.unwrap();
         assert_eq!(error.code, ErrorCode::VersionConflict);
     }
-    let stale_head = read_with(&app, Method::HEAD, "/r.md", &[("if-match", &etag)]).await;
+    let stale_head = read_with(&app, Method::HEAD, "/r.md", &[("if-match", etag.as_str())]).await;
     assert_eq!(stale_head.status(), 412);
 }
 

@@ -1,5 +1,6 @@
 //! Response builders shared by the handlers.
 
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::types::EntryMeta;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -14,8 +15,8 @@ const NDJSON: &str = "application/x-ndjson";
 pub fn entry_response(status: StatusCode, entry: EntryMeta) -> Response {
     let etag = entry
         .etag
-        .as_deref()
-        .and_then(|etag| HeaderValue::from_str(etag).ok());
+        .as_ref()
+        .and_then(|etag| HeaderValue::from_str(etag.as_str()).ok());
     let mut response = (status, Json(entry)).into_response();
     if let Some(etag) = etag {
         response.headers_mut().insert(header::ETAG, etag);
@@ -29,7 +30,7 @@ pub fn ndjson<T: Serialize>(lines: &[T]) -> AppResult<Response> {
     let mut body = Vec::new();
     for line in lines {
         serde_json::to_writer(&mut body, line)
-            .map_err(|error| AppError::internal(error.to_string()))?;
+            .map_err(|error| AppError::internal_from("writing an NDJSON line", error))?;
         body.push(b'\n');
     }
     let mut response = body.into_response();
@@ -40,11 +41,11 @@ pub fn ndjson<T: Serialize>(lines: &[T]) -> AppResult<Response> {
 }
 
 /// `304 Not Modified` for a client that already holds `etag`.
-pub fn not_modified_response(etag: &str) -> Response {
+pub fn not_modified_response(etag: &ETag) -> Response {
     let mut response = StatusCode::NOT_MODIFIED.into_response();
     response.headers_mut().insert(
         header::ETAG,
-        HeaderValue::from_str(etag).expect("etag is ASCII"),
+        HeaderValue::from_str(etag.as_str()).expect("etag is ASCII"),
     );
     response
 }

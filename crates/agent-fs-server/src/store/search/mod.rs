@@ -7,22 +7,23 @@ pub mod grep;
 pub use self::glob::glob;
 pub use self::grep::grep;
 
-use std::sync::Arc;
 use std::time::Instant;
 
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES};
 use agent_fs_proto::types::NodeKind;
 use globset::{GlobBuilder, GlobMatcher};
 use sqlx::PgConnection;
-use uuid::Uuid;
 
-use super::access::{Access, check_requested_path, paths_allow};
+use super::access::{Access, Readable, check_requested_path, paths_allow};
 use super::budget::{BudgetOutcome, limit_statement_time, ran_out_of_time, within_budget};
-use super::node::{LinkTarget, stored_path};
+use super::node::LinkTarget;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
+use crate::store::ids::TenantId;
+use crate::store::sql_count;
 
 /// Every scope of a search is a folder: links to files are never searched.
 const SCOPE_KIND: NodeKind = NodeKind::Dir;
@@ -39,8 +40,8 @@ pub(crate) struct SearchRoot<'a> {
     pub resolved: Resolved,
     /// The access check that opened the root, kept for the search's own checks.
     pub access: Access<'a>,
-    /// The carriers the caller may read (`None`: no filter).
-    pub readable: Option<Arc<[Uuid]>>,
+    /// The carriers the caller may read.
+    pub readable: Readable,
 }
 
 /// Scopes reachable from the root through readable `traverse` links to folders, at most
@@ -79,7 +80,7 @@ WITH RECURSIVE scopes (phys, virt, lo, hi, target_carrier, depth) AS (
             SELECT 1 FROM unnest($9::text[], $10::text[], $11::text[]) AS a(p, lo, hi)
             WHERE t.path = a.p OR (t.path > a.lo AND t.path < a.hi)))
 ) CYCLE phys SET is_cycle USING visited
-SELECT s.phys, s.virt, s.lo, s.hi, s.target_carrier FROM scopes s
+SELECT s.phys AS physical, s.virt AS virtual_path, s.lo, s.hi, s.target_carrier FROM scopes s
 WHERE NOT s.is_cycle
   AND (s.target_carrier IS NULL OR $6::uuid[] IS NULL OR s.target_carrier = ANY($6)
        OR EXISTS (SELECT 1 FROM nodes d
@@ -90,14 +91,21 @@ LIMIT $8
 
 /// A row of `SCOPES_SQL`: physical path, virtual path, bounds, and the link target's
 /// carrier (`None` for the root).
-type ScopeRow = (String, String, String, String, Option<Uuid>);
+#[derive(sqlx::FromRow)]
+struct ScopeRow {
+    physical: FsPath,
+    virtual_path: String,
+    lo: String,
+    hi: String,
+    target_carrier: Option<CarrierId>,
+}
 
 /// Opens the folder a search starts from, in the concealment order: the token's `paths` on
 /// the requested path, the route (links on the way, `paths` on the physical path), then the
 /// folder's visibility. Only then may a file there be reported as `not_a_directory`.
 pub(crate) async fn open_search_root<'a>(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &'a Caller,
     path: &FsPath,
     max_hops: u8,
@@ -114,7 +122,7 @@ pub(crate) async fn open_search_root<'a>(
         .as_ref()
         .filter(|node| node.kind == NodeKind::File)
     {
-        let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
+        let obstruction = resolved.obstruction(file.carrier_id, resolved.physical.clone());
         return Err(AppError::not_a_directory(path).obstructed_by(obstruction));
     }
     let readable = access.readable(conn).await?;
@@ -142,9 +150,9 @@ async fn load_scope_rows(
         .bind(root.resolved.requested.as_str())
         .bind(lo)
         .bind(hi)
-        .bind(root.readable.as_deref())
+        .bind(root.readable.sql_filter())
         .bind(limits.search.search_link_depth)
-        .bind(limits.search.search_max_scopes.saturating_add(1) as i64)
+        .bind(sql_count(limits.search.search_max_scopes.saturating_add(1)))
         .bind(allowed_paths)
         .bind(allowed_lows)
         .bind(allowed_highs)
@@ -179,14 +187,14 @@ async fn scope_verdict(
     conn: &mut PgConnection,
     root: &mut SearchRoot<'_>,
     scope: &SearchScope,
-    target_carrier: Option<Uuid>,
+    target_carrier: Option<CarrierId>,
     deadline: Instant,
 ) -> AppResult<ScopeVerdict> {
     if !paths_allow(root.access.caller, &[&scope.physical, &scope.virtual_path]) {
         return Ok(ScopeVerdict::Dropped);
     }
     // The root, which `open_search_root` already checked.
-    let Some(carrier) = target_carrier else {
+    let Some(carrier_id) = target_carrier else {
         return Ok(ScopeVerdict::Allowed);
     };
     if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
@@ -194,13 +202,13 @@ async fn scope_verdict(
     }
     let target = LinkTarget {
         path: scope.physical.clone(),
-        carrier,
+        carrier_id,
         kind: SCOPE_KIND,
     };
     match root.access.target_visible(conn, &target).await {
         Ok(true) => Ok(ScopeVerdict::Allowed),
         Ok(false) => Ok(ScopeVerdict::Dropped),
-        Err(error) if ran_out_of_time(&error, deadline) => Ok(ScopeVerdict::OutOfTime),
+        Err(error) if ran_out_of_time(&error) => Ok(ScopeVerdict::OutOfTime),
         Err(error) => Err(error),
     }
 }
@@ -221,19 +229,18 @@ async fn visible_scopes(
     let rows_fetched = rows.len();
     let mut allowed: Vec<SearchScope> = Vec::new();
     let mut dropped: Vec<FsPath> = Vec::new();
-    for (phys, virt, lo, hi, target_carrier) in rows {
-        let physical = stored_path(&phys)?;
+    for row in rows {
         // A virtual path past the length limit cannot be named, nor can anything under it.
-        let Ok(virtual_path) = FsPath::parse(&virt) else {
+        let Ok(virtual_path) = FsPath::parse(&row.virtual_path) else {
             continue;
         };
         let scope = SearchScope {
-            physical,
+            physical: row.physical,
             virtual_path,
-            lo,
-            hi,
+            lo: row.lo,
+            hi: row.hi,
         };
-        match scope_verdict(conn, root, &scope, target_carrier, deadline).await? {
+        match scope_verdict(conn, root, &scope, row.target_carrier, deadline).await? {
             ScopeVerdict::OutOfTime => return Ok(None),
             ScopeVerdict::Allowed => allowed.push(scope),
             ScopeVerdict::Dropped => dropped.push(scope.virtual_path),
@@ -281,19 +288,16 @@ fn relative_base(scope: &SearchScope, root: &FsPath) -> String {
         .to_owned()
 }
 
-/// Narrows the physical scan range using the pattern's literal prefix. `None` means the
 /// `physical` (a path inside `scope`) relative to the search root.
-fn to_relative(physical: &str, scope: &SearchScope, base: &str) -> String {
-    let suffix = if scope.physical.is_root() {
-        &physical[1..]
-    } else {
-        &physical[scope.physical.as_str().len() + 1..]
-    };
-    if base.is_empty() {
+fn to_relative(physical: &str, scope: &SearchScope, base: &str) -> AppResult<String> {
+    let suffix = physical
+        .strip_prefix(scope.physical.child_prefix().as_str())
+        .ok_or_else(|| AppError::internal("a scanned path lies outside its search scope"))?;
+    Ok(if base.is_empty() {
         suffix.to_owned()
     } else {
         format!("{base}/{suffix}")
-    }
+    })
 }
 
 fn matcher(pattern: &str) -> AppResult<GlobMatcher> {
@@ -339,10 +343,18 @@ mod tests {
 
     #[test]
     fn to_relative_prefixes_the_scope_base() {
-        assert_eq!(to_relative("/x/c.md", &scope("/", "/"), ""), "x/c.md");
         assert_eq!(
-            to_relative("/b/g.md", &scope("/b", "/a/to-b"), "to-b"),
+            to_relative("/x/c.md", &scope("/", "/"), "").unwrap(),
+            "x/c.md"
+        );
+        assert_eq!(
+            to_relative("/b/g.md", &scope("/b", "/a/to-b"), "to-b").unwrap(),
             "to-b/g.md"
         );
+    }
+
+    #[test]
+    fn to_relative_refuses_a_path_outside_its_scope() {
+        assert!(to_relative("/other/c.md", &scope("/b", "/a/to-b"), "to-b").is_err());
     }
 }

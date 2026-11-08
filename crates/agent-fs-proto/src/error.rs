@@ -20,8 +20,17 @@ pub enum ErrorCode {
     Internal,
 }
 
+crate::names::wire_names!(ErrorCode, "error code", {
+    InvalidPath => "invalid_path", InvalidRequest => "invalid_request",
+    Unauthenticated => "unauthenticated", Forbidden => "forbidden", NotFound => "not_found",
+    AlreadyExists => "already_exists", NotADirectory => "not_a_directory",
+    IsADirectory => "is_a_directory", LinkLoop => "link_loop",
+    ExternalKeyConflict => "external_key_conflict", VersionConflict => "version_conflict",
+    TooLarge => "too_large", Unavailable => "unavailable", Internal => "internal",
+});
+
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     pub code: ErrorCode,
     pub message: String,
@@ -48,5 +57,32 @@ mod tests {
         let json = serde_json::to_value(&error).unwrap();
         assert_eq!(json["code"], "not_a_directory");
         assert!(json.get("item_index").is_none());
+    }
+
+    /// Every variant. A new variant needs a line here and a bump of the length.
+    const ALL_CODES: [ErrorCode; 14] = [
+        ErrorCode::InvalidPath,
+        ErrorCode::InvalidRequest,
+        ErrorCode::Unauthenticated,
+        ErrorCode::Forbidden,
+        ErrorCode::NotFound,
+        ErrorCode::AlreadyExists,
+        ErrorCode::NotADirectory,
+        ErrorCode::IsADirectory,
+        ErrorCode::LinkLoop,
+        ErrorCode::ExternalKeyConflict,
+        ErrorCode::VersionConflict,
+        ErrorCode::TooLarge,
+        ErrorCode::Unavailable,
+        ErrorCode::Internal,
+    ];
+
+    #[test]
+    fn the_name_of_a_code_is_its_wire_string() {
+        for code in ALL_CODES {
+            let wire = serde_json::to_value(code).unwrap();
+            assert_eq!(wire, code.as_str());
+            assert_eq!(code.to_string(), code.as_str());
+        }
     }
 }

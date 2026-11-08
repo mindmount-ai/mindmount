@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, HashMap};
 
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::node::{NodeRow, SnapshotPolicy, fetch_nodes_at};
 use crate::error::{AppError, AppResult, Obstruction};
+use crate::store::ids::TenantId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowFinal {
@@ -20,7 +21,7 @@ pub struct TraversedLink {
     /// The link's own physical path.
     pub link_path: FsPath,
     /// The link's carrier: the caller must be able to read it to use the route.
-    pub link_carrier: Uuid,
+    pub link_carrier: CarrierId,
 }
 
 /// Where a requested path leads, read in the transaction that resolved it.
@@ -34,7 +35,7 @@ pub struct Resolved {
     pub node: Option<NodeRow>,
     /// The carrier of the deepest existing node on `physical`'s chain (the node itself when
     /// it exists): its ACL governs the path, and a new node there inherits it.
-    pub carrier_id: Uuid,
+    pub carrier_id: CarrierId,
     /// Whether a write at `physical` records a snapshot: the nearest anchor with a set policy
     /// decides, and it is false when no anchor sets one.
     pub keeps_snapshots: bool,
@@ -45,7 +46,7 @@ pub struct Resolved {
 impl Resolved {
     /// Names the node (its carrier and physical path) that makes a request on this route
     /// fail structurally, so callers who cannot see it get `not_found` instead.
-    pub fn obstruction(&self, node_carrier: Uuid, path: FsPath) -> Obstruction {
+    pub fn obstruction(&self, node_carrier: CarrierId, path: FsPath) -> Obstruction {
         route_obstruction(
             &self.requested,
             &self.traversed_links,
@@ -60,7 +61,7 @@ fn route_obstruction(
     requested: &FsPath,
     traversed_links: &[TraversedLink],
     physical: &FsPath,
-    node_carrier: Uuid,
+    node_carrier: CarrierId,
     path: FsPath,
 ) -> Obstruction {
     Obstruction {
@@ -79,9 +80,9 @@ fn route_obstruction(
 /// The rows at `paths`, keyed by path.
 async fn rows_at(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     paths: &[String],
-) -> AppResult<HashMap<String, NodeRow>> {
+) -> AppResult<HashMap<FsPath, NodeRow>> {
     let rows = fetch_nodes_at(conn, tenant, paths).await?;
     Ok(rows
         .into_iter()
@@ -91,9 +92,9 @@ async fn rows_at(
 
 async fn chain_rows(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     path: &FsPath,
-) -> AppResult<HashMap<String, NodeRow>> {
+) -> AppResult<HashMap<FsPath, NodeRow>> {
     let chain: Vec<String> = path
         .ancestors_and_self()
         .iter()
@@ -108,7 +109,7 @@ enum ChainOutcome {
     Follow { link: TraversedLink, target: FsPath },
     /// The path's own row, if any, is the caller's to take from the rows.
     Done {
-        carrier_id: Uuid,
+        carrier_id: CarrierId,
         keeps_snapshots: bool,
     },
 }
@@ -120,13 +121,13 @@ fn evaluate_chain(
     requested: &FsPath,
     physical: &FsPath,
     traversed_links: &[TraversedLink],
-    rows: &HashMap<String, NodeRow>,
+    rows: &HashMap<FsPath, NodeRow>,
     follow_final: FollowFinal,
 ) -> AppResult<ChainOutcome> {
     let chain = physical.ancestors_and_self();
     let last = chain.len() - 1;
     for (depth, step) in chain.iter().enumerate() {
-        let Some(row) = rows.get(step.as_str()) else {
+        let Some(row) = rows.get(step) else {
             continue;
         };
         let is_final = depth == last;
@@ -137,7 +138,7 @@ fn evaluate_chain(
                         requested,
                         traversed_links,
                         physical,
-                        row.acl_node_id,
+                        row.carrier_id,
                         step.clone(),
                     )),
                 );
@@ -151,7 +152,7 @@ fn evaluate_chain(
                 return Ok(ChainOutcome::Follow {
                     link: TraversedLink {
                         link_path: step.clone(),
-                        link_carrier: row.acl_node_id,
+                        link_carrier: row.carrier_id,
                     },
                     target,
                 });
@@ -163,16 +164,16 @@ fn evaluate_chain(
     let deepest = chain
         .iter()
         .rev()
-        .find_map(|step| rows.get(step.as_str()))
+        .find_map(|step| rows.get(step))
         .ok_or_else(|| AppError::internal("tenant has no root anchor"))?;
     let keeps_snapshots = chain
         .iter()
         .rev()
-        .filter_map(|step| rows.get(step.as_str()))
+        .filter_map(|step| rows.get(step))
         .find(|row| row.kind == NodeKind::Dir && row.snapshots != SnapshotPolicy::Inherit)
         .is_some_and(|row| row.snapshots == SnapshotPolicy::On);
     Ok(ChainOutcome::Done {
-        carrier_id: deepest.acl_node_id,
+        carrier_id: deepest.carrier_id,
         keeps_snapshots,
     })
 }
@@ -181,7 +182,7 @@ fn evaluate_chain(
 /// reject file ancestors, and pick the nearest carrier and snapshot policy.
 pub async fn resolve(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     requested: &FsPath,
     follow_final: FollowFinal,
     max_hops: u8,
@@ -204,7 +205,7 @@ pub async fn resolve(
             } => {
                 return Ok(Resolved {
                     requested: requested.clone(),
-                    node: rows.remove(physical.as_str()),
+                    node: rows.remove(&physical),
                     physical,
                     carrier_id,
                     keeps_snapshots,
@@ -233,7 +234,7 @@ pub async fn resolve(
 /// error carries the failing item's index (its obstruction too).
 pub async fn resolve_batch(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     paths: &[FsPath],
     max_hops: u8,
 ) -> AppResult<Vec<Resolved>> {
@@ -249,7 +250,7 @@ pub async fn resolve_batch(
 /// The outer error is a failure of the batch itself (a database error), never of one item.
 pub async fn resolve_each(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     paths: &[FsPath],
     max_hops: u8,
 ) -> AppResult<Vec<AppResult<Resolved>>> {
@@ -270,7 +271,7 @@ pub async fn resolve_each(
             }) => Ok(Resolved {
                 requested: path.clone(),
                 physical: path.clone(),
-                node: rows.get(path.as_str()).cloned(),
+                node: rows.get(path).cloned(),
                 carrier_id,
                 keeps_snapshots,
                 traversed_links: Vec::new(),
@@ -291,6 +292,7 @@ pub async fn resolve_each(
 #[cfg(test)]
 mod tests {
     use agent_fs_proto::error::ErrorCode;
+    use agent_fs_proto::ids::{NodeId, Version};
     use chrono::Utc;
 
     use super::*;
@@ -300,21 +302,26 @@ mod tests {
         FsPath::parse(raw).unwrap()
     }
 
-    fn node(path: &str, kind: NodeKind, carrier: Uuid, snapshots: SnapshotPolicy) -> NodeRow {
+    fn node(
+        path: &str,
+        kind: NodeKind,
+        carrier_id: CarrierId,
+        snapshots: SnapshotPolicy,
+    ) -> NodeRow {
         NodeRow {
-            id: Uuid::new_v4(),
-            path: path.to_owned(),
+            id: NodeId::new_v4(),
+            path: p(path),
             kind,
             target_id: None,
             target: None,
             traverse: None,
-            acl_node_id: carrier,
+            carrier_id,
             external_key: None,
             blob_sha256: None,
             content_sha256: None,
             size_bytes: None,
             media_type: None,
-            version: 1,
+            version: Version::new(1),
             snapshots,
             metadata: serde_json::Value::Null,
             created_by: "t".into(),
@@ -324,7 +331,7 @@ mod tests {
         }
     }
 
-    fn rows(nodes: Vec<NodeRow>) -> HashMap<String, NodeRow> {
+    fn rows(nodes: Vec<NodeRow>) -> HashMap<FsPath, NodeRow> {
         nodes
             .into_iter()
             .map(|node| (node.path.clone(), node))
@@ -333,7 +340,7 @@ mod tests {
 
     fn evaluate(
         path: &str,
-        rows: &HashMap<String, NodeRow>,
+        rows: &HashMap<FsPath, NodeRow>,
         follow_final: FollowFinal,
     ) -> AppResult<ChainOutcome> {
         evaluate_chain(&p(path), &p(path), &[], rows, follow_final)
@@ -341,7 +348,7 @@ mod tests {
 
     #[test]
     fn a_file_on_the_way_is_not_a_directory_obstructed_by_that_file() {
-        let root = Uuid::new_v4();
+        let root = CarrierId::new_v4();
         let rows = rows(vec![
             node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
             node("/f.md", NodeKind::File, root, SnapshotPolicy::Inherit),
@@ -355,11 +362,11 @@ mod tests {
 
     #[test]
     fn links_are_followed_on_the_way_and_at_the_end_only_when_asked() {
-        let root = Uuid::new_v4();
+        let root = CarrierId::new_v4();
         let mut link = node("/l", NodeKind::Link, root, SnapshotPolicy::Inherit);
         link.target = Some(LinkTarget {
             path: p("/t"),
-            carrier: root,
+            carrier_id: root,
             kind: NodeKind::Dir,
         });
         let rows = rows(vec![
@@ -384,7 +391,7 @@ mod tests {
 
     #[test]
     fn the_nearest_carrier_and_the_nearest_set_snapshot_policy_win() {
-        let (root, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let (root, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let rows = rows(vec![
             node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
             node("/team", NodeKind::Dir, team, SnapshotPolicy::On),

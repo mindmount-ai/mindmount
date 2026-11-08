@@ -1,8 +1,5 @@
-use std::fmt::Display;
-use std::sync::{Arc, Mutex, PoisonError};
-
+use agent_fs_proto::ids::{ChangeId, ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{etag, snapshot_etag};
 use agent_fs_proto::wire::{EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -13,7 +10,6 @@ use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sqlx::{PgConnection, Postgres, Transaction};
-use uuid::Uuid;
 
 use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
@@ -23,11 +19,12 @@ use super::headers::{
 use super::idempotency::{or_replay, success_status};
 use super::responses::{entry_response, not_modified_response, redirect_response};
 use crate::app::AppState;
+use crate::auth::Caller;
 use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
-use crate::ingest::{IngestLimits, Stored, ingest};
+use crate::ingest::{IngestLimits, Stored, ingest, interrupted};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,
 };
@@ -38,7 +35,9 @@ use crate::store::external_key::validate_external_key;
 use crate::store::files::{delete_file, read_inline_content};
 use crate::store::history::{SnapshotRow, visible_snapshot};
 use crate::store::idempotency::KeyedOperation;
+use crate::store::ids::{Sha256, TenantId};
 use crate::store::node::NodeRow;
+use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
@@ -49,25 +48,31 @@ const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 /// caller's access checks, which each caller then runs for its own need.
 async fn resolve_in_read_tx<'t>(
     state: &AppState,
-    tenant: &'t Tenant,
+    tenant: TenantId,
+    caller: &'t Caller,
     path: &FsPath,
 ) -> AppResult<(Transaction<'static, Postgres>, Resolved, Access<'t>)> {
-    let mut tx = state.db.tenant_read_tx(tenant.id).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,
-        tenant.id,
+        tenant,
         path,
         FollowFinal::Yes,
         state.config.limits.links.max_link_hops,
     )
     .await?;
-    Ok((tx, resolved, Access::new(tenant.id, &tenant.caller)))
+    Ok((tx, resolved, Access::new(tenant, caller)))
 }
 
 /// Fails fast on access and structure problems before any bytes are uploaded. The write
 /// transaction re-checks everything under locks.
-async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> AppResult<()> {
-    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, path).await?;
+async fn preflight_write(
+    state: &AppState,
+    tenant: TenantId,
+    caller: &Caller,
+    path: &FsPath,
+) -> AppResult<()> {
+    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, caller, path).await?;
     access.check_single_file_write(&mut tx, &resolved).await?;
     tx.rollback().await?;
     Ok(())
@@ -90,7 +95,7 @@ struct WriteFields {
     media_type: Option<String>,
     metadata: Option<serde_json::Value>,
     external_key: Option<String>,
-    expected_digest: Option<[u8; 32]>,
+    expected_digest: Option<Sha256>,
 }
 
 impl WriteFields {
@@ -134,23 +139,21 @@ impl WriteFields {
 }
 
 /// Stores `content` as the file's new content, commits the write and answers with the entry.
-async fn ingest_and_commit<S, E>(
+async fn ingest_and_commit<S>(
     state: &AppState,
-    mutation: &Mutation,
+    op: &Operation,
     path: &FsPath,
     content: S,
     fields: WriteFields,
 ) -> AppResult<Response>
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    E: Display,
+    S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
-    let Tenant { id: tenant, caller } = &mutation.tenant;
     let ingested = ingest(
         content,
         state.blobs.as_ref(),
-        *tenant,
-        &ingest_limits(state, *tenant).await?,
+        op.tenant,
+        &ingest_limits(state, op.tenant).await?,
         fields.expected_digest,
         &state.upload_slots,
     )
@@ -164,7 +167,7 @@ where
         precondition: fields.precondition,
         kind: fields.kind,
     };
-    let outcome = commit_write(state, *tenant, caller, &mutation.ctx, &write).await?;
+    let outcome = commit_write(state, op, &write).await?;
     let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
@@ -181,7 +184,7 @@ where
 )]
 pub async fn put_file(
     State(state): State<AppState>,
-    mutation: Mutation,
+    Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
     headers: HeaderMap,
@@ -193,19 +196,17 @@ pub async fn put_file(
     let limits = &state.config.limits;
     reject_oversize(content_length(&headers), limits.upload.max_file_bytes)?;
     let fields = WriteFields::for_put(&headers, &path, limits)?;
-    let mutation = mutation.with_idempotency_key(key);
+    let op = op.with_idempotency_key(key);
     let written = async {
-        preflight_write(&state, &mutation.tenant, &path).await?;
-        let content = Box::pin(body.into_data_stream());
-        ingest_and_commit(&state, &mutation, &path, content, fields).await
+        preflight_write(&state, op.tenant, &op.caller, &path).await?;
+        let content = Box::pin(body.into_data_stream().map_err(interrupted));
+        ingest_and_commit(&state, &op, &path, content, fields).await
     }
     .await;
-    let Mutation { tenant, ctx } = &mutation;
-    let operation = KeyedOperation::Put(&path);
-    or_replay(&state, tenant.id, &tenant.caller, ctx, operation, written).await
+    or_replay(&state, &op, KeyedOperation::Put(&path), written).await
 }
 
-async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits> {
+async fn ingest_limits(state: &AppState, tenant: TenantId) -> AppResult<IngestLimits> {
     let inline_max = state.settings(tenant).await?.inline_text_max_bytes;
     Ok(IngestLimits::new(&state.config, inline_max))
 }
@@ -223,7 +224,7 @@ pub enum Redirect {
 pub struct ReadQuery {
     pub redirect: Option<Redirect>,
     /// Serve the snapshot this change took of the file now at the path.
-    pub at_change: Option<i64>,
+    pub at_change: Option<ChangeId>,
 }
 
 /// Which content of the file at a path a read serves.
@@ -232,12 +233,12 @@ enum ReadTarget<'a> {
     /// The snapshot that change `change_id` took of the file now at `path`.
     Snapshot {
         path: &'a FsPath,
-        change_id: i64,
+        change_id: ChangeId,
     },
 }
 
 impl<'a> ReadTarget<'a> {
-    fn new(path: &'a FsPath, at_change: Option<i64>) -> Self {
+    fn new(path: &'a FsPath, at_change: Option<ChangeId>) -> Self {
         match at_change {
             Some(change_id) => Self::Snapshot { path, change_id },
             None => Self::Live(path),
@@ -269,7 +270,7 @@ enum FileRead {
     Content(Box<FileContent>),
     /// The client already holds the representation with this ETag.
     NotModified {
-        etag: String,
+        etag: ETag,
     },
 }
 
@@ -280,23 +281,23 @@ struct FileContent {
     /// size for a blob. Headers and ranges use this, never a separately read value.
     size: u64,
     range: Option<ByteRange>,
-    /// The live file's `etag`, or a snapshot's `snapshot_etag`.
-    etag: String,
+    /// The live file's `ETag::current`, or a snapshot's `ETag::snapshot`.
+    etag: ETag,
 }
 
 /// Where the bytes of a read are stored.
 enum StoredBody {
     /// The live file's inline text, loaded only when the body is served.
-    LiveInline(Uuid),
+    LiveInline(NodeId),
     Inline(String),
-    Blob(Vec<u8>),
+    Blob(Sha256),
     /// A snapshot row that holds neither text nor a blob.
     Missing,
 }
 
 /// What a read serves, known before any content loads, so a conditional request loads none.
 struct ContentSource {
-    etag: String,
+    etag: ETag,
     recorded_size: u64,
     body: StoredBody,
 }
@@ -304,24 +305,25 @@ struct ContentSource {
 impl ContentSource {
     fn from_node(node: &NodeRow) -> Self {
         Self {
-            etag: etag(node.id, node.version),
-            recorded_size: node.size_bytes.unwrap_or(0) as u64,
+            etag: ETag::current(node.id, node.version),
+            recorded_size: node.size(),
             body: match &node.blob_sha256 {
                 None => StoredBody::LiveInline(node.id),
-                Some(sha) => StoredBody::Blob(sha.clone()),
+                Some(sha) => StoredBody::Blob(*sha),
             },
         }
     }
 
     fn from_snapshot(snapshot: SnapshotRow) -> Self {
+        let recorded_size = snapshot.size();
         let body = match (snapshot.content, snapshot.blob_sha256) {
             (Some(text), _) => StoredBody::Inline(text),
             (None, Some(sha)) => StoredBody::Blob(sha),
             (None, None) => StoredBody::Missing,
         };
         Self {
-            etag: snapshot_etag(snapshot.node_id, snapshot.change_id),
-            recorded_size: snapshot.size_bytes as u64,
+            etag: ETag::snapshot(snapshot.node_id, snapshot.change_id),
+            recorded_size,
             body,
         }
     }
@@ -331,8 +333,8 @@ impl ContentSource {
 async fn blob_payload(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
-    sha: &[u8],
+    tenant: TenantId,
+    sha: &Sha256,
     redirect: Option<Redirect>,
 ) -> AppResult<Payload> {
     let key = blob_object_key(conn, tenant, sha).await?;
@@ -351,17 +353,18 @@ async fn read_file(
     target: ReadTarget<'_>,
     options: &ReadOptions<'_>,
 ) -> AppResult<FileRead> {
-    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, target.path()).await?;
+    let (mut tx, resolved, mut access) =
+        resolve_in_read_tx(state, tenant.id, &tenant.caller, target.path()).await?;
     let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Read)
         .await?;
     let source = match target {
-        ReadTarget::Live(_) => ContentSource::from_node(&node),
+        ReadTarget::Live(_) => ContentSource::from_node(node),
         ReadTarget::Snapshot { path, change_id } => {
-            snapshot_source(&mut tx, &mut access, &node, path, change_id).await?
+            snapshot_source(&mut tx, &mut access, node, path, change_id).await?
         }
     };
-    let read = build_read(state, &mut tx, tenant.id, node, source, options).await?;
+    let read = build_read(state, &mut tx, tenant.id, node.clone(), source, options).await?;
     tx.rollback().await?;
     Ok(read)
 }
@@ -373,7 +376,7 @@ async fn snapshot_source(
     access: &mut Access<'_>,
     node: &NodeRow,
     path: &FsPath,
-    change_id: i64,
+    change_id: ChangeId,
 ) -> AppResult<ContentSource> {
     let snapshot = visible_snapshot(conn, access, change_id)
         .await?
@@ -386,7 +389,7 @@ async fn snapshot_source(
 async fn build_read(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     node: NodeRow,
     source: ContentSource,
     options: &ReadOptions<'_>,
@@ -419,7 +422,7 @@ async fn build_read(
 async fn load_payload(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     body: StoredBody,
     recorded_size: u64,
     redirect: Option<Redirect>,
@@ -440,43 +443,43 @@ async fn load_payload(
 fn file_headers(response: &mut Response, content: &FileContent) {
     let size = content.size;
     let headers = response.headers_mut();
-    let set = |headers: &mut HeaderMap, name: header::HeaderName, value: String| {
-        if let Ok(value) = HeaderValue::from_str(&value) {
+    let set = |headers: &mut HeaderMap, name: header::HeaderName, value: &str| {
+        if let Ok(value) = HeaderValue::from_str(value) {
             headers.insert(name, value);
         }
     };
-    set(headers, header::ETAG, content.etag.clone());
+    set(headers, header::ETAG, content.etag.as_str());
     set(
         headers,
         header::CONTENT_TYPE,
         content
             .node
             .media_type
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_owned()),
+            .as_deref()
+            .unwrap_or(DEFAULT_MEDIA_TYPE),
     );
-    set(headers, header::ACCEPT_RANGES, "bytes".to_owned());
+    set(headers, header::ACCEPT_RANGES, "bytes");
     match content.range {
         Some(range) => {
             set(
                 headers,
                 header::CONTENT_LENGTH,
-                (range.end_exclusive - range.start).to_string(),
+                &(range.end_exclusive - range.start).to_string(),
             );
             set(
                 headers,
                 header::CONTENT_RANGE,
-                format!("bytes {}-{}/{size}", range.start, range.end_exclusive - 1),
+                &format!("bytes {}-{}/{size}", range.start, range.end_exclusive - 1),
             );
         }
-        None => set(headers, header::CONTENT_LENGTH, size.to_string()),
+        None => set(headers, header::CONTENT_LENGTH, &size.to_string()),
     }
 }
 
 /// `byte_range` clamps to `size`, which for inline content is the text's own length, so
-/// the slice is always in bounds.
-fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
-    let bytes = bytes::Bytes::copy_from_slice(text.as_bytes());
+/// the slice is always in bounds. The text is moved into the body, not copied.
+fn inline_body(text: String, range: Option<ByteRange>) -> bytes::Bytes {
+    let bytes = bytes::Bytes::from(text);
     match range {
         Some(range) => bytes.slice(range.start as usize..range.end_exclusive as usize),
         None => bytes,
@@ -484,18 +487,19 @@ fn inline_body(text: &str, range: Option<ByteRange>) -> bytes::Bytes {
 }
 
 /// The `GET` response: the content (or its range), or a redirect to it.
-async fn body_response(state: &AppState, content: FileContent) -> AppResult<Response> {
+async fn body_response(state: &AppState, mut content: FileContent) -> AppResult<Response> {
     let status = if content.range.is_some() {
         StatusCode::PARTIAL_CONTENT
     } else {
         StatusCode::OK
     };
-    let mut response = match &content.payload {
-        Payload::Redirect(url) => return redirect_response(url),
+    // `file_headers` reads no payload, so the payload can be taken out and consumed.
+    let mut response = match std::mem::replace(&mut content.payload, Payload::Headers) {
+        Payload::Redirect(url) => return redirect_response(&url),
         Payload::Inline(text) => (status, inline_body(text, content.range)).into_response(),
         Payload::Blob(key) => (
             status,
-            Body::from_stream(state.blobs.get(key, content.range).await?),
+            Body::from_stream(state.blobs.get(&key, content.range).await?),
         )
             .into_response(),
         Payload::Headers => status.into_response(),
@@ -570,21 +574,17 @@ pub async fn head_file(
 )]
 pub async fn delete_file_handler(
     State(state): State<AppState>,
-    Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }: Mutation,
+    Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let precondition = precondition(&headers)?;
-    let request = ctx.with_idempotency_key(key);
-    let deleted = delete_file(&state, tenant, &caller, &request, &path, precondition)
+    let op = op.with_idempotency_key(key);
+    let deleted = delete_file(&state, &op, &path, precondition)
         .await
         .map(|()| StatusCode::NO_CONTENT.into_response());
-    let operation = KeyedOperation::Delete(&path);
-    or_replay(&state, tenant, &caller, &request, operation, deleted).await
+    or_replay(&state, &op, KeyedOperation::Delete(&path), deleted).await
 }
 
 #[derive(Deserialize, Default)]
@@ -596,8 +596,8 @@ pub struct AppendQuery {
 /// The version an append was asked to extend.
 #[derive(Clone, Copy)]
 struct AppendBase {
-    node_id: Uuid,
-    version: i64,
+    node_id: NodeId,
+    version: Version,
 }
 
 struct AppendRequest<'a> {
@@ -611,11 +611,12 @@ struct AppendRequest<'a> {
 /// before any byte is read. The read transaction ends before the caller streams anything.
 async fn load_for_append(
     state: &AppState,
-    tenant: &Tenant,
+    op: &Operation,
     path: &FsPath,
     base: AppendBase,
 ) -> AppResult<(NodeRow, Stored)> {
-    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, path).await?;
+    let (mut tx, resolved, mut access) =
+        resolve_in_read_tx(state, op.tenant, &op.caller, path).await?;
     let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Write)
         .await?;
@@ -623,38 +624,30 @@ async fn load_for_append(
         return Err(AppError::changed_since_read());
     }
     let content = match &node.blob_sha256 {
-        None => Stored::Inline(read_inline_content(&mut tx, tenant.id, node.id).await?),
-        Some(sha) => Stored::Blob(blob_object_key(&mut tx, tenant.id, sha).await?),
+        None => Stored::Inline(read_inline_content(&mut tx, op.tenant, node.id).await?),
+        Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),
     };
     tx.rollback().await?;
-    Ok((node, content))
+    Ok((node.clone(), content))
 }
 
-/// Streams the current content, remembering the first failure in `failure`: `ingest` reports
-/// any stream error as a client upload error (400), which a storage fault is not.
+/// Streams the current content. A failed read is the storage's `AppError`, so `ingest`
+/// reports it as it is, not as an interrupted upload.
 fn current_content_stream(
     state: &AppState,
     content: Stored,
-    failure: Arc<Mutex<Option<AppError>>>,
-) -> BoxStream<'static, Result<Bytes, String>> {
-    let remember = move |error: AppError| {
-        let message = error.to_string();
-        *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-        message
-    };
+) -> BoxStream<'static, AppResult<Bytes>> {
     match content {
         Stored::Inline(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
         Stored::Blob(key) => {
             let blobs = state.blobs.clone();
             stream::once(async move {
-                let object = blobs.get(&key, None).await.map_err(AppError::from);
-                match object {
+                match blobs.get(&key, None).await.map_err(AppError::from) {
                     Ok(object) => object.map_err(AppError::from).boxed(),
                     Err(error) => stream::once(async move { Err(error) }).boxed(),
                 }
             })
             .flatten()
-            .map_err(remember)
             .boxed()
         }
     }
@@ -663,7 +656,7 @@ fn current_content_stream(
 /// Writes the current content followed by the request's body, as a `PUT` of the whole would.
 async fn append_to(
     state: &AppState,
-    mutation: &Mutation,
+    op: &Operation,
     append: AppendRequest<'_>,
 ) -> AppResult<Response> {
     let AppendRequest {
@@ -672,28 +665,17 @@ async fn append_to(
         suffix,
         suffix_length,
     } = append;
-    let (node, current) = load_for_append(state, &mutation.tenant, path, base).await?;
-    let current_size = u64::try_from(node.size_bytes.unwrap_or(0)).unwrap_or(0);
+    let (node, current) = load_for_append(state, op, path, base).await?;
+    let current_size = node.size();
     reject_oversize(
         suffix_length.map(|length| current_size.saturating_add(length)),
         state.config.limits.upload.max_file_bytes,
     )?;
-    let current_failure = Arc::new(Mutex::new(None));
-    let head = current_content_stream(state, current, current_failure.clone());
-    let tail = suffix.into_data_stream().map_err(|error| error.to_string());
+    let head = current_content_stream(state, current);
+    let tail = suffix.into_data_stream().map_err(interrupted);
     let content = Box::pin(head.chain(tail));
     let fields = WriteFields::for_append(base);
-    ingest_and_commit(state, mutation, path, content, fields)
-        .await
-        .map_err(|error| {
-            // Only a failed read of the current content sets `current_failure`, and that
-            // fails the ingest, so it is the cause of this error.
-            let current_error = current_failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            current_error.unwrap_or(error)
-        })
+    ingest_and_commit(state, op, path, content, fields).await
 }
 
 #[utoipa::path(
@@ -705,7 +687,7 @@ async fn append_to(
 )]
 pub async fn append_file(
     State(state): State<AppState>,
-    mutation: Mutation,
+    Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
     Query(query): Query<AppendQuery>,
@@ -718,15 +700,13 @@ pub async fn append_file(
     let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
         return Err(AppError::invalid_request("append needs If-Match"));
     };
-    let mutation = mutation.with_idempotency_key(key);
+    let op = op.with_idempotency_key(key);
     let append = AppendRequest {
         path: &path,
         base: AppendBase { node_id, version },
         suffix: body,
         suffix_length: content_length(&headers),
     };
-    let appended = append_to(&state, &mutation, append).await;
-    let Mutation { tenant, ctx } = &mutation;
-    let operation = KeyedOperation::Append(&path);
-    or_replay(&state, tenant.id, &tenant.caller, ctx, operation, appended).await
+    let appended = append_to(&state, &op, append).await;
+    or_replay(&state, &op, KeyedOperation::Append(&path), appended).await
 }

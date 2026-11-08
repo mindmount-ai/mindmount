@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
+use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 use sqlx::PgConnection;
-use uuid::Uuid;
 
-use super::access::{Access, is_readable, readable_carrier_ids};
+use super::access::{Readable, readable_carrier_ids};
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
@@ -13,14 +13,16 @@ use super::blob_rows::claim_blob;
 use super::external_key::{ensure_external_key_free, external_key_violation};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{NodeRow, fetch_node, locked_version, stored_path};
+use super::node::{NodeRow, fetch_node, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore};
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext, error_chain};
 use crate::ingest::{Ingested, Stored};
+use crate::store::ids::{Sha256, TenantId};
+use crate::store::operation::Operation;
 
 /// One file write, as `commit_write` and `write_locked` take it.
 pub struct WriteRequest<'a> {
@@ -92,13 +94,21 @@ impl WriteOutcome {
 
     /// The entry `PUT` answers, shown at the requested path.
     pub fn entry(&self, requested: &FsPath) -> EntryMeta {
-        self.node.to_entry(requested, true)
+        self.node.to_entry_after_change(requested)
     }
+}
+
+/// A row of the `nodes_below` query: the new path it answers for and the node found below it.
+#[derive(sqlx::FromRow)]
+struct NodeBelowRow {
+    new_path: String,
+    carrier_id: CarrierId,
+    path: FsPath,
 }
 
 /// A node under a new file's path, preferring one the caller can read.
 pub struct NodeBelow {
-    pub carrier: Uuid,
+    pub carrier_id: CarrierId,
     pub path: FsPath,
 }
 
@@ -107,9 +117,9 @@ pub struct NodeBelow {
 /// against a parameter or column, never an expression like `p || '/'`.
 pub async fn nodes_below(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     new_paths: &[&FsPath],
-    readable: Option<&[Uuid]>,
+    readable: &Readable,
 ) -> AppResult<HashMap<String, NodeBelow>> {
     if new_paths.is_empty() {
         return Ok(HashMap::new());
@@ -118,9 +128,14 @@ pub async fn nodes_below(
         .iter()
         .map(|path| path.descendant_bounds())
         .unzip();
+    // Only orders the candidates: under `All` every node is readable, so none is preferred.
+    let preferred: &[CarrierId] = match readable {
+        Readable::All => &[],
+        Readable::Only(ids) => ids,
+    };
     let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
-    let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
-        "SELECT u.p, d.acl_node_id, d.path
+    let rows: Vec<NodeBelowRow> = sqlx::query_as(
+        "SELECT u.p AS new_path, d.acl_node_id AS carrier_id, d.path
          FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
          CROSS JOIN LATERAL (
              SELECT n.acl_node_id, n.path FROM nodes n
@@ -132,28 +147,30 @@ pub async fn nodes_below(
     .bind(&raw)
     .bind(&lowers)
     .bind(&uppers)
-    .bind(readable.unwrap_or_default())
+    .bind(preferred)
     .fetch_all(&mut *conn)
-    .await?;
-    rows.into_iter()
-        .map(|(new_path, carrier, path)| {
-            Ok((
-                new_path,
+    .await
+    .db("nodes_below")?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.new_path,
                 NodeBelow {
-                    carrier,
-                    path: stored_path(&path)?,
+                    carrier_id: row.carrier_id,
+                    path: row.path,
                 },
-            ))
+            )
         })
-        .collect()
+        .collect())
 }
 
 /// `nodes_below` for one path.
 pub async fn node_below(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     path: &FsPath,
-    readable: Option<&[Uuid]>,
+    readable: &Readable,
 ) -> AppResult<Option<NodeBelow>> {
     Ok(nodes_below(conn, tenant, &[path], readable)
         .await?
@@ -166,23 +183,23 @@ pub async fn node_below(
 pub fn reject_nodes_below(
     resolved: &Resolved,
     below: Option<&NodeBelow>,
-    readable: Option<&[Uuid]>,
+    readable: &Readable,
 ) -> AppResult<()> {
     let Some(node) = below else {
         return Ok(());
     };
     let error = AppError::is_a_directory(&resolved.requested);
-    if is_readable(readable, node.carrier) {
+    if readable.allows(node.carrier_id) {
         return Err(error);
     }
-    Err(error.obstructed_by(resolved.obstruction(node.carrier, node.path.clone())))
+    Err(error.obstructed_by(resolved.obstruction(node.carrier_id, node.path.clone())))
 }
 
 /// Records, for a keyed request, the answer `PUT` gives (`WriteOutcome::keyed_outcome` and
 /// `WriteOutcome::entry`, as the handler answers it).
 async fn remember_write(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     outcome: &WriteOutcome,
     requested: &FsPath,
@@ -209,9 +226,7 @@ async fn remember_write(
 /// key. The caller must hold `fs:write`.
 pub async fn commit_write(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     write: &WriteRequest<'_>,
 ) -> AppResult<WriteOutcome> {
     let target = LockPath {
@@ -220,15 +235,15 @@ pub async fn commit_write(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the write",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let mut access = Access::new(tenant, caller);
+                let mut access = op.access();
                 access.check_single_file_write(tx, resolved).await?;
-                let outcome = write_locked(tx, tenant, caller, request, write, resolved).await?;
-                remember_write(tx, tenant, request, &outcome, write.path, write.kind).await?;
+                let outcome = write_locked(tx, op, write, resolved).await?;
+                remember_write(tx, op.tenant, &op.ctx, &outcome, write.path, write.kind).await?;
                 Ok(outcome)
             })
         },
@@ -241,13 +256,13 @@ pub async fn commit_write(
 /// the concealment middleware answer `not_found`.
 async fn reject_implicit_folder(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     resolved: &Resolved,
 ) -> AppResult<()> {
     let readable = readable_carrier_ids(conn, tenant, caller).await?;
-    let below = node_below(conn, tenant, &resolved.physical, readable.as_deref()).await?;
-    reject_nodes_below(resolved, below.as_ref(), readable.as_deref())
+    let below = node_below(conn, tenant, &resolved.physical, &readable).await?;
+    reject_nodes_below(resolved, below.as_ref(), &readable)
 }
 
 /// The write's content as the node row stores it.
@@ -255,8 +270,8 @@ struct StoredContent<'a> {
     /// The text, for inline content.
     inline_text: Option<&'a str>,
     /// The claimed blob's digest, for blob content.
-    blob_sha: Option<&'a [u8]>,
-    sha: &'a [u8],
+    blob_sha: Option<Sha256>,
+    sha: Sha256,
     size: i64,
     /// Our upload, when an identical blob already existed; deleted after commit.
     orphaned_upload: Option<BlobKey>,
@@ -266,16 +281,16 @@ struct StoredContent<'a> {
 /// nothing stored yet.
 async fn store_content<'a>(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     content: &'a Ingested,
 ) -> AppResult<StoredContent<'a>> {
-    let sha = content.sha256.as_slice();
+    let sha = content.sha256;
     let size = i64::try_from(content.size)
         .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
     let (inline_text, blob_sha, orphaned_upload) = match &content.stored {
         Stored::Inline(text) => (Some(text.as_str()), None, None),
         Stored::Blob(uploaded) => {
-            let used = claim_blob(conn, tenant, sha, uploaded, size).await?;
+            let used = claim_blob(conn, tenant, &sha, uploaded, size).await?;
             let orphan = (used != *uploaded).then(|| uploaded.clone());
             (None, Some(sha), orphan)
         }
@@ -299,14 +314,14 @@ pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, e
 /// content and attributes. Returns the node's id.
 async fn upsert_node(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
-    existing: Option<Uuid>,
+    existing: Option<NodeId>,
     content: &StoredContent<'_>,
-) -> AppResult<Uuid> {
-    let written: Result<Uuid, sqlx::Error> = match existing {
+) -> AppResult<NodeId> {
+    let written: Result<NodeId, sqlx::Error> = match existing {
         Some(id) => {
             sqlx::query_scalar(
                 "UPDATE nodes SET content = $3, blob_sha256 = $4, content_sha256 = $5, size_bytes = $6,
@@ -349,14 +364,14 @@ async fn upsert_node(
             .await
         }
     };
-    written.map_err(|error| external_key_violation(error, write.external_key.as_deref()))
+    written.map_err(|error| {
+        external_key_violation("upsert_node", error, write.external_key.as_deref())
+    })
 }
 
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
 ) -> AppResult<WriteOutcome> {
@@ -364,22 +379,22 @@ pub(crate) async fn write_locked(
         Some(node) if node.kind != NodeKind::File => {
             return Err(AppError::is_a_directory(&resolved.requested));
         }
-        Some(node) => Some((node.id, locked_version(conn, tenant, node.id).await?)),
+        Some(node) => Some((node.id, locked_version(conn, op.tenant, node.id).await?)),
         None => None,
     };
     write.precondition.check(existing)?;
     if existing.is_none() {
-        reject_implicit_folder(conn, tenant, caller, resolved).await?;
+        reject_implicit_folder(conn, op.tenant, &op.caller, resolved).await?;
     }
     if let Some(key) = &write.external_key {
-        ensure_external_key_free(conn, tenant, key, &resolved.physical).await?;
+        ensure_external_key_free(conn, op.tenant, key, &resolved.physical).await?;
     }
 
-    let content = store_content(conn, tenant, write.content).await?;
+    let content = store_content(conn, op.tenant, write.content).await?;
     let node_id = upsert_node(
         conn,
-        tenant,
-        request,
+        op.tenant,
+        &op.ctx,
         write,
         resolved,
         existing.map(|(id, _)| id),
@@ -387,16 +402,16 @@ pub(crate) async fn write_locked(
     )
     .await?;
 
-    let node = fetch_node(conn, tenant, node_id).await?;
+    let node = fetch_node(conn, op.tenant, node_id).await?;
     let change_id = record_change(
         conn,
-        tenant,
-        request,
+        op.tenant,
+        &op.ctx,
         &ChangeRecord::content(
             write.kind.change_op(existing.is_none()),
             node_id,
             &resolved.physical,
-            node.acl_node_id,
+            node.carrier_id,
             content.sha,
             content.size,
         ),
@@ -405,11 +420,11 @@ pub(crate) async fn write_locked(
     if resolved.keeps_snapshots {
         record_snapshot(
             conn,
-            tenant,
+            op.tenant,
             &SnapshotRecord {
                 change_id,
                 node_id,
-                acl_node_id: node.acl_node_id,
+                carrier_id: node.carrier_id,
                 content: content.inline_text,
                 blob_sha256: content.blob_sha,
                 content_sha256: content.sha,
@@ -430,7 +445,7 @@ pub(crate) fn delete_orphaned_upload(blobs: std::sync::Arc<dyn BlobStore>, orpha
     tokio::spawn(async move {
         if let Err(error) = blobs.delete(&orphan).await {
             tracing::warn!(
-                %error,
+                error = %error_chain(&error),
                 key = orphan.as_str(),
                 "failed to delete duplicate upload; the orphan sweep will remove it"
             );

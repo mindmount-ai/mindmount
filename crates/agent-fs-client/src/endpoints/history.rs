@@ -13,7 +13,7 @@ impl Client {
     /// Retried on transient failures.
     pub async fn versions(&self, path: &FsPath) -> Result<VersionsResponse> {
         let query = VersionsQuery {
-            path: Some(path.as_str().to_owned()),
+            path: Some(path.clone()),
             node_id: None,
         };
         let builder = self.request(Method::GET, routes::VERSIONS).query(&query);
@@ -29,7 +29,7 @@ impl Client {
         limit: Option<usize>,
     ) -> Result<ChangesResponse> {
         let query = ChangesQuery {
-            path: path.as_str().to_owned(),
+            path: path.clone(),
             recursive,
             since: None,
             until: None,

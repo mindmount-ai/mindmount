@@ -5,6 +5,7 @@ use agent_fs_proto::api::{
     WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 use agent_fs_proto::wire::METADATA_HEADER;
@@ -58,7 +59,7 @@ async fn creates_and_updates_in_one_transaction() {
     let written: WriteBatchResponse = response.json().await.unwrap();
     assert_eq!(written.items.len(), 3);
     assert_eq!(written.items[0].path, FsPath::parse("/kb/a.md").unwrap());
-    assert_eq!(written.items[1].version, Some(2));
+    assert_eq!(written.items[1].version, Some(Version::new(2)));
     assert_eq!(
         app.root()
             .get_file("/kb/existing.md")
@@ -89,7 +90,7 @@ async fn any_failing_item_rolls_back_everything() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/x.md", "x").await;
     let mut stale = item("/x.md", "y");
-    stale.if_version = Some(9);
+    stale.if_version = Some(Version::new(9));
     let response = batch(&app, vec![item("/new.md", "n"), stale]).await;
     let error = common::assert_refused(response, 412, ErrorCode::VersionConflict).await;
     assert_eq!(error.item_index, Some(1));
@@ -249,7 +250,7 @@ async fn items_that_nest_through_a_link_are_rejected() {
 async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/seed.md", "x").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
 
     // A concurrent writer inserts the key without committing: the batch's precheck cannot see
     // it, and the batch's insert then waits on the unique index until the writer commits.
@@ -306,7 +307,7 @@ const PARITY_METADATA: &str = r#"{"k":1}"#;
 
 /// The node row at `path` without the columns that name the node or the time it was written.
 async fn stored_row(app: &TestApp, path: &str) -> serde_json::Value {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
         "SELECT to_jsonb(n) - ARRAY['id', 'path', 'name', 'created_at', 'modified_at']
@@ -320,7 +321,7 @@ async fn stored_row(app: &TestApp, path: &str) -> serde_json::Value {
 
 /// The audit rows of `path`, oldest first, without ids and times.
 async fn audited(app: &TestApp, path: &str) -> serde_json::Value {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
         "SELECT jsonb_agg(jsonb_build_array(op, acl_node_id, encode(content_sha256, 'hex'),
@@ -438,7 +439,10 @@ async fn a_hidden_link_does_not_write_or_reveal_its_target() {
         let error = common::assert_refused(response, 404, ErrorCode::NotFound).await;
         assert_eq!(error.item_index, Some(1), "{path}");
     }
-    assert_eq!(stat(&app, "/shared/f.md").await.version, Some(1));
+    assert_eq!(
+        stat(&app, "/shared/f.md").await.version,
+        Some(Version::new(1))
+    );
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/ok.md'").await,
         0
@@ -490,7 +494,7 @@ async fn tokens_keep_their_paths_restriction_on_batches() {
         .json()
         .await
         .unwrap();
-    assert_eq!(untouched.version, Some(1));
+    assert_eq!(untouched.version, Some(Version::new(1)));
 }
 
 #[tokio::test]
@@ -640,7 +644,7 @@ async fn read_batch_by_paths_reports_per_item_errors() {
         panic!()
     };
     assert_eq!(a.content.as_deref(), Some("alpha"));
-    assert_eq!(a.meta.as_ref().unwrap().version, Some(1));
+    assert_eq!(a.meta.as_ref().unwrap().version, Some(Version::new(1)));
     let ReadBatchLine::Item(missing) = &lines[1] else {
         panic!()
     };
@@ -969,7 +973,7 @@ async fn lookup(actor: Actor<'_>, request: &LookupRequest) -> Vec<String> {
         .collect()
 }
 
-fn by_ids(ids: Vec<uuid::Uuid>) -> LookupRequest {
+fn by_ids(ids: Vec<NodeId>) -> LookupRequest {
     LookupRequest {
         node_ids: Some(ids),
         external_keys: None,
@@ -1082,7 +1086,7 @@ async fn lookup_keeps_the_tokens_paths_restriction() {
 async fn lookup_rejects_too_many_ids_and_keys() {
     let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 2).await;
     let request = LookupRequest {
-        node_ids: Some(vec![uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]),
+        node_ids: Some(vec![NodeId::new_v4(), NodeId::new_v4()]),
         external_keys: Some(vec!["k".into()]),
     };
     let response = app

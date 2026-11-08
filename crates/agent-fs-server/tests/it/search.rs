@@ -221,7 +221,6 @@ async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
             .await;
     }
     let restricted = Caller {
-        tenant: app.tenant.clone(),
         principal: "agent".into(),
         groups: Vec::new(),
         scopes: Scopes::parse("fs:read fs:admin"),
@@ -232,7 +231,7 @@ async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
         pattern: "*/t.md".into(),
         limit: None,
     };
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let found = agent_fs_server::store::search::glob(&app.state, tenant, &restricted, &request)
         .await
         .unwrap();
@@ -295,7 +294,7 @@ async fn a_statement_timeout_counts_as_an_exhausted_budget() {
     let mut tx = app
         .state
         .db
-        .tenant_read_tx(app.tenant_uuid().await)
+        .tenant_read_tx(app.tenant_id().await)
         .await
         .unwrap();
     assert_eq!(

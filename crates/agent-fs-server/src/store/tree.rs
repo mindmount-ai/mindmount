@@ -5,7 +5,6 @@ use agent_fs_proto::api::{TreeEntry, TreeResponse, TruncatedReason};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::Access;
 use super::budget::{BudgetOutcome, limit_statement_time, ran_out_of_time, search_deadline};
@@ -14,6 +13,7 @@ use super::search::open_search_root;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
+use crate::store::ids::TenantId;
 
 /// A folder waiting to be listed: where its rows are, and the path it is shown at.
 struct Folder {
@@ -35,7 +35,7 @@ struct FolderListing {
 /// is `traverse`, the target is a folder, and the walk has not been there yet.
 pub async fn tree(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     path: &FsPath,
     depth: u32,
@@ -80,7 +80,7 @@ pub async fn tree(
             let physical = folder
                 .physical
                 .join(&child.name)
-                .map_err(|_| AppError::internal("invalid stored path"))?;
+                .map_err(|error| AppError::internal_from("joining a stored path", error))?;
             let (entry, next) = visit_child(&folder, child, shown, physical, depth, &mut visited);
             entries.push(entry);
             queue.extend(next);
@@ -100,27 +100,14 @@ fn visit_child(
     depth: u32,
     visited: &mut HashSet<FsPath>,
 ) -> (TreeEntry, Option<Folder>) {
-    let entry = |kind, implicit, link_target, size_bytes| TreeEntry {
-        path: shown.clone(),
-        kind,
-        implicit,
-        depth: folder.level,
-        link_target,
-        size_bytes,
-    };
+    let entry = tree_entry(shown.clone(), folder.level, &child.node);
     let descend = folder.level < depth;
-    let (shown_entry, next) = match child.node {
-        ChildNode::Implicit { .. } => (entry(NodeKind::Dir, true, None, None), Some(physical)),
-        ChildNode::Node(row) => (
-            entry(row.kind, false, None, row.size_bytes),
-            (row.kind == NodeKind::Dir).then_some(physical),
-        ),
+    let next = match child.node {
+        ChildNode::Implicit { .. } => Some(physical),
+        ChildNode::Node(row) => (row.kind == NodeKind::Dir).then_some(physical),
         ChildNode::Link { row, target } => {
-            let shown_entry = entry(NodeKind::Link, false, Some(target.path.clone()), None);
             let traversable = row.traverse == Some(true) && target.kind == NodeKind::Dir;
-            let next = (traversable && descend && visited.insert(target.path.clone()))
-                .then_some(target.path);
-            (shown_entry, next)
+            (traversable && descend && visited.insert(target.path.clone())).then_some(target.path)
         }
     };
     let next = next.filter(|_| descend).map(|physical| Folder {
@@ -128,7 +115,35 @@ fn visit_child(
         shown,
         level: folder.level + 1,
     });
-    (shown_entry, next)
+    (entry, next)
+}
+
+/// How the tree shows a child at `path`, `depth` levels down.
+fn tree_entry(path: FsPath, depth: u32, node: &ChildNode) -> TreeEntry {
+    let folder = TreeEntry {
+        path,
+        kind: NodeKind::Dir,
+        implicit: false,
+        depth,
+        link_target: None,
+        size_bytes: None,
+    };
+    match node {
+        ChildNode::Implicit { .. } => TreeEntry {
+            implicit: true,
+            ..folder
+        },
+        ChildNode::Node(row) => TreeEntry {
+            kind: row.kind,
+            size_bytes: row.size_bytes,
+            ..folder
+        },
+        ChildNode::Link { target, .. } => TreeEntry {
+            kind: NodeKind::Link,
+            link_target: Some(target.path.clone()),
+            ..folder
+        },
+    }
 }
 
 /// The folder's listing within the time budget: `None` once it has run out.
@@ -144,7 +159,7 @@ async fn list_folder(
     }
     match visible_listing(conn, access, &folder.physical, per_dir).await {
         Ok(listing) => Ok(Some(listing)),
-        Err(error) if ran_out_of_time(&error, deadline) => Ok(None),
+        Err(error) if ran_out_of_time(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -156,15 +171,7 @@ async fn visible_listing(
     per_dir: usize,
 ) -> AppResult<FolderListing> {
     let readable = access.readable(conn).await?;
-    let mut children = list_children(
-        conn,
-        access.tenant,
-        folder,
-        readable.as_deref(),
-        None,
-        per_dir,
-    )
-    .await?;
+    let mut children = list_children(conn, access.tenant, folder, &readable, None, per_dir).await?;
     let cut = children.len() > per_dir;
     children.truncate(per_dir);
     let children = visible_children(conn, access, folder, &children).await?;

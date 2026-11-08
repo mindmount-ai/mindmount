@@ -1,7 +1,7 @@
 //! Request header parsing.
 
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::parse_etag;
 use agent_fs_proto::wire::CONTEXT_HEADER;
 use axum::http::{HeaderMap, header};
 use base64::Engine;
@@ -13,6 +13,7 @@ use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
 use crate::store::audit::RequestContext;
+use crate::store::ids::Sha256;
 use crate::store::media::guess_media_type;
 use crate::store::preconditions::Precondition;
 
@@ -38,7 +39,7 @@ pub fn request_context(
 /// RFC 9110 `If-Match`: `*` (a list holding `*` counts as `*`), or a list of entity tags.
 enum IfMatch {
     Any,
-    Tags(Vec<String>),
+    Tags(Vec<ETag>),
 }
 
 impl IfMatch {
@@ -46,14 +47,14 @@ impl IfMatch {
         let Some(value) = text_header(headers, header::IF_MATCH.as_str())? else {
             return Ok(None);
         };
-        let tags: Vec<String> = value.split(',').map(|tag| tag.trim().to_owned()).collect();
-        if tags.iter().any(|tag| tag == ANY_ETAG) {
+        let tags: Vec<ETag> = value.split(',').map(|tag| ETag::from(tag.trim())).collect();
+        if tags.iter().any(|tag| tag.as_str() == ANY_ETAG) {
             return Ok(Some(Self::Any));
         }
         Ok(Some(Self::Tags(tags)))
     }
 
-    fn matches(&self, tag: &str) -> bool {
+    fn matches(&self, tag: &ETag) -> bool {
         match self {
             Self::Any => true,
             Self::Tags(tags) => tags.iter().any(|candidate| candidate == tag),
@@ -70,14 +71,14 @@ impl IfMatch {
         let [tag] = tags.as_slice() else {
             return Err(malformed());
         };
-        let (node_id, version) = parse_etag(tag).ok_or_else(malformed)?;
+        let (node_id, version) = tag.current_version().ok_or_else(malformed)?;
         Ok(Precondition::IfMatch { node_id, version })
     }
 }
 
 /// `If-Match` on a read: absent, or naming `tag` (or `*`), passes; anything else is `412`.
 /// Callers run it after access checks, so a hidden file still answers `404`.
-pub fn check_read_if_match(headers: &HeaderMap, tag: &str) -> AppResult<()> {
+pub fn check_read_if_match(headers: &HeaderMap, tag: &ETag) -> AppResult<()> {
     match IfMatch::parse(headers)? {
         Some(if_match) if !if_match.matches(tag) => Err(AppError::changed_since_read()),
         _ => Ok(()),
@@ -85,11 +86,11 @@ pub fn check_read_if_match(headers: &HeaderMap, tag: &str) -> AppResult<()> {
 }
 
 /// Whether the client's `If-None-Match` names `tag`, so a read answers `304 Not Modified`.
-pub fn client_holds(headers: &HeaderMap, tag: &str) -> bool {
+pub fn client_holds(headers: &HeaderMap, tag: &ETag) -> bool {
     headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        == Some(tag)
+        == Some(tag.as_str())
 }
 
 pub fn precondition(headers: &HeaderMap) -> AppResult<Precondition> {
@@ -142,7 +143,7 @@ pub fn json_object_header(
 }
 
 /// RFC 9530 `Content-Digest: sha-256=:<base64>:`; other algorithms are ignored.
-pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<[u8; 32]>> {
+pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<Sha256>> {
     let Some(raw) = text_header(headers, CONTENT_DIGEST_HEADER)? else {
         return Ok(None);
     };
@@ -157,7 +158,7 @@ pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<[u8; 32]>> {
             let digest: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| AppError::invalid_request("sha-256 digest must be 32 bytes"))?;
-            return Ok(Some(digest));
+            return Ok(Some(Sha256::from_bytes(digest)));
         }
     }
     Ok(None)
@@ -212,9 +213,8 @@ pub fn byte_range(headers: &HeaderMap, size: u64) -> Option<ByteRange> {
 #[cfg(test)]
 mod tests {
     use agent_fs_proto::error::ErrorCode;
-    use agent_fs_proto::types::{etag, snapshot_etag};
+    use agent_fs_proto::ids::{ChangeId, NodeId, Version};
     use axum::http::HeaderValue;
-    use uuid::Uuid;
 
     use super::*;
 
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_read_passes_on_any_listed_tag_or_a_star() {
-        let tag = etag(Uuid::new_v4(), 3);
+        let tag = ETag::current(NodeId::new_v4(), Version::new(3));
         assert!(check_read_if_match(&HeaderMap::new(), &tag).is_ok());
         assert!(check_read_if_match(&with_if_match(&format!("\"x\", {tag}")), &tag).is_ok());
         assert!(check_read_if_match(&with_if_match("\"x\", *"), &tag).is_ok());
@@ -236,16 +236,17 @@ mod tests {
 
     #[test]
     fn a_write_needs_exactly_one_live_tag() {
-        let node_id = Uuid::new_v4();
-        let live = etag(node_id, 4);
+        let node_id = NodeId::new_v4();
+        let live = ETag::current(node_id, Version::new(4));
         assert!(matches!(
             precondition(&with_if_match(&format!(" {live} "))),
-            Ok(Precondition::IfMatch { node_id: id, version: 4 }) if id == node_id
+            Ok(Precondition::IfMatch { node_id: id, version })
+                if id == node_id && version == Version::new(4)
         ));
         for malformed in [
             "*".to_owned(),
             format!("{live}, {live}"),
-            snapshot_etag(node_id, 9),
+            ETag::snapshot(node_id, ChangeId::new(9)).to_string(),
         ] {
             let error = precondition(&with_if_match(&malformed)).unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidRequest, "{malformed}");

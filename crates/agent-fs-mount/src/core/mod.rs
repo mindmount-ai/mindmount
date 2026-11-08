@@ -9,6 +9,7 @@ mod prefetcher;
 mod read;
 mod rename_plan;
 mod shutdown;
+mod tables;
 mod virtual_node;
 mod write;
 
@@ -18,20 +19,20 @@ pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
 pub use shutdown::ShutdownReport;
+use tables::{HandleTable, Inodes, Metadata};
 pub(crate) use virtual_node::VirtualNode;
 use write::ReleasedWrites;
 
-use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
 use agent_fs_client::{Client, ClientError};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-use crate::attr::{Attr, DirItem, Entry, Ino, Kind, Owner, link_text};
+use crate::attr::{Attr, DirItem, Entry, Fh, Ino, Kind, Owner, link_text};
 use crate::buffer::WriteState;
 use crate::config::MountConfig;
 use crate::content::ContentCache;
@@ -39,7 +40,6 @@ use crate::errno::{Errno, Op, errno_for, is_not_found};
 use crate::inodes::{InodeTable, Origin};
 use crate::locks::{InodeGuard, InodeLocks};
 use crate::meta::MetaCache;
-use crate::names::join_errno;
 use crate::notify::KernelNotifier;
 use crate::prefetch::RecursiveDetector;
 use crate::remote::{Fresh, Remote, RequestCounts};
@@ -68,17 +68,16 @@ pub(crate) struct Inner {
     pub work_dir: MountDir,
     pub remote: Remote,
     pub notifier: Arc<dyn KernelNotifier>,
-    pub inodes: Mutex<InodeTable>,
-    /// Taken after the prefetcher's lock (`SubtreePrefetcher::install`), never before it.
-    pub meta: Mutex<MetaCache>,
+    pub inodes: Inodes,
+    pub meta: Metadata,
     pub errors: ErrorLog,
     pub next_fh: AtomicU64,
-    pub handles: Mutex<HashMap<u64, Handle>>,
+    pub handles: HandleTable<Handle>,
     /// Whole versions and range chunks, inside `work_dir` (Concurrency model rule 5).
     pub content: ContentCache,
     pub files: FileTable,
     /// Open directories: the listing taken at `opendir`, paged by `readdir`.
-    pub dirs: Mutex<HashMap<u64, Vec<DirItem>>>,
+    pub dirs: HandleTable<Vec<DirItem>>,
     /// Concurrency model rule 1.
     pub locks: InodeLocks,
     pub chunk_fetches: ChunkFetches,
@@ -135,14 +134,14 @@ impl MountCore {
             work_dir,
             remote: Remote::new(client, config.max_in_flight),
             notifier,
-            inodes: Mutex::new(InodeTable::new(config.root.clone())),
-            meta: Mutex::new(MetaCache::new(config.metadata_freshness)),
+            inodes: Inodes::new(InodeTable::new(config.root.clone())),
+            meta: Metadata::new(MetaCache::new(config.metadata_freshness)),
             errors: ErrorLog::new(config.error_log_capacity),
             next_fh: AtomicU64::new(1),
-            handles: Mutex::new(HashMap::new()),
+            handles: HandleTable::default(),
             content,
             files: FileTable::default(),
-            dirs: Mutex::new(HashMap::new()),
+            dirs: HandleTable::default(),
             locks: InodeLocks::default(),
             chunk_fetches: ChunkFetches::default(),
             prefetcher: SubtreePrefetcher::new(
@@ -207,8 +206,8 @@ impl MountCore {
     pub(crate) fn owner(&self) -> Owner {
         let c = &self.inner.config;
         Owner {
-            uid: c.uid,
-            gid: c.gid,
+            uid: c.owner.uid,
+            gid: c.owner.gid,
             read_only: c.read_only,
         }
     }
@@ -217,7 +216,6 @@ impl MountCore {
         self.inner
             .inodes
             .lock()
-            .unwrap()
             .get(ino)
             .map(|i| i.path.clone())
             .ok_or(Errno::ENOENT)
@@ -231,7 +229,7 @@ impl MountCore {
     }
 
     pub(crate) fn child_path(&self, parent: Ino, name: &str) -> Result<FsPath, Errno> {
-        self.path_of(parent)?.join(name).map_err(join_errno)
+        Ok(self.path_of(parent)?.join(name)?)
     }
 
     /// How long the kernel may keep the attributes this mount reports.
@@ -246,21 +244,20 @@ impl MountCore {
         }
     }
 
-    pub(crate) fn new_fh(&self) -> u64 {
-        self.inner.next_fh.fetch_add(1, Ordering::Relaxed)
+    pub(crate) fn new_fh(&self) -> Fh {
+        Fh(self.inner.next_fh.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Stores an open file handle under a new number.
-    pub(crate) fn insert_handle(&self, handle: Handle) -> u64 {
+    pub(crate) fn insert_handle(&self, handle: Handle) -> Fh {
         let fh = self.new_fh();
-        self.inner.handles.lock().unwrap().insert(fh, handle);
+        self.inner.handles.insert(fh, handle);
         fh
     }
 
     /// The open handle `fh`, cloned out of the table: no std mutex is held across an await.
-    pub(crate) fn handle(&self, fh: u64) -> Result<Handle, Errno> {
-        let handles = self.inner.handles.lock().unwrap();
-        handles.get(&fh).cloned().ok_or(Errno::EBADF)
+    pub(crate) fn handle(&self, fh: Fh) -> Result<Handle, Errno> {
+        self.inner.handles.get_cloned(fh).ok_or(Errno::EBADF)
     }
 
     /// Stores the server's answer to a request sent at `sent_at` (spec "Metadata": newest
@@ -277,7 +274,6 @@ impl MountCore {
             .inner
             .meta
             .lock()
-            .unwrap()
             .put_at(path.clone(), meta.clone(), sent_at);
         self.attr_of(path, winner.as_ref().unwrap_or(&meta))
     }
@@ -290,12 +286,7 @@ impl MountCore {
 
     /// The attributes of a record (assigning the inode), without storing it.
     pub(crate) fn attr_of(&self, path: &FsPath, meta: &EntryMeta) -> Attr {
-        let ino = self
-            .inner
-            .inodes
-            .lock()
-            .unwrap()
-            .ino_for(path, Kind::of(meta));
+        let ino = self.inner.inodes.lock().ino_for(path, Kind::of(meta));
         let text = meta
             .link_target
             .as_ref()
@@ -303,11 +294,11 @@ impl MountCore {
         let mut attr = Attr::from_meta(ino, meta, text.as_deref(), self.owner());
         // This mount's own save is not a change: the version it produced keeps the time
         // the change was made here, not the server's time of the upload.
-        if let Some(changed_at) = self.inner.files.saved_change_at(ino, meta.etag.as_deref()) {
+        if let Some(changed_at) = self.inner.files.saved_change_at(ino, meta.etag.as_ref()) {
             attr.mtime = changed_at;
         }
         self.show_unsaved_write(&mut attr);
-        self.inner.inodes.lock().unwrap().remember_attr(attr);
+        self.inner.inodes.lock().remember_attr(attr);
         attr
     }
 
@@ -315,7 +306,7 @@ impl MountCore {
     /// another file or nothing): the last ones reported, with the size of its buffer.
     pub(crate) fn orphan_attr(&self, ino: Ino) -> Result<Attr, Errno> {
         let (kind, last) = {
-            let inodes = self.inner.inodes.lock().unwrap();
+            let inodes = self.inner.inodes.lock();
             let inode = inodes.get(ino).ok_or(Errno::ENOENT)?;
             (inode.kind, inode.last_attr)
         };
@@ -327,12 +318,12 @@ impl MountCore {
 
     /// What `ino` stands for now.
     pub(crate) fn binding(&self, ino: Ino) -> Binding {
-        Binding::of(&self.inner.inodes.lock().unwrap(), ino)
+        Binding::of(&self.inner.inodes.lock(), ino)
     }
 
     /// Whether `ino` is `Binding::Orphaned`, without cloning its path.
     pub(crate) fn is_orphaned(&self, ino: Ino) -> bool {
-        Binding::is_orphaned_in(&self.inner.inodes.lock().unwrap(), ino)
+        Binding::is_orphaned_in(&self.inner.inodes.lock(), ino)
     }
 
     /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
@@ -342,7 +333,7 @@ impl MountCore {
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
         let meta = self.fetch_record(path).await?;
         if meta.is_some() {
-            self.inner.inodes.lock().unwrap().forget_emptied_up_to(path);
+            self.inner.inodes.lock().forget_emptied_up_to(path);
         }
         Ok(meta)
     }
@@ -353,7 +344,7 @@ impl MountCore {
     }
 
     async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
-        if let Some(meta) = self.inner.meta.lock().unwrap().fresh(path).cloned() {
+        if let Some(meta) = self.inner.meta.lock().fresh(path).cloned() {
             return Ok(Some(meta));
         }
         for attempt in 1..=STAT_ATTEMPTS {
@@ -371,7 +362,7 @@ impl MountCore {
                 }
             };
             let settled = {
-                let mut cache = self.inner.meta.lock().unwrap();
+                let mut cache = self.inner.meta.lock();
                 match answer.clone() {
                     Some(meta) => cache.put_at(path.clone(), meta, sent_at).map(Some),
                     None if cache.absent_at(path, sent_at) => Some(None),
@@ -390,7 +381,7 @@ impl MountCore {
     /// Entries that exist only in this mount (local folders, pending creates).
     pub(crate) fn local_entry(&self, path: &FsPath) -> Option<Entry> {
         let (ino, kind) = {
-            let inodes = self.inner.inodes.lock().unwrap();
+            let inodes = self.inner.inodes.lock();
             let ino = inodes.find(path)?;
             let inode = inodes.get(ino)?;
             if inode.origin == Origin::Server {
@@ -408,7 +399,7 @@ impl MountCore {
     /// `None` for any other path.
     pub(crate) fn keep_emptied_folder(&self, path: &FsPath) -> Option<Entry> {
         let ino = {
-            let mut inodes = self.inner.inodes.lock().unwrap();
+            let mut inodes = self.inner.inodes.lock();
             if !inodes.take_emptied(path) {
                 return None;
             }
@@ -443,8 +434,8 @@ impl MountCore {
         inode: &InodeGuard,
         state: WriteState,
     ) -> Arc<tokio::sync::Mutex<WriteState>> {
-        debug_assert_eq!(inode.ino(), state.ino);
-        let ino = state.ino;
+        debug_assert_eq!(inode.ino(), state.ino());
+        let ino = state.ino();
         let facts = state.facts();
         let state = Arc::new(tokio::sync::Mutex::new(state));
         let write = InstalledWrite {
@@ -493,7 +484,7 @@ impl MountCore {
             RecordOnFailure::DropIfNotFound => is_not_found(error),
         };
         if proved_wrong {
-            self.inner.meta.lock().unwrap().invalidate(path);
+            self.inner.meta.lock().invalidate(path);
         }
         self.log_failure(op, path, errno, &error.to_string())
     }
@@ -501,7 +492,7 @@ impl MountCore {
     /// Records failures worth reading later (spec: errors file and log); returns the errno.
     pub(crate) fn log_failure(&self, op: Op, path: &FsPath, errno: Errno, detail: &str) -> Errno {
         if log_failure_records(errno) {
-            self.inner.errors.record(op.label(), path, errno, detail);
+            self.inner.errors.record(op.into(), path, errno, detail);
         }
         errno
     }
@@ -547,10 +538,9 @@ mod tests {
         core.inner
             .meta
             .lock()
-            .unwrap()
             .put_own(path.clone(), meta, Instant::now());
         core.remote_failure(Op::Load, &path, &error, record);
-        core.inner.meta.lock().unwrap().latest(&path).is_some()
+        core.inner.meta.lock().latest(&path).is_some()
     }
 
     #[tokio::test]
@@ -578,7 +568,7 @@ mod tests {
     /// number this mount never handed out is `ENOENT`, sent to no server.
     #[tokio::test]
     async fn an_unknown_inode_is_enoent_not_the_status_file() {
-        const NEVER_HANDED_OUT: Ino = 9_999;
+        const NEVER_HANDED_OUT: Ino = Ino(9_999);
         let cache = tempfile::tempdir().unwrap();
         let core = offline_core(&cache);
         assert_eq!(core.getattr(NEVER_HANDED_OUT).await, Err(Errno::ENOENT));

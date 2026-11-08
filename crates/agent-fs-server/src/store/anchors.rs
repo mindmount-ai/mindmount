@@ -1,40 +1,41 @@
+use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-use serde_json::json;
+use serde::Serialize;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
-use super::access::Access;
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
-use super::audit::{ChangeRecord, RequestContext, record_change};
+use super::audit::{AuditFields, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{SnapshotPolicy, delete_node, fetch_node};
 use super::resolver::FollowFinal;
 use crate::app::AppState;
-use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
-/// Creates a folder node at `physical` that inherits from `acl_node_id`. Anchors exist to
+/// Creates a folder node at `physical` that inherits from `carrier_id`. Anchors exist to
 /// hold a snapshot policy, an ACL, or to be a link target.
 pub async fn insert_anchor(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     physical: &FsPath,
-    acl_node_id: Uuid,
+    carrier_id: CarrierId,
     snapshots: SnapshotPolicy,
     actor: &str,
-) -> AppResult<Uuid> {
-    Ok(sqlx::query_scalar(
+) -> AppResult<NodeId> {
+    sqlx::query_scalar(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, snapshots, created_by, modified_by)
          VALUES ($1, $2, 'dir', $3, $4, $5, $5) RETURNING id",
     )
     .bind(tenant)
     .bind(physical.as_str())
-    .bind(acl_node_id)
+    .bind(carrier_id)
     .bind(Option::<bool>::from(snapshots))
     .bind(actor)
     .fetch_one(&mut *conn)
-    .await?)
+    .await
+    .db("insert_anchor")
 }
 
 /// What happened to an anchor, recorded in its `policy` audit row's context.
@@ -50,33 +51,51 @@ pub(crate) enum AnchorChange {
 
 impl AnchorChange {
     /// The audit fields that say what happened to the anchor.
-    fn fields(self) -> serde_json::Value {
-        match self {
-            Self::Set { snapshots } => json!({ "snapshots": Option::<bool>::from(snapshots) }),
-            Self::CreatedForLink => json!({ "snapshots": null, "created_for_link": true }),
-            Self::Deleted => json!({ "snapshots": null, "deleted": true }),
+    fn fields(self) -> AnchorAuditFields {
+        let (snapshots, created_for_link, deleted) = match self {
+            Self::Set { snapshots } => (Option::<bool>::from(snapshots), false, false),
+            Self::CreatedForLink => (None, true, false),
+            Self::Deleted => (None, false, true),
+        };
+        AnchorAuditFields {
+            snapshots,
+            created_for_link,
+            deleted,
         }
     }
 }
 
+/// An anchor change as its `policy` row's context records it; the two flags are left out
+/// when false.
+#[derive(Serialize)]
+struct AnchorAuditFields {
+    snapshots: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    created_for_link: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    deleted: bool,
+}
+
+impl AuditFields for AnchorAuditFields {}
+
 /// The anchor at `physical` after the change: its id and carrier, and its carrier before
 /// (`None` when the change kept it).
 pub(crate) struct AnchorRecord<'a> {
-    pub anchor_id: Uuid,
+    pub anchor_id: NodeId,
     pub physical: &'a FsPath,
-    pub acl_node_id: Uuid,
-    pub old_acl_node_id: Option<Uuid>,
+    pub carrier_id: CarrierId,
+    pub old_carrier_id: Option<CarrierId>,
 }
 
 /// One `policy` audit row for a created, changed or removed anchor.
 pub(crate) async fn audit_policy(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     anchor: &AnchorRecord<'_>,
     change: AnchorChange,
 ) -> AppResult<()> {
-    let request = request.with_audit_fields(change.fields());
+    let request = request.with_audit_fields(&change.fields())?;
     record_change(
         conn,
         tenant,
@@ -84,8 +103,8 @@ pub(crate) async fn audit_policy(
         &ChangeRecord::policy(
             anchor.anchor_id,
             anchor.physical,
-            anchor.acl_node_id,
-            anchor.old_acl_node_id,
+            anchor.carrier_id,
+            anchor.old_carrier_id,
         ),
     )
     .await?;
@@ -96,9 +115,7 @@ pub(crate) async fn audit_policy(
 /// `fs:admin` and have passed `check_requested_path`.
 pub async fn put_anchor(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     path: &FsPath,
     snapshots: SnapshotPolicy,
 ) -> AppResult<EntryMeta> {
@@ -108,14 +125,12 @@ pub async fn put_anchor(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the anchor change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                Access::new(tenant, caller)
-                    .check_route(tx, resolved)
-                    .await?;
+                op.access().check_route(tx, resolved).await?;
                 let anchor_id = match &resolved.node {
                     Some(node) if node.kind != NodeKind::Dir => {
                         return Err(AppError::invalid_request("path is not a folder").at(path));
@@ -125,41 +140,42 @@ pub async fn put_anchor(
                             "UPDATE nodes SET snapshots = $3, modified_by = $4, modified_at = now()
                      WHERE tenant_id = $1 AND id = $2",
                         )
-                        .bind(tenant)
+                        .bind(op.tenant)
                         .bind(node.id)
                         .bind(Option::<bool>::from(snapshots))
-                        .bind(&request.actor)
+                        .bind(&op.ctx.actor)
                         .execute(&mut *tx)
-                        .await?;
+                        .await
+                        .db("put_anchor")?;
                         node.id
                     }
                     None => {
                         insert_anchor(
                             tx,
-                            tenant,
+                            op.tenant,
                             &resolved.physical,
                             resolved.carrier_id,
                             snapshots,
-                            &request.actor,
+                            &op.ctx.actor,
                         )
                         .await?
                     }
                 };
-                let anchor = fetch_node(tx, tenant, anchor_id).await?;
+                let anchor = fetch_node(tx, op.tenant, anchor_id).await?;
                 audit_policy(
                     tx,
-                    tenant,
-                    request,
+                    op.tenant,
+                    &op.ctx,
                     &AnchorRecord {
                         anchor_id,
                         physical: &resolved.physical,
-                        acl_node_id: anchor.acl_node_id,
-                        old_acl_node_id: None,
+                        carrier_id: anchor.carrier_id,
+                        old_carrier_id: None,
                     },
                     AnchorChange::Set { snapshots },
                 )
                 .await?;
-                Ok(anchor.to_entry(path, true))
+                Ok(anchor.to_entry_after_change(path))
             })
         },
     )
@@ -168,13 +184,7 @@ pub async fn put_anchor(
 
 /// Removes the anchor at `path`; a carrier anchor's nodes fall back to the parent carrier
 /// first. The caller must hold `fs:admin` and have passed `check_requested_path`.
-pub async fn delete_anchor(
-    state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
-    path: &FsPath,
-) -> AppResult<()> {
+pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> AppResult<()> {
     let max_hops = state.config.limits.links.max_link_hops;
     let target = LockPath {
         path,
@@ -182,14 +192,12 @@ pub async fn delete_anchor(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the anchor change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                Access::new(tenant, caller)
-                    .check_route(tx, resolved)
-                    .await?;
+                op.access().check_route(tx, resolved).await?;
                 if resolved.physical.is_root() {
                     return Err(
                         AppError::invalid_request("the root anchor cannot be removed").at(path),
@@ -197,31 +205,38 @@ pub async fn delete_anchor(
                 }
                 let anchor = resolved
                     .node
-                    .clone()
+                    .as_ref()
                     .filter(|node| node.kind == NodeKind::Dir)
                     .ok_or_else(|| AppError::invalid_request("path is not an anchor").at(path))?;
-                if is_link_target(tx, tenant, anchor.id).await? {
+                if is_link_target(tx, op.tenant, anchor.id).await? {
                     return Err(AppError::invalid_request(
                         "links point at this anchor; delete them first",
                     )
                     .at(path));
                 }
-                let parent = parent_carrier(tx, tenant, &resolved.physical, max_hops).await?;
+                let parent = parent_carrier(tx, op.tenant, &resolved.physical, max_hops).await?;
                 if anchor.is_carrier() {
-                    unmake_carrier_locked(tx, tenant, &anchor, parent).await?;
-                    audit_carrier_removed(tx, tenant, request, &anchor, &resolved.physical, parent)
-                        .await?;
+                    unmake_carrier_locked(tx, op.tenant, anchor, parent).await?;
+                    audit_carrier_removed(
+                        tx,
+                        op.tenant,
+                        &op.ctx,
+                        anchor,
+                        &resolved.physical,
+                        parent,
+                    )
+                    .await?;
                 }
-                delete_node(tx, tenant, anchor.id).await?;
+                delete_node(tx, op.tenant, anchor.id).await?;
                 audit_policy(
                     tx,
-                    tenant,
-                    request,
+                    op.tenant,
+                    &op.ctx,
                     &AnchorRecord {
                         anchor_id: anchor.id,
                         physical: &resolved.physical,
-                        acl_node_id: parent,
-                        old_acl_node_id: Some(anchor.acl_node_id),
+                        carrier_id: parent,
+                        old_carrier_id: Some(anchor.carrier_id),
                     },
                     AnchorChange::Deleted,
                 )
@@ -233,12 +248,17 @@ pub async fn delete_anchor(
     .await
 }
 
-async fn is_link_target(conn: &mut PgConnection, tenant: Uuid, node: Uuid) -> AppResult<bool> {
-    Ok(sqlx::query_scalar(
+async fn is_link_target(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+) -> AppResult<bool> {
+    sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND target_id = $2)",
     )
     .bind(tenant)
     .bind(node)
     .fetch_one(&mut *conn)
-    .await?)
+    .await
+    .db("is_link_target")
 }

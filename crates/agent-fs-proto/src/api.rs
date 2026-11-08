@@ -1,8 +1,12 @@
+//! Request and response bodies. Responses always carry every field (an explicit `null`).
+//! A request field added after v1 is skipped when `None`, so an old server never sees a key
+//! it does not know; v1 request fields are sent as `null`.
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::error::ErrorCode;
+use crate::ids::{CarrierId, ChangeId, ETag, NodeId, OperationId, Version};
 use crate::path::FsPath;
 use crate::types::{ChangeOp, EntryMeta, NodeKind};
 
@@ -45,24 +49,9 @@ pub enum PrincipalType {
     Tenant,
 }
 
-impl PrincipalType {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Group => "group",
-            Self::Tenant => "tenant",
-        }
-    }
-
-    pub fn from_stored(raw: &str) -> Option<Self> {
-        match raw {
-            "user" => Some(Self::User),
-            "group" => Some(Self::Group),
-            "tenant" => Some(Self::Tenant),
-            _ => None,
-        }
-    }
-}
+crate::names::wire_names!(PrincipalType, "principal type", {
+    User => "user", Group => "group", Tenant => "tenant"
+});
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +74,8 @@ pub struct SetAclRequest {
 pub struct AclResponse {
     pub path: FsPath,
     pub carrier_path: FsPath,
-    pub carrier_id: Uuid,
+    #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
+    pub carrier_id: CarrierId,
     /// True when `path` itself is the carrier.
     pub explicit: bool,
     pub entries: Vec<AclEntry>,
@@ -97,7 +87,8 @@ pub struct ReadableIdsResponse {
     /// True only for admin/root callers without a `paths` restriction: no filter applies.
     pub all: bool,
     /// Readable carriers; with `paths`, only those on, above or below an allowed prefix.
-    pub ids: Vec<Uuid>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<uuid::Uuid>))]
+    pub ids: Vec<CarrierId>,
     /// The token's `paths` restriction. A carrier such as `/` also governs content outside
     /// it, so integrators filter by these prefixes as well as by `ids`.
     pub paths: Option<Vec<FsPath>>,
@@ -108,7 +99,8 @@ pub struct ReadableIdsResponse {
 pub struct SetMetadataRequest {
     pub path: FsPath,
     pub metadata: serde_json::Value,
-    pub if_version: Option<i64>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub if_version: Option<Version>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -119,7 +111,8 @@ pub struct EditRequest {
     pub new: String,
     #[serde(default)]
     pub replace_all: bool,
-    pub if_version: Option<i64>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub if_version: Option<Version>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -130,8 +123,9 @@ pub struct MoveRequest {
     #[serde(default)]
     pub overwrite: bool,
     /// With `overwrite`, replace the destination only while its ETag is this one.
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_if_match: Option<String>,
+    pub target_if_match: Option<ETag>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -165,7 +159,8 @@ pub struct WriteBatchItem {
     pub media_type: Option<String>,
     pub external_key: Option<String>,
     pub metadata: Option<serde_json::Value>,
-    pub if_version: Option<i64>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub if_version: Option<Version>,
 }
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -208,16 +203,9 @@ pub enum ReadBatchTarget<'a> {
 }
 
 /// A `read-batch` request that set both `paths` and `prefix`, or neither.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("set exactly one of paths or prefix")]
 pub struct AmbiguousReadBatchTarget;
-
-impl std::fmt::Display for AmbiguousReadBatchTarget {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("set exactly one of paths or prefix")
-    }
-}
-
-impl std::error::Error for AmbiguousReadBatchTarget {}
 
 impl ReadBatchRequest {
     /// Reads these files, each answering for itself.
@@ -258,7 +246,7 @@ impl ReadBatchRequest {
 
 /// One file's `meta` and, for inline text, its `content`; or the `error` for that path alone.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReadBatchItem {
     pub path: FsPath,
     pub meta: Option<EntryMeta>,
@@ -288,7 +276,8 @@ pub enum ReadBatchLine {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookupRequest {
-    pub node_ids: Option<Vec<Uuid>>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<Vec<uuid::Uuid>>))]
+    pub node_ids: Option<Vec<NodeId>>,
     pub external_keys: Option<Vec<String>>,
 }
 
@@ -309,6 +298,10 @@ pub enum TruncatedReason {
     Scopes,
     Limit,
 }
+
+crate::names::wire_names!(TruncatedReason, "truncation reason", {
+    Time => "time", Bytes => "bytes", Scopes => "scopes", Limit => "limit"
+});
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,9 +461,12 @@ impl GrepLine {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeEntry {
-    pub id: i64,
-    pub operation_id: Uuid,
-    pub node_id: Uuid,
+    #[cfg_attr(feature = "openapi", schema(value_type = i64))]
+    pub id: ChangeId,
+    #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
+    pub operation_id: OperationId,
+    #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
+    pub node_id: NodeId,
     pub op: ChangeOp,
     pub path: Option<FsPath>,
     pub old_path: Option<FsPath>,
@@ -490,14 +486,16 @@ pub struct ChangeEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangesResponse {
     pub changes: Vec<ChangeEntry>,
-    pub next_cursor: Option<i64>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub next_cursor: Option<ChangeId>,
 }
 
 /// One snapshot of a file, from `GET /v1/versions`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionEntry {
-    pub change_id: i64,
+    #[cfg_attr(feature = "openapi", schema(value_type = i64))]
+    pub change_id: ChangeId,
     pub op: ChangeOp,
     pub created_at: DateTime<Utc>,
     pub actor: String,
@@ -509,7 +507,8 @@ pub struct VersionEntry {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionsResponse {
-    pub node_id: Uuid,
+    #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
+    pub node_id: NodeId,
     pub versions: Vec<VersionEntry>,
 }
 
@@ -519,9 +518,11 @@ pub struct VersionsResponse {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreRequest {
-    pub change_id: i64,
+    #[cfg_attr(feature = "openapi", schema(value_type = i64))]
+    pub change_id: ChangeId,
     pub path: Option<FsPath>,
-    pub if_version: Option<i64>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub if_version: Option<Version>,
 }
 
 #[cfg(test)]

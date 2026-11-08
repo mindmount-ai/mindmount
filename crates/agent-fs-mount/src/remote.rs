@@ -11,6 +11,7 @@ use agent_fs_client::{
     Client, ClientError, Fetched, ReadBatchPage, WriteCondition, WriteOptions, reqwest,
 };
 use agent_fs_proto::api::{MoveRequest, ReadBatchRequest};
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use bytes::Bytes;
@@ -383,7 +384,7 @@ impl Remote {
     pub async fn get_if_changed(
         &self,
         path: &FsPath,
-        if_none_match: Option<&str>,
+        if_none_match: Option<&ETag>,
     ) -> RemoteResult<Fetched> {
         self.call(
             RequestKind::Get,
@@ -396,7 +397,7 @@ impl Remote {
         &self,
         path: &FsPath,
         range: Range<u64>,
-        if_match: &str,
+        if_match: &ETag,
     ) -> RemoteResult<Bytes> {
         self.call(
             RequestKind::Range,
@@ -430,7 +431,7 @@ impl Remote {
         path: &FsPath,
         bytes: Bytes,
         base_size: u64,
-        if_match: &str,
+        if_match: &ETag,
         key: Uuid,
     ) -> RemoteResult<Fresh<EntryMeta>> {
         self.call(
@@ -444,7 +445,7 @@ impl Remote {
     pub async fn delete(
         &self,
         path: &FsPath,
-        if_match: Option<String>,
+        if_match: Option<ETag>,
         key: Uuid,
     ) -> RemoteResult<()> {
         let condition = if_match.map_or(WriteCondition::None, WriteCondition::IfMatch);
@@ -458,26 +459,10 @@ impl Remote {
             .await
     }
 
-    pub async fn move_path(
-        &self,
-        from: &FsPath,
-        to: &FsPath,
-        overwrite: bool,
-        target_if_match: Option<String>,
-        key: Uuid,
-    ) -> RemoteResult<()> {
-        let request = MoveRequest {
-            from: from.clone(),
-            to: to.clone(),
-            overwrite,
-            target_if_match,
-        };
-        self.call(
-            RequestKind::Move,
-            self.client.move_with(&request, Some(key)),
-        )
-        .await
-        .map(|_| ())
+    pub async fn move_path(&self, request: &MoveRequest, key: Uuid) -> RemoteResult<()> {
+        self.call(RequestKind::Move, self.client.move_with(request, Some(key)))
+            .await
+            .map(|_| ())
     }
 
     pub async fn read_batch_page(

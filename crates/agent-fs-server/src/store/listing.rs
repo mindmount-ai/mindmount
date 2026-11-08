@@ -3,15 +3,16 @@ use std::collections::{BTreeSet, HashMap};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use sqlx::PgConnection;
-use uuid::Uuid;
 
-use super::access::Access;
+use super::access::{Access, Readable};
 use super::node::{LinkTarget, NodeRow, fetch_nodes_at, has_descendants};
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::bounded;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
+use crate::store::sql_count;
 
 const DEFAULT_LIST_LIMIT: usize = 100;
 
@@ -69,9 +70,9 @@ LIMIT $8
 /// `limit + 1` children so the caller can tell whether there is a next page.
 pub async fn list_children(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[Uuid]>,
+    readable: &Readable,
     after: Option<&str>,
     limit: usize,
 ) -> AppResult<Vec<ListedChild>> {
@@ -81,22 +82,23 @@ pub async fn list_children(
         Some(name) => format!("{prefix}{name}"),
         None => lo,
     };
-    let max_steps = (2 * limit + 2) as i64;
+    let max_steps = sql_count(2 * limit + 2);
     let walked: Vec<ListedChild> = sqlx::query_as(LIST_CHILDREN_SQL)
         .bind(tenant)
         .bind(lower_exclusive)
         .bind(hi)
-        .bind(readable)
+        .bind(readable.sql_filter())
         .bind(&prefix)
         .bind(max_steps)
         .bind(after)
-        .bind((limit + 1) as i64)
+        .bind(sql_count(limit + 1))
         // Planned for these parameters on every call. A cached prepared statement switches to
         // a generic plan after five runs, which made the first page about four times slower
         // in some runs.
         .persistent(false)
         .fetch_all(&mut *conn)
-        .await?;
+        .await
+        .db("list_children")?;
 
     let candidates = displaced_folder_candidates(&walked, after);
     let found = existing_folders(conn, tenant, folder, readable, &candidates).await?;
@@ -152,9 +154,9 @@ CROSS JOIN LATERAL (SELECT 1 FROM nodes n
 
 async fn existing_folders(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[Uuid]>,
+    readable: &Readable,
     candidates: &[String],
 ) -> AppResult<Vec<String>> {
     let mut names = Vec::new();
@@ -173,14 +175,15 @@ async fn existing_folders(
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(sqlx::query_scalar(EXISTING_FOLDERS_SQL)
+    sqlx::query_scalar(EXISTING_FOLDERS_SQL)
         .bind(tenant)
         .bind(&names)
         .bind(&lows)
         .bind(&highs)
-        .bind(readable)
+        .bind(readable.sql_filter())
         .fetch_all(&mut *conn)
-        .await?)
+        .await
+        .db("existing_folders")
 }
 
 /// A listed child as the caller may see it.
@@ -218,7 +221,7 @@ pub(crate) async fn visible_children(
     // as implicit can still have a row: an anchor the caller cannot read.
     let mut rows: HashMap<String, NodeRow> = rows
         .into_iter()
-        .map(|row| (row.path.rsplit('/').next().unwrap_or("").to_owned(), row))
+        .map(|row| (row.path.name().to_owned(), row))
         .collect();
 
     let mut visible = Vec::with_capacity(children.len());
@@ -251,32 +254,33 @@ pub const READABLE_DESCENDANTS_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
                     AND acl_node_id = ANY($4::uuid[]))";
 
-/// Whether any node below `folder` has a carrier in `readable` (`None`: no ACL filter). An
-/// implicit folder is visible to a caller exactly then.
+/// Whether any node below `folder` has a carrier in `readable`. An implicit folder is
+/// visible to a caller exactly then.
 pub async fn has_readable_descendant(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[Uuid]>,
+    readable: &Readable,
 ) -> AppResult<bool> {
-    let Some(readable) = readable else {
+    let Readable::Only(ids) = readable else {
         return has_descendants(conn, tenant, folder).await;
     };
     let (lo, hi) = folder.descendant_bounds();
-    Ok(sqlx::query_scalar(READABLE_DESCENDANTS_SQL)
+    sqlx::query_scalar(READABLE_DESCENDANTS_SQL)
         .bind(tenant)
         .bind(lo)
         .bind(hi)
-        .bind(readable)
+        .bind(&ids[..])
         .fetch_one(&mut *conn)
-        .await?)
+        .await
+        .db("has_readable_descendant")
 }
 
 /// One page of the folder at `path`: the children after `cursor`, at most `limit` of them
 /// (capped by `list_max`), with the cursor of the next page when there is one.
 pub async fn list_page(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     path: &FsPath,
     cursor: Option<&str>,
@@ -312,7 +316,7 @@ pub async fn list_page(
         .as_ref()
         .filter(|node| node.kind == NodeKind::File)
     {
-        let obstruction = resolved.obstruction(file.acl_node_id, resolved.physical.clone());
+        let obstruction = resolved.obstruction(file.carrier_id, resolved.physical.clone());
         return Err(AppError::not_a_directory(path).obstructed_by(obstruction));
     }
 
@@ -320,7 +324,7 @@ pub async fn list_page(
         &mut tx,
         tenant,
         &resolved.physical,
-        readable.as_deref(),
+        &readable,
         cursor,
         limit,
     )
@@ -340,11 +344,11 @@ pub async fn list_page(
                 ));
                 continue;
             }
-            ChildNode::Node(row) => (row, row.acl_node_id),
-            ChildNode::Link { row, target } => (row, target.carrier),
+            ChildNode::Node(row) => (row, row.carrier_id),
+            ChildNode::Link { row, target } => (row, target.carrier_id),
         };
-        let can_write = access.perm(&mut tx, effective_carrier).await?.write;
-        entries.push(row.to_entry(&shown, can_write));
+        let perm = access.perm(&mut tx, effective_carrier).await?;
+        entries.push(row.to_entry(&shown, perm));
     }
     tx.commit().await?;
     let next_cursor = has_more

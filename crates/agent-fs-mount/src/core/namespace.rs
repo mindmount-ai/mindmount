@@ -1,3 +1,4 @@
+use agent_fs_proto::api::MoveRequest;
 use agent_fs_proto::path::FsPath;
 use uuid::Uuid;
 
@@ -5,9 +6,8 @@ use crate::attr::{Entry, Ino, Kind};
 use crate::errno::{Errno, Op, errno_for};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
-use crate::names::join_errno;
 
-use super::rename_plan::{RenameTarget, ReplacePlan, replace_plan};
+use super::rename_plan::{RenameSource, RenameTarget, ReplacePlan, replace_plan};
 use super::virtual_node::refuse_virtual;
 use super::{MountCore, OwnChange, RecordOnFailure};
 
@@ -19,19 +19,18 @@ impl MountCore {
         refuse_virtual(parent, name)?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
-        let path = parent_path.join(name).map_err(join_errno)?;
+        let path = parent_path.join(name)?;
         if self.local_entry(&path).is_some()
             || self.fetch_meta(&path).await?.is_some()
             || self.keep_emptied_folder(&path).is_some()
         {
             return Err(Errno::EEXIST);
         }
-        let ino =
-            self.inner
-                .inodes
-                .lock()
-                .unwrap()
-                .add_local(&path, Kind::Dir, Origin::LocalFolder);
+        let ino = self
+            .inner
+            .inodes
+            .lock()
+            .add_local(&path, Kind::Dir, Origin::LocalFolder);
         Ok(self.entry(self.local_attr(ino, Kind::Dir, 0)))
     }
 
@@ -42,7 +41,7 @@ impl MountCore {
         refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
         let (known, origin, has_local_entries) = {
-            let inodes = self.inner.inodes.lock().unwrap();
+            let inodes = self.inner.inodes.lock();
             let ino = inodes.find(&path);
             (
                 ino.is_some(),
@@ -55,7 +54,7 @@ impl MountCore {
             return Err(Errno::ENOTEMPTY);
         }
         if origin == Some(Origin::LocalFolder) {
-            self.inner.inodes.lock().unwrap().remove_local(&path);
+            self.inner.inodes.lock().remove_local(&path);
             return Ok(());
         }
         let Some(meta) = self.fetch_meta(&path).await? else {
@@ -85,7 +84,7 @@ impl MountCore {
     /// `rmdir` of a folder the server no longer has: one this mount emptied (`rm -r`), or
     /// one the kernel still knows that was emptied elsewhere, is simply forgotten.
     fn forget_vanished_folder(&self, path: &FsPath, known: bool) -> Result<(), Errno> {
-        let mut inodes = self.inner.inodes.lock().unwrap();
+        let mut inodes = self.inner.inodes.lock();
         let emptied_here = inodes.take_emptied(path);
         if !emptied_here && !known {
             return Err(Errno::ENOENT);
@@ -101,26 +100,25 @@ impl MountCore {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
         let path = self.child_path(parent, name)?;
-        let ino = self.inner.inodes.lock().unwrap().find(&path);
-        let inode = match ino {
-            Some(ino) => Some(self.lock_inode(ino).await),
+        let ino = self.inner.inodes.lock().find(&path);
+        // The file's InodeLock is held until the unlink is done (Concurrency model rule 1).
+        let known = match ino {
+            Some(ino) => {
+                let inode = self.lock_inode(ino).await;
+                let origin = self.binding(ino).origin_at(&path)?;
+                Some((inode, origin))
+            }
             None => None,
         };
-        let origin = match ino {
-            Some(ino) => Some(self.binding(ino).origin_at(&path)?),
-            None => None,
-        };
-        match origin {
-            Some(Origin::LocalFolder) => return Err(Errno::EISDIR),
-            Some(Origin::PendingCreate) => {
-                self.inner.inodes.lock().unwrap().detach(&path);
-                self.forget_orphaned_file(ino.expect("an origin comes from a known inode"));
+        match &known {
+            Some((_, Origin::LocalFolder)) => return Err(Errno::EISDIR),
+            Some((inode, Origin::PendingCreate)) => {
+                self.inner.inodes.lock().detach(&path);
+                self.forget_orphaned_file(inode.ino());
                 return Ok(());
             }
-            Some(Origin::Server) | None => {}
-        }
-        if let Some(inode) = &inode {
-            self.settle_pending_upload(inode).await?;
+            Some((inode, Origin::Server)) => self.settle_pending_upload(inode).await?,
+            None => {}
         }
         let Some(meta) = self.fetch_meta(&path).await? else {
             return Err(match self.keep_emptied_folder(&path) {
@@ -131,8 +129,8 @@ impl MountCore {
         if Kind::of(&meta) == Kind::Dir {
             return Err(Errno::EISDIR);
         }
-        let base = match ino {
-            Some(ino) => self.base_etag_for(ino, meta.etag.as_deref()),
+        let base = match &known {
+            Some((inode, _)) => self.base_etag_for(inode.ino(), meta.etag.as_ref()),
             None => meta.etag.clone(),
         };
         self.inner
@@ -162,7 +160,7 @@ impl MountCore {
         let from = self.child_path(parent, name)?;
         let to_parent = self.path_of(new_parent)?;
         self.check_create_name(&to_parent, new_name)?;
-        let to = to_parent.join(new_name).map_err(join_errno)?;
+        let to = to_parent.join(new_name)?;
         if from == to {
             return Ok(());
         }
@@ -171,7 +169,7 @@ impl MountCore {
         }
 
         let (source_ino, target_ino) = {
-            let inodes = self.inner.inodes.lock().unwrap();
+            let inodes = self.inner.inodes.lock();
             (inodes.find(&from), inodes.find(&to))
         };
         // Concurrency model rule 1: both files' uploads finish first, and none starts until
@@ -184,10 +182,9 @@ impl MountCore {
             .chain(self.writers_below(&from))
             .collect();
         let inodes = self.lock_inodes(&locked).await;
-        let source_origin = match source_ino {
-            Some(ino) => Some(self.binding(ino).origin_at(&from)?),
-            None => None,
-        };
+        let known_source = source_ino
+            .map(|ino| Ok::<_, Errno>((ino, self.binding(ino).origin_at(&from)?)))
+            .transpose()?;
         for ino in &locked {
             self.settle_pending_upload(guard_of(&inodes, *ino)).await?;
         }
@@ -196,31 +193,19 @@ impl MountCore {
             return Err(Errno::EEXIST);
         }
 
-        let (source_origin, source_kind) = self.resolve_rename_source(&from, source_origin).await?;
-        let (overwrite, target_if_match) = match replace_plan(source_kind, target)? {
-            ReplacePlan::KeepTarget => (false, None),
-            ReplacePlan::ReplaceFile { ino, etag } => {
-                let base = match ino {
-                    Some(ino) => self.base_etag_for(ino, etag.as_deref()),
-                    None => etag,
-                };
-                (true, base)
+        let source = self.resolve_rename_source(&from, known_source).await?;
+        let request = self.move_request(&from, &to, replace_plan(source.kind(), target)?);
+        let change = match source {
+            RenameSource::LocalFolder => OwnChange::MovedLocalFolder { to },
+            RenameSource::PendingCreate(ino) => {
+                self.upload_pending_create(guard_of(&inodes, ino)).await?;
+                self.move_on_server(&request).await?;
+                OwnChange::Moved { to }
             }
-        };
-
-        if source_origin == Some(Origin::PendingCreate) {
-            let source = source_ino.expect("an origin comes from a known inode");
-            self.upload_pending_create(guard_of(&inodes, source))
-                .await?;
-        }
-        if source_origin != Some(Origin::LocalFolder) {
-            self.move_on_server(&from, &to, overwrite, target_if_match)
-                .await?;
-        }
-        let change = if source_origin == Some(Origin::LocalFolder) {
-            OwnChange::MovedLocalFolder { to }
-        } else {
-            OwnChange::Moved { to }
+            RenameSource::Server(_) => {
+                self.move_on_server(&request).await?;
+                OwnChange::Moved { to }
+            }
         };
         self.apply_own_change(&from, change);
         Ok(())
@@ -232,16 +217,16 @@ impl MountCore {
     async fn resolve_rename_source(
         &self,
         from: &FsPath,
-        origin: Option<Origin>,
-    ) -> Result<(Option<Origin>, Kind), Errno> {
-        match origin {
-            Some(Origin::LocalFolder) => Ok((origin, Kind::Dir)),
-            Some(Origin::PendingCreate) => Ok((origin, Kind::File)),
-            Some(Origin::Server) | None => match self.fetch_meta(from).await? {
-                Some(source) => Ok((origin, Kind::of(&source))),
+        known: Option<(Ino, Origin)>,
+    ) -> Result<RenameSource, Errno> {
+        match known {
+            Some((_, Origin::LocalFolder)) => Ok(RenameSource::LocalFolder),
+            Some((ino, Origin::PendingCreate)) => Ok(RenameSource::PendingCreate(ino)),
+            Some((_, Origin::Server)) | None => match self.fetch_meta(from).await? {
+                Some(source) => Ok(RenameSource::Server(Kind::of(&source))),
                 None => {
                     self.keep_emptied_folder(from).ok_or(Errno::ENOENT)?;
-                    Ok((Some(Origin::LocalFolder), Kind::Dir))
+                    Ok(RenameSource::LocalFolder)
                 }
             },
         }
@@ -267,33 +252,41 @@ impl MountCore {
         self.commit(inode, &mut *state.lock().await).await
     }
 
-    async fn move_on_server(
-        &self,
-        from: &FsPath,
-        to: &FsPath,
-        overwrite: bool,
-        target_if_match: Option<String>,
-    ) -> Result<(), Errno> {
-        let result = self
-            .inner
-            .remote
-            .move_path(from, to, overwrite, target_if_match, Uuid::new_v4())
-            .await;
+    /// The server move for `plan`: replacing a file is conditional on that file's base ETag.
+    fn move_request(&self, from: &FsPath, to: &FsPath, plan: ReplacePlan) -> MoveRequest {
+        let (overwrite, target_if_match) = match plan {
+            ReplacePlan::KeepTarget => (false, None),
+            ReplacePlan::ReplaceFile { ino, etag } => match ino {
+                Some(ino) => (true, self.base_etag_for(ino, etag.as_ref())),
+                None => (true, etag),
+            },
+        };
+        MoveRequest {
+            from: from.clone(),
+            to: to.clone(),
+            overwrite,
+            target_if_match,
+        }
+    }
+
+    async fn move_on_server(&self, request: &MoveRequest) -> Result<(), Errno> {
+        let result = self.inner.remote.move_path(request, Uuid::new_v4()).await;
         let Err(error) = result else {
             return Ok(());
         };
         let errno = match errno_for(&error, Op::Move) {
             // The destination appeared after the mount looked (spec "Rename").
-            Errno::EEXIST if !overwrite => Errno::ESTALE,
+            Errno::EEXIST if !request.overwrite => Errno::ESTALE,
             errno => errno,
         };
-        Err(self.log_failure(Op::Move, to, errno, &format!("from {from}: {error}")))
+        let detail = format!("from {}: {error}", request.from);
+        Err(self.log_failure(Op::Move, &request.to, errno, &detail))
     }
 
     /// Files with a write state at or below `folder`, other than `folder` itself.
     fn writers_below(&self, folder: &FsPath) -> Vec<Ino> {
         let writers = self.inner.files.written_files();
-        let inodes = self.inner.inodes.lock().unwrap();
+        let inodes = self.inner.inodes.lock();
         writers
             .into_iter()
             .filter(|ino| {
@@ -320,7 +313,7 @@ impl MountCore {
             RenameTarget::Folder
         } else {
             RenameTarget::File {
-                ino: self.inner.inodes.lock().unwrap().find(to),
+                ino: self.inner.inodes.lock().find(to),
                 etag: meta.etag,
             }
         })
@@ -329,7 +322,7 @@ impl MountCore {
     fn local_target(&self, to: &FsPath, kind: Kind) -> RenameTarget {
         match kind {
             Kind::Dir => RenameTarget::LocalFolder {
-                empty: !self.inner.inodes.lock().unwrap().has_local_descendants(to),
+                empty: !self.inner.inodes.lock().has_local_descendants(to),
             },
             Kind::File | Kind::Symlink => RenameTarget::LocalFile,
         }

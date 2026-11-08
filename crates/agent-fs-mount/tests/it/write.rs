@@ -2,7 +2,7 @@ use crate::common;
 
 use std::time::{Duration, SystemTime};
 
-use agent_fs_mount::attr::{ERRORS_FILE_INO, Kind, STATUS_FILE_INO, mtime_of};
+use agent_fs_mount::attr::{ERRORS_FILE_INO, Fh, Kind, STATUS_FILE_INO, mtime_of};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{OpenMode, SetAttr};
@@ -521,7 +521,7 @@ async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() 
 }
 
 /// A save whose response is lost while the file stays open (`Mode::DropResponse`).
-async fn lose_a_save_response(h: &Harness, proxy: &common::proxy::Proxy, path: &str) -> u64 {
+async fn lose_a_save_response(h: &Harness, proxy: &common::proxy::Proxy, path: &str) -> Fh {
     h.put(path, "v1").await;
     let ino = h.ino(path).await;
     let opened = h.core.open(ino, truncate_mode()).await.unwrap();
@@ -750,7 +750,7 @@ async fn getattr_during_an_upload_reports_the_size_being_written() {
 /// Reads v1 through the mount, lets another writer save v2, then saves an edit of v1
 /// through a read-write handle that is left open. Returns that handle. `h` must use
 /// `short_freshness`: the helper waits `PAST_FRESHNESS` for the v1 record to expire.
-async fn lose_a_save(h: &Harness, path: &str) -> u64 {
+async fn lose_a_save(h: &Harness, path: &str) -> Fh {
     h.put(path, "v1").await;
     assert_eq!(h.read_file(path).await.unwrap(), b"v1");
     h.put(path, "v2 from elsewhere").await;

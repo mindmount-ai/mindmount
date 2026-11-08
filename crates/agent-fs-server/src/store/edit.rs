@@ -1,12 +1,9 @@
-use std::convert::Infallible;
-
 use agent_fs_proto::api::{EditRequest, SetMetadataRequest};
 use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
-use uuid::Uuid;
 
-use super::access::{Access, Need};
-use super::audit::{ChangeRecord, RequestContext, record_change};
+use super::access::Need;
+use super::audit::{ChangeRecord, record_change};
 use super::files::read_text;
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{fetch_node, locked_version};
@@ -14,9 +11,9 @@ use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use super::write::{WriteKind, WriteRequest, delete_orphaned_upload, write_locked};
 use crate::app::AppState;
-use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{IngestLimits, ingest};
+use crate::store::operation::Operation;
 
 const SET_METADATA_SQL: &str =
     "UPDATE nodes SET metadata = $3, version = version + 1, modified_by = $4, modified_at = now()
@@ -63,42 +60,47 @@ fn validate_edit(edit: &EditRequest) -> AppResult<()> {
 /// inside the write transaction, which is acceptable at the 5 MB edit cap.
 pub async fn edit_file(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     edit: &EditRequest,
 ) -> AppResult<EntryMeta> {
     validate_edit(edit)?;
     let limits = &state.config.limits;
-    let settings = state.settings(tenant).await?;
+    let settings = state.settings(op.tenant).await?;
     let target = LockPath {
         path: &edit.path,
         follow: FollowFinal::Yes,
     };
     let outcome = with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the edit",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let (node, _) = Access::new(tenant, caller)
+                let (node, _) = op
+                    .access()
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
-                let version = locked_version(tx, tenant, node.id).await?;
+                let version = locked_version(tx, op.tenant, node.id).await?;
                 Precondition::if_version(edit.if_version).check(Some((node.id, version)))?;
 
-                let text =
-                    read_text(state, tx, tenant, &node, limits.upload.edit_blob_max_bytes).await?;
+                let text = read_text(
+                    state,
+                    tx,
+                    op.tenant,
+                    node,
+                    limits.upload.edit_blob_max_bytes,
+                )
+                .await?;
                 let edited = apply_edit(&text, edit, limits.upload.edit_blob_max_bytes)?;
                 let ingest_limits =
                     IngestLimits::new(&state.config, settings.inline_text_max_bytes);
                 let body =
-                    futures::stream::once(async move { Ok::<_, Infallible>(Bytes::from(edited)) });
+                    futures::stream::once(async move { Ok::<_, AppError>(Bytes::from(edited)) });
                 let ingested = ingest(
                     Box::pin(body),
                     state.blobs.as_ref(),
-                    tenant,
+                    op.tenant,
                     &ingest_limits,
                     None,
                     &state.upload_slots,
@@ -117,7 +119,7 @@ pub async fn edit_file(
                     },
                     kind: WriteKind::Edit,
                 };
-                write_locked(tx, tenant, caller, request, &write, resolved).await
+                write_locked(tx, op, &write, resolved).await
             })
         },
     )
@@ -125,7 +127,7 @@ pub async fn edit_file(
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
     }
-    Ok(outcome.node.to_entry(&edit.path, true))
+    Ok(outcome.node.to_entry_after_change(&edit.path))
 }
 
 pub(crate) fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) -> AppResult<()> {
@@ -143,9 +145,7 @@ pub(crate) fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) 
 /// Replaces the metadata of the file at the requested path (following links like a write).
 pub async fn set_metadata(
     state: &AppState,
-    tenant: Uuid,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     body: &SetMetadataRequest,
 ) -> AppResult<EntryMeta> {
     let limits = &state.config.limits;
@@ -156,32 +156,34 @@ pub async fn set_metadata(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the metadata change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let (node, _) = Access::new(tenant, caller)
+                let (node, _) = op
+                    .access()
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
-                let version = locked_version(tx, tenant, node.id).await?;
+                let version = locked_version(tx, op.tenant, node.id).await?;
                 Precondition::if_version(body.if_version).check(Some((node.id, version)))?;
                 sqlx::query(SET_METADATA_SQL)
-                    .bind(tenant)
+                    .bind(op.tenant)
                     .bind(node.id)
                     .bind(&body.metadata)
-                    .bind(&request.actor)
+                    .bind(&op.ctx.actor)
                     .execute(&mut *tx)
-                    .await?;
+                    .await
+                    .db("set_metadata")?;
                 record_change(
                     tx,
-                    tenant,
-                    request,
-                    &ChangeRecord::metadata(node.id, &resolved.physical, node.acl_node_id),
+                    op.tenant,
+                    &op.ctx,
+                    &ChangeRecord::metadata(node.id, &resolved.physical, node.carrier_id),
                 )
                 .await?;
-                let updated = fetch_node(tx, tenant, node.id).await?;
-                Ok(updated.to_entry(&body.path, true))
+                let updated = fetch_node(tx, op.tenant, node.id).await?;
+                Ok(updated.to_entry_after_change(&body.path))
             })
         },
     )

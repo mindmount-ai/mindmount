@@ -2,6 +2,7 @@ use crate::common;
 
 use agent_fs_proto::api::{MoveRequest, MoveResponse};
 use agent_fs_proto::error::{ApiError, ErrorCode};
+use agent_fs_proto::ids::ETag;
 use common::{
     Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, etag_of, p,
 };
@@ -527,7 +528,7 @@ async fn conditional_move(
         from: p(from),
         to: p(to),
         overwrite,
-        target_if_match: target_if_match.map(str::to_owned),
+        target_if_match: target_if_match.map(ETag::from),
     };
     actor.move_path(&body).await
 }
@@ -537,7 +538,14 @@ async fn a_matching_target_condition_replaces_the_target() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/tmp.md", "new").await;
     let target = etag_of(&app.root().put_text("/doc.md", "old").await);
-    let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(&target)).await;
+    let moved = conditional_move(
+        app.root(),
+        "/tmp.md",
+        "/doc.md",
+        true,
+        Some(target.as_str()),
+    )
+    .await;
     assert_eq!(moved.status(), 200);
     assert_eq!(text(&app.root(), "/doc.md").await, "new");
 }
@@ -548,7 +556,14 @@ async fn a_stale_target_condition_is_412_and_moves_nothing() {
     app.root().seed_text("/tmp.md", "new").await;
     let target = etag_of(&app.root().put_text("/doc.md", "old").await);
     app.root().seed_text("/doc.md", "someone else").await;
-    let moved = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some(&target)).await;
+    let moved = conditional_move(
+        app.root(),
+        "/tmp.md",
+        "/doc.md",
+        true,
+        Some(target.as_str()),
+    )
+    .await;
     common::assert_refused(moved, 412, ErrorCode::VersionConflict).await;
     assert_eq!(text(&app.root(), "/doc.md").await, "someone else");
     assert_eq!(app.root().get_file("/tmp.md").await.status(), 200);
@@ -568,8 +583,14 @@ async fn a_target_condition_needs_overwrite_and_a_valid_tag() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/tmp.md", "new").await;
     let target = etag_of(&app.root().put_text("/doc.md", "old").await);
-    let without_overwrite =
-        conditional_move(app.root(), "/tmp.md", "/doc.md", false, Some(&target)).await;
+    let without_overwrite = conditional_move(
+        app.root(),
+        "/tmp.md",
+        "/doc.md",
+        false,
+        Some(target.as_str()),
+    )
+    .await;
     common::assert_refused(without_overwrite, 400, ErrorCode::InvalidRequest).await;
     let malformed = conditional_move(app.root(), "/tmp.md", "/doc.md", true, Some("x")).await;
     common::assert_refused(malformed, 400, ErrorCode::InvalidRequest).await;
@@ -594,7 +615,7 @@ async fn a_target_condition_on_a_hidden_destination_answers_like_without_it() {
         "/mine/tmp.md",
         "/private/doc.md",
         true,
-        Some(&hidden),
+        Some(hidden.as_str()),
     )
     .await;
     common::assert_refused(plain, 404, ErrorCode::NotFound).await;

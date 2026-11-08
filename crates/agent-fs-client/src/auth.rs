@@ -11,36 +11,47 @@ pub enum Auth {
     Bearer(String),
     /// A JWT read from this file: again when the file changes, and after a `401`.
     TokenFile(PathBuf),
-    /// Open mode (`AGENT_FS_AUTH_MODE=none`). Without a principal the server treats the caller as root.
-    Open {
-        tenant: String,
-        principal: Option<String>,
-        groups: Vec<String>,
-    },
+    /// Open mode (`AGENT_FS_AUTH_MODE=none`).
+    Open(OpenIdentity),
+}
+
+/// Who an open-mode client acts as. Groups belong to a principal: the server refuses the groups
+/// header without the principal header, so this type cannot hold one without the other.
+#[derive(Debug, Clone)]
+pub struct OpenIdentity {
+    pub tenant: String,
+    /// `None`: root, which the ACL does not apply to.
+    pub principal: Option<OpenPrincipal>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenPrincipal {
+    pub name: String,
+    pub groups: Vec<String>,
 }
 
 impl Auth {
     /// Open mode in `tenant`, as root: no principal and no groups.
     pub fn open(tenant: impl Into<String>) -> Self {
-        Self::Open {
+        Self::Open(OpenIdentity {
             tenant: tenant.into(),
             principal: None,
-            groups: vec![],
-        }
+        })
     }
 
-    /// Open mode in `tenant` as `principal`, in `groups`. Groups come only with a principal:
-    /// the server refuses the groups header without the principal header.
+    /// Open mode in `tenant` as `principal`, in `groups`.
     pub fn open_as(
         tenant: impl Into<String>,
         principal: impl Into<String>,
         groups: &[&str],
     ) -> Self {
-        Self::Open {
+        Self::Open(OpenIdentity {
             tenant: tenant.into(),
-            principal: Some(principal.into()),
-            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
-        }
+            principal: Some(OpenPrincipal {
+                name: principal.into(),
+                groups: groups.iter().map(|group| (*group).to_owned()).collect(),
+            }),
+        })
     }
 }
 
@@ -49,16 +60,7 @@ impl std::fmt::Debug for Auth {
         match self {
             Self::Bearer(_) => f.write_str("Bearer(<redacted>)"),
             Self::TokenFile(path) => f.debug_tuple("TokenFile").field(path).finish(),
-            Self::Open {
-                tenant,
-                principal,
-                groups,
-            } => f
-                .debug_struct("Open")
-                .field("tenant", tenant)
-                .field("principal", principal)
-                .field("groups", groups)
-                .finish(),
+            Self::Open(identity) => f.debug_tuple("Open").field(identity).finish(),
         }
     }
 }

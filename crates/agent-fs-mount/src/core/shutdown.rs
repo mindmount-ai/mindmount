@@ -5,11 +5,13 @@ use agent_fs_proto::path::FsPath;
 use tokio::task::JoinSet;
 
 use crate::attr::Ino;
-use crate::errno::Errno;
+use crate::errno::{Errno, LoggedOp};
 
 use super::{InstalledWrite, MountCore};
 
 const NOT_SAVED_DETAIL: &str = "not saved before shutdown";
+const DEADLINE_PASSED: &str = "the deadline passed";
+const SAVE_PANICKED: &str = "the save panicked";
 
 /// What `shutdown` did: how many buffers it uploaded, and the files it could not save (each
 /// also logged).
@@ -46,11 +48,15 @@ impl MountCore {
             match joined {
                 Ok((_, Ok(Ok(Saved::Uploaded)))) => report.saved += 1,
                 Ok((_, Ok(Ok(Saved::NothingToSave)))) => {}
-                Ok((task, Ok(Err(_)) | Err(_))) => {
-                    self.record_unsaved(file_of_task[&task], &mut report);
+                Ok((task, Ok(Err(errno)))) => {
+                    let cause = format!("the save failed with {}", errno.name());
+                    self.record_unsaved(file_of_task[&task], &cause, &mut report);
+                }
+                Ok((task, Err(_elapsed))) => {
+                    self.record_unsaved(file_of_task[&task], DEADLINE_PASSED, &mut report);
                 }
                 Err(panicked) => {
-                    self.record_unsaved(file_of_task[&panicked.id()], &mut report);
+                    self.record_unsaved(file_of_task[&panicked.id()], SAVE_PANICKED, &mut report);
                 }
             }
         }
@@ -75,11 +81,12 @@ impl MountCore {
         })
     }
 
-    fn record_unsaved(&self, ino: Ino, report: &mut ShutdownReport) {
+    fn record_unsaved(&self, ino: Ino, cause: &str, report: &mut ShutdownReport) {
         let path = self.path_for_log(ino);
+        let detail = format!("{NOT_SAVED_DETAIL}: {cause}");
         self.inner
             .errors
-            .record("shutdown", &path, Errno::EIO, NOT_SAVED_DETAIL);
+            .record(LoggedOp::Shutdown, &path, Errno::EIO, &detail);
         report.failed.push(path);
     }
 }

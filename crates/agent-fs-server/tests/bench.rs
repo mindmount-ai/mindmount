@@ -46,7 +46,7 @@ fn seed_files_sql(tenants: &str, files: i64) -> String {
                 (SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/'),
                 repeat(md5(i::text) || ' ', 40)
                     || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END,
-                decode(md5(i::text), 'hex'), 1320, 's', 's'
+                sha256(int8send(i)), 1320, 's', 's'
          FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
     )
 }

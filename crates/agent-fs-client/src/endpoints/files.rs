@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use agent_fs_proto::api::EditRequest;
+use agent_fs_proto::ids::{ChangeId, ETag};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::routes;
@@ -14,13 +15,13 @@ use crate::transport::{Call, Client, IdempotentExt, Retry};
 const ANY_ETAG: &str = "*";
 
 /// A conditional read's outcome.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Fetched {
     /// The client's copy (its `If-None-Match` tag) is current.
     NotModified,
     Content {
         bytes: Bytes,
-        etag: String,
+        etag: ETag,
     },
 }
 
@@ -30,7 +31,7 @@ pub enum WriteCondition {
     #[default]
     None,
     /// The file must still be at this ETag.
-    IfMatch(String),
+    IfMatch(ETag),
     /// The file must not exist yet.
     IfAbsent,
 }
@@ -54,7 +55,7 @@ impl WriteOptions {
     fn apply(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let mut builder = match &self.condition {
             WriteCondition::None => builder,
-            WriteCondition::IfMatch(tag) => builder.header(reqwest::header::IF_MATCH, tag),
+            WriteCondition::IfMatch(tag) => builder.header(reqwest::header::IF_MATCH, tag.as_str()),
             WriteCondition::IfAbsent => builder.header(reqwest::header::IF_NONE_MATCH, ANY_ETAG),
         }
         .idempotent(self.idempotency_key);
@@ -118,13 +119,13 @@ impl Client {
         path: &FsPath,
         bytes: Bytes,
         base_size: u64,
-        if_match: &str,
+        if_match: &ETag,
         idempotency_key: Uuid,
     ) -> Result<EntryMeta> {
         let resulting_size = base_size.saturating_add(bytes.len() as u64);
         let builder = self
             .request(Method::POST, &format!("{}?append", file_url(path)))
-            .header(reqwest::header::IF_MATCH, if_match)
+            .header(reqwest::header::IF_MATCH, if_match.as_str())
             .idempotent(Some(idempotency_key))
             .body(bytes);
         let call = Call::upload(Retry::Yes, Some(resulting_size));
@@ -151,7 +152,7 @@ impl Client {
     }
 
     /// The snapshot change `change_id` took of the file now at `path`, as `read_response`.
-    pub async fn read_at(&self, path: &FsPath, change_id: i64) -> Result<Response> {
+    pub async fn read_at(&self, path: &FsPath, change_id: ChangeId) -> Result<Response> {
         self.stream_from(&format!("{}?at_change={change_id}", file_url(path)))
             .await
     }
@@ -176,11 +177,11 @@ impl Client {
     pub async fn get_if_changed(
         &self,
         path: &FsPath,
-        if_none_match: Option<&str>,
+        if_none_match: Option<&ETag>,
     ) -> Result<Fetched> {
         let mut builder = self.request(Method::GET, &file_url(path));
         if let Some(tag) = if_none_match {
-            builder = builder.header(reqwest::header::IF_NONE_MATCH, tag);
+            builder = builder.header(reqwest::header::IF_NONE_MATCH, tag.as_str());
         }
         // Buffered: a body cut off mid-way is retried.
         let answer = self
@@ -194,7 +195,7 @@ impl Client {
             .headers
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
+            .map(ETag::from)
             .ok_or(ClientError::MissingHeader("ETag"))?;
         Ok(Fetched::Content {
             bytes: answer.body,
@@ -210,7 +211,7 @@ impl Client {
         &self,
         path: &FsPath,
         range: Range<u64>,
-        if_match: &str,
+        if_match: &ETag,
     ) -> Result<Bytes> {
         if range.is_empty() {
             return Ok(Bytes::new());
@@ -218,7 +219,7 @@ impl Client {
         let builder = self
             .request(Method::GET, &file_url(path))
             .header(reqwest::header::RANGE, range_header(&range))
-            .header(reqwest::header::IF_MATCH, if_match);
+            .header(reqwest::header::IF_MATCH, if_match.as_str());
         let answer = self.send(builder, Call::stall(Retry::Yes)).await?;
         let partial = answer.status == StatusCode::PARTIAL_CONTENT;
         let bytes = answer.body;

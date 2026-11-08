@@ -8,7 +8,7 @@ use reqwest::Method;
 use crate::error::Result;
 use crate::transport::{Call, Client, Retry};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReadBatchPage {
     pub items: Vec<ReadBatchItem>,
     /// `None` once the subtree is complete.

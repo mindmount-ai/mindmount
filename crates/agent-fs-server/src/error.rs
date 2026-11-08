@@ -1,9 +1,13 @@
+use std::error::Error;
+use std::fmt;
+use std::sync::Arc;
+
 use agent_fs_proto::error::{ApiError, ErrorCode};
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::{FsPath, PathError};
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use uuid::Uuid;
 
 tokio::task_local! {
     /// Set per request by the request-id middleware; read when rendering errors.
@@ -17,8 +21,7 @@ const UNAVAILABLE_RETRY_AFTER_SECS: u64 = 1;
 /// Shown instead of an internal error's message, which can name internals.
 const INTERNAL_ERROR_MESSAGE: &str = "internal error";
 
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{code:?}: {message}")]
+#[derive(Debug, Clone)]
 pub struct AppError {
     pub code: ErrorCode,
     pub message: String,
@@ -29,6 +32,27 @@ pub struct AppError {
     /// serialized: the concealment middleware turns the error into `not_found` unless the
     /// caller can read it. Boxed to keep `AppResult` small.
     pub obstruction: Option<Box<Obstruction>>,
+    /// What went wrong underneath. Logged with the error, never sent: `public_message` and
+    /// the response body do not read it. An `Arc` keeps `AppError` `Clone`, which the
+    /// concealment middleware relies on.
+    source: Option<Arc<dyn Error + Send + Sync>>,
+    /// The database cancelled a statement at the search time budget. Search and tree walks
+    /// answer a partial result for this and for nothing else.
+    statement_timeout: bool,
+}
+
+impl fmt::Display for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl Error for AppError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn Error + 'static))
+    }
 }
 
 /// Response extension that carries `AppError::obstruction` to the concealment middleware.
@@ -43,11 +67,11 @@ pub struct Obstruction {
     /// other paths can be physical locations behind a link the caller cannot see.
     pub requested: FsPath,
     /// Carriers of the links followed on the way, which must all be readable.
-    pub link_carriers: Vec<Uuid>,
+    pub link_carriers: Vec<CarrierId>,
     /// The physical path the request reached through those links.
     pub physical: FsPath,
     /// Carrier of the node that caused the error.
-    pub node_carrier: Uuid,
+    pub node_carrier: CarrierId,
     /// Physical path of the node that caused the error.
     pub path: FsPath,
     /// The batch item the error names. Set from `AppError::item_index` when the error is
@@ -79,6 +103,8 @@ impl AppError {
             item_index: None,
             retry_after_secs: None,
             obstruction: None,
+            source: None,
+            statement_timeout: false,
         }
     }
 
@@ -150,6 +176,31 @@ impl AppError {
         Self::new(ErrorCode::Internal, message)
     }
 
+    /// An internal error whose `context` names the operation that failed (`"loading a
+    /// node"`) and whose cause stays in the logs. The client still gets `internal error`.
+    pub fn internal_from(
+        context: &'static str,
+        source: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::internal(context).with_source(source)
+    }
+
+    pub fn with_source(mut self, source: impl Error + Send + Sync + 'static) -> Self {
+        self.source = Some(Arc::new(source));
+        self
+    }
+
+    /// `code: message: cause: cause`, for logs.
+    pub fn report(&self) -> String {
+        let mut report = self.to_string();
+        append_causes(&mut report, self.source());
+        report
+    }
+
+    pub fn is_statement_timeout(&self) -> bool {
+        self.statement_timeout
+    }
+
     /// The message the client sees: an internal error's own message stays in the logs.
     fn public_message(&self) -> String {
         if self.code == ErrorCode::Internal {
@@ -183,11 +234,24 @@ impl AppError {
     }
 }
 
+impl AppError {
+    /// A system failure is logged here, once, with its cause chain; conversions into
+    /// `AppError` never log, so a failure is not logged twice or, when it ends in a 503, not
+    /// at all. An internal error is a bug (`error`); a 503 is expected under load (`warn`).
+    fn log_system_failure(&self) {
+        if self.code == ErrorCode::Internal {
+            tracing::error!(error = %self.report(), "request failed");
+        } else if self.is_system_failure() {
+            tracing::warn!(error = %self.report(), "request failed");
+        }
+    }
+}
+
+/// Renders the error as the API's JSON body. The only place a request error is logged
+/// (`log_system_failure`).
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        if self.code == ErrorCode::Internal {
-            tracing::error!(message = %self.message, "internal error");
-        }
+        self.log_system_failure();
         let request_id = REQUEST_ID.try_with(Clone::clone).unwrap_or_default();
         let status = self.status();
         let retry_after = self.retry_after_secs;
@@ -212,35 +276,113 @@ impl IntoResponse for AppError {
     }
 }
 
+/// `error` and every cause below it, joined with `: `.
+pub fn error_chain(error: &(dyn Error + 'static)) -> String {
+    let mut chain = error.to_string();
+    append_causes(&mut chain, error.source());
+    chain
+}
+
+fn append_causes(text: &mut String, mut cause: Option<&(dyn Error + 'static)>) {
+    use std::fmt::Write;
+    while let Some(error) = cause {
+        let _ = write!(text, ": {error}");
+        cause = error.source();
+    }
+}
+
+/// What the log says when a query has no more specific name: `.db(operation)` gives one.
+const DEFAULT_DB_OPERATION: &str = "database";
+/// SQLSTATE of a statement cancelled by `statement_timeout`.
+const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
+
 /// Deadlock, serialization failure, lock not available, query cancelled: the same request
 /// can succeed when retried.
-const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", "57014"];
+const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", STATEMENT_TIMEOUT_SQLSTATE];
 
-fn is_retryable(error: &sqlx::Error) -> bool {
+fn sqlstate(error: &sqlx::Error) -> Option<String> {
     error
         .as_database_error()
         .and_then(|db| db.code())
-        .is_some_and(|code| RETRYABLE_SQLSTATES.contains(&code.as_ref()))
+        .map(|code| code.into_owned())
+}
+
+fn is_retryable(error: &sqlx::Error) -> bool {
+    sqlstate(error).is_some_and(|code| RETRYABLE_SQLSTATES.contains(&code.as_str()))
+}
+
+/// The statement ran past `statement_timeout`: the search time budget ran out.
+pub(crate) fn is_statement_timeout(error: &sqlx::Error) -> bool {
+    sqlstate(error).is_some_and(|code| code == STATEMENT_TIMEOUT_SQLSTATE)
+}
+
+/// A database error with the operation that ran: the cause of an error whose message is
+/// a fixed public text.
+#[derive(Debug)]
+struct DbFailure {
+    operation: &'static str,
+    source: sqlx::Error,
+}
+
+impl fmt::Display for DbFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.operation)
+    }
+}
+
+impl Error for DbFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl AppError {
+    pub(crate) fn from_db(operation: &'static str, error: sqlx::Error) -> Self {
+        let message = match &error {
+            sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed => {
+                "database unavailable"
+            }
+            _ if is_retryable(&error) => "database busy; retry",
+            _ => return Self::internal_from(operation, error),
+        };
+        Self {
+            statement_timeout: is_statement_timeout(&error),
+            ..Self::unavailable(message)
+        }
+        .with_source(DbFailure {
+            operation,
+            source: error,
+        })
+    }
 }
 
 impl From<sqlx::Error> for AppError {
     fn from(error: sqlx::Error) -> Self {
-        match &error {
-            sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed => {
-                Self::unavailable("database unavailable")
-            }
-            _ if is_retryable(&error) => {
-                tracing::warn!(%error, "retryable database error");
-                Self::unavailable("database busy; retry")
-            }
-            _ => Self::internal(error.to_string()),
-        }
+        Self::from_db(DEFAULT_DB_OPERATION, error)
+    }
+}
+
+/// Names the database operation that failed, so the log says which query it was.
+pub trait DbContext<T> {
+    fn db(self, operation: &'static str) -> AppResult<T>;
+}
+
+impl<T> DbContext<T> for Result<T, sqlx::Error> {
+    fn db(self, operation: &'static str) -> AppResult<T> {
+        self.map_err(|error| AppError::from_db(operation, error))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use super::*;
+    use crate::log_capture::capture_logs;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("disk exploded")]
+    struct DiskError;
 
     fn path(raw: &str) -> FsPath {
         FsPath::parse(raw).unwrap()
@@ -249,9 +391,9 @@ mod tests {
     fn obstruction_at(node_path: &str) -> Obstruction {
         Obstruction {
             requested: path("/a/b/c"),
-            link_carriers: vec![Uuid::new_v4()],
+            link_carriers: vec![CarrierId::new_v4()],
             physical: path("/a/b/c"),
-            node_carrier: Uuid::new_v4(),
+            node_carrier: CarrierId::new_v4(),
             path: path(node_path),
             item_index: None,
         }
@@ -321,5 +463,82 @@ mod tests {
     fn errors_without_an_obstruction_carry_no_extension() {
         let response = AppError::not_found("/x").into_response();
         assert!(response.extensions().get::<Obstruction>().is_none());
+    }
+
+    #[test]
+    fn display_names_the_code_the_way_the_wire_does() {
+        assert_eq!(
+            AppError::unavailable("busy").to_string(),
+            "unavailable: busy"
+        );
+        assert_eq!(
+            AppError::not_found("/x").to_string(),
+            "not_found: not found"
+        );
+    }
+
+    #[test]
+    fn a_clone_keeps_the_cause() {
+        let error = AppError::internal_from("loading a node", DiskError).clone();
+        assert_eq!(error.source().unwrap().to_string(), "disk exploded");
+        assert_eq!(error.report(), "internal: loading a node: disk exploded");
+    }
+
+    #[tokio::test]
+    async fn the_log_names_the_cause_and_the_response_does_not() {
+        let (response, log) =
+            capture_logs(|| AppError::internal_from("loading a node", DiskError).into_response());
+        assert!(log.contains("loading a node"), "{log}");
+        assert!(log.contains("disk exploded"), "{log}");
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["message"], "internal error");
+        assert!(!body.to_string().contains("disk exploded"), "{body}");
+    }
+
+    #[test]
+    fn a_database_error_keeps_its_cause_and_names_the_operation() {
+        let error = Err::<(), _>(sqlx::Error::RowNotFound)
+            .db("fetch_node")
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Internal);
+        let report = error.report();
+        assert!(report.contains("fetch_node"), "{report}");
+        assert!(report.contains("no rows returned"), "{report}");
+
+        let plain = AppError::from(sqlx::Error::RowNotFound);
+        assert!(plain.report().contains("database"), "{}", plain.report());
+    }
+
+    #[test]
+    fn an_unavailable_database_keeps_its_cause_and_its_public_message() {
+        let error = AppError::from(sqlx::Error::PoolTimedOut);
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert_eq!(error.message, "database unavailable");
+        assert!(error.source().is_some());
+        assert!(!error.is_statement_timeout());
+    }
+
+    #[test]
+    fn a_system_failure_is_logged_once_with_its_cause_and_the_conversion_logs_nothing() {
+        let (error, converted) = capture_logs(|| AppError::from(sqlx::Error::PoolTimedOut));
+        assert!(converted.is_empty(), "{converted}");
+
+        let (_response, rendered) = capture_logs(|| error.into_response());
+        assert_eq!(rendered.matches("request failed").count(), 1, "{rendered}");
+        assert!(rendered.contains("WARN"), "{rendered}");
+        assert!(rendered.contains("database"), "{rendered}");
+    }
+
+    #[test]
+    fn an_internal_error_is_logged_at_error_level_and_a_client_error_is_not_logged() {
+        let (_response, internal) = capture_logs(|| AppError::internal("x").into_response());
+        assert!(internal.contains("ERROR"), "{internal}");
+
+        let (_response, client) = capture_logs(|| AppError::not_found("/x").into_response());
+        assert!(client.is_empty(), "{client}");
     }
 }

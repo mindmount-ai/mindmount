@@ -166,27 +166,31 @@ pub struct Client {
 
 impl Client {
     /// A client with the default `ClientConfig`.
-    pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
+    pub fn new(base_url: impl Into<String>, auth: Auth) -> Result<Self> {
         Self::with_config(base_url, auth, ClientConfig::default())
     }
 
     /// A client with `config`'s deadlines and retry policy.
-    pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self {
+    pub fn with_config(
+        base_url: impl Into<String>,
+        auth: Auth,
+        config: ClientConfig,
+    ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .build()
-            .expect("the HTTP client builds with default TLS settings");
+            .map_err(ClientError::Build)?;
         let token_file = match &auth {
             Auth::TokenFile(path) => Some(Arc::new(TokenFile::new(path.clone()))),
             _ => None,
         };
-        Self {
+        Ok(Self {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             auth,
             token_file,
             config,
-        }
+        })
     }
 
     pub(crate) fn request(&self, method: Method, path_and_query: &str) -> RequestBuilder {
@@ -197,17 +201,13 @@ impl Client {
             Auth::Bearer(token) => builder.bearer_auth(token),
             // `AuthState` sets the header, so that every attempt carries the current token.
             Auth::TokenFile(_) => builder,
-            Auth::Open {
-                tenant,
-                principal,
-                groups,
-            } => {
-                let mut builder = builder.header(TENANT_HEADER, tenant);
-                if let Some(principal) = principal {
-                    builder = builder.header(PRINCIPAL_HEADER, principal);
-                }
-                if !groups.is_empty() {
-                    builder = builder.header(GROUPS_HEADER, groups.join(","));
+            Auth::Open(identity) => {
+                let mut builder = builder.header(TENANT_HEADER, &identity.tenant);
+                if let Some(principal) = &identity.principal {
+                    builder = builder.header(PRINCIPAL_HEADER, &principal.name);
+                    if !principal.groups.is_empty() {
+                        builder = builder.header(GROUPS_HEADER, principal.groups.join(","));
+                    }
                 }
                 builder
             }
@@ -360,7 +360,7 @@ impl Client {
         call: Call,
     ) -> Result<T> {
         let answer = self.send(builder, call).await?;
-        serde_json::from_slice(&answer.body).map_err(ClientError::Decode)
+        serde_json::from_slice(&answer.body).map_err(decode_error::<T>)
     }
 
     /// One value per line of the whole response.
@@ -386,11 +386,41 @@ async fn read_body(mut response: Response, stall_timeout: Duration) -> Result<By
     Ok(body.into())
 }
 
+/// A `Decode` error for a body read as `T`. The type is named without module paths, so the
+/// message stays short and does not leak crate layout.
+fn decode_error<T>(source: serde_json::Error) -> ClientError {
+    ClientError::Decode {
+        what: short_type_name(std::any::type_name::<T>()),
+        source,
+    }
+}
+
+/// `type_name` with the module path dropped from every type it names, generic arguments
+/// included: `alloc::vec::Vec<agent_fs_proto::api::GrepLine>` becomes `Vec<GrepLine>`.
+fn short_type_name(full: &str) -> String {
+    let is_path_char = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+    let mut short = String::with_capacity(full.len());
+    let mut rest = full;
+    while !rest.is_empty() {
+        let path_len = rest.find(|c| !is_path_char(c)).unwrap_or(rest.len());
+        if path_len == 0 {
+            let punctuation_len = rest.chars().next().map_or(0, char::len_utf8);
+            short.push_str(&rest[..punctuation_len]);
+            rest = &rest[punctuation_len..];
+            continue;
+        }
+        let (path, tail) = rest.split_at(path_len);
+        short.push_str(path.rsplit("::").next().unwrap_or(path));
+        rest = tail;
+    }
+    short
+}
+
 /// One value per non-blank line.
 fn parse_ndjson<T: DeserializeOwned>(text: &str) -> Result<Vec<T>> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).map_err(ClientError::Decode))
+        .map(|line| serde_json::from_str(line).map_err(decode_error::<T>))
         .collect()
 }
 
@@ -403,15 +433,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_malformed_ndjson_line_is_a_decode_error() {
+    fn a_malformed_ndjson_line_is_a_decode_error_naming_the_type() {
         let parsed = parse_ndjson::<GrepLine>("{\"kind\":\n");
-        assert!(matches!(parsed, Err(ClientError::Decode(_))), "{parsed:?}");
+        assert!(
+            matches!(parsed, Err(ClientError::Decode { .. })),
+            "{parsed:?}"
+        );
         let error = parsed.unwrap_err();
         assert!(
-            error.to_string().contains("malformed NDJSON line"),
+            error
+                .to_string()
+                .starts_with("cannot decode the response as GrepLine: "),
             "{error}"
         );
         assert_eq!(error.code(), None);
+    }
+
+    #[test]
+    fn a_body_that_is_not_json_is_not_called_ndjson() {
+        let decoded = serde_json::from_slice::<u32>(b"<html>").map_err(decode_error::<u32>);
+        assert!(!decoded.unwrap_err().to_string().contains("NDJSON"));
+    }
+
+    #[test]
+    fn a_type_name_loses_its_module_paths_inside_generics_too() {
+        assert_eq!(
+            short_type_name("agent_fs_proto::api::EntryMeta"),
+            "EntryMeta"
+        );
+        assert_eq!(
+            short_type_name("alloc::vec::Vec<agent_fs_proto::api::GrepLine>"),
+            "Vec<GrepLine>"
+        );
+        assert_eq!(
+            short_type_name("(u32, alloc::string::String)"),
+            "(u32, String)"
+        );
+        assert_eq!(short_type_name("u32"), "u32");
     }
 
     #[test]
@@ -438,6 +496,7 @@ mod tests {
     /// header is set per attempt by `AuthState`, not here.
     fn sent_headers(auth: Auth) -> Vec<(String, String)> {
         let request = Client::new("http://x", auth)
+            .unwrap()
             .request(Method::GET, "/")
             .build()
             .unwrap();

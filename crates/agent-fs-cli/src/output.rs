@@ -121,7 +121,7 @@ impl Printer {
                 serde_json::to_writer(&mut *out, &body)?;
                 writeln!(out)
             }
-            (false, Some(api)) => writeln!(out, "{}: {}", wire_name(&api.code), api.message),
+            (false, Some(api)) => writeln!(out, "{}: {}", api.code, api.message),
             (false, None) => writeln!(out, "error: {error:#}"),
         }
     }
@@ -130,17 +130,9 @@ impl Printer {
 /// The `code` of an error that did not come from the server (connection, timeout, I/O).
 const CLIENT_ERROR_CODE: &str = "client_error";
 
-/// The wire name of `value` (`not_found`, `time`), as the server's JSON spells it.
-fn wire_name<T: Serialize + std::fmt::Debug>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|json| json.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{value:?}"))
-}
-
 /// The notice of a search or walk that the server cut short.
 pub fn truncated_notice(reason: TruncatedReason) -> String {
-    format!("results truncated: {}", wire_name(&reason))
+    format!("results truncated: {reason}")
 }
 
 /// The error of a command that already printed its errors (`cat` with a failing path):
@@ -191,6 +183,7 @@ impl Text for Written {
 #[cfg(test)]
 pub(crate) mod tests {
     use agent_fs_proto::error::ErrorCode;
+    use agent_fs_proto::ids::Version;
     use serde::de::DeserializeOwned;
     use serde_json::json;
 
@@ -301,7 +294,7 @@ pub(crate) mod tests {
     #[test]
     fn a_write_shows_its_version_or_says_it_is_unknown() {
         let mut entry = EntryMeta::implicit_dir(FsPath::parse("/a.md").unwrap(), true);
-        entry.version = Some(3);
+        entry.version = Some(Version::new(3));
         assert_eq!(
             printed(false, &Written(entry.clone())),
             "/a.md (version 3)\n"

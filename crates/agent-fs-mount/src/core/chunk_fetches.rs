@@ -65,12 +65,13 @@ impl ChunkFetches {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_proto::ids::{NodeId, Version};
     use uuid::Uuid;
 
     use super::*;
 
     fn key() -> ContentKey {
-        ContentKey::chunk(Uuid::nil(), 1, 0)
+        ContentKey::chunk(NodeId::new(Uuid::nil()), Version::new(1), 0)
     }
 
     #[test]

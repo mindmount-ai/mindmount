@@ -11,17 +11,19 @@ use agent_fs_server::blobs::{
 use agent_fs_server::db::Db;
 use agent_fs_server::error::{AppError, AppResult};
 use agent_fs_server::jobs::{
-    PassOutcome, lead_pass, prune_idempotency_keys, prune_snapshots, release_lead,
+    PassOutcome, lead_pass, prune_idempotency_keys, prune_snapshots, release_lead, run_once,
     sweep_orphan_objects, sweep_unreferenced_blobs, try_lead,
 };
 use agent_fs_server::store::blob_rows::claim_blob;
 use agent_fs_server::store::history::touch_snapshot_blob;
+use agent_fs_server::store::ids::Sha256;
 use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp, count};
 use reqwest::Method;
 use sqlx::Postgres;
 use sqlx::pool::PoolConnection;
+use tracing::Instrument;
 
 const BLOB_SIZE: usize = 300_000;
 
@@ -37,7 +39,7 @@ async fn put_blob(app: &TestApp, path: &str, fill: u8) {
 }
 
 async fn blob_keys(app: &TestApp) -> Vec<String> {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar("SELECT object_key FROM blobs")
         .fetch_all(&mut *tx)
@@ -62,7 +64,7 @@ async fn unreferenced_blobs_are_swept_rows_first_then_objects() {
     let before = blob_keys(&app).await;
     app.root().delete_file("/drop.bin").await;
 
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     assert_eq!(
         sweep_unreferenced_blobs(&app.state, tenant, Duration::ZERO)
             .await
@@ -81,8 +83,8 @@ async fn blobs_inside_the_grace_period_are_kept() {
     let app = TestApp::spawn().await;
     put_blob(&app, "/drop.bin", 7).await;
     app.root().delete_file("/drop.bin").await;
-    let tenant = app.tenant_uuid().await;
-    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+    let tenant = app.tenant_id().await;
+    let grace = app.state.config.jobs.unreferenced_grace;
 
     assert_eq!(
         sweep_unreferenced_blobs(&app.state, tenant, grace)
@@ -97,8 +99,8 @@ async fn blobs_inside_the_grace_period_are_kept() {
 async fn a_blob_being_reclaimed_by_a_writer_is_skipped() {
     let app = TestApp::spawn().await;
     put_blob(&app, "/f.bin", 3).await;
-    let tenant = app.tenant_uuid().await;
-    let (sha, key): (Vec<u8>, String) = {
+    let tenant = app.tenant_id().await;
+    let (sha, key): (Sha256, String) = {
         let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
         sqlx::query_as("SELECT sha256, object_key FROM blobs")
             .fetch_one(&mut *tx)
@@ -133,7 +135,7 @@ async fn a_blob_being_reclaimed_by_a_writer_is_skipped() {
 async fn orphan_objects_without_rows_are_deleted() {
     let app = TestApp::spawn().await;
     put_blob(&app, "/kept.bin", 4).await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let orphan = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
     let mut upload = app.state.blobs.start_upload(&orphan).await.unwrap();
     upload.write(Bytes::from_static(b"orphan")).await.unwrap();
@@ -168,7 +170,7 @@ async fn retention_keeps_the_last_n_snapshots() {
         app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
     }
     let changes_before = count(&app, "SELECT count(*) FROM changes").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
 
     assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 3);
     assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 2);
@@ -197,7 +199,7 @@ async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
     for i in 0..3 {
         app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
     }
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 0);
 
     app.owner_sql(
@@ -215,8 +217,8 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     app.anchor("/kept", Some(true)).await;
     put_blob(&app, "/kept/r.bin", 5).await;
     put_blob(&app, "/kept/r.bin", 6).await;
-    let tenant = app.tenant_uuid().await;
-    let (sha, key): (Vec<u8>, String) = {
+    let tenant = app.tenant_id().await;
+    let (sha, key): (Sha256, String) = {
         let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
         sqlx::query_as(
             "SELECT b.sha256, b.object_key FROM blobs b
@@ -229,7 +231,7 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     };
     let age_blobs =
         "UPDATE blobs SET last_used_at = now() - interval '2 hours' WHERE tenant_id = $1";
-    let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
+    let grace = app.state.config.jobs.unreferenced_grace;
 
     app.owner_sql(age_blobs).await;
     let mut restoring = app.state.db.tenant_tx(tenant).await.unwrap();
@@ -324,7 +326,10 @@ impl BlobStore for FailingDelete {
     }
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
         if *key == self.failing {
-            return Err(BlobError::Storage("injected delete failure".into()));
+            return Err(BlobError::Storage(object_store::Error::Generic {
+                store: "test",
+                source: "injected delete failure".into(),
+            }));
         }
         self.inner.delete(key).await
     }
@@ -341,7 +346,7 @@ impl BlobStore for FailingDelete {
 }
 
 async fn upload_orphan(app: &TestApp) -> BlobKey {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let orphan = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
     let mut upload = app.state.blobs.start_upload(&orphan).await.unwrap();
     upload.write(Bytes::from_static(b"orphan")).await.unwrap();
@@ -361,7 +366,7 @@ async fn a_failed_orphan_delete_does_not_stop_the_sweep() {
         failing: stuck.clone(),
     });
 
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let deleted = sweep_orphan_objects(&state, tenant, Duration::ZERO)
         .await
         .unwrap();
@@ -388,6 +393,38 @@ async fn only_one_instance_leads() {
 }
 
 #[tokio::test]
+async fn a_job_pass_logs_inside_its_pass_and_tenant_spans() {
+    let _serial = LEADER_LOCK_TESTS.lock().await;
+    let app = TestApp::spawn().await;
+    app.root()
+        .request(Method::PUT, &Actor::file_url("/k.md"))
+        .header(IDEMPOTENCY_KEY_HEADER, uuid::Uuid::new_v4().to_string())
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    app.owner_sql(
+        "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
+    )
+    .await;
+
+    let (_guard, logs) = common::logs::capture();
+    let state = app.state.clone();
+    let outcome = lead_pass(
+        &app.state.db,
+        async move { run_once(&state).await }.instrument(tracing::info_span!("jobs_pass")),
+    )
+    .await;
+
+    assert_eq!(outcome, PassOutcome::Completed);
+    let log = logs.text();
+    assert!(
+        log.contains("jobs_pass:run_for_tenant{tenant=") && log.contains("background jobs"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
 async fn old_idempotency_keys_are_pruned() {
     let app = TestApp::spawn().await;
     app.root()
@@ -401,7 +438,7 @@ async fn old_idempotency_keys_are_pruned() {
         "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
     )
     .await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let pruned = prune_idempotency_keys(&app.state, tenant, Duration::from_secs(86_400))
         .await
         .unwrap();
@@ -410,4 +447,25 @@ async fn old_idempotency_keys_are_pruned() {
         count(&app, "SELECT count(*) FROM idempotency_keys").await,
         0
     );
+}
+
+#[tokio::test]
+async fn stopping_the_jobs_loop_ends_it() {
+    let _serial = LEADER_LOCK_TESTS.lock().await;
+    let app = TestApp::spawn_with(|config| {
+        config.jobs.enabled = true;
+        config.jobs.interval = Duration::from_secs(3600);
+    })
+    .await;
+    let jobs = agent_fs_server::jobs::spawn(app.state.clone()).expect("jobs are enabled");
+
+    tokio::time::timeout(Duration::from_secs(10), jobs.stop())
+        .await
+        .expect("the loop stops while idle");
+}
+
+#[tokio::test]
+async fn disabled_jobs_start_nothing() {
+    let app = TestApp::spawn().await;
+    assert!(agent_fs_server::jobs::spawn(app.state.clone()).is_none());
 }
