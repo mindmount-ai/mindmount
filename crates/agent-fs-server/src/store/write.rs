@@ -301,6 +301,103 @@ async fn reject_implicit_folder(
     reject_nodes_below(resolved, below.as_ref(), readable.as_deref())
 }
 
+/// The write's content as the node row stores it.
+struct StoredContent<'a> {
+    /// The text, for inline content.
+    inline_text: Option<&'a str>,
+    /// The claimed blob's digest, for blob content.
+    blob_sha: Option<&'a [u8]>,
+    sha: &'a [u8],
+    size: i64,
+    /// Our upload, when an identical blob already existed; deleted after commit.
+    orphaned_upload: Option<BlobKey>,
+}
+
+/// Claims the blob of blob content (an identical existing blob wins); inline content needs
+/// nothing stored yet.
+async fn store_content<'a>(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    content: &'a Ingested,
+) -> AppResult<StoredContent<'a>> {
+    let sha = content.sha256.as_slice();
+    let size = i64::try_from(content.size)
+        .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
+    let (inline_text, blob_sha, orphaned_upload) = match &content.stored {
+        Stored::Inline(text) => (Some(text.as_str()), None, None),
+        Stored::Blob(uploaded) => {
+            let used = claim_blob(conn, tenant, sha, uploaded, size).await?;
+            let orphan = (used != *uploaded).then(|| uploaded.clone());
+            (None, Some(sha), orphan)
+        }
+    };
+    Ok(StoredContent {
+        inline_text,
+        blob_sha,
+        sha,
+        size,
+        orphaned_upload,
+    })
+}
+
+/// Updates the file `existing`, or inserts a new one at the physical path, with the write's
+/// content and attributes. Returns the node's id.
+async fn upsert_node(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    request: &RequestContext,
+    write: &WriteRequest<'_>,
+    resolved: &Resolved,
+    existing: Option<Uuid>,
+    content: &StoredContent<'_>,
+) -> AppResult<Uuid> {
+    let written: Result<Uuid, sqlx::Error> = match existing {
+        Some(id) => {
+            sqlx::query_scalar(
+                "UPDATE nodes SET content = $3, blob_sha256 = $4, content_sha256 = $5, size_bytes = $6,
+                        media_type = coalesce($7, media_type), metadata = coalesce($8, metadata),
+                        external_key = coalesce($9, external_key),
+                        version = version + 1, modified_by = $10, modified_at = now()
+                 WHERE tenant_id = $1 AND id = $2 RETURNING id",
+            )
+            .bind(tenant)
+            .bind(id)
+            .bind(content.inline_text)
+            .bind(content.blob_sha)
+            .bind(content.sha)
+            .bind(content.size)
+            .bind(&write.media_type)
+            .bind(&write.metadata)
+            .bind(&write.external_key)
+            .bind(&request.actor)
+            .fetch_one(&mut *conn)
+            .await
+        }
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, blob_sha256,
+                                    content_sha256, size_bytes, media_type, metadata, created_by, modified_by)
+                 VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, coalesce($10, '{}'::jsonb), $11, $11)
+                 RETURNING id",
+            )
+            .bind(tenant)
+            .bind(resolved.physical.as_str())
+            .bind(resolved.carrier_id)
+            .bind(&write.external_key)
+            .bind(content.inline_text)
+            .bind(content.blob_sha)
+            .bind(content.sha)
+            .bind(content.size)
+            .bind(&write.media_type)
+            .bind(&write.metadata)
+            .bind(&request.actor)
+            .fetch_one(&mut *conn)
+            .await
+        }
+    };
+    written.map_err(|error| external_key_violation(error, write.external_key.as_deref()))
+}
+
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
     tenant: Uuid,
@@ -324,60 +421,17 @@ pub(crate) async fn write_locked(
         ensure_external_key_free(conn, tenant, key, &resolved.physical).await?;
     }
 
-    let sha = write.content.sha256.as_slice();
-    let size = i64::try_from(write.content.size)
-        .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
-    let (inline_text, blob_sha, orphaned_upload) = match &write.content.stored {
-        Stored::Inline(text) => (Some(text.as_str()), None, None),
-        Stored::Blob(uploaded) => {
-            let used = claim_blob(conn, tenant, sha, uploaded, size).await?;
-            let orphan = (used != *uploaded).then(|| uploaded.clone());
-            (None, Some(sha), orphan)
-        }
-    };
-
-    let node_id: Uuid = match existing {
-        Some((id, _)) => sqlx::query_scalar(
-            "UPDATE nodes SET content = $3, blob_sha256 = $4, content_sha256 = $5, size_bytes = $6,
-                    media_type = coalesce($7, media_type), metadata = coalesce($8, metadata),
-                    external_key = coalesce($9, external_key),
-                    version = version + 1, modified_by = $10, modified_at = now()
-             WHERE tenant_id = $1 AND id = $2 RETURNING id",
-        )
-        .bind(tenant)
-        .bind(id)
-        .bind(inline_text)
-        .bind(blob_sha)
-        .bind(sha)
-        .bind(size)
-        .bind(&write.media_type)
-        .bind(&write.metadata)
-        .bind(&write.external_key)
-        .bind(&request.actor)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|error| external_key_violation(error, write.external_key.as_deref()))?,
-        None => sqlx::query_scalar(
-            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, blob_sha256,
-                                content_sha256, size_bytes, media_type, metadata, created_by, modified_by)
-             VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, coalesce($10, '{}'::jsonb), $11, $11)
-             RETURNING id",
-        )
-        .bind(tenant)
-        .bind(resolved.physical.as_str())
-        .bind(resolved.carrier_id)
-        .bind(&write.external_key)
-        .bind(inline_text)
-        .bind(blob_sha)
-        .bind(sha)
-        .bind(size)
-        .bind(&write.media_type)
-        .bind(&write.metadata)
-        .bind(&request.actor)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|error| external_key_violation(error, write.external_key.as_deref()))?,
-    };
+    let content = store_content(conn, tenant, write.content).await?;
+    let node_id = upsert_node(
+        conn,
+        tenant,
+        request,
+        write,
+        resolved,
+        existing.map(|(id, _)| id),
+        &content,
+    )
+    .await?;
 
     let node = fetch_node(conn, tenant, node_id).await?;
     let change_id = record_change(
@@ -389,8 +443,8 @@ pub(crate) async fn write_locked(
             node_id,
             &resolved.physical,
             node.acl_node_id,
-            sha,
-            size,
+            content.sha,
+            content.size,
         ),
     )
     .await?;
@@ -402,10 +456,10 @@ pub(crate) async fn write_locked(
                 change_id,
                 node_id,
                 acl_node_id: node.acl_node_id,
-                content: inline_text,
-                blob_sha256: blob_sha,
-                content_sha256: sha,
-                size_bytes: size,
+                content: content.inline_text,
+                blob_sha256: content.blob_sha,
+                content_sha256: content.sha,
+                size_bytes: content.size,
             },
         )
         .await?;
@@ -413,7 +467,7 @@ pub(crate) async fn write_locked(
     Ok(WriteOutcome {
         node,
         created: existing.is_none(),
-        orphaned_upload,
+        orphaned_upload: content.orphaned_upload,
     })
 }
 
