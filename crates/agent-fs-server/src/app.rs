@@ -149,8 +149,15 @@ async fn conceal_obstructions(
     match answer_for_caller(&state, &identity, &obstruction).await {
         Ok(None) => response,
         Ok(Some(answer)) => answer.into_response(),
-        Err(_) => obstruction.concealed().into_response(),
+        Err(error) => concealed_after_failure(&obstruction, &error),
     }
+}
+
+/// The answer could not be decided (a database outage, a pool timeout). The safe answer is
+/// `not_found`, but without this line an outage would read as a run of 404s.
+fn concealed_after_failure(obstruction: &Obstruction, error: &AppError) -> Response {
+    tracing::warn!(error = %error.report(), "could not decide the obstruction answer; concealing");
+    obstruction.concealed().into_response()
 }
 
 async fn answer_for_caller(
@@ -272,6 +279,10 @@ async fn shutdown_signal() {
 mod tests {
     use std::time::Duration;
 
+    use agent_fs_proto::ids::CarrierId;
+    use agent_fs_proto::path::FsPath;
+    use axum::http::StatusCode;
+
     use super::*;
 
     const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
@@ -292,5 +303,24 @@ mod tests {
         tokio::time::timeout(SHUTDOWN_WAIT, shutdown)
             .await
             .expect("SIGTERM ends the wait for shutdown");
+    }
+
+    #[test]
+    fn a_failed_obstruction_answer_is_logged_and_the_caller_sees_not_found() {
+        let path = FsPath::parse("/a/b/c").unwrap();
+        let obstruction = Obstruction {
+            requested: path.clone(),
+            link_carriers: vec![CarrierId::new_v4()],
+            physical: path.clone(),
+            node_carrier: CarrierId::new_v4(),
+            path,
+            item_index: None,
+        };
+        let failure = AppError::from(sqlx::Error::PoolTimedOut);
+        let (response, log) =
+            crate::log_capture::capture_logs(|| concealed_after_failure(&obstruction, &failure));
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(log.contains("concealing"), "{log}");
+        assert!(log.contains("database"), "{log}");
     }
 }
