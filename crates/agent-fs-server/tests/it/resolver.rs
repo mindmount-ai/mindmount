@@ -9,7 +9,7 @@ use uuid::Uuid;
 const HOPS: u8 = 8;
 
 async fn node_id(app: &TestApp, path: &str) -> Uuid {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar("SELECT id FROM nodes WHERE path = $1")
         .bind(path)
@@ -21,7 +21,7 @@ async fn node_id(app: &TestApp, path: &str) -> Uuid {
 #[tokio::test]
 async fn plain_path_resolves_to_itself_with_root_carrier() {
     let app = TestApp::spawn().await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let root = node_id(&app, "/").await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let resolved = resolve(&mut tx, tenant, &p("/a/b.md"), FollowFinal::Yes, HOPS)
@@ -38,7 +38,7 @@ async fn plain_path_resolves_to_itself_with_root_carrier() {
 async fn file_ancestor_is_not_a_directory() {
     let app = TestApp::spawn().await;
     app.db_insert_file("/a.md").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let error = resolve(&mut tx, tenant, &p("/a.md/x"), FollowFinal::Yes, HOPS)
         .await
@@ -63,7 +63,7 @@ async fn file_ancestor_behind_a_link_carries_the_link_carrier_too() {
     app.db_insert_link("/l", "/conv/c1", true).await;
     app.db_make_carrier("/conv/c1", &[("group", "team_a", true, true)])
         .await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let root = node_id(&app, "/").await;
     let folder_carrier = node_id(&app, "/conv/c1").await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
@@ -90,7 +90,7 @@ async fn folder_link_rewrites_to_the_target() {
     app.db_insert_link("/personal/alice/c1", "/conv/c1", true)
         .await;
     app.db_insert_file("/conv/c1/notes.md").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let resolved = resolve(
         &mut tx,
@@ -115,7 +115,7 @@ async fn final_link_is_returned_when_not_followed() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/conv/c1").await;
     app.db_insert_link("/l", "/conv/c1", true).await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let resolved = resolve(&mut tx, tenant, &p("/l"), FollowFinal::No, HOPS)
         .await
@@ -135,7 +135,7 @@ async fn self_referencing_link_is_a_loop() {
         "UPDATE nodes SET kind = 'link', traverse = true, target_id = id WHERE tenant_id = $1 AND path = '/loop'",
     )
     .await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let error = resolve(&mut tx, tenant, &p("/loop/x"), FollowFinal::Yes, HOPS)
         .await
@@ -158,7 +158,7 @@ async fn nearest_carrier_and_snapshot_policy_win() {
     app.owner_sql("UPDATE nodes SET snapshots = false WHERE tenant_id = $1 AND path = '/team/raw'")
         .await;
 
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let inside = resolve(&mut tx, tenant, &p("/team/x/y.md"), FollowFinal::Yes, HOPS)
         .await
@@ -183,7 +183,7 @@ async fn batch_resolution_matches_single_resolution() {
     app.db_insert_anchor("/projects/p-1").await;
     app.db_insert_link("/l", "/projects/p-1", true).await;
     app.db_insert_file("/projects/p-1/notes.md").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let paths = [
         p("/a/b.md"),
@@ -221,7 +221,7 @@ async fn batch_resolution_errors_keep_their_obstruction_and_name_the_item() {
         "UPDATE nodes SET kind = 'link', traverse = true, target_id = id WHERE tenant_id = $1 AND path = '/loop'",
     )
     .await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let root = node_id(&app, "/").await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
 

@@ -13,6 +13,7 @@ use super::subtree::SubtreeRow;
 use super::write::{NodeBelow, node_below};
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext, Obstruction};
+use crate::store::ids::TenantId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
@@ -40,7 +41,7 @@ fn principal_match(user_param: usize, groups_param: usize) -> String {
 /// ACL entries on one carrier, combined across matching principals, capped by token scopes.
 async fn carrier_perm(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     carrier: Uuid,
 ) -> AppResult<Perm> {
@@ -92,7 +93,7 @@ pub fn check_requested_path(caller: &Caller, requested: &FsPath) -> AppResult<()
 /// `Access::check` for a single question, with no other check to share lookups with.
 pub async fn check(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     resolved: &Resolved,
     need: Need,
@@ -115,7 +116,7 @@ impl PermCache {
     async fn perm(
         &mut self,
         conn: &mut PgConnection,
-        tenant: Uuid,
+        tenant: TenantId,
         caller: &Caller,
         carrier: Uuid,
     ) -> AppResult<Perm> {
@@ -130,7 +131,7 @@ impl PermCache {
     async fn readable(
         &mut self,
         conn: &mut PgConnection,
-        tenant: Uuid,
+        tenant: TenantId,
         caller: &Caller,
     ) -> AppResult<Option<Arc<[Uuid]>>> {
         if let Some(readable) = &self.readable {
@@ -148,7 +149,7 @@ impl PermCache {
 /// lookup is cached for its lifetime, so it must not outlive a write to the ACL entries it
 /// may have read.
 pub(crate) struct Access<'a> {
-    pub tenant: Uuid,
+    pub tenant: TenantId,
     pub caller: &'a Caller,
     perms: PermCache,
 }
@@ -161,7 +162,7 @@ fn file_node(resolved: &Resolved) -> Option<&NodeRow> {
 }
 
 impl<'a> Access<'a> {
-    pub fn new(tenant: Uuid, caller: &'a Caller) -> Self {
+    pub fn new(tenant: TenantId, caller: &'a Caller) -> Self {
         Self {
             tenant,
             caller,
@@ -487,7 +488,7 @@ pub enum Target<'a> {
 /// Carriers the caller may read, for `acl_node_id = ANY(..)` filters. `None` means no filter.
 pub async fn readable_carrier_ids(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
 ) -> AppResult<Option<Vec<Uuid>>> {
     if caller.bypasses_acl() {

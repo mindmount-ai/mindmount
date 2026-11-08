@@ -14,6 +14,7 @@ use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, Need, Perm, check_requested_path};
+use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
 use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
@@ -62,7 +63,7 @@ impl ResponseBudget {
 /// `prefix`, followed by a summary line. The caller must hold `fs:read`.
 pub async fn read_batch(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &ReadBatchRequest,
 ) -> AppResult<Vec<ReadBatchLine>> {
@@ -193,7 +194,7 @@ async fn readable_file(
 /// Byte lengths of the inline contents among `ids`; blob files have none.
 async fn inline_lengths(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     ids: &[Uuid],
 ) -> AppResult<HashMap<Uuid, usize>> {
     let rows: Vec<(Uuid, i32)> = sqlx::query_as(
@@ -214,7 +215,7 @@ async fn inline_lengths(
 /// The inline contents among `ids`.
 async fn inline_contents(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     ids: &[Uuid],
 ) -> AppResult<HashMap<Uuid, String>> {
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
@@ -288,7 +289,7 @@ impl Candidate<'_> {
 /// lines past them cannot fit either.
 async fn fill_lines(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     candidates: Vec<Candidate<'_>>,
     budget: &mut ResponseBudget,
 ) -> AppResult<Vec<ReadBatchLine>> {
@@ -326,7 +327,7 @@ async fn fill_lines(
 
 async fn read_paths(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     paths: &[FsPath],
     inline_max: Option<u64>,
@@ -428,7 +429,7 @@ fn walk_start(cursor: Option<&str>, prefix: &FsPath, physical: &FsPath) -> AppRe
 /// way to it must be readable.
 async fn read_prefix(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &ReadBatchRequest,
     prefix: &FsPath,

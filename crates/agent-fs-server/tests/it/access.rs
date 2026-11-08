@@ -17,7 +17,7 @@ fn caller(principal: &str, groups: &[&str], scope: &str) -> Caller {
 }
 
 async fn check_path(app: &TestApp, who: &Caller, path: &str, need: Need) -> Result<(), ErrorCode> {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let resolved = resolve(
         &mut tx,
@@ -195,7 +195,7 @@ async fn readable_ids_list_root_and_group_carriers() {
         .await;
     app.db_make_carrier("/other", &[("user", "zed", true, true)])
         .await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let carol = caller("carol", &["team_a"], READ_WRITE_SCOPES);
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let ids = readable_carrier_ids(&mut tx, tenant, &carol)

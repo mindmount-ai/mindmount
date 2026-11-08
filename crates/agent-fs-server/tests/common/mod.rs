@@ -8,6 +8,7 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use agent_fs_server::config::Config;
+use agent_fs_server::store::ids::TenantId;
 use reqwest::Method;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -105,7 +106,7 @@ impl TestApp {
         self.with_token(token).request(method, url_path)
     }
 
-    pub async fn tenant_uuid(&self) -> Uuid {
+    pub async fn tenant_id(&self) -> TenantId {
         self.state
             .tenants
             .resolve(&self.state.db, &self.tenant)
@@ -128,7 +129,7 @@ impl TestApp {
     /// Runs `sql` as the table owner, which bypasses row-level security. `$1` is this test's
     /// tenant UUID.
     pub async fn owner_sql(&self, sql: &str) {
-        let tenant = self.tenant_uuid().await;
+        let tenant = self.tenant_id().await;
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(tenant)
             .execute(self.owner_pool().await)
@@ -151,7 +152,7 @@ impl TestApp {
     /// This writes the rows directly because tests need carriers the API refuses: under a
     /// file, over an existing file, with a read-only grant and no write.
     pub async fn db_make_carrier(&self, path: &str, entries: &[(&str, &str, bool, bool)]) {
-        let tenant = self.tenant_uuid().await;
+        let tenant = self.tenant_id().await;
         let pool = self.owner_pool().await;
         let fs_path = FsPath::parse(path).unwrap();
         let (lower, upper) = fs_path.descendant_bounds();
@@ -241,7 +242,7 @@ impl TestApp {
     /// A link at `path` to the node at `target`, inheriting the carrier of its nearest
     /// existing ancestor. Written directly, so the target's anchor must already exist.
     pub async fn db_insert_link(&self, path: &str, target: &str, traverse: bool) {
-        let tenant = self.tenant_uuid().await;
+        let tenant = self.tenant_id().await;
         let ancestors: Vec<String> = p(path)
             .ancestors_and_self()
             .iter()
@@ -269,7 +270,7 @@ impl TestApp {
     /// A dir anchor that inherits the root's carrier, so that links can target it. Does
     /// nothing when a node already exists at `path`.
     pub async fn db_insert_anchor(&self, path: &str) {
-        let tenant = self.tenant_uuid().await;
+        let tenant = self.tenant_id().await;
         sqlx::query(
             "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, created_by, modified_by)
              SELECT $1, $2, 'dir', acl_node_id, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'
@@ -285,7 +286,7 @@ impl TestApp {
     /// A one-byte file (`x`) that inherits the root's carrier, written directly: no audit row,
     /// no version history.
     pub async fn db_insert_file(&self, path: &str) {
-        let tenant = self.tenant_uuid().await;
+        let tenant = self.tenant_id().await;
         sqlx::query(
             "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
              SELECT $1, $2, 'file', acl_node_id, 'x', '\\x00', 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
@@ -401,7 +402,7 @@ pub fn etag_of(response: &reqwest::Response) -> String {
 
 /// Runs a `SELECT count(*)` query in the app's tenant, under row-level security.
 pub async fn count(app: &TestApp, sql: &'static str) -> i64 {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap()
 }
@@ -409,7 +410,7 @@ pub async fn count(app: &TestApp, sql: &'static str) -> i64 {
 /// Invariant 6: every node's `acl_node_id` is itself (a carrier) or its deepest carrier
 /// ancestor.
 pub async fn assert_carrier_invariant(app: &TestApp) {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let rows: Vec<(Uuid, String, Uuid)> = sqlx::query_as("SELECT id, path, acl_node_id FROM nodes")
         .fetch_all(&mut *tx)

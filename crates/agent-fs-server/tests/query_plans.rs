@@ -15,6 +15,7 @@ use agent_fs_server::store::files::READ_CONTENT_SQL;
 use agent_fs_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use agent_fs_server::store::history::{CHANGES_SQL, SNAPSHOT_SQL, VERSIONS_SQL};
 use agent_fs_server::store::idempotency::RECALL_SQL;
+use agent_fs_server::store::ids::TenantId;
 use agent_fs_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
 };
@@ -124,7 +125,7 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
 
 struct Seeded {
     app: TestApp,
-    tenant: Uuid,
+    tenant: TenantId,
     root: Uuid,
     doc: Uuid,
     snapshot: i64,
@@ -144,7 +145,7 @@ async fn seeded() -> Seeded {
          ANALYZE idempotency_keys;",
     )
     .await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let (root, doc, snapshot): (Uuid, Uuid, i64) = sqlx::query_as(
         "SELECT (SELECT id FROM nodes WHERE path = '/'),

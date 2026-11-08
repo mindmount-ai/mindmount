@@ -16,6 +16,7 @@ use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 const TENANT_PRINCIPAL_ID: &str = "*";
 /// Principal ids are part of the entries' primary key, whose btree rows have a size limit.
@@ -71,7 +72,7 @@ pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
 /// them, and their overrides, untouched.
 pub async fn make_carrier_locked(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     resolved: &Resolved,
     actor: &str,
 ) -> AppResult<Uuid> {
@@ -107,7 +108,7 @@ pub async fn make_carrier_locked(
 /// Points the nodes under `root` that reference carrier `from` at carrier `to`.
 async fn repoint_descendants(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     root: &FsPath,
     from: Uuid,
     to: Uuid,
@@ -132,7 +133,7 @@ async fn repoint_descendants(
 /// fall back to `parent_carrier`, and its entries are deleted. The node itself stays.
 pub async fn unmake_carrier_locked(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     node: &NodeRow,
     parent_carrier: Uuid,
 ) -> AppResult<()> {
@@ -163,7 +164,7 @@ pub async fn unmake_carrier_locked(
 /// The carrier `physical` would inherit from if it were not a carrier itself.
 pub async fn parent_carrier(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     physical: &FsPath,
     max_hops: u8,
 ) -> AppResult<Uuid> {
@@ -177,7 +178,7 @@ pub async fn parent_carrier(
 
 async fn replace_entries(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     carrier: Uuid,
     entries: &[AclEntry],
     actor: &str,
@@ -220,7 +221,7 @@ async fn replace_entries(
 
 async fn load_entries(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     carrier: Uuid,
 ) -> AppResult<Vec<AclEntry>> {
     let rows: Vec<(String, String, bool, bool)> = sqlx::query_as(
@@ -254,7 +255,7 @@ fn acl_audit_context(request: &RequestContext, entries: &[AclEntry]) -> RequestC
 /// The caller must hold `fs:admin` and have passed `check_requested_path`.
 pub async fn set_acl(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,
@@ -302,7 +303,7 @@ pub async fn set_acl(
 /// have passed `check_requested_path`.
 pub async fn remove_acl(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,
@@ -362,7 +363,7 @@ pub async fn remove_acl(
 /// `parent` again.
 pub(crate) async fn audit_carrier_removed(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     node: &NodeRow,
     physical: &FsPath,
@@ -382,7 +383,7 @@ pub(crate) async fn audit_carrier_removed(
 /// whether it was removed.
 async fn remove_anchor_if_unused(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     node: &NodeRow,
 ) -> AppResult<bool> {
     if node.kind != NodeKind::Dir || node.snapshots != SnapshotPolicy::Inherit {
@@ -405,7 +406,7 @@ async fn remove_anchor_if_unused(
 /// it, and carriers below it.
 pub async fn readable_carriers_within_paths(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     readable: Option<&[Uuid]>,
     allowed: &[FsPath],
 ) -> AppResult<Vec<Uuid>> {
@@ -438,7 +439,7 @@ pub async fn readable_carriers_within_paths(
 /// The carriers `caller` can read, narrowed to the token's `paths` when it has them.
 pub async fn get_readable_ids(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
 ) -> AppResult<ReadableIdsResponse> {
     let mut tx = state.db.tenant_read_tx(tenant).await?;
@@ -469,7 +470,7 @@ pub async fn get_readable_ids(
 /// nearest carrier's. The caller must hold `fs:admin` and have passed `check_requested_path`.
 pub async fn get_acl(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     path: &FsPath,
 ) -> AppResult<AclResponse> {

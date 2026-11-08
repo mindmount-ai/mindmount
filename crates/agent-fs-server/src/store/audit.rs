@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::error::{AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 /// The audit context key under which a server-written context keeps the caller's own.
 const CALLER_CONTEXT_FIELD: &str = "caller_context";
@@ -164,7 +165,7 @@ impl<'a> ChangeRecord<'a> {
 /// snapshot of the same write references.
 pub async fn record_change(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     record: &ChangeRecord<'_>,
 ) -> AppResult<i64> {
@@ -195,7 +196,7 @@ pub async fn record_change(
 /// `(node_id, change id)`.
 pub async fn record_changes(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     records: &[ChangeRecord<'_>],
 ) -> AppResult<Vec<(Uuid, i64)>> {
@@ -251,7 +252,7 @@ pub struct SnapshotRecord<'a> {
 
 pub async fn record_snapshot(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     record: &SnapshotRecord<'_>,
 ) -> AppResult<()> {
     sqlx::query(

@@ -1,4 +1,5 @@
 use crate::common;
+use agent_fs_server::store::ids::TenantId;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -8,13 +9,12 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_server::db::Db;
 use agent_fs_server::store::advisory_locks::{lock_key, lock_paths};
 use sqlx::{Postgres, Transaction};
-use uuid::Uuid;
 
 /// Long enough for an uncontended lock, short enough to keep a blocked test quick. A lock
 /// that waits past it fails with SQLSTATE 55P03.
 const LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '200ms'";
 
-async fn tx(db: &Db, tenant: Uuid) -> Transaction<'static, Postgres> {
+async fn tx(db: &Db, tenant: TenantId) -> Transaction<'static, Postgres> {
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(LOCK_TIMEOUT).execute(&mut *tx).await.unwrap();
     tx
@@ -22,7 +22,7 @@ async fn tx(db: &Db, tenant: Uuid) -> Transaction<'static, Postgres> {
 
 async fn lock(
     tx: &mut Transaction<'static, Postgres>,
-    tenant: Uuid,
+    tenant: TenantId,
     exclusive: &[&str],
     shared: &[&str],
 ) -> Result<(), ErrorCode> {
@@ -39,7 +39,7 @@ async fn lock(
 #[tokio::test]
 async fn shared_locks_coexist_and_an_exclusive_lock_waits_for_them() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let tenant = Uuid::new_v4();
+    let tenant = TenantId::new_v4();
     let mut first = tx(&db, tenant).await;
     let mut second = tx(&db, tenant).await;
     let mut writer = tx(&db, tenant).await;
@@ -56,7 +56,7 @@ async fn shared_locks_coexist_and_an_exclusive_lock_waits_for_them() {
 #[tokio::test]
 async fn a_path_in_both_lists_is_locked_exclusively() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let tenant = Uuid::new_v4();
+    let tenant = TenantId::new_v4();
     let mut holder = tx(&db, tenant).await;
     let mut reader = tx(&db, tenant).await;
 
@@ -71,7 +71,7 @@ async fn a_path_in_both_lists_is_locked_exclusively() {
 #[tokio::test]
 async fn the_same_path_in_two_tenants_does_not_conflict() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let (one, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let (one, other) = (TenantId::new_v4(), TenantId::new_v4());
     let mut first = tx(&db, one).await;
     let mut second = tx(&db, other).await;
 
@@ -95,7 +95,7 @@ async fn advisory_locks_of(db: &Db, pid: i32) -> HashMap<i64, bool> {
     rows.into_iter().collect()
 }
 
-async fn key_of(db: &Db, tenant: Uuid, path: &str) -> i64 {
+async fn key_of(db: &Db, tenant: TenantId, path: &str) -> i64 {
     sqlx::query_scalar("SELECT hashtextextended($1, 0)")
         .bind(lock_key(tenant, path))
         .fetch_one(db.pool())
@@ -109,7 +109,7 @@ async fn key_of(db: &Db, tenant: Uuid, path: &str) -> i64 {
 #[tokio::test]
 async fn one_statement_takes_the_locks_in_path_order() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let tenant = Uuid::new_v4();
+    let tenant = TenantId::new_v4();
     let mut sorted: Vec<String> = (0..ORDERED_PATHS).map(|i| format!("/o/{i:04}")).collect();
     sorted.sort();
     let mut holder = tx(&db, tenant).await;

@@ -38,6 +38,7 @@ use crate::store::external_key::validate_external_key;
 use crate::store::files::{delete_file, read_inline_content};
 use crate::store::history::{SnapshotRow, visible_snapshot};
 use crate::store::idempotency::KeyedOperation;
+use crate::store::ids::TenantId;
 use crate::store::node::NodeRow;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
@@ -205,7 +206,7 @@ pub async fn put_file(
     or_replay(&state, tenant.id, &tenant.caller, ctx, operation, written).await
 }
 
-async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits> {
+async fn ingest_limits(state: &AppState, tenant: TenantId) -> AppResult<IngestLimits> {
     let inline_max = state.settings(tenant).await?.inline_text_max_bytes;
     Ok(IngestLimits::new(&state.config, inline_max))
 }
@@ -331,7 +332,7 @@ impl ContentSource {
 async fn blob_payload(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     sha: &[u8],
     redirect: Option<Redirect>,
 ) -> AppResult<Payload> {
@@ -386,7 +387,7 @@ async fn snapshot_source(
 async fn build_read(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     node: NodeRow,
     source: ContentSource,
     options: &ReadOptions<'_>,
@@ -419,7 +420,7 @@ async fn build_read(
 async fn load_payload(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     body: StoredBody,
     recorded_size: u64,
     redirect: Option<Redirect>,

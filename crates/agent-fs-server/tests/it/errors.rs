@@ -56,7 +56,7 @@ async fn a_failing_query_names_the_store_function_that_ran_it() {
     let mut conn = pool.acquire().await.unwrap();
     let error = agent_fs_server::store::node::fetch_node(
         &mut conn,
-        uuid::Uuid::new_v4(),
+        agent_fs_server::store::ids::TenantId::new_v4(),
         uuid::Uuid::new_v4(),
     )
     .await

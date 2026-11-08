@@ -37,7 +37,7 @@ const AGE_BLOBS_SQL: &str =
     "UPDATE blobs SET last_used_at = now() - interval '2 hours' WHERE tenant_id = $1";
 
 async fn paths(app: &TestApp) -> Vec<String> {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar("SELECT path FROM nodes")
         .fetch_all(&mut *tx)
@@ -47,7 +47,7 @@ async fn paths(app: &TestApp) -> Vec<String> {
 
 /// Invariant 2: no file is an ancestor of another node.
 async fn assert_no_file_ancestors(app: &TestApp) {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let files: Vec<String> = sqlx::query_scalar("SELECT path FROM nodes WHERE kind = 'file'")
         .fetch_all(&mut *tx)
@@ -66,7 +66,7 @@ async fn assert_no_file_ancestors(app: &TestApp) {
 
 /// Invariant 7: every blob a committed node or snapshot references has its object.
 async fn assert_referenced_blobs_have_objects(app: &TestApp) {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let keys: Vec<String> = sqlx::query_scalar(
         "SELECT b.object_key FROM blobs b
@@ -90,7 +90,7 @@ async fn assert_referenced_blobs_have_objects(app: &TestApp) {
 
 /// Holds the exclusive path lock that writers, moves and ACL changes at or under `path` need.
 async fn hold_path_lock(app: &TestApp, path: &str) -> Transaction<'static, Postgres> {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     lock_paths(&mut tx, tenant, &[p(path)], &[]).await.unwrap();
     tx
@@ -98,7 +98,7 @@ async fn hold_path_lock(app: &TestApp, path: &str) -> Transaction<'static, Postg
 
 /// Waits until `expected` requests are queued for the advisory lock on `path`.
 async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
-    let key = lock_key(app.tenant_uuid().await, path);
+    let key = lock_key(app.tenant_id().await, path);
     let what = format!("{expected} requests queued on {path}");
     common::wait_until(&what, async || {
         let waiting: i64 = sqlx::query_scalar(
@@ -530,7 +530,7 @@ async fn restore_in_place(app: &TestApp, change_id: i64) -> reqwest::Response {
 async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
 
     let held = hold_path_lock(&app, "/kept/r.bin").await;
@@ -569,7 +569,7 @@ async fn restore_racing_the_sweep_keeps_the_blob_it_touched() {
 async fn restore_behind_the_sweep_fails_without_referencing_the_swept_blob() {
     let app = TestApp::spawn().await;
     let change_id = blob_only_in_a_snapshot(&app).await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
 
     let mut sweep = app.state.db.tenant_tx(tenant).await.unwrap();

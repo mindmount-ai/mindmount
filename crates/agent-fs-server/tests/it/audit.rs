@@ -13,7 +13,7 @@ use uuid::Uuid;
 #[tokio::test]
 async fn records_changes_and_snapshots() {
     let app = TestApp::spawn().await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let request = RequestContext::new(&Caller::root(), Some(serde_json::json!({"k": "v"})));
     let path = FsPath::parse("/a.md").unwrap();
@@ -71,7 +71,7 @@ async fn records_changes_and_snapshots() {
 #[tokio::test]
 async fn claiming_an_existing_hash_returns_the_existing_key() {
     let app = TestApp::spawn().await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let sha = [7_u8; 32];
     let first = BlobKey::for_new_blob("p", tenant);
     let second = BlobKey::for_new_blob("p", tenant);

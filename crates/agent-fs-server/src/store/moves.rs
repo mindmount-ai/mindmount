@@ -18,6 +18,7 @@ use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 /// `(link path, target path, target carrier)` for the links that sit in a subtree. Driven by
 /// the `(tenant_id, path)` range on the link side. `$2` is the subtree root, `$3`/`$4` its
@@ -77,7 +78,7 @@ impl LockTarget for LockMove<'_> {
     async fn resolve_and_lock(
         &self,
         conn: &mut PgConnection,
-        tenant: Uuid,
+        tenant: TenantId,
         max_hops: u8,
     ) -> AppResult<Option<LockedMove>> {
         let first_source = resolve(conn, tenant, self.from, FollowFinal::No, max_hops).await?;
@@ -117,7 +118,7 @@ async fn check_source(
 /// which one names the obstruction does not matter.
 async fn any_descendant(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     root: &FsPath,
 ) -> AppResult<Option<(Uuid, String)>> {
     let (lower, upper) = root.descendant_bounds();
@@ -197,7 +198,7 @@ fn check_rebased_lengths(
 /// carrier, then moves every path under the destination.
 async fn apply_rebase(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     rebase: &Rebase<'_>,
     actor: &str,
 ) -> AppResult<()> {
@@ -239,7 +240,7 @@ async fn apply_rebase(
 /// target may be hidden, so the error is obstructed by the target.
 async fn reject_link_inside_its_target(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     destination: &Resolved,
 ) -> AppResult<()> {
     let root = &destination.physical;
@@ -268,7 +269,7 @@ async fn reject_link_inside_its_target(
 /// One `move` audit row per moved node, in a single insert.
 async fn record_moves(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     rows: &[SubtreeRow],
     rebase: &Rebase<'_>,
@@ -311,7 +312,7 @@ pub struct MoveOptions {
 /// `fs:write` and have passed `check_requested_path` on both paths.
 pub async fn move_path(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     from: &FsPath,
@@ -343,7 +344,7 @@ pub async fn move_path(
 /// replaced file's delete, the rebase, its audit rows and the keyed answer.
 async fn move_locked(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     options: MoveOptions,
@@ -449,7 +450,7 @@ async fn replaced_destination(
 /// the destination folder.
 async fn destination_carrier(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     destination: &Resolved,
     replaced: Option<&NodeRow>,
     max_hops: u8,
@@ -465,7 +466,7 @@ async fn destination_carrier(
 /// Records, for a keyed request, the answer the move gives.
 async fn remember_move(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     response: &MoveResponse,
 ) -> AppResult<()> {

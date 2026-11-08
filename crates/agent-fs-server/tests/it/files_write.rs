@@ -279,7 +279,7 @@ async fn metadata_must_be_a_json_object() {
 #[tokio::test]
 async fn a_concurrent_external_key_claim_is_a_conflict() {
     let app = TestApp::spawn().await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut holder = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, created_by, modified_by)

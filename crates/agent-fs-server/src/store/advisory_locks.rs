@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use crate::error::{AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 /// The text hashed into the advisory lock key for `path` (`hashtextextended(key, 0)`).
-pub fn lock_key(tenant: Uuid, path: &str) -> String {
+pub fn lock_key(tenant: TenantId, path: &str) -> String {
     format!("{tenant}:{path}")
 }
 
@@ -25,7 +25,7 @@ const LOCK_IN_ORDER_SQL: &str = "SELECT count(CASE WHEN t.exclusive
 /// round trip, however many paths. A path requested both ways is locked exclusively.
 pub async fn lock_paths(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     exclusive: &[FsPath],
     shared: &[FsPath],
 ) -> AppResult<()> {

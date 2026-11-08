@@ -5,7 +5,6 @@ use agent_fs_proto::api::{TreeEntry, TreeResponse, TruncatedReason};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::Access;
 use super::budget::{BudgetOutcome, limit_statement_time, ran_out_of_time, search_deadline};
@@ -14,6 +13,7 @@ use super::search::open_search_root;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
+use crate::store::ids::TenantId;
 
 /// A folder waiting to be listed: where its rows are, and the path it is shown at.
 struct Folder {
@@ -35,7 +35,7 @@ struct FolderListing {
 /// is `traverse`, the target is a folder, and the walk has not been there yet.
 pub async fn tree(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     path: &FsPath,
     depth: u32,

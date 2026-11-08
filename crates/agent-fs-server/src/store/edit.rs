@@ -3,7 +3,6 @@ use std::convert::Infallible;
 use agent_fs_proto::api::{EditRequest, SetMetadataRequest};
 use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
-use uuid::Uuid;
 
 use super::access::{Access, Need};
 use super::audit::{ChangeRecord, RequestContext, record_change};
@@ -17,6 +16,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{IngestLimits, ingest};
+use crate::store::ids::TenantId;
 
 const SET_METADATA_SQL: &str =
     "UPDATE nodes SET metadata = $3, version = version + 1, modified_by = $4, modified_at = now()
@@ -63,7 +63,7 @@ fn validate_edit(edit: &EditRequest) -> AppResult<()> {
 /// inside the write transaction, which is acceptable at the 5 MB edit cap.
 pub async fn edit_file(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     edit: &EditRequest,
@@ -143,7 +143,7 @@ pub(crate) fn validate_metadata(metadata: &serde_json::Value, max_bytes: usize) 
 /// Replaces the metadata of the file at the requested path (following links like a write).
 pub async fn set_metadata(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     body: &SetMetadataRequest,

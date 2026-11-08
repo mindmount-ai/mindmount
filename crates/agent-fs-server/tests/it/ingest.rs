@@ -7,12 +7,12 @@ use agent_fs_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, build_blob_store,
 };
 use agent_fs_server::ingest::{IngestLimits, Stored, ingest};
+use agent_fs_server::store::ids::TenantId;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
 
@@ -138,7 +138,7 @@ async fn small_text_is_inline_and_hashed() {
     let result = ingest(
         chunks(data, 3),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         None,
         &slots,
@@ -159,7 +159,7 @@ async fn binary_and_large_text_become_blobs() {
     let result = ingest(
         chunks(&binary, 2),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         None,
         &slots,
@@ -172,7 +172,7 @@ async fn binary_and_large_text_become_blobs() {
     let result = ingest(
         chunks(large.as_bytes(), 700),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         None,
         &slots,
@@ -202,7 +202,7 @@ async fn utf8_with_nul_becomes_a_blob() {
     let result = ingest(
         chunks(data, 3),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         None,
         &slots,
@@ -237,7 +237,7 @@ async fn writes_to_the_blob_store_never_exceed_the_part_size() {
     let result = ingest(
         one_big_chunk,
         &store,
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &small_parts,
         None,
         &slots,
@@ -257,7 +257,7 @@ async fn oversized_upload_is_rejected_while_streaming() {
     let error = ingest(
         chunks(&data, 1000),
         &store,
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(100, 5_000),
         None,
         &slots,
@@ -275,7 +275,7 @@ async fn digest_mismatch_is_rejected() {
     let error = ingest(
         chunks(b"abc", 3),
         blobs.as_ref(),
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(1024, 1 << 20),
         Some([0; 32]),
         &slots,
@@ -293,7 +293,7 @@ async fn digest_mismatch_on_a_blob_completes_no_object() {
     let error = ingest(
         chunks(&data, 700),
         &store,
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(100, 1 << 20),
         Some([0; 32]),
         &slots,
@@ -315,7 +315,7 @@ async fn interrupted_stream_fails_and_aborts() {
     let error = ingest(
         body,
         &store,
-        Uuid::new_v4(),
+        TenantId::new_v4(),
         &limits(100, 1 << 20),
         None,
         &slots,

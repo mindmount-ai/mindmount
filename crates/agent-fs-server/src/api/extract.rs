@@ -20,10 +20,11 @@ use crate::auth::{Caller, Identity};
 use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;
 use crate::store::audit::RequestContext;
+use crate::store::ids::TenantId;
 
 /// The authenticated caller and the id of their tenant.
 pub struct Tenant {
-    pub id: Uuid,
+    pub id: TenantId,
     pub caller: Caller,
 }
 

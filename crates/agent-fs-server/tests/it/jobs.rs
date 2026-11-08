@@ -37,7 +37,7 @@ async fn put_blob(app: &TestApp, path: &str, fill: u8) {
 }
 
 async fn blob_keys(app: &TestApp) -> Vec<String> {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar("SELECT object_key FROM blobs")
         .fetch_all(&mut *tx)
@@ -62,7 +62,7 @@ async fn unreferenced_blobs_are_swept_rows_first_then_objects() {
     let before = blob_keys(&app).await;
     app.root().delete_file("/drop.bin").await;
 
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     assert_eq!(
         sweep_unreferenced_blobs(&app.state, tenant, Duration::ZERO)
             .await
@@ -81,7 +81,7 @@ async fn blobs_inside_the_grace_period_are_kept() {
     let app = TestApp::spawn().await;
     put_blob(&app, "/drop.bin", 7).await;
     app.root().delete_file("/drop.bin").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let grace = Duration::from_secs(app.state.config.jobs.unreferenced_grace_secs);
 
     assert_eq!(
@@ -97,7 +97,7 @@ async fn blobs_inside_the_grace_period_are_kept() {
 async fn a_blob_being_reclaimed_by_a_writer_is_skipped() {
     let app = TestApp::spawn().await;
     put_blob(&app, "/f.bin", 3).await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let (sha, key): (Vec<u8>, String) = {
         let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
         sqlx::query_as("SELECT sha256, object_key FROM blobs")
@@ -133,7 +133,7 @@ async fn a_blob_being_reclaimed_by_a_writer_is_skipped() {
 async fn orphan_objects_without_rows_are_deleted() {
     let app = TestApp::spawn().await;
     put_blob(&app, "/kept.bin", 4).await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let orphan = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
     let mut upload = app.state.blobs.start_upload(&orphan).await.unwrap();
     upload.write(Bytes::from_static(b"orphan")).await.unwrap();
@@ -168,7 +168,7 @@ async fn retention_keeps_the_last_n_snapshots() {
         app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
     }
     let changes_before = count(&app, "SELECT count(*) FROM changes").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
 
     assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 3);
     assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 2);
@@ -197,7 +197,7 @@ async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
     for i in 0..3 {
         app.root().seed_text("/kept/a.md", &format!("v{i}")).await;
     }
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     assert_eq!(prune_snapshots(&app.state, tenant).await.unwrap(), 0);
 
     app.owner_sql(
@@ -215,7 +215,7 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     app.anchor("/kept", Some(true)).await;
     put_blob(&app, "/kept/r.bin", 5).await;
     put_blob(&app, "/kept/r.bin", 6).await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let (sha, key): (Vec<u8>, String) = {
         let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
         sqlx::query_as(
@@ -344,7 +344,7 @@ impl BlobStore for FailingDelete {
 }
 
 async fn upload_orphan(app: &TestApp) -> BlobKey {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let orphan = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
     let mut upload = app.state.blobs.start_upload(&orphan).await.unwrap();
     upload.write(Bytes::from_static(b"orphan")).await.unwrap();
@@ -364,7 +364,7 @@ async fn a_failed_orphan_delete_does_not_stop_the_sweep() {
         failing: stuck.clone(),
     });
 
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let deleted = sweep_orphan_objects(&state, tenant, Duration::ZERO)
         .await
         .unwrap();
@@ -404,7 +404,7 @@ async fn old_idempotency_keys_are_pruned() {
         "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
     )
     .await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let pruned = prune_idempotency_keys(&app.state, tenant, Duration::from_secs(86_400))
         .await
         .unwrap();

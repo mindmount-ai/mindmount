@@ -13,12 +13,13 @@ use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 /// Creates a folder node at `physical` that inherits from `acl_node_id`. Anchors exist to
 /// hold a snapshot policy, an ACL, or to be a link target.
 pub async fn insert_anchor(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     physical: &FsPath,
     acl_node_id: Uuid,
     snapshots: SnapshotPolicy,
@@ -72,7 +73,7 @@ pub(crate) struct AnchorRecord<'a> {
 /// One `policy` audit row for a created, changed or removed anchor.
 pub(crate) async fn audit_policy(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     anchor: &AnchorRecord<'_>,
     change: AnchorChange,
@@ -97,7 +98,7 @@ pub(crate) async fn audit_policy(
 /// `fs:admin` and have passed `check_requested_path`.
 pub async fn put_anchor(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,
@@ -172,7 +173,7 @@ pub async fn put_anchor(
 /// first. The caller must hold `fs:admin` and have passed `check_requested_path`.
 pub async fn delete_anchor(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,
@@ -235,7 +236,7 @@ pub async fn delete_anchor(
     .await
 }
 
-async fn is_link_target(conn: &mut PgConnection, tenant: Uuid, node: Uuid) -> AppResult<bool> {
+async fn is_link_target(conn: &mut PgConnection, tenant: TenantId, node: Uuid) -> AppResult<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND target_id = $2)",
     )

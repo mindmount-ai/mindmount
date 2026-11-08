@@ -23,6 +23,7 @@ use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
+use crate::store::ids::TenantId;
 
 /// Every scope of a search is a folder: links to files are never searched.
 const SCOPE_KIND: NodeKind = NodeKind::Dir;
@@ -97,7 +98,7 @@ type ScopeRow = (String, String, String, String, Option<Uuid>);
 /// folder's visibility. Only then may a file there be reported as `not_a_directory`.
 pub(crate) async fn open_search_root<'a>(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &'a Caller,
     path: &FsPath,
     max_hops: u8,

@@ -8,7 +8,6 @@ use regex::{Regex, RegexBuilder};
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::{
     SearchRoot, SearchScope, budgeted_scopes, matcher, open_search_root, relative_base, to_relative,
@@ -18,6 +17,7 @@ use crate::auth::Caller;
 use crate::config::bounded;
 use crate::error::{AppError, AppResult};
 use crate::store::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
+use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
 
 const MAX_PREFILTER_LITERALS: usize = 16;
@@ -309,7 +309,7 @@ impl GrepRun {
 /// Searches one scope's files, page by page. False once the search must stop.
 async fn grep_scope(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     root: &SearchRoot<'_>,
     scope: &SearchScope,
     query: &GrepQuery,
@@ -377,7 +377,7 @@ async fn grep_scope(
 /// the pattern. Only inline files are read; the last line is always the summary.
 pub async fn grep(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &GrepRequest,
 ) -> AppResult<Vec<GrepLine>> {

@@ -8,12 +8,12 @@ use chrono::{DateTime, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, Postgres};
 use tokio::time::MissedTickBehavior;
-use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::db::Db;
 use crate::error::{AppResult, DbContext, error_chain};
+use crate::store::ids::TenantId;
 
 /// "agentfs1": the session advisory lock that elects the job runner.
 const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
@@ -95,7 +95,7 @@ pub(crate) async fn database_cutoff(
 /// leaves an orphan for `sweep_orphan_objects`.
 pub async fn sweep_unreferenced_blobs(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     grace: Duration,
 ) -> AppResult<usize> {
     let mut swept = 0;
@@ -117,7 +117,7 @@ pub async fn sweep_unreferenced_blobs(
 /// Returns the deleted rows' object keys and how many rows were locked.
 async fn delete_unreferenced_batch(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     grace: Duration,
 ) -> AppResult<(Vec<String>, usize)> {
     let mut tx = state.db.tenant_tx(tenant).await?;
@@ -149,7 +149,7 @@ async fn delete_unreferenced_batch(
 /// were deleted; an object whose delete fails is logged and left for the next pass.
 pub async fn sweep_orphan_objects(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     grace: Duration,
 ) -> AppResult<usize> {
     let prefix = tenant_blob_prefix(&state.config.blobs.prefix, tenant);
@@ -188,7 +188,7 @@ pub async fn sweep_orphan_objects(
 }
 
 /// `snapshot_retention_days = 0` keeps only the last `snapshot_keep_last` per file.
-pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
+pub async fn prune_snapshots(state: &AppState, tenant: TenantId) -> AppResult<u64> {
     let settings = state.settings(tenant).await?;
     let retention = Duration::from_secs(u64::from(settings.snapshot_retention_days) * SECS_PER_DAY);
     let mut tx = state.db.tenant_tx(tenant).await?;
@@ -208,7 +208,7 @@ pub async fn prune_snapshots(state: &AppState, tenant: Uuid) -> AppResult<u64> {
 /// Deletes idempotency results older than `retention`; returns how many.
 pub async fn prune_idempotency_keys(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     retention: Duration,
 ) -> AppResult<u64> {
     let mut tx = state.db.tenant_tx(tenant).await?;
@@ -226,7 +226,7 @@ pub async fn prune_idempotency_keys(
 
 /// Every tenant, every job. One tenant's failure is logged and does not stop the others.
 pub async fn run_once(state: &AppState) -> AppResult<()> {
-    let tenants: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM tenants")
+    let tenants: Vec<TenantId> = sqlx::query_scalar("SELECT id FROM tenants")
         .fetch_all(state.db.pool())
         .await
         .db("list_tenants")?;
@@ -239,7 +239,7 @@ pub async fn run_once(state: &AppState) -> AppResult<()> {
 }
 
 /// Pruning runs first, so blobs it frees are collected once their grace period has passed.
-async fn run_for_tenant(state: &AppState, tenant: Uuid) -> AppResult<()> {
+async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
     let jobs = &state.config.jobs;
     let pruned = prune_snapshots(state, tenant).await?;
     let unreferenced_grace = Duration::from_secs(jobs.unreferenced_grace_secs);

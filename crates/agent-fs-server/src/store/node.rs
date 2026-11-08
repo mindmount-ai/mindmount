@@ -6,6 +6,7 @@ use sqlx::{FromRow, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 /// Every node column except `content`, plus the link target's path, carrier and kind.
 /// Content is fetched only when a file body is actually read.
@@ -182,7 +183,7 @@ pub fn nodes_at_paths_sql() -> String {
 }
 
 /// The node row `id`; an error when it does not exist.
-pub async fn fetch_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<NodeRow> {
+pub async fn fetch_node(conn: &mut PgConnection, tenant: TenantId, id: Uuid) -> AppResult<NodeRow> {
     sqlx::query_as(sqlx::AssertSqlSafe(select_nodes("n.id = $2")))
         .bind(tenant)
         .bind(id)
@@ -194,7 +195,7 @@ pub async fn fetch_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppR
 /// The node rows with the ids in `ids`, in no order; an id with no row is left out.
 pub(crate) async fn fetch_nodes(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     ids: &[Uuid],
 ) -> AppResult<Vec<NodeRow>> {
     sqlx::query_as(sqlx::AssertSqlSafe(select_nodes("n.id = ANY($2)")))
@@ -209,7 +210,7 @@ pub(crate) async fn fetch_nodes(
 /// out.
 pub(crate) async fn fetch_nodes_at(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     paths: &[String],
 ) -> AppResult<Vec<NodeRow>> {
     sqlx::query_as(sqlx::AssertSqlSafe(nodes_at_paths_sql()))
@@ -222,7 +223,11 @@ pub(crate) async fn fetch_nodes_at(
 
 /// Deletes one node row. Links that target it go with it through the foreign-key cascade;
 /// the caller audits both.
-pub(crate) async fn delete_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<()> {
+pub(crate) async fn delete_node(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: Uuid,
+) -> AppResult<()> {
     sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
         .bind(tenant)
         .bind(id)
@@ -245,7 +250,7 @@ pub const HAS_DESCENDANTS_SQL: &str =
 
 pub async fn has_descendants(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     path: &FsPath,
 ) -> AppResult<bool> {
     let (lower, upper) = path.descendant_bounds();
@@ -262,7 +267,7 @@ pub async fn has_descendants(
 /// transaction ends. Preconditions compare against it.
 pub(crate) async fn locked_version(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     id: Uuid,
 ) -> AppResult<i64> {
     sqlx::query_scalar("SELECT version FROM nodes WHERE tenant_id = $1 AND id = $2 FOR UPDATE")

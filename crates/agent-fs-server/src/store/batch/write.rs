@@ -18,6 +18,7 @@ use crate::store::audit::{
 };
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::{is_external_key_violation, validate_external_key};
+use crate::store::ids::TenantId;
 use crate::store::locking::{LockTarget, Locked, with_locked_retry};
 use crate::store::media::guess_media_type;
 use crate::store::node::{NodeRow, fetch_nodes};
@@ -96,7 +97,7 @@ fn validate_items(items: &[WriteBatchItem], limits: &Limits, inline_max: usize) 
 /// The caller must hold `fs:write` and have run `check_requested_path` on every item.
 pub async fn write_batch(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     items: &[WriteBatchItem],
@@ -133,7 +134,7 @@ impl LockTarget for LockBatch<'_> {
     async fn resolve_and_lock(
         &self,
         conn: &mut PgConnection,
-        tenant: Uuid,
+        tenant: TenantId,
         max_hops: u8,
     ) -> AppResult<Option<Vec<Resolved>>> {
         let first = resolve_batch(conn, tenant, self.paths, max_hops).await?;
@@ -186,7 +187,7 @@ impl Prepared<'_> {
 
 async fn locked_versions(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     resolved: &[Resolved],
 ) -> AppResult<HashMap<Uuid, i64>> {
     let ids: Vec<Uuid> = resolved
@@ -207,7 +208,7 @@ async fn locked_versions(
 /// Path of the node holding each of the batch's external keys.
 async fn key_holders(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     items: &[WriteBatchItem],
 ) -> AppResult<HashMap<String, String>> {
     let keys: Vec<&str> = items
@@ -248,7 +249,7 @@ fn key_conflict(
 
 async fn write_locked_batch(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     items: &[WriteBatchItem],
@@ -323,7 +324,7 @@ async fn write_locked_batch(
 /// security hides the key from the error detail), so the holders are read again.
 async fn write_nodes(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     items: &[WriteBatchItem],
     resolved: &[Resolved],
@@ -359,7 +360,7 @@ async fn write_nodes(
 /// holds.
 async fn apply_writes(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     updates: &[&Prepared<'_>],
     inserts: &[&Prepared<'_>],
@@ -370,7 +371,7 @@ async fn apply_writes(
 
 async fn apply_updates(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     updates: &[&Prepared<'_>],
 ) -> Result<(), sqlx::Error> {
@@ -414,7 +415,7 @@ async fn apply_updates(
 /// Inserts every new file, keyed by physical path to its new id.
 async fn apply_inserts(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     inserts: &[&Prepared<'_>],
 ) -> Result<HashMap<String, Uuid>, sqlx::Error> {
@@ -463,7 +464,7 @@ async fn apply_inserts(
 /// policy.
 async fn record_batch(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     prepared: &[Prepared<'_>],
     node_ids: &[Uuid],

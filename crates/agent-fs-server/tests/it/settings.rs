@@ -43,7 +43,7 @@ async fn admin_sets_inline_limit_and_writes_follow_it() {
     app.root()
         .seed_text("/long.md", "more than ten bytes")
         .await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let is_blob: bool =
         sqlx::query_scalar("SELECT blob_sha256 IS NOT NULL FROM nodes WHERE path = '/long.md'")

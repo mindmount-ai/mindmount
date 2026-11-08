@@ -21,6 +21,7 @@ use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore};
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
+use crate::store::ids::TenantId;
 
 /// One file write, as `commit_write` and `write_locked` take it.
 pub struct WriteRequest<'a> {
@@ -107,7 +108,7 @@ pub struct NodeBelow {
 /// against a parameter or column, never an expression like `p || '/'`.
 pub async fn nodes_below(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     new_paths: &[&FsPath],
     readable: Option<&[Uuid]>,
 ) -> AppResult<HashMap<String, NodeBelow>> {
@@ -152,7 +153,7 @@ pub async fn nodes_below(
 /// `nodes_below` for one path.
 pub async fn node_below(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     path: &FsPath,
     readable: Option<&[Uuid]>,
 ) -> AppResult<Option<NodeBelow>> {
@@ -183,7 +184,7 @@ pub fn reject_nodes_below(
 /// `WriteOutcome::entry`, as the handler answers it).
 async fn remember_write(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     outcome: &WriteOutcome,
     requested: &FsPath,
@@ -210,7 +211,7 @@ async fn remember_write(
 /// key. The caller must hold `fs:write`.
 pub async fn commit_write(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     write: &WriteRequest<'_>,
@@ -242,7 +243,7 @@ pub async fn commit_write(
 /// the concealment middleware answer `not_found`.
 async fn reject_implicit_folder(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     resolved: &Resolved,
 ) -> AppResult<()> {
@@ -267,7 +268,7 @@ struct StoredContent<'a> {
 /// nothing stored yet.
 async fn store_content<'a>(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     content: &'a Ingested,
 ) -> AppResult<StoredContent<'a>> {
     let sha = content.sha256.as_slice();
@@ -300,7 +301,7 @@ pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, e
 /// content and attributes. Returns the node's id.
 async fn upsert_node(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
@@ -357,7 +358,7 @@ async fn upsert_node(
 
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     write: &WriteRequest<'_>,

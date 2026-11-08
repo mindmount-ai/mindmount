@@ -5,7 +5,6 @@ use std::time::Duration;
 use agent_fs_proto::path::FsPath;
 use serde::Serialize;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{Access, Need};
 use super::audit::RequestContext;
@@ -14,6 +13,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::jobs::database_cutoff;
+use crate::store::ids::TenantId;
 
 pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
      (tenant_id, key, actor, operation, paths, status, body)
@@ -119,7 +119,7 @@ pub fn to_json<T: Serialize>(value: &T) -> AppResult<serde_json::Value> {
 /// that its handler replays the first result: one key names one operation.
 pub async fn remember(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     operation: KeyedOperation<'_>,
     outcome: KeyedOutcome,
@@ -158,7 +158,7 @@ pub struct Remembered {
 /// answer `not_found` or `forbidden`.
 pub async fn recall(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     operation: KeyedOperation<'_>,
@@ -199,7 +199,7 @@ pub async fn recall(
 async fn still_writable(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     operation: KeyedOperation<'_>,
 ) -> AppResult<bool> {

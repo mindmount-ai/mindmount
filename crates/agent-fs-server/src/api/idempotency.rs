@@ -16,6 +16,7 @@ use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
 use crate::store::audit::RequestContext;
 use crate::store::idempotency::{KeyedOperation, KeyedOutcome, Remembered, recall};
+use crate::store::ids::TenantId;
 
 /// What a retry gets when its first attempt already did the work: the precondition no
 /// longer holds, the source is gone, or the created file exists.
@@ -48,7 +49,7 @@ pub fn idempotency_key(headers: &HeaderMap) -> AppResult<Option<Uuid>> {
 /// only on that path, and only once the caller's access to every path it names is settled.
 pub async fn or_replay(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     operation: KeyedOperation<'_>,

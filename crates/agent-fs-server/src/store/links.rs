@@ -14,6 +14,7 @@ use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 const INSERT_LINK_SQL: &str = "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
              VALUES ($1, $2, 'link', $3, $4, $5, $6, $6) RETURNING id";
@@ -39,7 +40,7 @@ impl LockTarget for LockLink<'_> {
     async fn resolve_and_lock(
         &self,
         conn: &mut PgConnection,
-        tenant: Uuid,
+        tenant: TenantId,
         max_hops: u8,
     ) -> AppResult<Option<LockedLink>> {
         let first_target = resolve(conn, tenant, self.target, FollowFinal::Yes, max_hops).await?;
@@ -75,7 +76,7 @@ impl LockTarget for LockLink<'_> {
 /// folder. The caller must hold `fs:admin` and have passed `check_requested_path` on both.
 pub async fn create_link(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,
@@ -100,7 +101,7 @@ pub async fn create_link(
 /// The link creation once both paths are locked. Errors name the requested paths.
 async fn create_link_locked(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     traverse: bool,
@@ -152,7 +153,7 @@ async fn create_link_locked(
 /// `not_found`.
 async fn target_node_id(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     goal: &Resolved,
 ) -> AppResult<Uuid> {
@@ -191,7 +192,7 @@ async fn target_node_id(
 /// passed `check_requested_path`.
 pub async fn delete_link(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,

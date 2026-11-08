@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use super::node::{NodeRow, SnapshotPolicy, fetch_nodes_at};
 use crate::error::{AppError, AppResult, Obstruction};
+use crate::store::ids::TenantId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FollowFinal {
@@ -79,7 +80,7 @@ fn route_obstruction(
 /// The rows at `paths`, keyed by path.
 async fn rows_at(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     paths: &[String],
 ) -> AppResult<HashMap<String, NodeRow>> {
     let rows = fetch_nodes_at(conn, tenant, paths).await?;
@@ -91,7 +92,7 @@ async fn rows_at(
 
 async fn chain_rows(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     path: &FsPath,
 ) -> AppResult<HashMap<String, NodeRow>> {
     let chain: Vec<String> = path
@@ -181,7 +182,7 @@ fn evaluate_chain(
 /// reject file ancestors, and pick the nearest carrier and snapshot policy.
 pub async fn resolve(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     requested: &FsPath,
     follow_final: FollowFinal,
     max_hops: u8,
@@ -233,7 +234,7 @@ pub async fn resolve(
 /// error carries the failing item's index (its obstruction too).
 pub async fn resolve_batch(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     paths: &[FsPath],
     max_hops: u8,
 ) -> AppResult<Vec<Resolved>> {
@@ -249,7 +250,7 @@ pub async fn resolve_batch(
 /// The outer error is a failure of the batch itself (a database error), never of one item.
 pub async fn resolve_each(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     paths: &[FsPath],
     max_hops: u8,
 ) -> AppResult<Vec<AppResult<Resolved>>> {

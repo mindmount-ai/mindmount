@@ -15,12 +15,13 @@ use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 pub const READ_CONTENT_SQL: &str = "SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2";
 
 pub async fn read_inline_content(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     node_id: Uuid,
 ) -> AppResult<String> {
     sqlx::query_scalar(READ_CONTENT_SQL)
@@ -35,7 +36,7 @@ pub async fn read_inline_content(
 pub async fn read_text(
     state: &AppState,
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     node: &NodeRow,
     max_blob_bytes: u64,
 ) -> AppResult<String> {
@@ -63,7 +64,7 @@ pub async fn read_text(
 /// an `unlink`.
 pub async fn delete_file(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,
@@ -110,7 +111,7 @@ pub async fn delete_file(
 /// checked access and preconditions.
 pub async fn delete_file_locked(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     node: &NodeRow,
     physical: &FsPath,

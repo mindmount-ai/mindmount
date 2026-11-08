@@ -1,4 +1,5 @@
 use crate::common;
+use agent_fs_server::store::ids::TenantId;
 
 use agent_fs_server::db::Db;
 use uuid::Uuid;
@@ -8,7 +9,7 @@ const INSUFFICIENT_PRIVILEGE: &str = "42501";
 /// SQLSTATE of a write in a read-only transaction.
 const READ_ONLY_SQL_TRANSACTION: &str = "25006";
 
-async fn insert_root(db: &Db, tenant: Uuid) -> Uuid {
+async fn insert_root(db: &Db, tenant: TenantId) -> Uuid {
     let id = Uuid::new_v4();
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
@@ -24,7 +25,7 @@ async fn insert_root(db: &Db, tenant: Uuid) -> Uuid {
     id
 }
 
-async fn count_nodes(db: &Db, tenant: Uuid) -> i64 {
+async fn count_nodes(db: &Db, tenant: TenantId) -> i64 {
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar("SELECT count(*) FROM nodes")
         .fetch_one(&mut *tx)
@@ -35,8 +36,8 @@ async fn count_nodes(db: &Db, tenant: Uuid) -> i64 {
 #[tokio::test]
 async fn row_level_security_isolates_tenants() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let tenant_a = Uuid::new_v4();
-    let tenant_b = Uuid::new_v4();
+    let tenant_a = TenantId::new_v4();
+    let tenant_b = TenantId::new_v4();
     insert_root(&db, tenant_a).await;
 
     assert_eq!(count_nodes(&db, tenant_a).await, 1);
@@ -46,13 +47,13 @@ async fn row_level_security_isolates_tenants() {
 #[tokio::test]
 async fn rows_for_another_tenant_are_rejected() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let mut tx = db.tenant_tx(Uuid::new_v4()).await.unwrap();
+    let mut tx = db.tenant_tx(TenantId::new_v4()).await.unwrap();
     let id = Uuid::new_v4();
     let result = sqlx::query(
         "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
          VALUES ($1, $2, '/', 'dir', $2, 'test', 'test')",
     )
-    .bind(Uuid::new_v4())
+    .bind(TenantId::new_v4())
     .bind(id)
     .execute(&mut *tx)
     .await;
@@ -70,7 +71,7 @@ async fn rows_for_another_tenant_are_rejected() {
 #[tokio::test]
 async fn nothing_is_visible_without_a_tenant() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    insert_root(&db, Uuid::new_v4()).await;
+    insert_root(&db, TenantId::new_v4()).await;
     let pool = common::app_pool().await;
     let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM nodes")
         .fetch_one(&pool)
@@ -82,7 +83,7 @@ async fn nothing_is_visible_without_a_tenant() {
 #[tokio::test]
 async fn read_transactions_see_one_snapshot_and_cannot_write() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let tenant = Uuid::new_v4();
+    let tenant = TenantId::new_v4();
     insert_root(&db, tenant).await;
 
     let mut read = db.tenant_read_tx(tenant).await.unwrap();
@@ -132,7 +133,7 @@ async fn read_transactions_see_one_snapshot_and_cannot_write() {
 #[tokio::test]
 async fn generated_name_is_the_last_segment() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
-    let tenant = Uuid::new_v4();
+    let tenant = TenantId::new_v4();
     let root = insert_root(&db, tenant).await;
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(

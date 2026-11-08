@@ -249,7 +249,7 @@ async fn items_that_nest_through_a_link_are_rejected() {
 async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/seed.md", "x").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
 
     // A concurrent writer inserts the key without committing: the batch's precheck cannot see
     // it, and the batch's insert then waits on the unique index until the writer commits.
@@ -306,7 +306,7 @@ const PARITY_METADATA: &str = r#"{"k":1}"#;
 
 /// The node row at `path` without the columns that name the node or the time it was written.
 async fn stored_row(app: &TestApp, path: &str) -> serde_json::Value {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
         "SELECT to_jsonb(n) - ARRAY['id', 'path', 'name', 'created_at', 'modified_at']
@@ -320,7 +320,7 @@ async fn stored_row(app: &TestApp, path: &str) -> serde_json::Value {
 
 /// The audit rows of `path`, oldest first, without ids and times.
 async fn audited(app: &TestApp, path: &str) -> serde_json::Value {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
         "SELECT jsonb_agg(jsonb_build_array(op, acl_node_id, encode(content_sha256, 'hex'),

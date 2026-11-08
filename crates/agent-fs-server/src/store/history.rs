@@ -23,6 +23,7 @@ use crate::auth::Caller;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
+use crate::store::ids::TenantId;
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
 /// visible when its recorded carrier is readable AND the node's current carrier is readable
@@ -91,7 +92,7 @@ struct ChangeRow {
 /// paths stays queryable.
 pub async fn list_changes(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     filter: &ChangesFilter,
 ) -> AppResult<ChangesResponse> {
@@ -355,7 +356,7 @@ struct VersionRow {
 /// files), newest first. Snapshots the caller may not see are left out.
 pub async fn list_versions(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     path: Option<&FsPath>,
     node_id: Option<Uuid>,
@@ -420,7 +421,7 @@ pub async fn list_versions(
 /// the locked write path (`commit_write`), which checks write access at the destination.
 pub async fn restore(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     body: &RestoreRequest,
@@ -487,7 +488,7 @@ pub async fn restore(
 /// visible to them either way.
 async fn current_location(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     node_id: Uuid,
 ) -> AppResult<(FsPath, i64)> {
@@ -516,7 +517,7 @@ async fn current_location(
 /// snapshot in between) is gone with the snapshot: the answer is `not_found`.
 pub async fn touch_snapshot_blob(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     sha256: &[u8],
 ) -> AppResult<BlobKey> {
     let key: String = sqlx::query_scalar(

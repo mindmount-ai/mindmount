@@ -15,6 +15,7 @@ use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 /// `(id, path, carrier)` of every link whose target sits in a subtree. Driven by the
 /// `(tenant_id, path)` range on the target side, then `nodes_target`. `$2` is the subtree
@@ -56,7 +57,7 @@ async fn check_folder_target(
 /// targets, so they are collected first for the audit.
 async fn links_into_from_outside(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     root: &FsPath,
     rows: &[SubtreeRow],
 ) -> AppResult<Vec<LinkRow>> {
@@ -76,7 +77,7 @@ async fn links_into_from_outside(
         .collect())
 }
 
-async fn delete_subtree(conn: &mut PgConnection, tenant: Uuid, root: &FsPath) -> AppResult<()> {
+async fn delete_subtree(conn: &mut PgConnection, tenant: TenantId, root: &FsPath) -> AppResult<()> {
     let (lower, upper) = root.descendant_bounds();
     sqlx::query(concat!(
         "DELETE FROM nodes WHERE tenant_id = $1 AND ",
@@ -95,7 +96,7 @@ async fn delete_subtree(conn: &mut PgConnection, tenant: Uuid, root: &FsPath) ->
 /// `delete` for every deleted file or folder node, `unlink` for every removed link.
 async fn record_folder_delete(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     request: &RequestContext,
     rows: &[SubtreeRow],
     outside_links: &[LinkRow],
@@ -136,7 +137,7 @@ async fn record_folder_delete(
 /// `check_requested_path`.
 pub async fn delete_folder(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &RequestContext,
     path: &FsPath,

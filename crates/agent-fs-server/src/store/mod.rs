@@ -12,6 +12,7 @@ pub mod files;
 pub mod folders;
 pub mod history;
 pub mod idempotency;
+pub mod ids;
 pub mod links;
 pub mod listing;
 pub mod locking;

@@ -4,11 +4,11 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 use crate::blobs::{BlobKey, BlobStore, BlobUpload};
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
+use crate::store::ids::TenantId;
 
 #[derive(Debug)]
 pub enum Stored {
@@ -88,7 +88,7 @@ fn verify_digest(actual: &[u8; 32], expected: Option<[u8; 32]>) -> AppResult<()>
 pub async fn ingest<S, E>(
     mut body: S,
     blobs: &dyn BlobStore,
-    tenant: Uuid,
+    tenant: TenantId,
     limits: &IngestLimits,
     expected_sha256: Option<[u8; 32]>,
     upload_slots: &Semaphore,

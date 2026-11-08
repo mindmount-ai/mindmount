@@ -12,6 +12,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::bounded;
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 const DEFAULT_LIST_LIMIT: usize = 100;
 
@@ -69,7 +70,7 @@ LIMIT $8
 /// `limit + 1` children so the caller can tell whether there is a next page.
 pub async fn list_children(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     folder: &FsPath,
     readable: Option<&[Uuid]>,
     after: Option<&str>,
@@ -153,7 +154,7 @@ CROSS JOIN LATERAL (SELECT 1 FROM nodes n
 
 async fn existing_folders(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     folder: &FsPath,
     readable: Option<&[Uuid]>,
     candidates: &[String],
@@ -257,7 +258,7 @@ pub const READABLE_DESCENDANTS_SQL: &str =
 /// implicit folder is visible to a caller exactly then.
 pub async fn has_readable_descendant(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     folder: &FsPath,
     readable: Option<&[Uuid]>,
 ) -> AppResult<bool> {
@@ -279,7 +280,7 @@ pub async fn has_readable_descendant(
 /// (capped by `list_max`), with the cursor of the next page when there is one.
 pub async fn list_page(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     path: &FsPath,
     cursor: Option<&str>,

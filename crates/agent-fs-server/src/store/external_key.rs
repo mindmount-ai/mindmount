@@ -1,8 +1,8 @@
 use agent_fs_proto::path::FsPath;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 
 const UNIQUE_VIOLATION: &str = "23505";
 /// A violation names the partition's index, whose name Postgres derives from the partition
@@ -36,7 +36,7 @@ pub(crate) fn is_external_key_violation(error: &sqlx::Error) -> bool {
 
 pub(super) async fn ensure_external_key_free(
     conn: &mut PgConnection,
-    tenant: Uuid,
+    tenant: TenantId,
     key: &str,
     physical: &FsPath,
 ) -> AppResult<()> {

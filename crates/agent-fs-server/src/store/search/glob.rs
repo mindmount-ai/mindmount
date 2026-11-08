@@ -4,7 +4,6 @@ use agent_fs_proto::api::{GlobRequest, GlobResponse, TruncatedReason};
 use agent_fs_proto::path::FsPath;
 use globset::GlobMatcher;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::{
     SearchRoot, SearchScope, budgeted_scopes, matcher, open_search_root, relative_base, to_relative,
@@ -14,6 +13,7 @@ use crate::auth::Caller;
 use crate::config::bounded;
 use crate::error::AppResult;
 use crate::store::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
+use crate::store::ids::TenantId;
 
 /// Characters that make a glob segment non-literal (`\` escapes the next character).
 const GLOB_CHARS: &[char] = &['*', '?', '[', '{', '\\'];
@@ -143,7 +143,7 @@ async fn glob_scope(
 /// it matches the pattern, as sorted virtual paths.
 pub async fn glob(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &GlobRequest,
 ) -> AppResult<GlobResponse> {

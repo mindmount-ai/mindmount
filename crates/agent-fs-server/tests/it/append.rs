@@ -112,7 +112,7 @@ async fn appending_to_a_blob_file() {
 async fn a_blob_that_cannot_be_read_back_is_a_server_error_not_a_bad_request() {
     let app = TestApp::spawn().await;
     let etag = put_blob(&app, "/b.bin").await;
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let key: String = sqlx::query_scalar("SELECT object_key FROM blobs")
         .fetch_one(&mut *tx)

@@ -34,7 +34,7 @@ async fn unlink(actor: &Actor<'_>, path: &str) -> reqwest::Response {
 }
 
 async fn target_path_of(app: &TestApp, path: &str) -> String {
-    let tenant = app.tenant_uuid().await;
+    let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
         "SELECT t.path FROM nodes l JOIN nodes t ON t.id = l.target_id WHERE l.path = $1",

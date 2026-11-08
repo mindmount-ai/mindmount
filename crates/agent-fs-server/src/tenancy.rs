@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::config::TenantDefaults;
 use crate::db::{Db, scope_to_tenant};
 use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
 use crate::store::settings;
 
 pub const SYSTEM_ACTOR: &str = "system";
@@ -39,8 +40,8 @@ impl EffectiveSettings {
 /// Maps the token's opaque tenant string to its UUID, creating the tenant on first use.
 #[derive(Default)]
 pub struct TenantRegistry {
-    cache: RwLock<HashMap<String, Uuid>>,
-    settings: RwLock<HashMap<Uuid, (EffectiveSettings, Instant)>>,
+    cache: RwLock<HashMap<String, TenantId>>,
+    settings: RwLock<HashMap<TenantId, (EffectiveSettings, Instant)>>,
 }
 
 impl TenantRegistry {
@@ -48,7 +49,7 @@ impl TenantRegistry {
         Self::default()
     }
 
-    pub async fn resolve(&self, db: &Db, external_id: &str) -> AppResult<Uuid> {
+    pub async fn resolve(&self, db: &Db, external_id: &str) -> AppResult<TenantId> {
         if let Some(id) = self.cache.read().expect("tenant cache").get(external_id) {
             return Ok(*id);
         }
@@ -66,7 +67,7 @@ impl TenantRegistry {
     pub async fn settings(
         &self,
         db: &Db,
-        tenant: Uuid,
+        tenant: TenantId,
         defaults: &TenantDefaults,
     ) -> AppResult<EffectiveSettings> {
         if let Some((settings, loaded)) = self.settings.read().expect("settings cache").get(&tenant)
@@ -83,7 +84,7 @@ impl TenantRegistry {
         Ok(effective)
     }
 
-    pub fn invalidate_settings(&self, tenant: Uuid) {
+    pub fn invalidate_settings(&self, tenant: TenantId) {
         self.settings
             .write()
             .expect("settings cache")
@@ -91,7 +92,7 @@ impl TenantRegistry {
     }
 }
 
-async fn find(db: &Db, external_id: &str) -> AppResult<Option<Uuid>> {
+async fn find(db: &Db, external_id: &str) -> AppResult<Option<TenantId>> {
     sqlx::query_scalar("SELECT id FROM tenants WHERE external_id = $1")
         .bind(external_id)
         .fetch_optional(db.pool())
@@ -101,13 +102,13 @@ async fn find(db: &Db, external_id: &str) -> AppResult<Option<Uuid>> {
 
 /// Inserts the tenant, its root anchor, and `tenant:* read+write` in one transaction.
 /// A concurrent creator waits on the unique index, inserts nothing, and reads the winner.
-async fn create(db: &Db, external_id: &str) -> AppResult<Uuid> {
+async fn create(db: &Db, external_id: &str) -> AppResult<TenantId> {
     let mut tx = db.pool().begin().await?;
-    let inserted: Option<Uuid> = sqlx::query_scalar(
+    let inserted: Option<TenantId> = sqlx::query_scalar(
         "INSERT INTO tenants (id, external_id) VALUES ($1, $2)
          ON CONFLICT (external_id) DO NOTHING RETURNING id",
     )
-    .bind(Uuid::new_v4())
+    .bind(TenantId::new_v4())
     .bind(external_id)
     .fetch_optional(&mut *tx)
     .await

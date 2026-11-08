@@ -1,12 +1,12 @@
 use agent_fs_proto::api::LookupRequest;
 use agent_fs_proto::types::EntryMeta;
-use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, paths_allow};
 use crate::store::external_key::validate_external_key;
+use crate::store::ids::TenantId;
 use crate::store::node::{NodeRow, select_nodes, stored_path};
 
 /// Nodes by id or external key, at their physical paths. A node is returned only when the
@@ -14,7 +14,7 @@ use crate::store::node::{NodeRow, select_nodes, stored_path};
 /// is visible (`Access::can_see_target`).
 pub async fn lookup(
     state: &AppState,
-    tenant: Uuid,
+    tenant: TenantId,
     caller: &Caller,
     request: &LookupRequest,
 ) -> AppResult<Vec<EntryMeta>> {
