@@ -49,7 +49,8 @@ impl AgentFs {
     }
 
     /// Runs `work` on a tokio task, with its own `MountCore`, and answers the kernel from
-    /// that task.
+    /// that task. The closure itself runs on the FUSE loop thread before the task is spawned,
+    /// which is why it may capture borrowed request arguments.
     fn respond<R, T, F>(&self, reply: R, work: impl FnOnce(MountCore) -> F)
     where
         R: Respond<T>,

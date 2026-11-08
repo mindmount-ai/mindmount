@@ -314,6 +314,9 @@ impl MountCore {
         Ok(())
     }
 
+    /// The first write handle on a file in this mount: `O_TRUNC` starts empty, a write-only
+    /// `O_APPEND` keeps only the appended bytes, and anything else loads the version this open
+    /// saw. A readable handle makes that version the base of the next save.
     async fn new_write_state(
         &self,
         inode: &InodeGuard,
@@ -391,6 +394,10 @@ impl MountCore {
         Ok(())
     }
 
+    /// Writes into the file's shared buffer. Past `MAX_FILE_BYTES` it is `EFBIG` before
+    /// anything else; a write that does not continue an append-only buffer switches it to a
+    /// whole-file buffer first. A handle released lately (a memory mapping's write-back) is
+    /// `EBADF`, logged once.
     pub async fn write(&self, fh: u64, offset: u64, data: Bytes) -> Result<u32, Errno> {
         check_file_size(offset.saturating_add(data.len() as u64))?;
         let (ino, shared) = self.write_handle_state(fh).inspect_err(|_| {
@@ -444,6 +451,9 @@ impl MountCore {
         }
     }
 
+    /// Only a size change is acted on; mode, owner and times are accepted and not stored. It
+    /// cuts the open buffer, or loads, cuts and saves a file nobody here has open. Virtual
+    /// files are read-only (`EROFS`).
     pub async fn setattr(
         &self,
         ino: Ino,
@@ -659,6 +669,9 @@ impl MountCore {
         })
     }
 
+    /// Uploads the whole buffer: `If-None-Match: *` for a file not on the server yet, else
+    /// `If-Match` on the base ETag (unconditional when none is known). The key is recorded as
+    /// pending before the request, so a lost answer is retried with it (rule 4).
     async fn send_whole(
         &self,
         state: &mut WriteState,

@@ -283,6 +283,9 @@ impl MountCore {
         Ok(Opened::new(fh, keep_cache))
     }
 
+    /// Reads a large file's range chunk by chunk, each chunk pinned to the version opened. A
+    /// read that starts where the previous one ended is sequential and starts read-ahead past
+    /// its last chunk.
     async fn read_ranged(
         &self,
         ino: Ino,
@@ -486,6 +489,8 @@ fn unreadable_cached_chunk(errno: Errno) -> ChunkFailure {
     }
 }
 
+/// Up to `size` bytes at `offset`, fewer at the end of the file. An interrupted read is
+/// retried; any other error is `EIO`.
 pub(crate) fn read_at(file: &std::fs::File, offset: u64, size: u32) -> Result<Bytes, Errno> {
     let mut buffer = vec![0u8; size as usize];
     let mut filled = 0;

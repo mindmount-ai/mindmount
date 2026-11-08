@@ -11,6 +11,8 @@ use super::{InstalledWrite, MountCore};
 
 const NOT_SAVED_DETAIL: &str = "not saved before shutdown";
 
+/// What `shutdown` did: how many buffers it uploaded, and the files it could not save (each
+/// also logged).
 #[derive(Debug, Default)]
 pub struct ShutdownReport {
     pub saved: usize,

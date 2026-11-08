@@ -14,6 +14,9 @@ const SYNTHETIC_CAPACITY_BYTES: u64 = 1 << 40;
 const SYNTHETIC_FILE_COUNT: u64 = u32::MAX as u64;
 
 impl MountCore {
+    /// The status folder's names first, then this mount's local entries, then the server. A
+    /// name nobody has is a negative entry the kernel caches for `negative_ttl`; a folder this
+    /// mount emptied answers as a local folder.
     pub async fn lookup(&self, parent: Ino, name: &str) -> Result<Lookup, Errno> {
         if let Some(node) = VirtualNode::named(parent, name) {
             return Ok(Lookup::Found(self.virtual_entry(node)));
@@ -38,6 +41,9 @@ impl MountCore {
         }
     }
 
+    /// Virtual nodes answer from memory and the root keeps answering while the server is down
+    /// (`getattr_root`). An unlinked or replaced inode answers from itself, and the answer
+    /// always carries `ino`, whatever its path names now.
     pub async fn getattr(&self, ino: Ino) -> Result<Entry, Errno> {
         if let Some(node) = VirtualNode::from_ino(ino) {
             return Ok(self.virtual_entry(node));
