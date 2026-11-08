@@ -2,9 +2,9 @@ use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT
 use axum::http::HeaderMap;
 
 use super::{Authenticate, Caller, Scopes, is_valid_tenant_id};
-use crate::api::headers::text_header;
 use crate::config::AuthMode;
 use crate::error::{AppError, AppResult};
+use crate::header_text::text_header;
 
 pub const DEFAULT_TENANT: &str = "default";
 const DEFAULT_IDENTITY_SCOPE: &str = "fs:read fs:write";

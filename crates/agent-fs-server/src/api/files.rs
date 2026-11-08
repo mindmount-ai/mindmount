@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
     byte_range, check_read_if_match, client_holds, content_digest, content_length,
-    json_object_header, media_type_for, precondition, text_header,
+    json_object_header, media_type_for, precondition,
 };
 use super::idempotency::{or_replay, success_status};
 use super::responses::{entry_response, not_modified_response, redirect_response};
@@ -26,6 +26,7 @@ use crate::app::AppState;
 use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
+use crate::header_text::text_header;
 use crate::ingest::{IngestLimits, Stored, ingest};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,

@@ -11,6 +11,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
+use crate::header_text::text_header;
 use crate::store::audit::RequestContext;
 use crate::store::media::guess_media_type;
 use crate::store::preconditions::Precondition;
@@ -89,18 +90,6 @@ pub fn client_holds(headers: &HeaderMap, tag: &str) -> bool {
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
         == Some(tag)
-}
-
-pub fn text_header(headers: &HeaderMap, name: &str) -> AppResult<Option<String>> {
-    headers
-        .get(name)
-        .map(|value| {
-            value
-                .to_str()
-                .map(str::to_owned)
-                .map_err(|_| AppError::invalid_request(format!("{name} must be ASCII")))
-        })
-        .transpose()
 }
 
 pub fn precondition(headers: &HeaderMap) -> AppResult<Precondition> {
