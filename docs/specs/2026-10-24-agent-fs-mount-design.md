@@ -137,7 +137,7 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 | Read-ahead (`read_ahead_chunks`) | 4 chunks ahead of a sequential reader |
 | Metadata request timeout | 10 s |
 | Transfer timeouts | downloads: 10 s without progress; uploads: deadline from size and a minimum rate |
-| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s |
+| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s, each cut to a random 50-100 % (jitter) |
 | Requests in flight | 64 |
 | Shutdown flush deadline | 20 s |
 | Rejected names | see "Rejected names" |
