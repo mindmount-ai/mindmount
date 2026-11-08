@@ -194,13 +194,8 @@ pub async fn put_file(
 }
 
 async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits> {
-    let limits = &state.config.limits;
-    Ok(IngestLimits {
-        inline_max: state.settings(tenant).await?.inline_text_max_bytes,
-        max_file_bytes: limits.upload.max_file_bytes,
-        part_bytes: limits.upload.upload_part_bytes,
-        key_prefix: state.config.blobs.prefix.clone(),
-    })
+    let inline_max = state.settings(tenant).await?.inline_text_max_bytes;
+    Ok(IngestLimits::new(&state.config, inline_max))
 }
 
 /// How the body is delivered. Any value other than `presigned` is served directly.

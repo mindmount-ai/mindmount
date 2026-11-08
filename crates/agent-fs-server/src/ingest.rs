@@ -7,6 +7,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::blobs::{BlobKey, BlobStore, BlobUpload};
+use crate::config::Config;
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug)]
@@ -28,6 +29,20 @@ pub struct IngestLimits {
     /// The blob store bounds its memory only for writes of at most this size.
     pub part_bytes: usize,
     pub key_prefix: String,
+}
+
+impl IngestLimits {
+    /// The server's upload limits with the tenant's inline threshold. The caller supplies
+    /// `inline_max` because it comes from the tenant's settings, which `edit` already holds
+    /// inside its transaction and `PUT` fetches on its own.
+    pub fn new(config: &Config, inline_max: usize) -> Self {
+        Self {
+            inline_max,
+            max_file_bytes: config.limits.upload.max_file_bytes,
+            part_bytes: config.limits.upload.upload_part_bytes,
+            key_prefix: config.blobs.prefix.clone(),
+        }
+    }
 }
 
 struct Progress {

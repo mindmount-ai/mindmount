@@ -93,12 +93,8 @@ pub async fn edit_file(
                 let text =
                     read_text(state, tx, tenant, &node, limits.upload.edit_blob_max_bytes).await?;
                 let edited = apply_edit(&text, edit, limits.upload.edit_blob_max_bytes)?;
-                let ingest_limits = IngestLimits {
-                    inline_max: settings.inline_text_max_bytes,
-                    max_file_bytes: limits.upload.max_file_bytes,
-                    part_bytes: limits.upload.upload_part_bytes,
-                    key_prefix: state.config.blobs.prefix.clone(),
-                };
+                let ingest_limits =
+                    IngestLimits::new(&state.config, settings.inline_text_max_bytes);
                 let body =
                     futures::stream::once(async move { Ok::<_, Infallible>(Bytes::from(edited)) });
                 let ingested = ingest(
