@@ -13,7 +13,7 @@ pub enum ClientError {
     #[error(transparent)]
     Http(reqwest::Error),
     /// The HTTP client could not be built, for example because the system has no CA certificates.
-    #[error("cannot build the HTTP client: {0}")]
+    #[error("cannot build the HTTP client")]
     Build(#[source] reqwest::Error),
     /// A response body, or one line of an NDJSON body, that is not the JSON the call expects:
     /// `what` is the short name of the Rust type it was read as (`EntryMeta`, `Vec<GrepLine>`).
@@ -23,7 +23,7 @@ pub enum ClientError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("cannot read the token file: {0}")]
+    #[error("cannot read the token file")]
     TokenFile(#[source] std::io::Error),
     #[error("the token file does not hold a valid header value")]
     InvalidToken,

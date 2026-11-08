@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use agent_fs_server::config::Config;
+use anyhow::Context;
 use clap::Args;
 
 use crate::lifecycle;
@@ -19,8 +20,13 @@ pub struct MigrateArgs {
 
 impl MigrateArgs {
     pub async fn run(self) -> anyhow::Result<()> {
-        let pool = sqlx::PgPool::connect(&self.database_url).await?;
-        agent_fs_server::db::MIGRATOR.run(&pool).await?;
+        let pool = sqlx::PgPool::connect(&self.database_url)
+            .await
+            .context("connecting to the migration database")?;
+        agent_fs_server::db::MIGRATOR
+            .run(&pool)
+            .await
+            .context("applying migrations")?;
         println!("migrations applied");
         if self.s3_lifecycle {
             let config = Config::load(self.config.as_deref())?;

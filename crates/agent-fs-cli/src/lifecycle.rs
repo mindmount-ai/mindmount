@@ -1,4 +1,5 @@
 use agent_fs_server::config::BlobConfig;
+use anyhow::Context;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::types::{
     AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, ExpirationStatus, LifecycleRule,
@@ -58,7 +59,8 @@ pub async fn ensure_abort_incomplete_rule(blobs: &BlobConfig) -> anyhow::Result<
                     .days_after_initiation(ABORT_AFTER_DAYS)
                     .build(),
             )
-            .build()?,
+            .build()
+            .context("building the lifecycle rule")?,
     );
     client
         .put_bucket_lifecycle_configuration()
@@ -66,10 +68,12 @@ pub async fn ensure_abort_incomplete_rule(blobs: &BlobConfig) -> anyhow::Result<
         .lifecycle_configuration(
             BucketLifecycleConfiguration::builder()
                 .set_rules(Some(rules))
-                .build()?,
+                .build()
+                .context("building the lifecycle configuration")?,
         )
         .send()
-        .await?;
+        .await
+        .context("putting the bucket's lifecycle rules")?;
     Ok(())
 }
 

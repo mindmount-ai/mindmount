@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use agent_fs_server::auth::dev::{TokenRequest, mint_token};
+use anyhow::Context;
 use clap::{Args, Subcommand};
 
 use super::{DEV_AUDIENCE, DEV_ISSUER, DEV_SCOPE, DEV_TOKEN_TTL_SECONDS};
@@ -39,6 +40,8 @@ pub struct MintArgs {
 impl TokenCommand {
     pub async fn run(self) -> anyhow::Result<()> {
         let Self::Mint { args } = self;
+        let key = std::fs::read_to_string(&args.key)
+            .with_context(|| format!("reading the signing key {}", args.key.display()))?;
         let request = TokenRequest {
             issuer: args.issuer,
             audience: args.audience,
@@ -49,10 +52,7 @@ impl TokenCommand {
             paths: args.paths,
             expires_at: chrono::Utc::now().timestamp() + i64::from(args.ttl),
         };
-        println!(
-            "{}",
-            mint_token(&std::fs::read_to_string(args.key)?, &request)?
-        );
+        println!("{}", mint_token(&key, &request)?);
         Ok(())
     }
 }
@@ -79,6 +79,30 @@ mod tests {
             panic!("parsed as another command");
         };
         assert_eq!(args.tenant, "acme");
+    }
+
+    #[tokio::test]
+    async fn a_missing_key_file_is_named_in_the_error() {
+        let cli = Cli::try_parse_from([
+            "agent-fs",
+            "token",
+            "mint",
+            "--key",
+            "/no/such/issuer.key",
+            "--tenant",
+            "t",
+            "--sub",
+            "s",
+        ])
+        .unwrap();
+        let Command::Token { command } = cli.command else {
+            panic!("parsed as another command");
+        };
+        let error = command.run().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("/no/such/issuer.key"),
+            "{error:#}"
+        );
     }
 
     #[test]

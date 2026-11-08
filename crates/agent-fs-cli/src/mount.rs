@@ -50,8 +50,7 @@ impl MountArgs {
 
 fn run_blocking(connection: &Connection, args: MountArgs) -> anyhow::Result<()> {
     let config = mount_config(connection, &args)?;
-    let client = Client::new(connection.server.clone(), auth(connection, &args))
-        .context("building the HTTP client")?;
+    let client = Client::new(connection.server.clone(), auth(connection, &args))?;
     agent_fs_mount::runner::run(&args.mountpoint, config, client).context("mount")
 }
 

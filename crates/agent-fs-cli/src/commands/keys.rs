@@ -60,7 +60,22 @@ fn write_key(path: &Path, pem: &str, mode: u32, replace: bool) -> anyhow::Result
     let mut file = options
         .open(path)
         .with_context(|| format!("writing {}", path.display()))?;
-    file.set_permissions(Permissions::from_mode(mode))?;
-    file.write_all(pem.as_bytes())?;
+    file.set_permissions(Permissions::from_mode(mode))
+        .with_context(|| format!("setting permissions on {}", path.display()))?;
+    file.write_all(pem.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::path::Path;
+
+    use super::write_key;
+
+    #[test]
+    fn a_failed_write_names_the_key_file() {
+        let error = write_key(Path::new("/dev/full"), "pem", 0o600, true).unwrap_err();
+        assert!(format!("{error:#}").contains("/dev/full"), "{error:#}");
+    }
 }
