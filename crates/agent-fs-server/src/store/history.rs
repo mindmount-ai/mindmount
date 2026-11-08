@@ -541,7 +541,6 @@ mod tests {
 
     fn alice() -> Caller {
         Caller {
-            tenant: "t".into(),
             principal: "alice".into(),
             groups: Vec::new(),
             scopes: Scopes::parse("fs:read"),
@@ -618,14 +617,9 @@ mod tests {
             path: &team_path,
             recursive: true,
         };
-        let entry = visible_entry(
-            &Caller::root("t".into()),
-            None,
-            &scope,
-            move_row(public, team),
-        )
-        .unwrap()
-        .expect("the old side is in scope");
+        let entry = visible_entry(&Caller::root(), None, &scope, move_row(public, team))
+            .unwrap()
+            .expect("the old side is in scope");
         assert!(!entry.redacted);
         assert_eq!(entry.old_path, Some(FsPath::parse("/team/x.md").unwrap()));
         assert_eq!(entry.context, Some(json!({"note": "from /team"})));

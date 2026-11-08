@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::headers::request_context;
 use super::idempotency::idempotency_key;
 use crate::app::AppState;
-use crate::auth::Caller;
+use crate::auth::{Caller, Identity};
 use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;
 use crate::store::audit::RequestContext;
@@ -34,9 +34,12 @@ impl Tenant {
         state: &AppState,
         require: fn(&Caller) -> AppResult<()>,
     ) -> AppResult<Self> {
-        let caller = Caller::from_request_parts(parts, state).await?;
+        let Identity {
+            tenant_external_id,
+            caller,
+        } = Identity::from_request_parts(parts, state).await?;
         require(&caller)?;
-        let id = state.tenant_id(&caller).await?;
+        let id = state.tenant_id(&tenant_external_id).await?;
         Ok(Self { id, caller })
     }
 }
@@ -133,7 +136,7 @@ impl FromRequestParts<AppState> for FsPathParam {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
-        let caller = Caller::from_request_parts(parts, state).await?;
+        let Identity { caller, .. } = Identity::from_request_parts(parts, state).await?;
         let OriginalUri(uri) = OriginalUri::from_request_parts(parts, state)
             .await
             .unwrap_or_else(|never| match never {});

@@ -15,10 +15,7 @@ async fn records_changes_and_snapshots() {
     let app = TestApp::spawn().await;
     let tenant = app.tenant_uuid().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let request = RequestContext::new(
-        &Caller::root(app.tenant.clone()),
-        Some(serde_json::json!({"k": "v"})),
-    );
+    let request = RequestContext::new(&Caller::root(), Some(serde_json::json!({"k": "v"})));
     let path = FsPath::parse("/a.md").unwrap();
     let node = Uuid::new_v4();
     let carrier = Uuid::new_v4();

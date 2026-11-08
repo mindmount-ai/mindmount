@@ -9,7 +9,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use reqwest::Url;
 use serde::Deserialize;
 
-use super::{Authenticate, Caller, Scopes, is_valid_tenant_id};
+use super::{Authenticate, Caller, Identity, Scopes, is_valid_tenant_id};
 use crate::config::{AuthConfig, AuthMode, IssuerConfig, IssuerKeys};
 use crate::error::{AppError, AppResult};
 
@@ -387,7 +387,7 @@ fn bearer_token(headers: &HeaderMap) -> AppResult<&str> {
 
 #[async_trait::async_trait]
 impl Authenticate for JwtAuthenticator {
-    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Identity> {
         let token = bearer_token(headers)?;
         let claims = self
             .verify_with_refresh(token)
@@ -407,12 +407,14 @@ impl Authenticate for JwtAuthenticator {
             })
             .transpose()
             .map_err(|_| AppError::unauthenticated("token has an invalid paths claim"))?;
-        Ok(Caller {
-            tenant: claims.tenant,
-            principal: claims.sub,
-            groups: claims.groups,
-            scopes: Scopes::parse(&claims.scope),
-            paths,
+        Ok(Identity {
+            tenant_external_id: claims.tenant,
+            caller: Caller {
+                principal: claims.sub,
+                groups: claims.groups,
+                scopes: Scopes::parse(&claims.scope),
+                paths,
+            },
         })
     }
 
@@ -489,16 +491,20 @@ mod tests {
     async fn accepts_a_valid_token() {
         let keys = generate_keypair();
         let token = mint_token(&keys.private_pem, &request(now() + 300)).unwrap();
-        let caller = authenticator(&keys.public_pem, AUDIENCE)
+        let identity = authenticator(&keys.public_pem, AUDIENCE)
             .authenticate(&bearer(&token))
             .await
             .unwrap();
-        assert_eq!(caller.tenant, "acme");
-        assert_eq!(caller.principal, "user_1");
-        assert_eq!(caller.groups, vec!["team_a".to_string()]);
-        assert!(caller.scopes.read && caller.scopes.write && !caller.scopes.admin);
-        assert!(!caller.bypasses_acl());
-        assert_eq!(caller.paths.unwrap()[0].as_str(), "/projects/p-1");
+        assert_eq!(identity.tenant_external_id, "acme");
+        assert_eq!(identity.caller.principal, "user_1");
+        assert_eq!(identity.caller.groups, vec!["team_a".to_string()]);
+        assert!(
+            identity.caller.scopes.read
+                && identity.caller.scopes.write
+                && !identity.caller.scopes.admin
+        );
+        assert!(!identity.caller.bypasses_acl());
+        assert_eq!(identity.caller.paths.unwrap()[0].as_str(), "/projects/p-1");
     }
 
     #[tokio::test]

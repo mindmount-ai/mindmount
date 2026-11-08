@@ -7,9 +7,8 @@ use agent_fs_server::store::access::{Need, check, paths_allow, readable_carrier_
 use agent_fs_server::store::resolver::{FollowFinal, resolve};
 use common::{READ_WRITE_SCOPES, TestApp};
 
-fn caller(app: &TestApp, principal: &str, groups: &[&str], scope: &str) -> Caller {
+fn caller(principal: &str, groups: &[&str], scope: &str) -> Caller {
     Caller {
-        tenant: app.tenant.clone(),
         principal: principal.into(),
         groups: groups.iter().map(|g| g.to_string()).collect(),
         scopes: Scopes::parse(scope),
@@ -38,7 +37,7 @@ async fn check_path(app: &TestApp, who: &Caller, path: &str, need: Need) -> Resu
 #[tokio::test]
 async fn default_root_acl_lets_tenant_members_read_and_write() {
     let app = TestApp::spawn().await;
-    let alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
+    let alice = caller("alice", &[], READ_WRITE_SCOPES);
     assert_eq!(
         check_path(&app, &alice, "/notes/a.md", Need::Write).await,
         Ok(())
@@ -50,8 +49,8 @@ async fn explicit_carrier_replaces_inherited_entries() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    let alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
-    let bob = caller(&app, "bob", &[], READ_WRITE_SCOPES);
+    let alice = caller("alice", &[], READ_WRITE_SCOPES);
+    let bob = caller("bob", &[], READ_WRITE_SCOPES);
     assert_eq!(
         check_path(&app, &alice, "/private/x.md", Need::Read).await,
         Err(ErrorCode::NotFound)
@@ -67,7 +66,7 @@ async fn group_read_only_grant_forbids_writes() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/team", &[("group", "team_a", true, false)])
         .await;
-    let carol = caller(&app, "carol", &["team_a"], READ_WRITE_SCOPES);
+    let carol = caller("carol", &["team_a"], READ_WRITE_SCOPES);
     assert_eq!(
         check_path(&app, &carol, "/team/x.md", Need::Read).await,
         Ok(())
@@ -82,8 +81,8 @@ async fn group_read_only_grant_forbids_writes() {
 async fn carrier_without_entries_is_admin_only() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/system", &[]).await;
-    let alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
-    let admin = caller(&app, "ops", &[], "fs:admin");
+    let alice = caller("alice", &[], READ_WRITE_SCOPES);
+    let admin = caller("ops", &[], "fs:admin");
     assert_eq!(
         check_path(&app, &alice, "/system/x", Need::Read).await,
         Err(ErrorCode::NotFound)
@@ -97,7 +96,7 @@ async fn carrier_without_entries_is_admin_only() {
 #[tokio::test]
 async fn scopes_cap_the_acl() {
     let app = TestApp::spawn().await;
-    let reader = caller(&app, "alice", &[], "fs:read");
+    let reader = caller("alice", &[], "fs:read");
     assert_eq!(
         check_path(&app, &reader, "/a.md", Need::Write).await,
         Err(ErrorCode::Forbidden)
@@ -107,7 +106,7 @@ async fn scopes_cap_the_acl() {
 #[tokio::test]
 async fn paths_restriction_applies_to_admins_too() {
     let app = TestApp::spawn().await;
-    let mut admin = caller(&app, "ops", &[], "fs:admin");
+    let mut admin = caller("ops", &[], "fs:admin");
     admin.paths = Some(vec![FsPath::parse("/conv/c1").unwrap()]);
     assert_eq!(
         check_path(&app, &admin, "/conv/c1/x.md", Need::Write).await,
@@ -122,7 +121,7 @@ async fn paths_restriction_applies_to_admins_too() {
 #[tokio::test]
 async fn empty_paths_restriction_allows_nothing() {
     let app = TestApp::spawn().await;
-    let mut admin = caller(&app, "ops", &[], "fs:admin");
+    let mut admin = caller("ops", &[], "fs:admin");
     admin.paths = Some(Vec::new());
     assert!(!paths_allow(&admin, &[&FsPath::root()]));
     assert_eq!(
@@ -136,12 +135,12 @@ async fn principal_named_root_gets_no_root_powers() {
     let app = TestApp::spawn().await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
-    let impostor = caller(&app, "root", &[], READ_WRITE_SCOPES);
+    let impostor = caller("root", &[], READ_WRITE_SCOPES);
     assert_eq!(
         check_path(&app, &impostor, "/private/x.md", Need::Read).await,
         Err(ErrorCode::NotFound)
     );
-    let real_root = Caller::root(app.tenant.clone());
+    let real_root = Caller::root();
     assert_eq!(
         check_path(&app, &real_root, "/private/x.md", Need::Write).await,
         Ok(())
@@ -155,7 +154,7 @@ async fn unreadable_link_hides_a_readable_target() {
         .await;
     app.db_insert_anchor("/shared").await;
     app.db_insert_link("/private/alias", "/shared", true).await;
-    let alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
+    let alice = caller("alice", &[], READ_WRITE_SCOPES);
     assert_eq!(
         check_path(&app, &alice, "/shared/doc.md", Need::Read).await,
         Ok(())
@@ -175,7 +174,7 @@ async fn hidden_link_resolving_outside_paths_is_not_found_not_forbidden() {
     app.db_insert_link("/private/alias", "/shared", true).await;
     app.db_insert_link("/open-alias", "/shared", true).await;
 
-    let mut alice = caller(&app, "alice", &[], READ_WRITE_SCOPES);
+    let mut alice = caller("alice", &[], READ_WRITE_SCOPES);
     alice.paths = Some(vec![FsPath::parse("/private/alias").unwrap()]);
     assert_eq!(
         check_path(&app, &alice, "/private/alias/doc.md", Need::Read).await,
@@ -197,14 +196,14 @@ async fn readable_ids_list_root_and_group_carriers() {
     app.db_make_carrier("/other", &[("user", "zed", true, true)])
         .await;
     let tenant = app.tenant_uuid().await;
-    let carol = caller(&app, "carol", &["team_a"], READ_WRITE_SCOPES);
+    let carol = caller("carol", &["team_a"], READ_WRITE_SCOPES);
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let ids = readable_carrier_ids(&mut tx, tenant, &carol)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(ids.len(), 2, "root (tenant:*) and /team");
-    let admin = caller(&app, "ops", &[], "fs:admin");
+    let admin = caller("ops", &[], "fs:admin");
     assert!(
         readable_carrier_ids(&mut tx, tenant, &admin)
             .await

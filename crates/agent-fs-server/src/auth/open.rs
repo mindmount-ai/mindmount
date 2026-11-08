@@ -1,7 +1,7 @@
 use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use axum::http::HeaderMap;
 
-use super::{Authenticate, Caller, Scopes, is_valid_tenant_id};
+use super::{Authenticate, Caller, Identity, Scopes, is_valid_tenant_id};
 use crate::config::AuthMode;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
@@ -13,7 +13,7 @@ pub struct OpenAuthenticator;
 
 #[async_trait::async_trait]
 impl Authenticate for OpenAuthenticator {
-    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Caller> {
+    async fn authenticate(&self, headers: &HeaderMap) -> AppResult<Identity> {
         let tenant =
             text_header(headers, TENANT_HEADER)?.unwrap_or_else(|| DEFAULT_TENANT.to_owned());
         if !is_valid_tenant_id(&tenant) {
@@ -27,7 +27,10 @@ impl Authenticate for OpenAuthenticator {
                     "{GROUPS_HEADER} and {SCOPE_HEADER} require {PRINCIPAL_HEADER}"
                 )));
             }
-            return Ok(Caller::root(tenant));
+            return Ok(Identity {
+                tenant_external_id: tenant,
+                caller: Caller::root(),
+            });
         };
         let groups = groups_header
             .map(|raw| {
@@ -39,12 +42,14 @@ impl Authenticate for OpenAuthenticator {
             })
             .unwrap_or_default();
         let scopes = Scopes::parse(scope_header.as_deref().unwrap_or(DEFAULT_IDENTITY_SCOPE));
-        Ok(Caller {
-            tenant,
-            principal,
-            groups,
-            scopes,
-            paths: None,
+        Ok(Identity {
+            tenant_external_id: tenant,
+            caller: Caller {
+                principal,
+                groups,
+                scopes,
+                paths: None,
+            },
         })
     }
 
@@ -63,13 +68,13 @@ mod tests {
 
     #[tokio::test]
     async fn no_headers_is_root_in_the_default_tenant() {
-        let caller = OpenAuthenticator
+        let identity = OpenAuthenticator
             .authenticate(&HeaderMap::new())
             .await
             .unwrap();
-        assert_eq!(caller.principal, ROOT_PRINCIPAL);
-        assert_eq!(caller.tenant, DEFAULT_TENANT);
-        assert!(caller.bypasses_acl());
+        assert_eq!(identity.caller.principal, ROOT_PRINCIPAL);
+        assert_eq!(identity.tenant_external_id, DEFAULT_TENANT);
+        assert!(identity.caller.bypasses_acl());
     }
 
     #[tokio::test]
@@ -79,23 +84,27 @@ mod tests {
         headers.insert(PRINCIPAL_HEADER, HeaderValue::from_static("alice"));
         headers.insert(GROUPS_HEADER, HeaderValue::from_static("team_a, team_b"));
         headers.insert(SCOPE_HEADER, HeaderValue::from_static("fs:read"));
-        let caller = OpenAuthenticator.authenticate(&headers).await.unwrap();
-        assert!(!caller.bypasses_acl());
-        assert_eq!(caller.principal, "alice");
+        let identity = OpenAuthenticator.authenticate(&headers).await.unwrap();
+        assert!(!identity.caller.bypasses_acl());
+        assert_eq!(identity.caller.principal, "alice");
         assert_eq!(
-            caller.groups,
+            identity.caller.groups,
             vec!["team_a".to_string(), "team_b".to_string()]
         );
-        assert!(caller.scopes.read && !caller.scopes.write);
-        assert!(caller.require_write().is_err());
+        assert!(identity.caller.scopes.read && !identity.caller.scopes.write);
+        assert!(identity.caller.require_write().is_err());
     }
 
     #[tokio::test]
     async fn principal_without_scope_header_gets_read_and_write() {
         let mut headers = HeaderMap::new();
         headers.insert(PRINCIPAL_HEADER, HeaderValue::from_static("bob"));
-        let caller = OpenAuthenticator.authenticate(&headers).await.unwrap();
-        assert!(caller.scopes.read && caller.scopes.write && !caller.scopes.admin);
+        let identity = OpenAuthenticator.authenticate(&headers).await.unwrap();
+        assert!(
+            identity.caller.scopes.read
+                && identity.caller.scopes.write
+                && !identity.caller.scopes.admin
+        );
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use tower_http::trace::TraceLayer;
 use tracing::Span;
 use uuid::Uuid;
 
-use crate::auth::{Authenticate, Caller, build_authenticator};
+use crate::auth::{Authenticate, Identity, build_authenticator};
 use crate::blobs::{BlobStore, build_blob_store};
 use crate::config::Config;
 use crate::db::Db;
@@ -37,8 +37,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn tenant_id(&self, caller: &Caller) -> AppResult<Uuid> {
-        self.tenants.resolve(&self.db, &caller.tenant).await
+    pub async fn tenant_id(&self, external_id: &str) -> AppResult<Uuid> {
+        self.tenants.resolve(&self.db, external_id).await
     }
 
     pub async fn settings(&self, tenant: Uuid) -> AppResult<EffectiveSettings> {
@@ -48,7 +48,7 @@ impl AppState {
     }
 }
 
-impl FromRequestParts<AppState> for Caller {
+impl FromRequestParts<AppState> for Identity {
     type Rejection = AppError;
 
     async fn from_request_parts(
@@ -57,12 +57,12 @@ impl FromRequestParts<AppState> for Caller {
     ) -> Result<Self, Self::Rejection> {
         // The concealment middleware, or an earlier extractor of this request, has usually
         // authenticated already; a token is verified once.
-        if let Some(caller) = parts.extensions.get::<Caller>() {
-            return Ok(caller.clone());
+        if let Some(identity) = parts.extensions.get::<Identity>() {
+            return Ok(identity.clone());
         }
-        let caller = state.auth.authenticate(&parts.headers).await?;
-        parts.extensions.insert(caller.clone());
-        Ok(caller)
+        let identity = state.auth.authenticate(&parts.headers).await?;
+        parts.extensions.insert(identity.clone());
+        Ok(identity)
     }
 }
 
@@ -126,7 +126,7 @@ async fn request_id(mut request: Request, next: Next) -> Response {
 /// be allowed to see. The caller gets the answer the route they asked about would give
 /// (`obstruction_answer`); when that cannot be decided, the path does not exist for them.
 ///
-/// The caller is authenticated here and left in the request extensions, where the `Caller`
+/// The caller is authenticated here and left in the request extensions, where the `Identity`
 /// extractor finds it, so a token is verified once. A failed authentication is not kept:
 /// the extractor repeats it and answers with its error.
 async fn conceal_obstructions(
@@ -134,18 +134,18 @@ async fn conceal_obstructions(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let caller = state.auth.authenticate(request.headers()).await.ok();
-    if let Some(caller) = &caller {
-        request.extensions_mut().insert(caller.clone());
+    let identity = state.auth.authenticate(request.headers()).await.ok();
+    if let Some(identity) = &identity {
+        request.extensions_mut().insert(identity.clone());
     }
     let response = next.run(request).await;
     let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
         return response;
     };
-    let Some(caller) = caller else {
+    let Some(identity) = identity else {
         return obstruction.concealed().into_response();
     };
-    match answer_for_caller(&state, &caller, &obstruction).await {
+    match answer_for_caller(&state, &identity, &obstruction).await {
         Ok(None) => response,
         Ok(Some(answer)) => answer.into_response(),
         Err(_) => obstruction.concealed().into_response(),
@@ -154,12 +154,12 @@ async fn conceal_obstructions(
 
 async fn answer_for_caller(
     state: &AppState,
-    caller: &Caller,
+    identity: &Identity,
     obstruction: &Obstruction,
 ) -> AppResult<Option<AppError>> {
-    let tenant = state.tenant_id(caller).await?;
+    let tenant = state.tenant_id(&identity.tenant_external_id).await?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    Access::new(tenant, caller)
+    Access::new(tenant, &identity.caller)
         .obstruction_answer(&mut tx, obstruction)
         .await
 }
