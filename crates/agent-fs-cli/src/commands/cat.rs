@@ -102,9 +102,9 @@ pub async fn cat(
             stream_to_stdout(response).await
         };
         if let Err(error) = body {
-            // Nobody reads the next paths either.
+            // Nobody reads the next paths either; an earlier failure must still show in the exit code.
             if error.is::<StdoutClosed>() {
-                return Err(error);
+                return Err(if failed { Reported.into() } else { error });
             }
             printer.error(&error);
             failed = true;

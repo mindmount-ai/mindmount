@@ -112,3 +112,18 @@ async fn a_closed_stdout_ends_the_command_quietly() {
         assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{args:?}");
     }
 }
+
+/// A path that already failed keeps the exit code at 1 when a later path meets a closed stdout:
+/// ending quietly there would hide the failure.
+#[tokio::test]
+async fn a_closed_stdout_after_a_failed_path_still_exits_1() {
+    let fs = Fs::open().await;
+    fs.run_stdin(&["put", "-", "/d/a.md"], b"hello")
+        .await
+        .assert_success();
+    let ran = fs
+        .run_with_stdout_closed(&["cat", "/d/missing.md", "/d/a.md"])
+        .await;
+    assert_eq!(ran.code, 1);
+    assert!(ran.stderr.starts_with("not_found: "), "{}", ran.stderr);
+}
