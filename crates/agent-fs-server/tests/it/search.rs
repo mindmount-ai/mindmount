@@ -226,7 +226,6 @@ async fn scopes_outside_the_token_paths_do_not_count_against_the_scope_limit() {
         groups: Vec::new(),
         scopes: Scopes::parse("fs:read fs:admin"),
         paths: Some(vec![p("/me")]),
-        root: false,
     };
     let request = GlobRequest {
         path: p("/me"),

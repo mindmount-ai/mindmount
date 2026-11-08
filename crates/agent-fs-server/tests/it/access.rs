@@ -14,7 +14,6 @@ fn caller(app: &TestApp, principal: &str, groups: &[&str], scope: &str) -> Calle
         groups: groups.iter().map(|g| g.to_string()).collect(),
         scopes: Scopes::parse(scope),
         paths: None,
-        root: false,
     }
 }
 
@@ -142,8 +141,7 @@ async fn principal_named_root_gets_no_root_powers() {
         check_path(&app, &impostor, "/private/x.md", Need::Read).await,
         Err(ErrorCode::NotFound)
     );
-    let mut real_root = caller(&app, "root", &[], READ_WRITE_SCOPES);
-    real_root.root = true;
+    let real_root = Caller::root(app.tenant.clone());
     assert_eq!(
         check_path(&app, &real_root, "/private/x.md", Need::Write).await,
         Ok(())

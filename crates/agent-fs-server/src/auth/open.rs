@@ -45,7 +45,6 @@ impl Authenticate for OpenAuthenticator {
             groups,
             scopes,
             paths: None,
-            root: false,
         })
     }
 
@@ -60,7 +59,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
 
     use super::*;
-    use crate::auth::Authenticate;
+    use crate::auth::{Authenticate, ROOT_PRINCIPAL};
 
     #[tokio::test]
     async fn no_headers_is_root_in_the_default_tenant() {
@@ -68,7 +67,7 @@ mod tests {
             .authenticate(&HeaderMap::new())
             .await
             .unwrap();
-        assert!(caller.root);
+        assert_eq!(caller.principal, ROOT_PRINCIPAL);
         assert_eq!(caller.tenant, DEFAULT_TENANT);
         assert!(caller.bypasses_acl());
     }
@@ -81,7 +80,7 @@ mod tests {
         headers.insert(GROUPS_HEADER, HeaderValue::from_static("team_a, team_b"));
         headers.insert(SCOPE_HEADER, HeaderValue::from_static("fs:read"));
         let caller = OpenAuthenticator.authenticate(&headers).await.unwrap();
-        assert!(!caller.root);
+        assert!(!caller.bypasses_acl());
         assert_eq!(caller.principal, "alice");
         assert_eq!(
             caller.groups,

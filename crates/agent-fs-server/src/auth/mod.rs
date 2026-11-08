@@ -54,11 +54,11 @@ pub struct Caller {
     pub scopes: Scopes,
     /// Allowed path prefixes from the token; `None` means unrestricted.
     pub paths: Option<Vec<FsPath>>,
-    /// Open mode without identity headers: no ACL, no restrictions.
-    pub root: bool,
 }
 
 impl Caller {
+    /// Open mode without identity headers: every scope and no path restriction, so the
+    /// caller bypasses the ACL like any `fs:admin` caller.
     pub fn root(tenant: String) -> Self {
         Self {
             tenant,
@@ -66,12 +66,12 @@ impl Caller {
             groups: Vec::new(),
             scopes: Scopes::all(),
             paths: None,
-            root: true,
         }
     }
 
+    /// Only the scope grants the bypass, never the principal's name.
     pub fn bypasses_acl(&self) -> bool {
-        self.root || self.scopes.admin
+        self.scopes.admin
     }
 
     pub fn require_read(&self) -> AppResult<()> {

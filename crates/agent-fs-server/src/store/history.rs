@@ -546,7 +546,6 @@ mod tests {
             groups: Vec::new(),
             scopes: Scopes::parse("fs:read"),
             paths: None,
-            root: false,
         }
     }
 
