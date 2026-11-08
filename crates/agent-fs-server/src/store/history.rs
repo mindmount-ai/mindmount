@@ -2,6 +2,7 @@ use agent_fs_proto::api::{
     ChangeEntry, ChangesResponse, RestoreRequest, VersionEntry, VersionsResponse,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::{CarrierId, ChangeId, NodeId, OperationId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
@@ -64,21 +65,21 @@ pub struct ChangesFilter {
     pub until: Option<DateTime<Utc>>,
     pub actor: Option<String>,
     pub op: Option<ChangeOp>,
-    pub cursor: Option<i64>,
+    pub cursor: Option<ChangeId>,
     pub limit: usize,
 }
 
 #[derive(sqlx::FromRow)]
 struct ChangeRow {
-    id: i64,
-    operation_id: Uuid,
-    node_id: Uuid,
+    id: ChangeId,
+    operation_id: OperationId,
+    node_id: NodeId,
     op: ChangeOp,
     path: String,
     old_path: Option<String>,
-    acl_node_id: Uuid,
-    old_acl_node_id: Option<Uuid>,
-    current_acl: Option<Uuid>,
+    acl_node_id: CarrierId,
+    old_acl_node_id: Option<CarrierId>,
+    current_acl: Option<CarrierId>,
     content_sha256: Option<Sha256>,
     size_bytes: Option<i64>,
     actor: String,
@@ -144,7 +145,7 @@ pub async fn list_changes(
     // are all hidden below does not end the listing early.
     let has_more = rows.len() > filter.limit;
     rows.truncate(filter.limit);
-    let next_cursor = rows.last().filter(|_| has_more).map(|row| row.id);
+    let next_cursor = rows.last().filter(|_| has_more).map(|row| row.id.get());
 
     let mut changes = Vec::with_capacity(rows.len());
     let scope = ChangeScope {
@@ -189,11 +190,11 @@ impl ChangeScope<'_> {
 /// may name it), and a `link` row's target unless the caller may see it.
 fn visible_entry(
     caller: &Caller,
-    readable: Option<&[Uuid]>,
+    readable: Option<&[CarrierId]>,
     scope: &ChangeScope<'_>,
     row: ChangeRow,
 ) -> AppResult<Option<ChangeEntry>> {
-    let can_read = |carrier: Uuid| readable.is_none_or(|ids| ids.contains(&carrier));
+    let can_read = |carrier: CarrierId| readable.is_none_or(|ids| ids.contains(&carrier));
     let path = stored_path(&row.path)?;
     let old_path = row.old_path.as_deref().map(stored_path).transpose()?;
 
@@ -217,9 +218,9 @@ fn visible_entry(
         conceal_link_target(caller, &mut context)?;
     }
     Ok(Some(ChangeEntry {
-        id: row.id,
-        operation_id: row.operation_id,
-        node_id: row.node_id,
+        id: row.id.get(),
+        operation_id: Uuid::from(row.operation_id),
+        node_id: Uuid::from(row.node_id),
         redacted,
         path: show_path.then_some(path),
         old_path: old_path.filter(|_| show_old_path),
@@ -255,17 +256,17 @@ fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResul
 /// A file's content as one change left it, with where and under which carrier it was taken.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SnapshotRow {
-    pub change_id: i64,
-    pub node_id: Uuid,
+    pub change_id: ChangeId,
+    pub node_id: NodeId,
     /// The node's carrier when the snapshot was taken.
-    pub acl_node_id: Uuid,
+    pub acl_node_id: CarrierId,
     pub recorded_path: String,
     pub content: Option<String>,
     pub blob_sha256: Option<Sha256>,
     pub content_sha256: Sha256,
     pub size_bytes: i64,
     /// The node's carrier now; `None` once the node is deleted.
-    pub current_acl: Option<Uuid>,
+    pub current_acl: Option<CarrierId>,
 }
 
 pub const SNAPSHOT_SQL: &str = "
@@ -306,7 +307,7 @@ fn recorded_path_allowed(caller: &Caller, recorded_path: &str) -> AppResult<bool
 pub(crate) async fn visible_snapshot(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
-    change_id: i64,
+    change_id: ChangeId,
 ) -> AppResult<Option<SnapshotRow>> {
     let snapshot: Option<SnapshotRow> = sqlx::query_as(SNAPSHOT_SQL)
         .bind(access.tenant)
@@ -335,7 +336,7 @@ pub(crate) async fn visible_snapshot(
 async fn load_snapshot(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
-    change_id: i64,
+    change_id: ChangeId,
 ) -> AppResult<SnapshotRow> {
     visible_snapshot(conn, access, change_id)
         .await?
@@ -344,7 +345,7 @@ async fn load_snapshot(
 
 #[derive(sqlx::FromRow)]
 struct VersionRow {
-    change_id: i64,
+    change_id: ChangeId,
     op: ChangeOp,
     recorded_path: String,
     created_at: DateTime<Utc>,
@@ -360,7 +361,7 @@ pub async fn list_versions(
     tenant: TenantId,
     caller: &Caller,
     path: Option<&FsPath>,
-    node_id: Option<Uuid>,
+    node_id: Option<NodeId>,
 ) -> AppResult<VersionsResponse> {
     if let Some(path) = path {
         check_requested_path(caller, path)?;
@@ -403,7 +404,7 @@ pub async fn list_versions(
     for row in rows {
         if recorded_path_allowed(caller, &row.recorded_path)? {
             versions.push(VersionEntry {
-                change_id: row.change_id,
+                change_id: row.change_id.get(),
                 op: row.op,
                 created_at: row.created_at,
                 actor: row.actor,
@@ -415,7 +416,10 @@ pub async fn list_versions(
     if versions.is_empty() && path.is_none() {
         return Err(AppError::new(ErrorCode::NotFound, "file not found"));
     }
-    Ok(VersionsResponse { node_id, versions })
+    Ok(VersionsResponse {
+        node_id: Uuid::from(node_id),
+        versions,
+    })
 }
 
 /// Writes snapshot `body.change_id` to `body.path`, or over the file's current path, through
@@ -429,17 +433,18 @@ pub async fn restore(
         check_requested_path(&op.caller, path)?;
     }
     let mut tx = state.db.tenant_tx(op.tenant).await?;
-    let snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
+    let if_version = body.if_version.map(Version::new);
+    let snapshot = load_snapshot(&mut tx, &mut op.access(), ChangeId::new(body.change_id)).await?;
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {
-        Some(path) => (path.clone(), Precondition::if_version(body.if_version)),
+        Some(path) => (path.clone(), Precondition::if_version(if_version)),
         None => {
             let (path, version) =
                 current_location(&mut tx, op.tenant, &op.caller, snapshot.node_id).await?;
             let precondition = Precondition::IfMatch {
                 node_id: snapshot.node_id,
-                version: body.if_version.unwrap_or(version),
+                version: if_version.unwrap_or(version),
             };
             (path, precondition)
         }
@@ -484,9 +489,9 @@ async fn current_location(
     conn: &mut PgConnection,
     tenant: TenantId,
     caller: &Caller,
-    node_id: Uuid,
-) -> AppResult<(FsPath, i64)> {
-    let current: Option<(String, i64)> =
+    node_id: NodeId,
+) -> AppResult<(FsPath, Version)> {
+    let current: Option<(String, Version)> =
         sqlx::query_as("SELECT path, version FROM nodes WHERE tenant_id = $1 AND id = $2")
             .bind(tenant)
             .bind(node_id)
@@ -544,11 +549,11 @@ mod tests {
     }
 
     /// A move from `/team/x.md` (carrier `team`) to `/pub/x.md` (carrier `public`).
-    fn move_row(public: Uuid, team: Uuid) -> ChangeRow {
+    fn move_row(public: CarrierId, team: CarrierId) -> ChangeRow {
         ChangeRow {
-            id: 1,
-            operation_id: Uuid::nil(),
-            node_id: Uuid::nil(),
+            id: ChangeId::new(1),
+            operation_id: OperationId::new(Uuid::nil()),
+            node_id: NodeId::new(Uuid::nil()),
             op: ChangeOp::Move,
             path: "/pub/x.md".into(),
             old_path: Some("/team/x.md".into()),
@@ -566,7 +571,7 @@ mod tests {
 
     #[test]
     fn a_hidden_side_is_redacted_with_the_context() {
-        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let (public, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let pub_path = FsPath::parse("/pub").unwrap();
         let scope = ChangeScope {
             path: &pub_path,
@@ -588,7 +593,7 @@ mod tests {
 
     #[test]
     fn a_row_matched_only_by_its_hidden_side_is_not_returned() {
-        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let (public, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let team_path = FsPath::parse("/team").unwrap();
         let scope = ChangeScope {
             path: &team_path,
@@ -606,7 +611,7 @@ mod tests {
 
     #[test]
     fn a_caller_who_reads_both_sides_sees_the_whole_row() {
-        let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let (public, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let team_path = FsPath::parse("/team").unwrap();
         let scope = ChangeScope {
             path: &team_path,

@@ -1,8 +1,8 @@
+use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use futures::TryStreamExt;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::Need;
 use super::audit::{ChangeRecord, RequestContext, record_change};
@@ -22,7 +22,7 @@ pub const READ_CONTENT_SQL: &str = "SELECT content FROM nodes WHERE tenant_id = 
 pub async fn read_inline_content(
     conn: &mut PgConnection,
     tenant: TenantId,
-    node_id: Uuid,
+    node_id: NodeId,
 ) -> AppResult<String> {
     sqlx::query_scalar(READ_CONTENT_SQL)
         .bind(tenant)
@@ -96,16 +96,8 @@ pub async fn delete_file(
                 let version = locked_version(tx, op.tenant, node.id).await?;
                 precondition.check(Some((node.id, version)))?;
                 delete_file_locked(tx, op.tenant, &op.ctx, &node, &resolved.physical).await?;
-                let operation = KeyedOperation::Delete(path);
-                remember(
-                    tx,
-                    op.tenant,
-                    &op.ctx,
-                    operation,
-                    KeyedOutcome::Deleted,
-                    None,
-                )
-                .await
+                let keyed = KeyedOperation::Delete(path);
+                remember(tx, op.tenant, &op.ctx, keyed, KeyedOutcome::Deleted, None).await
             })
         },
     )

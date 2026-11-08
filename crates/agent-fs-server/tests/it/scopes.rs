@@ -6,7 +6,7 @@ use crate::common;
 
 use std::collections::BTreeSet;
 
-use agent_fs_proto::types::etag;
+use agent_fs_proto::ids::{ETag, NodeId, Version};
 use agent_fs_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use common::{Actor, READ_WRITE_SCOPES, TestApp, routed_operations};
 use reqwest::{Method, RequestBuilder, StatusCode};
@@ -92,7 +92,7 @@ const PATH_QUERY: &[(&str, &str)] = &[("path", "/a")];
 const FILE_QUERY: &[(&str, &str)] = &[("path", FILE_PATH)];
 
 fn write_cases() -> Vec<ScopeCase> {
-    let if_match = etag(Uuid::nil(), 1);
+    let if_match = ETag::current(NodeId::new(Uuid::nil()), Version::new(1)).to_string();
     vec![
         ScopeCase::file(Method::PUT, READ_ONLY),
         ScopeCase::file(Method::DELETE, READ_ONLY),

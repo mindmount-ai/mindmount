@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use agent_fs_proto::api::WriteBatchItem;
+use agent_fs_proto::ids::{CarrierId, ChangeId, NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use sqlx::{Connection, PgConnection};
-use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::config::Limits;
@@ -161,7 +161,7 @@ struct Prepared<'a> {
     item: &'a WriteBatchItem,
     resolved: &'a Resolved,
     sha: Sha256,
-    existing: Option<Uuid>,
+    existing: Option<NodeId>,
 }
 
 impl Prepared<'_> {
@@ -181,12 +181,12 @@ async fn locked_versions(
     conn: &mut PgConnection,
     tenant: TenantId,
     resolved: &[Resolved],
-) -> AppResult<HashMap<Uuid, i64>> {
-    let ids: Vec<Uuid> = resolved
+) -> AppResult<HashMap<NodeId, Version>> {
+    let ids: Vec<NodeId> = resolved
         .iter()
         .filter_map(|r| r.node.as_ref().map(|node| node.id))
         .collect();
-    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+    let rows: Vec<(NodeId, Version)> = sqlx::query_as(
         "SELECT id, version FROM nodes WHERE tenant_id = $1 AND id = ANY($2) FOR UPDATE",
     )
     .bind(tenant)
@@ -274,7 +274,7 @@ async fn write_locked_batch(
             .node
             .as_ref()
             .and_then(|node| Some((node.id, *versions.get(&node.id)?)));
-        Precondition::if_version(item.if_version)
+        Precondition::if_version(item.if_version.map(Version::new))
             .check(current)
             .map_err(at(index))?;
     }
@@ -297,7 +297,7 @@ async fn write_locked_batch(
         })
         .collect();
     let node_ids = write_nodes(conn, op.tenant, &op.ctx, items, resolved, &prepared).await?;
-    let nodes: HashMap<Uuid, NodeRow> = fetch_nodes(conn, op.tenant, &node_ids)
+    let nodes: HashMap<NodeId, NodeRow> = fetch_nodes(conn, op.tenant, &node_ids)
         .await?
         .into_iter()
         .map(|node| (node.id, node))
@@ -320,7 +320,7 @@ async fn write_nodes(
     items: &[WriteBatchItem],
     resolved: &[Resolved],
     prepared: &[Prepared<'_>],
-) -> AppResult<Vec<Uuid>> {
+) -> AppResult<Vec<NodeId>> {
     let (updates, inserts): (Vec<&Prepared>, Vec<&Prepared>) =
         prepared.iter().partition(|p| p.existing.is_some());
     let mut savepoint = conn.begin().await?;
@@ -355,7 +355,7 @@ async fn apply_writes(
     request: &RequestContext,
     updates: &[&Prepared<'_>],
     inserts: &[&Prepared<'_>],
-) -> Result<HashMap<String, Uuid>, sqlx::Error> {
+) -> Result<HashMap<String, NodeId>, sqlx::Error> {
     apply_updates(conn, tenant, request, updates).await?;
     apply_inserts(conn, tenant, request, inserts).await
 }
@@ -369,7 +369,7 @@ async fn apply_updates(
     if updates.is_empty() {
         return Ok(());
     }
-    let ids: Vec<Uuid> = updates.iter().filter_map(|p| p.existing).collect();
+    let ids: Vec<NodeId> = updates.iter().filter_map(|p| p.existing).collect();
     let contents: Vec<&str> = updates.iter().map(|p| p.item.content.as_str()).collect();
     let shas: Vec<Sha256> = updates.iter().map(|p| p.sha).collect();
     let sizes: Vec<i64> = updates.iter().map(|p| p.size()).collect();
@@ -409,7 +409,7 @@ async fn apply_inserts(
     tenant: TenantId,
     request: &RequestContext,
     inserts: &[&Prepared<'_>],
-) -> Result<HashMap<String, Uuid>, sqlx::Error> {
+) -> Result<HashMap<String, NodeId>, sqlx::Error> {
     if inserts.is_empty() {
         return Ok(HashMap::new());
     }
@@ -417,7 +417,7 @@ async fn apply_inserts(
         .iter()
         .map(|p| p.resolved.physical.as_str())
         .collect();
-    let carriers: Vec<Uuid> = inserts.iter().map(|p| p.resolved.carrier_id).collect();
+    let carriers: Vec<CarrierId> = inserts.iter().map(|p| p.resolved.carrier_id).collect();
     let contents: Vec<&str> = inserts.iter().map(|p| p.item.content.as_str()).collect();
     let shas: Vec<Sha256> = inserts.iter().map(|p| p.sha).collect();
     let sizes: Vec<i64> = inserts.iter().map(|p| p.size()).collect();
@@ -428,7 +428,7 @@ async fn apply_inserts(
         .iter()
         .map(|p| p.item.external_key.as_deref())
         .collect();
-    let rows: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    let rows: Vec<(String, NodeId)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO nodes ({NEW_FILE_COLUMNS})
          SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, NULL::bytea, u.sha, u.size, u.media,
                 coalesce(u.meta, '{{}}'::jsonb), $10, $10
@@ -458,8 +458,8 @@ async fn record_batch(
     tenant: TenantId,
     request: &RequestContext,
     prepared: &[Prepared<'_>],
-    node_ids: &[Uuid],
-    nodes: &HashMap<Uuid, NodeRow>,
+    node_ids: &[NodeId],
+    nodes: &HashMap<NodeId, NodeRow>,
 ) -> AppResult<()> {
     let records: Vec<ChangeRecord> = prepared
         .iter()
@@ -475,7 +475,7 @@ async fn record_batch(
             )
         })
         .collect();
-    let change_ids: HashMap<Uuid, i64> = record_changes(conn, tenant, request, &records)
+    let change_ids: HashMap<NodeId, ChangeId> = record_changes(conn, tenant, request, &records)
         .await?
         .into_iter()
         .collect();

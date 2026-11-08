@@ -3,11 +3,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use agent_fs_proto::error::{ApiError, ErrorCode};
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::{FsPath, PathError};
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use uuid::Uuid;
 
 tokio::task_local! {
     /// Set per request by the request-id middleware; read when rendering errors.
@@ -67,11 +67,11 @@ pub struct Obstruction {
     /// other paths can be physical locations behind a link the caller cannot see.
     pub requested: FsPath,
     /// Carriers of the links followed on the way, which must all be readable.
-    pub link_carriers: Vec<Uuid>,
+    pub link_carriers: Vec<CarrierId>,
     /// The physical path the request reached through those links.
     pub physical: FsPath,
     /// Carrier of the node that caused the error.
-    pub node_carrier: Uuid,
+    pub node_carrier: CarrierId,
     /// Physical path of the node that caused the error.
     pub path: FsPath,
     /// The batch item the error names. Set from `AppError::item_index` when the error is
@@ -384,9 +384,9 @@ mod tests {
     fn obstruction_at(node_path: &str) -> Obstruction {
         Obstruction {
             requested: path("/a/b/c"),
-            link_carriers: vec![Uuid::new_v4()],
+            link_carriers: vec![CarrierId::new_v4()],
             physical: path("/a/b/c"),
-            node_carrier: Uuid::new_v4(),
+            node_carrier: CarrierId::new_v4(),
             path: path(node_path),
             item_index: None,
         }

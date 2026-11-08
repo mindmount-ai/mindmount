@@ -1,4 +1,5 @@
 use agent_fs_proto::api::{ChangesResponse, RestoreRequest, VersionsResponse};
+use agent_fs_proto::ids::{ChangeId, NodeId};
 use agent_fs_proto::types::ChangeOp;
 use agent_fs_proto::wire::{ChangesQuery, VersionsQuery};
 use axum::Json;
@@ -36,7 +37,7 @@ pub async fn changes_handler(
         until: query.until,
         actor: query.actor,
         op: query.op,
-        cursor: query.cursor,
+        cursor: query.cursor.map(ChangeId::new),
         limit: bounded(query.limit, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT),
     };
     Ok(Json(list_changes(&state, tenant, &caller, &filter).await?))
@@ -55,7 +56,14 @@ pub async fn versions_handler(
 ) -> AppResult<Json<VersionsResponse>> {
     let path = query.path.as_deref().map(parse_query_path).transpose()?;
     Ok(Json(
-        list_versions(&state, tenant, &caller, path.as_ref(), query.node_id).await?,
+        list_versions(
+            &state,
+            tenant,
+            &caller,
+            path.as_ref(),
+            query.node_id.map(NodeId::new),
+        )
+        .await?,
     ))
 }
 

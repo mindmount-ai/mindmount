@@ -1,8 +1,8 @@
 use agent_fs_proto::api::MoveResponse;
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
 use super::acl::parent_carrier;
@@ -50,13 +50,13 @@ struct Rebase<'a> {
     source: &'a FsPath,
     destination: &'a FsPath,
     /// Carriers inside the subtree: they keep their entries and their nodes.
-    inner_carriers: Vec<Uuid>,
+    inner_carriers: Vec<CarrierId>,
     /// The carrier every other moved node inherits from at the destination.
-    destination_carrier: Uuid,
+    destination_carrier: CarrierId,
 }
 
 impl Rebase<'_> {
-    fn carrier_after(&self, carrier: Uuid) -> Uuid {
+    fn carrier_after(&self, carrier: CarrierId) -> CarrierId {
         if self.inner_carriers.contains(&carrier) {
             carrier
         } else {
@@ -120,7 +120,7 @@ async fn any_descendant(
     conn: &mut PgConnection,
     tenant: TenantId,
     root: &FsPath,
-) -> AppResult<Option<(Uuid, String)>> {
+) -> AppResult<Option<(CarrierId, String)>> {
     let (lower, upper) = root.descendant_bounds();
     sqlx::query_as(
         "SELECT acl_node_id, path FROM nodes WHERE tenant_id = $1 AND path > $2 AND path < $3
@@ -245,7 +245,7 @@ async fn reject_link_inside_its_target(
 ) -> AppResult<()> {
     let root = &destination.physical;
     let (lower, upper) = root.descendant_bounds();
-    let pairs: Vec<(String, String, Uuid)> = sqlx::query_as(LINKS_IN_SUBTREE_SQL)
+    let pairs: Vec<(String, String, CarrierId)> = sqlx::query_as(LINKS_IN_SUBTREE_SQL)
         .bind(tenant)
         .bind(root.as_str())
         .bind(&lower)
@@ -370,8 +370,8 @@ async fn move_locked(
         destination: &destination.physical,
         inner_carriers: rows
             .iter()
-            .filter(|row| row.id == row.acl_node_id)
-            .map(|row| row.id)
+            .filter(|row| row.id.as_carrier() == row.acl_node_id)
+            .map(|row| row.acl_node_id)
             .collect(),
         destination_carrier: carrier,
     };
@@ -446,7 +446,7 @@ async fn destination_carrier(
     destination: &Resolved,
     replaced: Option<&NodeRow>,
     max_hops: u8,
-) -> AppResult<Uuid> {
+) -> AppResult<CarrierId> {
     match replaced {
         Some(file) if file.is_carrier() => {
             parent_carrier(conn, tenant, &destination.physical, max_hops).await
@@ -484,15 +484,17 @@ async fn remember_move(
 #[cfg(test)]
 mod tests {
     use agent_fs_proto::error::ErrorCode;
+    use agent_fs_proto::ids::NodeId;
+    use uuid::Uuid;
 
     use super::*;
 
     fn row(path: String) -> SubtreeRow {
         SubtreeRow {
-            id: Uuid::nil(),
+            id: NodeId::new(Uuid::nil()),
             path,
             kind: NodeKind::File,
-            acl_node_id: Uuid::nil(),
+            acl_node_id: CarrierId::new(Uuid::nil()),
             content_sha256: None,
             size_bytes: None,
         }

@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::node::{NodeRow, SnapshotPolicy, fetch_nodes_at};
 use crate::error::{AppError, AppResult, Obstruction};
@@ -21,7 +21,7 @@ pub struct TraversedLink {
     /// The link's own physical path.
     pub link_path: FsPath,
     /// The link's carrier: the caller must be able to read it to use the route.
-    pub link_carrier: Uuid,
+    pub link_carrier: CarrierId,
 }
 
 /// Where a requested path leads, read in the transaction that resolved it.
@@ -35,7 +35,7 @@ pub struct Resolved {
     pub node: Option<NodeRow>,
     /// The carrier of the deepest existing node on `physical`'s chain (the node itself when
     /// it exists): its ACL governs the path, and a new node there inherits it.
-    pub carrier_id: Uuid,
+    pub carrier_id: CarrierId,
     /// Whether a write at `physical` records a snapshot: the nearest anchor with a set policy
     /// decides, and it is false when no anchor sets one.
     pub keeps_snapshots: bool,
@@ -46,7 +46,7 @@ pub struct Resolved {
 impl Resolved {
     /// Names the node (its carrier and physical path) that makes a request on this route
     /// fail structurally, so callers who cannot see it get `not_found` instead.
-    pub fn obstruction(&self, node_carrier: Uuid, path: FsPath) -> Obstruction {
+    pub fn obstruction(&self, node_carrier: CarrierId, path: FsPath) -> Obstruction {
         route_obstruction(
             &self.requested,
             &self.traversed_links,
@@ -61,7 +61,7 @@ fn route_obstruction(
     requested: &FsPath,
     traversed_links: &[TraversedLink],
     physical: &FsPath,
-    node_carrier: Uuid,
+    node_carrier: CarrierId,
     path: FsPath,
 ) -> Obstruction {
     Obstruction {
@@ -109,7 +109,7 @@ enum ChainOutcome {
     Follow { link: TraversedLink, target: FsPath },
     /// The path's own row, if any, is the caller's to take from the rows.
     Done {
-        carrier_id: Uuid,
+        carrier_id: CarrierId,
         keeps_snapshots: bool,
     },
 }
@@ -292,6 +292,7 @@ pub async fn resolve_each(
 #[cfg(test)]
 mod tests {
     use agent_fs_proto::error::ErrorCode;
+    use agent_fs_proto::ids::{NodeId, Version};
     use chrono::Utc;
 
     use super::*;
@@ -301,9 +302,9 @@ mod tests {
         FsPath::parse(raw).unwrap()
     }
 
-    fn node(path: &str, kind: NodeKind, carrier: Uuid, snapshots: SnapshotPolicy) -> NodeRow {
+    fn node(path: &str, kind: NodeKind, carrier: CarrierId, snapshots: SnapshotPolicy) -> NodeRow {
         NodeRow {
-            id: Uuid::new_v4(),
+            id: NodeId::new_v4(),
             path: path.to_owned(),
             kind,
             target_id: None,
@@ -315,7 +316,7 @@ mod tests {
             content_sha256: None,
             size_bytes: None,
             media_type: None,
-            version: 1,
+            version: Version::new(1),
             snapshots,
             metadata: serde_json::Value::Null,
             created_by: "t".into(),
@@ -342,7 +343,7 @@ mod tests {
 
     #[test]
     fn a_file_on_the_way_is_not_a_directory_obstructed_by_that_file() {
-        let root = Uuid::new_v4();
+        let root = CarrierId::new_v4();
         let rows = rows(vec![
             node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
             node("/f.md", NodeKind::File, root, SnapshotPolicy::Inherit),
@@ -356,7 +357,7 @@ mod tests {
 
     #[test]
     fn links_are_followed_on_the_way_and_at_the_end_only_when_asked() {
-        let root = Uuid::new_v4();
+        let root = CarrierId::new_v4();
         let mut link = node("/l", NodeKind::Link, root, SnapshotPolicy::Inherit);
         link.target = Some(LinkTarget {
             path: p("/t"),
@@ -385,7 +386,7 @@ mod tests {
 
     #[test]
     fn the_nearest_carrier_and_the_nearest_set_snapshot_policy_win() {
-        let (root, team) = (Uuid::new_v4(), Uuid::new_v4());
+        let (root, team) = (CarrierId::new_v4(), CarrierId::new_v4());
         let rows = rows(vec![
             node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
             node("/team", NodeKind::Dir, team, SnapshotPolicy::On),

@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::listing::has_readable_descendant;
 use super::node::{LinkTarget, NodeRow};
@@ -43,7 +43,7 @@ async fn carrier_perm(
     conn: &mut PgConnection,
     tenant: TenantId,
     caller: &Caller,
-    carrier: Uuid,
+    carrier: CarrierId,
 ) -> AppResult<Perm> {
     if caller.bypasses_acl() {
         return Ok(Perm {
@@ -107,9 +107,9 @@ pub async fn check(
 /// permission and the readable-carrier set are queried at most once.
 #[derive(Debug, Default)]
 struct PermCache {
-    perms: HashMap<Uuid, Perm>,
+    perms: HashMap<CarrierId, Perm>,
     /// `readable_carrier_ids`, once looked up.
-    readable: Option<Option<Arc<[Uuid]>>>,
+    readable: Option<Option<Arc<[CarrierId]>>>,
 }
 
 impl PermCache {
@@ -118,7 +118,7 @@ impl PermCache {
         conn: &mut PgConnection,
         tenant: TenantId,
         caller: &Caller,
-        carrier: Uuid,
+        carrier: CarrierId,
     ) -> AppResult<Perm> {
         if let Some(perm) = self.perms.get(&carrier) {
             return Ok(*perm);
@@ -133,7 +133,7 @@ impl PermCache {
         conn: &mut PgConnection,
         tenant: TenantId,
         caller: &Caller,
-    ) -> AppResult<Option<Arc<[Uuid]>>> {
+    ) -> AppResult<Option<Arc<[CarrierId]>>> {
         if let Some(readable) = &self.readable {
             return Ok(readable.clone());
         }
@@ -171,18 +171,25 @@ impl<'a> Access<'a> {
     }
 
     /// The caller's permission on one carrier: its ACL entries capped by the token's scopes.
-    pub async fn perm(&mut self, conn: &mut PgConnection, carrier: Uuid) -> AppResult<Perm> {
+    pub async fn perm(&mut self, conn: &mut PgConnection, carrier: CarrierId) -> AppResult<Perm> {
         self.perms
             .perm(conn, self.tenant, self.caller, carrier)
             .await
     }
 
-    pub async fn can_read(&mut self, conn: &mut PgConnection, carrier: Uuid) -> AppResult<bool> {
+    pub async fn can_read(
+        &mut self,
+        conn: &mut PgConnection,
+        carrier: CarrierId,
+    ) -> AppResult<bool> {
         Ok(self.perm(conn, carrier).await?.read)
     }
 
     /// The carriers the caller may read (`None`: no filter).
-    pub async fn readable(&mut self, conn: &mut PgConnection) -> AppResult<Option<Arc<[Uuid]>>> {
+    pub async fn readable(
+        &mut self,
+        conn: &mut PgConnection,
+    ) -> AppResult<Option<Arc<[CarrierId]>>> {
         self.perms.readable(conn, self.tenant, self.caller).await
     }
 
@@ -442,7 +449,7 @@ impl<'a> Access<'a> {
         conn: &mut PgConnection,
         rows: &[SubtreeRow],
     ) -> AppResult<()> {
-        let carriers: HashSet<Uuid> = rows.iter().map(|row| row.acl_node_id).collect();
+        let carriers: HashSet<CarrierId> = rows.iter().map(|row| row.acl_node_id).collect();
         for carrier in carriers {
             if !self.perm(conn, carrier).await?.write {
                 return Err(AppError::forbidden("part of the subtree is not writable"));
@@ -490,14 +497,14 @@ pub async fn readable_carrier_ids(
     conn: &mut PgConnection,
     tenant: TenantId,
     caller: &Caller,
-) -> AppResult<Option<Vec<Uuid>>> {
+) -> AppResult<Option<Vec<CarrierId>>> {
     if caller.bypasses_acl() {
         return Ok(None);
     }
     if !caller.scopes.read {
         return Ok(Some(Vec::new()));
     }
-    let ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    let ids: Vec<CarrierId> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT acl_node_id FROM acl_entries WHERE tenant_id = $1 AND can_read AND {}",
         principal_match(2, 3)
     )))
@@ -511,6 +518,6 @@ pub async fn readable_carrier_ids(
 }
 
 /// Whether `carrier` is among the readable carriers (`None`: no filter).
-pub(crate) fn is_readable(readable: Option<&[Uuid]>, carrier: Uuid) -> bool {
+pub(crate) fn is_readable(readable: Option<&[CarrierId]>, carrier: CarrierId) -> bool {
     readable.is_none_or(|ids| ids.contains(&carrier))
 }

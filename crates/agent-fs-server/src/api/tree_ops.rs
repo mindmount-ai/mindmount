@@ -2,7 +2,7 @@ use agent_fs_proto::api::{
     DeleteFolderRequest, DeleteFolderResponse, EditRequest, MoveRequest, MoveResponse,
     SetMetadataRequest,
 };
-use agent_fs_proto::types::parse_etag;
+use agent_fs_proto::ids::ETag;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -31,7 +31,8 @@ fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
             "target_if_match needs overwrite: true",
         ));
     }
-    parse_etag(tag)
+    ETag::from(tag)
+        .current_version()
         .map(|(node_id, version)| Precondition::IfMatch { node_id, version })
         .ok_or_else(|| AppError::invalid_request("malformed target_if_match"))
 }

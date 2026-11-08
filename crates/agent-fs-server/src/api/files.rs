@@ -1,8 +1,8 @@
 use std::fmt::Display;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use agent_fs_proto::ids::{ChangeId, ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{etag, snapshot_etag};
 use agent_fs_proto::wire::{EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -13,7 +13,6 @@ use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sqlx::{PgConnection, Postgres, Transaction};
-use uuid::Uuid;
 
 use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
@@ -229,7 +228,7 @@ pub enum Redirect {
 pub struct ReadQuery {
     pub redirect: Option<Redirect>,
     /// Serve the snapshot this change took of the file now at the path.
-    pub at_change: Option<i64>,
+    pub at_change: Option<ChangeId>,
 }
 
 /// Which content of the file at a path a read serves.
@@ -238,12 +237,12 @@ enum ReadTarget<'a> {
     /// The snapshot that change `change_id` took of the file now at `path`.
     Snapshot {
         path: &'a FsPath,
-        change_id: i64,
+        change_id: ChangeId,
     },
 }
 
 impl<'a> ReadTarget<'a> {
-    fn new(path: &'a FsPath, at_change: Option<i64>) -> Self {
+    fn new(path: &'a FsPath, at_change: Option<ChangeId>) -> Self {
         match at_change {
             Some(change_id) => Self::Snapshot { path, change_id },
             None => Self::Live(path),
@@ -275,7 +274,7 @@ enum FileRead {
     Content(Box<FileContent>),
     /// The client already holds the representation with this ETag.
     NotModified {
-        etag: String,
+        etag: ETag,
     },
 }
 
@@ -286,14 +285,14 @@ struct FileContent {
     /// size for a blob. Headers and ranges use this, never a separately read value.
     size: u64,
     range: Option<ByteRange>,
-    /// The live file's `etag`, or a snapshot's `snapshot_etag`.
-    etag: String,
+    /// The live file's `ETag::current`, or a snapshot's `ETag::snapshot`.
+    etag: ETag,
 }
 
 /// Where the bytes of a read are stored.
 enum StoredBody {
     /// The live file's inline text, loaded only when the body is served.
-    LiveInline(Uuid),
+    LiveInline(NodeId),
     Inline(String),
     Blob(Sha256),
     /// A snapshot row that holds neither text nor a blob.
@@ -302,7 +301,7 @@ enum StoredBody {
 
 /// What a read serves, known before any content loads, so a conditional request loads none.
 struct ContentSource {
-    etag: String,
+    etag: ETag,
     recorded_size: u64,
     body: StoredBody,
 }
@@ -310,7 +309,7 @@ struct ContentSource {
 impl ContentSource {
     fn from_node(node: &NodeRow) -> Self {
         Self {
-            etag: etag(node.id, node.version),
+            etag: ETag::current(node.id, node.version),
             recorded_size: node.size_bytes.unwrap_or(0) as u64,
             body: match &node.blob_sha256 {
                 None => StoredBody::LiveInline(node.id),
@@ -326,7 +325,7 @@ impl ContentSource {
             (None, None) => StoredBody::Missing,
         };
         Self {
-            etag: snapshot_etag(snapshot.node_id, snapshot.change_id),
+            etag: ETag::snapshot(snapshot.node_id, snapshot.change_id),
             recorded_size: snapshot.size_bytes as u64,
             body,
         }
@@ -380,7 +379,7 @@ async fn snapshot_source(
     access: &mut Access<'_>,
     node: &NodeRow,
     path: &FsPath,
-    change_id: i64,
+    change_id: ChangeId,
 ) -> AppResult<ContentSource> {
     let snapshot = visible_snapshot(conn, access, change_id)
         .await?
@@ -452,7 +451,7 @@ fn file_headers(response: &mut Response, content: &FileContent) {
             headers.insert(name, value);
         }
     };
-    set(headers, header::ETAG, content.etag.clone());
+    set(headers, header::ETAG, content.etag.as_str().to_owned());
     set(
         headers,
         header::CONTENT_TYPE,
@@ -599,8 +598,8 @@ pub struct AppendQuery {
 /// The version an append was asked to extend.
 #[derive(Clone, Copy)]
 struct AppendBase {
-    node_id: Uuid,
-    version: i64,
+    node_id: NodeId,
+    version: Version,
 }
 
 struct AppendRequest<'a> {

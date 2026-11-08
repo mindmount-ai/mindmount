@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
+use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{is_readable, readable_carrier_ids};
 use super::audit::{
@@ -100,7 +100,7 @@ impl WriteOutcome {
 
 /// A node under a new file's path, preferring one the caller can read.
 pub struct NodeBelow {
-    pub carrier: Uuid,
+    pub carrier: CarrierId,
     pub path: FsPath,
 }
 
@@ -111,7 +111,7 @@ pub async fn nodes_below(
     conn: &mut PgConnection,
     tenant: TenantId,
     new_paths: &[&FsPath],
-    readable: Option<&[Uuid]>,
+    readable: Option<&[CarrierId]>,
 ) -> AppResult<HashMap<String, NodeBelow>> {
     if new_paths.is_empty() {
         return Ok(HashMap::new());
@@ -121,7 +121,7 @@ pub async fn nodes_below(
         .map(|path| path.descendant_bounds())
         .unzip();
     let raw: Vec<&str> = new_paths.iter().map(|path| path.as_str()).collect();
-    let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
+    let rows: Vec<(String, CarrierId, String)> = sqlx::query_as(
         "SELECT u.p, d.acl_node_id, d.path
          FROM unnest($2::text[], $3::text[], $4::text[]) AS u(p, lo, hi)
          CROSS JOIN LATERAL (
@@ -156,7 +156,7 @@ pub async fn node_below(
     conn: &mut PgConnection,
     tenant: TenantId,
     path: &FsPath,
-    readable: Option<&[Uuid]>,
+    readable: Option<&[CarrierId]>,
 ) -> AppResult<Option<NodeBelow>> {
     Ok(nodes_below(conn, tenant, &[path], readable)
         .await?
@@ -169,7 +169,7 @@ pub async fn node_below(
 pub fn reject_nodes_below(
     resolved: &Resolved,
     below: Option<&NodeBelow>,
-    readable: Option<&[Uuid]>,
+    readable: Option<&[CarrierId]>,
 ) -> AppResult<()> {
     let Some(node) = below else {
         return Ok(());
@@ -304,10 +304,10 @@ async fn upsert_node(
     request: &RequestContext,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
-    existing: Option<Uuid>,
+    existing: Option<NodeId>,
     content: &StoredContent<'_>,
-) -> AppResult<Uuid> {
-    let written: Result<Uuid, sqlx::Error> = match existing {
+) -> AppResult<NodeId> {
+    let written: Result<NodeId, sqlx::Error> = match existing {
         Some(id) => {
             sqlx::query_scalar(
                 "UPDATE nodes SET content = $3, blob_sha256 = $4, content_sha256 = $5, size_bytes = $6,

@@ -42,9 +42,10 @@ pub fn idempotency_key(headers: &HeaderMap) -> AppResult<Option<Uuid>> {
         .transpose()
 }
 
-/// `outcome`, or the result recorded under the request's key for this same `keyed` operation when
-/// the operation failed the way a retry of a completed operation fails. Keys are looked up
-/// only on that path, and only once the caller's access to every path it names is settled.
+/// `outcome`, or the result recorded under the request's key for this same `keyed` operation
+/// when the operation failed the way a retry of a completed operation fails. Keys are looked
+/// up only on that path, and only once the caller's access to every path it names is
+/// settled.
 pub async fn or_replay(
     state: &AppState,
     op: &Operation,
@@ -66,10 +67,10 @@ pub async fn or_replay(
 
 /// The recorded answer as the operation first gave it: a `PUT`'s entry with its `ETag`
 /// header, a move's result, or a delete's bare status.
-fn replayed(remembered: Remembered, operation: KeyedOperation<'_>) -> AppResult<Response> {
+fn replayed(remembered: Remembered, keyed: KeyedOperation<'_>) -> AppResult<Response> {
     let Remembered { outcome, body } = remembered;
     let status = success_status(outcome);
-    Ok(match operation {
+    Ok(match keyed {
         KeyedOperation::Put(_) | KeyedOperation::Append(_) => {
             entry_response(status, stored_body(body)?)
         }

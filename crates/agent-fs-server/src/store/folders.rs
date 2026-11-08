@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
 use agent_fs_proto::api::DeleteFolderResponse;
+use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
@@ -70,7 +70,7 @@ async fn links_into_from_outside(
         .fetch_all(&mut *conn)
         .await
         .db("links_into_from_outside")?;
-    let inside: HashSet<Uuid> = rows.iter().map(|row| row.id).collect();
+    let inside: HashSet<NodeId> = rows.iter().map(|row| row.id).collect();
     Ok(links
         .into_iter()
         .filter(|link| !inside.contains(&link.id))

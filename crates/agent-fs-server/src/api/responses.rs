@@ -1,5 +1,6 @@
 //! Response builders shared by the handlers.
 
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::types::EntryMeta;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -40,11 +41,11 @@ pub fn ndjson<T: Serialize>(lines: &[T]) -> AppResult<Response> {
 }
 
 /// `304 Not Modified` for a client that already holds `etag`.
-pub fn not_modified_response(etag: &str) -> Response {
+pub fn not_modified_response(etag: &ETag) -> Response {
     let mut response = StatusCode::NOT_MODIFIED.into_response();
     response.headers_mut().insert(
         header::ETAG,
-        HeaderValue::from_str(etag).expect("etag is ASCII"),
+        HeaderValue::from_str(etag.as_str()).expect("etag is ASCII"),
     );
     response
 }

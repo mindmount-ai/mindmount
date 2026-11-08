@@ -4,10 +4,10 @@ use agent_fs_proto::api::{
     ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary, ReadBatchTarget,
 };
 use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -195,9 +195,9 @@ async fn readable_file(
 async fn inline_lengths(
     conn: &mut PgConnection,
     tenant: TenantId,
-    ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, usize>> {
-    let rows: Vec<(Uuid, i32)> = sqlx::query_as(
+    ids: &[NodeId],
+) -> AppResult<HashMap<NodeId, usize>> {
+    let rows: Vec<(NodeId, i32)> = sqlx::query_as(
         "SELECT id, octet_length(content) FROM nodes
          WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
     )
@@ -216,9 +216,9 @@ async fn inline_lengths(
 async fn inline_contents(
     conn: &mut PgConnection,
     tenant: TenantId,
-    ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, String>> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+    ids: &[NodeId],
+) -> AppResult<HashMap<NodeId, String>> {
+    let rows: Vec<(NodeId, String)> = sqlx::query_as(
         "SELECT id, content FROM nodes
          WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
     )
@@ -255,7 +255,7 @@ impl Candidate<'_> {
         }
     }
 
-    fn inline_id(&self) -> Option<Uuid> {
+    fn inline_id(&self) -> Option<NodeId> {
         match self {
             Self::Entry {
                 node,
@@ -266,7 +266,7 @@ impl Candidate<'_> {
         }
     }
 
-    fn into_line(self, contents: &mut HashMap<Uuid, String>) -> ReadBatchLine {
+    fn into_line(self, contents: &mut HashMap<NodeId, String>) -> ReadBatchLine {
         match self {
             Self::Failed(path, code) => failed_item(&path, code),
             Self::Entry {
@@ -304,7 +304,7 @@ async fn fill_lines(
             None => false,
         })
         .count();
-    let ids: Vec<Uuid> = candidates[..fitting]
+    let ids: Vec<NodeId> = candidates[..fitting]
         .iter()
         .filter_map(Candidate::inline_id)
         .collect();
@@ -368,7 +368,7 @@ async fn read_paths(
         };
         outcomes.push(outcome);
     }
-    let file_ids: Vec<Uuid> = outcomes
+    let file_ids: Vec<NodeId> = outcomes
         .iter()
         .filter_map(|outcome| outcome.as_ref().ok().map(|(node, _)| node.id))
         .collect();

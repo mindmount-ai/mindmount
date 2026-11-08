@@ -1,5 +1,6 @@
 use crate::common;
 
+use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::auth::Caller;
 use agent_fs_server::blobs::BlobKey;
@@ -9,7 +10,6 @@ use agent_fs_server::store::audit::{
 use agent_fs_server::store::blob_rows::claim_blob;
 use agent_fs_server::store::ids::Sha256;
 use common::TestApp;
-use uuid::Uuid;
 
 #[tokio::test]
 async fn records_changes_and_snapshots() {
@@ -18,8 +18,8 @@ async fn records_changes_and_snapshots() {
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let request = RequestContext::new(&Caller::root(), Some(serde_json::json!({"k": "v"})));
     let path = FsPath::parse("/a.md").unwrap();
-    let node = Uuid::new_v4();
-    let carrier = Uuid::new_v4();
+    let node = NodeId::new_v4();
+    let carrier = CarrierId::new_v4();
     let change_id = record_change(
         &mut tx,
         tenant,

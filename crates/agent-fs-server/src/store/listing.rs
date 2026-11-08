@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, ListResponse, NodeKind};
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::Access;
 use super::node::{LinkTarget, NodeRow, fetch_nodes_at, has_descendants};
@@ -72,7 +72,7 @@ pub async fn list_children(
     conn: &mut PgConnection,
     tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[Uuid]>,
+    readable: Option<&[CarrierId]>,
     after: Option<&str>,
     limit: usize,
 ) -> AppResult<Vec<ListedChild>> {
@@ -156,7 +156,7 @@ async fn existing_folders(
     conn: &mut PgConnection,
     tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[Uuid]>,
+    readable: Option<&[CarrierId]>,
     candidates: &[String],
 ) -> AppResult<Vec<String>> {
     let mut names = Vec::new();
@@ -260,7 +260,7 @@ pub async fn has_readable_descendant(
     conn: &mut PgConnection,
     tenant: TenantId,
     folder: &FsPath,
-    readable: Option<&[Uuid]>,
+    readable: Option<&[CarrierId]>,
 ) -> AppResult<bool> {
     let Some(readable) = readable else {
         return has_descendants(conn, tenant, folder).await;

@@ -1,7 +1,7 @@
+use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use crate::error::{AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
@@ -28,10 +28,10 @@ pub(crate) use in_subtree;
 /// A node at or under a subtree root, with what tree operations need to check and audit it.
 #[derive(sqlx::FromRow)]
 pub struct SubtreeRow {
-    pub id: Uuid,
+    pub id: NodeId,
     pub path: String,
     pub kind: NodeKind,
-    pub acl_node_id: Uuid,
+    pub acl_node_id: CarrierId,
     pub content_sha256: Option<Sha256>,
     pub size_bytes: Option<i64>,
 }

@@ -1,5 +1,6 @@
+use agent_fs_proto::ids::{CarrierId, ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, NodeKind, etag};
+use agent_fs_proto::types::{EntryMeta, NodeKind};
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
@@ -50,25 +51,25 @@ impl From<SnapshotPolicy> for Option<bool> {
 #[derive(Debug, Clone)]
 pub struct LinkTarget {
     pub path: FsPath,
-    pub carrier: Uuid,
+    pub carrier: CarrierId,
     pub kind: NodeKind,
 }
 
 /// One row of `nodes` as `NODE_COLUMNS` loads it: everything but the content.
 #[derive(Debug, Clone)]
 pub struct NodeRow {
-    pub id: Uuid,
+    pub id: NodeId,
     /// The physical path, as stored.
     pub path: String,
     pub kind: NodeKind,
     /// For a link, the node it points at.
-    pub target_id: Option<Uuid>,
+    pub target_id: Option<NodeId>,
     /// The link's target, loaded with the link (`NODE_COLUMNS`); `None` for other nodes.
     pub target: Option<LinkTarget>,
     /// For a link, whether searches and tree walks go on into its target.
     pub traverse: Option<bool>,
     /// The carrier whose ACL entries govern the node; the node itself when it carries entries.
-    pub acl_node_id: Uuid,
+    pub acl_node_id: CarrierId,
     /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
     /// For a blob file, the digest naming its blob; `None` for inline content.
@@ -80,7 +81,7 @@ pub struct NodeRow {
     pub media_type: Option<String>,
     /// Starts at 1 and grows by one on every content or metadata write; with `id` it makes
     /// the ETag.
-    pub version: i64,
+    pub version: Version,
     /// For an anchor, its snapshot policy; `Inherit` on every other node.
     pub snapshots: SnapshotPolicy,
     /// The caller's JSON object for the node.
@@ -120,7 +121,7 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
 /// The target columns of `NODE_COLUMNS`, which the join sets exactly when the row is a link.
 fn link_target(row: &PgRow) -> sqlx::Result<Option<LinkTarget>> {
     let path: Option<String> = row.try_get("target_path")?;
-    let carrier: Option<Uuid> = row.try_get("target_carrier")?;
+    let carrier: Option<CarrierId> = row.try_get("target_carrier")?;
     let kind: Option<NodeKind> = row.try_get("target_kind")?;
     let (Some(path), Some(carrier), Some(kind)) = (path, carrier, kind) else {
         return Ok(None);
@@ -138,7 +139,7 @@ fn link_target(row: &PgRow) -> sqlx::Result<Option<LinkTarget>> {
 
 impl NodeRow {
     pub fn is_carrier(&self) -> bool {
-        self.acl_node_id == self.id
+        self.acl_node_id == self.id.as_carrier()
     }
 
     /// `shown_path` is the path the caller asked for (virtual when reached through a link).
@@ -148,18 +149,18 @@ impl NodeRow {
             name: shown_path.name().to_owned(),
             kind: self.kind,
             implicit: false,
-            node_id: Some(self.id),
+            node_id: Some(Uuid::from(self.id)),
             size_bytes: self.size_bytes,
             media_type: self.media_type.clone(),
-            version: Some(self.version),
-            etag: Some(etag(self.id, self.version)),
+            version: Some(self.version.get()),
+            etag: Some(ETag::current(self.id, self.version).to_string()),
             content_sha256: self.content_sha256.map(|sha| sha.to_hex()),
             created_at: Some(self.created_at),
             created_by: Some(self.created_by.clone()),
             modified_at: Some(self.modified_at),
             modified_by: Some(self.modified_by.clone()),
             can_write,
-            acl_id: Some(self.acl_node_id),
+            acl_id: Some(Uuid::from(self.acl_node_id)),
             link_target: self.target.as_ref().map(|target| target.path.clone()),
             traverse: self.traverse,
             metadata: Some(self.metadata.clone()),
@@ -183,7 +184,11 @@ pub fn nodes_at_paths_sql() -> String {
 }
 
 /// The node row `id`; an error when it does not exist.
-pub async fn fetch_node(conn: &mut PgConnection, tenant: TenantId, id: Uuid) -> AppResult<NodeRow> {
+pub async fn fetch_node(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    id: NodeId,
+) -> AppResult<NodeRow> {
     sqlx::query_as(sqlx::AssertSqlSafe(select_nodes("n.id = $2")))
         .bind(tenant)
         .bind(id)
@@ -196,7 +201,7 @@ pub async fn fetch_node(conn: &mut PgConnection, tenant: TenantId, id: Uuid) -> 
 pub(crate) async fn fetch_nodes(
     conn: &mut PgConnection,
     tenant: TenantId,
-    ids: &[Uuid],
+    ids: &[NodeId],
 ) -> AppResult<Vec<NodeRow>> {
     sqlx::query_as(sqlx::AssertSqlSafe(select_nodes("n.id = ANY($2)")))
         .bind(tenant)
@@ -226,7 +231,7 @@ pub(crate) async fn fetch_nodes_at(
 pub(crate) async fn delete_node(
     conn: &mut PgConnection,
     tenant: TenantId,
-    id: Uuid,
+    id: NodeId,
 ) -> AppResult<()> {
     sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
         .bind(tenant)
@@ -240,9 +245,9 @@ pub(crate) async fn delete_node(
 /// A link removed with the node or subtree it targets: what its `unlink` audit row needs.
 #[derive(sqlx::FromRow)]
 pub(crate) struct LinkRow {
-    pub id: Uuid,
+    pub id: NodeId,
     pub path: String,
-    pub acl_node_id: Uuid,
+    pub acl_node_id: CarrierId,
 }
 
 pub const HAS_DESCENDANTS_SQL: &str =
@@ -268,8 +273,8 @@ pub async fn has_descendants(
 pub(crate) async fn locked_version(
     conn: &mut PgConnection,
     tenant: TenantId,
-    id: Uuid,
-) -> AppResult<i64> {
+    id: NodeId,
+) -> AppResult<Version> {
     sqlx::query_scalar("SELECT version FROM nodes WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
         .bind(tenant)
         .bind(id)

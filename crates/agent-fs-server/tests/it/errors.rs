@@ -57,7 +57,7 @@ async fn a_failing_query_names_the_store_function_that_ran_it() {
     let error = agent_fs_server::store::node::fetch_node(
         &mut conn,
         agent_fs_server::store::ids::TenantId::new_v4(),
-        uuid::Uuid::new_v4(),
+        agent_fs_proto::ids::NodeId::new_v4(),
     )
     .await
     .unwrap_err();

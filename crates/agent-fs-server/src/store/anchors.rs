@@ -1,8 +1,8 @@
+use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 use serde_json::json;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
 use super::audit::{ChangeRecord, RequestContext, record_change};
@@ -20,10 +20,10 @@ pub async fn insert_anchor(
     conn: &mut PgConnection,
     tenant: TenantId,
     physical: &FsPath,
-    acl_node_id: Uuid,
+    acl_node_id: CarrierId,
     snapshots: SnapshotPolicy,
     actor: &str,
-) -> AppResult<Uuid> {
+) -> AppResult<NodeId> {
     sqlx::query_scalar(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, snapshots, created_by, modified_by)
          VALUES ($1, $2, 'dir', $3, $4, $5, $5) RETURNING id",
@@ -63,10 +63,10 @@ impl AnchorChange {
 /// The anchor at `physical` after the change: its id and carrier, and its carrier before
 /// (`None` when the change kept it).
 pub(crate) struct AnchorRecord<'a> {
-    pub anchor_id: Uuid,
+    pub anchor_id: NodeId,
     pub physical: &'a FsPath,
-    pub acl_node_id: Uuid,
-    pub old_acl_node_id: Option<Uuid>,
+    pub acl_node_id: CarrierId,
+    pub old_acl_node_id: Option<CarrierId>,
 }
 
 /// One `policy` audit row for a created, changed or removed anchor.
@@ -230,7 +230,11 @@ pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> A
     .await
 }
 
-async fn is_link_target(conn: &mut PgConnection, tenant: TenantId, node: Uuid) -> AppResult<bool> {
+async fn is_link_target(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+) -> AppResult<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND target_id = $2)",
     )

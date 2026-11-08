@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 
 use agent_fs_proto::api::{EditRequest, SetMetadataRequest};
+use agent_fs_proto::ids::Version;
 use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 
@@ -84,7 +85,8 @@ pub async fn edit_file(
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
                 let version = locked_version(tx, op.tenant, node.id).await?;
-                Precondition::if_version(edit.if_version).check(Some((node.id, version)))?;
+                Precondition::if_version(edit.if_version.map(Version::new))
+                    .check(Some((node.id, version)))?;
 
                 let text = read_text(
                     state,
@@ -168,7 +170,8 @@ pub async fn set_metadata(
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
                 let version = locked_version(tx, op.tenant, node.id).await?;
-                Precondition::if_version(body.if_version).check(Some((node.id, version)))?;
+                Precondition::if_version(body.if_version.map(Version::new))
+                    .check(Some((node.id, version)))?;
                 sqlx::query(SET_METADATA_SQL)
                     .bind(op.tenant)
                     .bind(node.id)

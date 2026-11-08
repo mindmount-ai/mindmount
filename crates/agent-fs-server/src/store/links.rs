@@ -1,8 +1,8 @@
+use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 use serde_json::json;
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::advisory_locks::lock_paths;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
@@ -114,7 +114,7 @@ async fn create_link_locked(
     }
     let target_id = target_node_id(conn, op.tenant, &op.ctx, goal).await?;
 
-    let link_id: Uuid = sqlx::query_scalar(INSERT_LINK_SQL)
+    let link_id: NodeId = sqlx::query_scalar(INSERT_LINK_SQL)
         .bind(op.tenant)
         .bind(link.physical.as_str())
         .bind(target_id)
@@ -147,7 +147,7 @@ async fn target_node_id(
     tenant: TenantId,
     request: &RequestContext,
     goal: &Resolved,
-) -> AppResult<Uuid> {
+) -> AppResult<NodeId> {
     if let Some(node) = &goal.node {
         return Ok(node.id);
     }

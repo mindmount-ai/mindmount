@@ -3,7 +3,7 @@ use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use agent_fs_proto::api::TenantSettings;
-use uuid::Uuid;
+use agent_fs_proto::ids::NodeId;
 
 use crate::config::TenantDefaults;
 use crate::db::{Db, scope_to_tenant};
@@ -121,7 +121,7 @@ async fn create(db: &Db, external_id: &str) -> AppResult<TenantId> {
     };
 
     scope_to_tenant(&mut tx, tenant).await?;
-    let root = Uuid::new_v4();
+    let root = NodeId::new_v4();
     sqlx::query(
         "INSERT INTO nodes (tenant_id, id, path, kind, acl_node_id, created_by, modified_by)
          VALUES ($1, $2, '/', 'dir', $2, $3, $3)",

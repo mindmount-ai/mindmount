@@ -10,11 +10,11 @@ pub use self::grep::grep;
 use std::sync::Arc;
 use std::time::Instant;
 
+use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES};
 use agent_fs_proto::types::NodeKind;
 use globset::{GlobBuilder, GlobMatcher};
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use super::access::{Access, check_requested_path, paths_allow};
 use super::budget::{BudgetOutcome, limit_statement_time, ran_out_of_time, within_budget};
@@ -41,7 +41,7 @@ pub(crate) struct SearchRoot<'a> {
     /// The access check that opened the root, kept for the search's own checks.
     pub access: Access<'a>,
     /// The carriers the caller may read (`None`: no filter).
-    pub readable: Option<Arc<[Uuid]>>,
+    pub readable: Option<Arc<[CarrierId]>>,
 }
 
 /// Scopes reachable from the root through readable `traverse` links to folders, at most
@@ -91,7 +91,7 @@ LIMIT $8
 
 /// A row of `SCOPES_SQL`: physical path, virtual path, bounds, and the link target's
 /// carrier (`None` for the root).
-type ScopeRow = (String, String, String, String, Option<Uuid>);
+type ScopeRow = (String, String, String, String, Option<CarrierId>);
 
 /// Opens the folder a search starts from, in the concealment order: the token's `paths` on
 /// the requested path, the route (links on the way, `paths` on the physical path), then the
@@ -180,7 +180,7 @@ async fn scope_verdict(
     conn: &mut PgConnection,
     root: &mut SearchRoot<'_>,
     scope: &SearchScope,
-    target_carrier: Option<Uuid>,
+    target_carrier: Option<CarrierId>,
     deadline: Instant,
 ) -> AppResult<ScopeVerdict> {
     if !paths_allow(root.access.caller, &[&scope.physical, &scope.virtual_path]) {
