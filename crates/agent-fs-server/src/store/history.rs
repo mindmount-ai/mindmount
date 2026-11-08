@@ -145,7 +145,7 @@ pub async fn list_changes(
     let next_cursor = rows.last().filter(|_| has_more).map(|row| row.id);
 
     let mut changes = Vec::with_capacity(rows.len());
-    let scope = Scope {
+    let scope = ChangeScope {
         path: &resolved.physical,
         recursive: filter.recursive,
     };
@@ -170,12 +170,12 @@ fn change_log_out_of_time() -> AppError {
 }
 
 /// The queried physical path, and whether its descendants count too.
-struct Scope<'a> {
+struct ChangeScope<'a> {
     path: &'a FsPath,
     recursive: bool,
 }
 
-impl Scope<'_> {
+impl ChangeScope<'_> {
     fn contains(&self, path: &FsPath) -> bool {
         path == self.path || (self.recursive && path.is_same_or_descendant_of(self.path))
     }
@@ -188,7 +188,7 @@ impl Scope<'_> {
 fn visible_entry(
     caller: &Caller,
     readable: Option<&[Uuid]>,
-    scope: &Scope<'_>,
+    scope: &ChangeScope<'_>,
     row: ChangeRow,
 ) -> AppResult<Option<ChangeEntry>> {
     let can_read = |carrier: Uuid| readable.is_none_or(|ids| ids.contains(&carrier));
@@ -431,11 +431,7 @@ pub async fn restore(
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {
-        Some(path) => (
-            path.clone(),
-            body.if_version
-                .map_or(Precondition::None, Precondition::IfVersion),
-        ),
+        Some(path) => (path.clone(), Precondition::if_version(body.if_version)),
         None => {
             let (path, version) =
                 current_location(&mut tx, tenant, caller, snapshot.node_id).await?;
@@ -546,7 +542,6 @@ mod tests {
             groups: Vec::new(),
             scopes: Scopes::parse("fs:read"),
             paths: None,
-            root: false,
         }
     }
 
@@ -575,7 +570,7 @@ mod tests {
     fn a_hidden_side_is_redacted_with_the_context() {
         let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
         let pub_path = FsPath::parse("/pub").unwrap();
-        let scope = Scope {
+        let scope = ChangeScope {
             path: &pub_path,
             recursive: true,
         };
@@ -597,7 +592,7 @@ mod tests {
     fn a_row_matched_only_by_its_hidden_side_is_not_returned() {
         let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
         let team_path = FsPath::parse("/team").unwrap();
-        let scope = Scope {
+        let scope = ChangeScope {
             path: &team_path,
             recursive: true,
         };
@@ -615,7 +610,7 @@ mod tests {
     fn a_caller_who_reads_both_sides_sees_the_whole_row() {
         let (public, team) = (Uuid::new_v4(), Uuid::new_v4());
         let team_path = FsPath::parse("/team").unwrap();
-        let scope = Scope {
+        let scope = ChangeScope {
             path: &team_path,
             recursive: true,
         };

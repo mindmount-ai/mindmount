@@ -32,7 +32,7 @@ async fn counts_requests_and_records_health() {
         (2, 1, 3)
     );
     assert!(
-        remote.health().reachable(),
+        remote.health().is_reachable(),
         "a 404 still proves the server is reachable"
     );
 }

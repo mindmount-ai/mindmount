@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use agent_fs_proto::types::EntryMeta;
 use uuid::Uuid;
 
 /// What a cached file holds: a whole version, or one range chunk of it.
@@ -22,6 +23,14 @@ impl ContentKey {
             version,
             chunk: None,
         }
+    }
+
+    /// The whole version a record names. Only a record with both a node and a version names
+    /// one (an implicit folder has neither), so only such a record can be cached.
+    pub fn whole_of(meta: &EntryMeta) -> Option<Self> {
+        meta.node_id
+            .zip(meta.version)
+            .map(|(node, version)| Self::whole(node, version))
     }
 
     pub fn chunk(node_id: Uuid, version: i64, index: u64) -> Self {

@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use agent_fs_server::config::Config;
 use clap::Args;
 
-use super::{Connection, Run};
 use crate::lifecycle;
 
 #[derive(Args)]
@@ -18,8 +17,8 @@ pub struct MigrateArgs {
     config: Option<PathBuf>,
 }
 
-impl Run for MigrateArgs {
-    async fn run(self, _connection: &Connection) -> anyhow::Result<()> {
+impl MigrateArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
         let pool = sqlx::PgPool::connect(&self.database_url).await?;
         agent_fs_server::db::MIGRATOR.run(&pool).await?;
         println!("migrations applied");

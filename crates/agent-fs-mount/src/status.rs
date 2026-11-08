@@ -17,8 +17,13 @@ const REPEAT_WINDOW: Duration = Duration::from_secs(1);
 pub struct ErrorLog {
     lines: Mutex<VecDeque<String>>,
     capacity: usize,
-    /// The previous line's `op path errno detail`, and when it was recorded.
-    previous: Mutex<Option<(String, Instant)>>,
+    previous: Mutex<Option<PreviousLine>>,
+}
+
+/// The previous line's `op path errno detail`, and when it was recorded.
+struct PreviousLine {
+    text: String,
+    at: Instant,
 }
 
 impl ErrorLog {
@@ -56,9 +61,12 @@ impl ErrorLog {
         let mut previous = self.previous.lock().unwrap();
         let repeat = previous
             .as_ref()
-            .is_some_and(|(last, at)| *last == what && at.elapsed() < REPEAT_WINDOW);
+            .is_some_and(|last| last.text == what && last.at.elapsed() < REPEAT_WINDOW);
         if !repeat {
-            *previous = Some((what, Instant::now()));
+            *previous = Some(PreviousLine {
+                text: what,
+                at: Instant::now(),
+            });
         }
         repeat
     }

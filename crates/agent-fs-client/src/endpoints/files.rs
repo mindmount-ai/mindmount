@@ -79,6 +79,7 @@ fn range_header(range: &Range<u64>) -> String {
 
 impl Client {
     /// Uploads `body`; pass `Body::wrap_stream` to upload without buffering the file.
+    /// Sent once: it carries no key.
     pub async fn put(
         &self,
         path: &FsPath,
@@ -110,6 +111,8 @@ impl Client {
     /// Adds `bytes` to the end of the version `if_match` names, a file of `base_size` bytes.
     /// The server rewrites the whole file, so the deadline covers `base_size + bytes.len()`,
     /// not just the new bytes.
+    /// Retried on transient failures (it always carries `idempotency_key`); `VersionConflict`
+    /// once the file is no longer at `if_match`.
     pub async fn append(
         &self,
         path: &FsPath,
@@ -128,14 +131,15 @@ impl Client {
         self.json(builder, call).await
     }
 
+    /// Deletes the file under `opts.condition`. Retried on transient failures only with
+    /// `opts.idempotency_key`; `VersionConflict` when the condition fails.
     pub async fn delete_with(&self, path: &FsPath, opts: &WriteOptions) -> Result<()> {
         let builder = opts.apply(self.request(Method::DELETE, &file_url(path)));
-        self.send(builder, Call::metadata(opts.retry()))
-            .await?
-            .checked()?;
+        self.send(builder, Call::metadata(opts.retry())).await?;
         Ok(())
     }
 
+    /// Deletes the file whatever its version. Sent once.
     pub async fn delete(&self, path: &FsPath) -> Result<()> {
         self.delete_with(path, &WriteOptions::default()).await
     }
@@ -165,11 +169,7 @@ impl Client {
     /// The whole file. Read inside the retry boundary: a body cut off mid-way is retried.
     pub async fn read(&self, path: &FsPath) -> Result<Bytes> {
         let builder = self.request(Method::GET, &file_url(path));
-        Ok(self
-            .send(builder, Call::stall(Retry::Yes))
-            .await?
-            .checked()?
-            .body)
+        Ok(self.send(builder, Call::stall(Retry::Yes)).await?.body)
     }
 
     /// The whole file unless `if_none_match` still names its current version.
@@ -183,7 +183,9 @@ impl Client {
             builder = builder.header(reqwest::header::IF_NONE_MATCH, tag);
         }
         // Buffered: a body cut off mid-way is retried.
-        let answer = self.send(builder, Call::stall(Retry::Yes)).await?;
+        let answer = self
+            .send_unchecked(builder, Call::stall(Retry::Yes))
+            .await?;
         if answer.status == StatusCode::NOT_MODIFIED {
             return Ok(Fetched::NotModified);
         }
@@ -217,10 +219,7 @@ impl Client {
             .request(Method::GET, &file_url(path))
             .header(reqwest::header::RANGE, range_header(&range))
             .header(reqwest::header::IF_MATCH, if_match);
-        let answer = self
-            .send(builder, Call::stall(Retry::Yes))
-            .await?
-            .checked()?;
+        let answer = self.send(builder, Call::stall(Retry::Yes)).await?;
         let partial = answer.status == StatusCode::PARTIAL_CONTENT;
         let bytes = answer.body;
         if partial {
@@ -233,6 +232,8 @@ impl Client {
         Ok(bytes.slice(start..end))
     }
 
+    /// Replaces `request.old` with `request.new` in the file. Sent once: an edit is not
+    /// idempotent. `VersionConflict` when `if_version` no longer matches.
     pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::POST, routes::EDIT).json(request);
         self.json(builder, Call::metadata(Retry::No)).await

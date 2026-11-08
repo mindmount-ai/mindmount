@@ -11,6 +11,8 @@ use super::{InstalledWrite, MountCore};
 
 const NOT_SAVED_DETAIL: &str = "not saved before shutdown";
 
+/// What `shutdown` did: how many buffers it uploaded, and the files it could not save (each
+/// also logged).
 #[derive(Debug, Default)]
 pub struct ShutdownReport {
     pub saved: usize,
@@ -26,7 +28,7 @@ impl MountCore {
     /// Uploads every dirty buffer within `deadline` (spec: SIGTERM or unmount). The saves
     /// run at once, so one slow file does not use up the deadline of the others (the
     /// `Remote` in-flight limit still bounds them). Files it cannot save are logged and
-    /// listed in the report; their buffers stay in place.
+    /// listed in the report; their buffers stay in place unless the server rejected the save.
     pub async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
         let until = tokio::time::Instant::now() + deadline;
         let mut saves = JoinSet::new();
@@ -74,7 +76,7 @@ impl MountCore {
     }
 
     fn record_unsaved(&self, ino: Ino, report: &mut ShutdownReport) {
-        let path = self.path_of(ino).unwrap_or_else(|_| FsPath::root());
+        let path = self.path_for_log(ino);
         self.inner
             .errors
             .record("shutdown", &path, Errno::EIO, NOT_SAVED_DETAIL);

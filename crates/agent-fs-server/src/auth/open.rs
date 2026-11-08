@@ -2,9 +2,9 @@ use agent_fs_proto::wire::{GROUPS_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT
 use axum::http::HeaderMap;
 
 use super::{Authenticate, Caller, Scopes, is_valid_tenant_id};
-use crate::api::headers::text_header;
 use crate::config::AuthMode;
 use crate::error::{AppError, AppResult};
+use crate::header_text::text_header;
 
 pub const DEFAULT_TENANT: &str = "default";
 const DEFAULT_IDENTITY_SCOPE: &str = "fs:read fs:write";
@@ -45,7 +45,6 @@ impl Authenticate for OpenAuthenticator {
             groups,
             scopes,
             paths: None,
-            root: false,
         })
     }
 
@@ -60,7 +59,7 @@ mod tests {
     use axum::http::{HeaderMap, HeaderValue};
 
     use super::*;
-    use crate::auth::Authenticate;
+    use crate::auth::{Authenticate, ROOT_PRINCIPAL};
 
     #[tokio::test]
     async fn no_headers_is_root_in_the_default_tenant() {
@@ -68,7 +67,7 @@ mod tests {
             .authenticate(&HeaderMap::new())
             .await
             .unwrap();
-        assert!(caller.root);
+        assert_eq!(caller.principal, ROOT_PRINCIPAL);
         assert_eq!(caller.tenant, DEFAULT_TENANT);
         assert!(caller.bypasses_acl());
     }
@@ -81,7 +80,7 @@ mod tests {
         headers.insert(GROUPS_HEADER, HeaderValue::from_static("team_a, team_b"));
         headers.insert(SCOPE_HEADER, HeaderValue::from_static("fs:read"));
         let caller = OpenAuthenticator.authenticate(&headers).await.unwrap();
-        assert!(!caller.root);
+        assert!(!caller.bypasses_acl());
         assert_eq!(caller.principal, "alice");
         assert_eq!(
             caller.groups,

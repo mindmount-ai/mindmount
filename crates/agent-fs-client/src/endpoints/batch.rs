@@ -16,6 +16,8 @@ pub struct ReadBatchPage {
 }
 
 impl Client {
+    /// The entries with these node ids or external keys, at their physical paths. Retried on
+    /// transient failures.
     pub async fn lookup(&self, request: &LookupRequest) -> Result<LookupResponse> {
         let builder = self.request(Method::POST, routes::LOOKUP).json(request);
         self.json(builder, Call::metadata(Retry::Yes)).await
@@ -24,6 +26,7 @@ impl Client {
     /// One page, in path order, of a subtree read: `ReadBatchRequest::prefix` with
     /// `include_links_and_anchors`, continued by `cursor` (the previous page's `next_cursor`).
     /// A page that cannot hold even one entry within `max_bytes` fails with `413`.
+    /// Retried on transient failures.
     pub async fn read_batch_page(&self, request: &ReadBatchRequest) -> Result<ReadBatchPage> {
         let builder = self.request(Method::POST, routes::READ_BATCH).json(request);
         let lines: Vec<ReadBatchLine> = self.ndjson(builder, Call::stall(Retry::Yes)).await?;
@@ -40,6 +43,7 @@ impl Client {
         Ok(page)
     }
 
+    /// Writes every item or none, in one transaction. Sent once: it carries no idempotency key.
     pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse> {
         let builder = self
             .request(Method::POST, routes::WRITE_BATCH)

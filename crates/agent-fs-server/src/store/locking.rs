@@ -6,7 +6,7 @@ use futures::future::BoxFuture;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::locks::lock_paths;
+use super::advisory_locks::lock_paths;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};

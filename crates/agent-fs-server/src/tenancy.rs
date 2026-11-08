@@ -2,15 +2,12 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-use agent_fs_proto::api::{ReadableIdsResponse, TenantSettings};
+use agent_fs_proto::api::TenantSettings;
 use uuid::Uuid;
 
-use crate::auth::Caller;
 use crate::config::TenantDefaults;
 use crate::db::{Db, scope_to_tenant};
 use crate::error::{AppError, AppResult};
-use crate::store::access::readable_carrier_ids;
-use crate::store::acl::readable_carriers_within_paths;
 use crate::store::settings;
 
 pub const SYSTEM_ACTOR: &str = "system";
@@ -37,36 +34,6 @@ impl EffectiveSettings {
                 .unwrap_or(defaults.snapshot_keep_last),
         }
     }
-}
-
-/// The carriers `caller` can read, narrowed to the token's `paths` when it has them.
-pub async fn readable_ids(
-    db: &Db,
-    tenant: Uuid,
-    caller: &Caller,
-) -> AppResult<ReadableIdsResponse> {
-    let mut tx = db.tenant_read_tx(tenant).await?;
-    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
-    let response = match (&caller.paths, readable) {
-        (None, None) => ReadableIdsResponse {
-            all: true,
-            ids: Vec::new(),
-            paths: None,
-        },
-        (None, Some(ids)) => ReadableIdsResponse {
-            all: false,
-            ids,
-            paths: None,
-        },
-        (Some(allowed), readable) => ReadableIdsResponse {
-            all: false,
-            ids: readable_carriers_within_paths(&mut tx, tenant, readable.as_deref(), allowed)
-                .await?,
-            paths: Some(allowed.clone()),
-        },
-    };
-    tx.commit().await?;
-    Ok(response)
 }
 
 /// Maps the token's opaque tenant string to its UUID, creating the tenant on first use.

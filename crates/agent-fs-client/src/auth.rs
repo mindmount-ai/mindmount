@@ -16,49 +16,31 @@ pub enum Auth {
         tenant: String,
         principal: Option<String>,
         groups: Vec<String>,
-        scope: Option<String>,
     },
 }
 
 impl Auth {
-    /// Open mode in `tenant`, as root: no principal, no groups, no scope.
+    /// Open mode in `tenant`, as root: no principal and no groups.
     pub fn open(tenant: impl Into<String>) -> Self {
         Self::Open {
             tenant: tenant.into(),
             principal: None,
             groups: vec![],
-            scope: None,
         }
     }
 
-    /// Acts as `principal`. Only meaningful for open mode.
-    #[must_use]
-    pub fn as_principal(mut self, principal: impl Into<String>) -> Self {
-        if let Self::Open {
-            principal: slot, ..
-        } = &mut self
-        {
-            *slot = Some(principal.into());
+    /// Open mode in `tenant` as `principal`, in `groups`. Groups come only with a principal:
+    /// the server refuses the groups header without the principal header.
+    pub fn open_as(
+        tenant: impl Into<String>,
+        principal: impl Into<String>,
+        groups: &[&str],
+    ) -> Self {
+        Self::Open {
+            tenant: tenant.into(),
+            principal: Some(principal.into()),
+            groups: groups.iter().map(|group| (*group).to_owned()).collect(),
         }
-        self
-    }
-
-    /// Acts with these groups. Only meaningful for open mode.
-    #[must_use]
-    pub fn with_groups<G: Into<String>>(mut self, groups: impl IntoIterator<Item = G>) -> Self {
-        if let Self::Open { groups: slot, .. } = &mut self {
-            *slot = groups.into_iter().map(Into::into).collect();
-        }
-        self
-    }
-
-    /// Narrows the caller's scope. Only meaningful for open mode.
-    #[must_use]
-    pub fn with_scope(mut self, scope: impl Into<String>) -> Self {
-        if let Self::Open { scope: slot, .. } = &mut self {
-            *slot = Some(scope.into());
-        }
-        self
     }
 }
 
@@ -71,13 +53,11 @@ impl std::fmt::Debug for Auth {
                 tenant,
                 principal,
                 groups,
-                scope,
             } => f
                 .debug_struct("Open")
                 .field("tenant", tenant)
                 .field("principal", principal)
                 .field("groups", groups)
-                .field("scope", scope)
                 .finish(),
         }
     }

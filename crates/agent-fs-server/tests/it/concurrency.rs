@@ -19,7 +19,7 @@ use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::blobs::BlobKey;
 use agent_fs_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, sweep_unreferenced_blobs};
-use agent_fs_server::store::locks::{lock_key, lock_paths};
+use agent_fs_server::store::advisory_locks::{lock_key, lock_paths};
 use chrono::{DateTime, Utc};
 use common::{Actor, TestApp, assert_carrier_invariant, etag_of, p};
 use futures::future::join_all;

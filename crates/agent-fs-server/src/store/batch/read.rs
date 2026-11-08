@@ -9,25 +9,25 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::line_bytes;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{Access, Need, Perm, check_requested_path};
+use crate::store::ndjson::line_bytes;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
 use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
 
 /// Files fetched per query while walking a prefix.
 const PREFIX_PAGE: i64 = 200;
 
-struct Budget {
+struct ResponseBudget {
     remaining_bytes: usize,
     remaining_lines: usize,
     complete: bool,
 }
 
-impl Budget {
+impl ResponseBudget {
     fn new(limits: &Limits, max_bytes: Option<usize>) -> Self {
         Self {
             remaining_bytes: max_bytes
@@ -75,7 +75,7 @@ pub async fn read_batch(
         ));
     }
     let limits = &state.config.limits;
-    let mut budget = Budget::new(limits, request.max_bytes);
+    let mut budget = ResponseBudget::new(limits, request.max_bytes);
     let mut lines = match target {
         ReadBatchTarget::Paths(paths) => {
             if paths.len() > limits.batch.batch_max_paths {
@@ -172,17 +172,22 @@ async fn read_item(
     access: &mut Access<'_>,
     resolved: AppResult<Resolved>,
 ) -> AppResult<Result<(NodeRow, Perm), ErrorCode>> {
-    let resolved = match resolved {
-        Ok(resolved) => resolved,
-        Err(error) => return Ok(Err(item_error_code(conn, access, error).await?)),
-    };
-    match access
-        .check_existing_file(conn, &resolved, Need::Read)
-        .await
-    {
+    match readable_file(conn, access, resolved).await {
         Ok(file) => Ok(Ok(file)),
         Err(error) => Ok(Err(item_error_code(conn, access, error).await?)),
     }
+}
+
+/// The file at `resolved` with the caller's permission on it, as the single-file read checks
+/// it.
+async fn readable_file(
+    conn: &mut PgConnection,
+    access: &mut Access<'_>,
+    resolved: AppResult<Resolved>,
+) -> AppResult<(NodeRow, Perm)> {
+    access
+        .check_existing_file(conn, &resolved?, Need::Read)
+        .await
 }
 
 /// Byte lengths of the inline contents among `ids`; blob files have none.
@@ -283,7 +288,7 @@ async fn fill_lines(
     conn: &mut PgConnection,
     tenant: Uuid,
     candidates: Vec<Candidate<'_>>,
-    budget: &mut Budget,
+    budget: &mut ResponseBudget,
 ) -> AppResult<Vec<ReadBatchLine>> {
     let mut room = budget.remaining_bytes;
     let fitting = candidates
@@ -323,7 +328,7 @@ async fn read_paths(
     caller: &Caller,
     paths: &[FsPath],
     inline_max: Option<u64>,
-    budget: &mut Budget,
+    budget: &mut ResponseBudget,
 ) -> AppResult<Vec<ReadBatchLine>> {
     // The token's paths are checked before anything is resolved, so nothing stored on the
     // way can change an item's answer; only the allowed items are resolved.
@@ -425,7 +430,7 @@ async fn read_prefix(
     caller: &Caller,
     request: &ReadBatchRequest,
     prefix: &FsPath,
-    budget: &mut Budget,
+    budget: &mut ResponseBudget,
 ) -> AppResult<Vec<ReadBatchLine>> {
     check_requested_path(caller, prefix)?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;

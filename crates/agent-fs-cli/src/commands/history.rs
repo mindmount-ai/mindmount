@@ -71,10 +71,14 @@ impl Text for ChangesResponse {
                 change.op.as_str()
             )?;
         }
-        if self.next_cursor.is_some() {
-            eprintln!("more changes exist; raise -n or narrow the query");
-        }
         Ok(())
+    }
+
+    fn notices(&self) -> Vec<String> {
+        match self.next_cursor {
+            Some(_) => vec!["more changes exist; raise -n or narrow the query".to_owned()],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -104,7 +108,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::output::tests::{ID_1, ID_2, assert_json_round_trip, printed};
+    use crate::output::tests::{ID_1, ID_2, assert_json_round_trip, noticed, printed};
 
     const AT: &str = "2026-01-02T03:04:05Z";
     /// `AT` as `to_rfc3339` prints it.
@@ -159,6 +163,19 @@ mod tests {
             printed(false, &log),
             format!("{AT_PRINTED}\tann\twrite\t/w/a.md\n{AT_PRINTED}\tbob\tdelete\t<redacted>\n")
         );
+    }
+
+    #[test]
+    fn log_says_on_stderr_when_more_changes_exist() {
+        let page = |next_cursor| ChangesResponse {
+            changes: vec![],
+            next_cursor,
+        };
+        assert_eq!(
+            noticed(false, &page(Some(8))),
+            "more changes exist; raise -n or narrow the query\n"
+        );
+        assert_eq!(noticed(false, &page(None)), "");
     }
 
     #[test]

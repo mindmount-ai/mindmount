@@ -30,11 +30,6 @@ const DEV_AUDIENCE: &str = "agent-fs";
 const DEV_SCOPE: &str = "fs:read fs:write";
 const DEV_TOKEN_TTL_SECONDS: u32 = 3600;
 
-/// A subcommand that does its work with the connection options it was given.
-pub trait Run {
-    async fn run(self, connection: &Connection) -> anyhow::Result<()>;
-}
-
 /// An API command: sends its requests with `client` and hands its result to `printer`.
 pub trait Respond {
     async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()>;
@@ -62,11 +57,15 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn client(&self) -> Client {
-        let auth = match &self.token {
+    /// `--token` when given; else open mode in `--tenant`.
+    pub fn auth(&self) -> Auth {
+        match &self.token {
             Some(token) => Auth::Bearer(token.clone()),
             None => Auth::open(self.tenant.clone()),
-        };
-        Client::new(self.server.clone(), auth)
+        }
+    }
+
+    pub fn client(&self) -> Client {
+        Client::new(self.server.clone(), self.auth())
     }
 }

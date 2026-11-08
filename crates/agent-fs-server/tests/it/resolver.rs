@@ -30,7 +30,7 @@ async fn plain_path_resolves_to_itself_with_root_carrier() {
     assert_eq!(resolved.physical, p("/a/b.md"));
     assert!(resolved.node.is_none());
     assert_eq!(resolved.carrier_id, root);
-    assert!(!resolved.snapshots);
+    assert!(!resolved.keeps_snapshots);
     assert!(resolved.traversed_links.is_empty());
 }
 
@@ -164,7 +164,7 @@ async fn nearest_carrier_and_snapshot_policy_win() {
         .await
         .unwrap();
     assert_eq!(inside.carrier_id, team);
-    assert!(inside.snapshots);
+    assert!(inside.keeps_snapshots);
     let raw = resolve(
         &mut tx,
         tenant,
@@ -174,7 +174,7 @@ async fn nearest_carrier_and_snapshot_policy_win() {
     )
     .await
     .unwrap();
-    assert!(!raw.snapshots);
+    assert!(!raw.keeps_snapshots);
 }
 
 #[tokio::test]
@@ -231,7 +231,6 @@ async fn batch_resolution_errors_keep_their_obstruction_and_name_the_item() {
     assert_eq!(error.code, ErrorCode::NotADirectory);
     assert_eq!(error.item_index, Some(1));
     let obstruction = error.obstruction.expect("obstruction attached");
-    assert_eq!(obstruction.item_index, Some(1));
     assert_eq!(obstruction.node_carrier, root);
     assert_eq!(obstruction.path, p("/a.md"));
 
@@ -246,6 +245,5 @@ async fn batch_resolution_errors_keep_their_obstruction_and_name_the_item() {
     assert_eq!(error.code, ErrorCode::LinkLoop);
     assert_eq!(error.item_index, Some(2));
     let obstruction = error.obstruction.expect("the loop names the first link");
-    assert_eq!(obstruction.item_index, Some(2));
     assert_eq!(obstruction.path, p("/loop"));
 }

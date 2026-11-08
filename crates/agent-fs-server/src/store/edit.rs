@@ -86,19 +86,13 @@ pub async fn edit_file(
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
                 let version = locked_version(tx, tenant, node.id).await?;
-                edit.if_version
-                    .map_or(Precondition::None, Precondition::IfVersion)
-                    .check(Some((node.id, version)))?;
+                Precondition::if_version(edit.if_version).check(Some((node.id, version)))?;
 
                 let text =
                     read_text(state, tx, tenant, &node, limits.upload.edit_blob_max_bytes).await?;
                 let edited = apply_edit(&text, edit, limits.upload.edit_blob_max_bytes)?;
-                let ingest_limits = IngestLimits {
-                    inline_max: settings.inline_text_max_bytes,
-                    max_file_bytes: limits.upload.max_file_bytes,
-                    part_bytes: limits.upload.upload_part_bytes,
-                    key_prefix: state.config.blobs.prefix.clone(),
-                };
+                let ingest_limits =
+                    IngestLimits::new(&state.config, settings.inline_text_max_bytes);
                 let body =
                     futures::stream::once(async move { Ok::<_, Infallible>(Bytes::from(edited)) });
                 let ingested = ingest(
@@ -171,9 +165,7 @@ pub async fn set_metadata(
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
                 let version = locked_version(tx, tenant, node.id).await?;
-                body.if_version
-                    .map_or(Precondition::None, Precondition::IfVersion)
-                    .check(Some((node.id, version)))?;
+                Precondition::if_version(body.if_version).check(Some((node.id, version)))?;
                 sqlx::query(SET_METADATA_SQL)
                     .bind(tenant)
                     .bind(node.id)

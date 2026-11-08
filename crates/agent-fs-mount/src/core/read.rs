@@ -18,6 +18,7 @@ use super::{
     VirtualNode,
 };
 
+#[derive(Clone)]
 pub(crate) enum ReadSource {
     /// A small file, whole, from the content cache.
     Whole(Arc<std::fs::File>),
@@ -52,18 +53,18 @@ impl MountCore {
         // Read your own writes: a pending create or a file open for writing in this mount
         // is read from its buffer, never from the (older or absent) server copy.
         if let Some(state) = self.write_state(ino) {
-            let fh = self.new_fh();
-            self.inner.handles.lock().unwrap().insert(
-                fh,
-                Handle::Read {
-                    ino,
-                    source: ReadSource::Buffer(state),
-                },
-            );
+            let fh = self.insert_handle(Handle::Read {
+                ino,
+                source: ReadSource::Buffer(state),
+            });
             return Ok(Opened::fresh(fh));
         }
         let path = self.path_of(ino)?;
-        let meta = self.meta_for_open(&path).await?;
+        // A fresh record, else `stat`: it decides small vs large and pins ranged reads. A stale
+        // one could pin a large file to a version that is already gone, making the first read
+        // fail with a false `ESTALE`. (The kernel's own lookup or getattr right before `open`
+        // usually leaves a fresh record, so this rarely costs a request.)
+        let meta = self.existing_meta(&path).await?;
         match Kind::of(&meta) {
             Kind::Dir => return Err(Errno::EISDIR),
             Kind::Symlink => return Err(Errno::ELOOP),
@@ -77,43 +78,27 @@ impl MountCore {
     }
 
     pub async fn read(&self, fh: u64, offset: u64, size: u32) -> Result<Bytes, Errno> {
-        // Clone the handle's source out of the table: no std mutex is held across an await.
-        enum Source {
-            Whole(Arc<std::fs::File>),
-            Ranged(Ino, Arc<RangedFile>),
-            Buffer(Arc<tokio::sync::Mutex<WriteState>>, bool),
-        }
-        let source = {
-            let handles = self.inner.handles.lock().unwrap();
-            match handles.get(&fh).ok_or(Errno::EBADF)? {
-                Handle::Virtual(bytes) => {
-                    let start = (offset as usize).min(bytes.len());
-                    let end = (start + size as usize).min(bytes.len());
-                    return Ok(bytes.slice(start..end));
-                }
-                Handle::Read {
-                    source: ReadSource::Whole(file),
-                    ..
-                } => Source::Whole(file.clone()),
-                Handle::Read {
-                    ino,
-                    source: ReadSource::Ranged(file),
-                } => Source::Ranged(*ino, file.clone()),
-                Handle::Read {
-                    source: ReadSource::Buffer(state),
-                    ..
-                } => Source::Buffer(state.clone(), true),
-                Handle::Write {
-                    state, readable, ..
-                } => Source::Buffer(state.clone(), *readable),
+        match self.handle(fh)? {
+            Handle::Virtual(bytes) => {
+                let start = (offset as usize).min(bytes.len());
+                let end = (start + size as usize).min(bytes.len());
+                Ok(bytes.slice(start..end))
             }
-        };
-        match source {
-            Source::Whole(file) => read_at(&file, offset, size),
-            Source::Ranged(ino, file) => self.read_ranged(ino, &file, offset, size).await,
-            Source::Buffer(state, readable) => {
-                self.read_from_buffer(state, readable, offset, size).await
-            }
+            Handle::Read {
+                source: ReadSource::Whole(file),
+                ..
+            } => read_at(&file, offset, size),
+            Handle::Read {
+                ino,
+                source: ReadSource::Ranged(file),
+            } => self.read_ranged(ino, &file, offset, size).await,
+            Handle::Read {
+                source: ReadSource::Buffer(state),
+                ..
+            } => self.read_from_buffer(state, true, offset, size).await,
+            Handle::Write {
+                state, readable, ..
+            } => self.read_from_buffer(state, readable, offset, size).await,
         }
     }
 
@@ -130,12 +115,7 @@ impl MountCore {
             return Err(Errno::EROFS);
         }
         let text = self.render_virtual_file(file);
-        let fh = self.new_fh();
-        self.inner
-            .handles
-            .lock()
-            .unwrap()
-            .insert(fh, Handle::Virtual(Bytes::from(text)));
+        let fh = self.insert_handle(Handle::Virtual(Bytes::from(text)));
         Ok(Opened {
             fh,
             keep_cache: false,
@@ -143,22 +123,11 @@ impl MountCore {
         })
     }
 
-    /// The record that decides small vs large and pins ranged reads: fresh, else `stat`.
-    /// A stale record could pin a large file to a version that is already gone, making the
-    /// first read fail with a false `ESTALE`. (The kernel's own lookup or getattr right
-    /// before `open` usually leaves a fresh record, so this rarely costs a request.)
-    async fn meta_for_open(&self, path: &FsPath) -> Result<EntryMeta, Errno> {
-        self.fetch_meta(path).await?.ok_or(Errno::ENOENT)
-    }
-
     /// Spec "Content": a fresh record whose version is cached opens with no request;
-    /// otherwise `GET` with `If-None-Match`. `meta` is always fresh here (`meta_for_open`),
+    /// otherwise `GET` with `If-None-Match`. `meta` is always fresh here (see `open`),
     /// so a file that grew past `whole_file_max_bytes` never reaches this whole-body `GET`.
     async fn open_whole(&self, ino: Ino, path: &FsPath, meta: &EntryMeta) -> Result<Opened, Errno> {
-        let recorded = meta
-            .node_id
-            .zip(meta.version)
-            .map(|(node, version)| ContentKey::whole(node, version));
+        let recorded = ContentKey::whole_of(meta);
         if let (Some(key), Some(etag)) = (recorded, meta.etag.clone())
             && let Some(file) = self.inner.content.get(&key)
         {
@@ -266,23 +235,19 @@ impl MountCore {
         etag: String,
         file: std::fs::File,
     ) -> Opened {
-        let keep_cache = self.note_served(ino, key, &etag);
+        let keep_cache = self.keep_kernel_cache_for(ino, key, &etag);
         self.inner.files.set_cached(ino, key, etag);
-        let fh = self.new_fh();
-        self.inner.handles.lock().unwrap().insert(
-            fh,
-            Handle::Read {
-                ino,
-                source: ReadSource::Whole(Arc::new(file)),
-            },
-        );
+        let fh = self.insert_handle(Handle::Read {
+            ino,
+            source: ReadSource::Whole(Arc::new(file)),
+        });
         Opened::new(fh, keep_cache)
     }
 
     /// Records the version served to the program (the base of a later save) and decides
     /// whether the kernel's copy is still that version. A different version drops the
     /// kernel's attributes (so the size is re-read) and, by not keeping the cache, its pages.
-    pub(crate) fn note_served(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
+    pub(crate) fn keep_kernel_cache_for(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
         match self.inner.files.note_served(ino, key, etag) {
             KernelCopy::Current => true,
             KernelCopy::Outdated => {
@@ -301,7 +266,8 @@ impl MountCore {
         else {
             return Err(Errno::EIO);
         };
-        let keep_cache = self.note_served(ino, ContentKey::whole(node_id, version), &etag);
+        let keep_cache =
+            self.keep_kernel_cache_for(ino, ContentKey::whole(node_id, version), &etag);
         let file = RangedFile {
             node_id,
             version,
@@ -310,17 +276,16 @@ impl MountCore {
             next_sequential: AtomicU64::new(0),
             read_ahead_below: AtomicU64::new(0),
         };
-        let fh = self.new_fh();
-        self.inner.handles.lock().unwrap().insert(
-            fh,
-            Handle::Read {
-                ino,
-                source: ReadSource::Ranged(Arc::new(file)),
-            },
-        );
+        let fh = self.insert_handle(Handle::Read {
+            ino,
+            source: ReadSource::Ranged(Arc::new(file)),
+        });
         Ok(Opened::new(fh, keep_cache))
     }
 
+    /// Reads a large file's range chunk by chunk, each chunk pinned to the version opened. A
+    /// read that starts where the previous one ended is sequential and starts read-ahead past
+    /// its last chunk.
     async fn read_ranged(
         &self,
         ino: Ino,
@@ -358,9 +323,7 @@ impl MountCore {
     /// Only reads the program made are logged; joined readers of one failed fetch repeat
     /// the same line, which the error log drops.
     fn log_read_failure(&self, ino: Ino, failure: ChunkFailure) -> Errno {
-        let path = self
-            .path_of(ino)
-            .unwrap_or_else(|_| self.inner.config.root.clone());
+        let path = self.path_for_log(ino);
         self.log_failure(Op::Read, &path, failure.errno, &failure.detail)
     }
 
@@ -526,6 +489,8 @@ fn unreadable_cached_chunk(errno: Errno) -> ChunkFailure {
     }
 }
 
+/// Up to `size` bytes at `offset`, fewer at the end of the file. An interrupted read is
+/// retried; any other error is `EIO`.
 pub(crate) fn read_at(file: &std::fs::File, offset: u64, size: u32) -> Result<Bytes, Errno> {
     let mut buffer = vec![0u8; size as usize];
     let mut filled = 0;

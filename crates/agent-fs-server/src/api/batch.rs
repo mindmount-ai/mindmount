@@ -10,12 +10,13 @@ use super::responses::ndjson;
 use crate::app::AppState;
 use crate::error::AppResult;
 use crate::openapi::error_responses::{BadRequest, Conflict, PayloadTooLarge};
+use crate::openapi::params::ContextHeader;
 use crate::store::access::check_requested_path;
 use crate::store::batch::{lookup, read_batch, write_batch};
 
 #[utoipa::path(
     post, path = "/v1/write-batch",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::WriteBatchRequest,
     responses((status = 200, body = agent_fs_proto::api::WriteBatchResponse), Conflict, PayloadTooLarge),
     tag = "batch"

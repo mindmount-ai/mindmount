@@ -413,7 +413,6 @@ impl Authenticate for JwtAuthenticator {
             groups: claims.groups,
             scopes: Scopes::parse(&claims.scope),
             paths,
-            root: false,
         })
     }
 
@@ -498,8 +497,8 @@ mod tests {
         assert_eq!(caller.principal, "user_1");
         assert_eq!(caller.groups, vec!["team_a".to_string()]);
         assert!(caller.scopes.read && caller.scopes.write && !caller.scopes.admin);
+        assert!(!caller.bypasses_acl());
         assert_eq!(caller.paths.unwrap()[0].as_str(), "/projects/p-1");
-        assert!(!caller.root);
     }
 
     #[tokio::test]

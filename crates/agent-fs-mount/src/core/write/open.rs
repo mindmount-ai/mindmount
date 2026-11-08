@@ -1,0 +1,252 @@
+use std::io;
+use std::sync::Arc;
+
+use agent_fs_client::{WriteCondition, reqwest};
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::{EntryMeta, parse_etag};
+use bytes::Bytes;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+use crate::attr::{Entry, Ino, Kind, OpenMode, Opened, file_size};
+use crate::buffer::{WriteBuffer, WriteState};
+use crate::content::ContentKey;
+use crate::core::virtual_node::refuse_virtual;
+use crate::core::{Handle, MountCore, OwnChange, RecordOnFailure};
+use crate::errno::{Errno, Op};
+use crate::inodes::Origin;
+use crate::locks::InodeGuard;
+use crate::names::join_errno;
+
+impl MountCore {
+    /// Spec "Creating": a plain create lives in this mount until its first upload; an
+    /// exclusive create (`O_EXCL`) asks the server at once, because only the server can
+    /// make it exclusive across mounts.
+    pub async fn create(
+        &self,
+        parent: Ino,
+        name: &str,
+        mode: OpenMode,
+    ) -> Result<(Entry, Opened), Errno> {
+        self.check_writable_mount()?;
+        refuse_virtual(parent, name)?;
+        let parent_path = self.path_of(parent)?;
+        self.check_create_name(&parent_path, name)?;
+        let path = parent_path.join(name).map_err(join_errno)?;
+
+        let buffer = self.new_buffer(&path)?;
+        let (state, server_record) = if mode.exclusive {
+            let (state, record) = self.create_exclusive(&path, buffer).await?;
+            (state, Some(record))
+        } else {
+            (self.create_local(&path, buffer), None)
+        };
+        let ino = state.ino;
+        // Installing a write state happens under the file's InodeLock (Concurrency model
+        // rule 1), even though a new name rarely has one yet.
+        let inode = self.lock_inode(ino).await;
+        self.inner
+            .files
+            .set_served_etag(ino, state.base_etag.clone());
+        let state = self.install_write(&inode, state);
+        let fh = self.insert_write_handle(ino, state, mode);
+        // The kernel caches this answer: it carries the times later `getattr`s report.
+        let attr = match server_record {
+            Some(record) => self.attr_of(&path, &record),
+            None => {
+                let mut attr = self.local_attr(ino, Kind::File, 0);
+                self.show_unsaved_write(&mut attr);
+                attr
+            }
+        };
+        Ok((self.entry(attr), Opened::fresh(fh)))
+    }
+
+    /// `O_EXCL`: a `PUT` with `If-None-Match: *` creates the empty file on the server now.
+    /// Its answer is the base of the next save and the record `create` answers with.
+    async fn create_exclusive(
+        &self,
+        path: &FsPath,
+        buffer: WriteBuffer,
+    ) -> Result<(WriteState, EntryMeta), Errno> {
+        let meta = self
+            .inner
+            .remote
+            .put(
+                path,
+                reqwest::Body::from(Bytes::new()),
+                Some(0),
+                WriteCondition::IfAbsent,
+                Uuid::new_v4(),
+            )
+            .await
+            .map_err(|error| {
+                self.remote_failure(Op::ExclusiveCreate, path, &error, RecordOnFailure::Keep)
+            })?;
+        let base_etag = meta.etag.clone();
+        let record = meta.clone().into_inner();
+        self.apply_own_change(path, OwnChange::Created { meta });
+        let ino = self.inner.inodes.lock().unwrap().ino_for(path, Kind::File);
+        Ok((WriteState::new(ino, buffer, base_etag), record))
+    }
+
+    /// A plain create: an empty, dirty file that only this mount knows until its first upload.
+    fn create_local(&self, path: &FsPath, buffer: WriteBuffer) -> WriteState {
+        let ino =
+            self.inner
+                .inodes
+                .lock()
+                .unwrap()
+                .add_local(path, Kind::File, Origin::PendingCreate);
+        let mut state = WriteState::new(ino, buffer, None);
+        state.mark_dirty();
+        state.on_server = false;
+        state
+    }
+
+    /// Spec "Writing": every write handle on a file in this mount shares one buffer. The
+    /// InodeLock makes "is there a buffer? if not, load one and install it" one step, so two
+    /// opens can never build two buffers (Concurrency model rule 1). A lost state counts as
+    /// none: the new handle starts from the server.
+    pub(crate) async fn open_for_write(&self, ino: Ino, mode: OpenMode) -> Result<Opened, Errno> {
+        self.check_writable_mount()?;
+        let inode = self.lock_inode(ino).await;
+        let state = match self.joinable_write_state(&inode, mode).await? {
+            Some(state) => state,
+            None => self.new_write_state(&inode, mode).await?,
+        };
+        let fh = self.insert_write_handle(ino, state, mode);
+        Ok(Opened::fresh(fh))
+    }
+
+    /// Joins the file's live write state, if any. A handle that holds the state's lock can
+    /// mark it lost without the InodeLock (a failed switch to whole-file), so the state is
+    /// checked again once its lock is ours.
+    async fn joinable_write_state(
+        &self,
+        inode: &InodeGuard,
+        mode: OpenMode,
+    ) -> Result<Option<Arc<AsyncMutex<WriteState>>>, Errno> {
+        let Some(state) = self.write_state(inode.ino()) else {
+            return Ok(None);
+        };
+        let mut guard = state.lock().await;
+        if guard.is_lost() {
+            return Ok(None);
+        }
+        self.join_write_state(inode, &mut guard, mode).await?;
+        drop(guard);
+        Ok(Some(state))
+    }
+
+    fn insert_write_handle(
+        &self,
+        ino: Ino,
+        state: Arc<AsyncMutex<WriteState>>,
+        mode: OpenMode,
+    ) -> u64 {
+        self.insert_handle(Handle::Write {
+            ino,
+            state,
+            readable: mode.read,
+        })
+    }
+
+    /// Another handle on a file this mount already writes. The handle is counted only once
+    /// the open succeeded, so a failed open never keeps the state alive.
+    async fn join_write_state(
+        &self,
+        inode: &InodeGuard,
+        state: &mut WriteState,
+        mode: OpenMode,
+    ) -> Result<(), Errno> {
+        debug_assert_eq!(inode.ino(), state.ino);
+        if mode.truncate {
+            self.truncate_buffer(inode, state, 0).await?;
+        } else if mode.read {
+            self.switch_to_whole(state).await?;
+        }
+        state.handles += 1;
+        Ok(())
+    }
+
+    /// The first write handle on a file in this mount: `O_TRUNC` starts empty, a write-only
+    /// `O_APPEND` keeps only the appended bytes, and anything else loads the version this open
+    /// saw. A readable handle makes that version the base of the next save.
+    async fn new_write_state(
+        &self,
+        inode: &InodeGuard,
+        mode: OpenMode,
+    ) -> Result<Arc<AsyncMutex<WriteState>>, Errno> {
+        let ino = inode.ino();
+        let path = self.path_of(ino)?;
+        let meta = self.existing_meta(&path).await?;
+        match Kind::of(&meta) {
+            Kind::Dir => return Err(Errno::EISDIR),
+            Kind::Symlink => return Err(Errno::ELOOP),
+            Kind::File => {}
+        }
+        let base_etag = self.base_etag_for(ino, meta.etag.as_deref());
+        let mut buffer = self.new_buffer(&path)?;
+        if mode.truncate {
+            let mut state = WriteState::new(ino, buffer, base_etag);
+            state.mark_dirty();
+            return Ok(self.install_write(inode, state));
+        }
+        if mode.append && !mode.read {
+            let mut state = WriteState::new(ino, buffer, base_etag);
+            state.start_append(file_size(&meta));
+            return Ok(self.install_write(inode, state));
+        }
+        // Pinned to the version this open saw (`meta`), never the whole file in memory.
+        let etag = meta.etag.clone().ok_or(Errno::EIO)?;
+        self.load_into(&path, &etag, file_size(&meta), &mut buffer)
+            .await?;
+        if !mode.read {
+            return Ok(self.install_write(inode, WriteState::new(ino, buffer, base_etag)));
+        }
+        // A readable handle shows the program this version: the mount (one actor) has read
+        // it, so it is the base of the next save.
+        self.inner.files.set_served_etag(ino, Some(etag.clone()));
+        Ok(self.install_write(inode, WriteState::new(ino, buffer, Some(etag))))
+    }
+
+    /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when
+    /// that version is cached, else as version-pinned ranges of `range_chunk_bytes` (1 MiB)
+    /// written straight to the temp file — memory stays bounded whatever the file size
+    /// (Concurrency model rule 6). A version that changed meanwhile fails with `ESTALE`.
+    pub(crate) async fn load_into(
+        &self,
+        path: &FsPath,
+        etag: &str,
+        len: u64,
+        buffer: &mut WriteBuffer,
+    ) -> Result<(), Errno> {
+        let local = |error: io::Error| self.buffer_failure(path, &error);
+        buffer.set_len(0).map_err(local)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if let Some((node, version)) = parse_etag(etag)
+            && let Some(mut file) = self.inner.content.get(&ContentKey::whole(node, version))
+        {
+            return buffer.copy_from(&mut file, len).map_err(local);
+        }
+        let step = self.inner.config.range_chunk_bytes;
+        let mut start = 0;
+        while start < len {
+            let end = (start + step).min(len);
+            let chunk = self
+                .inner
+                .remote
+                .read_range(path, start..end, etag)
+                .await
+                .map_err(|error| {
+                    self.remote_failure(Op::Load, path, &error, RecordOnFailure::DropIfStale)
+                })?;
+            buffer.write_at(start, &chunk).map_err(local)?;
+            start = end;
+        }
+        Ok(())
+    }
+}

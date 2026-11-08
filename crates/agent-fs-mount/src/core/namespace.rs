@@ -196,18 +196,7 @@ impl MountCore {
             return Err(Errno::EEXIST);
         }
 
-        let (source_origin, source_kind) = match source_origin {
-            Some(Origin::LocalFolder) => (source_origin, Kind::Dir),
-            Some(Origin::PendingCreate) => (source_origin, Kind::File),
-            Some(Origin::Server) | None => match self.fetch_meta(&from).await? {
-                Some(source) => (source_origin, Kind::of(&source)),
-                // A folder this mount emptied moves as the local folder it now is.
-                None => {
-                    self.keep_emptied_folder(&from).ok_or(Errno::ENOENT)?;
-                    (Some(Origin::LocalFolder), Kind::Dir)
-                }
-            },
-        };
+        let (source_origin, source_kind) = self.resolve_rename_source(&from, source_origin).await?;
         let (overwrite, target_if_match) = match replace_plan(source_kind, target)? {
             ReplacePlan::KeepTarget => (false, None),
             ReplacePlan::ReplaceFile { ino, etag } => {
@@ -235,6 +224,27 @@ impl MountCore {
         };
         self.apply_own_change(&from, change);
         Ok(())
+    }
+
+    /// What the source of a rename is once the locks are held: a local folder or a pending
+    /// create is known from its inode, anything else from the server. A folder this mount
+    /// emptied moves as the local folder it now is.
+    async fn resolve_rename_source(
+        &self,
+        from: &FsPath,
+        origin: Option<Origin>,
+    ) -> Result<(Option<Origin>, Kind), Errno> {
+        match origin {
+            Some(Origin::LocalFolder) => Ok((origin, Kind::Dir)),
+            Some(Origin::PendingCreate) => Ok((origin, Kind::File)),
+            Some(Origin::Server) | None => match self.fetch_meta(from).await? {
+                Some(source) => Ok((origin, Kind::of(&source))),
+                None => {
+                    self.keep_emptied_folder(from).ok_or(Errno::ENOENT)?;
+                    Ok((Some(Origin::LocalFolder), Kind::Dir))
+                }
+            },
+        }
     }
 
     /// An upload whose response was lost (Concurrency model rule 4) is settled before the
@@ -321,7 +331,7 @@ impl MountCore {
             Kind::Dir => RenameTarget::LocalFolder {
                 empty: !self.inner.inodes.lock().unwrap().has_local_descendants(to),
             },
-            _ => RenameTarget::LocalFile,
+            Kind::File | Kind::Symlink => RenameTarget::LocalFile,
         }
     }
 }

@@ -9,7 +9,7 @@ use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::blob_rows::blob_object_key;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{NodeRow, locked_version, stored_path};
+use super::node::{LinkRow, NodeRow, delete_node, locked_version, stored_path};
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use crate::app::AppState;
@@ -28,13 +28,6 @@ pub async fn read_inline_content(
         .bind(node_id)
         .fetch_one(&mut *conn)
         .await?)
-}
-
-#[derive(sqlx::FromRow)]
-struct LinkToFile {
-    id: Uuid,
-    path: String,
-    acl_node_id: Uuid,
 }
 
 /// Current content as text: inline, or a UTF-8 blob no larger than `max_blob_bytes`.
@@ -121,18 +114,14 @@ pub async fn delete_file_locked(
     node: &NodeRow,
     physical: &FsPath,
 ) -> AppResult<()> {
-    let links: Vec<LinkToFile> = sqlx::query_as(
+    let links: Vec<LinkRow> = sqlx::query_as(
         "SELECT id, path, acl_node_id FROM nodes WHERE tenant_id = $1 AND target_id = $2",
     )
     .bind(tenant)
     .bind(node.id)
     .fetch_all(&mut *conn)
     .await?;
-    sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
-        .bind(tenant)
-        .bind(node.id)
-        .execute(&mut *conn)
-        .await?;
+    delete_node(conn, tenant, node.id).await?;
     record_change(
         conn,
         tenant,

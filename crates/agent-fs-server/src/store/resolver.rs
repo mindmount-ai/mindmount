@@ -5,7 +5,7 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow, SnapshotPolicy};
+use super::node::{NodeRow, SnapshotPolicy, fetch_nodes_at};
 use crate::error::{AppError, AppResult, Obstruction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,19 +14,31 @@ pub enum FollowFinal {
     No,
 }
 
+/// A link the resolution followed on the way to the physical path.
 #[derive(Debug, Clone)]
 pub struct TraversedLink {
+    /// The link's own physical path.
     pub link_path: FsPath,
+    /// The link's carrier: the caller must be able to read it to use the route.
     pub link_carrier: Uuid,
 }
 
+/// Where a requested path leads, read in the transaction that resolved it.
 #[derive(Debug, Clone)]
 pub struct Resolved {
+    /// The path the caller asked for; errors name it, never `physical`.
     pub requested: FsPath,
+    /// Where the path's row is or would be, once every link on the way is followed.
     pub physical: FsPath,
+    /// The row at `physical`; `None` for a free path or an implicit folder.
     pub node: Option<NodeRow>,
+    /// The carrier of the deepest existing node on `physical`'s chain (the node itself when
+    /// it exists): its ACL governs the path, and a new node there inherits it.
     pub carrier_id: Uuid,
-    pub snapshots: bool,
+    /// Whether a write at `physical` records a snapshot: the nearest anchor with a set policy
+    /// decides, and it is false when no anchor sets one.
+    pub keeps_snapshots: bool,
+    /// The links followed on the way, in order.
     pub traversed_links: Vec<TraversedLink>,
 }
 
@@ -64,22 +76,13 @@ fn route_obstruction(
     }
 }
 
-/// The node rows at the paths in `$2`, with their link targets' paths.
-pub fn chain_sql() -> String {
-    format!("SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)")
-}
-
 /// The rows at `paths`, keyed by path.
 async fn rows_at(
     conn: &mut PgConnection,
     tenant: Uuid,
     paths: &[String],
 ) -> AppResult<HashMap<String, NodeRow>> {
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(chain_sql()))
-        .bind(tenant)
-        .bind(paths)
-        .fetch_all(&mut *conn)
-        .await?;
+    let rows = fetch_nodes_at(conn, tenant, paths).await?;
     Ok(rows
         .into_iter()
         .map(|row| (row.path.clone(), row))
@@ -104,7 +107,10 @@ enum ChainOutcome {
     /// A link on the way (or at the end, when followed): continue at its target.
     Follow { link: TraversedLink, target: FsPath },
     /// The path's own row, if any, is the caller's to take from the rows.
-    Done { carrier_id: Uuid, snapshots: bool },
+    Done {
+        carrier_id: Uuid,
+        keeps_snapshots: bool,
+    },
 }
 
 /// One hop of resolution: follow the first link on the way down, reject file ancestors, and
@@ -159,7 +165,7 @@ fn evaluate_chain(
         .rev()
         .find_map(|step| rows.get(step.as_str()))
         .ok_or_else(|| AppError::internal("tenant has no root anchor"))?;
-    let snapshots = chain
+    let keeps_snapshots = chain
         .iter()
         .rev()
         .filter_map(|step| rows.get(step.as_str()))
@@ -167,7 +173,7 @@ fn evaluate_chain(
         .is_some_and(|row| row.snapshots == SnapshotPolicy::On);
     Ok(ChainOutcome::Done {
         carrier_id: deepest.acl_node_id,
-        snapshots,
+        keeps_snapshots,
     })
 }
 
@@ -194,14 +200,14 @@ pub async fn resolve(
             }
             ChainOutcome::Done {
                 carrier_id,
-                snapshots,
+                keeps_snapshots,
             } => {
                 return Ok(Resolved {
                     requested: requested.clone(),
                     node: rows.remove(physical.as_str()),
                     physical,
                     carrier_id,
-                    snapshots,
+                    keeps_snapshots,
                     traversed_links,
                 });
             }
@@ -260,13 +266,13 @@ pub async fn resolve_each(
         let item = match evaluate_chain(path, path, &[], &rows, FollowFinal::Yes) {
             Ok(ChainOutcome::Done {
                 carrier_id,
-                snapshots,
+                keeps_snapshots,
             }) => Ok(Resolved {
                 requested: path.clone(),
                 physical: path.clone(),
                 node: rows.get(path.as_str()).cloned(),
                 carrier_id,
-                snapshots,
+                keeps_snapshots,
                 traversed_links: Vec::new(),
             }),
             Ok(ChainOutcome::Follow { .. }) => {
@@ -386,17 +392,18 @@ mod tests {
         ]);
         let Ok(ChainOutcome::Done {
             carrier_id,
-            snapshots,
+            keeps_snapshots,
         }) = evaluate("/team/a/b.md", &rows, FollowFinal::Yes)
         else {
             panic!("no link, no file: done");
         };
-        assert_eq!((carrier_id, snapshots), (team, true));
-        let Ok(ChainOutcome::Done { snapshots, .. }) =
-            evaluate("/team/raw/c.md", &rows, FollowFinal::Yes)
+        assert_eq!((carrier_id, keeps_snapshots), (team, true));
+        let Ok(ChainOutcome::Done {
+            keeps_snapshots, ..
+        }) = evaluate("/team/raw/c.md", &rows, FollowFinal::Yes)
         else {
             panic!("no link, no file: done");
         };
-        assert!(!snapshots, "the nearest set policy is Off");
+        assert!(!keeps_snapshots, "the nearest set policy is Off");
     }
 }

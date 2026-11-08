@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
-use agent_fs_proto::api::{AclEntry, AclResponse, PrincipalType};
+use agent_fs_proto::api::{AclEntry, AclResponse, PrincipalType, ReadableIdsResponse};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::Access;
+use super::access::{Access, readable_carrier_ids};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
 use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
@@ -240,10 +240,7 @@ async fn load_entries(
 
 /// The audit row records the new entries next to the caller's own context.
 fn acl_audit_context(request: &RequestContext, entries: &[AclEntry]) -> RequestContext {
-    RequestContext {
-        context: Some(json!({ "acl_entries": entries, "caller_context": request.context })),
-        ..request.clone()
-    }
+    request.with_audit_fields(json!({ "acl_entries": entries }))
 }
 
 /// Replaces the explicit entries at `path`, making it a carrier first if it is not one.
@@ -427,6 +424,36 @@ pub async fn readable_carriers_within_paths(
     .bind(readable)
     .fetch_all(&mut *conn)
     .await?)
+}
+
+/// The carriers `caller` can read, narrowed to the token's `paths` when it has them.
+pub async fn get_readable_ids(
+    state: &AppState,
+    tenant: Uuid,
+    caller: &Caller,
+) -> AppResult<ReadableIdsResponse> {
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let readable = readable_carrier_ids(&mut tx, tenant, caller).await?;
+    let response = match (&caller.paths, readable) {
+        (None, None) => ReadableIdsResponse {
+            all: true,
+            ids: Vec::new(),
+            paths: None,
+        },
+        (None, Some(ids)) => ReadableIdsResponse {
+            all: false,
+            ids,
+            paths: None,
+        },
+        (Some(allowed), readable) => ReadableIdsResponse {
+            all: false,
+            ids: readable_carriers_within_paths(&mut tx, tenant, readable.as_deref(), allowed)
+                .await?,
+            paths: Some(allowed.clone()),
+        },
+    };
+    tx.commit().await?;
+    Ok(response)
 }
 
 /// The entries that decide access to `path`: its own when it is a carrier, otherwise its

@@ -99,7 +99,9 @@ pub(crate) enum RecordOnFailure {
     DropIfNotFound,
 }
 
-/// An open file handle.
+/// An open file handle. Every payload is shared (`Bytes`, `Arc`), so a clone is cheap: a
+/// handle is cloned out of the table and used once the table's lock is gone.
+#[derive(Clone)]
 pub(crate) enum Handle {
     /// `/.agent-fs/errors` or `/.agent-fs/status`: a snapshot rendered at open.
     Virtual(bytes::Bytes),
@@ -221,6 +223,13 @@ impl MountCore {
             .ok_or(Errno::ENOENT)
     }
 
+    /// The path to name in an error line about `ino`. An inode that left the table meanwhile
+    /// (rare: a live write's file forgotten) is named by the mount root.
+    pub(crate) fn path_for_log(&self, ino: Ino) -> FsPath {
+        self.path_of(ino)
+            .unwrap_or_else(|_| self.inner.config.root.clone())
+    }
+
     pub(crate) fn child_path(&self, parent: Ino, name: &str) -> Result<FsPath, Errno> {
         self.path_of(parent)?.join(name).map_err(join_errno)
     }
@@ -239,6 +248,19 @@ impl MountCore {
 
     pub(crate) fn new_fh(&self) -> u64 {
         self.inner.next_fh.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Stores an open file handle under a new number.
+    pub(crate) fn insert_handle(&self, handle: Handle) -> u64 {
+        let fh = self.new_fh();
+        self.inner.handles.lock().unwrap().insert(fh, handle);
+        fh
+    }
+
+    /// The open handle `fh`, cloned out of the table: no std mutex is held across an await.
+    pub(crate) fn handle(&self, fh: u64) -> Result<Handle, Errno> {
+        let handles = self.inner.handles.lock().unwrap();
+        handles.get(&fh).cloned().ok_or(Errno::EBADF)
     }
 
     /// Stores the server's answer to a request sent at `sent_at` (spec "Metadata": newest
@@ -323,6 +345,11 @@ impl MountCore {
             self.inner.inodes.lock().unwrap().forget_emptied_up_to(path);
         }
         Ok(meta)
+    }
+
+    /// `fetch_meta` for a path that must exist: a real `404` is `ENOENT`.
+    pub(crate) async fn existing_meta(&self, path: &FsPath) -> Result<EntryMeta, Errno> {
+        self.fetch_meta(path).await?.ok_or(Errno::ENOENT)
     }
 
     async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {

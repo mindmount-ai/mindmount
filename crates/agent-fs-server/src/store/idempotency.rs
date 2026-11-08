@@ -203,15 +203,24 @@ async fn still_writable(
     let max_hops = state.config.limits.links.max_link_hops;
     let mut access = Access::new(tenant, caller);
     for path in operation.paths() {
-        let checked = match resolve(conn, tenant, path, operation.follow_final(), max_hops).await {
-            Ok(resolved) => access.check(conn, &resolved, Need::Write).await.map(|_| ()),
-            Err(error) => Err(error),
-        };
-        match checked {
+        match check_writable(conn, &mut access, path, operation.follow_final(), max_hops).await {
             Ok(()) => {}
             Err(error) if error.is_system_failure() => return Err(error),
             Err(_) => return Ok(false),
         }
     }
     Ok(true)
+}
+
+/// The route and write checks on one path of a keyed operation.
+async fn check_writable(
+    conn: &mut PgConnection,
+    access: &mut Access<'_>,
+    path: &FsPath,
+    follow: FollowFinal,
+    max_hops: u8,
+) -> AppResult<()> {
+    let resolved = resolve(conn, access.tenant, path, follow, max_hops).await?;
+    access.check(conn, &resolved, Need::Write).await?;
+    Ok(())
 }

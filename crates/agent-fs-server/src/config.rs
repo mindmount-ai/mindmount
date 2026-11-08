@@ -198,6 +198,13 @@ fn require_positive(limits: &[NamedLimit]) -> Result<(), ConfigError> {
     }
 }
 
+/// The requested size, or `default` when none is asked for, capped at `max` and at least 1.
+/// It is `.min(max).max(1)`, not `clamp(1, max)`: `clamp` panics on a max of 0, and a
+/// `Limits` built in code does not go through `validate`.
+pub fn bounded<T: Ord + From<u8>>(requested: Option<T>, default: T, max: T) -> T {
+    requested.unwrap_or(default).min(max).max(T::from(1))
+}
+
 fn widen(value: usize) -> u64 {
     value as u64
 }
@@ -601,6 +608,22 @@ mod tests {
     use figment::Jail;
 
     use super::*;
+
+    #[test]
+    fn bounded_defaults_caps_and_never_returns_zero() {
+        for (requested, default, max, expected) in [
+            (None, 5_usize, 10, 5),
+            (Some(20), 5, 10, 10),
+            (Some(0), 5, 10, 1),
+            (None, 5, 0, 1),
+        ] {
+            assert_eq!(
+                bounded(requested, default, max),
+                expected,
+                "{requested:?} {default} {max}"
+            );
+        }
+    }
 
     const MINIMAL: &str = r#"
         database_url = "postgres://localhost/agent_fs"

@@ -12,13 +12,13 @@ use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
     byte_range, check_read_if_match, client_holds, content_digest, content_length,
-    json_object_header, media_type_for, precondition, text_header,
+    json_object_header, media_type_for, precondition,
 };
 use super::idempotency::{or_replay, success_status};
 use super::responses::{entry_response, not_modified_response, redirect_response};
@@ -26,10 +26,12 @@ use crate::app::AppState;
 use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
-use crate::ingest::{IngestLimits, ingest};
+use crate::header_text::text_header;
+use crate::ingest::{IngestLimits, Stored, ingest};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,
 };
+use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
 use crate::store::blob_rows::blob_object_key;
 use crate::store::external_key::validate_external_key;
@@ -38,14 +40,18 @@ use crate::store::history::{SnapshotRow, visible_snapshot};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::node::NodeRow;
 use crate::store::preconditions::Precondition;
-use crate::store::resolver::{FollowFinal, resolve};
+use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
 
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 
-/// Fails fast on access and structure problems before any bytes are uploaded. The write
-/// transaction re-checks everything under locks.
-async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> AppResult<()> {
+/// Opens a read-only snapshot, resolves `path` in it (following a final link) and starts the
+/// caller's access checks, which each caller then runs for its own need.
+async fn resolve_in_read_tx<'t>(
+    state: &AppState,
+    tenant: &'t Tenant,
+    path: &FsPath,
+) -> AppResult<(Transaction<'static, Postgres>, Resolved, Access<'t>)> {
     let mut tx = state.db.tenant_read_tx(tenant.id).await?;
     let resolved = resolve(
         &mut tx,
@@ -55,7 +61,13 @@ async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> Ap
         state.config.limits.links.max_link_hops,
     )
     .await?;
-    let mut access = Access::new(tenant.id, &tenant.caller);
+    Ok((tx, resolved, Access::new(tenant.id, &tenant.caller)))
+}
+
+/// Fails fast on access and structure problems before any bytes are uploaded. The write
+/// transaction re-checks everything under locks.
+async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> AppResult<()> {
+    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, path).await?;
     access.check_single_file_write(&mut tx, &resolved).await?;
     tx.rollback().await?;
     Ok(())
@@ -162,7 +174,7 @@ where
 
 #[utoipa::path(
     put, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
+    params(FilePath, ContextHeader, ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader),
     request_body(content = Vec<u8>, description = "File content", content_type = "application/octet-stream"),
     responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), Conflict, PreconditionFailed, PayloadTooLarge),
     tag = "files"
@@ -194,13 +206,8 @@ pub async fn put_file(
 }
 
 async fn ingest_limits(state: &AppState, tenant: Uuid) -> AppResult<IngestLimits> {
-    let limits = &state.config.limits;
-    Ok(IngestLimits {
-        inline_max: state.settings(tenant).await?.inline_text_max_bytes,
-        max_file_bytes: limits.upload.max_file_bytes,
-        part_bytes: limits.upload.upload_part_bytes,
-        key_prefix: state.config.blobs.prefix.clone(),
-    })
+    let inline_max = state.settings(tenant).await?.inline_text_max_bytes;
+    Ok(IngestLimits::new(&state.config, inline_max))
 }
 
 /// How the body is delivered. Any value other than `presigned` is served directly.
@@ -344,16 +351,7 @@ async fn read_file(
     target: ReadTarget<'_>,
     options: &ReadOptions<'_>,
 ) -> AppResult<FileRead> {
-    let mut tx = state.db.tenant_read_tx(tenant.id).await?;
-    let resolved = resolve(
-        &mut tx,
-        tenant.id,
-        target.path(),
-        FollowFinal::Yes,
-        state.config.limits.links.max_link_hops,
-    )
-    .await?;
-    let mut access = Access::new(tenant.id, &tenant.caller);
+    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, target.path()).await?;
     let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Read)
         .await?;
@@ -516,7 +514,7 @@ fn headers_response(mut content: FileContent) -> Response {
 
 #[utoipa::path(
     get, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
+    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
     responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), PreconditionFailed, NotFound),
     tag = "files"
 )]
@@ -541,7 +539,7 @@ pub async fn get_file(
 
 #[utoipa::path(
     head, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
+    params(FilePath, ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
     responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), PreconditionFailed, NotFound),
     tag = "files"
 )]
@@ -566,7 +564,7 @@ pub async fn head_file(
 
 #[utoipa::path(
     delete, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result")),
+    params(FilePath, ContextHeader, IdempotencyHeader),
     responses((status = 204, description = "Deleted"), NotFound, PreconditionFailed),
     tag = "files"
 )]
@@ -595,12 +593,6 @@ pub struct AppendQuery {
     pub append: Option<String>,
 }
 
-/// The file's content as it is now.
-enum CurrentContent {
-    Inline(String),
-    Blob(BlobKey),
-}
-
 /// The version an append was asked to extend.
 #[derive(Clone, Copy)]
 struct AppendBase {
@@ -622,25 +614,17 @@ async fn load_for_append(
     tenant: &Tenant,
     path: &FsPath,
     base: AppendBase,
-) -> AppResult<(NodeRow, CurrentContent)> {
-    let mut tx = state.db.tenant_read_tx(tenant.id).await?;
-    let resolved = resolve(
-        &mut tx,
-        tenant.id,
-        path,
-        FollowFinal::Yes,
-        state.config.limits.links.max_link_hops,
-    )
-    .await?;
-    let (node, _) = Access::new(tenant.id, &tenant.caller)
+) -> AppResult<(NodeRow, Stored)> {
+    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, path).await?;
+    let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Write)
         .await?;
     if (node.id, node.version) != (base.node_id, base.version) {
         return Err(AppError::changed_since_read());
     }
     let content = match &node.blob_sha256 {
-        None => CurrentContent::Inline(read_inline_content(&mut tx, tenant.id, node.id).await?),
-        Some(sha) => CurrentContent::Blob(blob_object_key(&mut tx, tenant.id, sha).await?),
+        None => Stored::Inline(read_inline_content(&mut tx, tenant.id, node.id).await?),
+        Some(sha) => Stored::Blob(blob_object_key(&mut tx, tenant.id, sha).await?),
     };
     tx.rollback().await?;
     Ok((node, content))
@@ -650,7 +634,7 @@ async fn load_for_append(
 /// any stream error as a client upload error (400), which a storage fault is not.
 fn current_content_stream(
     state: &AppState,
-    content: CurrentContent,
+    content: Stored,
     failure: Arc<Mutex<Option<AppError>>>,
 ) -> BoxStream<'static, Result<Bytes, String>> {
     let remember = move |error: AppError| {
@@ -659,8 +643,8 @@ fn current_content_stream(
         message
     };
     match content {
-        CurrentContent::Inline(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
-        CurrentContent::Blob(key) => {
+        Stored::Inline(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
+        Stored::Blob(key) => {
             let blobs = state.blobs.clone();
             stream::once(async move {
                 let object = blobs.get(&key, None).await.map_err(AppError::from);
@@ -714,7 +698,7 @@ async fn append_to(
 
 #[utoipa::path(
     post, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(FilePath, ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), IdempotencyHeader, ContextHeader),
     request_body(content = Vec<u8>, description = "Bytes to append", content_type = "application/octet-stream"),
     responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge),
     tag = "files"

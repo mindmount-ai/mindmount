@@ -12,11 +12,22 @@ use crate::remote::Fresh;
 /// for this long instead of asking again at every `opendir`.
 pub const SUBTREE_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 
+/// A snapshot's folders while it is built, each with its entries by name (an anchor then
+/// replaces an implicit folder of the same name).
+type FolderEntries = HashMap<FsPath, BTreeMap<String, Fresh<EntryMeta>>>;
+
 /// Spots a recursive walk from the sequence of `opendir` calls.
 pub struct RecursiveDetector {
     window: Duration,
     min_run: usize,
-    run: Option<(FsPath, usize, Instant)>,
+    run: Option<Run>,
+}
+
+/// The walk being watched: its root, the `opendir`s seen in it, and when the last one came.
+struct Run {
+    root: FsPath,
+    opendirs: usize,
+    last_at: Instant,
 }
 
 impl RecursiveDetector {
@@ -30,16 +41,20 @@ impl RecursiveDetector {
 
     /// Records an `opendir` of `path`; returns the walk's root once the walk is long enough.
     pub fn observe(&mut self, path: &FsPath, now: Instant) -> Option<FsPath> {
-        if let Some((root, count, last)) = &mut self.run
-            && now.duration_since(*last) <= self.window
-            && path != root
-            && path.is_same_or_descendant_of(root)
+        if let Some(run) = &mut self.run
+            && now.duration_since(run.last_at) <= self.window
+            && *path != run.root
+            && path.is_same_or_descendant_of(&run.root)
         {
-            *count += 1;
-            *last = now;
-            return (*count >= self.min_run).then(|| root.clone());
+            run.opendirs += 1;
+            run.last_at = now;
+            return (run.opendirs >= self.min_run).then(|| run.root.clone());
         }
-        self.run = Some((path.clone(), 1, now));
+        self.run = Some(Run {
+            root: path.clone(),
+            opendirs: 1,
+            last_at: now,
+        });
         None
     }
 }
@@ -70,7 +85,7 @@ impl SubtreeSnapshot {
         items: Vec<Fresh<ReadBatchItem>>,
         taken: Instant,
     ) -> Self {
-        let mut folders: HashMap<FsPath, BTreeMap<String, Fresh<EntryMeta>>> = HashMap::new();
+        let mut folders = FolderEntries::new();
         folders.entry(root.clone()).or_default();
         for item in items {
             let path = item.path.clone();
@@ -142,7 +157,7 @@ impl SubtreeSnapshot {
 }
 
 fn insert_with_ancestors(
-    folders: &mut HashMap<FsPath, BTreeMap<String, Fresh<EntryMeta>>>,
+    folders: &mut FolderEntries,
     root: &FsPath,
     path: &FsPath,
     meta: Fresh<EntryMeta>,
@@ -160,7 +175,7 @@ fn insert_with_ancestors(
 /// Lists every folder from `folder` up to `root` in its parent, as an implicit folder
 /// implied by `answer`, until one is already listed.
 fn insert_implicit_folders(
-    folders: &mut HashMap<FsPath, BTreeMap<String, Fresh<EntryMeta>>>,
+    folders: &mut FolderEntries,
     root: &FsPath,
     folder: &FsPath,
     answer: &Fresh<EntryMeta>,

@@ -93,7 +93,7 @@ impl FsPath {
                 .decode_utf8()
                 .map_err(|_| PathError::BadEncoding)?;
             if segment.contains('/') {
-                return Err(PathError::BadEncoding);
+                return Err(PathError::SlashInSegment);
             }
             decoded.push(segment.into_owned());
         }
@@ -317,7 +317,10 @@ mod tests {
             "/a/100%25"
         );
         assert_eq!(FsPath::from_url_tail("").unwrap(), FsPath::root());
-        assert_eq!(FsPath::from_url_tail("a%2Fb"), Err(PathError::BadEncoding));
+        assert_eq!(
+            FsPath::from_url_tail("a%2Fb"),
+            Err(PathError::SlashInSegment)
+        );
         assert_eq!(FsPath::from_url_tail("a/%FF"), Err(PathError::BadEncoding));
     }
 

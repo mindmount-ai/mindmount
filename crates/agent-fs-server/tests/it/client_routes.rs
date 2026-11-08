@@ -21,7 +21,7 @@ fn root(app: &TestApp) -> Client {
 fn user(app: &TestApp, principal: &str) -> Client {
     Client::new(
         app.base_url.clone(),
-        Auth::open(app.tenant.clone()).as_principal(principal),
+        Auth::open_as(app.tenant.clone(), principal, &[]),
     )
 }
 

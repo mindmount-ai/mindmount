@@ -6,15 +6,15 @@ use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
 use super::acl::parent_carrier;
+use super::advisory_locks::lock_paths;
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::files::delete_file_locked;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
-use super::locks::lock_paths;
-use super::node::{locked_version, stored_path};
+use super::node::{NodeRow, locked_version, stored_path};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
-use super::subtree::{SubtreeRow, subtree};
+use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
@@ -22,9 +22,12 @@ use crate::error::{AppError, AppResult};
 /// `(link path, target path, target carrier)` for the links that sit in a subtree. Driven by
 /// the `(tenant_id, path)` range on the link side. `$2` is the subtree root, `$3`/`$4` its
 /// descendant bounds.
-pub const LINKS_IN_SUBTREE_SQL: &str = "SELECT l.path, t.path, t.acl_node_id FROM nodes l
+pub const LINKS_IN_SUBTREE_SQL: &str = concat!(
+    "SELECT l.path, t.path, t.acl_node_id FROM nodes l
  JOIN nodes t ON t.tenant_id = l.tenant_id AND t.id = l.target_id
- WHERE l.tenant_id = $1 AND l.kind = 'link' AND (l.path = $2 OR (l.path > $3 AND l.path < $4))";
+ WHERE l.tenant_id = $1 AND l.kind = 'link' AND ",
+    in_subtree!("l.path")
+);
 
 /// Both paths of a move, resolved and locked in one transaction.
 struct LockedMove {
@@ -198,11 +201,11 @@ async fn apply_rebase(
     actor: &str,
 ) -> AppResult<()> {
     let (lower, upper) = rebase.source.descendant_bounds();
-    sqlx::query(
-        "UPDATE nodes SET acl_node_id = $5
-         WHERE tenant_id = $1 AND (path = $2 OR (path > $3 AND path < $4))
-           AND NOT (acl_node_id = ANY($6::uuid[]))",
-    )
+    sqlx::query(concat!(
+        "UPDATE nodes SET acl_node_id = $5 WHERE tenant_id = $1 AND ",
+        in_subtree!("path"),
+        " AND NOT (acl_node_id = ANY($6::uuid[]))"
+    ))
     .bind(tenant)
     .bind(rebase.source.as_str())
     .bind(&lower)
@@ -211,11 +214,12 @@ async fn apply_rebase(
     .bind(&rebase.inner_carriers)
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
+    sqlx::query(concat!(
         "UPDATE nodes SET path = $5 || substr(path, length($2) + 1),
                           modified_by = $6, modified_at = now()
-         WHERE tenant_id = $1 AND (path = $2 OR (path > $3 AND path < $4))",
-    )
+             WHERE tenant_id = $1 AND ",
+        in_subtree!("path")
+    ))
     .bind(tenant)
     .bind(rebase.source.as_str())
     .bind(&lower)
@@ -323,104 +327,159 @@ pub async fn move_path(
         lock,
         "the move",
         |Locked { tx, resolved, .. }| {
-            Box::pin(async move {
-                let LockedMove {
-                    source,
-                    destination,
-                } = resolved;
-                let mut access = Access::new(tenant, caller);
-                access.check_route(tx, source).await?;
-                access.check_route(tx, destination).await?;
-                check_source(tx, &mut access, source).await?;
-                let found = check_destination(tx, &mut access, destination).await?;
-
-                if destination
-                    .physical
-                    .is_same_or_descendant_of(&source.physical)
-                {
-                    return Err(AppError::invalid_request("cannot move a path into itself").at(to));
-                }
-                let source_is_file = source
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| node.kind == NodeKind::File);
-                let replaced = match found {
-                    Destination::Free => {
-                        options
-                            .target_precondition
-                            .check_destination(None)
-                            .map_err(|error| error.at(to))?;
-                        None
-                    }
-                    Destination::File if options.overwrite && source_is_file => {
-                        access.check(tx, destination, Need::Write).await?;
-                        let file = destination.node.clone().ok_or_else(|| {
-                            AppError::internal("a file destination without its node")
-                        })?;
-                        if options.target_precondition.is_conditional() {
-                            let current = locked_version(tx, tenant, file.id).await?;
-                            options
-                                .target_precondition
-                                .check_destination(Some((file.id, current)))
-                                .map_err(|error| error.at(to))?;
-                        }
-                        Some(file)
-                    }
-                    Destination::File | Destination::Occupied => {
-                        return Err(AppError::already_exists(to));
-                    }
-                };
-                let rows = subtree(tx, tenant, &source.physical).await?;
-                // A replaced file that carries its own entries takes them with it, like a Unix
-                // rename: the moved file then inherits from the destination folder.
-                let destination_carrier = match &replaced {
-                    Some(file) if file.is_carrier() => {
-                        parent_carrier(tx, tenant, &destination.physical, max_hops).await?
-                    }
-                    _ => destination.carrier_id,
-                };
-                let rebase = Rebase {
-                    source: &source.physical,
-                    destination: &destination.physical,
-                    inner_carriers: rows
-                        .iter()
-                        .filter(|row| row.id == row.acl_node_id)
-                        .map(|row| row.id)
-                        .collect(),
-                    destination_carrier,
-                };
-                access.check_subtree_writable(tx, &rows).await?;
-                check_destination_carrier_writable(tx, &mut access, &rows, &rebase).await?;
-                check_rebased_lengths(&rows, &source.physical, &destination.physical)
-                    .map_err(|error| error.at(to))?;
-
-                if let Some(file) = &replaced {
-                    delete_file_locked(tx, tenant, request, file, &destination.physical).await?;
-                }
-                apply_rebase(tx, tenant, &rebase, &request.actor).await?;
-                reject_link_inside_its_target(tx, tenant, destination).await?;
-                record_moves(tx, tenant, request, &rows, &rebase).await?;
-                let response = MoveResponse {
-                    from: from.clone(),
-                    to: to.clone(),
-                    moved: rows.len() as u64,
-                };
-                if request.idempotency_key.is_some() {
-                    let body = to_json(&response)?;
-                    let operation = KeyedOperation::Move { from, to };
-                    remember(
-                        tx,
-                        tenant,
-                        request,
-                        operation,
-                        KeyedOutcome::Updated,
-                        Some(&body),
-                    )
-                    .await?;
-                }
-                Ok(response)
-            })
+            Box::pin(move_locked(
+                tx, tenant, caller, request, options, max_hops, resolved,
+            ))
         },
+    )
+    .await
+}
+
+/// The move once both paths are locked: the checks in the concealment order, then the
+/// replaced file's delete, the rebase, its audit rows and the keyed answer.
+async fn move_locked(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    options: MoveOptions,
+    max_hops: u8,
+    locked: &LockedMove,
+) -> AppResult<MoveResponse> {
+    let LockedMove {
+        source,
+        destination,
+    } = locked;
+    let to = &destination.requested;
+    let mut access = Access::new(tenant, caller);
+    access.check_route(conn, source).await?;
+    access.check_route(conn, destination).await?;
+    check_source(conn, &mut access, source).await?;
+    let found = check_destination(conn, &mut access, destination).await?;
+
+    if destination
+        .physical
+        .is_same_or_descendant_of(&source.physical)
+    {
+        return Err(AppError::invalid_request("cannot move a path into itself").at(to));
+    }
+    let replaced =
+        replaced_destination(conn, &mut access, source, destination, found, options).await?;
+    let rows = subtree(conn, tenant, &source.physical).await?;
+    let carrier =
+        destination_carrier(conn, tenant, destination, replaced.as_ref(), max_hops).await?;
+    let rebase = Rebase {
+        source: &source.physical,
+        destination: &destination.physical,
+        inner_carriers: rows
+            .iter()
+            .filter(|row| row.id == row.acl_node_id)
+            .map(|row| row.id)
+            .collect(),
+        destination_carrier: carrier,
+    };
+    access.check_subtree_writable(conn, &rows).await?;
+    check_destination_carrier_writable(conn, &mut access, &rows, &rebase).await?;
+    check_rebased_lengths(&rows, &source.physical, &destination.physical)
+        .map_err(|error| error.at(to))?;
+
+    if let Some(file) = &replaced {
+        delete_file_locked(conn, tenant, request, file, &destination.physical).await?;
+    }
+    apply_rebase(conn, tenant, &rebase, &request.actor).await?;
+    reject_link_inside_its_target(conn, tenant, destination).await?;
+    record_moves(conn, tenant, request, &rows, &rebase).await?;
+    let response = MoveResponse {
+        from: source.requested.clone(),
+        to: to.clone(),
+        moved: rows.len() as u64,
+    };
+    remember_move(conn, tenant, request, &response).await?;
+    Ok(response)
+}
+
+/// The file the move replaces: only a visible file, under `overwrite`, when the source is a
+/// file too, and with write access to it. The destination precondition is checked either way.
+async fn replaced_destination(
+    conn: &mut PgConnection,
+    access: &mut Access<'_>,
+    source: &Resolved,
+    destination: &Resolved,
+    found: Destination,
+    options: MoveOptions,
+) -> AppResult<Option<NodeRow>> {
+    let to = &destination.requested;
+    let source_is_file = source
+        .node
+        .as_ref()
+        .is_some_and(|node| node.kind == NodeKind::File);
+    match found {
+        Destination::Free => {
+            options
+                .target_precondition
+                .check_destination(None)
+                .map_err(|error| error.at(to))?;
+            Ok(None)
+        }
+        Destination::File if options.overwrite && source_is_file => {
+            access.check(conn, destination, Need::Write).await?;
+            let file = destination
+                .node
+                .clone()
+                .ok_or_else(|| AppError::internal("a file destination without its node"))?;
+            if options.target_precondition.is_conditional() {
+                let current = locked_version(conn, access.tenant, file.id).await?;
+                options
+                    .target_precondition
+                    .check_destination(Some((file.id, current)))
+                    .map_err(|error| error.at(to))?;
+            }
+            Ok(Some(file))
+        }
+        Destination::File | Destination::Occupied => Err(AppError::already_exists(to)),
+    }
+}
+
+/// The carrier the moved nodes inherit from at the destination. A replaced file that carries
+/// its own entries takes them with it, like a Unix rename: the moved file then inherits from
+/// the destination folder.
+async fn destination_carrier(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    destination: &Resolved,
+    replaced: Option<&NodeRow>,
+    max_hops: u8,
+) -> AppResult<Uuid> {
+    match replaced {
+        Some(file) if file.is_carrier() => {
+            parent_carrier(conn, tenant, &destination.physical, max_hops).await
+        }
+        _ => Ok(destination.carrier_id),
+    }
+}
+
+/// Records, for a keyed request, the answer the move gives.
+async fn remember_move(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    request: &RequestContext,
+    response: &MoveResponse,
+) -> AppResult<()> {
+    if request.idempotency_key.is_none() {
+        return Ok(());
+    }
+    let body = to_json(response)?;
+    let operation = KeyedOperation::Move {
+        from: &response.from,
+        to: &response.to,
+    };
+    remember(
+        conn,
+        tenant,
+        request,
+        operation,
+        KeyedOutcome::Updated,
+        Some(&body),
     )
     .await
 }

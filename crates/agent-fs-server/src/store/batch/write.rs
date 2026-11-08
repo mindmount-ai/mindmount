@@ -12,18 +12,18 @@ use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::store::access::Access;
+use crate::store::advisory_locks::lock_paths;
 use crate::store::audit::{
     ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
 };
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::{is_external_key_violation, validate_external_key};
 use crate::store::locking::{LockTarget, Locked, with_locked_retry};
-use crate::store::locks::lock_paths;
 use crate::store::media::guess_media_type;
-use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use crate::store::node::{NodeRow, fetch_nodes};
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
-use crate::store::write::{WriteKind, nodes_below, reject_nodes_below};
+use crate::store::write::{NEW_FILE_COLUMNS, WriteKind, nodes_below, reject_nodes_below};
 
 fn at(index: usize) -> impl Fn(AppError) -> AppError {
     move |error| error.with_item_index(index)
@@ -281,8 +281,7 @@ async fn write_locked_batch(
             .node
             .as_ref()
             .and_then(|node| Some((node.id, *versions.get(&node.id)?)));
-        item.if_version
-            .map_or(Precondition::None, Precondition::IfVersion)
+        Precondition::if_version(item.if_version)
             .check(current)
             .map_err(at(index))?;
     }
@@ -304,7 +303,11 @@ async fn write_locked_batch(
         })
         .collect();
     let node_ids = write_nodes(conn, tenant, request, items, resolved, &prepared).await?;
-    let nodes = fetch_nodes(conn, tenant, &node_ids).await?;
+    let nodes: HashMap<Uuid, NodeRow> = fetch_nodes(conn, tenant, &node_ids)
+        .await?
+        .into_iter()
+        .map(|node| (node.id, node))
+        .collect();
     record_batch(conn, tenant, request, &prepared, &node_ids, &nodes).await?;
     Ok(prepared
         .iter()
@@ -327,11 +330,7 @@ async fn write_nodes(
     let (updates, inserts): (Vec<&Prepared>, Vec<&Prepared>) =
         prepared.iter().partition(|p| p.existing.is_some());
     let mut savepoint = conn.begin().await?;
-    let written = match apply_updates(&mut savepoint, tenant, request, &updates).await {
-        Ok(()) => apply_inserts(&mut savepoint, tenant, request, &inserts).await,
-        Err(error) => Err(error),
-    };
-    let inserted = match written {
+    let inserted = match apply_writes(&mut savepoint, tenant, request, &updates, &inserts).await {
         Ok(inserted) => {
             savepoint.commit().await?;
             inserted
@@ -352,6 +351,19 @@ async fn write_nodes(
                 .unwrap_or_else(|| inserted[p.resolved.physical.as_str()])
         })
         .collect())
+}
+
+/// The updates, then the inserts (keyed by physical path to their new ids): what the savepoint
+/// holds.
+async fn apply_writes(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    request: &RequestContext,
+    updates: &[&Prepared<'_>],
+    inserts: &[&Prepared<'_>],
+) -> Result<HashMap<String, Uuid>, sqlx::Error> {
+    apply_updates(conn, tenant, request, updates).await?;
+    apply_inserts(conn, tenant, request, inserts).await
 }
 
 async fn apply_updates(
@@ -422,15 +434,14 @@ async fn apply_inserts(
         .iter()
         .map(|p| p.item.external_key.as_deref())
         .collect();
-    let rows: Vec<(String, Uuid)> = sqlx::query_as(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256,
-                            size_bytes, media_type, metadata, created_by, modified_by)
-         SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, u.sha, u.size, u.media,
-                coalesce(u.meta, '{}'::jsonb), $10, $10
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO nodes ({NEW_FILE_COLUMNS})
+         SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, NULL::bytea, u.sha, u.size, u.media,
+                coalesce(u.meta, '{{}}'::jsonb), $10, $10
          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bigint[], $7::text[],
                      $8::jsonb[], $9::text[]) AS u(path, acl, content, sha, size, media, meta, ekey)
-         RETURNING path, id",
-    )
+         RETURNING path, id"
+    )))
     .bind(tenant)
     .bind(&paths)
     .bind(&carriers)
@@ -444,21 +455,6 @@ async fn apply_inserts(
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().collect())
-}
-
-async fn fetch_nodes(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, NodeRow>> {
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.id = ANY($2)"
-    )))
-    .bind(tenant)
-    .bind(ids)
-    .fetch_all(&mut *conn)
-    .await?;
-    Ok(rows.into_iter().map(|node| (node.id, node)).collect())
 }
 
 /// One audit row per item in a single insert, and a snapshot for items under a snapshot
@@ -490,7 +486,7 @@ async fn record_batch(
         .into_iter()
         .collect();
     for (p, id) in prepared.iter().zip(node_ids) {
-        if !p.resolved.snapshots {
+        if !p.resolved.keeps_snapshots {
             continue;
         }
         record_snapshot(

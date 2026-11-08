@@ -25,6 +25,11 @@ impl Precondition {
         self != Self::None
     }
 
+    /// `IfVersion` when the request names a version; no condition otherwise.
+    pub fn if_version(version: Option<i64>) -> Self {
+        version.map_or(Self::None, Self::IfVersion)
+    }
+
     /// Checks the file at a path against `existing`: its id and locked version, or `None`
     /// when the path is free.
     pub fn check(self, existing: Option<(Uuid, i64)>) -> AppResult<()> {
@@ -130,6 +135,15 @@ mod tests {
         assert_conflict(
             precondition.check(Some((id, VERSION + 1))),
             "file changed since it was read",
+        );
+    }
+
+    #[test]
+    fn if_version_is_a_condition_only_when_a_version_is_named() {
+        assert_eq!(Precondition::if_version(None), Precondition::None);
+        assert_eq!(
+            Precondition::if_version(Some(VERSION)),
+            Precondition::IfVersion(VERSION)
         );
     }
 

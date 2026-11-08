@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_fs_proto::wire::{
-    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER,
+    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, PRINCIPAL_HEADER, TENANT_HEADER,
 };
 use bytes::Bytes;
 use reqwest::header::HeaderMap;
@@ -149,6 +149,12 @@ fn is_transient<T: Answer>(outcome: &Result<T>) -> bool {
     }
 }
 
+/// The agent-fs HTTP client. Reads and searches are retried on transient failures (a refused or
+/// dropped connection, a timeout, a `5xx`) as `ClientConfig::retry` allows. A write is retried
+/// only when it carries an idempotency key and its body can be sent again: a streamed body is
+/// sent once. A write without a key is sent once: after a lost success, its retry would answer
+/// with a false `404`, `409` or `412`. A non-success status is `ClientError::Api`, with the
+/// server's `ApiError` body when it sent one.
 #[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -159,10 +165,12 @@ pub struct Client {
 }
 
 impl Client {
+    /// A client with the default `ClientConfig`.
     pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
         Self::with_config(base_url, auth, ClientConfig::default())
     }
 
+    /// A client with `config`'s deadlines and retry policy.
     pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self {
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
@@ -193,7 +201,6 @@ impl Client {
                 tenant,
                 principal,
                 groups,
-                scope,
             } => {
                 let mut builder = builder.header(TENANT_HEADER, tenant);
                 if let Some(principal) = principal {
@@ -201,9 +208,6 @@ impl Client {
                 }
                 if !groups.is_empty() {
                     builder = builder.header(GROUPS_HEADER, groups.join(","));
-                }
-                if let Some(scope) = scope {
-                    builder = builder.header(SCOPE_HEADER, scope);
                 }
                 builder
             }
@@ -232,10 +236,22 @@ impl Client {
         }
     }
 
+    /// `send_unchecked`, then a non-success status becomes the server's error. The status is
+    /// checked after the attempts: inside them a `5xx` must stay an answer, the one status
+    /// `is_transient` retries.
+    pub(crate) async fn send(&self, builder: RequestBuilder, call: Call) -> Result<Buffered> {
+        self.send_unchecked(builder, call).await?.checked()
+    }
+
     /// Sends `builder` and reads the whole response inside each attempt: a connection that
     /// drops or stalls after the headers is retried like one that failed before them. A
-    /// retried write is the same request, with the same `Idempotency-Key`.
-    pub(crate) async fn send(&self, builder: RequestBuilder, call: Call) -> Result<Buffered> {
+    /// retried write is the same request, with the same `Idempotency-Key`. Returns any status,
+    /// for a caller that expects a non-success one (`304`).
+    pub(crate) async fn send_unchecked(
+        &self,
+        builder: RequestBuilder,
+        call: Call,
+    ) -> Result<Buffered> {
         let stall_timeout = self.config.stall_timeout;
         self.attempts(builder, call, |response: Response| async move {
             let status = response.status();
@@ -343,7 +359,7 @@ impl Client {
         builder: RequestBuilder,
         call: Call,
     ) -> Result<T> {
-        let answer = self.send(builder, call).await?.checked()?;
+        let answer = self.send(builder, call).await?;
         serde_json::from_slice(&answer.body).map_err(ClientError::Decode)
     }
 
@@ -353,7 +369,7 @@ impl Client {
         builder: RequestBuilder,
         call: Call,
     ) -> Result<Vec<T>> {
-        let answer = self.send(builder, call).await?.checked()?;
+        let answer = self.send(builder, call).await?;
         parse_ndjson(&String::from_utf8_lossy(&answer.body))
     }
 }
@@ -440,7 +456,7 @@ mod tests {
             ("open as root", Auth::open("t"), vec![(TENANT_HEADER, "t")]),
             (
                 "open as a principal in groups",
-                Auth::open("t").as_principal("ann").with_groups(["a", "b"]),
+                Auth::open_as("t", "ann", &["a", "b"]),
                 vec![
                     (GROUPS_HEADER, "a,b"),
                     (PRINCIPAL_HEADER, "ann"),

@@ -15,9 +15,15 @@ use crate::remote::Fresh;
 /// request was sent. Otherwise an answer generated before this mount's own save could roll
 /// the record back to the older version.
 pub struct MetaCache {
-    records: HashMap<FsPath, (EntryMeta, Instant)>,
+    records: HashMap<FsPath, Record>,
     own_changes: OwnChangeLog,
     freshness: Duration,
+}
+
+/// A server record and when its request was *sent*: the time an answer is compared by.
+struct Record {
+    meta: EntryMeta,
+    asked_at: Instant,
 }
 
 /// How far one of this mount's own changes reaches.
@@ -49,8 +55,13 @@ impl MetaCache {
         sent_at: Instant,
     ) -> Option<EntryMeta> {
         if !self.is_outdated(&path, sent_at) {
-            self.records
-                .insert(path.clone(), (meta.into_inner(), sent_at));
+            self.records.insert(
+                path.clone(),
+                Record {
+                    meta: meta.into_inner(),
+                    asked_at: sent_at,
+                },
+            );
         }
         self.latest(&path).cloned()
     }
@@ -74,7 +85,7 @@ impl MetaCache {
             }
             Scope::Subtree => self
                 .records
-                .retain(|record, _| !record.is_same_or_descendant_of(path)),
+                .retain(|record_path, _| !record_path.is_same_or_descendant_of(path)),
         }
         self.own_changes.note(path, scope, at);
     }
@@ -91,7 +102,11 @@ impl MetaCache {
     /// The record of this mount's own change at `at`, from the server's answer to it.
     pub fn put_own(&mut self, path: FsPath, meta: Fresh<EntryMeta>, at: Instant) {
         self.own_change(&path, Scope::Path, at);
-        self.records.insert(path, (meta.into_inner(), at));
+        let record = Record {
+            meta: meta.into_inner(),
+            asked_at: at,
+        };
+        self.records.insert(path, record);
     }
 
     pub(crate) fn own_changes(&self) -> &OwnChangeLog {
@@ -102,13 +117,13 @@ impl MetaCache {
     pub fn fresh(&self, path: &FsPath) -> Option<&EntryMeta> {
         self.records
             .get(path)
-            .filter(|(_, at)| at.elapsed() < self.freshness)
-            .map(|(meta, _)| meta)
+            .filter(|record| record.asked_at.elapsed() < self.freshness)
+            .map(|record| &record.meta)
     }
 
     /// The last record, however old (`readlink`, log details).
     pub fn latest(&self, path: &FsPath) -> Option<&EntryMeta> {
-        self.records.get(path).map(|(meta, _)| meta)
+        self.records.get(path).map(|record| &record.meta)
     }
 
     /// The record is wrong (the server said so): it goes, and the next use asks again.
@@ -117,7 +132,10 @@ impl MetaCache {
     }
 
     fn is_outdated(&self, path: &FsPath, sent_at: Instant) -> bool {
-        let newer_record = self.records.get(path).is_some_and(|(_, at)| *at > sent_at);
+        let newer_record = self
+            .records
+            .get(path)
+            .is_some_and(|record| record.asked_at > sent_at);
         newer_record || self.own_changes.changed_since(path, sent_at)
     }
 }

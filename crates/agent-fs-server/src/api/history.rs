@@ -9,8 +9,10 @@ use axum::response::Response;
 use super::extract::{Mutation, ReadScope, Tenant, parse_query_path};
 use super::responses::entry_response;
 use crate::app::AppState;
+use crate::config::bounded;
 use crate::error::AppResult;
 use crate::openapi::error_responses::{Conflict, NotFound};
+use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::history::{ChangesFilter, list_changes, list_versions, restore};
 
 const DEFAULT_CHANGES_LIMIT: usize = 100;
@@ -18,7 +20,7 @@ const MAX_CHANGES_LIMIT: usize = 1_000;
 
 #[utoipa::path(
     get, path = "/v1/changes",
-    params(("path" = String, Query, description = "Absolute path"), ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<ChangeOp>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
+    params(QueryPath, ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<ChangeOp>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
     responses((status = 200, body = agent_fs_proto::api::ChangesResponse), NotFound, (status = 503, description = "The query ran out of the search time budget; narrow it and retry", body = agent_fs_proto::error::ApiError)),
     tag = "history"
 )]
@@ -35,10 +37,7 @@ pub async fn changes_handler(
         actor: query.actor,
         op: query.op,
         cursor: query.cursor,
-        limit: query
-            .limit
-            .unwrap_or(DEFAULT_CHANGES_LIMIT)
-            .clamp(1, MAX_CHANGES_LIMIT),
+        limit: bounded(query.limit, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT),
     };
     Ok(Json(list_changes(&state, tenant, &caller, &filter).await?))
 }
@@ -62,7 +61,7 @@ pub async fn versions_handler(
 
 #[utoipa::path(
     post, path = "/v1/restore",
-    params(("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(ContextHeader),
     request_body = agent_fs_proto::api::RestoreRequest,
     responses((status = 200, body = agent_fs_proto::types::EntryMeta), (status = 400, description = "Restore in place, but the file has no current path the caller may use; set `path`", body = agent_fs_proto::error::ApiError), NotFound, Conflict, (status = 412, description = "In place: the file changed, or another file took its path, since the snapshot was read", body = agent_fs_proto::error::ApiError)),
     tag = "history"

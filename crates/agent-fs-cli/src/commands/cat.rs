@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::StreamExt;
 use serde::Serialize;
 
-use crate::output::{Printer, Reported, Text};
+use crate::output::{Printer, Reported};
 
 /// One file as `cat --json` prints it: only what the `GET` itself returned, so every field
 /// describes exactly the bytes read. The full entry is `stat`'s job.
@@ -69,21 +69,6 @@ impl CatFile {
     }
 }
 
-impl Text for CatFile {
-    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
-        match &self.content {
-            Content::Content(text) => out.write_all(text.as_bytes()),
-            Content::ContentBase64(encoded) => writeln!(out, "{encoded}"),
-        }
-    }
-}
-
-impl Text for Vec<CatFile> {
-    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
-        self.iter().try_for_each(|file| file.text(out))
-    }
-}
-
 pub async fn cat(
     client: &Client,
     printer: &Printer,
@@ -121,13 +106,12 @@ pub async fn cat(
         }
     }
     if printer.is_json() {
-        match (requested, read.pop()) {
-            (1, Some(only)) => printer.print(&only)?,
-            (1, None) => {}
-            (_, last) => {
-                read.extend(last);
-                printer.print(&read)?;
+        if requested == 1 {
+            if let Some(only) = read.pop() {
+                printer.print_json(&only)?;
             }
+        } else {
+            printer.print_json(&read)?;
         }
     }
     if failed {
@@ -191,7 +175,7 @@ mod tests {
             CatFile::new(FsPath::parse("/b.bin").unwrap(), None, None, &[0xff]),
         ];
         assert_eq!(
-            crate::output::tests::printed_json(&files),
+            serde_json::to_value(&files).unwrap(),
             serde_json::json!([
                 {"path": "/a.txt", "etag": null, "media_type": null, "size_bytes": 1,
                  "content": "a"},
