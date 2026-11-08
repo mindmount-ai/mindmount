@@ -224,7 +224,7 @@ impl MountCore {
 
     /// Buffers with changes not saved yet. A buffer whose lock is held is being uploaded or
     /// loaded, so it counts as unsaved. Lost buffers were discarded and are not counted.
-    fn dirty_buffer_count(&self) -> usize {
+    pub(crate) fn dirty_buffer_count(&self) -> usize {
         self.inner
             .files
             .live_writes()
