@@ -4,12 +4,12 @@ use agent_fs_proto::api::{AclEntry, AclResponse, PrincipalType, ReadableIdsRespo
 use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
-use serde_json::json;
+use serde::Serialize;
 use sqlx::PgConnection;
 
 use super::access::{Access, Readable, readable_carrier_ids};
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy};
-use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_change};
+use super::audit::{AuditFields, CarrierChange, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, SnapshotPolicy, fetch_node};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -257,9 +257,19 @@ async fn load_entries(
 }
 
 /// The audit row records the new entries next to the caller's own context.
-fn acl_audit_context(request: &RequestContext, entries: &[AclEntry]) -> RequestContext {
-    request.with_audit_fields(json!({ "acl_entries": entries }))
+fn acl_audit_context(request: &RequestContext, entries: &[AclEntry]) -> AppResult<RequestContext> {
+    request.with_audit_fields(&AclAuditFields {
+        acl_entries: entries,
+    })
 }
+
+/// An ACL row's own context fields.
+#[derive(Serialize)]
+struct AclAuditFields<'a> {
+    acl_entries: &'a [AclEntry],
+}
+
+impl AuditFields for AclAuditFields<'_> {}
 
 /// Replaces the explicit entries at `path`, making it a carrier first if it is not one.
 /// The caller must hold `fs:admin` and have passed `check_requested_path`.
@@ -288,7 +298,7 @@ pub async fn set_acl(
                 record_change(
                     tx,
                     op.tenant,
-                    &acl_audit_context(&op.ctx, entries),
+                    &acl_audit_context(&op.ctx, entries)?,
                     &ChangeRecord::acl(
                         carrier_id.node(),
                         &resolved.physical,
@@ -378,7 +388,7 @@ pub(crate) async fn audit_carrier_removed(
     record_change(
         conn,
         tenant,
-        &acl_audit_context(request, &[]),
+        &acl_audit_context(request, &[])?,
         &ChangeRecord::acl(
             node.id,
             physical,

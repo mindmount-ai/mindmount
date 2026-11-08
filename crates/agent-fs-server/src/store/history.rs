@@ -11,8 +11,9 @@ use serde_json::Value;
 use sqlx::PgConnection;
 
 use super::access::{Access, Need, Readable, check_requested_path, paths_allow};
-use super::audit::ChangeOp;
+use super::audit::{AuditContext, ChangeOp};
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
+use super::links::LinkAuditFields;
 use super::media::guess_media_type;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, resolve};
@@ -52,9 +53,6 @@ WHERE c.tenant_id = $1
 ORDER BY c.id DESC
 LIMIT $12
 "#;
-
-/// The context field of a `link` row that names the target's physical path.
-const LINK_TARGET_FIELD: &str = "target";
 
 pub struct ChangesFilter {
     pub path: FsPath,
@@ -238,24 +236,24 @@ fn visible_entry(
 /// unless the target is visible. Without the target's current state at hand, it is kept
 /// only for callers who bypass the ACL, and only inside the token's `paths`.
 fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResult<()> {
-    let Some(Value::Object(fields)) = context else {
+    let Some(stored) = context.take() else {
         return Ok(());
     };
-    let Some(target) = fields.get(LINK_TARGET_FIELD) else {
-        return Ok(());
-    };
-    let target = target
-        .as_str()
-        .map(|raw| {
-            FsPath::parse(raw)
-                .map_err(|error| AppError::internal_from("the target a link row recorded", error))
-        })
-        .transpose()?;
-    let shown =
-        caller.bypasses_acl() && target.is_some_and(|target| paths_allow(caller, &[&target]));
+    let mut read: AuditContext<LinkAuditFields> = serde_json::from_value(stored)
+        .map_err(|error| AppError::internal_from("reading a link row's context", error))?;
+    let shown = caller.bypasses_acl()
+        && read
+            .fields
+            .target
+            .as_ref()
+            .is_some_and(|target| paths_allow(caller, &[target]));
     if !shown {
-        fields.remove(LINK_TARGET_FIELD);
+        read.fields.target = None;
     }
+    *context = Some(
+        serde_json::to_value(read)
+            .map_err(|error| AppError::internal_from("writing a link row's context", error))?,
+    );
     Ok(())
 }
 
@@ -580,6 +578,24 @@ mod tests {
             created_at: Utc::now(),
             has_snapshot: false,
         }
+    }
+
+    #[test]
+    fn a_link_rows_context_round_trips_through_its_type() {
+        let written = AuditContext {
+            fields: LinkAuditFields {
+                target: Some(FsPath::parse("/t").unwrap()),
+                traverse: true,
+            },
+            caller_context: Some(json!({ "note": "n" })),
+        };
+        let stored = serde_json::to_value(&written).unwrap();
+        assert_eq!(
+            stored,
+            json!({ "target": "/t", "traverse": true, "caller_context": { "note": "n" } })
+        );
+        let read: AuditContext<LinkAuditFields> = serde_json::from_value(stored).unwrap();
+        assert_eq!(read.fields.target, Some(FsPath::parse("/t").unwrap()));
     }
 
     #[test]

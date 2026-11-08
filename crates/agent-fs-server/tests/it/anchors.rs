@@ -97,7 +97,8 @@ async fn deleting_a_carrier_anchor_restores_inheritance() {
         count(
             &app,
             "SELECT count(*) FROM changes
-             WHERE op = 'policy' AND path = '/team' AND context->>'deleted' = 'true'"
+             WHERE op = 'policy' AND path = '/team'
+               AND context = '{\"snapshots\": null, \"deleted\": true, \"caller_context\": null}'::jsonb"
         )
         .await,
         1

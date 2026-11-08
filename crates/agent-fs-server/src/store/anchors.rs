@@ -1,11 +1,11 @@
 use agent_fs_proto::ids::{CarrierId, NodeId};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-use serde_json::json;
+use serde::Serialize;
 use sqlx::PgConnection;
 
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
-use super::audit::{ChangeRecord, RequestContext, record_change};
+use super::audit::{AuditFields, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{SnapshotPolicy, delete_node, fetch_node};
 use super::resolver::FollowFinal;
@@ -51,14 +51,32 @@ pub(crate) enum AnchorChange {
 
 impl AnchorChange {
     /// The audit fields that say what happened to the anchor.
-    fn fields(self) -> serde_json::Value {
-        match self {
-            Self::Set { snapshots } => json!({ "snapshots": Option::<bool>::from(snapshots) }),
-            Self::CreatedForLink => json!({ "snapshots": null, "created_for_link": true }),
-            Self::Deleted => json!({ "snapshots": null, "deleted": true }),
+    fn fields(self) -> AnchorAuditFields {
+        let (snapshots, created_for_link, deleted) = match self {
+            Self::Set { snapshots } => (Option::<bool>::from(snapshots), false, false),
+            Self::CreatedForLink => (None, true, false),
+            Self::Deleted => (None, false, true),
+        };
+        AnchorAuditFields {
+            snapshots,
+            created_for_link,
+            deleted,
         }
     }
 }
+
+/// An anchor change as its `policy` row's context records it; the two flags are left out
+/// when false.
+#[derive(Serialize)]
+struct AnchorAuditFields {
+    snapshots: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    created_for_link: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    deleted: bool,
+}
+
+impl AuditFields for AnchorAuditFields {}
 
 /// The anchor at `physical` after the change: its id and carrier, and its carrier before
 /// (`None` when the change kept it).
@@ -77,7 +95,7 @@ pub(crate) async fn audit_policy(
     anchor: &AnchorRecord<'_>,
     change: AnchorChange,
 ) -> AppResult<()> {
-    let request = request.with_audit_fields(change.fields());
+    let request = request.with_audit_fields(&change.fields())?;
     record_change(
         conn,
         tenant,

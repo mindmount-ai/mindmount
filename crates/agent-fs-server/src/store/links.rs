@@ -1,12 +1,12 @@
 use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 
 use super::advisory_locks::lock_paths;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
-use super::audit::{ChangeRecord, RequestContext, record_change};
+use super::audit::{AuditFields, ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
 use super::node::{SnapshotPolicy, delete_node, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
@@ -14,6 +14,17 @@ use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
+
+/// A `link` row's own context fields.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LinkAuditFields {
+    /// `None` only after a history read concealed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<FsPath>,
+    pub traverse: bool,
+}
+
+impl AuditFields for LinkAuditFields {}
 
 const INSERT_LINK_SQL: &str = "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
              VALUES ($1, $2, 'link', $3, $4, $5, $6, $6) RETURNING id";
@@ -124,10 +135,10 @@ async fn create_link_locked(
         .fetch_one(&mut *conn)
         .await
         .db("create_link_locked")?;
-    let audit = op.ctx.with_audit_fields(json!({
-        "target": goal.physical,
-        "traverse": traverse,
-    }));
+    let audit = op.ctx.with_audit_fields(&LinkAuditFields {
+        target: Some(goal.physical.clone()),
+        traverse,
+    })?;
     record_change(
         conn,
         op.tenant,

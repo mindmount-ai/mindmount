@@ -1,15 +1,13 @@
 use agent_fs_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use agent_fs_proto::path::FsPath;
 pub use agent_fs_proto::types::ChangeOp;
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::auth::Caller;
-use crate::error::{AppResult, DbContext};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
-
-/// The audit context key under which a server-written context keeps the caller's own.
-const CALLER_CONTEXT_FIELD: &str = "caller_context";
 
 /// A node's carrier before and after a change. Named fields, because `moved` and `acl` took
 /// the two carriers in opposite orders.
@@ -44,15 +42,36 @@ impl RequestContext {
         self
     }
 
-    /// This request with `fields` (a JSON object) as its audit context, the caller's own
-    /// context kept under `caller_context`.
-    pub fn with_audit_fields(&self, mut fields: serde_json::Value) -> Self {
-        fields[CALLER_CONTEXT_FIELD] = serde_json::json!(self.context);
-        Self {
-            context: Some(fields),
+    /// This request with `fields` as its audit context, the caller's own context kept under
+    /// `caller_context`.
+    pub(crate) fn with_audit_fields(&self, fields: &impl AuditFields) -> AppResult<Self> {
+        let context = AuditContext {
+            fields,
+            caller_context: self.context.clone(),
+        };
+        let context = serde_json::to_value(&context)
+            .map_err(|error| AppError::internal_from("serializing an audit context", error))?;
+        Ok(Self {
+            context: Some(context),
             ..self.clone()
-        }
+        })
     }
+}
+
+/// The operation-specific part of an audit row's `context`. Only structs implement it, so
+/// the fields always serialize to a JSON object that `caller_context` can sit beside.
+pub(crate) trait AuditFields: Serialize {}
+
+impl<F: AuditFields + ?Sized> AuditFields for &F {}
+
+/// What `changes.context` holds for an operation that records its own fields: those fields,
+/// with the caller's own context under `caller_context`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AuditContext<F> {
+    #[serde(flatten)]
+    pub fields: F,
+    #[serde(default)]
+    pub caller_context: Option<serde_json::Value>,
 }
 
 /// One row of the change log, before it is written.
@@ -289,6 +308,18 @@ mod tests {
 
     use super::*;
 
+    #[derive(Serialize)]
+    struct Probe {
+        target: &'static str,
+    }
+    impl AuditFields for Probe {}
+
+    #[derive(Serialize)]
+    struct Deleted {
+        deleted: bool,
+    }
+    impl AuditFields for Deleted {}
+
     #[test]
     fn audit_fields_keep_the_callers_context_beside_them() {
         let request = RequestContext {
@@ -297,7 +328,7 @@ mod tests {
             context: Some(json!({ "ticket": 7 })),
             idempotency_key: None,
         };
-        let audited = request.with_audit_fields(json!({ "target": "/t" }));
+        let audited = request.with_audit_fields(&Probe { target: "/t" }).unwrap();
         assert_eq!(
             audited.context,
             Some(json!({ "target": "/t", "caller_context": { "ticket": 7 } }))
@@ -310,7 +341,8 @@ mod tests {
         };
         assert_eq!(
             without
-                .with_audit_fields(json!({ "deleted": true }))
+                .with_audit_fields(&Deleted { deleted: true })
+                .unwrap()
                 .context,
             Some(json!({ "deleted": true, "caller_context": null }))
         );
