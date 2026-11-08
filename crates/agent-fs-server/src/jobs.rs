@@ -270,12 +270,13 @@ impl JobsHandle {
     pub async fn stop(self) {
         let _ = self.stop.send(true);
         let abort = self.task.abort_handle();
-        if tokio::time::timeout(JOBS_STOP_GRACE, self.task)
-            .await
-            .is_err()
-        {
-            tracing::warn!("a background pass did not finish in time; abandoning it");
-            abort.abort();
+        match tokio::time::timeout(JOBS_STOP_GRACE, self.task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "the background jobs loop ended abnormally"),
+            Err(_) => {
+                tracing::warn!("a background pass did not finish in time; abandoning it");
+                abort.abort();
+            }
         }
     }
 }
@@ -292,8 +293,10 @@ pub fn spawn(state: AppState) -> Option<JobsHandle> {
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = interval.tick() => {}
+                // The first tick is ready at once; a requested stop must never start a pass.
+                biased;
                 _ = stopped.changed() => return,
+                _ = interval.tick() => {}
             }
             let pass_state = state.clone();
             let pass = async move { run_once(&pass_state).await }
