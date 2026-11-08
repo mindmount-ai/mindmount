@@ -5,7 +5,7 @@ use agent_fs_proto::path::FsPath;
 use tokio::task::JoinSet;
 
 use crate::attr::Ino;
-use crate::errno::Errno;
+use crate::errno::{Errno, LoggedOp};
 
 use super::{InstalledWrite, MountCore};
 
@@ -79,7 +79,7 @@ impl MountCore {
         let path = self.path_for_log(ino);
         self.inner
             .errors
-            .record("shutdown", &path, Errno::EIO, NOT_SAVED_DETAIL);
+            .record(LoggedOp::Shutdown, &path, Errno::EIO, NOT_SAVED_DETAIL);
         report.failed.push(path);
     }
 }

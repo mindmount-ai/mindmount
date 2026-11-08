@@ -7,7 +7,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::attr::{Fh, Ino};
 use crate::buffer::WriteState;
 use crate::core::{Binding, MountCore, log_failure_records};
-use crate::errno::Errno;
+use crate::errno::{Errno, LoggedOp};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
 
@@ -99,9 +99,12 @@ impl MountCore {
                 self.save_at_release(&inode, &mut guard, &path).await;
             } else {
                 // Its errors could not reach the program any more: always worth a line.
-                self.inner
-                    .errors
-                    .record("release", &path, Errno::EIO, DISCARDED_AT_RELEASE);
+                self.inner.errors.record(
+                    LoggedOp::Release,
+                    &path,
+                    Errno::EIO,
+                    DISCARDED_AT_RELEASE,
+                );
             }
         }
         drop(guard);
@@ -132,7 +135,7 @@ impl MountCore {
         {
             self.inner
                 .errors
-                .record("release", path, errno, SAVE_AT_RELEASE_FAILED);
+                .record(LoggedOp::Release, path, errno, SAVE_AT_RELEASE_FAILED);
         }
     }
 }

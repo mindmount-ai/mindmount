@@ -9,7 +9,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use crate::attr::{Entry, Fh, Ino, Kind, SetAttr, file_size};
 use crate::buffer::{BufferMode, WriteBuffer, WriteState};
 use crate::config::MAX_FILE_BYTES;
-use crate::errno::{Errno, Op};
+use crate::errno::{Errno, LoggedOp, Op};
 use crate::locks::InodeGuard;
 use crate::names::{NameCheck, check_new_name};
 
@@ -71,7 +71,7 @@ impl MountCore {
         let errno = Errno::from(error);
         self.inner
             .errors
-            .record("buffer", path, errno, &error.to_string());
+            .record(LoggedOp::Buffer, path, errno, &error.to_string());
         errno
     }
 
@@ -94,7 +94,7 @@ impl MountCore {
                 let path = self.path_for_log(ino);
                 self.inner
                     .errors
-                    .record("write", &path, Errno::EBADF, WRITE_AFTER_RELEASE);
+                    .record(LoggedOp::Write, &path, Errno::EBADF, WRITE_AFTER_RELEASE);
             }
         })?;
         let mut state = lock_live(&shared).await?;

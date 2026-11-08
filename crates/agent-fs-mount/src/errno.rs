@@ -85,6 +85,40 @@ impl Op {
     }
 }
 
+/// What a line in the error log is about: a request (`Op`), or the mount's own work, which
+/// never maps a server answer. The labels are the errors file's operation column, which
+/// scripts read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoggedOp {
+    Request(Op),
+    /// A write buffer on this mount's own disk.
+    Buffer,
+    /// A write through a handle released lately.
+    Write,
+    /// The last close of a write handle.
+    Release,
+    /// The save pass when the mount stops.
+    Shutdown,
+}
+
+impl LoggedOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            LoggedOp::Request(op) => op.label(),
+            LoggedOp::Buffer => "buffer",
+            LoggedOp::Write => "write",
+            LoggedOp::Release => "release",
+            LoggedOp::Shutdown => "shutdown",
+        }
+    }
+}
+
+impl From<Op> for LoggedOp {
+    fn from(op: Op) -> Self {
+        LoggedOp::Request(op)
+    }
+}
+
 /// Maps a client error to an error number (spec "Errors and failures").
 pub fn errno_for(error: &ClientError, op: Op) -> Errno {
     match error {
@@ -291,6 +325,16 @@ mod tests {
         for (op, label) in cases {
             assert_eq!(op.label(), label, "{op:?}");
         }
+        let own_work = [
+            (LoggedOp::Buffer, "buffer"),
+            (LoggedOp::Write, "write"),
+            (LoggedOp::Release, "release"),
+            (LoggedOp::Shutdown, "shutdown"),
+        ];
+        for (op, label) in own_work {
+            assert_eq!(op.label(), label, "{op:?}");
+        }
+        assert_eq!(LoggedOp::from(Op::Save).label(), "save");
     }
 
     #[test]

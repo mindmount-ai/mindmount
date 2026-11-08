@@ -7,7 +7,7 @@ use agent_fs_proto::path::FsPath;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 
-use crate::errno::Errno;
+use crate::errno::{Errno, LoggedOp};
 
 /// A line repeating the previous one's operation, path, error and detail within this window is
 /// dropped (several readers joined to one failed request each report it).
@@ -36,7 +36,8 @@ impl ErrorLog {
     }
 
     /// One line: time, operation, path, error, detail. The same line goes to the mount's log.
-    pub fn record(&self, op: &str, path: &FsPath, errno: Errno, detail: &str) {
+    pub fn record(&self, op: LoggedOp, path: &FsPath, errno: Errno, detail: &str) {
+        let op = op.label();
         if self.repeats_previous(format!("{op} {path} {} {detail}", errno.name())) {
             return;
         }
@@ -95,13 +96,14 @@ pub fn token_expiry(token_file: &Path) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errno::Op;
 
     #[test]
     fn keeps_the_last_lines_only() {
         let log = ErrorLog::new(2);
         for name in ["a", "b", "c"] {
             log.record(
-                "save",
+                Op::Save.into(),
                 &FsPath::parse(&format!("/{name}")).unwrap(),
                 Errno::ESTALE,
                 "x",
@@ -117,9 +119,9 @@ mod tests {
     fn a_line_repeating_the_previous_one_within_a_second_is_dropped() {
         let log = ErrorLog::new(4);
         let path = FsPath::parse("/a").unwrap();
-        log.record("read", &path, Errno::ESTALE, "first");
-        log.record("read", &path, Errno::ESTALE, "first");
-        log.record("read", &path, Errno::EIO, "third");
+        log.record(Op::Read.into(), &path, Errno::ESTALE, "first");
+        log.record(Op::Read.into(), &path, Errno::ESTALE, "first");
+        log.record(Op::Read.into(), &path, Errno::EIO, "third");
         let text = log.render();
         assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains("ESTALE first") && text.contains("EIO third"));
@@ -129,8 +131,8 @@ mod tests {
     fn two_failures_with_different_details_are_both_kept() {
         let log = ErrorLog::new(4);
         let path = FsPath::parse("/a").unwrap();
-        log.record("save", &path, Errno::EIO, "disk full");
-        log.record("save", &path, Errno::EIO, "connection reset");
+        log.record(Op::Save.into(), &path, Errno::EIO, "disk full");
+        log.record(Op::Save.into(), &path, Errno::EIO, "connection reset");
         let text = log.render();
         assert!(
             text.contains("disk full") && text.contains("connection reset"),
@@ -141,7 +143,12 @@ mod tests {
     #[test]
     fn a_zero_capacity_log_keeps_nothing() {
         let log = ErrorLog::new(0);
-        log.record("save", &FsPath::parse("/a").unwrap(), Errno::EIO, "x");
+        log.record(
+            Op::Save.into(),
+            &FsPath::parse("/a").unwrap(),
+            Errno::EIO,
+            "x",
+        );
         assert_eq!(log.render(), "");
     }
 
@@ -149,7 +156,7 @@ mod tests {
     fn each_entry_stays_on_one_line() {
         let log = ErrorLog::new(4);
         let path = FsPath::parse("/a").unwrap();
-        log.record("save", &path, Errno::EIO, "first\nsecond\r\nthird");
+        log.record(Op::Save.into(), &path, Errno::EIO, "first\nsecond\r\nthird");
         assert_eq!(log.render().lines().count(), 1);
         assert!(log.render().contains("first second  third"));
     }
