@@ -13,7 +13,7 @@ use crate::app::AppState;
 use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::db::Db;
 use crate::error::{AppResult, DbContext, error_chain};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 
 /// "agentfs1": the session advisory lock that elects the job runner.
 const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
@@ -122,7 +122,7 @@ async fn delete_unreferenced_batch(
 ) -> AppResult<(Vec<String>, usize)> {
     let mut tx = state.db.tenant_tx(tenant).await?;
     let cutoff = database_cutoff(&mut tx, grace).await?;
-    let locked: Vec<Vec<u8>> = sqlx::query_scalar(LOCK_UNREFERENCED_SQL)
+    let locked: Vec<Sha256> = sqlx::query_scalar(LOCK_UNREFERENCED_SQL)
         .bind(tenant)
         .bind(cutoff)
         .bind(SWEEP_BATCH as i64)

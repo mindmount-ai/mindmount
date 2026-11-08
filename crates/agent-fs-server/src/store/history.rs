@@ -23,7 +23,7 @@ use crate::auth::Caller;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 use crate::store::operation::Operation;
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
@@ -79,7 +79,7 @@ struct ChangeRow {
     acl_node_id: Uuid,
     old_acl_node_id: Option<Uuid>,
     current_acl: Option<Uuid>,
-    content_sha256: Option<Vec<u8>>,
+    content_sha256: Option<Sha256>,
     size_bytes: Option<i64>,
     actor: String,
     context: Option<Value>,
@@ -224,7 +224,7 @@ fn visible_entry(
         path: show_path.then_some(path),
         old_path: old_path.filter(|_| show_old_path),
         op: row.op,
-        content_sha256: row.content_sha256.as_deref().map(hex::encode),
+        content_sha256: row.content_sha256.map(|sha| sha.to_hex()),
         size_bytes: row.size_bytes,
         actor: row.actor,
         context,
@@ -261,8 +261,8 @@ pub struct SnapshotRow {
     pub acl_node_id: Uuid,
     pub recorded_path: String,
     pub content: Option<String>,
-    pub blob_sha256: Option<Vec<u8>>,
-    pub content_sha256: Vec<u8>,
+    pub blob_sha256: Option<Sha256>,
+    pub content_sha256: Sha256,
     pub size_bytes: i64,
     /// The node's carrier now; `None` once the node is deleted.
     pub current_acl: Option<Uuid>,
@@ -350,7 +350,7 @@ struct VersionRow {
     created_at: DateTime<Utc>,
     actor: String,
     size_bytes: i64,
-    content_sha256: Vec<u8>,
+    content_sha256: Sha256,
 }
 
 /// The snapshots of the file at `path`, or of the node `node_id` (which also reaches deleted
@@ -408,7 +408,7 @@ pub async fn list_versions(
                 created_at: row.created_at,
                 actor: row.actor,
                 size_bytes: row.size_bytes,
-                content_sha256: hex::encode(row.content_sha256),
+                content_sha256: row.content_sha256.to_hex(),
             });
         }
     }
@@ -451,16 +451,11 @@ pub async fn restore(
     };
     tx.commit().await?;
 
-    let sha256: [u8; 32] = snapshot
-        .content_sha256
-        .as_slice()
-        .try_into()
-        .map_err(|error| AppError::internal_from("reading a snapshot hash", error))?;
     let size = u64::try_from(snapshot.size_bytes)
         .map_err(|error| AppError::internal_from("reading a snapshot size", error))?;
     let content = Ingested {
         stored,
-        sha256,
+        sha256: snapshot.content_sha256,
         size,
     };
     let write = WriteRequest {
@@ -517,7 +512,7 @@ async fn current_location(
 pub async fn touch_snapshot_blob(
     conn: &mut PgConnection,
     tenant: TenantId,
-    sha256: &[u8],
+    sha256: &Sha256,
 ) -> AppResult<BlobKey> {
     let key: String = sqlx::query_scalar(
         "UPDATE blobs SET last_used_at = now() WHERE tenant_id = $1 AND sha256 = $2

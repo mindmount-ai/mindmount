@@ -99,7 +99,7 @@ async fn read_transactions_see_one_snapshot_and_cannot_write() {
     let mut write = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/late.md', 'file', $2, 'x', '\\x00', 1, 't', 't')",
+         VALUES ($1, '/late.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
     )
     .bind(tenant)
     .bind(root)
@@ -138,7 +138,7 @@ async fn generated_name_is_the_last_segment() {
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/a/b.md', 'file', $2, 'x', '\\x00', 1, 't', 't')",
+         VALUES ($1, '/a/b.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
     )
     .bind(tenant)
     .bind(root)

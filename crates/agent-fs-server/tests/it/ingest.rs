@@ -7,11 +7,10 @@ use agent_fs_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, build_blob_store,
 };
 use agent_fs_server::ingest::{IngestLimits, Stored, ingest};
-use agent_fs_server::store::ids::TenantId;
+use agent_fs_server::store::ids::{Sha256, TenantId};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
@@ -34,10 +33,6 @@ fn chunks(
             .map(|c| Ok(Bytes::copy_from_slice(c)))
             .collect::<Vec<_>>(),
     )
-}
-
-fn sha(data: &[u8]) -> [u8; 32] {
-    Sha256::digest(data).into()
 }
 
 fn real_store() -> Arc<dyn BlobStore> {
@@ -146,7 +141,7 @@ async fn small_text_is_inline_and_hashed() {
     .await
     .unwrap();
     assert!(matches!(result.stored, Stored::Inline(ref text) if text == "hello ünïcode"));
-    assert_eq!(result.sha256, sha(data));
+    assert_eq!(result.sha256, Sha256::of(data));
     assert_eq!(result.size, data.len() as u64);
 }
 
@@ -191,7 +186,7 @@ async fn binary_and_large_text_become_blobs() {
         .await
         .unwrap();
     assert_eq!(stored, large.as_bytes());
-    assert_eq!(result.sha256, sha(large.as_bytes()));
+    assert_eq!(result.sha256, Sha256::of(large.as_bytes()));
 }
 
 #[tokio::test]
@@ -277,7 +272,7 @@ async fn digest_mismatch_is_rejected() {
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
-        Some([0; 32]),
+        Some(Sha256::from_bytes([0; 32])),
         &slots,
     )
     .await
@@ -295,7 +290,7 @@ async fn digest_mismatch_on_a_blob_completes_no_object() {
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
-        Some([0; 32]),
+        Some(Sha256::from_bytes([0; 32])),
         &slots,
     )
     .await

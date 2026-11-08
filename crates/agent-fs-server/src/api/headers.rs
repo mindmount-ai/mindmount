@@ -13,6 +13,7 @@ use crate::blobs::ByteRange;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
 use crate::store::audit::RequestContext;
+use crate::store::ids::Sha256;
 use crate::store::media::guess_media_type;
 use crate::store::preconditions::Precondition;
 
@@ -142,7 +143,7 @@ pub fn json_object_header(
 }
 
 /// RFC 9530 `Content-Digest: sha-256=:<base64>:`; other algorithms are ignored.
-pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<[u8; 32]>> {
+pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<Sha256>> {
     let Some(raw) = text_header(headers, CONTENT_DIGEST_HEADER)? else {
         return Ok(None);
     };
@@ -157,7 +158,7 @@ pub fn content_digest(headers: &HeaderMap) -> AppResult<Option<[u8; 32]>> {
             let digest: [u8; 32] = bytes
                 .try_into()
                 .map_err(|_| AppError::invalid_request("sha-256 digest must be 32 bytes"))?;
-            return Ok(Some(digest));
+            return Ok(Some(Sha256::from_bytes(digest)));
         }
     }
     Ok(None)

@@ -139,7 +139,7 @@ pub async fn delete_file_locked(
             node.id,
             physical,
             node.acl_node_id,
-            node.content_sha256.as_deref(),
+            node.content_sha256,
             node.size_bytes,
         ),
     )

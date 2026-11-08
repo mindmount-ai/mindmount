@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::auth::Caller;
 use crate::error::{AppResult, DbContext};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 
 /// The audit context key under which a server-written context keeps the caller's own.
 const CALLER_CONTEXT_FIELD: &str = "caller_context";
@@ -61,7 +61,7 @@ pub struct ChangeRecord<'a> {
     /// moved the node to another carrier.
     pub old_acl_node_id: Option<Uuid>,
     /// For new content or a deleted file, the content's SHA-256.
-    pub content_sha256: Option<&'a [u8]>,
+    pub content_sha256: Option<Sha256>,
     /// With `content_sha256`, the content's size in bytes.
     pub size_bytes: Option<i64>,
 }
@@ -87,7 +87,7 @@ impl<'a> ChangeRecord<'a> {
         node_id: Uuid,
         path: &'a FsPath,
         acl_node_id: Uuid,
-        content_sha256: &'a [u8],
+        content_sha256: Sha256,
         size_bytes: i64,
     ) -> Self {
         Self {
@@ -102,7 +102,7 @@ impl<'a> ChangeRecord<'a> {
         node_id: Uuid,
         path: &'a FsPath,
         acl_node_id: Uuid,
-        content_sha256: Option<&'a [u8]>,
+        content_sha256: Option<Sha256>,
         size_bytes: Option<i64>,
     ) -> Self {
         Self {
@@ -209,7 +209,7 @@ pub async fn record_changes(
         .collect();
     let acl_node_ids: Vec<Uuid> = records.iter().map(|r| r.acl_node_id).collect();
     let old_acl_node_ids: Vec<Option<Uuid>> = records.iter().map(|r| r.old_acl_node_id).collect();
-    let content_sha256s: Vec<Option<&[u8]>> = records.iter().map(|r| r.content_sha256).collect();
+    let content_sha256s: Vec<Option<Sha256>> = records.iter().map(|r| r.content_sha256).collect();
     let sizes: Vec<Option<i64>> = records.iter().map(|r| r.size_bytes).collect();
     sqlx::query_as(
         "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, old_path, acl_node_id,
@@ -245,8 +245,8 @@ pub struct SnapshotRecord<'a> {
     pub node_id: Uuid,
     pub acl_node_id: Uuid,
     pub content: Option<&'a str>,
-    pub blob_sha256: Option<&'a [u8]>,
-    pub content_sha256: &'a [u8],
+    pub blob_sha256: Option<Sha256>,
+    pub content_sha256: Sha256,
     pub size_bytes: i64,
 }
 

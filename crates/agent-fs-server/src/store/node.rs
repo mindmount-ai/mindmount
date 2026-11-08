@@ -6,7 +6,7 @@ use sqlx::{FromRow, PgConnection, Row};
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult, DbContext};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 
 /// Every node column except `content`, plus the link target's path, carrier and kind.
 /// Content is fetched only when a file body is actually read.
@@ -72,9 +72,9 @@ pub struct NodeRow {
     /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
     /// For a blob file, the digest naming its blob; `None` for inline content.
-    pub blob_sha256: Option<Vec<u8>>,
+    pub blob_sha256: Option<Sha256>,
     /// For a file, the SHA-256 of its content.
-    pub content_sha256: Option<Vec<u8>>,
+    pub content_sha256: Option<Sha256>,
     /// For a file, the content's length in bytes.
     pub size_bytes: Option<i64>,
     pub media_type: Option<String>,
@@ -153,7 +153,7 @@ impl NodeRow {
             media_type: self.media_type.clone(),
             version: Some(self.version),
             etag: Some(etag(self.id, self.version)),
-            content_sha256: self.content_sha256.as_deref().map(hex::encode),
+            content_sha256: self.content_sha256.map(|sha| sha.to_hex()),
             created_at: Some(self.created_at),
             created_by: Some(self.created_by.clone()),
             modified_at: Some(self.modified_at),

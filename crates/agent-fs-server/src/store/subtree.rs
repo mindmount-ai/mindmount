@@ -4,7 +4,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::error::{AppResult, DbContext};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 
 /// SQL: `column` is the subtree root `$2` or lies strictly between its descendant bounds `$3`
 /// and `$4` (`FsPath::descendant_bounds`). The bounds are bound parameters, never expressions
@@ -32,7 +32,7 @@ pub struct SubtreeRow {
     pub path: String,
     pub kind: NodeKind,
     pub acl_node_id: Uuid,
-    pub content_sha256: Option<Vec<u8>>,
+    pub content_sha256: Option<Sha256>,
     pub size_bytes: Option<i64>,
 }
 

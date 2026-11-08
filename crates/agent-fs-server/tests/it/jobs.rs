@@ -16,6 +16,7 @@ use agent_fs_server::jobs::{
 };
 use agent_fs_server::store::blob_rows::claim_blob;
 use agent_fs_server::store::history::touch_snapshot_blob;
+use agent_fs_server::store::ids::Sha256;
 use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp, count};
@@ -98,7 +99,7 @@ async fn a_blob_being_reclaimed_by_a_writer_is_skipped() {
     let app = TestApp::spawn().await;
     put_blob(&app, "/f.bin", 3).await;
     let tenant = app.tenant_id().await;
-    let (sha, key): (Vec<u8>, String) = {
+    let (sha, key): (Sha256, String) = {
         let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
         sqlx::query_as("SELECT sha256, object_key FROM blobs")
             .fetch_one(&mut *tx)
@@ -216,7 +217,7 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     put_blob(&app, "/kept/r.bin", 5).await;
     put_blob(&app, "/kept/r.bin", 6).await;
     let tenant = app.tenant_id().await;
-    let (sha, key): (Vec<u8>, String) = {
+    let (sha, key): (Sha256, String) = {
         let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
         sqlx::query_as(
             "SELECT b.sha256, b.object_key FROM blobs b

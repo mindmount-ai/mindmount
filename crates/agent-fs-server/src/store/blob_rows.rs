@@ -2,7 +2,7 @@ use sqlx::PgConnection;
 
 use crate::blobs::BlobKey;
 use crate::error::{AppResult, DbContext};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 
 /// Writer side of the blob lifecycle. Must run inside the write transaction, before the node
 /// row references the blob. The upsert locks the `blobs` row until commit, so the
@@ -10,7 +10,7 @@ use crate::store::ids::TenantId;
 pub async fn claim_blob(
     conn: &mut PgConnection,
     tenant: TenantId,
-    sha256: &[u8],
+    sha256: &Sha256,
     uploaded_key: &BlobKey,
     size: i64,
 ) -> AppResult<BlobKey> {
@@ -32,7 +32,7 @@ pub async fn claim_blob(
 pub async fn blob_object_key(
     conn: &mut PgConnection,
     tenant: TenantId,
-    sha256: &[u8],
+    sha256: &Sha256,
 ) -> AppResult<BlobKey> {
     let key: String =
         sqlx::query_scalar("SELECT object_key FROM blobs WHERE tenant_id = $1 AND sha256 = $2")

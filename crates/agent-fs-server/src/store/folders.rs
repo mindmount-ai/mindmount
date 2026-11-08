@@ -118,7 +118,7 @@ async fn record_folder_delete(
                 row.id,
                 path,
                 row.acl_node_id,
-                row.content_sha256.as_deref(),
+                row.content_sha256,
                 row.size_bytes,
             ),
         });

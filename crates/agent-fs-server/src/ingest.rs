@@ -2,13 +2,13 @@ use std::fmt::Display;
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use tokio::sync::Semaphore;
 
 use crate::blobs::{BlobKey, BlobStore, BlobUpload};
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 
 #[derive(Debug)]
 pub enum Stored {
@@ -19,7 +19,7 @@ pub enum Stored {
 #[derive(Debug)]
 pub struct Ingested {
     pub stored: Stored,
-    pub sha256: [u8; 32],
+    pub sha256: Sha256,
     pub size: u64,
 }
 
@@ -46,7 +46,7 @@ impl IngestLimits {
 }
 
 struct Progress {
-    hasher: Sha256,
+    hasher: sha2::Sha256,
     size: u64,
     max_file_bytes: u64,
 }
@@ -72,7 +72,7 @@ fn interrupted(error: impl Display) -> AppError {
     AppError::invalid_request(format!("upload interrupted: {error}"))
 }
 
-fn verify_digest(actual: &[u8; 32], expected: Option<[u8; 32]>) -> AppResult<()> {
+fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
     match expected {
         Some(expected) if &expected != actual => Err(AppError::invalid_request(
             "Content-Digest does not match the uploaded content",
@@ -90,7 +90,7 @@ pub async fn ingest<S, E>(
     blobs: &dyn BlobStore,
     tenant: TenantId,
     limits: &IngestLimits,
-    expected_sha256: Option<[u8; 32]>,
+    expected_sha256: Option<Sha256>,
     upload_slots: &Semaphore,
 ) -> AppResult<Ingested>
 where
@@ -98,7 +98,7 @@ where
     E: Display,
 {
     let mut progress = Progress {
-        hasher: Sha256::new(),
+        hasher: sha2::Sha256::new(),
         size: 0,
         max_file_bytes: limits.max_file_bytes,
     };
@@ -118,7 +118,7 @@ where
     if overflow.is_none() && !head.contains(&NUL) {
         match String::from_utf8(head) {
             Ok(text) => {
-                let sha256: [u8; 32] = progress.hasher.finalize().into();
+                let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
                 verify_digest(&sha256, expected_sha256)?;
                 return Ok(Ingested {
                     stored: Stored::Inline(text),
@@ -145,7 +145,7 @@ where
         &mut progress,
     )
     .await;
-    let sha256: [u8; 32] = progress.hasher.finalize().into();
+    let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
     if let Err(error) = pumped.and_then(|()| verify_digest(&sha256, expected_sha256)) {
         let _ = upload.abort().await;
         return Err(error);

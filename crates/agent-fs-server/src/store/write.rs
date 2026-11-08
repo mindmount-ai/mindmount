@@ -21,7 +21,7 @@ use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore};
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 use crate::store::operation::Operation;
 
 /// One file write, as `commit_write` and `write_locked` take it.
@@ -256,8 +256,8 @@ struct StoredContent<'a> {
     /// The text, for inline content.
     inline_text: Option<&'a str>,
     /// The claimed blob's digest, for blob content.
-    blob_sha: Option<&'a [u8]>,
-    sha: &'a [u8],
+    blob_sha: Option<Sha256>,
+    sha: Sha256,
     size: i64,
     /// Our upload, when an identical blob already existed; deleted after commit.
     orphaned_upload: Option<BlobKey>,
@@ -270,13 +270,13 @@ async fn store_content<'a>(
     tenant: TenantId,
     content: &'a Ingested,
 ) -> AppResult<StoredContent<'a>> {
-    let sha = content.sha256.as_slice();
+    let sha = content.sha256;
     let size = i64::try_from(content.size)
         .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
     let (inline_text, blob_sha, orphaned_upload) = match &content.stored {
         Stored::Inline(text) => (Some(text.as_str()), None, None),
         Stored::Blob(uploaded) => {
-            let used = claim_blob(conn, tenant, sha, uploaded, size).await?;
+            let used = claim_blob(conn, tenant, &sha, uploaded, size).await?;
             let orphan = (used != *uploaded).then(|| uploaded.clone());
             (None, Some(sha), orphan)
         }

@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use agent_fs_proto::api::WriteBatchItem;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
-use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
@@ -16,7 +15,7 @@ use crate::store::audit::{
 };
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::{is_external_key_violation, validate_external_key};
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 use crate::store::locking::{LockTarget, Locked, with_locked_retry};
 use crate::store::media::guess_media_type;
 use crate::store::node::{NodeRow, fetch_nodes};
@@ -161,7 +160,7 @@ struct Prepared<'a> {
     index: usize,
     item: &'a WriteBatchItem,
     resolved: &'a Resolved,
-    sha: [u8; 32],
+    sha: Sha256,
     existing: Option<Uuid>,
 }
 
@@ -293,7 +292,7 @@ async fn write_locked_batch(
             index,
             item,
             resolved: r,
-            sha: Sha256::digest(item.content.as_bytes()).into(),
+            sha: Sha256::of(item.content.as_bytes()),
             existing: r.node.as_ref().map(|node| node.id),
         })
         .collect();
@@ -372,7 +371,7 @@ async fn apply_updates(
     }
     let ids: Vec<Uuid> = updates.iter().filter_map(|p| p.existing).collect();
     let contents: Vec<&str> = updates.iter().map(|p| p.item.content.as_str()).collect();
-    let shas: Vec<&[u8]> = updates.iter().map(|p| p.sha.as_slice()).collect();
+    let shas: Vec<Sha256> = updates.iter().map(|p| p.sha).collect();
     let sizes: Vec<i64> = updates.iter().map(|p| p.size()).collect();
     let media: Vec<Option<String>> = updates.iter().map(|p| p.media_type()).collect();
     let metadata: Vec<Option<&serde_json::Value>> =
@@ -420,7 +419,7 @@ async fn apply_inserts(
         .collect();
     let carriers: Vec<Uuid> = inserts.iter().map(|p| p.resolved.carrier_id).collect();
     let contents: Vec<&str> = inserts.iter().map(|p| p.item.content.as_str()).collect();
-    let shas: Vec<&[u8]> = inserts.iter().map(|p| p.sha.as_slice()).collect();
+    let shas: Vec<Sha256> = inserts.iter().map(|p| p.sha).collect();
     let sizes: Vec<i64> = inserts.iter().map(|p| p.size()).collect();
     let media: Vec<Option<String>> = inserts.iter().map(|p| p.media_type()).collect();
     let metadata: Vec<Option<&serde_json::Value>> =
@@ -471,7 +470,7 @@ async fn record_batch(
                 *id,
                 &p.resolved.physical,
                 nodes[id].acl_node_id,
-                &p.sha,
+                p.sha,
                 p.size(),
             )
         })
@@ -493,7 +492,7 @@ async fn record_batch(
                 acl_node_id: nodes[id].acl_node_id,
                 content: Some(&p.item.content),
                 blob_sha256: None,
-                content_sha256: &p.sha,
+                content_sha256: p.sha,
                 size_bytes: p.size(),
             },
         )

@@ -79,7 +79,7 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
              SELECT st.t, '/kb/f' || (i % {FOLDERS}) || '/doc' || i || '.md', 'file', {root},
                     CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN NULL ELSE 'x' END,
                     CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN sha256(int8send(i)) END,
-                    '\\x00'::bytea, 1, 's', 's'
+                    sha256('x'::bytea), 1, 's', 's'
              FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
         ),
         format!(
@@ -107,7 +107,7 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         format!(
             "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
                                     content_sha256, size_bytes, created_at)
-             SELECT c.tenant_id, c.id, c.node_id, c.acl_node_id, 'x', '\\x00'::bytea, 1,
+             SELECT c.tenant_id, c.id, c.node_id, c.acl_node_id, 'x', sha256('x'::bytea), 1,
                     now() - interval '30 days'
              FROM changes c JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
              WHERE c.tenant_id {in_set} AND c.op = 'create' AND n.kind = 'file'

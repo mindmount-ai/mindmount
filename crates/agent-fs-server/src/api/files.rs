@@ -39,7 +39,7 @@ use crate::store::external_key::validate_external_key;
 use crate::store::files::{delete_file, read_inline_content};
 use crate::store::history::{SnapshotRow, visible_snapshot};
 use crate::store::idempotency::KeyedOperation;
-use crate::store::ids::TenantId;
+use crate::store::ids::{Sha256, TenantId};
 use crate::store::node::NodeRow;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
@@ -99,7 +99,7 @@ struct WriteFields {
     media_type: Option<String>,
     metadata: Option<serde_json::Value>,
     external_key: Option<String>,
-    expected_digest: Option<[u8; 32]>,
+    expected_digest: Option<Sha256>,
 }
 
 impl WriteFields {
@@ -295,7 +295,7 @@ enum StoredBody {
     /// The live file's inline text, loaded only when the body is served.
     LiveInline(Uuid),
     Inline(String),
-    Blob(Vec<u8>),
+    Blob(Sha256),
     /// A snapshot row that holds neither text nor a blob.
     Missing,
 }
@@ -314,7 +314,7 @@ impl ContentSource {
             recorded_size: node.size_bytes.unwrap_or(0) as u64,
             body: match &node.blob_sha256 {
                 None => StoredBody::LiveInline(node.id),
-                Some(sha) => StoredBody::Blob(sha.clone()),
+                Some(sha) => StoredBody::Blob(*sha),
             },
         }
     }
@@ -338,7 +338,7 @@ async fn blob_payload(
     state: &AppState,
     conn: &mut PgConnection,
     tenant: TenantId,
-    sha: &[u8],
+    sha: &Sha256,
     redirect: Option<Redirect>,
 ) -> AppResult<Payload> {
     let key = blob_object_key(conn, tenant, sha).await?;

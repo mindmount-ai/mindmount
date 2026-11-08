@@ -7,6 +7,7 @@ use agent_fs_server::store::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
 use agent_fs_server::store::blob_rows::claim_blob;
+use agent_fs_server::store::ids::Sha256;
 use common::TestApp;
 use uuid::Uuid;
 
@@ -30,7 +31,7 @@ async fn records_changes_and_snapshots() {
             old_path: None,
             acl_node_id: carrier,
             old_acl_node_id: None,
-            content_sha256: Some(&[1, 2, 3]),
+            content_sha256: Some(Sha256::of(b"abc")),
             size_bytes: Some(3),
         },
     )
@@ -45,7 +46,7 @@ async fn records_changes_and_snapshots() {
             acl_node_id: carrier,
             content: Some("abc"),
             blob_sha256: None,
-            content_sha256: &[1, 2, 3],
+            content_sha256: Sha256::of(b"abc"),
             size_bytes: 3,
         },
     )
@@ -72,7 +73,7 @@ async fn records_changes_and_snapshots() {
 async fn claiming_an_existing_hash_returns_the_existing_key() {
     let app = TestApp::spawn().await;
     let tenant = app.tenant_id().await;
-    let sha = [7_u8; 32];
+    let sha = Sha256::from_bytes([7; 32]);
     let first = BlobKey::for_new_blob("p", tenant);
     let second = BlobKey::for_new_blob("p", tenant);
 
