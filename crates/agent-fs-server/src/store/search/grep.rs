@@ -291,26 +291,41 @@ impl GrepRun {
                 }
                 Ok(true)
             }
-            GrepOutput::Files | GrepOutput::Count => {
-                let mut matching = content.lines().filter(|l| query.regex.is_match(l));
-                let count = match query.output {
-                    GrepOutput::Count => matching.count(),
-                    _ => usize::from(matching.next().is_some()),
-                };
+            GrepOutput::Files => {
+                if !content.lines().any(|line| query.regex.is_match(line)) {
+                    return Ok(true);
+                }
+                self.record_file_hit(query, path, None)
+            }
+            GrepOutput::Count => {
+                let count = content
+                    .lines()
+                    .filter(|line| query.regex.is_match(line))
+                    .count();
                 if count == 0 {
                     return Ok(true);
                 }
-                if self.hits == query.limit {
-                    return Ok(self.stop(TruncatedReason::Limit));
-                }
-                self.hits += 1;
-                let count = (query.output == GrepOutput::Count).then_some(count as u64);
-                self.push(GrepLine::File {
-                    path: path.clone(),
-                    count,
-                })
+                self.record_file_hit(query, path, Some(count as u64))
             }
         }
+    }
+
+    /// Adds `path` as a matching file. False once the limit is reached with matches left
+    /// over, or the response budget is spent.
+    fn record_file_hit(
+        &mut self,
+        query: &GrepQuery,
+        path: &FsPath,
+        count: Option<u64>,
+    ) -> AppResult<bool> {
+        if self.hits == query.limit {
+            return Ok(self.stop(TruncatedReason::Limit));
+        }
+        self.hits += 1;
+        self.push(GrepLine::File {
+            path: path.clone(),
+            count,
+        })
     }
 }
 
@@ -353,7 +368,7 @@ async fn grep_scope(
             content,
         } in page
         {
-            let relative = to_relative(&physical, scope, &base);
+            let relative = to_relative(&physical, scope, &base)?;
             if query
                 .include
                 .as_ref()

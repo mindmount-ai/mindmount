@@ -122,7 +122,7 @@ async fn glob_scope(
         after = last.clone();
         let full_page = page.len() == SCAN_PAGE;
         for physical in page {
-            let relative = to_relative(&physical, scope, &base);
+            let relative = to_relative(&physical, scope, &base)?;
             if !query.matcher.is_match(&relative) {
                 continue;
             }

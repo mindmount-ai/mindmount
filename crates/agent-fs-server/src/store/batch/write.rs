@@ -22,7 +22,6 @@ use crate::store::node::{NodeRow, fetch_nodes};
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
-use crate::store::sql_count;
 use crate::store::write::{NEW_FILE_COLUMNS, WriteKind, nodes_below, reject_nodes_below};
 
 fn at(index: usize) -> impl Fn(AppError) -> AppError {
@@ -162,14 +161,11 @@ struct Prepared<'a> {
     item: &'a WriteBatchItem,
     resolved: &'a Resolved,
     sha: Sha256,
+    size: i64,
     existing: Option<NodeId>,
 }
 
 impl Prepared<'_> {
-    fn size(&self) -> i64 {
-        sql_count(self.item.content.len())
-    }
-
     fn media_type(&self) -> Option<String> {
         self.item
             .media_type
@@ -298,14 +294,22 @@ async fn write_locked_batch(
         .iter()
         .zip(resolved)
         .enumerate()
-        .map(|(index, (item, r))| Prepared {
-            index,
-            item,
-            resolved: r,
-            sha: Sha256::of(item.content.as_bytes()),
-            existing: r.node.as_ref().map(|node| node.id),
+        .map(|(index, (item, r))| {
+            let size = i64::try_from(item.content.len())
+                .map_err(|_| {
+                    AppError::too_large("file size does not fit in a signed 64-bit integer")
+                })
+                .map_err(at(index))?;
+            Ok(Prepared {
+                index,
+                item,
+                resolved: r,
+                sha: Sha256::of(item.content.as_bytes()),
+                size,
+                existing: r.node.as_ref().map(|node| node.id),
+            })
         })
-        .collect();
+        .collect::<AppResult<_>>()?;
     let node_ids = write_nodes(conn, op.tenant, &op.ctx, items, resolved, &prepared).await?;
     let nodes: HashMap<NodeId, NodeRow> = fetch_nodes(conn, op.tenant, &node_ids)
         .await?
@@ -313,11 +317,19 @@ async fn write_locked_batch(
         .map(|node| (node.id, node))
         .collect();
     record_batch(conn, op.tenant, &op.ctx, &prepared, &node_ids, &nodes).await?;
-    Ok(prepared
+    prepared
         .iter()
         .zip(&node_ids)
-        .map(|(p, id)| nodes[id].to_entry_after_change(&p.item.path))
-        .collect())
+        .map(|(p, id)| Ok(batch_row(&nodes, id)?.to_entry_after_change(&p.item.path)))
+        .collect()
+}
+
+/// The row of a node this batch just wrote. A missing one is a database or RLS surprise: a
+/// 500, not a panic.
+fn batch_row<'n>(nodes: &'n HashMap<NodeId, NodeRow>, id: &NodeId) -> AppResult<&'n NodeRow> {
+    nodes
+        .get(id)
+        .ok_or_else(|| AppError::internal("a batch node is missing after its write"))
 }
 
 /// Updates and inserts in a savepoint, so that a key claimed by a concurrent write after the
@@ -348,13 +360,16 @@ async fn write_nodes(
         }
         Err(error) => return Err(AppError::from_db("apply_writes", error)),
     };
-    Ok(prepared
+    prepared
         .iter()
-        .map(|p| {
-            p.existing
-                .unwrap_or_else(|| inserted[p.resolved.physical.as_str()])
+        .map(|p| match p.existing {
+            Some(id) => Ok(id),
+            None => inserted
+                .get(p.resolved.physical.as_str())
+                .copied()
+                .ok_or_else(|| AppError::internal("an inserted batch node has no id")),
         })
-        .collect())
+        .collect()
 }
 
 /// The updates, then the inserts (keyed by physical path to their new ids): what the savepoint
@@ -382,7 +397,7 @@ async fn apply_updates(
     let ids: Vec<NodeId> = updates.iter().filter_map(|p| p.existing).collect();
     let contents: Vec<&str> = updates.iter().map(|p| p.item.content.as_str()).collect();
     let shas: Vec<Sha256> = updates.iter().map(|p| p.sha).collect();
-    let sizes: Vec<i64> = updates.iter().map(|p| p.size()).collect();
+    let sizes: Vec<i64> = updates.iter().map(|p| p.size).collect();
     let media: Vec<Option<String>> = updates.iter().map(|p| p.media_type()).collect();
     let metadata: Vec<Option<&serde_json::Value>> =
         updates.iter().map(|p| p.item.metadata.as_ref()).collect();
@@ -430,7 +445,7 @@ async fn apply_inserts(
     let carriers: Vec<CarrierId> = inserts.iter().map(|p| p.resolved.carrier_id).collect();
     let contents: Vec<&str> = inserts.iter().map(|p| p.item.content.as_str()).collect();
     let shas: Vec<Sha256> = inserts.iter().map(|p| p.sha).collect();
-    let sizes: Vec<i64> = inserts.iter().map(|p| p.size()).collect();
+    let sizes: Vec<i64> = inserts.iter().map(|p| p.size).collect();
     let media: Vec<Option<String>> = inserts.iter().map(|p| p.media_type()).collect();
     let metadata: Vec<Option<&serde_json::Value>> =
         inserts.iter().map(|p| p.item.metadata.as_ref()).collect();
@@ -475,16 +490,16 @@ async fn record_batch(
         .iter()
         .zip(node_ids)
         .map(|(p, id)| {
-            ChangeRecord::content(
+            Ok(ChangeRecord::content(
                 WriteKind::Replace.change_op(p.existing.is_none()),
                 *id,
                 &p.resolved.physical,
-                nodes[id].carrier_id,
+                batch_row(nodes, id)?.carrier_id,
                 p.sha,
-                p.size(),
-            )
+                p.size,
+            ))
         })
-        .collect();
+        .collect::<AppResult<_>>()?;
     let change_ids: HashMap<NodeId, ChangeId> = record_changes(conn, tenant, request, &records)
         .await?
         .into_iter()
@@ -493,17 +508,20 @@ async fn record_batch(
         if !p.resolved.keeps_snapshots {
             continue;
         }
+        let change_id = *change_ids
+            .get(id)
+            .ok_or_else(|| AppError::internal("a batch change has no id"))?;
         record_snapshot(
             conn,
             tenant,
             &SnapshotRecord {
-                change_id: change_ids[id],
+                change_id,
                 node_id: *id,
-                carrier_id: nodes[id].carrier_id,
+                carrier_id: batch_row(nodes, id)?.carrier_id,
                 content: Some(&p.item.content),
                 blob_sha256: None,
                 content_sha256: p.sha,
-                size_bytes: p.size(),
+                size_bytes: p.size,
             },
         )
         .await

@@ -112,7 +112,7 @@ pub async fn read_batch(
             }
             None => None,
         },
-        _ => None,
+        (ReadBatchTarget::Prefix(_), true) | (ReadBatchTarget::Paths(_), _) => None,
     };
     lines.push(ReadBatchLine::Summary(ReadBatchSummary {
         complete: budget.complete,

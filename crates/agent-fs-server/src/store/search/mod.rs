@@ -290,17 +290,15 @@ fn relative_base(scope: &SearchScope, root: &FsPath) -> String {
 
 /// Narrows the physical scan range using the pattern's literal prefix. `None` means the
 /// `physical` (a path inside `scope`) relative to the search root.
-fn to_relative(physical: &str, scope: &SearchScope, base: &str) -> String {
-    let suffix = if scope.physical.is_root() {
-        &physical[1..]
-    } else {
-        &physical[scope.physical.as_str().len() + 1..]
-    };
-    if base.is_empty() {
+fn to_relative(physical: &str, scope: &SearchScope, base: &str) -> AppResult<String> {
+    let suffix = physical
+        .strip_prefix(scope.physical.child_prefix().as_str())
+        .ok_or_else(|| AppError::internal("a scanned path lies outside its search scope"))?;
+    Ok(if base.is_empty() {
         suffix.to_owned()
     } else {
         format!("{base}/{suffix}")
-    }
+    })
 }
 
 fn matcher(pattern: &str) -> AppResult<GlobMatcher> {
@@ -346,10 +344,18 @@ mod tests {
 
     #[test]
     fn to_relative_prefixes_the_scope_base() {
-        assert_eq!(to_relative("/x/c.md", &scope("/", "/"), ""), "x/c.md");
         assert_eq!(
-            to_relative("/b/g.md", &scope("/b", "/a/to-b"), "to-b"),
+            to_relative("/x/c.md", &scope("/", "/"), "").unwrap(),
+            "x/c.md"
+        );
+        assert_eq!(
+            to_relative("/b/g.md", &scope("/b", "/a/to-b"), "to-b").unwrap(),
             "to-b/g.md"
         );
+    }
+
+    #[test]
+    fn to_relative_refuses_a_path_outside_its_scope() {
+        assert!(to_relative("/other/c.md", &scope("/b", "/a/to-b"), "to-b").is_err());
     }
 }
