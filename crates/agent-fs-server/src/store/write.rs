@@ -5,7 +5,7 @@ use agent_fs_proto::types::{EntryMeta, NodeKind};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::{Access, is_readable, readable_carrier_ids};
+use super::access::{is_readable, readable_carrier_ids};
 use super::audit::{
     ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
 };
@@ -22,6 +22,7 @@ use crate::blobs::{BlobKey, BlobStore};
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
 use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 /// One file write, as `commit_write` and `write_locked` take it.
 pub struct WriteRequest<'a> {
@@ -211,9 +212,7 @@ async fn remember_write(
 /// key. The caller must hold `fs:write`.
 pub async fn commit_write(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     write: &WriteRequest<'_>,
 ) -> AppResult<WriteOutcome> {
     let target = LockPath {
@@ -222,15 +221,15 @@ pub async fn commit_write(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the write",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let mut access = Access::new(tenant, caller);
+                let mut access = op.access();
                 access.check_single_file_write(tx, resolved).await?;
-                let outcome = write_locked(tx, tenant, caller, request, write, resolved).await?;
-                remember_write(tx, tenant, request, &outcome, write.path, write.kind).await?;
+                let outcome = write_locked(tx, op, write, resolved).await?;
+                remember_write(tx, op.tenant, &op.ctx, &outcome, write.path, write.kind).await?;
                 Ok(outcome)
             })
         },
@@ -358,9 +357,7 @@ async fn upsert_node(
 
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
 ) -> AppResult<WriteOutcome> {
@@ -368,22 +365,22 @@ pub(crate) async fn write_locked(
         Some(node) if node.kind != NodeKind::File => {
             return Err(AppError::is_a_directory(&resolved.requested));
         }
-        Some(node) => Some((node.id, locked_version(conn, tenant, node.id).await?)),
+        Some(node) => Some((node.id, locked_version(conn, op.tenant, node.id).await?)),
         None => None,
     };
     write.precondition.check(existing)?;
     if existing.is_none() {
-        reject_implicit_folder(conn, tenant, caller, resolved).await?;
+        reject_implicit_folder(conn, op.tenant, &op.caller, resolved).await?;
     }
     if let Some(key) = &write.external_key {
-        ensure_external_key_free(conn, tenant, key, &resolved.physical).await?;
+        ensure_external_key_free(conn, op.tenant, key, &resolved.physical).await?;
     }
 
-    let content = store_content(conn, tenant, write.content).await?;
+    let content = store_content(conn, op.tenant, write.content).await?;
     let node_id = upsert_node(
         conn,
-        tenant,
-        request,
+        op.tenant,
+        &op.ctx,
         write,
         resolved,
         existing.map(|(id, _)| id),
@@ -391,11 +388,11 @@ pub(crate) async fn write_locked(
     )
     .await?;
 
-    let node = fetch_node(conn, tenant, node_id).await?;
+    let node = fetch_node(conn, op.tenant, node_id).await?;
     let change_id = record_change(
         conn,
-        tenant,
-        request,
+        op.tenant,
+        &op.ctx,
         &ChangeRecord::content(
             write.kind.change_op(existing.is_none()),
             node_id,
@@ -409,7 +406,7 @@ pub(crate) async fn write_locked(
     if resolved.keeps_snapshots {
         record_snapshot(
             conn,
-            tenant,
+            op.tenant,
             &SnapshotRecord {
                 change_id,
                 node_id,

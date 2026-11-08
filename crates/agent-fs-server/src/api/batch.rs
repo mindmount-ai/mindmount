@@ -23,16 +23,14 @@ use crate::store::batch::{lookup, read_batch, write_batch};
 )]
 pub async fn write_batch_handler(
     State(state): State<AppState>,
-    Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }: Mutation,
+    Mutation(op): Mutation,
     Json(body): Json<WriteBatchRequest>,
 ) -> AppResult<Json<WriteBatchResponse>> {
     for (index, item) in body.items.iter().enumerate() {
-        check_requested_path(&caller, &item.path).map_err(|error| error.with_item_index(index))?;
+        check_requested_path(&op.caller, &item.path)
+            .map_err(|error| error.with_item_index(index))?;
     }
-    let items = write_batch(&state, tenant, &caller, &ctx, &body.items).await?;
+    let items = write_batch(&state, &op, &body.items).await?;
     Ok(Json(WriteBatchResponse { items }))
 }
 

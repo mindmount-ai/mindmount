@@ -16,9 +16,9 @@ use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 /// `(link path, target path, target carrier)` for the links that sit in a subtree. Driven by
 /// the `(tenant_id, path)` range on the link side. `$2` is the subtree root, `$3`/`$4` its
@@ -312,9 +312,7 @@ pub struct MoveOptions {
 /// `fs:write` and have passed `check_requested_path` on both paths.
 pub async fn move_path(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     from: &FsPath,
     to: &FsPath,
     options: MoveOptions,
@@ -328,14 +326,10 @@ pub async fn move_path(
     let lock = LockMove { from, to };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         lock,
         "the move",
-        |Locked { tx, resolved, .. }| {
-            Box::pin(move_locked(
-                tx, tenant, caller, request, options, max_hops, resolved,
-            ))
-        },
+        |Locked { tx, resolved, .. }| Box::pin(move_locked(tx, op, options, max_hops, resolved)),
     )
     .await
 }
@@ -344,9 +338,7 @@ pub async fn move_path(
 /// replaced file's delete, the rebase, its audit rows and the keyed answer.
 async fn move_locked(
     conn: &mut PgConnection,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     options: MoveOptions,
     max_hops: u8,
     locked: &LockedMove,
@@ -356,7 +348,7 @@ async fn move_locked(
         destination,
     } = locked;
     let to = &destination.requested;
-    let mut access = Access::new(tenant, caller);
+    let mut access = op.access();
     access.check_route(conn, source).await?;
     access.check_route(conn, destination).await?;
     check_source(conn, &mut access, source).await?;
@@ -370,9 +362,9 @@ async fn move_locked(
     }
     let replaced =
         replaced_destination(conn, &mut access, source, destination, found, options).await?;
-    let rows = subtree(conn, tenant, &source.physical).await?;
+    let rows = subtree(conn, op.tenant, &source.physical).await?;
     let carrier =
-        destination_carrier(conn, tenant, destination, replaced.as_ref(), max_hops).await?;
+        destination_carrier(conn, op.tenant, destination, replaced.as_ref(), max_hops).await?;
     let rebase = Rebase {
         source: &source.physical,
         destination: &destination.physical,
@@ -389,17 +381,17 @@ async fn move_locked(
         .map_err(|error| error.at(to))?;
 
     if let Some(file) = &replaced {
-        delete_file_locked(conn, tenant, request, file, &destination.physical).await?;
+        delete_file_locked(conn, op.tenant, &op.ctx, file, &destination.physical).await?;
     }
-    apply_rebase(conn, tenant, &rebase, &request.actor).await?;
-    reject_link_inside_its_target(conn, tenant, destination).await?;
-    record_moves(conn, tenant, request, &rows, &rebase).await?;
+    apply_rebase(conn, op.tenant, &rebase, &op.ctx.actor).await?;
+    reject_link_inside_its_target(conn, op.tenant, destination).await?;
+    record_moves(conn, op.tenant, &op.ctx, &rows, &rebase).await?;
     let response = MoveResponse {
         from: source.requested.clone(),
         to: to.clone(),
         moved: rows.len() as u64,
     };
-    remember_move(conn, tenant, request, &response).await?;
+    remember_move(conn, op.tenant, &op.ctx, &response).await?;
     Ok(response)
 }
 

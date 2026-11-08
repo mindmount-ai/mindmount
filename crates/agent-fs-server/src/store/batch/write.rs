@@ -8,10 +8,8 @@ use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::store::access::Access;
 use crate::store::advisory_locks::lock_paths;
 use crate::store::audit::{
     ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
@@ -22,6 +20,7 @@ use crate::store::ids::TenantId;
 use crate::store::locking::{LockTarget, Locked, with_locked_retry};
 use crate::store::media::guess_media_type;
 use crate::store::node::{NodeRow, fetch_nodes};
+use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
 use crate::store::write::{NEW_FILE_COLUMNS, WriteKind, nodes_below, reject_nodes_below};
@@ -97,27 +96,21 @@ fn validate_items(items: &[WriteBatchItem], limits: &Limits, inline_max: usize) 
 /// The caller must hold `fs:write` and have run `check_requested_path` on every item.
 pub async fn write_batch(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     items: &[WriteBatchItem],
 ) -> AppResult<Vec<EntryMeta>> {
     let limits = &state.config.limits;
-    let inline_max = state.settings(tenant).await?.inline_text_max_bytes;
+    let inline_max = state.settings(op.tenant).await?.inline_text_max_bytes;
     validate_items(items, limits, inline_max)?;
     let paths: Vec<FsPath> = items.iter().map(|item| item.path.clone()).collect();
 
     let lock = LockBatch { paths: &paths };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         lock,
         "the batch",
-        |Locked { tx, resolved, .. }| {
-            Box::pin(write_locked_batch(
-                tx, tenant, caller, request, items, resolved,
-            ))
-        },
+        |Locked { tx, resolved, .. }| Box::pin(write_locked_batch(tx, op, items, resolved)),
     )
     .await
 }
@@ -249,20 +242,18 @@ fn key_conflict(
 
 async fn write_locked_batch(
     conn: &mut PgConnection,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     items: &[WriteBatchItem],
     resolved: &[Resolved],
 ) -> AppResult<Vec<EntryMeta>> {
-    let mut access = Access::new(tenant, caller);
+    let mut access = op.access();
     let readable = access.readable(conn).await?;
     let new_paths: Vec<&FsPath> = resolved
         .iter()
         .filter(|r| r.node.is_none())
         .map(|r| &r.physical)
         .collect();
-    let below = nodes_below(conn, tenant, &new_paths, readable.as_deref()).await?;
+    let below = nodes_below(conn, op.tenant, &new_paths, readable.as_deref()).await?;
     for (index, r) in resolved.iter().enumerate() {
         let below = below.get(r.physical.as_str());
         access
@@ -278,7 +269,7 @@ async fn write_locked_batch(
         return Err(AppError::is_a_directory(&resolved[index].requested).with_item_index(index));
     }
 
-    let versions = locked_versions(conn, tenant, resolved).await?;
+    let versions = locked_versions(conn, op.tenant, resolved).await?;
     for (index, (item, r)) in items.iter().zip(resolved).enumerate() {
         let current = r
             .node
@@ -288,7 +279,8 @@ async fn write_locked_batch(
             .check(current)
             .map_err(at(index))?;
     }
-    if let Some(conflict) = key_conflict(items, resolved, &key_holders(conn, tenant, items).await?)
+    if let Some(conflict) =
+        key_conflict(items, resolved, &key_holders(conn, op.tenant, items).await?)
     {
         return Err(conflict);
     }
@@ -305,13 +297,13 @@ async fn write_locked_batch(
             existing: r.node.as_ref().map(|node| node.id),
         })
         .collect();
-    let node_ids = write_nodes(conn, tenant, request, items, resolved, &prepared).await?;
-    let nodes: HashMap<Uuid, NodeRow> = fetch_nodes(conn, tenant, &node_ids)
+    let node_ids = write_nodes(conn, op.tenant, &op.ctx, items, resolved, &prepared).await?;
+    let nodes: HashMap<Uuid, NodeRow> = fetch_nodes(conn, op.tenant, &node_ids)
         .await?
         .into_iter()
         .map(|node| (node.id, node))
         .collect();
-    record_batch(conn, tenant, request, &prepared, &node_ids, &nodes).await?;
+    record_batch(conn, op.tenant, &op.ctx, &prepared, &node_ids, &nodes).await?;
     Ok(prepared
         .iter()
         .zip(&node_ids)

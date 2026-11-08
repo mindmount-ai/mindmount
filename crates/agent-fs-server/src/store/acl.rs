@@ -17,6 +17,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 const TENANT_PRINCIPAL_ID: &str = "*";
 /// Principal ids are part of the entries' primary key, whose btree rows have a size limit.
@@ -255,9 +256,7 @@ fn acl_audit_context(request: &RequestContext, entries: &[AclEntry]) -> RequestC
 /// The caller must hold `fs:admin` and have passed `check_requested_path`.
 pub async fn set_acl(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     path: &FsPath,
     entries: &[AclEntry],
 ) -> AppResult<AclResponse> {
@@ -268,20 +267,18 @@ pub async fn set_acl(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the ACL change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                Access::new(tenant, caller)
-                    .check_route(tx, resolved)
-                    .await?;
-                let carrier = make_carrier_locked(tx, tenant, resolved, &request.actor).await?;
-                replace_entries(tx, tenant, carrier, entries, &request.actor).await?;
+                op.access().check_route(tx, resolved).await?;
+                let carrier = make_carrier_locked(tx, op.tenant, resolved, &op.ctx.actor).await?;
+                replace_entries(tx, op.tenant, carrier, entries, &op.ctx.actor).await?;
                 record_change(
                     tx,
-                    tenant,
-                    &acl_audit_context(request, entries),
+                    op.tenant,
+                    &acl_audit_context(&op.ctx, entries),
                     &ChangeRecord::acl(carrier, &resolved.physical, carrier, resolved.carrier_id),
                 )
                 .await?;
@@ -301,13 +298,7 @@ pub async fn set_acl(
 /// Stops `path` being a carrier: its nodes inherit from the parent carrier again, and an
 /// anchor that exists only to carry the ACL is removed. The caller must hold `fs:admin` and
 /// have passed `check_requested_path`.
-pub async fn remove_acl(
-    state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
-    path: &FsPath,
-) -> AppResult<()> {
+pub async fn remove_acl(state: &AppState, op: &Operation, path: &FsPath) -> AppResult<()> {
     let max_hops = state.config.limits.links.max_link_hops;
     let target = LockPath {
         path,
@@ -315,14 +306,12 @@ pub async fn remove_acl(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the ACL change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                Access::new(tenant, caller)
-                    .check_route(tx, resolved)
-                    .await?;
+                op.access().check_route(tx, resolved).await?;
                 if resolved.physical.is_root() {
                     return Err(AppError::invalid_request("the root is always a carrier").at(path));
                 }
@@ -333,15 +322,15 @@ pub async fn remove_acl(
                     .ok_or_else(|| {
                         AppError::invalid_request("path is not an ACL carrier").at(path)
                     })?;
-                let parent = parent_carrier(tx, tenant, &resolved.physical, max_hops).await?;
-                unmake_carrier_locked(tx, tenant, &node, parent).await?;
-                audit_carrier_removed(tx, tenant, request, &node, &resolved.physical, parent)
+                let parent = parent_carrier(tx, op.tenant, &resolved.physical, max_hops).await?;
+                unmake_carrier_locked(tx, op.tenant, &node, parent).await?;
+                audit_carrier_removed(tx, op.tenant, &op.ctx, &node, &resolved.physical, parent)
                     .await?;
-                if remove_anchor_if_unused(tx, tenant, &node).await? {
+                if remove_anchor_if_unused(tx, op.tenant, &node).await? {
                     audit_policy(
                         tx,
-                        tenant,
-                        request,
+                        op.tenant,
+                        &op.ctx,
                         &AnchorRecord {
                             anchor_id: node.id,
                             physical: &resolved.physical,

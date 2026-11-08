@@ -4,7 +4,6 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::access::Access;
 use super::advisory_locks::lock_paths;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{ChangeRecord, RequestContext, record_change};
@@ -12,9 +11,9 @@ use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
 use super::node::{SnapshotPolicy, delete_node, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 const INSERT_LINK_SQL: &str = "INSERT INTO nodes (tenant_id, path, kind, target_id, traverse, acl_node_id, created_by, modified_by)
              VALUES ($1, $2, 'link', $3, $4, $5, $6, $6) RETURNING id";
@@ -76,9 +75,7 @@ impl LockTarget for LockLink<'_> {
 /// folder. The caller must hold `fs:admin` and have passed `check_requested_path` on both.
 pub async fn create_link(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     path: &FsPath,
     target: &FsPath,
     traverse: bool,
@@ -86,14 +83,10 @@ pub async fn create_link(
     let lock = LockLink { path, target };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         lock,
         "the link change",
-        |Locked { tx, resolved, .. }| {
-            Box::pin(create_link_locked(
-                tx, tenant, caller, request, traverse, resolved,
-            ))
-        },
+        |Locked { tx, resolved, .. }| Box::pin(create_link_locked(tx, op, traverse, resolved)),
     )
     .await
 }
@@ -101,19 +94,17 @@ pub async fn create_link(
 /// The link creation once both paths are locked. Errors name the requested paths.
 async fn create_link_locked(
     conn: &mut PgConnection,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     traverse: bool,
     locked: &LockedLink,
 ) -> AppResult<EntryMeta> {
     let LockedLink { link, target: goal } = locked;
     let path = &link.requested;
-    let mut access = Access::new(tenant, caller);
+    let mut access = op.access();
     access.check_route(conn, link).await?;
     access.check_route(conn, goal).await?;
 
-    if link.node.is_some() || has_descendants(conn, tenant, &link.physical).await? {
+    if link.node.is_some() || has_descendants(conn, op.tenant, &link.physical).await? {
         return Err(AppError::already_exists(path));
     }
     if link.physical.is_same_or_descendant_of(&goal.physical) {
@@ -121,30 +112,30 @@ async fn create_link_locked(
             AppError::invalid_request("a link cannot target one of its own ancestors").at(path),
         );
     }
-    let target_id = target_node_id(conn, tenant, request, goal).await?;
+    let target_id = target_node_id(conn, op.tenant, &op.ctx, goal).await?;
 
     let link_id: Uuid = sqlx::query_scalar(INSERT_LINK_SQL)
-        .bind(tenant)
+        .bind(op.tenant)
         .bind(link.physical.as_str())
         .bind(target_id)
         .bind(traverse)
         .bind(link.carrier_id)
-        .bind(&request.actor)
+        .bind(&op.ctx.actor)
         .fetch_one(&mut *conn)
         .await
         .db("create_link_locked")?;
-    let audit = request.with_audit_fields(json!({
+    let audit = op.ctx.with_audit_fields(json!({
         "target": goal.physical,
         "traverse": traverse,
     }));
     record_change(
         conn,
-        tenant,
+        op.tenant,
         &audit,
         &ChangeRecord::link(link_id, &link.physical, link.carrier_id),
     )
     .await?;
-    let node = fetch_node(conn, tenant, link_id).await?;
+    let node = fetch_node(conn, op.tenant, link_id).await?;
     Ok(node.to_entry(path, true))
 }
 
@@ -190,37 +181,29 @@ async fn target_node_id(
 
 /// Removes the link at `path`; its target stays. The caller must hold `fs:admin` and have
 /// passed `check_requested_path`.
-pub async fn delete_link(
-    state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
-    path: &FsPath,
-) -> AppResult<()> {
+pub async fn delete_link(state: &AppState, op: &Operation, path: &FsPath) -> AppResult<()> {
     let target = LockPath {
         path,
         follow: FollowFinal::No,
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the link change",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                Access::new(tenant, caller)
-                    .check_route(tx, resolved)
-                    .await?;
+                op.access().check_route(tx, resolved).await?;
                 let link = match &resolved.node {
                     Some(node) if node.kind == NodeKind::Link => node.clone(),
                     Some(_) => return Err(AppError::invalid_request("path is not a link").at(path)),
                     None => return Err(AppError::not_found(path)),
                 };
-                delete_node(tx, tenant, link.id).await?;
+                delete_node(tx, op.tenant, link.id).await?;
                 record_change(
                     tx,
-                    tenant,
-                    request,
+                    op.tenant,
+                    &op.ctx,
                     &ChangeRecord::unlink(link.id, &resolved.physical, link.acl_node_id),
                 )
                 .await?;

@@ -68,12 +68,9 @@ pub async fn versions_handler(
 )]
 pub async fn restore_handler(
     State(state): State<AppState>,
-    Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }: Mutation,
+    Mutation(op): Mutation,
     Json(body): Json<RestoreRequest>,
 ) -> AppResult<Response> {
-    let entry = restore(&state, tenant, &caller, &ctx, &body).await?;
+    let entry = restore(&state, &op, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))
 }

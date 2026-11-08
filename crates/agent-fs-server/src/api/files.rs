@@ -23,6 +23,7 @@ use super::headers::{
 use super::idempotency::{or_replay, success_status};
 use super::responses::{entry_response, not_modified_response, redirect_response};
 use crate::app::AppState;
+use crate::auth::Caller;
 use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
@@ -40,6 +41,7 @@ use crate::store::history::{SnapshotRow, visible_snapshot};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::ids::TenantId;
 use crate::store::node::NodeRow;
+use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
@@ -50,25 +52,31 @@ const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 /// caller's access checks, which each caller then runs for its own need.
 async fn resolve_in_read_tx<'t>(
     state: &AppState,
-    tenant: &'t Tenant,
+    tenant: TenantId,
+    caller: &'t Caller,
     path: &FsPath,
 ) -> AppResult<(Transaction<'static, Postgres>, Resolved, Access<'t>)> {
-    let mut tx = state.db.tenant_read_tx(tenant.id).await?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,
-        tenant.id,
+        tenant,
         path,
         FollowFinal::Yes,
         state.config.limits.links.max_link_hops,
     )
     .await?;
-    Ok((tx, resolved, Access::new(tenant.id, &tenant.caller)))
+    Ok((tx, resolved, Access::new(tenant, caller)))
 }
 
 /// Fails fast on access and structure problems before any bytes are uploaded. The write
 /// transaction re-checks everything under locks.
-async fn preflight_write(state: &AppState, tenant: &Tenant, path: &FsPath) -> AppResult<()> {
-    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, path).await?;
+async fn preflight_write(
+    state: &AppState,
+    tenant: TenantId,
+    caller: &Caller,
+    path: &FsPath,
+) -> AppResult<()> {
+    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, caller, path).await?;
     access.check_single_file_write(&mut tx, &resolved).await?;
     tx.rollback().await?;
     Ok(())
@@ -137,7 +145,7 @@ impl WriteFields {
 /// Stores `content` as the file's new content, commits the write and answers with the entry.
 async fn ingest_and_commit<S, E>(
     state: &AppState,
-    mutation: &Mutation,
+    op: &Operation,
     path: &FsPath,
     content: S,
     fields: WriteFields,
@@ -146,12 +154,11 @@ where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
     E: Display,
 {
-    let Tenant { id: tenant, caller } = &mutation.tenant;
     let ingested = ingest(
         content,
         state.blobs.as_ref(),
-        *tenant,
-        &ingest_limits(state, *tenant).await?,
+        op.tenant,
+        &ingest_limits(state, op.tenant).await?,
         fields.expected_digest,
         &state.upload_slots,
     )
@@ -165,7 +172,7 @@ where
         precondition: fields.precondition,
         kind: fields.kind,
     };
-    let outcome = commit_write(state, *tenant, caller, &mutation.ctx, &write).await?;
+    let outcome = commit_write(state, op, &write).await?;
     let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
@@ -182,7 +189,7 @@ where
 )]
 pub async fn put_file(
     State(state): State<AppState>,
-    mutation: Mutation,
+    Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
     headers: HeaderMap,
@@ -194,16 +201,14 @@ pub async fn put_file(
     let limits = &state.config.limits;
     reject_oversize(content_length(&headers), limits.upload.max_file_bytes)?;
     let fields = WriteFields::for_put(&headers, &path, limits)?;
-    let mutation = mutation.with_idempotency_key(key);
+    let op = op.with_idempotency_key(key);
     let written = async {
-        preflight_write(&state, &mutation.tenant, &path).await?;
+        preflight_write(&state, op.tenant, &op.caller, &path).await?;
         let content = Box::pin(body.into_data_stream());
-        ingest_and_commit(&state, &mutation, &path, content, fields).await
+        ingest_and_commit(&state, &op, &path, content, fields).await
     }
     .await;
-    let Mutation { tenant, ctx } = &mutation;
-    let operation = KeyedOperation::Put(&path);
-    or_replay(&state, tenant.id, &tenant.caller, ctx, operation, written).await
+    or_replay(&state, &op, KeyedOperation::Put(&path), written).await
 }
 
 async fn ingest_limits(state: &AppState, tenant: TenantId) -> AppResult<IngestLimits> {
@@ -352,7 +357,8 @@ async fn read_file(
     target: ReadTarget<'_>,
     options: &ReadOptions<'_>,
 ) -> AppResult<FileRead> {
-    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, target.path()).await?;
+    let (mut tx, resolved, mut access) =
+        resolve_in_read_tx(state, tenant.id, &tenant.caller, target.path()).await?;
     let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Read)
         .await?;
@@ -571,21 +577,17 @@ pub async fn head_file(
 )]
 pub async fn delete_file_handler(
     State(state): State<AppState>,
-    Mutation {
-        tenant: Tenant { id: tenant, caller },
-        ctx,
-    }: Mutation,
+    Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let precondition = precondition(&headers)?;
-    let request = ctx.with_idempotency_key(key);
-    let deleted = delete_file(&state, tenant, &caller, &request, &path, precondition)
+    let op = op.with_idempotency_key(key);
+    let deleted = delete_file(&state, &op, &path, precondition)
         .await
         .map(|()| StatusCode::NO_CONTENT.into_response());
-    let operation = KeyedOperation::Delete(&path);
-    or_replay(&state, tenant, &caller, &request, operation, deleted).await
+    or_replay(&state, &op, KeyedOperation::Delete(&path), deleted).await
 }
 
 #[derive(Deserialize, Default)]
@@ -612,11 +614,12 @@ struct AppendRequest<'a> {
 /// before any byte is read. The read transaction ends before the caller streams anything.
 async fn load_for_append(
     state: &AppState,
-    tenant: &Tenant,
+    op: &Operation,
     path: &FsPath,
     base: AppendBase,
 ) -> AppResult<(NodeRow, Stored)> {
-    let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, path).await?;
+    let (mut tx, resolved, mut access) =
+        resolve_in_read_tx(state, op.tenant, &op.caller, path).await?;
     let (node, _) = access
         .check_existing_file(&mut tx, &resolved, Need::Write)
         .await?;
@@ -624,8 +627,8 @@ async fn load_for_append(
         return Err(AppError::changed_since_read());
     }
     let content = match &node.blob_sha256 {
-        None => Stored::Inline(read_inline_content(&mut tx, tenant.id, node.id).await?),
-        Some(sha) => Stored::Blob(blob_object_key(&mut tx, tenant.id, sha).await?),
+        None => Stored::Inline(read_inline_content(&mut tx, op.tenant, node.id).await?),
+        Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),
     };
     tx.rollback().await?;
     Ok((node, content))
@@ -664,7 +667,7 @@ fn current_content_stream(
 /// Writes the current content followed by the request's body, as a `PUT` of the whole would.
 async fn append_to(
     state: &AppState,
-    mutation: &Mutation,
+    op: &Operation,
     append: AppendRequest<'_>,
 ) -> AppResult<Response> {
     let AppendRequest {
@@ -673,7 +676,7 @@ async fn append_to(
         suffix,
         suffix_length,
     } = append;
-    let (node, current) = load_for_append(state, &mutation.tenant, path, base).await?;
+    let (node, current) = load_for_append(state, op, path, base).await?;
     let current_size = u64::try_from(node.size_bytes.unwrap_or(0)).unwrap_or(0);
     reject_oversize(
         suffix_length.map(|length| current_size.saturating_add(length)),
@@ -684,7 +687,7 @@ async fn append_to(
     let tail = suffix.into_data_stream().map_err(|error| error.to_string());
     let content = Box::pin(head.chain(tail));
     let fields = WriteFields::for_append(base);
-    ingest_and_commit(state, mutation, path, content, fields)
+    ingest_and_commit(state, op, path, content, fields)
         .await
         .map_err(|error| {
             // Only a failed read of the current content sets `current_failure`, and that
@@ -706,7 +709,7 @@ async fn append_to(
 )]
 pub async fn append_file(
     State(state): State<AppState>,
-    mutation: Mutation,
+    Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
     Query(query): Query<AppendQuery>,
@@ -719,15 +722,13 @@ pub async fn append_file(
     let Precondition::IfMatch { node_id, version } = precondition(&headers)? else {
         return Err(AppError::invalid_request("append needs If-Match"));
     };
-    let mutation = mutation.with_idempotency_key(key);
+    let op = op.with_idempotency_key(key);
     let append = AppendRequest {
         path: &path,
         base: AppendBase { node_id, version },
         suffix: body,
         suffix_length: content_length(&headers),
     };
-    let appended = append_to(&state, &mutation, append).await;
-    let Mutation { tenant, ctx } = &mutation;
-    let operation = KeyedOperation::Append(&path);
-    or_replay(&state, tenant.id, &tenant.caller, ctx, operation, appended).await
+    let appended = append_to(&state, &op, append).await;
+    or_replay(&state, &op, KeyedOperation::Append(&path), appended).await
 }

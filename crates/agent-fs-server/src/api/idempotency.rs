@@ -11,12 +11,10 @@ use uuid::Uuid;
 
 use super::responses::entry_response;
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
-use crate::store::audit::RequestContext;
 use crate::store::idempotency::{KeyedOperation, KeyedOutcome, Remembered, recall};
-use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 /// What a retry gets when its first attempt already did the work: the precondition no
 /// longer holds, the source is gone, or the created file exists.
@@ -44,26 +42,24 @@ pub fn idempotency_key(headers: &HeaderMap) -> AppResult<Option<Uuid>> {
         .transpose()
 }
 
-/// `outcome`, or the result recorded under the request's key for this same `operation` when
+/// `outcome`, or the result recorded under the request's key for this same `keyed` operation when
 /// the operation failed the way a retry of a completed operation fails. Keys are looked up
 /// only on that path, and only once the caller's access to every path it names is settled.
 pub async fn or_replay(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
-    operation: KeyedOperation<'_>,
+    op: &Operation,
+    keyed: KeyedOperation<'_>,
     outcome: AppResult<Response>,
 ) -> AppResult<Response> {
     let error = match outcome {
         Ok(response) => return Ok(response),
         Err(error) => error,
     };
-    if request.idempotency_key.is_none() || !REPLAYABLE.contains(&error.code) {
+    if op.ctx.idempotency_key.is_none() || !REPLAYABLE.contains(&error.code) {
         return Err(error);
     }
-    match recall(state, tenant, caller, request, operation).await? {
-        Some(remembered) => replayed(remembered, operation),
+    match recall(state, op, keyed).await? {
+        Some(remembered) => replayed(remembered, keyed),
         None => Err(error),
     }
 }

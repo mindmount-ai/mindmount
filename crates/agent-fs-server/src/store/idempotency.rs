@@ -14,6 +14,7 @@ use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::jobs::database_cutoff;
 use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
      (tenant_id, key, actor, operation, paths, status, body)
@@ -152,33 +153,31 @@ pub struct Remembered {
     pub body: Option<serde_json::Value>,
 }
 
-/// The result `request`'s caller recorded under its key for this same `operation` within the
+/// The result `op`'s caller recorded under its key for this same `keyed` operation within the
 /// retention window, provided the caller still has write access to every path it names.
 /// Access is settled first, so a replay never answers where the operation itself would now
 /// answer `not_found` or `forbidden`.
 pub async fn recall(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
-    operation: KeyedOperation<'_>,
+    op: &Operation,
+    keyed: KeyedOperation<'_>,
 ) -> AppResult<Option<Remembered>> {
-    let Some(key) = request.idempotency_key else {
+    let Some(key) = op.ctx.idempotency_key else {
         return Ok(None);
     };
     let retention = Duration::from_secs(state.config.jobs.idempotency_retention_secs);
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
-    if !still_writable(state, &mut tx, tenant, caller, operation).await? {
+    let mut tx = state.db.tenant_read_tx(op.tenant).await?;
+    if !still_writable(state, &mut tx, op.tenant, &op.caller, keyed).await? {
         tx.rollback().await?;
         return Ok(None);
     }
     let cutoff = database_cutoff(&mut tx, retention).await?;
     let row: Option<(i16, Option<serde_json::Value>)> = sqlx::query_as(RECALL_SQL)
-        .bind(tenant)
+        .bind(op.tenant)
         .bind(key)
-        .bind(&request.actor)
-        .bind(operation.name())
-        .bind(operation.stored_paths())
+        .bind(&op.ctx.actor)
+        .bind(keyed.name())
+        .bind(keyed.stored_paths())
         .bind(cutoff)
         .fetch_optional(&mut *tx)
         .await
@@ -193,7 +192,7 @@ pub async fn recall(
     .transpose()
 }
 
-/// Whether the caller passes the route and write checks on every path `operation` names. An
+/// Whether the caller passes the route and write checks on every path `keyed` names. An
 /// access answer (`forbidden`, `not_found`, a structural or link error) means no replay, so
 /// the operation's own error stands; a system failure propagates, so a retry stays possible.
 async fn still_writable(
@@ -201,12 +200,12 @@ async fn still_writable(
     conn: &mut PgConnection,
     tenant: TenantId,
     caller: &Caller,
-    operation: KeyedOperation<'_>,
+    keyed: KeyedOperation<'_>,
 ) -> AppResult<bool> {
     let max_hops = state.config.limits.links.max_link_hops;
     let mut access = Access::new(tenant, caller);
-    for path in operation.paths() {
-        match check_writable(conn, &mut access, path, operation.follow_final(), max_hops).await {
+    for path in keyed.paths() {
+        match check_writable(conn, &mut access, path, keyed.follow_final(), max_hops).await {
             Ok(()) => {}
             Err(error) if error.is_system_failure() => return Err(error),
             Err(_) => return Ok(false),

@@ -13,9 +13,9 @@ use super::node::{LinkRow, stored_path};
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
-use crate::auth::Caller;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 /// `(id, path, carrier)` of every link whose target sits in a subtree. Driven by the
 /// `(tenant_id, path)` range on the target side, then `nodes_target`. `$2` is the subtree
@@ -137,9 +137,7 @@ async fn record_folder_delete(
 /// `check_requested_path`.
 pub async fn delete_folder(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     path: &FsPath,
 ) -> AppResult<DeleteFolderResponse> {
     let target = LockPath {
@@ -148,20 +146,20 @@ pub async fn delete_folder(
     };
     with_locked_retry(
         state,
-        tenant,
+        op.tenant,
         target,
         "the delete",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let mut access = Access::new(tenant, caller);
+                let mut access = op.access();
                 check_folder_target(tx, &mut access, resolved).await?;
-                let rows = subtree(tx, tenant, &resolved.physical).await?;
+                let rows = subtree(tx, op.tenant, &resolved.physical).await?;
                 access.check_subtree_writable(tx, &rows).await?;
 
                 let outside_links =
-                    links_into_from_outside(tx, tenant, &resolved.physical, &rows).await?;
-                delete_subtree(tx, tenant, &resolved.physical).await?;
-                record_folder_delete(tx, tenant, request, &rows, &outside_links).await?;
+                    links_into_from_outside(tx, op.tenant, &resolved.physical, &rows).await?;
+                delete_subtree(tx, op.tenant, &resolved.physical).await?;
+                record_folder_delete(tx, op.tenant, &op.ctx, &rows, &outside_links).await?;
                 let deleted = rows.iter().filter(|row| row.kind == NodeKind::File).count();
                 Ok(DeleteFolderResponse {
                     deleted: deleted as u64,

@@ -20,6 +20,7 @@ pub mod media;
 pub mod moves;
 pub mod ndjson;
 pub mod node;
+pub mod operation;
 pub mod preconditions;
 pub mod resolver;
 pub mod search;

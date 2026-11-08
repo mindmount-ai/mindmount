@@ -11,7 +11,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, Need, check_requested_path, paths_allow};
-use super::audit::{ChangeOp, RequestContext};
+use super::audit::ChangeOp;
 use super::budget::{BudgetOutcome, limit_statement_time, search_deadline, within_budget};
 use super::media::guess_media_type;
 use super::node::stored_path;
@@ -24,6 +24,7 @@ use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
 use crate::store::ids::TenantId;
+use crate::store::operation::Operation;
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
 /// visible when its recorded carrier is readable AND the node's current carrier is readable
@@ -421,23 +422,21 @@ pub async fn list_versions(
 /// the locked write path (`commit_write`), which checks write access at the destination.
 pub async fn restore(
     state: &AppState,
-    tenant: TenantId,
-    caller: &Caller,
-    request: &RequestContext,
+    op: &Operation,
     body: &RestoreRequest,
 ) -> AppResult<EntryMeta> {
     if let Some(path) = &body.path {
-        check_requested_path(caller, path)?;
+        check_requested_path(&op.caller, path)?;
     }
-    let mut tx = state.db.tenant_tx(tenant).await?;
-    let snapshot = load_snapshot(&mut tx, &mut Access::new(tenant, caller), body.change_id).await?;
+    let mut tx = state.db.tenant_tx(op.tenant).await?;
+    let snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {
         Some(path) => (path.clone(), Precondition::if_version(body.if_version)),
         None => {
             let (path, version) =
-                current_location(&mut tx, tenant, caller, snapshot.node_id).await?;
+                current_location(&mut tx, op.tenant, &op.caller, snapshot.node_id).await?;
             let precondition = Precondition::IfMatch {
                 node_id: snapshot.node_id,
                 version: body.if_version.unwrap_or(version),
@@ -447,7 +446,7 @@ pub async fn restore(
     };
     let stored = match (&snapshot.content, &snapshot.blob_sha256) {
         (Some(text), _) => Stored::Inline(text.clone()),
-        (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, tenant, sha).await?),
+        (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, op.tenant, sha).await?),
         (None, None) => return Err(AppError::internal("snapshot has no content")),
     };
     tx.commit().await?;
@@ -475,7 +474,7 @@ pub async fn restore(
         precondition,
         kind: WriteKind::Restore,
     };
-    let outcome = commit_write(state, tenant, caller, request, &write).await?;
+    let outcome = commit_write(state, op, &write).await?;
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
     }
