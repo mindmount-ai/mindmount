@@ -34,13 +34,7 @@ enum Command {
     /// Apply database migrations. Use an owner role, not the server's role.
     Migrate(commands::MigrateArgs),
     #[command(flatten)]
-    Admin(commands::AdminCommand),
-    #[command(flatten)]
-    File(commands::FileCommand),
-    #[command(flatten)]
-    Search(commands::SearchCommand),
-    #[command(flatten)]
-    History(commands::HistoryCommand),
+    Api(commands::ApiCommand),
     /// Development key pairs.
     Keys {
         #[command(subcommand)]
@@ -56,16 +50,6 @@ enum Command {
     Mount(mount::MountArgs),
 }
 
-impl Command {
-    fn check_usage(&self) -> Result<(), String> {
-        match self {
-            Self::File(command) => command.check_usage(),
-            Self::Admin(command) => command.check_usage(),
-            _ => Ok(()),
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let tracer_provider = match agent_fs_server::telemetry::init_tracing() {
@@ -76,7 +60,9 @@ async fn main() -> ExitCode {
         }
     };
     let cli = Cli::parse();
-    if let Err(message) = cli.command.check_usage() {
+    if let Command::Api(command) = &cli.command
+        && let Err(message) = command.check_usage()
+    {
         Cli::command()
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
@@ -92,17 +78,28 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> ExitCode {
     let connection = &cli.connection;
-    let printer = Printer::new(cli.json);
-    // Each API arm builds its own client, so a local command never builds one: building
-    // one needs CA certificates, which a box that only runs `serve` or `migrate` may lack.
-    let result = match cli.command {
-        Command::File(command) => command.respond(&connection.client(), &printer).await,
-        Command::Search(command) => command.respond(&connection.client(), &printer).await,
-        Command::History(command) => command.respond(&connection.client(), &printer).await,
-        Command::Admin(command) => command.respond(&connection.client(), &printer).await,
-        other => return run_local(other, connection).await,
-    };
-    match result {
+    match cli.command {
+        Command::Api(command) => respond(command, connection, cli.json).await,
+        Command::Serve { config } => local_outcome(
+            async { agent_fs_server::app::serve(Config::load(config.as_deref())?).await }.await,
+        ),
+        Command::Migrate(args) => local_outcome(args.run().await),
+        Command::Keys { command } => local_outcome(command.run().await),
+        Command::Token { command } => local_outcome(command.run().await),
+        #[cfg(all(feature = "mount", target_os = "linux"))]
+        Command::Mount(args) => local_outcome(args.run(connection).await),
+    }
+}
+
+/// An API command. Only this path builds a client: building one needs CA certificates, which a
+/// box that only runs `serve` or `migrate` may lack.
+async fn respond(
+    command: commands::ApiCommand,
+    connection: &commands::Connection,
+    json: bool,
+) -> ExitCode {
+    let printer = Printer::new(json);
+    match command.respond(&connection.client(), &printer).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if !error.is::<Reported>() {
@@ -113,29 +110,9 @@ async fn run(cli: Cli) -> ExitCode {
     }
 }
 
-/// The commands that do not talk to the file API: errors print as before (`Error: ...`).
-async fn run_local(
-    command: Command,
-    // Only `mount` reads the connection, and it exists only on Linux with the feature on.
-    #[cfg_attr(
-        not(all(feature = "mount", target_os = "linux")),
-        allow(unused_variables)
-    )]
-    connection: &commands::Connection,
-) -> ExitCode {
-    let result = match command {
-        Command::Serve { config } => {
-            async { agent_fs_server::app::serve(Config::load(config.as_deref())?).await }.await
-        }
-        Command::Migrate(args) => args.run().await,
-        Command::Keys { command } => command.run().await,
-        Command::Token { command } => command.run().await,
-        #[cfg(all(feature = "mount", target_os = "linux"))]
-        Command::Mount(args) => args.run(connection).await,
-        Command::File(_) | Command::Search(_) | Command::History(_) | Command::Admin(_) => {
-            unreachable!("API commands are dispatched by `run`")
-        }
-    };
+/// The outcome of a command that does not talk to the file API: errors print as before
+/// (`Error: ...`).
+fn local_outcome(result: anyhow::Result<()>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

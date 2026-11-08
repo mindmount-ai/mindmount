@@ -140,6 +140,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::commands::ApiCommand;
     use crate::output::tests::{assert_json_round_trip, noticed, printed, printed_json};
     use crate::{Cli, Command};
 
@@ -155,9 +156,9 @@ mod tests {
     /// The output `grep` asks the server for, given its command line.
     fn requested_output(args: &[&str]) -> GrepOutput {
         let cli = Cli::try_parse_from(args).unwrap();
-        let Command::Search(SearchCommand::Grep {
+        let Command::Api(ApiCommand::Search(SearchCommand::Grep {
             files_only, count, ..
-        }) = cli.command
+        })) = cli.command
         else {
             panic!("parsed as another command");
         };
