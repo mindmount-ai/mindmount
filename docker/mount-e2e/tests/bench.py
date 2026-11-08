@@ -19,8 +19,9 @@ from conftest import (  # noqa: E402
 ASSERT = os.environ.get("BENCH_ASSERT", "1") == "1"
 ASSERT_TIME = os.environ.get("BENCH_ASSERT_TIME", "0") == "1"
 ROOT = f"/bench-{uuid.uuid4().hex[:8]}"
-# A repeat read is served from the cache; its record may have expired, so one stat may
-# revalidate it, but no content may be fetched again.
+# A repeat read is served from the cache. The path is walked just before it, so only the
+# file's own record can expire: one stat may revalidate it, but no content may be fetched
+# again.
 CACHED_REPEAT_READ = {"get": 0, "range": 0, "stat": 1, "total": 1}
 # A repeat walk reads metadata-only subtree pages; unchanged files open from the cache.
 NO_CONTENT_RETRANSFER = {"get": 0, "range": 0}
@@ -163,6 +164,7 @@ def main():
     open(f"{mounted}/doc.md").read()
     measure("editor-style save", None, 5, lambda: editor_save(f"{mounted}/doc.md"))
     measure("50 MB read, cold", 50 * 1024 * 1024 / (150 * 1024 * 1024), None, lambda: run(f"cat {mounted}/mixed/50mb.bin > /dev/null"))
+    os.stat(f"{mounted}/mixed/50mb.bin")
     measure("50 MB read, repeat", None, None, lambda: run(f"cat {mounted}/mixed/50mb.bin > /dev/null"), CACHED_REPEAT_READ)
     os.stat(f"{mounted}/doc.md")
     measure("stat of a cached entry", None, 0, lambda: os.stat(f"{mounted}/doc.md"))
