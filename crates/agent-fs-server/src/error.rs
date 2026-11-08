@@ -50,6 +50,8 @@ pub struct Obstruction {
     pub node_carrier: Uuid,
     /// Physical path of the node that caused the error.
     pub path: FsPath,
+    /// The batch item the error names. Set from `AppError::item_index` when the error is
+    /// rendered (`into_response`); unset before.
     pub item_index: Option<usize>,
 }
 
@@ -81,10 +83,7 @@ impl AppError {
     }
 
     pub fn obstructed_by(mut self, obstruction: Obstruction) -> Self {
-        self.obstruction = Some(Box::new(Obstruction {
-            item_index: self.item_index,
-            ..obstruction
-        }));
+        self.obstruction = Some(Box::new(obstruction));
         self
     }
 
@@ -95,9 +94,6 @@ impl AppError {
 
     pub fn with_item_index(mut self, index: usize) -> Self {
         self.item_index = Some(index);
-        if let Some(obstruction) = &mut self.obstruction {
-            obstruction.item_index = Some(index);
-        }
         self
     }
 
@@ -208,7 +204,8 @@ impl IntoResponse for AppError {
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
         }
-        if let Some(obstruction) = self.obstruction {
+        if let Some(mut obstruction) = self.obstruction {
+            obstruction.item_index = self.item_index;
             response.extensions_mut().insert(*obstruction);
         }
         response
@@ -286,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn with_item_index_keeps_the_obstruction_in_sync_in_either_order() {
+    fn the_rendered_obstruction_carries_the_item_index_in_either_order() {
         let before = AppError::not_a_directory("/a/b/c")
             .obstructed_by(obstruction_at("/a/b"))
             .with_item_index(3);
@@ -294,17 +291,25 @@ mod tests {
             .with_item_index(3)
             .obstructed_by(obstruction_at("/a/b"));
 
-        assert_eq!(before.obstruction.unwrap().item_index, Some(3));
-        assert_eq!(after.obstruction.unwrap().item_index, Some(3));
+        for error in [before, after] {
+            let response = error.into_response();
+            let obstruction = response.extensions().get::<Obstruction>().unwrap();
+            assert_eq!(obstruction.item_index, Some(3));
+        }
     }
 
     #[test]
     fn concealed_obstruction_is_not_found_at_the_requested_path_with_the_item_index() {
-        let error = AppError::not_a_directory("/a/b/c")
+        let response = AppError::not_a_directory("/a/b/c")
             .with_item_index(2)
-            .obstructed_by(obstruction_at("/a/b"));
+            .obstructed_by(obstruction_at("/a/b"))
+            .into_response();
 
-        let concealed = error.obstruction.unwrap().concealed();
+        let concealed = response
+            .extensions()
+            .get::<Obstruction>()
+            .unwrap()
+            .concealed();
 
         assert_eq!(concealed.code, ErrorCode::NotFound);
         assert_eq!(concealed.path.as_deref(), Some("/a/b/c"));

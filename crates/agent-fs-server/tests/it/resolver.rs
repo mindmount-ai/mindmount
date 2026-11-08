@@ -231,7 +231,6 @@ async fn batch_resolution_errors_keep_their_obstruction_and_name_the_item() {
     assert_eq!(error.code, ErrorCode::NotADirectory);
     assert_eq!(error.item_index, Some(1));
     let obstruction = error.obstruction.expect("obstruction attached");
-    assert_eq!(obstruction.item_index, Some(1));
     assert_eq!(obstruction.node_carrier, root);
     assert_eq!(obstruction.path, p("/a.md"));
 
@@ -246,6 +245,5 @@ async fn batch_resolution_errors_keep_their_obstruction_and_name_the_item() {
     assert_eq!(error.code, ErrorCode::LinkLoop);
     assert_eq!(error.item_index, Some(2));
     let obstruction = error.obstruction.expect("the loop names the first link");
-    assert_eq!(obstruction.item_index, Some(2));
     assert_eq!(obstruction.path, p("/loop"));
 }
