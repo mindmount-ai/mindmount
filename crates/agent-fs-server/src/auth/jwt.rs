@@ -234,6 +234,7 @@ impl JwtAuthenticator {
     }
 
     pub async fn from_config(config: &AuthConfig) -> anyhow::Result<Self> {
+        config.validate()?;
         anyhow::ensure!(
             !config.issuers.is_empty(),
             "auth.mode = jwt needs at least one [[auth.issuers]]"
@@ -243,7 +244,7 @@ impl JwtAuthenticator {
             .build()?;
         let mut issuers = Vec::new();
         for issuer in &config.issuers {
-            issuers.push(load_issuer(&client, issuer, config.allow_hs256).await?);
+            issuers.push(load_issuer(&client, issuer).await?);
         }
         Ok(Self::new(issuers, config.allow_hs256))
     }
@@ -300,36 +301,27 @@ impl JwtAuthenticator {
 async fn load_issuer(
     client: &reqwest::Client,
     config: &IssuerConfig,
-    allow_hs256: bool,
 ) -> anyhow::Result<Arc<TrustedIssuer>> {
-    match config.keys()? {
-        Some(IssuerKeys::PublicKeyFile(file)) => {
-            let pem = std::fs::read_to_string(file)?;
+    match &config.keys {
+        IssuerKeys::PublicKeyFile(file) => {
+            let pem = std::fs::read_to_string(file)
+                .with_context(|| format!("issuer {}: reading {}", config.issuer, file.display()))?;
             Ok(Arc::new(TrustedIssuer::from_public_pem(
                 config.issuer.clone(),
                 config.audience.clone(),
                 &pem,
             )?))
         }
-        Some(IssuerKeys::Jwks(url)) => {
-            let issuer = Arc::new(TrustedIssuer::from_jwks(client, config, url).await?);
+        IssuerKeys::Jwks(url) => {
+            let issuer = Arc::new(TrustedIssuer::from_jwks(client, config, url.clone()).await?);
             spawn_jwks_refresh(Arc::clone(&issuer));
             Ok(issuer)
         }
-        None => load_hs256_issuer(config, allow_hs256),
+        IssuerKeys::Hs256Env(env_name) => load_hs256_issuer(config, env_name),
     }
 }
 
-fn load_hs256_issuer(
-    config: &IssuerConfig,
-    allow_hs256: bool,
-) -> anyhow::Result<Arc<TrustedIssuer>> {
-    let (true, Some(env_name)) = (allow_hs256, &config.hs256_secret_env) else {
-        anyhow::bail!(
-            "issuer {} needs public_key_file, jwks_url, or (with allow_hs256) hs256_secret_env",
-            config.issuer
-        );
-    };
+fn load_hs256_issuer(config: &IssuerConfig, env_name: &str) -> anyhow::Result<Arc<TrustedIssuer>> {
     let secret = read_secret_env(env_name).with_context(|| {
         format!(
             "issuer {}: reading hs256_secret_env {env_name}",
@@ -610,11 +602,9 @@ mod tests {
         let config = IssuerConfig {
             issuer: ISSUER.into(),
             audience: AUDIENCE.into(),
-            jwks_url: None,
-            public_key_file: None,
-            hs256_secret_env: Some(ENV_NAME.into()),
+            keys: IssuerKeys::Hs256Env(ENV_NAME.into()),
         };
-        let error = load_issuer(&reqwest::Client::new(), &config, true)
+        let error = load_issuer(&reqwest::Client::new(), &config)
             .await
             .err()
             .expect("a non-UTF-8 secret is rejected");
@@ -727,9 +717,7 @@ mod tests {
             issuers: vec![IssuerConfig {
                 issuer: ISSUER.into(),
                 audience: AUDIENCE.into(),
-                jwks_url: Some(url.to_owned()),
-                public_key_file: None,
-                hs256_secret_env: None,
+                keys: IssuerKeys::Jwks(url.parse().unwrap()),
             }],
             allow_hs256: false,
         }

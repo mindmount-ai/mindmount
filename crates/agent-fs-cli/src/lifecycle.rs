@@ -23,7 +23,7 @@ pub async fn ensure_abort_incomplete_rule(blobs: &BlobConfig) -> anyhow::Result<
     let mut s3_config = aws_sdk_s3::config::Builder::from(&shared)
         .region(aws_sdk_s3::config::Region::new(blobs.region.clone()))
         .force_path_style(blobs.force_path_style);
-    if let Some(endpoint) = &blobs.endpoint {
+    if let Some(endpoint) = blobs.endpoint_str() {
         s3_config = s3_config.endpoint_url(endpoint);
     }
     let client = aws_sdk_s3::Client::from_conf(s3_config.build());

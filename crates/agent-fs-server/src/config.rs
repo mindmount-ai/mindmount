@@ -24,6 +24,10 @@ pub enum ConfigError {
     ConflictingIssuerKeys(String),
     #[error("issuer {issuer}: jwks_url is not a valid URL: {reason}")]
     InvalidJwksUrl { issuer: String, reason: String },
+    #[error("issuer {0}: set public_key_file, jwks_url or hs256_secret_env")]
+    NoIssuerKeys(String),
+    #[error("issuer {0}: hs256_secret_env needs auth.allow_hs256 = true")]
+    Hs256NotAllowed(String),
 }
 
 /// `Debug` redacts `database_url`, which carries the database password.
@@ -85,45 +89,72 @@ pub struct AuthConfig {
 
 impl AuthConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        for issuer in &self.issuers {
-            issuer.keys()?;
+        if self.allow_hs256 {
+            return Ok(());
         }
-        Ok(())
+        match self
+            .issuers
+            .iter()
+            .find(|issuer| matches!(issuer.keys, IssuerKeys::Hs256Env(_)))
+        {
+            Some(issuer) => Err(ConfigError::Hs256NotAllowed(issuer.issuer.clone())),
+            None => Ok(()),
+        }
     }
 }
 
+/// An issuer as the config file writes it. `IssuerConfig` is what it parses into.
+#[derive(Deserialize)]
+struct RawIssuerConfig {
+    issuer: String,
+    audience: String,
+    jwks_url: Option<String>,
+    public_key_file: Option<PathBuf>,
+    /// Name of the env var holding an HS256 secret. Used only when `allow_hs256` is true.
+    hs256_secret_env: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawIssuerConfig")]
 pub struct IssuerConfig {
     pub issuer: String,
     pub audience: String,
-    pub jwks_url: Option<String>,
-    pub public_key_file: Option<PathBuf>,
-    /// Name of the env var holding an HS256 secret. Used only when `allow_hs256` is true.
-    pub hs256_secret_env: Option<String>,
+    pub keys: IssuerKeys,
 }
 
-/// Where an issuer's asymmetric verification keys come from.
+/// Where an issuer's verification keys come from: exactly one source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IssuerKeys {
     PublicKeyFile(PathBuf),
     Jwks(Url),
+    /// The name of the env var holding an HS256 secret; needs `auth.allow_hs256`.
+    Hs256Env(String),
 }
 
-impl IssuerConfig {
-    /// `None` when the issuer names no asymmetric key source, leaving only `hs256_secret_env`.
-    pub fn keys(&self) -> Result<Option<IssuerKeys>, ConfigError> {
-        match (&self.public_key_file, &self.jwks_url) {
-            (Some(_), Some(_)) => Err(ConfigError::ConflictingIssuerKeys(self.issuer.clone())),
-            (Some(file), None) => Ok(Some(IssuerKeys::PublicKeyFile(file.clone()))),
-            (None, Some(url)) => {
-                let url = Url::parse(url).map_err(|error| ConfigError::InvalidJwksUrl {
-                    issuer: self.issuer.clone(),
-                    reason: error.to_string(),
-                })?;
-                Ok(Some(IssuerKeys::Jwks(url)))
+impl TryFrom<RawIssuerConfig> for IssuerConfig {
+    type Error = ConfigError;
+
+    /// An asymmetric source wins over `hs256_secret_env`, which is then ignored.
+    fn try_from(raw: RawIssuerConfig) -> Result<Self, ConfigError> {
+        let keys = match (raw.public_key_file, raw.jwks_url, raw.hs256_secret_env) {
+            (Some(_), Some(_), _) => return Err(ConfigError::ConflictingIssuerKeys(raw.issuer)),
+            (Some(file), None, _) => IssuerKeys::PublicKeyFile(file),
+            (None, Some(url), _) => {
+                IssuerKeys::Jwks(
+                    Url::parse(&url).map_err(|error| ConfigError::InvalidJwksUrl {
+                        issuer: raw.issuer.clone(),
+                        reason: error.to_string(),
+                    })?,
+                )
             }
-            (None, None) => Ok(None),
-        }
+            (None, None, Some(env)) => IssuerKeys::Hs256Env(env),
+            (None, None, None) => return Err(ConfigError::NoIssuerKeys(raw.issuer)),
+        };
+        Ok(Self {
+            issuer: raw.issuer,
+            audience: raw.audience,
+            keys,
+        })
     }
 }
 
@@ -139,7 +170,8 @@ pub struct BlobConfig {
     pub bucket: String,
     #[serde(default = "default_region")]
     pub region: String,
-    pub endpoint: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_url")]
+    pub endpoint: Option<Url>,
     #[serde(default)]
     pub force_path_style: bool,
     #[serde(default = "default_prefix")]
@@ -579,7 +611,24 @@ impl Config {
     }
 }
 
+/// The `url` crate's serde support is not enabled here, so the value is parsed from a string.
+fn deserialize_optional_url<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Url>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .map(|value| Url::parse(&value).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
 impl BlobConfig {
+    /// The endpoint as object storage clients take it. `Url` always writes a bare host with a
+    /// trailing `/`, which would give `//bucket` in path-style requests.
+    pub fn endpoint_str(&self) -> Option<&str> {
+        self.endpoint
+            .as_ref()
+            .map(|url| url.as_str().trim_end_matches('/'))
+    }
+
     /// Object keys are `{prefix}/tenants/…`. The orphan sweep matches listed keys against
     /// stored ones, so the prefix must already be in object storage's canonical form: no
     /// empty segments (leading, trailing or doubled `/`), no `.` or `..`, and nothing the
@@ -874,6 +923,96 @@ mod tests {
             let message = error.to_string();
             assert!(message.contains("public_key_file"), "{message}");
             assert!(message.contains("jwks_url"), "{message}");
+            Ok(())
+        });
+    }
+
+    /// The key names an operator writes today, in a file and in the environment.
+    #[test]
+    fn todays_config_keys_still_load() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "agent-fs.toml",
+                &format!(
+                    r#"{MINIMAL}
+                    endpoint = "http://localhost:9000"
+                    [auth]
+                    allow_hs256 = true
+                    [[auth.issuers]]
+                    issuer = "https://a.test"
+                    audience = "agent-fs"
+                    public_key_file = "a.pub"
+                    [[auth.issuers]]
+                    issuer = "https://b.test"
+                    audience = "agent-fs"
+                    jwks_url = "https://b.test/jwks.json"
+                    [[auth.issuers]]
+                    issuer = "https://c.test"
+                    audience = "agent-fs"
+                    hs256_secret_env = "C_SECRET"
+                    [jobs]
+                    enabled = false
+                    interval_secs = 7
+                    unreferenced_grace_secs = 8
+                    orphan_grace_secs = 9
+                    idempotency_retention_secs = 10
+                    "#
+                ),
+            )?;
+            let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+            assert_eq!(config.auth.issuers.len(), 3);
+            assert!(matches!(
+                config.auth.issuers[0].keys,
+                IssuerKeys::PublicKeyFile(_)
+            ));
+            assert!(matches!(config.auth.issuers[1].keys, IssuerKeys::Jwks(_)));
+            assert!(matches!(
+                config.auth.issuers[2].keys,
+                IssuerKeys::Hs256Env(_)
+            ));
+            assert_eq!(config.blobs.endpoint_str(), Some("http://localhost:9000"));
+            Ok(())
+        });
+    }
+
+    fn load_issuers(issuers: &str, allow_hs256: bool) -> figment::Error {
+        let mut error = None;
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "agent-fs.toml",
+                &format!("{MINIMAL}\n[auth]\nallow_hs256 = {allow_hs256}\n{issuers}"),
+            )?;
+            error = Config::load(Some(Path::new("agent-fs.toml"))).err();
+            Ok(())
+        });
+        error.expect("the config is rejected")
+    }
+
+    #[test]
+    fn an_issuer_without_a_key_source_is_rejected_at_load() {
+        let error = load_issuers(
+            "[[auth.issuers]]\nissuer = \"https://x.test\"\naudience = \"agent-fs\"\n",
+            false,
+        );
+        assert!(error.to_string().contains("https://x.test"), "{error}");
+        assert!(error.to_string().contains("hs256_secret_env"), "{error}");
+    }
+
+    #[test]
+    fn an_hs256_issuer_needs_allow_hs256_at_load() {
+        let error = load_issuers(
+            "[[auth.issuers]]\nissuer = \"https://x.test\"\naudience = \"agent-fs\"\nhs256_secret_env = \"S\"\n",
+            false,
+        );
+        assert!(error.to_string().contains("allow_hs256"), "{error}");
+    }
+
+    #[test]
+    fn a_blob_endpoint_that_is_not_a_url_is_rejected_at_load() {
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            jail.set_env("AGENT_FS_BLOBS__ENDPOINT", "not a url");
+            assert!(Config::load(Some(Path::new("agent-fs.toml"))).is_err());
             Ok(())
         });
     }

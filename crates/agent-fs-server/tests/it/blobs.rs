@@ -14,7 +14,7 @@ fn store() -> std::sync::Arc<dyn agent_fs_server::blobs::BlobStore> {
         backend: BlobBackend::S3,
         bucket: env.bucket.clone(),
         region: "us-east-1".into(),
-        endpoint: Some(env.s3_endpoint.clone()),
+        endpoint: Some(env.s3_endpoint.parse().expect("the S3 endpoint is a URL")),
         force_path_style: true,
         prefix: "test".into(),
     };
