@@ -23,7 +23,7 @@ use crate::store::media::guess_media_type;
 use crate::store::node::{NodeRow, fetch_nodes};
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
-use crate::store::write::{WriteKind, nodes_below, reject_nodes_below};
+use crate::store::write::{NEW_FILE_COLUMNS, WriteKind, nodes_below, reject_nodes_below};
 
 fn at(index: usize) -> impl Fn(AppError) -> AppError {
     move |error| error.with_item_index(index)
@@ -434,15 +434,14 @@ async fn apply_inserts(
         .iter()
         .map(|p| p.item.external_key.as_deref())
         .collect();
-    let rows: Vec<(String, Uuid)> = sqlx::query_as(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256,
-                            size_bytes, media_type, metadata, created_by, modified_by)
-         SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, u.sha, u.size, u.media,
-                coalesce(u.meta, '{}'::jsonb), $10, $10
+    let rows: Vec<(String, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO nodes ({NEW_FILE_COLUMNS})
+         SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, NULL::bytea, u.sha, u.size, u.media,
+                coalesce(u.meta, '{{}}'::jsonb), $10, $10
          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bigint[], $7::text[],
                      $8::jsonb[], $9::text[]) AS u(path, acl, content, sha, size, media, meta, ekey)
-         RETURNING path, id",
-    )
+         RETURNING path, id"
+    )))
     .bind(tenant)
     .bind(&paths)
     .bind(&carriers)

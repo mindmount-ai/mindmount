@@ -340,6 +340,12 @@ async fn store_content<'a>(
     })
 }
 
+/// The columns a new file's row is inserted with. The single-file and the batch insert both
+/// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
+/// the two agree on the values too.
+pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, external_key, \
+     content, blob_sha256, content_sha256, size_bytes, media_type, metadata, created_by, modified_by";
+
 /// Updates the file `existing`, or inserts a new one at the physical path, with the write's
 /// content and attributes. Returns the node's id.
 async fn upsert_node(
@@ -374,12 +380,11 @@ async fn upsert_node(
             .await
         }
         None => {
-            sqlx::query_scalar(
-                "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, blob_sha256,
-                                    content_sha256, size_bytes, media_type, metadata, created_by, modified_by)
-                 VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, coalesce($10, '{}'::jsonb), $11, $11)
-                 RETURNING id",
-            )
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO nodes ({NEW_FILE_COLUMNS})
+                 VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, coalesce($10, '{{}}'::jsonb), $11, $11)
+                 RETURNING id"
+            )))
             .bind(tenant)
             .bind(resolved.physical.as_str())
             .bind(resolved.carrier_id)

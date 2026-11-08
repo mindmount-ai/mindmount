@@ -7,6 +7,9 @@ use agent_fs_proto::api::{
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
+use agent_fs_proto::wire::METADATA_HEADER;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
 use reqwest::Method;
 
@@ -296,6 +299,78 @@ async fn external_keys_upsert_only_at_the_same_path() {
     let response = batch(&app, vec![moved]).await;
     let error = common::assert_refused(response, 409, ErrorCode::ExternalKeyConflict).await;
     assert_eq!(error.item_index, Some(0));
+}
+
+const PARITY_MEDIA_TYPE: &str = "text/markdown";
+const PARITY_METADATA: &str = r#"{"k":1}"#;
+
+/// The node row at `path` without the columns that name the node or the time it was written.
+async fn stored_row(app: &TestApp, path: &str) -> serde_json::Value {
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query_scalar(
+        "SELECT to_jsonb(n) - ARRAY['id', 'path', 'name', 'created_at', 'modified_at']
+         FROM nodes n WHERE n.path = $1",
+    )
+    .bind(path)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap()
+}
+
+/// The audit rows of `path`, oldest first, without ids and times.
+async fn audited(app: &TestApp, path: &str) -> serde_json::Value {
+    let tenant = app.tenant_uuid().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query_scalar(
+        "SELECT jsonb_agg(jsonb_build_array(op, acl_node_id, encode(content_sha256, 'hex'),
+                                            size_bytes, actor) ORDER BY id)
+         FROM changes WHERE path = $1",
+    )
+    .bind(path)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap()
+}
+
+/// The single-file and batch writes keep separate node statements (the batch's are
+/// `unnest`-based), so a column one of them forgets shows up here.
+#[tokio::test]
+async fn a_batch_stores_the_same_rows_as_a_put() {
+    let app = TestApp::spawn().await;
+    let created = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/put.md"))
+        .header("content-type", PARITY_MEDIA_TYPE)
+        .header(METADATA_HEADER, STANDARD.encode(PARITY_METADATA))
+        .body("one")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let mut first = item("/batch.md", "one");
+    first.media_type = Some(PARITY_MEDIA_TYPE.to_owned());
+    first.metadata = Some(serde_json::from_str(PARITY_METADATA).unwrap());
+    assert_eq!(batch(&app, vec![first]).await.status(), 200);
+    assert_eq!(
+        stored_row(&app, "/put.md").await,
+        stored_row(&app, "/batch.md").await,
+        "created"
+    );
+
+    app.root().seed_text("/put.md", "two").await;
+    let mut second = item("/batch.md", "two");
+    second.media_type = Some(PARITY_MEDIA_TYPE.to_owned());
+    assert_eq!(batch(&app, vec![second]).await.status(), 200);
+    assert_eq!(
+        stored_row(&app, "/put.md").await,
+        stored_row(&app, "/batch.md").await,
+        "updated: metadata kept, version bumped"
+    );
+    assert_eq!(
+        audited(&app, "/put.md").await,
+        audited(&app, "/batch.md").await
+    );
 }
 
 #[tokio::test]
