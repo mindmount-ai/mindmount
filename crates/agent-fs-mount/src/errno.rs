@@ -128,7 +128,7 @@ pub fn errno_for(error: &ClientError, op: Op) -> Errno {
         ClientError::TokenFile(_) | ClientError::InvalidToken => Errno::EACCES,
         ClientError::Http(_)
         | ClientError::Build(_)
-        | ClientError::Decode(_)
+        | ClientError::Decode { .. }
         | ClientError::MissingHeader(_) => Errno::EIO,
     }
 }
