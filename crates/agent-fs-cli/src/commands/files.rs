@@ -14,7 +14,7 @@ use clap::Subcommand;
 use tokio_util::io::ReaderStream;
 
 use super::{Respond, STDIN_MARKER};
-use crate::output::{Done, Printer, Text, Written};
+use crate::output::{Done, Printer, Text, Written, truncated_notice};
 
 #[derive(Subcommand)]
 pub enum FileCommand {
@@ -271,13 +271,17 @@ impl Text for TreeResponse {
                 (None, _) => writeln!(out, "{indent}{name}")?,
             }
         }
-        for folder in &self.more {
-            eprintln!("{folder}: more entries than --per-dir");
-        }
-        if let Some(reason) = self.truncated_reason {
-            eprintln!("results truncated: {reason:?}");
-        }
         Ok(())
+    }
+
+    fn notices(&self) -> Vec<String> {
+        let cut_folders = self
+            .more
+            .iter()
+            .map(|folder| format!("{folder}: more entries than --per-dir"));
+        cut_folders
+            .chain(self.truncated_reason.map(truncated_notice))
+            .collect()
     }
 }
 
@@ -299,10 +303,11 @@ impl Text for LookupResponse {
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_proto::api::TruncatedReason;
     use serde_json::json;
 
     use super::*;
-    use crate::output::tests::{assert_json_round_trip, entry_wire};
+    use crate::output::tests::{assert_json_round_trip, entry_wire, noticed};
 
     #[test]
     fn ls_prints_kind_size_and_name() {
@@ -346,6 +351,20 @@ mod tests {
         assert_eq!(
             crate::output::tests::printed(false, &tree),
             "a.md\nsub/\n  b.md\n"
+        );
+    }
+
+    #[test]
+    fn tree_notes_cut_folders_and_truncation_on_stderr() {
+        let tree = TreeResponse::new(
+            vec![],
+            vec![FsPath::parse("/t/sub").unwrap()],
+            Some(TruncatedReason::Bytes),
+        );
+        assert_eq!(crate::output::tests::printed(false, &tree), "");
+        assert_eq!(
+            noticed(false, &tree),
+            "/t/sub: more entries than --per-dir\nresults truncated: bytes\n"
         );
     }
 

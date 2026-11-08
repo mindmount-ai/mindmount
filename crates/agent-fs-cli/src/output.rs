@@ -4,7 +4,7 @@
 use std::io::{self, Write};
 
 use agent_fs_client::ClientError;
-use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::api::TruncatedReason;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use serde::Serialize;
@@ -12,6 +12,13 @@ use serde::Serialize;
 /// The human form of a command's result: one record per line, tab-separated fields.
 pub trait Text {
     fn text(&self, out: &mut dyn Write) -> io::Result<()>;
+
+    /// Lines about the result that are not part of it (cut short, more pages). The printer
+    /// writes them to stderr, so a pipe of the result stays clean; `--json` has the same facts
+    /// as fields.
+    fn notices(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A printable result. Implemented for every `Serialize + Text` type; commands pass
@@ -19,6 +26,7 @@ pub trait Text {
 pub trait Output {
     fn write_json(&self, out: &mut dyn Write) -> io::Result<()>;
     fn write_text(&self, out: &mut dyn Write) -> io::Result<()>;
+    fn notices(&self) -> Vec<String>;
 }
 
 impl<T: Serialize + Text> Output for T {
@@ -28,6 +36,10 @@ impl<T: Serialize + Text> Output for T {
 
     fn write_text(&self, out: &mut dyn Write) -> io::Result<()> {
         self.text(out)
+    }
+
+    fn notices(&self) -> Vec<String> {
+        Text::notices(self)
     }
 }
 
@@ -51,8 +63,8 @@ impl Printer {
     }
 
     pub fn print(&self, output: &dyn Output) -> anyhow::Result<()> {
-        let mut out = io::stdout().lock();
-        self.render(output, &mut out)?;
+        self.render(output, &mut io::stdout().lock())?;
+        self.render_notices(output, &mut io::stderr().lock())?;
         Ok(())
     }
 
@@ -69,6 +81,17 @@ impl Printer {
         } else {
             output.write_text(out)
         }
+    }
+
+    /// Text mode only: in `--json` the notices' facts are fields of the document.
+    fn render_notices(&self, output: &dyn Output, err: &mut dyn Write) -> io::Result<()> {
+        if self.json {
+            return Ok(());
+        }
+        for notice in output.notices() {
+            writeln!(err, "{notice}")?;
+        }
+        Ok(())
     }
 
     /// Writes `error` to stderr: the server's `code: message`, or its `ApiError` JSON.
@@ -98,7 +121,7 @@ impl Printer {
                 serde_json::to_writer(&mut *out, &body)?;
                 writeln!(out)
             }
-            (false, Some(api)) => writeln!(out, "{}: {}", code_name(api.code), api.message),
+            (false, Some(api)) => writeln!(out, "{}: {}", wire_name(&api.code), api.message),
             (false, None) => writeln!(out, "error: {error:#}"),
         }
     }
@@ -107,12 +130,17 @@ impl Printer {
 /// The `code` of an error that did not come from the server (connection, timeout, I/O).
 const CLIENT_ERROR_CODE: &str = "client_error";
 
-/// The wire name of `code` (`not_found`), as the server's JSON spells it.
-fn code_name(code: ErrorCode) -> String {
-    serde_json::to_value(code)
+/// The wire name of `value` (`not_found`, `time`), as the server's JSON spells it.
+fn wire_name<T: Serialize + std::fmt::Debug>(value: &T) -> String {
+    serde_json::to_value(value)
         .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{code:?}"))
+        .and_then(|json| json.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{value:?}"))
+}
+
+/// The notice of a search or walk that the server cut short.
+pub fn truncated_notice(reason: TruncatedReason) -> String {
+    format!("results truncated: {}", wire_name(&reason))
 }
 
 /// The error of a command that already printed its errors (`cat` with a failing path):
@@ -162,6 +190,7 @@ impl Text for Written {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use agent_fs_proto::error::ErrorCode;
     use serde::de::DeserializeOwned;
     use serde_json::json;
 
@@ -180,6 +209,13 @@ pub(crate) mod tests {
     /// What `--json` prints for `output`, parsed.
     pub(crate) fn printed_json(output: &dyn Output) -> serde_json::Value {
         serde_json::from_str(&printed(true, output)).unwrap()
+    }
+
+    /// What `printer` writes to stderr for `output`, after the result.
+    pub(crate) fn noticed(json: bool, output: &dyn Output) -> String {
+        let mut err = Vec::new();
+        Printer::new(json).render_notices(output, &mut err).unwrap();
+        String::from_utf8(err).unwrap()
     }
 
     /// Reads `wire` as `T` and asserts `--json` prints exactly `wire` again, so a renamed,
@@ -308,5 +344,21 @@ pub(crate) mod tests {
             entry_wire(),
             "put, edit, meta set and restore print the whole entry"
         );
+    }
+
+    #[test]
+    fn a_truncation_notice_names_the_reason_as_the_wire_does() {
+        let cases = [
+            (TruncatedReason::Time, "time"),
+            (TruncatedReason::Bytes, "bytes"),
+            (TruncatedReason::Scopes, "scopes"),
+            (TruncatedReason::Limit, "limit"),
+        ];
+        for (reason, name) in cases {
+            assert_eq!(
+                truncated_notice(reason),
+                format!("results truncated: {name}")
+            );
+        }
     }
 }

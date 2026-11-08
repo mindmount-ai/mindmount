@@ -7,7 +7,7 @@ use clap::Subcommand;
 use serde::Serialize;
 
 use super::Respond;
-use crate::output::{Printer, Text};
+use crate::output::{Printer, Text, truncated_notice};
 
 #[derive(Subcommand)]
 pub enum SearchCommand {
@@ -96,14 +96,23 @@ impl Text for GrepResults {
                     count: Some(n),
                 } => writeln!(out, "{path}:{n}")?,
                 GrepLine::File { path, count: None } => writeln!(out, "{path}")?,
-                GrepLine::Summary {
-                    truncated_reason: Some(reason),
-                    ..
-                } => eprintln!("results truncated: {reason:?}"),
                 GrepLine::Summary { .. } => {}
             }
         }
         Ok(())
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter_map(|line| match line {
+                GrepLine::Summary {
+                    truncated_reason: Some(reason),
+                    ..
+                } => Some(truncated_notice(*reason)),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -112,21 +121,26 @@ impl Text for GlobResponse {
         for path in &self.paths {
             writeln!(out, "{path}")?;
         }
-        if let Some(reason) = self.truncated_reason {
-            eprintln!("results truncated: {reason:?}");
-        }
         Ok(())
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.truncated_reason
+            .map(truncated_notice)
+            .into_iter()
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use agent_fs_proto::api::TruncatedReason;
     use agent_fs_testkit::p;
     use clap::Parser;
     use serde_json::json;
 
     use super::*;
-    use crate::output::tests::{assert_json_round_trip, printed, printed_json};
+    use crate::output::tests::{assert_json_round_trip, noticed, printed, printed_json};
     use crate::{Cli, Command};
 
     fn summary() -> GrepLine {
@@ -217,6 +231,19 @@ mod tests {
     fn glob_prints_one_path_per_line() {
         let found = GlobResponse::new(vec![p("/w/a.md"), p("/w/sub/b.md")], None);
         assert_eq!(printed(false, &found), "/w/a.md\n/w/sub/b.md\n");
+    }
+
+    #[test]
+    fn truncation_is_a_stderr_notice_in_text_mode_only() {
+        let found = GlobResponse::new(vec![p("/w/a.md")], Some(TruncatedReason::Limit));
+        assert_eq!(printed(false, &found), "/w/a.md\n");
+        assert_eq!(noticed(false, &found), "results truncated: limit\n");
+        assert_eq!(noticed(true, &found), "");
+
+        let lines = GrepResults(vec![GrepLine::summary(Some(TruncatedReason::Time), 0, 1)]);
+        assert_eq!(printed(false, &lines), "");
+        assert_eq!(noticed(false, &lines), "results truncated: time\n");
+        assert_eq!(noticed(false, &GrepResults(vec![summary()])), "");
     }
 
     #[test]
