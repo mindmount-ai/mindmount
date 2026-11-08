@@ -7,6 +7,43 @@ use agent_fs_proto::api::TenantSettings;
 /// The value that clears an override, so the server default applies again.
 pub const DEFAULT_VALUE: &str = "default";
 
+/// The tenant settings a client can set. The names are the JSON keys of `TenantSettings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingKey {
+    InlineTextMaxBytes,
+    SnapshotRetentionDays,
+    SnapshotKeepLast,
+}
+
+impl SettingKey {
+    pub const ALL: [Self; 3] = [
+        Self::InlineTextMaxBytes,
+        Self::SnapshotRetentionDays,
+        Self::SnapshotKeepLast,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InlineTextMaxBytes => "inline_text_max_bytes",
+            Self::SnapshotRetentionDays => "snapshot_retention_days",
+            Self::SnapshotKeepLast => "snapshot_keep_last",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|key| key.as_str() == name)
+    }
+
+    /// The override's value, or `None` when the server default applies.
+    pub fn read(self, settings: &TenantSettings) -> Option<String> {
+        match self {
+            Self::InlineTextMaxBytes => settings.inline_text_max_bytes.map(|v| v.to_string()),
+            Self::SnapshotRetentionDays => settings.snapshot_retention_days.map(|v| v.to_string()),
+            Self::SnapshotKeepLast => settings.snapshot_keep_last.map(|v| v.to_string()),
+        }
+    }
+}
+
 /// One `key=value` of `settings set`, parsed before any request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingAssignment {
@@ -41,14 +78,16 @@ impl FromStr for SettingAssignment {
         let (key, raw_value) = raw
             .split_once('=')
             .ok_or_else(|| format!("expected key=value, got {raw:?}"))?;
-        match key {
-            "inline_text_max_bytes" => Ok(Self::InlineTextMaxBytes(value(key, raw_value)?)),
-            "snapshot_retention_days" => Ok(Self::SnapshotRetentionDays(value(key, raw_value)?)),
-            "snapshot_keep_last" => Ok(Self::SnapshotKeepLast(value(key, raw_value)?)),
-            _ => Err(format!(
-                "unknown setting {key:?}; known: inline_text_max_bytes, \
-                 snapshot_retention_days, snapshot_keep_last"
-            )),
+        let setting = SettingKey::from_name(key).ok_or_else(|| {
+            let known = SettingKey::ALL.map(SettingKey::as_str).join(", ");
+            format!("unknown setting {key:?}; known: {known}")
+        })?;
+        match setting {
+            SettingKey::InlineTextMaxBytes => Ok(Self::InlineTextMaxBytes(value(key, raw_value)?)),
+            SettingKey::SnapshotRetentionDays => {
+                Ok(Self::SnapshotRetentionDays(value(key, raw_value)?))
+            }
+            SettingKey::SnapshotKeepLast => Ok(Self::SnapshotKeepLast(value(key, raw_value)?)),
         }
     }
 }

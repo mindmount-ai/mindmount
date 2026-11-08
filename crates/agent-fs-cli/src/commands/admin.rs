@@ -13,7 +13,7 @@ use clap::{Subcommand, ValueEnum};
 
 use super::Respond;
 use super::acl_entry::{AclEntryArg, entry_line};
-use super::settings::{DEFAULT_VALUE, SettingAssignment};
+use super::settings::{DEFAULT_VALUE, SettingAssignment, SettingKey};
 use crate::output::{Done, Printer, Text};
 
 #[derive(Subcommand)]
@@ -223,22 +223,11 @@ impl Text for ReadableIdsResponse {
 
 impl Text for TenantSettings {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
-        let shown = |value: Option<String>| value.unwrap_or_else(|| DEFAULT_VALUE.into());
-        writeln!(
-            out,
-            "inline_text_max_bytes\t{}",
-            shown(self.inline_text_max_bytes.map(|v| v.to_string()))
-        )?;
-        writeln!(
-            out,
-            "snapshot_retention_days\t{}",
-            shown(self.snapshot_retention_days.map(|v| v.to_string()))
-        )?;
-        writeln!(
-            out,
-            "snapshot_keep_last\t{}",
-            shown(self.snapshot_keep_last.map(|v| v.to_string()))
-        )
+        for key in SettingKey::ALL {
+            let shown = key.read(self).unwrap_or_else(|| DEFAULT_VALUE.into());
+            writeln!(out, "{}\t{shown}", key.as_str())?;
+        }
+        Ok(())
     }
 }
 
@@ -276,6 +265,19 @@ mod tests {
         assert_eq!(
             crate::output::tests::printed(false, &readable),
             "00000000-0000-0000-0000-000000000001\npath\t/a b\npath\t/c\n"
+        );
+    }
+
+    #[test]
+    fn settings_get_lists_the_three_keys_in_order() {
+        let settings = TenantSettings {
+            inline_text_max_bytes: Some(1024),
+            snapshot_retention_days: None,
+            snapshot_keep_last: Some(5),
+        };
+        assert_eq!(
+            crate::output::tests::printed(false, &settings),
+            "inline_text_max_bytes\t1024\nsnapshot_retention_days\tdefault\nsnapshot_keep_last\t5\n"
         );
     }
 
