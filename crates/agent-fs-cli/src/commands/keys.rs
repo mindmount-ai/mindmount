@@ -7,7 +7,7 @@ use agent_fs_server::auth::dev::generate_keypair;
 use anyhow::{Context, bail};
 use clap::Subcommand;
 
-use super::{Connection, DEV_KEYS_DIR, Run};
+use super::DEV_KEYS_DIR;
 
 const PRIVATE_KEY_FILE: &str = "issuer.key";
 const PUBLIC_KEY_FILE: &str = "issuer.pub";
@@ -27,8 +27,8 @@ pub enum KeysCommand {
     },
 }
 
-impl Run for KeysCommand {
-    async fn run(self, _connection: &Connection) -> anyhow::Result<()> {
+impl KeysCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
         let Self::Generate { out, force } = self;
         std::fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
         let private = out.join(PRIVATE_KEY_FILE);

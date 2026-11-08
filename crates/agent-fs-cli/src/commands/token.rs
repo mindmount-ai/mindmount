@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use agent_fs_server::auth::dev::{TokenRequest, mint_token};
 use clap::{Args, Subcommand};
 
-use super::{Connection, DEV_AUDIENCE, DEV_ISSUER, DEV_SCOPE, DEV_TOKEN_TTL_SECONDS, Run};
+use super::{DEV_AUDIENCE, DEV_ISSUER, DEV_SCOPE, DEV_TOKEN_TTL_SECONDS};
 
 #[derive(Subcommand)]
 pub enum TokenCommand {
@@ -36,8 +36,8 @@ pub struct MintArgs {
     ttl: u32,
 }
 
-impl Run for TokenCommand {
-    async fn run(self, _connection: &Connection) -> anyhow::Result<()> {
+impl TokenCommand {
+    pub async fn run(self) -> anyhow::Result<()> {
         let Self::Mint { args } = self;
         let request = TokenRequest {
             issuer: args.issuer,

@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use agent_fs_server::config::Config;
 use clap::{CommandFactory, Parser, Subcommand};
-use commands::{Respond, Run};
+use commands::Respond;
 use output::{Printer, Reported};
 
 mod commands;
@@ -114,14 +114,22 @@ async fn run(cli: Cli) -> ExitCode {
 }
 
 /// The commands that do not talk to the file API: errors print as before (`Error: ...`).
-async fn run_local(command: Command, connection: &commands::Connection) -> ExitCode {
+async fn run_local(
+    command: Command,
+    // Only `mount` reads the connection, and it exists only on Linux with the feature on.
+    #[cfg_attr(
+        not(all(feature = "mount", target_os = "linux")),
+        allow(unused_variables)
+    )]
+    connection: &commands::Connection,
+) -> ExitCode {
     let result = match command {
         Command::Serve { config } => {
             async { agent_fs_server::app::serve(Config::load(config.as_deref())?).await }.await
         }
-        Command::Migrate(args) => args.run(connection).await,
-        Command::Keys { command } => command.run(connection).await,
-        Command::Token { command } => command.run(connection).await,
+        Command::Migrate(args) => args.run().await,
+        Command::Keys { command } => command.run().await,
+        Command::Token { command } => command.run().await,
         #[cfg(all(feature = "mount", target_os = "linux"))]
         Command::Mount(args) => args.run(connection).await,
         Command::File(_) | Command::Search(_) | Command::History(_) | Command::Admin(_) => {

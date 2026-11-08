@@ -30,11 +30,6 @@ const DEV_AUDIENCE: &str = "agent-fs";
 const DEV_SCOPE: &str = "fs:read fs:write";
 const DEV_TOKEN_TTL_SECONDS: u32 = 3600;
 
-/// A subcommand that does its work with the connection options it was given.
-pub trait Run {
-    async fn run(self, connection: &Connection) -> anyhow::Result<()>;
-}
-
 /// An API command: sends its requests with `client` and hands its result to `printer`.
 pub trait Respond {
     async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()>;
