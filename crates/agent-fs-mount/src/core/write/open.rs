@@ -192,7 +192,7 @@ impl MountCore {
         }
         if mode.append && !mode.read {
             // An append is conditional on its base, so a record without a version cannot be
-            // appended to (Ruling M10).
+            // appended to.
             let Some(base_etag) = base_etag else {
                 return Err(self.log_failure(Op::Append, &path, Errno::EIO, RECORD_WITHOUT_ETAG));
             };

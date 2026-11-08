@@ -34,6 +34,28 @@ pub(crate) enum ReplacePlan {
     },
 }
 
+/// What `rename` moves, resolved once its locks are held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenameSource {
+    /// A folder that exists only in this mount (made by `mkdir`, or emptied here): moved
+    /// in the inode table, with no server move.
+    LocalFolder,
+    /// A file not uploaded yet: uploaded first, then moved on the server.
+    PendingCreate(Ino),
+    /// An entry the server has, of this kind.
+    Server(Kind),
+}
+
+impl RenameSource {
+    pub fn kind(&self) -> Kind {
+        match self {
+            RenameSource::LocalFolder => Kind::Dir,
+            RenameSource::PendingCreate(_) => Kind::File,
+            RenameSource::Server(kind) => *kind,
+        }
+    }
+}
+
 /// Spec "Rename": whether a source of `source_kind` may take the destination's name, and
 /// how. A symlink moves like a file.
 pub(crate) fn replace_plan(source_kind: Kind, target: RenameTarget) -> Result<ReplacePlan, Errno> {
@@ -145,5 +167,12 @@ mod tests {
             replace_plan(Kind::Dir, RenameTarget::LocalFile),
             Err(Errno::ENOTDIR)
         );
+    }
+
+    #[test]
+    fn a_rename_source_knows_its_kind() {
+        assert_eq!(RenameSource::LocalFolder.kind(), Kind::Dir);
+        assert_eq!(RenameSource::PendingCreate(TARGET_INO).kind(), Kind::File);
+        assert_eq!(RenameSource::Server(Kind::Symlink).kind(), Kind::Symlink);
     }
 }

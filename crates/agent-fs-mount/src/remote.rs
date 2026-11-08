@@ -459,26 +459,10 @@ impl Remote {
             .await
     }
 
-    pub async fn move_path(
-        &self,
-        from: &FsPath,
-        to: &FsPath,
-        overwrite: bool,
-        target_if_match: Option<ETag>,
-        key: Uuid,
-    ) -> RemoteResult<()> {
-        let request = MoveRequest {
-            from: from.clone(),
-            to: to.clone(),
-            overwrite,
-            target_if_match,
-        };
-        self.call(
-            RequestKind::Move,
-            self.client.move_with(&request, Some(key)),
-        )
-        .await
-        .map(|_| ())
+    pub async fn move_path(&self, request: &MoveRequest, key: Uuid) -> RemoteResult<()> {
+        self.call(RequestKind::Move, self.client.move_with(request, Some(key)))
+            .await
+            .map(|_| ())
     }
 
     pub async fn read_batch_page(
