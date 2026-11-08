@@ -9,6 +9,7 @@ use axum::response::Response;
 use super::extract::{Mutation, ReadScope, Tenant, parse_query_path};
 use super::responses::entry_response;
 use crate::app::AppState;
+use crate::config::bounded;
 use crate::error::AppResult;
 use crate::openapi::error_responses::{Conflict, NotFound};
 use crate::store::history::{ChangesFilter, list_changes, list_versions, restore};
@@ -35,10 +36,7 @@ pub async fn changes_handler(
         actor: query.actor,
         op: query.op,
         cursor: query.cursor,
-        limit: query
-            .limit
-            .unwrap_or(DEFAULT_CHANGES_LIMIT)
-            .clamp(1, MAX_CHANGES_LIMIT),
+        limit: bounded(query.limit, DEFAULT_CHANGES_LIMIT, MAX_CHANGES_LIMIT),
     };
     Ok(Json(list_changes(&state, tenant, &caller, &filter).await?))
 }

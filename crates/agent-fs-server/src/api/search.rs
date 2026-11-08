@@ -7,6 +7,7 @@ use axum::response::Response;
 use super::extract::{ReadScope, Tenant, parse_query_path};
 use super::responses::ndjson;
 use crate::app::AppState;
+use crate::config::bounded;
 use crate::error::AppResult;
 use crate::openapi::error_responses::{BadRequest, NotFound};
 use crate::store::search::{glob, grep};
@@ -52,23 +53,19 @@ pub async fn tree_handler(
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
     Query(query): Query<TreeQuery>,
 ) -> AppResult<Json<TreeResponse>> {
-    let limits = &state.config.limits;
+    let listing = &state.config.limits.listing;
     let path = parse_query_path(&query.path)?;
-    let depth = query
-        .depth
-        .unwrap_or(limits.listing.tree_default_depth)
-        .min(limits.listing.tree_max_depth)
-        .max(1);
-    let per_dir = query
-        .per_dir
-        .unwrap_or(limits.listing.tree_per_dir)
-        .min(limits.listing.list_max)
-        .max(1);
-    let limit = query
-        .limit
-        .unwrap_or(limits.listing.tree_max_entries)
-        .min(limits.listing.tree_max_entries)
-        .max(1);
+    let depth = bounded(
+        query.depth,
+        listing.tree_default_depth,
+        listing.tree_max_depth,
+    );
+    let per_dir = bounded(query.per_dir, listing.tree_per_dir, listing.list_max);
+    let limit = bounded(
+        query.limit,
+        listing.tree_max_entries,
+        listing.tree_max_entries,
+    );
     Ok(Json(
         tree(&state, tenant, &caller, &path, depth, per_dir, limit).await?,
     ))

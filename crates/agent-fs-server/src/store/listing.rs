@@ -10,6 +10,7 @@ use super::node::{LinkTarget, NODE_COLUMNS, NODE_FROM, NodeRow, has_descendants}
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
+use crate::config::bounded;
 use crate::error::{AppError, AppResult};
 
 const DEFAULT_LIST_LIMIT: usize = 100;
@@ -291,10 +292,11 @@ pub async fn list_page(
         path.join(cursor)
             .map_err(|_| AppError::invalid_request("cursor must be a single name"))?;
     }
-    let limit = limit
-        .unwrap_or(DEFAULT_LIST_LIMIT)
-        .min(state.config.limits.listing.list_max)
-        .max(1);
+    let limit = bounded(
+        limit,
+        DEFAULT_LIST_LIMIT,
+        state.config.limits.listing.list_max,
+    );
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let resolved = resolve(
         &mut tx,

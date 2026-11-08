@@ -23,7 +23,7 @@ use super::node::{LinkTarget, stored_path};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::config::Limits;
+use crate::config::{Limits, bounded};
 use crate::error::{AppError, AppResult};
 
 /// Characters that make a glob segment non-literal (`\` escapes the next character).
@@ -370,11 +370,11 @@ pub async fn glob(
     request: &GlobRequest,
 ) -> AppResult<GlobResponse> {
     let limits = &state.config.limits;
-    let limit = request
-        .limit
-        .unwrap_or(limits.search.glob_default)
-        .min(limits.search.glob_max)
-        .max(1);
+    let limit = bounded(
+        request.limit,
+        limits.search.glob_default,
+        limits.search.glob_max,
+    );
     let matcher = matcher(&request.pattern)?;
     let literal = literal_prefix(&request.pattern);
     let basename = basename_only(&request.pattern);
@@ -841,11 +841,11 @@ pub async fn grep(
         case_insensitive: request.case_insensitive,
         output: request.output,
         context: request.context_lines.min(limits.search.grep_max_context) as usize,
-        limit: request
-            .limit
-            .unwrap_or(limits.search.grep_default)
-            .min(limits.search.grep_max)
-            .max(1),
+        limit: bounded(
+            request.limit,
+            limits.search.grep_default,
+            limits.search.grep_max,
+        ),
         max_scan_bytes: limits.search.grep_max_scan_bytes,
     };
     let deadline = search_deadline(&limits.search);
