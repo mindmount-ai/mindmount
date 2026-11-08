@@ -89,77 +89,101 @@ pub async fn create_link(
         lock,
         "the link change",
         |Locked { tx, resolved, .. }| {
-            Box::pin(async move {
-                let LockedLink { link, target: goal } = resolved;
-                let mut access = Access::new(tenant, caller);
-                access.check_route(tx, link).await?;
-                access.check_route(tx, goal).await?;
-
-                if link.node.is_some() || has_descendants(tx, tenant, &link.physical).await? {
-                    return Err(AppError::already_exists(path));
-                }
-                if link.physical.is_same_or_descendant_of(&goal.physical) {
-                    return Err(AppError::invalid_request(
-                        "a link cannot target one of its own ancestors",
-                    )
-                    .at(path));
-                }
-                let target_id = match &goal.node {
-                    Some(node) => node.id,
-                    None if has_descendants(tx, tenant, &goal.physical).await? => {
-                        let anchor_id = insert_anchor(
-                            tx,
-                            tenant,
-                            &goal.physical,
-                            goal.carrier_id,
-                            SnapshotPolicy::Inherit,
-                            &request.actor,
-                        )
-                        .await?;
-                        audit_policy(
-                            tx,
-                            tenant,
-                            request,
-                            &AnchorRecord {
-                                anchor_id,
-                                physical: &goal.physical,
-                                acl_node_id: goal.carrier_id,
-                                old_acl_node_id: None,
-                            },
-                            AnchorChange::CreatedForLink,
-                        )
-                        .await?;
-                        anchor_id
-                    }
-                    None => return Err(AppError::not_found(target)),
-                };
-
-                let link_id: Uuid = sqlx::query_scalar(INSERT_LINK_SQL)
-                    .bind(tenant)
-                    .bind(link.physical.as_str())
-                    .bind(target_id)
-                    .bind(traverse)
-                    .bind(link.carrier_id)
-                    .bind(&request.actor)
-                    .fetch_one(&mut *tx)
-                    .await?;
-                let audit = request.with_audit_fields(json!({
-                    "target": goal.physical,
-                    "traverse": traverse,
-                }));
-                record_change(
-                    tx,
-                    tenant,
-                    &audit,
-                    &ChangeRecord::link(link_id, &link.physical, link.carrier_id),
-                )
-                .await?;
-                let node = fetch_node(tx, tenant, link_id).await?;
-                Ok(node.to_entry(path, true))
-            })
+            Box::pin(create_link_locked(
+                tx, tenant, caller, request, traverse, resolved,
+            ))
         },
     )
     .await
+}
+
+/// The link creation once both paths are locked. Errors name the requested paths.
+async fn create_link_locked(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    caller: &Caller,
+    request: &RequestContext,
+    traverse: bool,
+    locked: &LockedLink,
+) -> AppResult<EntryMeta> {
+    let LockedLink { link, target: goal } = locked;
+    let path = &link.requested;
+    let mut access = Access::new(tenant, caller);
+    access.check_route(conn, link).await?;
+    access.check_route(conn, goal).await?;
+
+    if link.node.is_some() || has_descendants(conn, tenant, &link.physical).await? {
+        return Err(AppError::already_exists(path));
+    }
+    if link.physical.is_same_or_descendant_of(&goal.physical) {
+        return Err(
+            AppError::invalid_request("a link cannot target one of its own ancestors").at(path),
+        );
+    }
+    let target_id = target_node_id(conn, tenant, request, goal).await?;
+
+    let link_id: Uuid = sqlx::query_scalar(INSERT_LINK_SQL)
+        .bind(tenant)
+        .bind(link.physical.as_str())
+        .bind(target_id)
+        .bind(traverse)
+        .bind(link.carrier_id)
+        .bind(&request.actor)
+        .fetch_one(&mut *conn)
+        .await?;
+    let audit = request.with_audit_fields(json!({
+        "target": goal.physical,
+        "traverse": traverse,
+    }));
+    record_change(
+        conn,
+        tenant,
+        &audit,
+        &ChangeRecord::link(link_id, &link.physical, link.carrier_id),
+    )
+    .await?;
+    let node = fetch_node(conn, tenant, link_id).await?;
+    Ok(node.to_entry(path, true))
+}
+
+/// The id of the node behind the link's target. An implicit folder (content below, no node)
+/// becomes an anchor, audited as created for the link; a path with nothing there is
+/// `not_found`.
+async fn target_node_id(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    request: &RequestContext,
+    goal: &Resolved,
+) -> AppResult<Uuid> {
+    if let Some(node) = &goal.node {
+        return Ok(node.id);
+    }
+    if !has_descendants(conn, tenant, &goal.physical).await? {
+        return Err(AppError::not_found(&goal.requested));
+    }
+    let anchor_id = insert_anchor(
+        conn,
+        tenant,
+        &goal.physical,
+        goal.carrier_id,
+        SnapshotPolicy::Inherit,
+        &request.actor,
+    )
+    .await?;
+    audit_policy(
+        conn,
+        tenant,
+        request,
+        &AnchorRecord {
+            anchor_id,
+            physical: &goal.physical,
+            acl_node_id: goal.carrier_id,
+            old_acl_node_id: None,
+        },
+        AnchorChange::CreatedForLink,
+    )
+    .await?;
+    Ok(anchor_id)
 }
 
 /// Removes the link at `path`; its target stays. The caller must hold `fs:admin` and have
