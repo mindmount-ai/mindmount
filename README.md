@@ -77,9 +77,9 @@ curl -H "Authorization: Bearer $AGENT_FS_TOKEN" -T Cargo.toml localhost:7070/v1/
 agent-fs ls /docs                      # the CLI reads AGENT_FS_TOKEN
 ```
 
-A new tenant's root carries no ACL entries, so only `fs:admin` tokens can use it until an
-admin grants access (`agent-fs acl set`, or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --`
-where `agent-fs` is not installed.
+A new tenant's root grants `tenant:*` read and write, so every token of the tenant with
+`fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`agent-fs acl set`,
+or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs` is not installed.
 
 ## CLI
 
