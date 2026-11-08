@@ -321,7 +321,7 @@ impl MountCore {
     ) -> Result<Arc<AsyncMutex<WriteState>>, Errno> {
         let ino = inode.ino();
         let path = self.path_of(ino)?;
-        let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
+        let meta = self.existing_meta(&path).await?;
         match Kind::of(&meta) {
             Kind::Dir => return Err(Errno::EISDIR),
             Kind::Symlink => return Err(Errno::ELOOP),
@@ -502,7 +502,7 @@ impl MountCore {
     async fn truncate_closed_file(&self, inode: &InodeGuard, size: u64) -> Result<(), Errno> {
         let ino = inode.ino();
         let path = self.path_of(ino)?;
-        let meta = self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?;
+        let meta = self.existing_meta(&path).await?;
         match Kind::of(&meta) {
             Kind::Dir => return Err(Errno::EISDIR),
             Kind::Symlink => return Err(Errno::EINVAL),

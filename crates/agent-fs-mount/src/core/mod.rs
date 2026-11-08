@@ -347,6 +347,11 @@ impl MountCore {
         Ok(meta)
     }
 
+    /// `fetch_meta` for a path that must exist: a real `404` is `ENOENT`.
+    pub(crate) async fn existing_meta(&self, path: &FsPath) -> Result<EntryMeta, Errno> {
+        self.fetch_meta(path).await?.ok_or(Errno::ENOENT)
+    }
+
     async fn fetch_record(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
         if let Some(meta) = self.inner.meta.lock().unwrap().fresh(path).cloned() {
             return Ok(Some(meta));

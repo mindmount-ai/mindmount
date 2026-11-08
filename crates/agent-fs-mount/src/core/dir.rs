@@ -11,6 +11,12 @@ use crate::remote::Fresh;
 
 use super::{MountCore, RecordOnFailure, VirtualNode};
 
+/// One entry of a folder listing, before `opendir` numbers it.
+struct Listed {
+    name: String,
+    attr: Attr,
+}
+
 impl MountCore {
     /// Lists the folder now (spec: each `opendir` re-lists) and keeps the result for
     /// `readdir`/`readdirplus`, which page through it by offset.
@@ -18,23 +24,36 @@ impl MountCore {
         let mut entries = if VirtualNode::from_ino(ino) == Some(VirtualNode::StatusDir) {
             VirtualNode::STATUS_DIR_FILES
                 .into_iter()
-                .map(|node| (node.name().to_owned(), self.virtual_entry(node).attr))
+                .map(|node| Listed {
+                    name: node.name().to_owned(),
+                    attr: self.virtual_entry(node).attr,
+                })
                 .collect()
         } else {
             self.folder_entries(ino).await?
         };
-        entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        entries.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
 
         let dot = self.local_attr(ino, Kind::Dir, 0);
         let dotdot = Attr {
             ino: self.parent_ino(ino),
             ..dot
         };
-        let items = [(".".to_owned(), dot), ("..".to_owned(), dotdot)]
+        let dots = [
+            Listed {
+                name: ".".to_owned(),
+                attr: dot,
+            },
+            Listed {
+                name: "..".to_owned(),
+                attr: dotdot,
+            },
+        ];
+        let items = dots
             .into_iter()
             .chain(entries)
             .enumerate()
-            .map(|(index, (name, attr))| DirItem {
+            .map(|(index, Listed { name, attr })| DirItem {
                 offset: index as u64 + 1,
                 name,
                 attr,
@@ -79,7 +98,7 @@ impl MountCore {
         self.inner.dirs.lock().unwrap().remove(&fh);
     }
 
-    async fn folder_entries(&self, ino: Ino) -> Result<Vec<(String, Attr)>, Errno> {
+    async fn folder_entries(&self, ino: Ino) -> Result<Vec<Listed>, Errno> {
         let (path, kind, origin) = {
             let inodes = self.inner.inodes.lock().unwrap();
             let inode = inodes.get(ino).ok_or(Errno::ENOENT)?;
@@ -111,10 +130,7 @@ impl MountCore {
     }
 
     /// Every entry of a server folder, page by page, recording metadata (READDIRPLUS).
-    pub(crate) async fn list_server_folder(
-        &self,
-        path: &FsPath,
-    ) -> Result<Vec<(String, Attr)>, Errno> {
+    async fn list_server_folder(&self, path: &FsPath) -> Result<Vec<Listed>, Errno> {
         if let Some(snapshot) = self.inner.prefetcher.fresh_snapshot(path)
             && let Some(children) = snapshot.children(path)
         {
@@ -134,11 +150,7 @@ impl MountCore {
             };
             let next_cursor = page.next_cursor.clone();
             for meta in page.map(|page| page.entries) {
-                if self.is_status_folder(path, &meta.name) {
-                    continue;
-                }
-                let child = path.join(&meta.name).map_err(join_errno)?;
-                entries.push((meta.name.clone(), self.record_meta(&child, meta, sent_at)));
+                self.push_listed(path, meta, sent_at, &mut entries)?;
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
@@ -152,16 +164,32 @@ impl MountCore {
         path: &FsPath,
         children: &[Fresh<EntryMeta>],
         taken: Instant,
-    ) -> Result<Vec<(String, Attr)>, Errno> {
+    ) -> Result<Vec<Listed>, Errno> {
         let mut entries = Vec::with_capacity(children.len());
         for meta in children.iter().cloned() {
-            if self.is_status_folder(path, &meta.name) {
-                continue;
-            }
-            let child = path.join(&meta.name).map_err(join_errno)?;
-            entries.push((meta.name.clone(), self.record_meta(&child, meta, taken)));
+            self.push_listed(path, meta, taken, &mut entries)?;
         }
         Ok(entries)
+    }
+
+    /// Adds one server entry of `folder` to `entries`, storing its record as answered to a
+    /// request sent at `sent_at`. The status folder's name in the mount root is the mount's
+    /// own and is never listed from the server.
+    fn push_listed(
+        &self,
+        folder: &FsPath,
+        meta: Fresh<EntryMeta>,
+        sent_at: Instant,
+        entries: &mut Vec<Listed>,
+    ) -> Result<(), Errno> {
+        if self.is_status_folder(folder, &meta.name) {
+            return Ok(());
+        }
+        let child = folder.join(&meta.name).map_err(join_errno)?;
+        let name = meta.name.clone();
+        let attr = self.record_meta(&child, meta, sent_at);
+        entries.push(Listed { name, attr });
+        Ok(())
     }
 
     fn is_status_folder(&self, folder: &FsPath, name: &str) -> bool {
@@ -172,10 +200,10 @@ impl MountCore {
     /// vanished and is kept as a local folder (spec "Folders"); one listed with a record
     /// stored is on the server, so its note goes. A listed one without a record was answered
     /// before this mount's own change, which may have emptied it since: the note stays.
-    fn keep_emptied_children(&self, folder: &FsPath, entries: &[(String, Attr)]) {
+    fn keep_emptied_children(&self, folder: &FsPath, entries: &[Listed]) {
         let noted = self.inner.inodes.lock().unwrap().emptied_children(folder);
         for child in noted {
-            if !entries.iter().any(|(name, _)| name == child.name()) {
+            if !entries.iter().any(|listed| listed.name == child.name()) {
                 self.keep_emptied_folder(&child);
                 continue;
             }
@@ -195,15 +223,17 @@ impl MountCore {
         self.inner.meta.lock().unwrap().latest(path).is_some()
     }
 
-    fn lists_anything_on_server(&self, folder: &FsPath, entries: &[(String, Attr)]) -> bool {
-        entries
-            .iter()
-            .any(|(name, _)| folder.join(name).is_ok_and(|child| self.has_record(&child)))
+    fn lists_anything_on_server(&self, folder: &FsPath, entries: &[Listed]) -> bool {
+        entries.iter().any(|listed| {
+            folder
+                .join(&listed.name)
+                .is_ok_and(|child| self.has_record(&child))
+        })
     }
 
     /// A local folder the listing shows as a server folder (another client wrote inside it)
     /// is listed from the server from now on, so their files show up.
-    fn adopt_local_folders_on_server(&self, folder: &FsPath, entries: &[(String, Attr)]) {
+    fn adopt_local_folders_on_server(&self, folder: &FsPath, entries: &[Listed]) {
         let locals = self.inner.inodes.lock().unwrap().local_children(folder);
         for ino in locals {
             let Ok(child) = self.path_of(ino) else {
@@ -211,7 +241,7 @@ impl MountCore {
             };
             let listed_as_folder = entries
                 .iter()
-                .any(|(name, attr)| name == child.name() && attr.kind == Kind::Dir);
+                .any(|listed| listed.name == child.name() && listed.attr.kind == Kind::Dir);
             if listed_as_folder && self.has_record(&child) {
                 self.inner
                     .inodes
@@ -222,17 +252,20 @@ impl MountCore {
         }
     }
 
-    fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<(String, Attr)>) {
+    fn merge_local_children(&self, path: &FsPath, entries: &mut Vec<Listed>) {
         let locals = self.inner.inodes.lock().unwrap().local_children(path);
         for ino in locals {
             let Ok(child) = self.path_of(ino) else {
                 continue;
             };
-            if entries.iter().any(|(name, _)| name == child.name()) {
+            if entries.iter().any(|listed| listed.name == child.name()) {
                 continue;
             }
             if let Some(entry) = self.local_entry(&child) {
-                entries.push((child.name().to_owned(), entry.attr));
+                entries.push(Listed {
+                    name: child.name().to_owned(),
+                    attr: entry.attr,
+                });
             }
         }
     }

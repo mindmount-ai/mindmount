@@ -321,7 +321,7 @@ impl MountCore {
             Kind::Dir => RenameTarget::LocalFolder {
                 empty: !self.inner.inodes.lock().unwrap().has_local_descendants(to),
             },
-            _ => RenameTarget::LocalFile,
+            Kind::File | Kind::Symlink => RenameTarget::LocalFile,
         }
     }
 }

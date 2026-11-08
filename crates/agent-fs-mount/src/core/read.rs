@@ -60,7 +60,11 @@ impl MountCore {
             return Ok(Opened::fresh(fh));
         }
         let path = self.path_of(ino)?;
-        let meta = self.meta_for_open(&path).await?;
+        // A fresh record, else `stat`: it decides small vs large and pins ranged reads. A stale
+        // one could pin a large file to a version that is already gone, making the first read
+        // fail with a false `ESTALE`. (The kernel's own lookup or getattr right before `open`
+        // usually leaves a fresh record, so this rarely costs a request.)
+        let meta = self.existing_meta(&path).await?;
         match Kind::of(&meta) {
             Kind::Dir => return Err(Errno::EISDIR),
             Kind::Symlink => return Err(Errno::ELOOP),
@@ -119,16 +123,8 @@ impl MountCore {
         })
     }
 
-    /// The record that decides small vs large and pins ranged reads: fresh, else `stat`.
-    /// A stale record could pin a large file to a version that is already gone, making the
-    /// first read fail with a false `ESTALE`. (The kernel's own lookup or getattr right
-    /// before `open` usually leaves a fresh record, so this rarely costs a request.)
-    async fn meta_for_open(&self, path: &FsPath) -> Result<EntryMeta, Errno> {
-        self.fetch_meta(path).await?.ok_or(Errno::ENOENT)
-    }
-
     /// Spec "Content": a fresh record whose version is cached opens with no request;
-    /// otherwise `GET` with `If-None-Match`. `meta` is always fresh here (`meta_for_open`),
+    /// otherwise `GET` with `If-None-Match`. `meta` is always fresh here (see `open`),
     /// so a file that grew past `whole_file_max_bytes` never reaches this whole-body `GET`.
     async fn open_whole(&self, ino: Ino, path: &FsPath, meta: &EntryMeta) -> Result<Opened, Errno> {
         let recorded = ContentKey::whole_of(meta);
@@ -239,7 +235,7 @@ impl MountCore {
         etag: String,
         file: std::fs::File,
     ) -> Opened {
-        let keep_cache = self.note_served(ino, key, &etag);
+        let keep_cache = self.keep_kernel_cache_for(ino, key, &etag);
         self.inner.files.set_cached(ino, key, etag);
         let fh = self.insert_handle(Handle::Read {
             ino,
@@ -251,7 +247,7 @@ impl MountCore {
     /// Records the version served to the program (the base of a later save) and decides
     /// whether the kernel's copy is still that version. A different version drops the
     /// kernel's attributes (so the size is re-read) and, by not keeping the cache, its pages.
-    pub(crate) fn note_served(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
+    pub(crate) fn keep_kernel_cache_for(&self, ino: Ino, key: ContentKey, etag: &str) -> bool {
         match self.inner.files.note_served(ino, key, etag) {
             KernelCopy::Current => true,
             KernelCopy::Outdated => {
@@ -270,7 +266,8 @@ impl MountCore {
         else {
             return Err(Errno::EIO);
         };
-        let keep_cache = self.note_served(ino, ContentKey::whole(node_id, version), &etag);
+        let keep_cache =
+            self.keep_kernel_cache_for(ino, ContentKey::whole(node_id, version), &etag);
         let file = RangedFile {
             node_id,
             version,

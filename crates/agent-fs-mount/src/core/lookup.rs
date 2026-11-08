@@ -134,7 +134,7 @@ impl MountCore {
         let latest = self.inner.meta.lock().unwrap().latest(&path).cloned();
         let meta = match latest {
             Some(meta) => meta,
-            None => self.fetch_meta(&path).await?.ok_or(Errno::ENOENT)?,
+            None => self.existing_meta(&path).await?,
         };
         let target = meta.link_target.ok_or(Errno::EINVAL)?;
         Ok(crate::attr::link_text(
