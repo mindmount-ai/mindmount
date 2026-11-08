@@ -15,7 +15,7 @@ use common::{TestApp, p};
 use futures::StreamExt;
 
 fn root(app: &TestApp) -> Client {
-    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone()))
+    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
 }
 
 /// A non-admin user: open mode gives a principal `fs:read fs:write` by default.
@@ -24,6 +24,7 @@ fn user(app: &TestApp, principal: &str) -> Client {
         app.base_url.clone(),
         Auth::open_as(app.tenant.clone(), principal, &[]),
     )
+    .unwrap()
 }
 
 #[tokio::test]

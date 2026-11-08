@@ -12,6 +12,9 @@ pub enum ClientError {
     Timeout,
     #[error(transparent)]
     Http(reqwest::Error),
+    /// The HTTP client could not be built, for example because the system has no CA certificates.
+    #[error("cannot build the HTTP client: {0}")]
+    Build(#[source] reqwest::Error),
     /// A line of a streamed (NDJSON) response that is not the expected JSON.
     #[error("malformed NDJSON line: {0}")]
     Decode(#[source] serde_json::Error),

@@ -21,7 +21,7 @@ use axum::response::IntoResponse;
 use common::{ADMIN_SCOPES, TestApp, p};
 
 fn client(app: &TestApp) -> Client {
-    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone()))
+    Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
 }
 
 #[tokio::test]
@@ -44,7 +44,8 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
         },
         ..Default::default()
     };
-    let fs = Client::with_config(format!("http://{addr}"), Auth::Bearer("t".into()), config);
+    let fs =
+        Client::with_config(format!("http://{addr}"), Auth::Bearer("t".into()), config).unwrap();
     let started = std::time::Instant::now();
 
     let edit = fs
@@ -282,7 +283,7 @@ async fn reads_retry_transient_failures() {
         }
     })
     .await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"ok");
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
@@ -290,7 +291,7 @@ async fn reads_retry_transient_failures() {
 #[tokio::test]
 async fn reads_give_up_after_the_attempt_limit() {
     let (url, seen) = stub(|_, _| unavailable()).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     let error = fs.read(&p("/a")).await.unwrap_err();
     assert_eq!(error.status(), Some(503));
     assert_eq!(seen.lock().unwrap().len(), 3);
@@ -299,7 +300,7 @@ async fn reads_give_up_after_the_attempt_limit() {
 #[tokio::test]
 async fn client_errors_are_not_retried() {
     let (url, seen) = stub(|_, _| (StatusCode::NOT_FOUND, String::new())).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap_err().status(), Some(404));
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
@@ -307,7 +308,7 @@ async fn client_errors_are_not_retried() {
 #[tokio::test]
 async fn unconditional_writes_are_not_retried() {
     let (url, seen) = stub(|_, _| unavailable()).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(
         fs.put(&p("/a"), "x", None).await.unwrap_err().status(),
         Some(503)
@@ -326,7 +327,7 @@ async fn a_slow_metadata_call_times_out() {
         request_timeout: Duration::from_millis(100),
         ..fast_config(1)
     };
-    let fs = Client::with_config(url, open_auth(), config);
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
     let started = std::time::Instant::now();
     let error = fs.stat(&p("/a")).await.unwrap_err();
     assert!(matches!(error, ClientError::Timeout), "{error:?}");
@@ -345,7 +346,7 @@ async fn a_search_outlives_the_metadata_deadline() {
         search_timeout: Duration::from_secs(2),
         ..fast_config(1)
     };
-    let fs = Client::with_config(url, open_auth(), config);
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
     let glob = fs
         .glob(&GlobRequest {
             path: p("/"),
@@ -394,7 +395,7 @@ async fn a_changed_token_file_is_read_again() {
     let file = token_file.0.clone();
     let valid = issuer.token(&app.tenant, "agent", ADMIN_SCOPES, None);
     std::fs::write(&file, &valid).unwrap();
-    let fs = Client::new(app.base_url.clone(), Auth::TokenFile(file.clone()));
+    let fs = Client::new(app.base_url.clone(), Auth::TokenFile(file.clone())).unwrap();
     fs.stat(&p("/")).await.unwrap();
 
     write_with_mtime(&file, "not-a-token", at_second(1));
@@ -418,7 +419,7 @@ async fn a_401_reads_the_token_file_again_and_retries_once() {
     let file = token_file.0.clone();
     std::fs::write(&file, "old").unwrap();
     let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
-    let fs = Client::with_config(url, Auth::TokenFile(file.clone()), fast_config(1));
+    let fs = Client::with_config(url, Auth::TokenFile(file.clone()), fast_config(1)).unwrap();
 
     assert_eq!(fs.read(&p("/a")).await.unwrap_err().status(), Some(401));
     assert_eq!(*seen.lock().unwrap(), ["Bearer old", "Bearer old"]);
@@ -478,7 +479,7 @@ async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicU
 #[tokio::test]
 async fn a_body_cut_off_after_the_headers_is_retried() {
     let (url, served) = breaks_after_headers(2, Break::Cut).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
     assert_eq!(served.load(Ordering::SeqCst), 3);
 }
@@ -490,7 +491,7 @@ async fn a_body_that_stalls_after_the_headers_is_retried() {
         stall_timeout: Duration::from_millis(200),
         ..fast_config(2)
     };
-    let fs = Client::with_config(url, open_auth(), config);
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
@@ -498,7 +499,7 @@ async fn a_body_that_stalls_after_the_headers_is_retried() {
 #[tokio::test]
 async fn an_unconditional_write_is_not_retried_after_a_cut_body() {
     let (url, served) = breaks_after_headers(1, Break::Cut).await;
-    let fs = Client::with_config(url, open_auth(), fast_config(3));
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     let error = fs.put(&p("/a"), "x", None).await.unwrap_err();
     assert!(matches!(error, ClientError::Http(_)), "{error:?}");
     assert_eq!(served.load(Ordering::SeqCst), 1);
@@ -518,7 +519,7 @@ async fn an_upload_may_take_longer_than_the_stall_timeout_to_be_answered() {
         stall_timeout: Duration::from_millis(200),
         ..fast_config(1)
     };
-    let fs = Client::with_config(url, open_auth(), config);
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
     let started = std::time::Instant::now();
     fs.put(&p("/a"), "x", None).await.unwrap();
     assert!(started.elapsed() > Duration::from_millis(500));
@@ -691,6 +692,7 @@ fn through(proxy: &str, app: &TestApp) -> Client {
         Auth::open(app.tenant.clone()),
         fast_config(3),
     )
+    .unwrap()
 }
 
 #[tokio::test]

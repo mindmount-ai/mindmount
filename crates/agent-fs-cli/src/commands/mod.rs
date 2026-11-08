@@ -1,4 +1,5 @@
 use agent_fs_client::{Auth, Client};
+use anyhow::Context;
 use clap::{Args, Subcommand};
 
 use crate::output::Printer;
@@ -101,7 +102,7 @@ impl Connection {
         }
     }
 
-    pub fn client(&self) -> Client {
-        Client::new(self.server.clone(), self.auth())
+    pub fn client(&self) -> anyhow::Result<Client> {
+        Client::new(self.server.clone(), self.auth()).context("building the HTTP client")
     }
 }

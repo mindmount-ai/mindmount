@@ -237,6 +237,7 @@ impl TestServer {
     /// Root in this tenant: no identity headers, so the ACL does not apply.
     pub fn client(&self) -> Client {
         Client::new(self.base_url.clone(), Auth::open(self.tenant.clone()))
+            .expect("the HTTP client builds")
     }
 
     pub fn client_as(&self, principal: &str, groups: &[&str]) -> Client {
@@ -244,6 +245,7 @@ impl TestServer {
             self.base_url.clone(),
             Auth::open_as(self.tenant.clone(), principal, groups),
         )
+        .expect("the HTTP client builds")
     }
 
     /// `entries`: (principal type, id, can_read, can_write).

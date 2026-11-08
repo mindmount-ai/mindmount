@@ -166,27 +166,31 @@ pub struct Client {
 
 impl Client {
     /// A client with the default `ClientConfig`.
-    pub fn new(base_url: impl Into<String>, auth: Auth) -> Self {
+    pub fn new(base_url: impl Into<String>, auth: Auth) -> Result<Self> {
         Self::with_config(base_url, auth, ClientConfig::default())
     }
 
     /// A client with `config`'s deadlines and retry policy.
-    pub fn with_config(base_url: impl Into<String>, auth: Auth, config: ClientConfig) -> Self {
+    pub fn with_config(
+        base_url: impl Into<String>,
+        auth: Auth,
+        config: ClientConfig,
+    ) -> Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
             .build()
-            .expect("the HTTP client builds with default TLS settings");
+            .map_err(ClientError::Build)?;
         let token_file = match &auth {
             Auth::TokenFile(path) => Some(Arc::new(TokenFile::new(path.clone()))),
             _ => None,
         };
-        Self {
+        Ok(Self {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             auth,
             token_file,
             config,
-        }
+        })
     }
 
     pub(crate) fn request(&self, method: Method, path_and_query: &str) -> RequestBuilder {
@@ -434,6 +438,7 @@ mod tests {
     /// header is set per attempt by `AuthState`, not here.
     fn sent_headers(auth: Auth) -> Vec<(String, String)> {
         let request = Client::new("http://x", auth)
+            .unwrap()
             .request(Method::GET, "/")
             .build()
             .unwrap();

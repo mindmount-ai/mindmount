@@ -99,7 +99,11 @@ async fn respond(
     json: bool,
 ) -> ExitCode {
     let printer = Printer::new(json);
-    match command.respond(&connection.client(), &printer).await {
+    let outcome = match connection.client() {
+        Ok(client) => command.respond(&client, &printer).await,
+        Err(error) => Err(error),
+    };
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             if !error.is::<Reported>() {

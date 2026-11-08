@@ -137,7 +137,8 @@ impl Harness {
             proxy.url.clone(),
             Auth::open(server.tenant.clone()),
             no_retry_config(),
-        );
+        )
+        .unwrap();
         (Self::over(server, client, customize), proxy)
     }
 
@@ -328,7 +329,8 @@ pub struct UnreachableCore {
 }
 
 pub fn unreachable_core() -> UnreachableCore {
-    let client = Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config());
+    let client =
+        Client::with_config("http://127.0.0.1:9", Auth::open("t"), no_retry_config()).unwrap();
     let cache = tempfile::tempdir().unwrap();
     let core = MountCore::new(
         MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER),

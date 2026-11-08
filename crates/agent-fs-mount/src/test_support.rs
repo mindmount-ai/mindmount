@@ -25,7 +25,7 @@ const UNUSED_SERVER: &str = "http://127.0.0.1:9";
 /// install without a server.
 pub(crate) fn offline_core(cache: &tempfile::TempDir) -> MountCore {
     let config = MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER);
-    let client = Client::new(UNUSED_SERVER, Auth::Bearer("unused".to_owned()));
+    let client = Client::new(UNUSED_SERVER, Auth::Bearer("unused".to_owned())).unwrap();
     MountCore::new(config, client, Arc::new(RecordingNotifier::default())).unwrap()
 }
 

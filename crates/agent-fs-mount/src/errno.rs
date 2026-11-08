@@ -126,7 +126,10 @@ pub fn errno_for(error: &ClientError, op: Op) -> Errno {
         ClientError::Api { status, error } => api_errno(*status, error.as_ref(), op),
         // The token file is unreadable or holds no usable token: the mount cannot act.
         ClientError::TokenFile(_) | ClientError::InvalidToken => Errno::EACCES,
-        ClientError::Http(_) | ClientError::Decode(_) | ClientError::MissingHeader(_) => Errno::EIO,
+        ClientError::Http(_)
+        | ClientError::Build(_)
+        | ClientError::Decode(_)
+        | ClientError::MissingHeader(_) => Errno::EIO,
     }
 }
 
