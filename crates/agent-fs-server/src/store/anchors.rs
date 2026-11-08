@@ -187,7 +187,7 @@ pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> A
                 }
                 let anchor = resolved
                     .node
-                    .clone()
+                    .as_ref()
                     .filter(|node| node.kind == NodeKind::Dir)
                     .ok_or_else(|| AppError::invalid_request("path is not an anchor").at(path))?;
                 if is_link_target(tx, op.tenant, anchor.id).await? {
@@ -198,12 +198,12 @@ pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> A
                 }
                 let parent = parent_carrier(tx, op.tenant, &resolved.physical, max_hops).await?;
                 if anchor.is_carrier() {
-                    unmake_carrier_locked(tx, op.tenant, &anchor, parent).await?;
+                    unmake_carrier_locked(tx, op.tenant, anchor, parent).await?;
                     audit_carrier_removed(
                         tx,
                         op.tenant,
                         &op.ctx,
-                        &anchor,
+                        anchor,
                         &resolved.physical,
                         parent,
                     )

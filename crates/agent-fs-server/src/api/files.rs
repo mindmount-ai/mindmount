@@ -362,12 +362,12 @@ async fn read_file(
         .check_existing_file(&mut tx, &resolved, Need::Read)
         .await?;
     let source = match target {
-        ReadTarget::Live(_) => ContentSource::from_node(&node),
+        ReadTarget::Live(_) => ContentSource::from_node(node),
         ReadTarget::Snapshot { path, change_id } => {
-            snapshot_source(&mut tx, &mut access, &node, path, change_id).await?
+            snapshot_source(&mut tx, &mut access, node, path, change_id).await?
         }
     };
-    let read = build_read(state, &mut tx, tenant.id, node, source, options).await?;
+    let read = build_read(state, &mut tx, tenant.id, node.clone(), source, options).await?;
     tx.rollback().await?;
     Ok(read)
 }
@@ -630,7 +630,7 @@ async fn load_for_append(
         Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),
     };
     tx.rollback().await?;
-    Ok((node, content))
+    Ok((node.clone(), content))
 }
 
 /// Streams the current content, remembering the first failure in `failure`: `ingest` reports

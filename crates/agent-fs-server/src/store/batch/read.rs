@@ -186,9 +186,11 @@ async fn readable_file(
     access: &mut Access<'_>,
     resolved: AppResult<Resolved>,
 ) -> AppResult<(NodeRow, Perm)> {
-    access
-        .check_existing_file(conn, &resolved?, Need::Read)
-        .await
+    let resolved = resolved?;
+    let (file, perm) = access
+        .check_existing_file(conn, &resolved, Need::Read)
+        .await?;
+    Ok((file.clone(), perm))
 }
 
 /// Byte lengths of the inline contents among `ids`; blob files have none.

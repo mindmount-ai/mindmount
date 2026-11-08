@@ -37,10 +37,10 @@ struct LockedMove {
 }
 
 /// What the caller may learn is at the destination.
-enum Destination {
+enum Destination<'r> {
     Free,
-    /// A file the caller can see, held in `Resolved::node`.
-    File,
+    /// A file the caller can see.
+    File(&'r NodeRow),
     /// A folder or a link the caller can see.
     Occupied,
 }
@@ -136,16 +136,18 @@ async fn any_descendant(
 
 /// Decides what the caller may learn about the destination. Something they cannot see
 /// answers `not_found`; a free destination needs write access to its carrier.
-async fn check_destination(
+async fn check_destination<'r>(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
-    destination: &Resolved,
-) -> AppResult<Destination> {
+    destination: &'r Resolved,
+) -> AppResult<Destination<'r>> {
     match access
         .classify_target(conn, destination, Need::Read)
         .await?
     {
-        Target::Entry(node, _) if node.kind == NodeKind::File => return Ok(Destination::File),
+        Target::Entry(node, _) if node.kind == NodeKind::File => {
+            return Ok(Destination::File(node));
+        }
         Target::Entry(..) | Target::Folder(_) => return Ok(Destination::Occupied),
         Target::Hidden => {}
     }
@@ -360,8 +362,7 @@ async fn move_locked(
     let replaced =
         replaced_destination(conn, &mut access, source, destination, found, options).await?;
     let rows = subtree(conn, op.tenant, &source.physical).await?;
-    let carrier_id =
-        destination_carrier(conn, op.tenant, destination, replaced.as_ref(), max_hops).await?;
+    let carrier_id = destination_carrier(conn, op.tenant, destination, replaced, max_hops).await?;
     let rebase = Rebase {
         source: &source.physical,
         destination: &destination.physical,
@@ -377,7 +378,7 @@ async fn move_locked(
     check_rebased_lengths(&rows, &source.physical, &destination.physical)
         .map_err(|error| error.at(to))?;
 
-    if let Some(file) = &replaced {
+    if let Some(file) = replaced {
         delete_file_locked(conn, op.tenant, &op.ctx, file, &destination.physical).await?;
     }
     apply_rebase(conn, op.tenant, &rebase, &op.ctx.actor).await?;
@@ -394,14 +395,14 @@ async fn move_locked(
 
 /// The file the move replaces: only a visible file, under `overwrite`, when the source is a
 /// file too, and with write access to it. The destination precondition is checked either way.
-async fn replaced_destination(
+async fn replaced_destination<'r>(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
     source: &Resolved,
-    destination: &Resolved,
-    found: Destination,
+    destination: &'r Resolved,
+    found: Destination<'r>,
     options: MoveOptions,
-) -> AppResult<Option<NodeRow>> {
+) -> AppResult<Option<&'r NodeRow>> {
     let to = &destination.requested;
     let source_is_file = source
         .node
@@ -415,12 +416,8 @@ async fn replaced_destination(
                 .map_err(|error| error.at(to))?;
             Ok(None)
         }
-        Destination::File if options.overwrite && source_is_file => {
+        Destination::File(file) if options.overwrite && source_is_file => {
             access.check(conn, destination, Need::Write).await?;
-            let file = destination
-                .node
-                .clone()
-                .ok_or_else(|| AppError::internal("a file destination without its node"))?;
             if options.target_precondition.is_conditional() {
                 let current = locked_version(conn, access.tenant, file.id).await?;
                 options
@@ -430,7 +427,7 @@ async fn replaced_destination(
             }
             Ok(Some(file))
         }
-        Destination::File | Destination::Occupied => Err(AppError::already_exists(to)),
+        Destination::File(_) | Destination::Occupied => Err(AppError::already_exists(to)),
     }
 }
 

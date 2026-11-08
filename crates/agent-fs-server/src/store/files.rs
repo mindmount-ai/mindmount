@@ -95,7 +95,7 @@ pub async fn delete_file(
                     .await?;
                 let version = locked_version(tx, op.tenant, node.id).await?;
                 precondition.check(Some((node.id, version)))?;
-                delete_file_locked(tx, op.tenant, &op.ctx, &node, &resolved.physical).await?;
+                delete_file_locked(tx, op.tenant, &op.ctx, node, &resolved.physical).await?;
                 let keyed = KeyedOperation::Delete(path);
                 remember(tx, op.tenant, &op.ctx, keyed, KeyedOutcome::Deleted, None).await
             })

@@ -332,14 +332,14 @@ impl<'a> Access<'a> {
 
     /// Reads and deletes need a file at the path. Anything else is a folder to callers who
     /// can see one there (`folder_visibility`), and does not exist for everyone else. Errors
-    /// name the requested path, never the physical one. Returns the file with the caller's
-    /// permission on it.
-    pub async fn check_existing_file(
+    /// name the requested path, never the physical one. Returns the file, borrowed from
+    /// `resolved`, with the caller's permission on it.
+    pub async fn check_existing_file<'r>(
         &mut self,
         conn: &mut PgConnection,
-        resolved: &Resolved,
+        resolved: &'r Resolved,
         need: Need,
-    ) -> AppResult<(NodeRow, Perm)> {
+    ) -> AppResult<(&'r NodeRow, Perm)> {
         let Some(file) = file_node(resolved) else {
             return Err(match self.folder_visibility(conn, resolved).await? {
                 Some(_) => AppError::is_a_directory(&resolved.requested),
@@ -347,7 +347,7 @@ impl<'a> Access<'a> {
             });
         };
         let perm = self.check(conn, resolved, need).await?;
-        Ok((file.clone(), perm))
+        Ok((file, perm))
     }
 
     /// Whether `node` may be shown as far as its link target goes: always for a file or a

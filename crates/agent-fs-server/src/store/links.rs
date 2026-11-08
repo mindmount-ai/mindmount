@@ -195,7 +195,7 @@ pub async fn delete_link(state: &AppState, op: &Operation, path: &FsPath) -> App
             Box::pin(async move {
                 op.access().check_route(tx, resolved).await?;
                 let link = match &resolved.node {
-                    Some(node) if node.kind == NodeKind::Link => node.clone(),
+                    Some(node) if node.kind == NodeKind::Link => node,
                     Some(_) => return Err(AppError::invalid_request("path is not a link").at(path)),
                     None => return Err(AppError::not_found(path)),
                 };

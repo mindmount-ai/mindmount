@@ -90,7 +90,7 @@ pub async fn edit_file(
                     state,
                     tx,
                     op.tenant,
-                    &node,
+                    node,
                     limits.upload.edit_blob_max_bytes,
                 )
                 .await?;

@@ -325,16 +325,16 @@ pub async fn remove_acl(state: &AppState, op: &Operation, path: &FsPath) -> AppR
                 }
                 let node = resolved
                     .node
-                    .clone()
-                    .filter(NodeRow::is_carrier)
+                    .as_ref()
+                    .filter(|node| node.is_carrier())
                     .ok_or_else(|| {
                         AppError::invalid_request("path is not an ACL carrier").at(path)
                     })?;
                 let parent = parent_carrier(tx, op.tenant, &resolved.physical, max_hops).await?;
-                unmake_carrier_locked(tx, op.tenant, &node, parent).await?;
-                audit_carrier_removed(tx, op.tenant, &op.ctx, &node, &resolved.physical, parent)
+                unmake_carrier_locked(tx, op.tenant, node, parent).await?;
+                audit_carrier_removed(tx, op.tenant, &op.ctx, node, &resolved.physical, parent)
                     .await?;
-                if remove_anchor_if_unused(tx, op.tenant, &node).await? {
+                if remove_anchor_if_unused(tx, op.tenant, node).await? {
                     audit_policy(
                         tx,
                         op.tenant,
