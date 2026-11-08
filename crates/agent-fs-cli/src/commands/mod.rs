@@ -62,11 +62,15 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn client(&self) -> Client {
-        let auth = match &self.token {
+    /// `--token` when given; else open mode in `--tenant`.
+    pub fn auth(&self) -> Auth {
+        match &self.token {
             Some(token) => Auth::Bearer(token.clone()),
             None => Auth::open(self.tenant.clone()),
-        };
-        Client::new(self.server.clone(), auth)
+        }
+    }
+
+    pub fn client(&self) -> Client {
+        Client::new(self.server.clone(), self.auth())
     }
 }
