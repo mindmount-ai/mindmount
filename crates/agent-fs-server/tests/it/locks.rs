@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::db::Db;
-use agent_fs_server::store::locks::{lock_key, lock_paths};
+use agent_fs_server::store::advisory_locks::{lock_key, lock_paths};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 

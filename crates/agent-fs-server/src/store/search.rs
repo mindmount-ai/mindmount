@@ -33,7 +33,7 @@ const SCAN_PAGE: i64 = 1_000;
 const SCOPE_KIND: NodeKind = NodeKind::Dir;
 
 #[derive(Debug, Clone)]
-pub struct Scope {
+pub struct SearchScope {
     pub physical: FsPath,
     pub virtual_path: FsPath,
     pub lo: String,
@@ -194,7 +194,7 @@ enum ScopeVerdict {
 async fn scope_verdict(
     conn: &mut PgConnection,
     root: &mut SearchRoot<'_>,
-    scope: &Scope,
+    scope: &SearchScope,
     target_carrier: Option<Uuid>,
     deadline: Instant,
 ) -> AppResult<ScopeVerdict> {
@@ -231,11 +231,11 @@ async fn visible_scopes(
     rows: Vec<ScopeRow>,
     max_scopes: usize,
     deadline: Instant,
-) -> AppResult<Option<(Vec<Scope>, bool)>> {
+) -> AppResult<Option<(Vec<SearchScope>, bool)>> {
     // The query stops at `max_scopes + 1` rows: more than `max_scopes` means some scopes were
     // never fetched, even if rows dropped below leave fewer than that.
     let rows_fetched = rows.len();
-    let mut allowed: Vec<Scope> = Vec::new();
+    let mut allowed: Vec<SearchScope> = Vec::new();
     let mut dropped: Vec<FsPath> = Vec::new();
     for (phys, virt, lo, hi, target_carrier) in rows {
         let physical = stored_path(&phys)?;
@@ -243,7 +243,7 @@ async fn visible_scopes(
         let Ok(virtual_path) = FsPath::parse(&virt) else {
             continue;
         };
-        let scope = Scope {
+        let scope = SearchScope {
             physical,
             virtual_path,
             lo,
@@ -255,7 +255,7 @@ async fn visible_scopes(
             ScopeVerdict::Dropped => dropped.push(scope.virtual_path),
         }
     }
-    let mut kept: Vec<Scope> = allowed
+    let mut kept: Vec<SearchScope> = allowed
         .into_iter()
         .filter(|scope| {
             !dropped
@@ -275,7 +275,7 @@ async fn budgeted_scopes(
     root: &mut SearchRoot<'_>,
     limits: &Limits,
     deadline: Instant,
-) -> AppResult<Option<(Vec<Scope>, bool)>> {
+) -> AppResult<Option<(Vec<SearchScope>, bool)>> {
     if limit_statement_time(conn, deadline).await? == BudgetOutcome::Exceeded {
         return Ok(None);
     }
@@ -304,7 +304,7 @@ fn basename_only(pattern: &str) -> Option<&str> {
 }
 
 /// The path of `scope`'s virtual root relative to the search root ("" for the root scope).
-fn relative_base(scope: &Scope, root: &FsPath) -> String {
+fn relative_base(scope: &SearchScope, root: &FsPath) -> String {
     if scope.virtual_path == *root {
         return String::new();
     }
@@ -316,7 +316,11 @@ fn relative_base(scope: &Scope, root: &FsPath) -> String {
 
 /// Narrows the physical scan range using the pattern's literal prefix. `None` means the
 /// scope can't contain matches.
-fn narrowed_bounds(scope: &Scope, base: &str, literal: &[String]) -> Option<(String, String)> {
+fn narrowed_bounds(
+    scope: &SearchScope,
+    base: &str,
+    literal: &[String],
+) -> Option<(String, String)> {
     let whole_scope = || Some((scope.lo.clone(), scope.hi.clone()));
     if literal.is_empty() {
         return whole_scope();
@@ -335,7 +339,7 @@ fn narrowed_bounds(scope: &Scope, base: &str, literal: &[String]) -> Option<(Str
 }
 
 /// `physical` (a path inside `scope`) relative to the search root.
-fn to_relative(physical: &str, scope: &Scope, base: &str) -> String {
+fn to_relative(physical: &str, scope: &SearchScope, base: &str) -> String {
     let suffix = if scope.physical.is_root() {
         &physical[1..]
     } else {
@@ -378,7 +382,7 @@ struct GlobQuery<'a> {
 async fn glob_scope(
     conn: &mut PgConnection,
     root: &SearchRoot<'_>,
-    scope: &Scope,
+    scope: &SearchScope,
     query: &GlobQuery<'_>,
     deadline: Instant,
     matches: &mut Vec<FsPath>,
@@ -780,7 +784,7 @@ async fn grep_scope(
     conn: &mut PgConnection,
     tenant: Uuid,
     root: &SearchRoot<'_>,
-    scope: &Scope,
+    scope: &SearchScope,
     query: &GrepQuery,
     deadline: Instant,
     run: &mut GrepRun,
@@ -923,10 +927,10 @@ mod tests {
         FsPath::parse(raw).unwrap()
     }
 
-    fn scope(physical: &str, virtual_path: &str) -> Scope {
+    fn scope(physical: &str, virtual_path: &str) -> SearchScope {
         let physical = p(physical);
         let (lo, hi) = physical.descendant_bounds();
-        Scope {
+        SearchScope {
             physical,
             virtual_path: p(virtual_path),
             lo,

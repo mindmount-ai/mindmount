@@ -12,13 +12,13 @@ use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::store::access::Access;
+use crate::store::advisory_locks::lock_paths;
 use crate::store::audit::{
     ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
 };
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::{is_external_key_violation, validate_external_key};
 use crate::store::locking::{LockTarget, Locked, with_locked_retry};
-use crate::store::locks::lock_paths;
 use crate::store::media::guess_media_type;
 use crate::store::node::{NodeRow, fetch_nodes};
 use crate::store::preconditions::Precondition;
@@ -486,7 +486,7 @@ async fn record_batch(
         .into_iter()
         .collect();
     for (p, id) in prepared.iter().zip(node_ids) {
-        if !p.resolved.snapshots {
+        if !p.resolved.keeps_snapshots {
             continue;
         }
         record_snapshot(

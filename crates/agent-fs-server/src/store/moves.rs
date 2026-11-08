@@ -6,11 +6,11 @@ use uuid::Uuid;
 
 use super::access::{Access, Need, Target};
 use super::acl::parent_carrier;
+use super::advisory_locks::lock_paths;
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::files::delete_file_locked;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
-use super::locks::lock_paths;
 use super::node::{NodeRow, locked_version, stored_path};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};

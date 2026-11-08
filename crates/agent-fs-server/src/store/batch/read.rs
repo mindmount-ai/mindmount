@@ -21,13 +21,13 @@ use crate::store::resolver::{FollowFinal, Resolved, resolve, resolve_each};
 /// Files fetched per query while walking a prefix.
 const PREFIX_PAGE: i64 = 200;
 
-struct Budget {
+struct ResponseBudget {
     remaining_bytes: usize,
     remaining_lines: usize,
     complete: bool,
 }
 
-impl Budget {
+impl ResponseBudget {
     fn new(limits: &Limits, max_bytes: Option<usize>) -> Self {
         Self {
             remaining_bytes: max_bytes
@@ -75,7 +75,7 @@ pub async fn read_batch(
         ));
     }
     let limits = &state.config.limits;
-    let mut budget = Budget::new(limits, request.max_bytes);
+    let mut budget = ResponseBudget::new(limits, request.max_bytes);
     let mut lines = match target {
         ReadBatchTarget::Paths(paths) => {
             if paths.len() > limits.batch.batch_max_paths {
@@ -288,7 +288,7 @@ async fn fill_lines(
     conn: &mut PgConnection,
     tenant: Uuid,
     candidates: Vec<Candidate<'_>>,
-    budget: &mut Budget,
+    budget: &mut ResponseBudget,
 ) -> AppResult<Vec<ReadBatchLine>> {
     let mut room = budget.remaining_bytes;
     let fitting = candidates
@@ -328,7 +328,7 @@ async fn read_paths(
     caller: &Caller,
     paths: &[FsPath],
     inline_max: Option<u64>,
-    budget: &mut Budget,
+    budget: &mut ResponseBudget,
 ) -> AppResult<Vec<ReadBatchLine>> {
     // The token's paths are checked before anything is resolved, so nothing stored on the
     // way can change an item's answer; only the allowed items are resolved.
@@ -430,7 +430,7 @@ async fn read_prefix(
     caller: &Caller,
     request: &ReadBatchRequest,
     prefix: &FsPath,
-    budget: &mut Budget,
+    budget: &mut ResponseBudget,
 ) -> AppResult<Vec<ReadBatchLine>> {
     check_requested_path(caller, prefix)?;
     let mut tx = state.db.tenant_read_tx(tenant).await?;

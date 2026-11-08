@@ -5,10 +5,10 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::{Access, Perm};
+use super::advisory_locks::lock_paths;
 use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
-use super::locks::lock_paths;
 use super::node::{NodeRow, SnapshotPolicy, delete_node, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;

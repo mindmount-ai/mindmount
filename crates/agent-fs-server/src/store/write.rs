@@ -453,7 +453,7 @@ pub(crate) async fn write_locked(
         ),
     )
     .await?;
-    if resolved.snapshots {
+    if resolved.keeps_snapshots {
         record_snapshot(
             conn,
             tenant,

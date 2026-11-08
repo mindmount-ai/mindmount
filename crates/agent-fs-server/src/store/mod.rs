@@ -1,5 +1,6 @@
 pub mod access;
 pub mod acl;
+pub mod advisory_locks;
 pub mod anchors;
 pub mod audit;
 pub mod batch;
@@ -14,7 +15,6 @@ pub mod idempotency;
 pub mod links;
 pub mod listing;
 pub mod locking;
-pub mod locks;
 pub mod media;
 pub mod moves;
 pub mod node;

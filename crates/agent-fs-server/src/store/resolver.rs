@@ -26,7 +26,7 @@ pub struct Resolved {
     pub physical: FsPath,
     pub node: Option<NodeRow>,
     pub carrier_id: Uuid,
-    pub snapshots: bool,
+    pub keeps_snapshots: bool,
     pub traversed_links: Vec<TraversedLink>,
 }
 
@@ -95,7 +95,10 @@ enum ChainOutcome {
     /// A link on the way (or at the end, when followed): continue at its target.
     Follow { link: TraversedLink, target: FsPath },
     /// The path's own row, if any, is the caller's to take from the rows.
-    Done { carrier_id: Uuid, snapshots: bool },
+    Done {
+        carrier_id: Uuid,
+        keeps_snapshots: bool,
+    },
 }
 
 /// One hop of resolution: follow the first link on the way down, reject file ancestors, and
@@ -150,7 +153,7 @@ fn evaluate_chain(
         .rev()
         .find_map(|step| rows.get(step.as_str()))
         .ok_or_else(|| AppError::internal("tenant has no root anchor"))?;
-    let snapshots = chain
+    let keeps_snapshots = chain
         .iter()
         .rev()
         .filter_map(|step| rows.get(step.as_str()))
@@ -158,7 +161,7 @@ fn evaluate_chain(
         .is_some_and(|row| row.snapshots == SnapshotPolicy::On);
     Ok(ChainOutcome::Done {
         carrier_id: deepest.acl_node_id,
-        snapshots,
+        keeps_snapshots,
     })
 }
 
@@ -185,14 +188,14 @@ pub async fn resolve(
             }
             ChainOutcome::Done {
                 carrier_id,
-                snapshots,
+                keeps_snapshots,
             } => {
                 return Ok(Resolved {
                     requested: requested.clone(),
                     node: rows.remove(physical.as_str()),
                     physical,
                     carrier_id,
-                    snapshots,
+                    keeps_snapshots,
                     traversed_links,
                 });
             }
@@ -251,13 +254,13 @@ pub async fn resolve_each(
         let item = match evaluate_chain(path, path, &[], &rows, FollowFinal::Yes) {
             Ok(ChainOutcome::Done {
                 carrier_id,
-                snapshots,
+                keeps_snapshots,
             }) => Ok(Resolved {
                 requested: path.clone(),
                 physical: path.clone(),
                 node: rows.get(path.as_str()).cloned(),
                 carrier_id,
-                snapshots,
+                keeps_snapshots,
                 traversed_links: Vec::new(),
             }),
             Ok(ChainOutcome::Follow { .. }) => {
@@ -377,17 +380,18 @@ mod tests {
         ]);
         let Ok(ChainOutcome::Done {
             carrier_id,
-            snapshots,
+            keeps_snapshots,
         }) = evaluate("/team/a/b.md", &rows, FollowFinal::Yes)
         else {
             panic!("no link, no file: done");
         };
-        assert_eq!((carrier_id, snapshots), (team, true));
-        let Ok(ChainOutcome::Done { snapshots, .. }) =
-            evaluate("/team/raw/c.md", &rows, FollowFinal::Yes)
+        assert_eq!((carrier_id, keeps_snapshots), (team, true));
+        let Ok(ChainOutcome::Done {
+            keeps_snapshots, ..
+        }) = evaluate("/team/raw/c.md", &rows, FollowFinal::Yes)
         else {
             panic!("no link, no file: done");
         };
-        assert!(!snapshots, "the nearest set policy is Off");
+        assert!(!keeps_snapshots, "the nearest set policy is Off");
     }
 }
