@@ -161,14 +161,73 @@ pub(crate) fn stored_path(raw: &str) -> AppResult<FsPath> {
     FsPath::parse(raw).map_err(|_| AppError::internal("invalid stored path"))
 }
 
+/// A `SELECT` of `NODE_COLUMNS` over the tenant's (`$1`) nodes. `condition` follows the tenant
+/// filter and may end with `ORDER BY` or `LIMIT`.
+pub(crate) fn select_nodes(condition: &str) -> String {
+    format!("SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND {condition}")
+}
+
+/// The node rows at the stored paths in `$2`, with their link targets.
+pub fn nodes_at_paths_sql() -> String {
+    select_nodes("n.path = ANY($2)")
+}
+
 pub async fn fetch_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<NodeRow> {
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.id = $2"
-    )))
-    .bind(tenant)
-    .bind(id)
-    .fetch_one(&mut *conn)
-    .await?)
+    Ok(
+        sqlx::query_as(sqlx::AssertSqlSafe(select_nodes("n.id = $2")))
+            .bind(tenant)
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
+}
+
+/// The node rows with the ids in `ids`, in no order; an id with no row is left out.
+pub(crate) async fn fetch_nodes(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    ids: &[Uuid],
+) -> AppResult<Vec<NodeRow>> {
+    Ok(
+        sqlx::query_as(sqlx::AssertSqlSafe(select_nodes("n.id = ANY($2)")))
+            .bind(tenant)
+            .bind(ids)
+            .fetch_all(&mut *conn)
+            .await?,
+    )
+}
+
+/// The node rows at `paths` (stored physical paths), in no order; a path with no row is left
+/// out.
+pub(crate) async fn fetch_nodes_at(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    paths: &[String],
+) -> AppResult<Vec<NodeRow>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(nodes_at_paths_sql()))
+        .bind(tenant)
+        .bind(paths)
+        .fetch_all(&mut *conn)
+        .await?)
+}
+
+/// Deletes one node row. Links that target it go with it through the foreign-key cascade;
+/// the caller audits both.
+pub(crate) async fn delete_node(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> AppResult<()> {
+    sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A link removed with the node or subtree it targets: what its `unlink` audit row needs.
+#[derive(sqlx::FromRow)]
+pub(crate) struct LinkRow {
+    pub id: Uuid,
+    pub path: String,
+    pub acl_node_id: Uuid,
 }
 
 pub const HAS_DESCENDANTS_SQL: &str =

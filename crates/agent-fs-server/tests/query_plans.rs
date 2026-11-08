@@ -19,8 +19,7 @@ use agent_fs_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
 };
 use agent_fs_server::store::moves::LINKS_IN_SUBTREE_SQL;
-use agent_fs_server::store::node::HAS_DESCENDANTS_SQL;
-use agent_fs_server::store::resolver::chain_sql;
+use agent_fs_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
 use agent_fs_server::store::search::{
     BASENAME_PAGE_SQL, GREP_PAGE_SQL, RANGE_PAGE_SQL, SCOPES_SQL,
 };
@@ -381,7 +380,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     let long_ago = Utc::now() - chrono::Duration::days(7);
 
     planner
-        .check("resolve chain", &chain_sql(), |q| {
+        .check("resolve chain", &nodes_at_paths_sql(), |q| {
             q.bind(tenant).bind(chain.clone())
         })
         .await;

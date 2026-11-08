@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::access::{Access, Need, Target};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::stored_path;
+use super::node::{LinkRow, stored_path};
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
@@ -25,13 +25,6 @@ pub const LINKS_INTO_SUBTREE_SQL: &str = concat!(
  WHERE t.tenant_id = $1 AND ",
     in_subtree!("t.path")
 );
-
-#[derive(sqlx::FromRow)]
-struct LinkRow {
-    id: Uuid,
-    path: String,
-    acl_node_id: Uuid,
-}
 
 /// Decides, in the concealment order, whether the caller may delete the folder at
 /// `resolved`. Both branches check the route first (token paths, links on the way). A file

@@ -20,7 +20,7 @@ use crate::store::external_key::{is_external_key_violation, validate_external_ke
 use crate::store::locking::{LockTarget, Locked, with_locked_retry};
 use crate::store::locks::lock_paths;
 use crate::store::media::guess_media_type;
-use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
+use crate::store::node::{NodeRow, fetch_nodes};
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
 use crate::store::write::{WriteKind, nodes_below, reject_nodes_below};
@@ -303,7 +303,11 @@ async fn write_locked_batch(
         })
         .collect();
     let node_ids = write_nodes(conn, tenant, request, items, resolved, &prepared).await?;
-    let nodes = fetch_nodes(conn, tenant, &node_ids).await?;
+    let nodes: HashMap<Uuid, NodeRow> = fetch_nodes(conn, tenant, &node_ids)
+        .await?
+        .into_iter()
+        .map(|node| (node.id, node))
+        .collect();
     record_batch(conn, tenant, request, &prepared, &node_ids, &nodes).await?;
     Ok(prepared
         .iter()
@@ -452,21 +456,6 @@ async fn apply_inserts(
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().collect())
-}
-
-async fn fetch_nodes(
-    conn: &mut PgConnection,
-    tenant: Uuid,
-    ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, NodeRow>> {
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.id = ANY($2)"
-    )))
-    .bind(tenant)
-    .bind(ids)
-    .fetch_all(&mut *conn)
-    .await?;
-    Ok(rows.into_iter().map(|node| (node.id, node)).collect())
 }
 
 /// One audit row per item in a single insert, and a snapshot for items under a snapshot

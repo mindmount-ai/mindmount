@@ -7,7 +7,7 @@ use crate::auth::Caller;
 use crate::error::{AppError, AppResult};
 use crate::store::access::{Access, paths_allow};
 use crate::store::external_key::validate_external_key;
-use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow, stored_path};
+use crate::store::node::{NodeRow, select_nodes, stored_path};
 
 /// Nodes by id or external key, at their physical paths. A node is returned only when the
 /// caller can read its carrier and the token's paths cover it; a link, only when its target
@@ -32,12 +32,10 @@ pub async fn lookup(
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let mut access = Access::new(tenant, caller);
     let readable = access.readable(&mut tx).await?;
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NODE_COLUMNS}
-         FROM {NODE_FROM}
-         WHERE n.tenant_id = $1 AND (n.id = ANY($2) OR n.external_key = ANY($3))
+    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(select_nodes(
+        "(n.id = ANY($2) OR n.external_key = ANY($3))
            AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
-         ORDER BY n.path"
+         ORDER BY n.path",
     )))
     .bind(tenant)
     .bind(ids)

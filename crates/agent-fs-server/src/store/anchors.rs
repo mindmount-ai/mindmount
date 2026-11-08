@@ -8,7 +8,7 @@ use super::access::Access;
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
 use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{SnapshotPolicy, fetch_node};
+use super::node::{SnapshotPolicy, delete_node, fetch_node};
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -212,11 +212,7 @@ pub async fn delete_anchor(
                     audit_carrier_removed(tx, tenant, request, &anchor, &resolved.physical, parent)
                         .await?;
                 }
-                sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
-                    .bind(tenant)
-                    .bind(anchor.id)
-                    .execute(&mut *tx)
-                    .await?;
+                delete_node(tx, tenant, anchor.id).await?;
                 audit_policy(
                     tx,
                     tenant,

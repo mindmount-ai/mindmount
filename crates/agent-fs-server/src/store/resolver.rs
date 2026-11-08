@@ -5,7 +5,7 @@ use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::node::{NODE_COLUMNS, NODE_FROM, NodeRow, SnapshotPolicy};
+use super::node::{NodeRow, SnapshotPolicy, fetch_nodes_at};
 use crate::error::{AppError, AppResult, Obstruction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,22 +64,13 @@ fn route_obstruction(
     }
 }
 
-/// The node rows at the paths in `$2`, with their link targets' paths.
-pub fn chain_sql() -> String {
-    format!("SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)")
-}
-
 /// The rows at `paths`, keyed by path.
 async fn rows_at(
     conn: &mut PgConnection,
     tenant: Uuid,
     paths: &[String],
 ) -> AppResult<HashMap<String, NodeRow>> {
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(chain_sql()))
-        .bind(tenant)
-        .bind(paths)
-        .fetch_all(&mut *conn)
-        .await?;
+    let rows = fetch_nodes_at(conn, tenant, paths).await?;
     Ok(rows
         .into_iter()
         .map(|row| (row.path.clone(), row))

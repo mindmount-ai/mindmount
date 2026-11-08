@@ -6,7 +6,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::access::Access;
-use super::node::{LinkTarget, NODE_COLUMNS, NODE_FROM, NodeRow, has_descendants};
+use super::node::{LinkTarget, NodeRow, fetch_nodes_at, has_descendants};
 use super::resolver::{FollowFinal, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -213,13 +213,7 @@ pub(crate) async fn visible_children(
         .iter()
         .map(|child| format!("{child_prefix}{}", child.name))
         .collect();
-    let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {NODE_COLUMNS} FROM {NODE_FROM} WHERE n.tenant_id = $1 AND n.path = ANY($2)"
-    )))
-    .bind(access.tenant)
-    .bind(&child_paths)
-    .fetch_all(&mut *conn)
-    .await?;
+    let rows = fetch_nodes_at(conn, access.tenant, &child_paths).await?;
     // The rows all sit directly under the folder, so their names are unique. A child listed
     // as implicit can still have a row: an anchor the caller cannot read.
     let mut rows: HashMap<String, NodeRow> = rows

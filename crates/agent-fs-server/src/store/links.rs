@@ -9,7 +9,7 @@ use super::anchors::{AnchorChange, AnchorRecord, audit_policy, insert_anchor};
 use super::audit::{ChangeRecord, RequestContext, record_change};
 use super::locking::{LockPath, LockTarget, Locked, with_locked_retry};
 use super::locks::lock_paths;
-use super::node::{NodeRow, SnapshotPolicy, fetch_node, has_descendants};
+use super::node::{NodeRow, SnapshotPolicy, delete_node, fetch_node, has_descendants};
 use super::resolver::{FollowFinal, Resolved, resolve};
 use crate::app::AppState;
 use crate::auth::Caller;
@@ -190,11 +190,7 @@ pub async fn delete_link(
                     Some(_) => return Err(AppError::invalid_request("path is not a link").at(path)),
                     None => return Err(AppError::not_found(path)),
                 };
-                sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND id = $2")
-                    .bind(tenant)
-                    .bind(link.id)
-                    .execute(&mut *tx)
-                    .await?;
+                delete_node(tx, tenant, link.id).await?;
                 record_change(
                     tx,
                     tenant,
