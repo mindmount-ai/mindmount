@@ -62,8 +62,6 @@ impl RequestContext {
 /// the fields always serialize to a JSON object that `caller_context` can sit beside.
 pub(crate) trait AuditFields: Serialize {}
 
-impl<F: AuditFields + ?Sized> AuditFields for &F {}
-
 /// What `changes.context` holds for an operation that records its own fields: those fields,
 /// with the caller's own context under `caller_context`.
 #[derive(Serialize, Deserialize)]

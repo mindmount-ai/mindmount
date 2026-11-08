@@ -6,6 +6,7 @@ use agent_fs_proto::error::ErrorCode;
 use agent_fs_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, build_blob_store,
 };
+use agent_fs_server::error::AppError;
 use agent_fs_server::ingest::{IngestLimits, Stored, ingest};
 use agent_fs_server::store::ids::{Sha256, TenantId};
 use async_trait::async_trait;
@@ -27,7 +28,7 @@ fn limits(inline_max: usize, max_file_bytes: u64) -> IngestLimits {
 fn chunks(
     data: &[u8],
     size: usize,
-) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Unpin {
+) -> impl futures::Stream<Item = Result<Bytes, AppError>> + Unpin {
     futures::stream::iter(
         data.chunks(size)
             .map(|c| Ok(Bytes::copy_from_slice(c)))
@@ -227,8 +228,7 @@ async fn writes_to_the_blob_store_never_exceed_the_part_size() {
         part_bytes: 1000,
         ..limits(10, 1 << 20)
     };
-    let one_big_chunk =
-        futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(data.clone()))]);
+    let one_big_chunk = futures::stream::iter(vec![Ok::<_, AppError>(Bytes::from(data.clone()))]);
     let result = ingest(
         one_big_chunk,
         &store,
@@ -305,7 +305,9 @@ async fn interrupted_stream_fails_and_aborts() {
     let slots = Semaphore::new(1);
     let body = futures::stream::iter(vec![
         Ok(Bytes::from(vec![b'x'; 2000])),
-        Err(std::io::Error::other("connection reset")),
+        Err(AppError::invalid_request(
+            "upload interrupted: connection reset",
+        )),
     ]);
     let error = ingest(
         body,
@@ -318,5 +320,29 @@ async fn interrupted_stream_fails_and_aborts() {
     .await
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_upload_aborted(&store);
+}
+
+/// A fault of the source that is not the client's (the current content of an append)
+/// reaches the caller as it is, not as a 400.
+#[tokio::test]
+async fn a_storage_error_in_the_stream_passes_through_unchanged() {
+    let store = RecordingStore::new();
+    let slots = Semaphore::new(1);
+    let body = futures::stream::iter(vec![
+        Ok(Bytes::from(vec![b'x'; 2000])),
+        Err(AppError::unavailable("object storage unavailable")),
+    ]);
+    let error = ingest(
+        body,
+        &store,
+        TenantId::new_v4(),
+        &limits(100, 1 << 20),
+        None,
+        &slots,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
     assert_upload_aborted(&store);
 }

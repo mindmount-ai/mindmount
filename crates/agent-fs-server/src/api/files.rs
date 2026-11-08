@@ -1,6 +1,3 @@
-use std::fmt::Display;
-use std::sync::{Arc, Mutex, PoisonError};
-
 use agent_fs_proto::ids::{ChangeId, ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::wire::{EXTERNAL_KEY_HEADER, METADATA_HEADER};
@@ -27,7 +24,7 @@ use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
-use crate::ingest::{IngestLimits, Stored, ingest};
+use crate::ingest::{IngestLimits, Stored, ingest, interrupted};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,
 };
@@ -142,7 +139,7 @@ impl WriteFields {
 }
 
 /// Stores `content` as the file's new content, commits the write and answers with the entry.
-async fn ingest_and_commit<S, E>(
+async fn ingest_and_commit<S>(
     state: &AppState,
     op: &Operation,
     path: &FsPath,
@@ -150,8 +147,7 @@ async fn ingest_and_commit<S, E>(
     fields: WriteFields,
 ) -> AppResult<Response>
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    E: Display,
+    S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
     let ingested = ingest(
         content,
@@ -203,7 +199,7 @@ pub async fn put_file(
     let op = op.with_idempotency_key(key);
     let written = async {
         preflight_write(&state, op.tenant, &op.caller, &path).await?;
-        let content = Box::pin(body.into_data_stream());
+        let content = Box::pin(body.into_data_stream().map_err(interrupted));
         ingest_and_commit(&state, &op, &path, content, fields).await
     }
     .await;
@@ -633,31 +629,23 @@ async fn load_for_append(
     Ok((node.clone(), content))
 }
 
-/// Streams the current content, remembering the first failure in `failure`: `ingest` reports
-/// any stream error as a client upload error (400), which a storage fault is not.
+/// Streams the current content. A failed read is the storage's `AppError`, so `ingest`
+/// reports it as it is, not as an interrupted upload.
 fn current_content_stream(
     state: &AppState,
     content: Stored,
-    failure: Arc<Mutex<Option<AppError>>>,
-) -> BoxStream<'static, Result<Bytes, String>> {
-    let remember = move |error: AppError| {
-        let message = error.to_string();
-        *failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
-        message
-    };
+) -> BoxStream<'static, AppResult<Bytes>> {
     match content {
         Stored::Inline(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
         Stored::Blob(key) => {
             let blobs = state.blobs.clone();
             stream::once(async move {
-                let object = blobs.get(&key, None).await.map_err(AppError::from);
-                match object {
+                match blobs.get(&key, None).await.map_err(AppError::from) {
                     Ok(object) => object.map_err(AppError::from).boxed(),
                     Err(error) => stream::once(async move { Err(error) }).boxed(),
                 }
             })
             .flatten()
-            .map_err(remember)
             .boxed()
         }
     }
@@ -681,22 +669,11 @@ async fn append_to(
         suffix_length.map(|length| current_size.saturating_add(length)),
         state.config.limits.upload.max_file_bytes,
     )?;
-    let current_failure = Arc::new(Mutex::new(None));
-    let head = current_content_stream(state, current, current_failure.clone());
-    let tail = suffix.into_data_stream().map_err(|error| error.to_string());
+    let head = current_content_stream(state, current);
+    let tail = suffix.into_data_stream().map_err(interrupted);
     let content = Box::pin(head.chain(tail));
     let fields = WriteFields::for_append(base);
-    ingest_and_commit(state, op, path, content, fields)
-        .await
-        .map_err(|error| {
-            // Only a failed read of the current content sets `current_failure`, and that
-            // fails the ingest, so it is the cause of this error.
-            let current_error = current_failure
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            current_error.unwrap_or(error)
-        })
+    ingest_and_commit(state, op, path, content, fields).await
 }
 
 #[utoipa::path(

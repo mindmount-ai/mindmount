@@ -1,5 +1,3 @@
-use std::convert::Infallible;
-
 use agent_fs_proto::api::{EditRequest, SetMetadataRequest};
 use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
@@ -98,7 +96,7 @@ pub async fn edit_file(
                 let ingest_limits =
                     IngestLimits::new(&state.config, settings.inline_text_max_bytes);
                 let body =
-                    futures::stream::once(async move { Ok::<_, Infallible>(Bytes::from(edited)) });
+                    futures::stream::once(async move { Ok::<_, AppError>(Bytes::from(edited)) });
                 let ingested = ingest(
                     Box::pin(body),
                     state.blobs.as_ref(),

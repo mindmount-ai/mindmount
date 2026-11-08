@@ -68,7 +68,9 @@ impl Progress {
 /// Valid UTF-8, but PostgreSQL `TEXT` cannot store it, so such content goes to a blob.
 const NUL: u8 = 0;
 
-fn interrupted(error: impl Display) -> AppError {
+/// A body that broke off mid-upload is the client's fault. A caller maps its client body
+/// stream with this; a stream with another source yields that source's own `AppError`.
+pub(crate) fn interrupted(error: impl Display) -> AppError {
     AppError::invalid_request(format!("upload interrupted: {error}"))
 }
 
@@ -85,7 +87,7 @@ fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
 /// NUL byte, it is stored inline. Otherwise the buffered prefix and the rest of the stream go to object
 /// storage, hashed chunk by chunk. The multipart upload is aborted on every error path, so
 /// a failed ingest leaves no object behind.
-pub async fn ingest<S, E>(
+pub async fn ingest<S>(
     mut body: S,
     blobs: &dyn BlobStore,
     tenant: TenantId,
@@ -94,8 +96,7 @@ pub async fn ingest<S, E>(
     upload_slots: &Semaphore,
 ) -> AppResult<Ingested>
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    E: Display,
+    S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
     let mut progress = Progress {
         hasher: sha2::Sha256::new(),
@@ -106,7 +107,7 @@ where
     let mut overflow: Option<Bytes> = None;
 
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(interrupted)?;
+        let chunk = chunk?;
         progress.absorb(&chunk)?;
         if head.len() + chunk.len() > limits.inline_max {
             overflow = Some(chunk);
@@ -170,7 +171,7 @@ async fn write_in_parts(
     Ok(())
 }
 
-async fn pump<S, E>(
+async fn pump<S>(
     upload: &mut dyn BlobUpload,
     part_bytes: usize,
     head: Bytes,
@@ -179,15 +180,14 @@ async fn pump<S, E>(
     progress: &mut Progress,
 ) -> AppResult<()>
 where
-    S: Stream<Item = Result<Bytes, E>> + Unpin,
-    E: Display,
+    S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
     write_in_parts(upload, part_bytes, head).await?;
     if let Some(chunk) = overflow {
         write_in_parts(upload, part_bytes, chunk).await?;
     }
     while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(interrupted)?;
+        let chunk = chunk?;
         progress.absorb(&chunk)?;
         write_in_parts(upload, part_bytes, chunk).await?;
     }
