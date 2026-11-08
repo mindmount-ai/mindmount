@@ -88,6 +88,7 @@ WHERE NOT s.is_cycle
 LIMIT $8
 "#;
 
+/// A row of `SCOPES_SQL`: physical path, virtual path, bounds, and the link target's
 /// carrier (`None` for the root).
 type ScopeRow = (String, String, String, String, Option<Uuid>);
 
