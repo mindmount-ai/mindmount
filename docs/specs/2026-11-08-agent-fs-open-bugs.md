@@ -73,7 +73,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-10 | Medium | server | `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
 | B-11 | Medium | server | Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
 | B-12 | Medium | server | `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
-| B-13 | Medium | server | Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
+| B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
 | B-14 | Medium | server | The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
 | B-15 | Medium | server | `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
 | B-16 | Low | workspace | No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |

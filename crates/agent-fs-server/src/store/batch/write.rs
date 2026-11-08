@@ -11,7 +11,7 @@ use crate::config::Limits;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::advisory_locks::lock_paths;
 use crate::store::audit::{
-    ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshot,
+    ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshots,
 };
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::{is_external_key_violation, validate_external_key};
@@ -157,7 +157,6 @@ fn reject_shared_physical(resolved: &[Resolved]) -> AppResult<()> {
 }
 
 struct Prepared<'a> {
-    index: usize,
     item: &'a WriteBatchItem,
     resolved: &'a Resolved,
     sha: Sha256,
@@ -301,7 +300,6 @@ async fn write_locked_batch(
                 })
                 .map_err(at(index))?;
             Ok(Prepared {
-                index,
                 item,
                 resolved: r,
                 sha: Sha256::of(item.content.as_bytes()),
@@ -476,8 +474,8 @@ async fn apply_inserts(
     Ok(rows.into_iter().collect())
 }
 
-/// One audit row per item in a single insert, and a snapshot for items under a snapshot
-/// policy.
+/// One audit row per item in a single insert, and one insert for the snapshots of the items
+/// under a snapshot policy.
 async fn record_batch(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -504,6 +502,7 @@ async fn record_batch(
         .await?
         .into_iter()
         .collect();
+    let mut snapshots = Vec::new();
     for (p, id) in prepared.iter().zip(node_ids) {
         if !p.resolved.keeps_snapshots {
             continue;
@@ -511,23 +510,17 @@ async fn record_batch(
         let change_id = *change_ids
             .get(id)
             .ok_or_else(|| AppError::internal("a batch change has no id"))?;
-        record_snapshot(
-            conn,
-            tenant,
-            &SnapshotRecord {
-                change_id,
-                node_id: *id,
-                carrier_id: batch_row(nodes, id)?.carrier_id,
-                content: Some(&p.item.content),
-                blob_sha256: None,
-                content_sha256: p.sha,
-                size_bytes: p.size,
-            },
-        )
-        .await
-        .map_err(at(p.index))?;
+        snapshots.push(SnapshotRecord {
+            change_id,
+            node_id: *id,
+            carrier_id: batch_row(nodes, id)?.carrier_id,
+            content: Some(&p.item.content),
+            blob_sha256: None,
+            content_sha256: p.sha,
+            size_bytes: p.size,
+        });
     }
-    Ok(())
+    record_snapshots(conn, tenant, &snapshots).await
 }
 
 #[cfg(test)]
