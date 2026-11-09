@@ -427,11 +427,18 @@ fn spawn_jwks_refresh(issuer: &Arc<TrustedIssuer>) {
     });
 }
 
+const BEARER_SCHEME: &str = "Bearer";
+
+/// The token of an `Authorization: Bearer <token>` header. The scheme is matched ignoring ASCII
+/// case (RFC 9110 §11.1: auth schemes are case-insensitive).
 fn bearer_token(headers: &HeaderMap) -> AppResult<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(BEARER_SCHEME))
+        .map(|(_, token)| token.trim_start_matches(' '))
+        .filter(|token| !token.is_empty())
         .ok_or_else(|| AppError::unauthenticated("missing bearer token"))
 }
 
@@ -537,6 +544,33 @@ mod tests {
             .expect_err("the request is rejected");
         assert_eq!(error.code, ErrorCode::Unauthenticated, "{error}");
         error.message
+    }
+
+    #[tokio::test]
+    async fn the_bearer_scheme_is_case_insensitive() {
+        let keys = generate_keypair();
+        let token = mint_token(&keys.private_pem, &request(now() + 300)).unwrap();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        for scheme in ["bearer", "BEARER", "Bearer"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("{scheme} {token}")).unwrap(),
+            );
+            assert!(auth.authenticate(&headers).await.is_ok(), "{scheme}");
+        }
+        for refused in [
+            format!("Basic {token}"),
+            "Bearer".to_owned(),
+            "Bearer ".to_owned(),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&refused).unwrap(),
+            );
+            assert!(auth.authenticate(&headers).await.is_err(), "{refused}");
+        }
     }
 
     #[tokio::test]

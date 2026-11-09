@@ -159,6 +159,7 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
   when present, is checked with the same skew.
 - Allowed algorithms: EdDSA, ES256, RS256. `none` is always rejected. HS256 is accepted
   only when explicitly configured.
+- The `Authorization` scheme is matched ignoring case; a 401 carries `WWW-Authenticate: Bearer`.
 - Keys rotate by `kid` through the key set. Revocation relies on short lifetimes
   (5–15 minutes recommended); there is no server-side token state.
 

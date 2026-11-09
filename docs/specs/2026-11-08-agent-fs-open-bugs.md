@@ -92,7 +92,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-29 | Low | mount | **Fixed** (wave 1). Content cache: rename outside the index lock can leave an index entry with no file, and a failed open keeps it | Rare race in the local read cache: an entry can be lost or wrong. |
 | B-30 | Low | mount | **Fixed** (wave 1). A second SIGINT/SIGTERM during shutdown is swallowed | Ctrl-C twice does not force the mount to stop; it looks frozen. |
 | B-31 | Low | server | **Fixed** (wave 3). Conditional headers: ignored `If-None-Match` tags, `If-Match` dropped, no 304 for lists/`*`/weak tags | Standard HTTP caching does not fully work; clients get full responses where 304 is correct. |
-| B-32 | Low | server | Bearer scheme is case-sensitive and 401s carry no `WWW-Authenticate` | `bearer xyz` is refused; clients cannot tell what kind of auth error happened. |
+| B-32 | Low | server | **Fixed** (wave 3). Bearer scheme is case-sensitive and 401s carry no `WWW-Authenticate` | `bearer xyz` is refused; clients cannot tell what kind of auth error happened. |
 | B-33 | Low | server | `/metrics` is unauthenticated on the public listener | Anyone who reaches the server can read its metrics. Already documented in the README (l.259-261). Needs a decision: separate port (recommended), keep as documented, or auth. |
 | B-34 | Low | server | **Closed** (owner decision). Auto-create is the specified design (server spec, l.177-181); the caches are bounded by the tenant count in the database. Only open mode (`auth.mode = none`, documented as fully open) remains | Memory grows with the tenants the database already holds. |
 | B-35 | Low | server | Issuer key loading: any EC PEM (and any EC JWK without `alg`) is labelled ES256. **Half fixed:** the key-file read error now names the issuer and the file (0e55cae) | A key on the wrong curve loads, then every token fails with "invalid or expired token". |
@@ -973,6 +973,8 @@ _Source: first pass, `server-api.md`, [LOW]_
 - confidence: high
 
 ### B-32: Bearer scheme is case-sensitive and 401s carry no `WWW-Authenticate`
+
+**Status:** fixed in wave 3 (this commit): the scheme is compared ignoring case; every `unauthenticated` answer carries `WWW-Authenticate: Bearer`; `auth::jwt::tests::the_bearer_scheme_is_case_insensitive`, `error::tests::unauthenticated_answers_carry_www_authenticate`.
 
 **Where now:** Bearer scheme case-sensitive; no `WWW-Authenticate`. `server/src/auth/jwt.rs:423-429` `bearer_token` (`strip_prefix("Bearer ")`). `error.rs:248-270` `IntoResponse` adds only Retry-After
 

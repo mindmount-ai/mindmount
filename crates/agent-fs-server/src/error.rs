@@ -247,6 +247,9 @@ impl AppError {
     }
 }
 
+/// The challenge of every 401 (RFC 9110 §15.5.2): the one scheme the API accepts.
+const WWW_AUTHENTICATE_CHALLENGE: &str = "Bearer";
+
 /// Renders the error as the API's JSON body. The only place a request error is logged
 /// (`log_system_failure`).
 impl IntoResponse for AppError {
@@ -267,6 +270,12 @@ impl IntoResponse for AppError {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        if self.code == ErrorCode::Unauthenticated {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(WWW_AUTHENTICATE_CHALLENGE),
+            );
         }
         if let Some(mut obstruction) = self.obstruction {
             obstruction.item_index = self.item_index;
@@ -379,6 +388,14 @@ mod tests {
 
     use super::*;
     use crate::log_capture::capture_logs;
+
+    #[test]
+    fn unauthenticated_answers_carry_www_authenticate() {
+        let response = AppError::unauthenticated("missing bearer token").into_response();
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        let response = AppError::invalid_request("x").into_response();
+        assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+    }
 
     #[derive(Debug, thiserror::Error)]
     #[error("disk exploded")]
