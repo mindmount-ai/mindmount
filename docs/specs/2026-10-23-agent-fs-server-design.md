@@ -531,7 +531,9 @@ blob and collecting it are therefore serialized through the `blobs` row lock:
 
   The upsert locks the row until commit. The node references the returned `object_key`'s
   blob. After commit, if the returned key differs from the key just uploaded, the new
-  object is deleted. On rollback, the new object is left for the orphan-object sweep.
+  object is deleted. On a rollback the write was refused for (any 4xx), the new object is
+  deleted at once; after a system failure (5xx), whose commit may have succeeded, it is left
+  for the orphan-object sweep.
 - **Unreferenced-blob sweep** (background):
   1. In one transaction, delete the `blobs` rows with no referencing node or snapshot
      and `last_used_at` older than one hour, locking with `FOR UPDATE SKIP LOCKED` and

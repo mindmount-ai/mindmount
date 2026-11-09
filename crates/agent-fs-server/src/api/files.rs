@@ -158,6 +158,10 @@ where
         &state.upload_slots,
     )
     .await?;
+    let uploaded = match &ingested.stored {
+        Stored::Blob(key) => Some(key.clone()),
+        Stored::Inline(_) => None,
+    };
     let write = WriteRequest {
         path,
         content: &ingested,
@@ -167,7 +171,19 @@ where
         precondition: fields.precondition,
         kind: fields.kind,
     };
-    let outcome = commit_write(state, op, &write).await?;
+    let outcome = match commit_write(state, op, &write).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // A refusal (4xx) rolled the transaction back, so no row references this
+            // request's own key. After a 5xx the commit may have succeeded: leave it to the sweep.
+            if !error.is_system_failure()
+                && let Some(key) = uploaded
+            {
+                delete_orphaned_upload(state.blobs.clone(), key);
+            }
+            return Err(error);
+        }
+    };
     let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);

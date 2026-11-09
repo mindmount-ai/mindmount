@@ -447,14 +447,16 @@ pub(crate) async fn write_locked(
     })
 }
 
-/// The commit reused an identical blob, so the object this request uploaded is unreferenced.
+/// Deletes an upload no committed node references: the commit reused an identical blob, or
+/// the write was refused and rolled back. The key is this request's own (`for_new_blob`), so
+/// no other write can point at it.
 pub(crate) fn delete_orphaned_upload(blobs: std::sync::Arc<dyn BlobStore>, orphan: BlobKey) {
     tokio::spawn(async move {
         if let Err(error) = blobs.delete(&orphan).await {
             tracing::warn!(
                 error = %error_chain(&error),
                 key = orphan.as_str(),
-                "failed to delete duplicate upload; the orphan sweep will remove it"
+                "failed to delete an upload no committed node references; the orphan sweep will remove it"
             );
         }
     });

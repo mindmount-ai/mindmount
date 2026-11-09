@@ -104,7 +104,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-41 | Low | server | **Fixed** (wave 4). Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
 | B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 412 instead of a new run. |
 | B-43 | Low | server | **Fixed** (wave 4). Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
-| B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
+| B-44 | Low | server | **Fixed** (wave 4). Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
 | B-45 | Low | testkit/server | **Fixed** (wave 2). `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
 | B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
 | B-47 | Low | workspace | **Fixed** (wave 2). Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
@@ -1309,6 +1309,8 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 - confidence: high
 
 ### B-44: Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs
+
+**Status:** fixed in wave 4 (this commit): a refused write (4xx, including an idempotent replay) deletes its own upload, never after a 5xx; `it::files_write::the_upload_of_a_refused_write_is_deleted`, `it::files_write::a_replayed_large_put_deletes_its_own_upload`.
 
 **Where now:** Uploads from rolled-back writes stay 24 h. `server/src/api/files.rs:142-176` `ingest_and_commit` (`commit_write(..).await?` at `:170` returns early; `orphaned_upload` at `:172-174` runs only on success). `store/write.rs:444-455` `delete_orphaned_upload`. Grace in `config.rs:565`
 
