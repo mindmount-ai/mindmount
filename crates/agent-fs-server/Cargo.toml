@@ -7,17 +7,17 @@ rust-version.workspace = true
 
 [dependencies]
 agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto", features = ["openapi", "sqlx"] }
-anyhow = "1.0.104"
+anyhow.workspace = true
 async-trait = "0.1.92"
 axum = "0.8.9"
-base64 = "0.23.1"
-bytes = "1.12.1"
-chrono = { version = "0.4.45", features = ["serde"] }
+base64.workspace = true
+bytes.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "pem"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
-futures = "0.3.34"
-globset = "0.4.20"
-hex = "0.4.3"
+futures.workspace = true
+globset.workspace = true
+hex.workspace = true
 http = "1.5.0"
 jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
 metrics = "0.24.6"
@@ -30,23 +30,23 @@ opentelemetry_sdk = { version = "0.33.1", features = ["rt-tokio"] }
 rand = "0.10.3"
 regex = "1.13.1"
 regex-syntax = "0.8.11"
-reqwest = { version = "0.13.5", features = ["json"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.1"
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full"] }
+reqwest = { workspace = true, features = ["json"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["full"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
-tracing = "0.1.44"
+tracing.workspace = true
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
-utoipa = { version = "6.0.0", features = ["axum_extras", "chrono", "uuid"] }
-uuid = { version = "1.28.0", features = ["serde", "v4"] }
+utoipa = { workspace = true, features = ["axum_extras", "chrono", "uuid"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
 agent-fs-client = { path = "../agent-fs-client" }
 agent-fs-testkit = { path = "../agent-fs-testkit" }
 figment = { version = "0.10.19", features = ["toml", "env", "test"] }
 memory-stats = "1.2.0"
-reqwest = { version = "0.13.5", features = ["json", "query", "stream"] }
+reqwest = { workspace = true, features = ["json", "query", "stream"] }

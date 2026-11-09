@@ -109,7 +109,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
 | B-47 | Low | workspace | Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
 | B-48 | Low | workspace | `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
-| B-49 | Low | workspace | No `[workspace.dependencies]`; versions repeated per crate and already drifting | Versions drift (`uuid` 1.28 vs 1.29). |
+| B-49 | Low | workspace | **Fixed** (wave 2). No `[workspace.dependencies]`; versions repeated per crate and already drifting | Versions drift (`uuid` 1.28 vs 1.29). |
 | B-50 | Low | workspace | **Fixed** (wave 2). CI builds without `--locked` (four cargo commands) | CI can test other dependency versions than `Cargo.lock`. |
 | B-51 | Low | mount | `std::sync::Mutex` poisoning wedges the mount after one panic; theme 3 recorded "poison means a bug, fail loudly" in `core/tables.rs` | A panic does not kill the mount (tokio catches it, EIO), but every later op that touches the poisoned table fails with EIO. Needs a decision: keep the policy and close, or recover the lock or add `parking_lot`. |
 
@@ -1381,6 +1381,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 - confidence: medium (the cleanest feature set needs a trial build)
 
 ### B-49: No `[workspace.dependencies]`; versions repeated per crate and already drifting
+
+**Status:** fixed in wave 2 (this commit): the 20 crates.io dependencies shared by two or more crates take their version from `[workspace.dependencies]` (`uuid` unified on 1.29.0); `Cargo.lock` unchanged.
 
 **Where now:** No `[workspace.dependencies]`; versions drift. `uuid = "1.28.0"` in `proto/Cargo.toml:15` and `server/Cargo.toml:44`; `"1.29.0"` in client `:15`, mount `:23`, testkit `:15`
 

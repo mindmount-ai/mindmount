@@ -7,6 +7,30 @@ edition = "2024"
 publish = false
 rust-version = "1.99"
 
+# Versions shared by two or more crates. Features stay in each crate.
+[workspace.dependencies]
+anyhow = "1.0.104"
+base64 = "0.23.1"
+bytes = "1.12.1"
+chrono = "0.4.45"
+futures = "0.3.34"
+globset = "0.4.20"
+hex = "0.4.3"
+reqwest = "0.13.5"
+serde = "1.0.229"
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+# Off here because agent-fs-proto needs it off, and a member cannot turn defaults back off.
+sqlx = { version = "0.9.0", default-features = false }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = "1.54.1"
+tokio-util = "0.7.20"
+toml = "1.1.8"
+tracing = "0.1.44"
+utoipa = "6.0.0"
+uuid = "1.29.0"
+
 # No debug info in dev builds. On macOS any debug info (even line tables) keeps every object
 # file beside the binary, and each rebuild leaves the old ones behind: target/debug/deps
 # reached 800k files, and the first reqwest client in each test binary scans that directory

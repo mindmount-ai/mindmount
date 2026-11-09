@@ -10,20 +10,20 @@ agent-fs-client = { version = "0.1.0", path = "../agent-fs-client" }
 agent-fs-mount = { version = "0.1.0", path = "../agent-fs-mount", optional = true }
 agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto" }
 agent-fs-server = { version = "0.1.0", path = "../agent-fs-server" }
-anyhow = "1.0.104"
+anyhow.workspace = true
 aws-config = "1.13.0"
 aws-sdk-s3 = "1.155.0"
-base64 = "0.23.1"
-chrono = "0.4.45"
+base64.workspace = true
+chrono.workspace = true
 clap = { version = "4.6.7", features = ["derive", "env"] }
-futures = "0.3.34"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres", "migrate"] }
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-util = { version = "0.7.20", features = ["io"] }
-toml = { version = "1.1.8", optional = true }
-tracing = "0.1.44"
+futures.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true, features = ["io"] }
+toml = { workspace = true, optional = true }
+tracing.workspace = true
 
 [[bin]]
 name = "agent-fs"
@@ -35,4 +35,4 @@ mount = ["dep:agent-fs-mount", "dep:toml"]
 
 [dev-dependencies]
 agent-fs-testkit = { path = "../agent-fs-testkit" }
-tempfile = "3.27.0"
+tempfile.workspace = true
