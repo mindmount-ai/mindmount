@@ -2,6 +2,7 @@
 //! agent-fs servers on random ports. Used by the server's and the mount's integration tests.
 
 use std::process::Command;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +37,8 @@ const S3_MOCK_TAG: &str = "4.7.0";
 const S3_MOCK_PORT: u16 = 9090;
 const S3_READY_ATTEMPTS: u32 = 120;
 const S3_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// One readiness probe may not use up the whole start-up budget.
+const S3_READY_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const ENV_START_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub struct TestEnv {
@@ -45,7 +48,7 @@ pub struct TestEnv {
     pub bucket: String,
 }
 
-static ENV: OnceLock<TestEnv> = OnceLock::new();
+static ENV: OnceLock<Result<TestEnv, String>> = OnceLock::new();
 static CONTAINER_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 unsafe extern "C" {
@@ -59,6 +62,9 @@ extern "C" fn remove_containers() {
         .lock()
         .map(|ids| ids.clone())
         .unwrap_or_default();
+    if ids.is_empty() {
+        return;
+    }
     let _ = Command::new("docker")
         .args(["rm", "--force", "--volumes"])
         .args(&ids)
@@ -68,51 +74,71 @@ extern "C" fn remove_containers() {
 /// Containers live on a dedicated thread with its own runtime, so every `#[tokio::test]`
 /// runtime can share them safely. They are removed by `remove_containers` on exit.
 pub fn env() -> &'static TestEnv {
-    ENV.get_or_init(|| {
-        set_aws_credentials();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("runtime");
-            runtime.block_on(async move {
-                let postgres = start_postgres().await;
-                let s3 = start_s3_mock().await;
-                CONTAINER_IDS
-                    .lock()
-                    .unwrap()
-                    .extend([postgres.id().to_owned(), s3.id().to_owned()]);
-                // SAFETY: `remove_containers` is a plain `extern "C" fn` with no captured state.
-                unsafe { atexit(remove_containers) };
-                let postgres_port = postgres
-                    .get_host_port_ipv4(POSTGRES_PORT)
-                    .await
-                    .expect("pg port");
-                let s3_port = s3.get_host_port_ipv4(S3_MOCK_PORT).await.expect("s3 port");
-                let s3_endpoint = format!("http://127.0.0.1:{s3_port}");
-                wait_for_http(&s3_endpoint).await;
+    started(&ENV, start_env)
+}
 
-                let admin_db_url = format!(
-                    "postgres://{POSTGRES_ADMIN_CREDENTIAL}:{POSTGRES_ADMIN_CREDENTIAL}@127.0.0.1:{postgres_port}/postgres"
-                );
-                migrate_and_create_app_role(&admin_db_url).await;
+/// `OnceLock::get_or_init` does not remember a panic, so a failed start is kept as an `Err`:
+/// every later test fails at once instead of starting its own containers.
+fn started<T>(cell: &OnceLock<Result<T, String>>, start: impl FnOnce() -> Result<T, String>) -> &T {
+    match cell.get_or_init(start) {
+        Ok(value) => value,
+        Err(reason) => panic!("test environment did not start: {reason}"),
+    }
+}
 
-                sender
-                    .send(TestEnv {
-                        app_db_url: format!(
-                            "postgres://{APP_ROLE}:{APP_ROLE_PASSWORD}@127.0.0.1:{postgres_port}/postgres"
-                        ),
-                        admin_db_url,
-                        s3_endpoint,
-                        bucket: BUCKET.to_owned(),
-                    })
-                    .expect("send env");
-                let _keep_alive = (postgres, s3);
-                std::future::pending::<()>().await;
-            });
+fn start_env() -> Result<TestEnv, String> {
+    set_aws_credentials();
+    // Registered before anything starts, so a container that starts is removed even when
+    // the next one fails.
+    // SAFETY: `remove_containers` is a plain `extern "C" fn` with no captured state.
+    unsafe { atexit(remove_containers) };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async move {
+            let postgres = start_postgres().await;
+            register_for_removal(postgres.id());
+            let s3 = start_s3_mock().await;
+            register_for_removal(s3.id());
+            let postgres_port = postgres
+                .get_host_port_ipv4(POSTGRES_PORT)
+                .await
+                .expect("pg port");
+            let s3_port = s3.get_host_port_ipv4(S3_MOCK_PORT).await.expect("s3 port");
+            let s3_endpoint = format!("http://127.0.0.1:{s3_port}");
+            wait_for_http(&s3_endpoint).await;
+
+            let admin_db_url = format!(
+                "postgres://{POSTGRES_ADMIN_CREDENTIAL}:{POSTGRES_ADMIN_CREDENTIAL}@127.0.0.1:{postgres_port}/postgres"
+            );
+            migrate_and_create_app_role(&admin_db_url).await;
+
+            sender
+                .send(TestEnv {
+                    app_db_url: format!(
+                        "postgres://{APP_ROLE}:{APP_ROLE_PASSWORD}@127.0.0.1:{postgres_port}/postgres"
+                    ),
+                    admin_db_url,
+                    s3_endpoint,
+                    bucket: BUCKET.to_owned(),
+                })
+                .expect("send env");
+            let _keep_alive = (postgres, s3);
+            std::future::pending::<()>().await;
         });
-        receiver
-            .recv_timeout(ENV_START_TIMEOUT)
-            .expect("test environment did not start")
-    })
+    });
+    receiver
+        .recv_timeout(ENV_START_TIMEOUT)
+        .map_err(|error| match error {
+            RecvTimeoutError::Timeout => format!("no answer within {ENV_START_TIMEOUT:?}"),
+            RecvTimeoutError::Disconnected => {
+                "the start-up thread panicked; its message is printed above".to_owned()
+            }
+        })
+}
+
+fn register_for_removal(id: &str) {
+    CONTAINER_IDS.lock().unwrap().push(id.to_owned());
 }
 
 fn set_aws_credentials() {
@@ -158,7 +184,10 @@ async fn migrate_and_create_app_role(admin_db_url: &str) {
 }
 
 async fn wait_for_http(url: &str) {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(S3_READY_REQUEST_TIMEOUT)
+        .build()
+        .expect("the readiness client builds");
     for _ in 0..S3_READY_ATTEMPTS {
         if client.get(url).send().await.is_ok() {
             return;
@@ -402,5 +431,33 @@ impl TestServer {
                 private_pem: keys.private_pem,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::started;
+
+    #[test]
+    fn a_failed_start_is_not_tried_again() {
+        let cell = OnceLock::new();
+        let attempts = AtomicU32::new(0);
+        let failing_start = || {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err::<(), _>("no docker".to_owned())
+        };
+        for _ in 0..2 {
+            let outcome = catch_unwind(AssertUnwindSafe(|| started(&cell, failing_start)));
+            let message = *outcome
+                .expect_err("a failed start fails the test")
+                .downcast::<String>()
+                .expect("a formatted panic message");
+            assert!(message.contains("no docker"), "{message}");
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 1, "started once");
     }
 }
