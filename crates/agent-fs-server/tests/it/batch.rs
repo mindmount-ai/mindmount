@@ -1615,3 +1615,23 @@ async fn a_prefix_read_through_a_long_link_leaves_out_too_long_paths() {
     );
     assert!(is_complete(&lines));
 }
+
+/// With no time left, a prefix read that has returned nothing yet says so instead of
+/// walking without a bound.
+#[tokio::test]
+async fn a_prefix_read_out_of_time_answers_unavailable() {
+    let app = TestApp::spawn_with(|config| {
+        config.limits.search.search_time_budget = Duration::ZERO;
+    })
+    .await;
+    app.root().seed_text("/p/a.md", "a").await;
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/read-batch")
+        .json(&prefix_request("/p", None))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.headers().contains_key("retry-after"));
+    common::assert_refused(response, 503, ErrorCode::Unavailable).await;
+}

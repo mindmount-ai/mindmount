@@ -38,7 +38,7 @@ pub async fn write_batch_handler(
 #[utoipa::path(
     post, path = "/v1/read-batch",
     request_body = agent_fs_proto::api::ReadBatchRequest,
-    responses((status = 200, description = "One JSON line per file, then a summary line", body = agent_fs_proto::api::ReadBatchLine, content_type = "application/x-ndjson"), BadRequest),
+    responses((status = 200, description = "One JSON line per file, then a summary line", body = agent_fs_proto::api::ReadBatchLine, content_type = "application/x-ndjson"), BadRequest, Unavailable),
     tag = "batch"
 )]
 pub async fn read_batch_handler(

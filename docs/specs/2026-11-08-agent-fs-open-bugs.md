@@ -101,7 +101,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-38 | Low | server | `delete_file_locked` writes one audit row per incoming link (N+1) | One statement (round trip) per link inside the locked delete transaction. The audit rows themselves are required. |
 | B-39 | Low | server | **Fixed** (wave 1). Readable-carrier membership is a linear scan, repeated for each row or link (now centralised in `Readable::allows`) | Reads get slower as a user's ACL entries grow. |
 | B-40 | Low | server | An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
-| B-41 | Low | server | Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
+| B-41 | Low | server | **Fixed** (wave 4). Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
 | B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 412 instead of a new run. |
 | B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
 | B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
@@ -1219,6 +1219,8 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 - confidence: high
 
 ### B-41: Read-batch prefix walk has no time or row bound when rows are skipped
+
+**Status:** fixed in wave 4 (this commit): the prefix walk runs under the search time budget and stops with `complete: false`, or `503` when nothing was emitted; the test covers a budget spent before the first page (a timeout in mid-walk is not timed in a test); `it::batch::a_prefix_read_out_of_time_answers_unavailable`.
 
 **Where now:** Read-batch prefix walk unbounded when rows are skipped. `server/src/store/batch/read.rs:434-509` `read_prefix` (loop `:463-506`, skip `:488-490`, `PREFIX_PAGE = 200` at `:24`). `store/access.rs:378-412` `target_visible`
 

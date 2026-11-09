@@ -197,7 +197,9 @@ Conditional and retried requests:
   while it is still that version.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's
   `next_cursor`), caps inline content with `inline_max_bytes` (`0`: metadata only), and with
-  `include_links_and_anchors` also returns links and readable anchors.
+  `include_links_and_anchors` also returns links and readable anchors. A prefix read stops at
+  the search time budget (`limits.search_time_budget_ms`) with `complete: false`, or answers
+  `503` if it found nothing to return yet.
 - An entry whose path through a link would be over 4096 bytes is left out of `list` and
   read-batch, as in `tree`, `glob` and `grep`.
 
