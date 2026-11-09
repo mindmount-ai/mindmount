@@ -121,8 +121,10 @@ async fn local_names_sort_in_among_server_names() {
     assert_eq!(h.names_in(d).await, [".", "..", "a", "b", "c"]);
 }
 
+/// B-28: as in `lookup`, a local entry wins over a server entry of another kind at its name,
+/// so the kernel never sees its number come back with another type.
 #[tokio::test]
-async fn a_server_name_wins_over_a_local_entry_of_the_same_name() {
+async fn a_local_entry_wins_over_a_server_name_of_another_kind() {
     let h = Harness::new().await;
     h.put("/d/other", "x").await;
     let d = h.ino("/d").await;
@@ -138,8 +140,8 @@ async fn a_server_name_wins_over_a_local_entry_of_the_same_name() {
         .collect();
     assert_eq!(
         listed_a,
-        [(Kind::File, 3)],
-        "one entry: the server's record, not the local folder"
+        [(Kind::Dir, 0)],
+        "one entry: the local folder, not the server's record"
     );
 }
 

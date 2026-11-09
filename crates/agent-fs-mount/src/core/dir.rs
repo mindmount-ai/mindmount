@@ -172,7 +172,8 @@ impl MountCore {
 
     /// Adds one server entry of `folder` to `entries`, storing its record as answered to a
     /// request sent at `sent_at`. The status folder's name in the mount root is the mount's
-    /// own and is never listed from the server.
+    /// own and is never listed from the server. A local entry of another kind at that name
+    /// wins, as in `lookup`: its unsaved data stays, and the conflict surfaces at its save.
     fn push_listed(
         &self,
         folder: &FsPath,
@@ -185,6 +186,15 @@ impl MountCore {
         }
         let child = folder.join(&meta.name)?;
         let name = meta.name.clone();
+        if let Some(local) = self.local_entry(&child)
+            && local.attr.kind != Kind::of(&meta)
+        {
+            entries.push(Listed {
+                name,
+                attr: local.attr,
+            });
+            return Ok(());
+        }
         let attr = self.record_meta(&child, meta, sent_at);
         entries.push(Listed { name, attr });
         Ok(())

@@ -67,8 +67,25 @@ impl InodeTable {
 
     /// The inode for a path, created on first sight. A path that changed kind remotely
     /// (a file replaced by a folder, or the reverse) is detached with everything below it
-    /// and gets a new number; the root keeps its number whatever it reports.
+    /// and gets a new number; the root keeps its number whatever it reports. A local entry
+    /// (a local folder, a pending create) keeps its inode and kind whatever the server
+    /// reports: local entries win, and a conflict surfaces at its save instead of silently
+    /// orphaning unsaved data.
     pub fn ino_for(&mut self, path: &FsPath, kind: Kind) -> Ino {
+        if let Some(&ino) = self.by_path.get(path)
+            && self
+                .by_ino
+                .get(&ino)
+                .is_some_and(|inode| inode.origin != Origin::Server)
+        {
+            return ino;
+        }
+        self.ino_of_kind(path, kind)
+    }
+
+    /// The inode of `path` with `kind`: an inode of another kind is detached with everything
+    /// below it, and the path gets a new number.
+    fn ino_of_kind(&mut self, path: &FsPath, kind: Kind) -> Ino {
         if let Some(&ino) = self.by_path.get(path) {
             if let Some(inode) = self.by_ino.get_mut(&ino)
                 && (inode.kind == kind || ino == ROOT_INO)
@@ -95,7 +112,7 @@ impl InodeTable {
     }
 
     pub fn add_local(&mut self, path: &FsPath, kind: Kind, origin: Origin) -> Ino {
-        let ino = self.ino_for(path, kind);
+        let ino = self.ino_of_kind(path, kind);
         if let Some(inode) = self.by_ino.get_mut(&ino) {
             inode.origin = origin;
             inode.orphaned = false;
@@ -340,6 +357,18 @@ mod tests {
         table.ino_for(&p("/a"), Kind::File);
         assert_eq!(table.find(&p("/a/x")), None);
         assert!(table.get(child).unwrap().orphaned);
+    }
+
+    #[test]
+    fn a_local_entry_keeps_its_inode_whatever_the_server_reports() {
+        let mut table = InodeTable::new(FsPath::root());
+        let folder = table.add_local(&p("/d"), Kind::Dir, Origin::LocalFolder);
+        let below = table.add_local(&p("/d/f"), Kind::File, Origin::PendingCreate);
+        assert_eq!(table.ino_for(&p("/d"), Kind::File), folder);
+        assert_eq!(table.ino_for(&p("/d/f"), Kind::Dir), below);
+        assert_eq!(table.get(folder).unwrap().kind, Kind::Dir);
+        assert!(!table.get(below).unwrap().orphaned);
+        assert_eq!(table.find(&p("/d/f")), Some(below));
     }
 
     #[test]

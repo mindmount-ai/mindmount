@@ -181,7 +181,9 @@ removes its own folder.
   on another client, or the reverse) gets a new number; the old inode is an orphan for its
   open handles, and a folder's children are orphaned with it. The kernel treats a number
   that comes back with another type as corruption and fails every handle on it with `EIO`.
-  The mount root keeps its number.
+  The mount root keeps its number. A local folder or a file not uploaded yet keeps its
+  number and kind whatever a listing reports at its path (local entries win, as in
+  `lookup`): its unsaved data stays, and the conflict surfaces when it is saved.
 - A listing never answers "not found" for a name that was not looked up.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
@@ -278,9 +280,10 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   its lock set, waits for the saves and creates already running below it, then takes
   InodeLocks. A save or create takes a path pass (it waits while a root is at or above its
   path) before its InodeLock. Nothing waits for a root or a pass while holding an
-  InodeLock; a rename's own saves take no pass. `open_for_write` takes no pass: its
-  commits only settle a pending append, which comes only from a gated save or a state
-  already in the rename's lock set.
+  InodeLock; a rename's own saves take no pass. Nothing takes a pass or starts a rename
+  while holding a pass: a nested pass would wait for a root that waits for the outer one.
+  `open_for_write` takes no pass: its commits only settle a pending append, which comes
+  only from a gated save or a state already in the rename's lock set.
 - **Append-only handles** (`O_APPEND`, as `>>` uses) do not load the content. They
   buffer only the new bytes and send them with the server's append operation. A handle
   that seeks or reads switches to the whole-file path (loading the content first).
@@ -301,7 +304,10 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     is discarded and logged, together with any truncate not yet saved.
 - After a successful upload, the new size, ETag and content go into the caches. The
   content copy runs in the background, so the new size and times are visible as soon as
-  the upload answers; a write during the copy leaves that version uncached.
+  the upload answers; a write during the copy leaves that version uncached. Copies of a
+  buffer (into the cache, into an upload body) read by position and never move the file
+  offset, which all its descriptors share, since two saves' copies may overlap; a copy
+  shorter than the saved size caches nothing, as a cached version is trusted unchecked.
 - **Large file work stays off the request threads.** Reading and hashing a buffer for its
   upload, copying an append buffer into a whole-file one, and copies into or out of the
   content cache run on Tokio's blocking pool: every kernel request is answered from the

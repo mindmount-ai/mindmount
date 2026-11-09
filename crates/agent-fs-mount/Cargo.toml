@@ -11,6 +11,7 @@ agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto" }
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+futures.workspace = true
 globset.workspace = true
 hex.workspace = true
 libc = "0.2.191"
@@ -19,7 +20,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "fs", "macros", "signal", "io-util"] }
-tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 

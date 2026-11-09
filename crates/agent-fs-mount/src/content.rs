@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::hash::Hash;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use agent_fs_proto::ids::{NodeId, Version};
 use agent_fs_proto::types::EntryMeta;
 use uuid::Uuid;
+
+/// A cache copy moves at most this much at a time (Concurrency model rule 6).
+const COPY_CHUNK_BYTES: usize = 1 << 20;
 
 /// What a cached file holds: a whole version, or one range chunk of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -192,9 +196,11 @@ impl ContentCache {
         self.store(key, bytes.len() as u64, |file| file.write_all(bytes))
     }
 
-    /// Copies `len` bytes of `source` from its start (a write buffer after an upload). The
-    /// source may change during the copy: `still_current` is asked after it, and when false
-    /// nothing is cached, so `key` never names bytes of another version.
+    /// Copies the first `len` bytes of `source` (a write buffer after an upload). The copy
+    /// reads by position and never moves the source's offset: copies of one buffer may
+    /// overlap, and every clone of a file shares that offset. A source shorter than `len`
+    /// fails the copy. The source may change during the copy: `still_current` is asked after
+    /// it, and when false nothing is cached, so `key` never names bytes of another version.
     pub fn insert_from(
         &self,
         key: ContentKey,
@@ -202,10 +208,8 @@ impl ContentCache {
         len: u64,
         still_current: impl FnOnce() -> bool,
     ) -> io::Result<File> {
-        let mut reader = source.try_clone()?;
-        reader.seek(SeekFrom::Start(0))?;
         self.store(key, len, |file| {
-            io::copy(&mut reader.take(len), file)?;
+            copy_prefix(source, len, file)?;
             if still_current() {
                 Ok(())
             } else {
@@ -262,8 +266,25 @@ impl ContentCache {
     }
 }
 
+/// Writes exactly the first `len` bytes of `source` to `target`, `COPY_CHUNK_BYTES` at a
+/// time, with positional reads.
+fn copy_prefix(source: &File, len: u64, target: &mut File) -> io::Result<()> {
+    let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
+    let mut copied = 0;
+    while copied < len {
+        let want = usize::try_from(len - copied)
+            .map_or(COPY_CHUNK_BYTES, |left| left.min(COPY_CHUNK_BYTES));
+        source.read_exact_at(&mut chunk[..want], copied)?;
+        target.write_all(&chunk[..want])?;
+        copied += want as u64;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     fn read_all(mut file: File) -> Vec<u8> {
@@ -352,6 +373,71 @@ mod tests {
         assert!(!cache.contains(&changed));
         assert_eq!(read_all(cache.get(&current).unwrap()), b"saved");
         assert_eq!(cache.used_bytes(), 5);
+    }
+
+    /// A source whose content is distinct at every offset, so a misplaced read shows.
+    fn numbered_source(dir: &std::path::Path, len: usize) -> (File, Vec<u8>) {
+        let content: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let mut source = tempfile::tempfile_in(dir).unwrap();
+        source.write_all(&content).unwrap();
+        (source, content)
+    }
+
+    /// Detached copies of one buffer may overlap, and every clone of a file shares its
+    /// offset: a copy reads by position and leaves the offset alone.
+    #[test]
+    fn a_copy_leaves_the_source_offset_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ContentCache::new(dir.path().join("c"), 1 << 20).unwrap();
+        let (mut source, content) = numbered_source(dir.path(), 1000);
+        source.seek(SeekFrom::Start(7)).unwrap();
+        let key = ContentKey::whole(NodeId::new_v4(), Version::new(1));
+
+        cache.insert_from(key, &source, 1000, || true).unwrap();
+
+        assert_eq!(source.stream_position().unwrap(), 7);
+        assert_eq!(read_all(cache.get(&key).unwrap()), content);
+    }
+
+    #[test]
+    fn overlapping_copies_of_one_source_both_cache_its_bytes() {
+        const LEN: usize = 3 << 20;
+        const ROUNDS: u64 = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ContentCache::new(dir.path().join("c"), 64 << 20).unwrap();
+        let (source, content) = numbered_source(dir.path(), LEN);
+        let node = NodeId::new_v4();
+        for round in 0..ROUNDS {
+            let keys = [
+                ContentKey::chunk(node, Version::new(1), round * 2),
+                ContentKey::chunk(node, Version::new(1), round * 2 + 1),
+            ];
+            std::thread::scope(|scope| {
+                for key in keys {
+                    let (cache, source) = (&cache, &source);
+                    scope.spawn(move || {
+                        let _ = cache.insert_from(key, source, LEN as u64, || true);
+                    });
+                }
+            });
+            for key in keys {
+                let cached = cache.get(&key).map(read_all);
+                assert!(cached.as_ref() == Some(&content), "round {round}: {key:?}");
+            }
+        }
+    }
+
+    /// The key is trusted without validation: a source shorter than `len` caches nothing.
+    #[test]
+    fn a_short_source_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ContentCache::new(dir.path().join("c"), 1024).unwrap();
+        let (source, _) = numbered_source(dir.path(), 5);
+        let key = ContentKey::whole(NodeId::new_v4(), Version::new(1));
+
+        assert!(cache.insert_from(key, &source, 9, || true).is_err());
+        assert!(!cache.contains(&key));
+        assert_eq!(cache.used_bytes(), 0);
     }
 
     #[test]

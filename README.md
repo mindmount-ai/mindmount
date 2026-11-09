@@ -393,7 +393,9 @@ How it behaves:
   problem is listed in `/.agent-fs/errors`. There are no conflict copies.
 - Within one mount, a reader sees writes that are not saved yet.
 - A file replaced by a folder (or the reverse) on another client shows as the new kind;
-  descriptors already open on the old file keep reading it and save nothing.
+  descriptors already open on the old file keep reading it and save nothing. A folder made
+  or a file created in this mount and not saved yet keeps its kind instead: its save then
+  fails with an error rather than losing the data.
 - The `mtime` and `ctime` of a change that waits for its save are the local change time.
   This mount keeps that time for the version it saved. Other mounts, and this mount after
   a restart, show the server's time, so `mtime` can differ across mounts and moves once

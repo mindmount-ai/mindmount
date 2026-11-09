@@ -274,6 +274,11 @@ mod tests {
             link_text(&p("/r/a/b/l"), &p("/elsewhere/x"), &p("/r")),
             "../../.agent-fs/outside-root/elsewhere/x"
         );
+        // A root more than one segment deep counts only the levels below it.
+        assert_eq!(
+            link_text(&p("/a/b/c/l"), &p("/x"), &p("/a/b")),
+            "../.agent-fs/outside-root/x"
+        );
     }
 
     #[test]
