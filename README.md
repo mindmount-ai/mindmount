@@ -408,7 +408,9 @@ How it behaves:
   twice. A `rename` or `unlink` of the file settles it first. After the last close
   unsaved written data is discarded and listed in `/.agent-fs/errors`.
 - Empty folders exist only in the mount until a file is written inside them.
-- Links appear as symlinks. They cannot be created through the mount.
+- Links appear as symlinks. They cannot be created through the mount. A link whose target
+  is outside the mount root (`--root`) reads as `[../…/].agent-fs/outside-root/<target>`,
+  which never resolves, so it can never reach a file on the host.
 - There are no executable bits: run scripts with their interpreter.
 - Some names are rejected when creating a path below the mount root and return `EPERM`:
   `node_modules`, `.venv`, `venv`, `__pycache__`, `.git`, `target`, `.tox`, `.mypy_cache`,

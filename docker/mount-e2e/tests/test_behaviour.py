@@ -11,8 +11,8 @@ import urllib.error
 
 import pytest
 
-from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, PAST_FRESHNESS_SECONDS, api, delta,
-                      editor_save, errors_of, get, put, requests_of, wait_until, write_batch)
+from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
+                      delta, editor_save, errors_of, get, put, requests_of, wait_until, write_batch)
 
 MIB = 1024 * 1024
 
@@ -236,6 +236,24 @@ def test_links_are_symlinks(folder):
     assert open(f"{MOUNT_A}{folder}/l/a.md").read() == "x"
     with pytest.raises(PermissionError):
         os.symlink("docs", f"{MOUNT_A}{folder}/l2")
+
+
+def test_a_link_outside_the_root_dangles_in_the_status_folder(folder):
+    put(f"{folder}/target.txt", "host must not see this")
+    put(f"/rooted{folder}/.keep", "")
+    api("POST", "/v1/links", {"path": f"/rooted{folder}/out", "target": f"{folder}/target.txt"})
+    link = f"{MOUNT_ROOTED}{folder}/out"
+    expected = f"../.agent-fs/outside-root{folder}/target.txt"
+
+    def readlink_answers_the_status_folder_text():
+        try:
+            return os.readlink(link) == expected
+        except FileNotFoundError:
+            return False
+
+    wait_until(readlink_answers_the_status_folder_text, timeout=PAST_FRESHNESS_SECONDS)
+    with pytest.raises(FileNotFoundError):
+        open(link)
 
 
 def test_the_workload_user_owns_entries_and_others_cannot_write(folder):

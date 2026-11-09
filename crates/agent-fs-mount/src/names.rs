@@ -23,6 +23,10 @@ pub const DEFAULT_REJECTED_NAMES: &[&str] = &[
 
 /// The name reserved for the status folder at the mount root.
 pub const STATUS_DIR_NAME: &str = ".agent-fs";
+/// The folder below the status folder that the text of a link outside the mount root points
+/// into. Nothing is ever found below the status folder, so such a link always dangles on the
+/// host (spec "Links").
+pub const OUTSIDE_ROOT_DIR_NAME: &str = "outside-root";
 /// Linux `NAME_MAX`.
 pub const MAX_NAME_BYTES_U32: u32 = 255;
 pub const MAX_NAME_BYTES: usize = MAX_NAME_BYTES_U32 as usize;

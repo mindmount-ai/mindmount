@@ -3,6 +3,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
 
+use crate::names::{OUTSIDE_ROOT_DIR_NAME, STATUS_DIR_NAME};
+
 /// An inode number the kernel knows a file by. Its own type, so an inode number is never
 /// passed where a file handle or an offset is expected (all three are `u64` to fuser).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -214,17 +216,23 @@ impl Opened {
     }
 }
 
-/// The `readlink` text for a link at `link` pointing at `target`: relative to the link's
-/// folder when the target is inside the mount root, else the absolute server path (the
-/// symlink then dangles; spec "Links").
+/// The `readlink` text for a link at `link` pointing at `target`, always relative to the
+/// link's folder. A target inside the mount root gets the path to it. A target outside the
+/// root gets a path into the status folder, `[../…/].agent-fs/outside-root/<target>`: an
+/// absolute server path could resolve to an unrelated file on the host, and nothing is ever
+/// found below the status folder, so the link always dangles (spec "Links").
 pub fn link_text(link: &FsPath, target: &FsPath, root: &FsPath) -> String {
-    if !target.is_same_or_descendant_of(root) {
-        return target.as_str().to_owned();
-    }
     let from: Vec<String> = link
         .parent()
         .map(|parent| parent.segments().map(str::to_owned).collect())
         .unwrap_or_default();
+    if !target.is_same_or_descendant_of(root) {
+        let depth_below_root = from.len().saturating_sub(root.segments().count());
+        let mut parts: Vec<&str> = vec![".."; depth_below_root];
+        parts.extend([STATUS_DIR_NAME, OUTSIDE_ROOT_DIR_NAME]);
+        parts.extend(target.segments());
+        return parts.join("/");
+    }
     let to: Vec<&str> = target.segments().collect();
     let common = from
         .iter()
@@ -257,10 +265,14 @@ mod tests {
     }
 
     #[test]
-    fn link_text_outside_the_root_is_absolute() {
+    fn link_text_outside_the_root_dangles_in_the_status_folder() {
         assert_eq!(
             link_text(&p("/r/l"), &p("/elsewhere/x"), &p("/r")),
-            "/elsewhere/x"
+            ".agent-fs/outside-root/elsewhere/x"
+        );
+        assert_eq!(
+            link_text(&p("/r/a/b/l"), &p("/elsewhere/x"), &p("/r")),
+            "../../.agent-fs/outside-root/elsewhere/x"
         );
     }
 

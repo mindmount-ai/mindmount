@@ -432,8 +432,17 @@ uploads happen").
 
 - Server links appear as **symlinks**, matching the server's `lstat`-style stat.
   `readlink` returns the target relative to the link's folder when the target is inside
-  the mount root; otherwise the symlink is dangling (choose `--root` to include link
-  targets).
+  the mount root.
+- A link whose target is outside the mount root (only possible with `--root`) must never
+  resolve on the host (owner decision H-2). An absolute server path would: the kernel
+  resolves it against the host's root, so `/etc/x` on the server would reach the host's
+  `/etc/x`. Its `readlink` text is instead relative and points into the status folder,
+  `[../…/].agent-fs/outside-root/<target without its leading slash>`, climbing one `..` per
+  folder between the mount root and the link. A link at `/l` under root `/r` to
+  `/elsewhere/x` reads `.agent-fs/outside-root/elsewhere/x`; one at `/a/b/l` reads
+  `../../.agent-fs/outside-root/elsewhere/x`. Lookups below the status folder answer
+  `ENOENT`, so the symlink always dangles while the server path stays visible. Choose a
+  wider `--root` to include link targets.
 - `symlink` and `link` (hard links) return `EPERM`: links are admin-managed.
 
 ### Permissions and modes

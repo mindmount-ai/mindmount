@@ -118,7 +118,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | ID | Severity | Area | Bug | Effect |
 |---|---|---|---|---|
 | H-1 | Medium | server | Blob grace is counted from the last claim, not from when the blob lost its last reference, so in-flight downloads and presigned URLs can lose their object | A download or presigned URL in flight can lose its object. No stored data is lost (both sweep statements re-check references). Held in PR #3. Proposed fix: `unreferenced_since` mark-then-sweep, needs a migration. |
-| H-2 | Medium | mount | A link whose target is outside the mount root becomes an absolute symlink into the host filesystem | A link to a path outside the mount root shows as an absolute symlink into the host file system. Only mounts with `--root` are affected. Decided: fix in the mount wave; a link to a target outside the root must never resolve on the host. |
+| H-2 | Medium | mount | **Fixed** (wave 6). A link whose target is outside the mount root becomes an absolute symlink into the host filesystem | A link to a path outside the mount root shows as an absolute symlink into the host file system. Only mounts with `--root` are affected. Decided: fix in the mount wave; a link to a target outside the root must never resolve on the host. |
 
 ## X: other known bugs
 
@@ -1581,6 +1581,8 @@ _Source: first pass, `server-store-b.md`_
 - confidence: medium (the race window needs a sweep to land during the read; the code path is certain)
 
 ### H-2: A link whose target is outside the mount root becomes an absolute symlink into the host filesystem
+
+**Status:** fixed in wave 6 (this commit): `readlink` of an out-of-root link answers `[../…/].agent-fs/outside-root/<target>`, which never resolves on the host; `attr::tests::link_text_outside_the_root_dangles_in_the_status_folder`, e2e `test_a_link_outside_the_root_dangles_in_the_status_folder`.
 
 **Where now:** `mount/src/attr.rs:217-223` `link_text` (returns the target as is when it is not under the root). Used at `core/mod.rs:293` (`attr_of`) and `core/lookup.rs:146` (`readlink`). Test `attr.rs:259-265`. Spec `docs/specs/2026-10-24-agent-fs-mount-design.md:409-415`
 
