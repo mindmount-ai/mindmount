@@ -1,10 +1,12 @@
 //! How API commands print. A command builds a value and hands it to the `Printer`; the
 //! printer alone reads `--json`, so a command sends the same requests in both modes.
 
+use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 
-use agent_fs_client::ClientError;
+use agent_fs_client::{ClientError, UnrecognizedError};
 use agent_fs_proto::api::TruncatedReason;
+use agent_fs_proto::error::ApiError;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use serde::Serialize;
@@ -18,6 +20,24 @@ pub trait Text {
     /// as fields.
     fn notices(&self) -> Vec<String> {
         Vec::new()
+    }
+}
+
+/// A name or path as text output prints it: a control character becomes its escape (`\n`,
+/// `\u{1b}`), so one record stays one line and a name cannot drive the terminal. `--json` has
+/// the exact name. Other text, a backslash or non-ASCII letters included, is unchanged.
+pub struct Escaped<'a>(pub &'a str);
+
+impl fmt::Display for Escaped<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for character in self.0.chars() {
+            if character.is_control() {
+                write!(formatter, "{}", character.escape_default())?;
+            } else {
+                formatter.write_char(character)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -102,15 +122,19 @@ impl Printer {
     }
 
     fn render_error(&self, error: &anyhow::Error, out: &mut dyn Write) -> io::Result<()> {
-        let api_error = match error.downcast_ref::<ClientError>() {
+        let server_error = match error.downcast_ref::<ClientError>() {
             Some(ClientError::Api {
                 error: Some(api), ..
-            }) => Some(api),
+            }) => Some(ServerError::Known(api)),
+            Some(ClientError::Api {
+                unrecognized: Some(unrecognized),
+                ..
+            }) => Some(ServerError::Unrecognized(unrecognized)),
             _ => None,
         };
-        match (self.json, api_error) {
-            (true, Some(api)) => {
-                serde_json::to_writer(&mut *out, api)?;
+        match (self.json, server_error) {
+            (true, Some(server_error)) => {
+                serde_json::to_writer(&mut *out, &server_error)?;
                 writeln!(out)
             }
             (true, None) => {
@@ -121,10 +145,24 @@ impl Printer {
                 serde_json::to_writer(&mut *out, &body)?;
                 writeln!(out)
             }
-            (false, Some(api)) => writeln!(out, "{}: {}", api.code, api.message),
+            (false, Some(ServerError::Known(api))) => {
+                writeln!(out, "{}: {}", api.code, api.message)
+            }
+            (false, Some(ServerError::Unrecognized(other))) => {
+                writeln!(out, "{}: {}", other.code, other.message)
+            }
             (false, None) => writeln!(out, "error: {error:#}"),
         }
     }
+}
+
+/// An error body the server sent: one this client's `ApiError` reads, or one with a code it
+/// does not know.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ServerError<'a> {
+    Known(&'a ApiError),
+    Unrecognized(&'a UnrecognizedError),
 }
 
 /// The `code` of an error that did not come from the server (connection, timeout, I/O).
@@ -196,8 +234,8 @@ pub struct Written(pub EntryMeta);
 impl Text for Written {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         match self.0.version {
-            Some(version) => writeln!(out, "{} (version {version})", self.0.path),
-            None => writeln!(out, "{} (version unknown)", self.0.path),
+            Some(version) => writeln!(out, "{} (version {version})", Escaped(self.0.path.as_str())),
+            None => writeln!(out, "{} (version unknown)", Escaped(self.0.path.as_str())),
         }
     }
 }
@@ -276,13 +314,47 @@ pub(crate) mod tests {
         anyhow::Error::new(ClientError::Api {
             status: 404,
             error: Some(serde_json::from_value(body).unwrap()),
+            unrecognized: None,
         })
+    }
+
+    #[test]
+    fn an_unrecognized_error_prints_its_code_and_message() {
+        let error = anyhow::Error::new(ClientError::Api {
+            status: 409,
+            error: None,
+            unrecognized: Some(Box::new(UnrecognizedError {
+                code: "brand_new_code".into(),
+                message: "the newer reason".into(),
+                request_id: Some("r1".into()),
+            })),
+        });
+        assert_eq!(
+            rendered_error(false, &error),
+            "brand_new_code: the newer reason\n"
+        );
+        let json: serde_json::Value = serde_json::from_str(&rendered_error(true, &error)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "code": "brand_new_code", "message": "the newer reason", "request_id": "r1"
+            })
+        );
     }
 
     fn rendered_error(json: bool, error: &anyhow::Error) -> String {
         let mut out = Vec::new();
         Printer::new(json).render_error(error, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn control_characters_are_escaped_and_other_text_is_not() {
+        assert_eq!(
+            Escaped("a\nb\tc\u{1b}[31m").to_string(),
+            "a\\nb\\tc\\u{1b}[31m"
+        );
+        assert_eq!(Escaped("caf\u{e9} a\\b").to_string(), "caf\u{e9} a\\b");
     }
 
     #[test]

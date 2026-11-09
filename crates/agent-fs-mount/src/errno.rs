@@ -123,7 +123,7 @@ impl From<Op> for LoggedOp {
 pub fn errno_for(error: &ClientError, op: Op) -> Errno {
     match error {
         ClientError::Timeout => Errno::ETIMEDOUT,
-        ClientError::Api { status, error } => api_errno(*status, error.as_ref(), op),
+        ClientError::Api { status, error, .. } => api_errno(*status, error.as_ref(), op),
         // The token file is unreadable or holds no usable token: the mount cannot act.
         ClientError::TokenFile(_) | ClientError::InvalidToken => Errno::EACCES,
         ClientError::Http(_)
@@ -207,6 +207,7 @@ mod tests {
                 request_id: String::new(),
                 item_index: None,
             }),
+            unrecognized: None,
         }
     }
 

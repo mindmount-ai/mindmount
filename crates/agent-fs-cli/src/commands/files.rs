@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use agent_fs_client::Client;
 use agent_fs_client::reqwest::Body;
+use agent_fs_client::{Client, WriteOptions};
 use agent_fs_proto::api::{
     DeleteFolderResponse, EditRequest, LookupRequest, LookupResponse, MoveResponse,
     SetMetadataRequest, TreeResponse,
@@ -16,7 +16,7 @@ use clap::Subcommand;
 use tokio_util::io::ReaderStream;
 
 use super::{Respond, STDIN_MARKER};
-use crate::output::{Done, Printer, Text, Written, truncated_notice};
+use crate::output::{Done, Escaped, Printer, Text, Written, truncated_notice};
 
 #[derive(Subcommand)]
 pub enum FileCommand {
@@ -102,6 +102,15 @@ pub enum MetaCommand {
     },
 }
 
+/// The length to send for a local file: only a non-empty regular file's. A FIFO, a process
+/// substitution (`/dev/fd/N`) or a device has no meaningful length, and a `/proc` file is a
+/// regular file that reports 0 whatever it holds, so these are uploaded as stdin is, with an
+/// unknown length; a truly empty file loses nothing by going that way. A file that grows
+/// while it is sent is uploaded up to its length at open, as with `curl -T`.
+fn known_length(metadata: &std::fs::Metadata) -> Option<u64> {
+    (metadata.is_file() && metadata.len() > 0).then_some(metadata.len())
+}
+
 fn parse_json(raw: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(raw).map_err(|error| format!("not JSON: {error}"))
 }
@@ -118,15 +127,29 @@ impl Respond for FileCommand {
             }
             Self::Cat { paths, at } => super::cat::cat(client, printer, paths, at).await,
             Self::Put { local, remote } => {
-                let body = if local.as_os_str() == STDIN_MARKER {
-                    Body::wrap_stream(ReaderStream::new(tokio::io::stdin()))
-                } else {
-                    let file = tokio::fs::File::open(&local)
-                        .await
-                        .with_context(|| format!("cannot open local file {}", local.display()))?;
-                    Body::wrap_stream(ReaderStream::new(file))
+                if local.as_os_str() == STDIN_MARKER {
+                    let body = Body::wrap_stream(ReaderStream::new(tokio::io::stdin()));
+                    return printer.print(&Written(client.put(&remote, body, None).await?));
+                }
+                let file = tokio::fs::File::open(&local)
+                    .await
+                    .with_context(|| format!("cannot open local file {}", local.display()))?;
+                let metadata = file
+                    .metadata()
+                    .await
+                    .with_context(|| format!("cannot read local file {}", local.display()))?;
+                let body = Body::wrap_stream(ReaderStream::new(file));
+                let written = match known_length(&metadata) {
+                    Some(length) => {
+                        let opts = WriteOptions {
+                            content_length: Some(length),
+                            ..WriteOptions::default()
+                        };
+                        client.put_with(&remote, body, &opts).await?
+                    }
+                    None => client.put(&remote, body, None).await?,
                 };
-                printer.print(&Written(client.put(&remote, body, None).await?))
+                printer.print(&Written(written))
             }
             Self::Mv {
                 from,
@@ -217,7 +240,12 @@ impl Text for ListResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
-            writeln!(out, "{}\t{size}\t{}", entry.kind, entry.name)?;
+            writeln!(
+                out,
+                "{}\t{size}\t{}",
+                entry.kind,
+                Escaped(entry.name.as_str())
+            )?;
         }
         Ok(())
     }
@@ -231,7 +259,7 @@ impl Text for MoveResponse {
 
 impl Text for EntryMeta {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
-        writeln!(out, "path\t{}", self.path)?;
+        writeln!(out, "path\t{}", Escaped(self.path.as_str()))?;
         writeln!(out, "kind\t{}", self.kind)?;
         let optional: [(&str, Option<String>); 12] = [
             ("size_bytes", self.size_bytes.map(|v| v.to_string())),
@@ -255,7 +283,7 @@ impl Text for EntryMeta {
         ];
         for (name, value) in optional {
             if let Some(value) = value {
-                writeln!(out, "{name}\t{value}")?;
+                writeln!(out, "{name}\t{}", Escaped(&value))?;
             }
         }
         writeln!(out, "implicit\t{}", self.implicit)?;
@@ -269,9 +297,11 @@ impl Text for TreeResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let indent = TREE_INDENT.repeat(entry.depth.saturating_sub(1) as usize);
-            let name = entry.path.name();
+            let name = Escaped(entry.path.name());
             match (&entry.link_target, entry.kind) {
-                (Some(target), _) => writeln!(out, "{indent}{name} -> {target}")?,
+                (Some(target), _) => {
+                    writeln!(out, "{indent}{name} -> {}", Escaped(target.as_str()))?
+                }
                 (None, NodeKind::Dir) => writeln!(out, "{indent}{name}/")?,
                 (None, _) => writeln!(out, "{indent}{name}")?,
             }
@@ -283,7 +313,7 @@ impl Text for TreeResponse {
         let cut_folders = self
             .more
             .iter()
-            .map(|folder| format!("{folder}: more entries than --per-dir"));
+            .map(|folder| format!("{}: more entries than --per-dir", Escaped(folder.as_str())));
         cut_folders
             .chain(self.truncated_reason.map(truncated_notice))
             .collect()
@@ -300,7 +330,12 @@ impl Text for LookupResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
-            writeln!(out, "{}\t{size}\t{}", entry.kind, entry.path)?;
+            writeln!(
+                out,
+                "{}\t{size}\t{}",
+                entry.kind,
+                Escaped(entry.path.as_str())
+            )?;
         }
         Ok(())
     }
@@ -315,6 +350,26 @@ mod tests {
     use crate::output::tests::{assert_json_round_trip, entry_wire, noticed};
 
     #[test]
+    fn only_a_regular_file_has_a_known_length() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"hello").unwrap();
+        assert_eq!(known_length(&file.as_file().metadata().unwrap()), Some(5));
+        let device = std::fs::metadata("/dev/null").unwrap();
+        assert_eq!(known_length(&device), None);
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(known_length(&empty.as_file().metadata().unwrap()), None);
+    }
+
+    /// A `/proc` file is a regular file that reports a length of 0 whatever it holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_file_has_no_known_length() {
+        let status = std::fs::metadata("/proc/self/status").unwrap();
+        assert!(status.is_file());
+        assert_eq!(known_length(&status), None);
+    }
+
+    #[test]
     fn ls_prints_kind_size_and_name() {
         let mut file = EntryMeta::implicit_dir(FsPath::parse("/d/a.md").unwrap(), true);
         file.kind = NodeKind::File;
@@ -327,6 +382,22 @@ mod tests {
         assert_eq!(
             crate::output::tests::printed(false, &listing),
             "file\t3\ta.md\ndir\t-\tsub\n"
+        );
+    }
+
+    #[test]
+    fn a_listing_escapes_control_characters_in_names() {
+        let mut file = EntryMeta::implicit_dir(FsPath::parse("/d/a").unwrap(), true);
+        file.kind = NodeKind::File;
+        file.size_bytes = Some(1);
+        file.name = "x\n/etc/passwd".into();
+        let listing = ListResponse {
+            entries: vec![file],
+            next_cursor: None,
+        };
+        assert_eq!(
+            crate::output::tests::printed(false, &listing),
+            "file\t1\tx\\n/etc/passwd\n"
         );
     }
 

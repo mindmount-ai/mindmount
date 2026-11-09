@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_fs_proto::wire::{
-    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, PRINCIPAL_HEADER, TENANT_HEADER,
+    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, NOT_STARTED_HEADER, PRINCIPAL_HEADER, TENANT_HEADER,
 };
 use bytes::Bytes;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::auth::{Auth, AuthState, TokenFile};
@@ -20,6 +21,8 @@ use crate::error::{ClientError, Result};
 const MIN_JITTER_FACTOR: f64 = 0.5;
 /// An `f64` holds this many bits exactly.
 const UNIT_BITS: u32 = 53;
+/// The longest `Retry-After` a not-started retry waits, so a server cannot hold the caller.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 impl RetryPolicy {
     /// The pause before each retry in turn: the `schedule`, each pause jittered.
@@ -53,6 +56,10 @@ fn random_unit() -> f64 {
 pub(crate) enum Retry {
     Yes,
     No,
+    /// Only after a `503` that says the request did not start (`NOT_STARTED_HEADER`), then
+    /// after at least its `Retry-After`: for a write that cannot carry a key, which any other
+    /// failure may have applied.
+    NotStarted,
 }
 
 impl Retry {
@@ -70,11 +77,15 @@ pub(crate) enum Deadline {
     Metadata,
     /// The whole attempt within `search_timeout`.
     Search,
-    /// The whole attempt within `request_timeout` plus `length` at the minimum upload rate;
-    /// unbounded when the length is unknown.
+    /// The whole attempt within `request_timeout` plus `length` at the minimum upload rate.
+    /// When the length is unknown, unbounded while the body is still being sent; then the
+    /// answer within `queued_timeout` (`Client::send_streamed_upload`).
     Upload { length: Option<u64> },
     /// The headers, and then each body chunk, within `stall_timeout`.
     Stall,
+    /// The whole attempt within `queued_timeout`: the server may hold the request until a
+    /// slot frees.
+    Queued,
 }
 
 /// How an endpoint's request is sent: whether it is retried, and how long it may take.
@@ -112,6 +123,13 @@ impl Call {
             deadline: Deadline::Stall,
         }
     }
+
+    pub(crate) fn queued(retry: Retry) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Queued,
+        }
+    }
 }
 
 pub(crate) trait IdempotentExt {
@@ -147,17 +165,35 @@ impl Buffered {
 /// What one attempt produced, as far as retrying is concerned.
 pub(crate) trait Answer {
     fn status(&self) -> StatusCode;
+    fn headers(&self) -> &HeaderMap;
 }
 
 impl Answer for Response {
     fn status(&self) -> StatusCode {
         Response::status(self)
     }
+
+    fn headers(&self) -> &HeaderMap {
+        Response::headers(self)
+    }
 }
 
 impl Answer for Buffered {
     fn status(&self) -> StatusCode {
         self.status
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+}
+
+/// Whether `retry` lets `outcome` be sent again.
+fn may_retry<T: Answer>(retry: Retry, outcome: &Result<T>) -> bool {
+    match retry {
+        Retry::Yes => is_transient(outcome),
+        Retry::NotStarted => is_not_started(outcome),
+        Retry::No => false,
     }
 }
 
@@ -174,12 +210,41 @@ fn is_transient<T: Answer>(outcome: &Result<T>) -> bool {
     }
 }
 
+/// A `503` the server marked as sent before the request started. Any other failure, a
+/// timeout included, may come after the request was applied.
+fn is_not_started<T: Answer>(outcome: &Result<T>) -> bool {
+    outcome.as_ref().is_ok_and(|answer| {
+        answer.status() == StatusCode::SERVICE_UNAVAILABLE
+            && answer
+                .headers()
+                .get(NOT_STARTED_HEADER)
+                .is_some_and(|value| value == "true")
+    })
+}
+
+/// The answer's `Retry-After` in whole seconds, up to `MAX_RETRY_AFTER`. An HTTP date or a
+/// malformed value is ignored.
+fn retry_after<T: Answer>(outcome: &Result<T>) -> Option<Duration> {
+    let seconds: u64 = outcome
+        .as_ref()
+        .ok()?
+        .headers()
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+}
+
 /// The agent-fs HTTP client. Reads and searches are retried on transient failures (a refused or
 /// dropped connection, a timeout, a `5xx`) as `ClientConfig::retry` allows. A write is retried
 /// only when it carries an idempotency key and its body can be sent again: a streamed body is
 /// sent once. A write without a key is sent once: after a lost success, its retry would answer
-/// with a false `404`, `409` or `412`. A non-success status is `ClientError::Api`, with the
-/// server's `ApiError` body when it sent one.
+/// with a false `404`, `409` or `412`. The exception is `edit` and `write_batch`, sent again
+/// when the server says the request did not start. A non-success status is
+/// `ClientError::Api`, with the server's `ApiError` body when it sent one.
 #[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -249,15 +314,23 @@ impl Client {
                 length
                     .map(|length| self.config.request_timeout + Duration::from_secs(length / rate))
             }
+            Deadline::Queued => Some(self.config.queued_timeout),
             Deadline::Stall => None,
         }
+    }
+
+    /// How long each chunk of a response body may take to arrive.
+    pub(crate) fn stall_timeout(&self) -> Duration {
+        self.config.stall_timeout
     }
 
     /// The deadline `deadline` sets for the response headers, if any.
     fn header_deadline(&self, deadline: Deadline) -> Option<Duration> {
         match deadline {
             Deadline::Stall => Some(self.config.stall_timeout),
-            Deadline::Metadata | Deadline::Search | Deadline::Upload { .. } => None,
+            Deadline::Metadata | Deadline::Search | Deadline::Upload { .. } | Deadline::Queued => {
+                None
+            }
         }
     }
 
@@ -292,8 +365,8 @@ impl Client {
     }
 
     /// The attempt loop: `finish` turns a response into the caller's answer within the
-    /// attempt, so its failures are retried too. Retries transient failures when `call`
-    /// allows and the body can be sent again, and reads the token file again once after a
+    /// attempt, so its failures are retried too. Retries the failures `call.retry` names when
+    /// the body can be sent again, and reads the token file again once after a
     /// `401`.
     pub(crate) async fn attempts<T, F, Fut>(
         &self,
@@ -316,7 +389,7 @@ impl Client {
             .as_ref()
             .is_some_and(|request| request.try_clone().is_some());
         let retries = match (call.retry, replayable) {
-            (Retry::Yes, true) => self.config.retry.attempts.saturating_sub(1),
+            (Retry::Yes | Retry::NotStarted, true) => self.config.retry.attempts.saturating_sub(1),
             _ => 0,
         };
         let mut pauses = self
@@ -343,9 +416,15 @@ impl Client {
                 Ok(response) => finish(response).await,
                 Err(error) => Err(error),
             };
-            if is_transient(&outcome)
-                && let Some(pause) = pauses.next()
+            if may_retry(call.retry, &outcome)
+                && let Some(backoff) = pauses.next()
             {
+                // Only a not-started retry waits for `Retry-After`: every other retry keeps
+                // its backoff, which the mount's retry timing is built on.
+                let pause = match call.retry {
+                    Retry::NotStarted => backoff.max(retry_after(&outcome).unwrap_or_default()),
+                    Retry::Yes | Retry::No => backoff,
+                };
                 tokio::time::sleep(pause).await;
                 continue;
             }
@@ -370,13 +449,51 @@ impl Client {
         .map_err(ClientError::from)
     }
 
-    pub(crate) async fn checked(response: Response) -> Result<Response> {
+    /// `response` if it succeeded, else the server's error. The error body is read under the
+    /// stall timeout, so a server that stalls in it cannot hold the caller; an unread body
+    /// reports as none.
+    pub(crate) async fn checked(&self, response: Response) -> Result<Response> {
         if response.status().is_success() {
             return Ok(response);
         }
         let status = response.status();
-        let body = response.bytes().await.unwrap_or_default();
+        let body = read_body(response, self.config.stall_timeout)
+            .await
+            .unwrap_or_default();
         Err(ClientError::from_response(status, &body))
+    }
+
+    /// Sends an upload of unknown length once, with no deadline while its body is being sent
+    /// (a slow pipe is not cut), and then requires the answer within `queued_timeout` of
+    /// `ended`, the body's end: the server may hold the upload until an upload slot frees,
+    /// but a server that never answers cannot hold the caller. The answer's body then arrives
+    /// chunk by chunk within `stall_timeout`. Not retried, since the body cannot be sent again.
+    pub(crate) async fn send_streamed_upload<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+        ended: oneshot::Receiver<()>,
+    ) -> Result<T> {
+        let mut request = builder.build()?;
+        AuthState::new(self.token_file.as_deref()).apply(&mut request)?;
+        let answer_deadline = async {
+            // A dropped sender also means the body is over.
+            let _ = ended.await;
+            tokio::time::sleep(self.config.queued_timeout).await;
+        };
+        let response = tokio::select! {
+            response = self.http.execute(request) => response?,
+            () = answer_deadline => return Err(ClientError::Timeout),
+        };
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_body(response, self.config.stall_timeout).await?;
+        let answer = Buffered {
+            status,
+            headers,
+            body,
+        }
+        .checked()?;
+        serde_json::from_slice(&answer.body).map_err(decode_error::<T>)
     }
 
     pub(crate) async fn json<T: DeserializeOwned>(
@@ -400,7 +517,7 @@ impl Client {
 }
 
 /// The whole body, where every chunk must arrive within `stall_timeout`.
-async fn read_body(mut response: Response, stall_timeout: Duration) -> Result<Bytes> {
+pub(crate) async fn read_body(mut response: Response, stall_timeout: Duration) -> Result<Bytes> {
     let mut body = Vec::new();
     while let Some(chunk) = tokio::time::timeout(stall_timeout, response.chunk())
         .await
@@ -413,7 +530,7 @@ async fn read_body(mut response: Response, stall_timeout: Duration) -> Result<By
 
 /// A `Decode` error for a body read as `T`. The type is named without module paths, so the
 /// message stays short and does not leak crate layout.
-fn decode_error<T>(source: serde_json::Error) -> ClientError {
+pub(crate) fn decode_error<T>(source: serde_json::Error) -> ClientError {
     ClientError::Decode {
         what: short_type_name(std::any::type_name::<T>()),
         source,
@@ -522,6 +639,25 @@ mod tests {
             "every run paused the same: {:?}",
             runs[0]
         );
+    }
+
+    fn answer_with_retry_after(value: &str) -> Result<Buffered> {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, value.parse().unwrap());
+        Ok(Buffered {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            body: Bytes::new(),
+        })
+    }
+
+    #[test]
+    fn retry_after_takes_whole_seconds_up_to_the_cap() {
+        let parsed = |value| retry_after(&answer_with_retry_after(value));
+        assert_eq!(parsed("2"), Some(Duration::from_secs(2)));
+        assert_eq!(parsed("3600"), Some(MAX_RETRY_AFTER));
+        assert_eq!(parsed("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parsed("soon"), None);
     }
 
     #[test]

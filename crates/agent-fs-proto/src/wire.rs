@@ -21,6 +21,9 @@ pub const CONTEXT_HEADER: &str = "x-agent-fs-context";
 pub const METADATA_HEADER: &str = "x-agent-fs-metadata";
 pub const EXTERNAL_KEY_HEADER: &str = "x-agent-fs-external-key";
 pub const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+/// `true` on a `503` the server sent before the handler started: the request did nothing, so
+/// a client may send it again even when it is not idempotent.
+pub const NOT_STARTED_HEADER: &str = "x-agent-fs-not-started";
 
 pub mod routes {
     /// Prefix of a file URL; the percent-encoded file path follows it.

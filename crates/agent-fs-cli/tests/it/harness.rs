@@ -86,6 +86,7 @@ impl Fs {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-fs"));
         command
             .env_remove("AGENT_FS_TOKEN")
+            .env_remove("AGENT_FS_TOKEN_FILE")
             .env_remove("AGENT_FS_SERVER")
             .env_remove("AGENT_FS_TENANT")
             .args([

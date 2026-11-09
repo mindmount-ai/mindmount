@@ -3,6 +3,7 @@ use crate::common;
 use agent_fs_proto::api::TenantSettings;
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_server::store::access::OUTSIDE_PATHS;
+use agent_fs_server::store::settings;
 use common::TestApp;
 use reqwest::Method;
 
@@ -170,4 +171,75 @@ async fn put_settings(app: &TestApp, settings: &TenantSettings) -> reqwest::Resp
         .send()
         .await
         .unwrap()
+}
+
+fn etag_of(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .unwrap_or_else(|| panic!("no ETag on {}", response.url()))
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn put_settings_if_match(
+    app: &TestApp,
+    settings: &TenantSettings,
+    etag: &str,
+) -> reqwest::Response {
+    app.root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .header(reqwest::header::IF_MATCH, etag)
+        .json(settings)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A settings conflict names the settings, not a file.
+const SETTINGS_CHANGED: &str = "settings changed since they were read";
+
+/// Settings carry a tag; a PUT with a tag that no longer names them is refused (B-21).
+#[tokio::test]
+async fn settings_carry_an_etag_and_a_stale_if_match_is_refused() {
+    let app = TestApp::spawn().await;
+    let read = app
+        .root()
+        .request(Method::GET, "/v1/tenant/settings")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), 200);
+    let first = etag_of(&read);
+
+    let stored = put_settings_if_match(&app, &inline_limit(10), &first).await;
+    assert_eq!(stored.status(), 200);
+    let second = etag_of(&stored);
+    assert_ne!(second, first);
+
+    let stale = put_settings_if_match(&app, &inline_limit(20), &first).await;
+    let refused = common::assert_refused(stale, 412, ErrorCode::VersionConflict).await;
+    assert_eq!(refused.message, SETTINGS_CHANGED);
+    assert_eq!(stored_settings(&app).await, inline_limit(10));
+
+    assert_eq!(put_settings(&app, &inline_limit(30)).await.status(), 200);
+    assert_eq!(stored_settings(&app).await, inline_limit(30));
+}
+
+/// The swap is in the UPDATE itself: a write against JSON that another admin replaced after
+/// the tag check is refused, not applied (B-21).
+#[tokio::test]
+async fn a_settings_swap_against_replaced_json_is_refused() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    let (_, read) = settings::get_stored(&app.state.db, tenant).await.unwrap();
+    assert_eq!(put_settings(&app, &inline_limit(10)).await.status(), 200);
+
+    let refused = settings::put(&app.state, tenant, "root", &inline_limit(20), Some(&read))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::VersionConflict);
+    assert_eq!(refused.message, SETTINGS_CHANGED);
+    assert_eq!(stored_settings(&app).await, inline_limit(10));
 }

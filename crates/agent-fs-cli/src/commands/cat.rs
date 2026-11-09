@@ -3,14 +3,12 @@
 
 use std::io::{self, Write};
 
-use agent_fs_client::Client;
-use agent_fs_client::reqwest::Response;
 use agent_fs_client::reqwest::header::{CONTENT_TYPE, ETAG};
+use agent_fs_client::{Client, Download};
 use agent_fs_proto::ids::ChangeId;
 use agent_fs_proto::path::FsPath;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use futures::StreamExt;
 use serde::Serialize;
 
 use crate::output::{Printer, Reported, StdoutClosed, stdout_error};
@@ -55,9 +53,9 @@ impl CatFile {
         }
     }
 
-    async fn read(path: FsPath, response: Response) -> anyhow::Result<Self> {
+    async fn read(path: FsPath, download: Download) -> anyhow::Result<Self> {
         let header = |name| {
-            response
+            download
                 .headers()
                 .get(name)
                 .and_then(|value| value.to_str().ok())
@@ -65,7 +63,7 @@ impl CatFile {
         };
         let etag = header(ETAG);
         let media_type = header(CONTENT_TYPE);
-        let bytes = response.bytes().await?;
+        let bytes = download.bytes().await?;
         Ok(Self::new(path, etag, media_type, &bytes))
     }
 }
@@ -80,12 +78,12 @@ pub async fn cat(
     let mut read = Vec::new();
     let mut failed = false;
     for path in paths {
-        let response = match at {
+        let download = match at {
             Some(change_id) => client.read_at(&path, ChangeId::new(change_id)).await,
             None => client.read_response(&path).await,
         };
-        let response = match response {
-            Ok(response) => response,
+        let download = match download {
+            Ok(download) => download,
             Err(error) => {
                 printer.error(&error.into());
                 failed = true;
@@ -95,11 +93,11 @@ pub async fn cat(
         // A body that fails mid-read is a failing path like any other; in text mode the
         // bytes already streamed stay on stdout, as with Unix `cat`.
         let body = if printer.is_json() {
-            CatFile::read(path, response)
+            CatFile::read(path, download)
                 .await
                 .map(|file| read.push(file))
         } else {
-            stream_to_stdout(response).await
+            stream_to_stdout(download).await
         };
         if let Err(error) = body {
             // Nobody reads the next paths either; an earlier failure must still show in the exit code.
@@ -125,11 +123,10 @@ pub async fn cat(
     Ok(())
 }
 
-async fn stream_to_stdout(response: Response) -> anyhow::Result<()> {
-    let mut stream = response.bytes_stream();
+async fn stream_to_stdout(mut download: Download) -> anyhow::Result<()> {
     let mut out = io::stdout().lock();
-    while let Some(chunk) = stream.next().await {
-        out.write_all(&chunk?).map_err(stdout_error)?;
+    while let Some(chunk) = download.chunk().await? {
+        out.write_all(&chunk).map_err(stdout_error)?;
     }
     out.flush().map_err(stdout_error)?;
     Ok(())

@@ -12,7 +12,6 @@ use agent_fs_proto::ids::ChangeId;
 use agent_fs_proto::types::NodeKind;
 use agent_fs_proto::wire::TreeQuery;
 use common::{TestApp, p};
-use futures::StreamExt;
 
 fn root(app: &TestApp) -> Client {
     Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
@@ -132,13 +131,9 @@ async fn restore_brings_back_an_old_version_that_read_at_also_serves() {
     let oldest = versions.versions.last().unwrap().change_id;
 
     let mut old = Vec::new();
-    let mut stream = fs
-        .read_at(&p("/n/plan.md"), oldest)
-        .await
-        .unwrap()
-        .bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        old.extend_from_slice(&chunk.unwrap());
+    let mut download = fs.read_at(&p("/n/plan.md"), oldest).await.unwrap();
+    while let Some(chunk) = download.chunk().await.unwrap() {
+        old.extend_from_slice(&chunk);
     }
     assert_eq!(old, b"first");
 

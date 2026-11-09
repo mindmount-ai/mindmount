@@ -37,8 +37,8 @@ Out of scope:
 ## Commands
 
 `*` marks a command that exists today. Paths are absolute agent-fs paths (`FsPath`).
-Every command accepts the global connection options (`--server`, `--token`, `--tenant`)
-and `--json`.
+Every command accepts the global connection options (`--server`, `--token`, `--token-file`, `--tenant`)
+and `--json`. `--token-file` (`AGENT_FS_TOKEN_FILE`) conflicts with `--token` / `AGENT_FS_TOKEN`.
 
 ### Files and folders
 
@@ -82,7 +82,7 @@ All of these need `fs:admin`, except `acl readable`, which needs only `fs:read`.
 | `anchor set <path> [--snapshots on\|off\|inherit]` | `PUT /v1/anchors` | Default `inherit`. |
 | `anchor rm <path>` | `DELETE /v1/anchors` | |
 | `settings get` | `GET /v1/tenant/settings` | |
-| `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` | Changes only the named keys (see "settings set"). |
+| `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` with `If-Match` | Changes only the named keys (see "settings set"). |
 
 ### ACL entry syntax
 
@@ -103,14 +103,15 @@ default. Sending only the named keys would silently reset the others, and resett
 `snapshot_keep_last` or `snapshot_retention_days` can make the next pruning delete
 snapshots. So `settings set`:
 
-1. reads the current settings (`GET`);
+1. reads the current settings and their `ETag` (`GET`);
 2. changes only the named keys; `<key>=default` clears that override;
-3. writes the result (`PUT`) and prints it.
+3. writes the result (`PUT` with `If-Match`) and prints it.
 
 Keys are the `TenantSettings` fields. An unknown key or a value that does not parse is a
-usage error, before any request. Two admins changing settings at the same moment can lose
-one change between the `GET` and the `PUT`; the route has no `If-Match`, and settings
-change rarely, so the CLI does not guard against this.
+usage error, before any request. When another admin changes the settings between the `GET`
+and the `PUT`, the `PUT` is refused (`412`) and `settings set` starts again from step 1, at
+most 3 rounds (`Client::update_tenant_settings`): the named keys are absolute values, so
+re-applying them on top of the other change keeps both.
 
 ## Output
 
@@ -142,7 +143,9 @@ Rules:
   return a small CLI struct naming what happened, for example `{"deleted": "/a.txt"}`,
   so `--json` always prints a JSON document.
 - **Text form:** one record per line, tab-separated fields, as `ls` and `log` print
-  today. Existing commands keep their current text output.
+  today. Existing commands keep their current text output. Text output prints a control
+  character in a name as its escape (`\n`, `\u{1b}`), so one record stays one line;
+  `--json` has the exact names.
 - **Truncated results** (`grep`, `glob`, `tree`, `log`): the JSON carries the server's
   `truncated_reason` / `complete` / `next_cursor` fields. The text form prints the records
   on stdout and one note on stderr, as `grep` and `log` do today.

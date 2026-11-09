@@ -85,7 +85,9 @@ or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs` is not in
 ## CLI
 
 The `agent-fs` binary talks to the server at `--server` / `AGENT_FS_SERVER` (default
-`http://localhost:7070`) and authenticates with `--token` / `AGENT_FS_TOKEN`. Against a
+`http://localhost:7070`) and authenticates with `--token-file` / `AGENT_FS_TOKEN_FILE` (a JWT
+file) or `--token` / `AGENT_FS_TOKEN`; the two conflict, and `--token` shows in process
+listings. Against a
 server in open mode (no token), `--tenant` / `AGENT_FS_TENANT` names the tenant. It covers
 the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `keys`,
 `token` and `mount` are separate and ignore the global `--json`.
@@ -99,7 +101,7 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | Walk a folder breadth-first. |
 | `cat <path>...` | `GET /v1/files/{path}` | Print files to stdout, in order. |
 | `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A snapshot of one file. |
-| `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. |
+| `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. `put` of a local file sends its length, so the upload has a deadline (10 s plus 1 s per MiB); a file that grows while it is sent is uploaded up to its length at open, as with `curl -T`. `put -` (stdin), and a file that reports no length (a FIFO, a `/proc` file), must be answered within 60 s of the end of its input. |
 | `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replace text once, or everywhere with `--all`. |
 | `mv [--overwrite] <from> <to>` | `POST /v1/move` | Move or rename. |
 | `rm <path>` | `DELETE /v1/files/{path}` | Delete one file. |
@@ -130,15 +132,20 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `anchor set <path> [--snapshots on\|off\|inherit]` | `PUT /v1/anchors` | Make a folder an anchor (default `inherit`). |
 | `anchor rm <path>` | `DELETE /v1/anchors` | Remove an anchor. |
 | `settings get` | `GET /v1/tenant/settings` | Tenant settings. |
-| `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` | Change only the named keys; `key=default` clears one. |
+| `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` with `If-Match` | Change only the named keys; `key=default` clears one. |
 
-`settings set` reads the current settings and writes them back with only the named keys
-changed, because the route replaces every setting. Tenant settings need an `fs:admin` token without
+`settings set` reads the current settings with their `ETag` and writes them back with only the
+named keys changed, because the route replaces every setting. The write carries `If-Match`: when
+another admin changed the settings in between, it reads them again and re-applies the named keys
+(up to 3 times), so neither change is lost. Tenant settings need an `fs:admin` token without
 `paths`, or with `/` among them.
 
 An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id>` or
 `tenant:*`, the access is `r` or `rw`. For example `user:bob=rw`, `group:eng=r`,
 `tenant:*=rw`. Anything else is a usage error before any request.
+
+Text output prints a control character in a name as its escape (`\n`, `\u{1b}`), so one
+record stays one line; `--json` has the exact names.
 
 `--json` prints the server's response shape (see `/v1/openapi.json`) as one JSON
 document and a newline. `cat --json` prints `{path, etag, media_type, size_bytes,
@@ -156,7 +163,8 @@ example `not_found: /docs/a.txt`), `error: <message>` for a client error. With `
 a request error is the server's error body, or `{"code": "client_error", "message": ...}`.
 `cat` of several paths prints the ones it can read and exits 1 if any failed. A closed stdout
 (`agent-fs ls / | head -1`) is not an error: the command stops and exits 0, unless an earlier
-path of the same `cat` already failed (then it exits 1).
+path of the same `cat` already failed (then it exits 1). `cat` gives up on a file whose body
+sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 
 ## Concepts
 
@@ -186,12 +194,18 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 Conditional and retried requests:
 
 - `If-Match` on `GET`/`HEAD` (also with `Range`) serves only that version; `412` otherwise.
+- `GET` and `PUT /v1/tenant/settings` carry an `ETag`; `PUT` with `If-Match` stores the
+  settings only while they still have that tag (`412` otherwise); without it, it replaces them.
 - `If-None-Match` on `GET`/`HEAD`: one tag, a list, weak tags (`W/"…"`) or `*`; `304` when
   any names the current version. On `PUT`, `DELETE` and appends only `If-None-Match: *`
   (create only) is accepted, and never together with `If-Match`: `400` otherwise.
 - `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
+- `POST /v1/edit` and `POST /v1/write-batch` take no key. A `503` with
+  `x-agent-fs-not-started: true` (the buffered-body cap) means the request did nothing, so the
+  client sends it again after its `Retry-After` (at most 5 s); any other failure of these two
+  is final. Other retries keep their backoff and do not read `Retry-After`.
 - `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
@@ -286,7 +300,9 @@ readable by it.
    slots, then gets 503 with `Retry-After`. `write-batch` and `edit` read their whole body
    before they run; at most `limits.buffered_body_concurrency` (8) of them run at once per
    server, and the next waits up to `limits.buffered_body_wait_secs` (10) for its turn, then
-   gets 503 with `Retry-After`.
+   gets 503 with `Retry-After` and `x-agent-fs-not-started: true`. The client sends such a
+   request again after at least its `Retry-After` (up to 5 s), and waits up to 60 s for an
+   `edit` or `write-batch` answer.
 
 6. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
    `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
@@ -340,7 +356,7 @@ agent-fs mount <mountpoint> [--server URL] [--root /path] [--read-only]
   several mounts.
 - `--read-only`: every write returns `EROFS` locally, with no request.
 - `--token-file` (`AGENT_FS_TOKEN_FILE`): a JWT file, re-read when it changes and after a
-  `401` (the request is then retried once). It wins over `--token`.
+  `401` (the request is then retried once). It conflicts with `--token`, as for every command.
 - `--token` (`AGENT_FS_TOKEN`): a fixed JWT. With neither, the mount uses open mode (no
   token) in `--tenant` (`AGENT_FS_TENANT`, default `default`), which works only when the
   server runs with `auth.mode = "none"`.

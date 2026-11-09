@@ -519,6 +519,7 @@ mod tests {
         ClientError::Api {
             status: 412,
             error: None,
+            unrecognized: None,
         }
     }
 
@@ -526,6 +527,7 @@ mod tests {
         ClientError::Api {
             status: 404,
             error: None,
+            unrecognized: None,
         }
     }
 

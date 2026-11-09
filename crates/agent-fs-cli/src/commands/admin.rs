@@ -14,7 +14,7 @@ use clap::{Subcommand, ValueEnum};
 use super::Respond;
 use super::acl_entry::{AclEntryArg, entry_line};
 use super::settings::{DEFAULT_VALUE, SettingAssignment, SettingKey};
-use crate::output::{Done, Printer, Text};
+use crate::output::{Done, Escaped, Printer, Text};
 
 #[derive(Subcommand)]
 pub enum AdminCommand {
@@ -190,12 +190,16 @@ impl Respond for AdminCommand {
                 SettingsCommand::Set { assignments } => {
                     // A PUT replaces every setting, so start from the current ones: sending
                     // only the named keys would reset the rest, and a reset retention can
-                    // let the next pruning delete snapshots.
-                    let mut settings = client.tenant_settings().await?;
-                    for assignment in &assignments {
-                        assignment.apply(&mut settings);
-                    }
-                    printer.print(&client.set_tenant_settings(&settings).await?)
+                    // let the next pruning delete snapshots. The write is conditional on the
+                    // settings read, so another admin's change in between is re-read, not lost.
+                    let settings = client
+                        .update_tenant_settings(|settings| {
+                            for assignment in &assignments {
+                                assignment.apply(settings);
+                            }
+                        })
+                        .await?;
+                    printer.print(&settings)
                 }
             },
         }
@@ -209,7 +213,11 @@ impl Text for AclResponse {
         } else {
             "inherited"
         };
-        writeln!(out, "carrier\t{}\t{origin}", self.carrier_path)?;
+        writeln!(
+            out,
+            "carrier\t{}\t{origin}",
+            Escaped(self.carrier_path.as_str())
+        )?;
         for entry in &self.entries {
             writeln!(out, "{}", entry_line(entry))?;
         }
@@ -226,7 +234,7 @@ impl Text for ReadableIdsResponse {
             writeln!(out, "{id}")?;
         }
         for path in self.paths.iter().flatten() {
-            writeln!(out, "path\t{path}")?;
+            writeln!(out, "path\t{}", Escaped(path.as_str()))?;
         }
         Ok(())
     }

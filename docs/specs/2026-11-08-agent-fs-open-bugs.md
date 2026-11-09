@@ -1,6 +1,6 @@
 # agent-fs open bugs
 
-All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, wave 4 fixed B-11, B-12, B-14, B-15, X-2, B-37, B-38, B-40, B-41, B-43 and B-44, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
+All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, wave 4 fixed B-11, B-12, B-14, B-15, X-2, B-37, B-38, B-40, B-41, B-43 and B-44, wave 5 fixed B-01, B-02, B-18, B-19, B-21 and B-22, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
 
 **Re-verified:** every bug was checked again against `main` at `0e55cae` (after quality-pass themes 1-3) on 2026-11-08. The "Where now" lines refer to `0e55cae`. Each evidence section has a **Verified 0e55cae:** paragraph with the status and any change to the fix. The quoted evidence below it is the original text from before PR #3.
 
@@ -12,11 +12,11 @@ All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07
 
 | Group | Count | Open | Fixed | Closed (decision) |
 |---|---|---|---|---|
-| B: first-pass bugs, medium | 15 | 6 | 9 (B-13, B-03, B-08, B-09, B-10, B-11, B-12, B-14, B-15) | 0 |
-| B: first-pass bugs, low | 36 | 9 | 25 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50, B-31, B-32, B-33, B-35, B-36, B-37, B-38, B-40, B-41, B-43, B-44) | 2 (B-34, B-51) |
+| B: first-pass bugs, medium | 15 | 4 | 11 (B-13, B-03, B-08, B-09, B-10, B-11, B-12, B-14, B-15, B-01, B-02) | 0 |
+| B: first-pass bugs, low | 36 | 5 | 29 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50, B-31, B-32, B-33, B-35, B-36, B-37, B-38, B-40, B-41, B-43, B-44, B-18, B-19, B-21, B-22) | 2 (B-34, B-51) |
 | H: held fixes | 2 | 2 | 0 | 0 |
 | X: other known bugs | 8 | 4 | 4 (X-4, X-1, X-3, X-2) | 0 |
-| Total | 61 | 21 | 38 | 2 |
+| Total | 61 | 15 | 44 | 2 |
 
 B-16 moved from medium to low in the re-verification (code quality only). H-1 is rated medium.
 
@@ -61,8 +61,8 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 
 | ID | Severity | Area | Bug | Effect on the system |
 |---|---|---|---|---|
-| B-01 | Medium | CLI | `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `agent-fs cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
-| B-02 | Medium | CLI | CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
+| B-01 | Medium | CLI | **Fixed** (wave 5). `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `agent-fs cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
+| B-02 | Medium | CLI | **Fixed** (wave 5). CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
 | B-03 | Medium | proto/server | **Fixed** (wave 3). Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
 | B-04 | Medium | mount | Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
 | B-05 | Medium | mount | A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
@@ -78,11 +78,11 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-15 | Medium | server | **Fixed** (wave 4). `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
 | B-16 | Low | workspace | **Partly fixed** (wave 2: steps 1 and the cast lints of step 2). No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
 | B-17 | Low | client | **Fixed** (wave 1). No jitter in retry backoff | After an outage all clients retry at the same moment; a load spike hits the recovering server. |
-| B-18 | Low | client | An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
-| B-19 | Low | proto/CLI | FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
+| B-18 | Low | client | **Fixed** (wave 5). An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
+| B-19 | Low | proto/CLI | **Fixed** (wave 5). FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
 | B-20 | Low | testkit | **Fixed** (wave 2). Testkit re-starts containers on every later test after a failed start (the Postgres leak is mostly not true: testcontainers removes the container on unwind) | Tests only: after one failed start, every later test in the binary starts a new container pair and can wait up to 180 s. |
-| B-21 | Low | CLI | `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
-| B-22 | Low | CLI | `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
+| B-21 | Low | CLI | **Fixed** (wave 5). `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
+| B-22 | Low | CLI | **Fixed** (wave 5). `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
 | B-23 | Low | CLI | **Fixed** (wave 1). Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`) | `agent-fs cat x | head` reports failure; scripts with `pipefail` break. |
 | B-24 | Low | CLI | **Fixed.** In `main` since theme 2 (task 9, f90ae27, `Text::notices` hook in `cli/src/output.rs`). Search/tree "truncated" notices bypass the writer and print enum Debug names | Was: the notice showed a Rust name, not the wire name. The `--json` part was never true: the JSON carries `truncated_reason`. |
 | B-25 | Low | mount | Per-file facts (`FileTable`) are never dropped for files that stay live | Slow memory growth (smaller than B-07). |
@@ -163,6 +163,8 @@ The original findings, unchanged except for the ID heading. "Where now" is the l
 
 ### B-01: `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body
 
+**Status:** fixed in wave 5 aa4baea: `read_response`/`read_at` return a `Download` whose every chunk must arrive within `stall_timeout`, and an error body is read under the same timeout; `it::client::a_streamed_read_that_stalls_after_the_headers_times_out`, `it::client::an_error_body_that_stalls_is_given_up_after_the_stall_timeout`.
+
 **Where now:** `cat` can hang forever on a stalled body. `cli/src/commands/cat.rs` `stream_to_stdout` (`bytes_stream()` loop, ~:124-131) and `CatFile::read` (`response.bytes().await?`, ~:66). `client/src/transport.rs:227` `Deadline::Stall => None` (no total timeout), `:234` header deadline only. `client/src/endpoints/files.rs:150-168` `read_response`/`read_at`/`stream_from`. `transport.rs:348` `Client::checked` reads the error body with no timeout
 
 **Verified 0e55cae:** OPEN, lines moved. Only the streaming callers and `checked` are exposed: `Client::read` (whole file) goes through `send` and is bounded. Fix: wrap the returned stream in a per-chunk `timeout(stall_timeout)` adapter, and read the error body in `checked` under `stall_timeout`. Size M. The user sees a timeout error instead of a hang.
@@ -186,6 +188,8 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 - confidence: high
 
 ### B-02: CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away
+
+**Status:** fixed in wave 5 6fa595d: `put` of a non-empty local file sends `Content-Length` (length deadline; a `/proc` file, which reports 0, goes as unknown length); an upload of unknown length must be answered within `queued_timeout` after its body ends, which covers the server's upload-slot wait; `agent-fs-cli it::files::put_of_a_local_file_sends_its_length`, `it::files::put_of_a_proc_file_stores_its_content`, `it::client::an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end`, `it::client::an_upload_of_unknown_length_may_wait_for_an_upload_slot`. Follow-up: a known-length upload's deadline (`request_timeout` plus length at the minimum rate, shared with the mount) can still end before the server's 30 s slot wait.
 
 **Where now:** CLI `put` streams with unknown length, no deadline. `cli/src/commands/files.rs:~118-127` `Body::wrap_stream(ReaderStream::new(file))`, `client.put(&remote, body, None)`. `client/src/endpoints/files.rs:84-110` `put`/`put_with`. `transport.rs:222-226` (`length.map(..)`, so `None` gives no timeout), `:232` header deadline is `None` for `Upload`
 
@@ -458,7 +462,7 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 
 ### B-10: `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap
 
-**Status:** fixed in wave 3 8220a17: a semaphore middleware on `write-batch` and `edit` (`limits.buffered_body_concurrency`, 8) with a bounded wait (`limits.buffered_body_wait_secs`, 10 s, then 503); `it::batch::buffered_body_requests_wait_for_a_slot_then_are_unavailable`.
+**Status:** fixed in wave 3 8220a17: a semaphore middleware on `write-batch` and `edit` (`limits.buffered_body_concurrency`, 8) with a bounded wait (`limits.buffered_body_wait_secs`, 10 s, then 503); `it::batch::buffered_body_requests_wait_for_a_slot_then_are_unavailable`. Client retry of this 503: wave 5 49f9d25.
 
 **Where now:** write-batch buffers up to 50 MB with no concurrency cap. `server/src/api/mod.rs:89-93` `DefaultBodyLimit::max(limits.batch.write_batch_max_bytes)`, `:82-85` edit limit. `config.rs:309` `write_batch_max_bytes: 50_000_000`
 
@@ -648,6 +652,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 ### B-18: An unknown `ErrorCode` from a newer server drops the whole error body
 
+**Status:** fixed in wave 5 30bec58: when the typed parse fails, the client keeps `code`, `message` and `request_id` as `ClientError::Api::unrecognized`, and the CLI prints them; the `ChangeOp` half is not done (a new op still fails the page with a decode error, loudly); `it::client::an_error_with_an_unknown_code_keeps_its_message`, `agent-fs-cli output::tests::an_unrecognized_error_prints_its_code_and_message`.
+
 **Where now:** Unknown `ErrorCode` drops the whole error body. `proto/src/error.rs:3-21` `ErrorCode` (no `#[serde(other)]`), `:23` `wire_names!` (theme 3, `proto/src/names.rs`). `client/src/error.rs:~38-43` `serde_json::from_slice(body).ok()`
 
 **Verified 0e55cae:** OPEN, fix changed. A `#[serde(other)] Unknown` variant clashes with the exhaustive `wire_names!` mapping and with the exhaustive matches on the code (mount `errno.rs`). Prefer the fallback: when the typed parse fails, parse `{code, message, request_id}` leniently (`code` as a string) and keep the message and request id. The `ChangeOp` half was not re-checked (`wire_names!` applies there too). Size S-M.
@@ -666,6 +672,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - confidence: high
 
 ### B-19: FsPath accepts control characters; CLI text output prints names raw
+
+**Status:** fixed in wave 5 cec3866: CLI text output escapes control characters in names and paths (`output::Escaped`); `FsPath` still accepts them (a wire and mount change, not made); `agent-fs-cli output::tests::control_characters_are_escaped_and_other_text_is_not`, `commands::files::tests::a_listing_escapes_control_characters_in_names`.
 
 **Where now:** FsPath accepts control characters; CLI prints names raw. `proto/src/path.rs:62-82` (`validate` rejects only NUL, `:69`), `:226-237` `validate_segment`. CLI text output in `files.rs`, `search.rs`, `history.rs`
 
@@ -709,6 +717,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 ### B-21: `settings set` is an unguarded read-modify-write
 
+**Status:** fixed in wave 5 22d5ccc: settings `ETag` (hash of the stored settings) and `If-Match` with compare-and-swap (412), and `settings set` re-reads and re-applies on a conflict; `it::settings::settings_carry_an_etag_and_a_stale_if_match_is_refused`, `it::settings::a_settings_swap_against_replaced_json_is_refused`, `it::client::update_tenant_settings_reapplies_its_change_after_a_conflict`, `openapi::tenant_settings_document_their_etag_and_if_match`.
+
 **Where now:** `settings set` is an unguarded read-modify-write. `cli/src/commands/admin.rs:~183-190`. The server `PUT /v1/tenant/settings` replaces all
 
 **Verified 0e55cae:** OPEN. It needs server support (`If-Match` or a PATCH merge), so the CLI cannot fix it alone; until then, document it. A PATCH route changes the API (proto, client, CLI). Size M.
@@ -728,6 +738,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - confidence: medium
 
 ### B-22: `--token` on argv; the CLI has no `--token-file`
+
+**Status:** fixed in wave 5 3dc4c8e: global `--token-file` (`AGENT_FS_TOKEN_FILE`) mapped to `Auth::TokenFile`, conflicting with `--token`; `agent-fs mount` uses it instead of its own flag; `agent-fs-cli it::basics::a_token_file_authenticates`, `it::basics::token_and_token_file_conflict`.
 
 **Where now:** `--token` on argv, no `--token-file`. `cli/src/commands/mod.rs:83-84` `token: Option<String>`, `auth()` at `~:96-101`. `Auth::TokenFile` exists in the client, and the mount has `--token-file`
 

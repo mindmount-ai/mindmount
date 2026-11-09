@@ -5,14 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_fs_client::{
-    Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy, Uuid, WriteCondition,
-    WriteOptions,
+    Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy, SETTINGS_UPDATE_ATTEMPTS, Uuid,
+    WriteCondition, WriteOptions,
 };
 use agent_fs_proto::api::{
     EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest, ReadBatchRequest,
 };
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::ids::{ETag, Version};
+use agent_fs_proto::wire::NOT_STARTED_HEADER;
 use axum::Router;
 use axum::body::Body as AxumBody;
 use axum::extract::Request;
@@ -24,6 +25,8 @@ fn client(app: &TestApp) -> Client {
     Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
 }
 
+/// Every deadline ends a call to a server that never answers; `edit` and `write-batch` use
+/// the queued deadline.
 #[tokio::test]
 async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -38,6 +41,7 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
         request_timeout: Duration::from_millis(200),
         stall_timeout: Duration::from_millis(200),
         search_timeout: Duration::from_millis(200),
+        queued_timeout: Duration::from_millis(200),
         retry: RetryPolicy {
             attempts: 1,
             delays: vec![],
@@ -207,6 +211,7 @@ async fn api_errors_carry_the_server_error_body() {
         ClientError::Api {
             status,
             error: Some(body),
+            ..
         } => {
             assert_eq!(status, 404);
             assert_eq!(body.code, ErrorCode::NotFound);
@@ -214,6 +219,59 @@ async fn api_errors_carry_the_server_error_body() {
         }
         other => panic!("unexpected error {other:?}"),
     }
+}
+
+/// A newer server's new error code must not cost an older client the message (B-18).
+#[tokio::test]
+async fn an_error_with_an_unknown_code_keeps_its_message() {
+    let (url, _) = stub(|_, _| {
+        (
+            StatusCode::CONFLICT,
+            r#"{"code":"brand_new_code","message":"the newer reason","request_id":"r1"}"#.into(),
+        )
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(1)).unwrap();
+    let error = fs.stat(&p("/a")).await.unwrap_err();
+    assert_eq!(error.status(), Some(409));
+    assert_eq!(error.code(), None);
+    assert!(error.to_string().contains("the newer reason"), "{error}");
+    match error {
+        ClientError::Api {
+            unrecognized: Some(unrecognized),
+            ..
+        } => {
+            assert_eq!(unrecognized.code, "brand_new_code");
+            assert_eq!(unrecognized.request_id.as_deref(), Some("r1"));
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_code_without_a_request_id_keeps_its_message() {
+    let (url, _) = stub(|_, _| {
+        (
+            StatusCode::CONFLICT,
+            r#"{"code":"brand_new_code","message":"m"}"#.into(),
+        )
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(1)).unwrap();
+    let error = fs.stat(&p("/a")).await.unwrap_err();
+    assert!(error.to_string().ends_with(": m"), "{error}");
+    assert!(matches!(
+        error,
+        ClientError::Api { unrecognized: Some(ref u), .. } if u.request_id.is_none()
+    ));
+}
+
+#[tokio::test]
+async fn an_error_body_that_is_not_json_has_no_message() {
+    let (url, _) = stub(|_, _| (StatusCode::BAD_GATEWAY, "<html>".into())).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(1)).unwrap();
+    let error = fs.stat(&p("/a")).await.unwrap_err();
+    assert!(error.to_string().contains("(no error body)"), "{error}");
 }
 
 type Responder = Arc<dyn Fn(usize, &HeaderMap) -> (StatusCode, String) + Send + Sync>;
@@ -357,6 +415,195 @@ async fn a_search_outlives_the_metadata_deadline() {
     assert!(glob.is_ok(), "{glob:?}");
 }
 
+fn small_edit() -> EditRequest {
+    EditRequest {
+        path: p("/a.md"),
+        old: "a".into(),
+        new: "b".into(),
+        replace_all: false,
+        if_version: None,
+    }
+}
+
+fn entry_meta_json() -> serde_json::Value {
+    serde_json::to_value(agent_fs_proto::types::EntryMeta::implicit_dir(
+        p("/a"),
+        true,
+    ))
+    .unwrap()
+}
+
+/// A 503 `unavailable` answer, with `headers` on it.
+fn unavailable_with(headers: &[(&'static str, &'static str)]) -> axum::response::Response {
+    let body = axum::Json(serde_json::json!({
+        "code": "unavailable",
+        "message": "too many requests are buffering a body; retry",
+        "request_id": "r",
+    }));
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+    for (name, value) in headers {
+        response
+            .headers_mut()
+            .insert(*name, axum::http::HeaderValue::from_static(value));
+    }
+    response
+}
+
+/// Serves `respond(n)` for the n-th request (0-based); returns its URL and the request count.
+async fn counting(
+    respond: impl Fn(usize) -> axum::response::Response + Clone + Send + Sync + 'static,
+) -> (String, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    let app = Router::new().fallback(move || {
+        let index = counter.fetch_add(1, Ordering::SeqCst);
+        let respond = respond.clone();
+        async move { respond(index) }
+    });
+    (serve(app).await, count)
+}
+
+/// A 503 that says the request did not start is sent again, even for an edit (sent once
+/// otherwise); a plain 503 is not.
+#[tokio::test]
+async fn a_not_started_edit_is_sent_again() {
+    let (url, count) = counting(|n| {
+        if n < 2 {
+            unavailable_with(&[(NOT_STARTED_HEADER, "true")])
+        } else {
+            axum::Json(entry_meta_json()).into_response()
+        }
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
+    let edited = fs.edit(&small_edit()).await;
+    assert!(edited.is_ok(), "{edited:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+
+    let (url, count) = counting(|_| unavailable_with(&[])).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
+    let error = fs.edit(&small_edit()).await.unwrap_err();
+    assert_eq!(error.status(), Some(503));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+/// An edit may wait on the server for a buffered-body slot and an upload slot.
+#[tokio::test]
+async fn edit_may_wait_longer_than_a_metadata_call() {
+    let app = Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        axum::Json(entry_meta_json())
+    });
+    let url = serve(app).await;
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(100),
+        queued_timeout: Duration::from_secs(1),
+        // `stat` is retried: with more attempts its timeout would be sent again.
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let edited = fs.edit(&small_edit()).await;
+    assert!(edited.is_ok(), "{edited:?}");
+    let error = fs.stat(&p("/a.md")).await.unwrap_err();
+    assert!(matches!(error, ClientError::Timeout), "{error:?}");
+}
+
+/// A not-started retry waits at least the server's `Retry-After`.
+#[tokio::test]
+async fn a_not_started_retry_waits_for_retry_after() {
+    let (url, _) = counting(|n| {
+        if n == 0 {
+            unavailable_with(&[(NOT_STARTED_HEADER, "true"), ("retry-after", "1")])
+        } else {
+            axum::Json(entry_meta_json()).into_response()
+        }
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(2)).unwrap();
+    let started = std::time::Instant::now();
+    let edited = fs.edit(&small_edit()).await;
+    assert!(edited.is_ok(), "{edited:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// Every other retry keeps its backoff and ignores `Retry-After`, so the mount's retry timing
+/// stays as documented.
+#[tokio::test]
+async fn a_plain_retry_ignores_retry_after() {
+    let (url, _) = counting(|n| {
+        if n == 0 {
+            unavailable_with(&[("retry-after", "1")])
+        } else {
+            "ok".into_response()
+        }
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(2)).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"ok");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// An edit that times out may have been applied, so it is not sent again (only an explicit
+/// not-started 503 is).
+#[tokio::test]
+async fn an_edit_that_times_out_is_not_sent_again() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    let app = Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            axum::Json(entry_meta_json())
+        }
+    });
+    let config = ClientConfig {
+        queued_timeout: Duration::from_millis(200),
+        ..fast_config(3)
+    };
+    let fs = Client::with_config(serve(app).await, open_auth(), config).unwrap();
+    let error = fs.edit(&small_edit()).await.unwrap_err();
+    assert!(matches!(error, ClientError::Timeout), "{error:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+/// A raw HTTP server that reads each request and closes the connection without answering.
+/// Returns its URL and the number of connections served.
+async fn closes_without_answering() -> (String, Arc<AtomicUsize>) {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = served.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut request = vec![0u8; 64 * 1024];
+            let _ = socket.read(&mut request).await;
+        }
+    });
+    (url, served)
+}
+
+/// An edit whose connection is closed before the answer may have been applied, so it is not
+/// sent again.
+#[tokio::test]
+async fn an_edit_whose_connection_is_closed_is_not_sent_again() {
+    let (url, served) = closes_without_answering().await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
+    let error = fs.edit(&small_edit()).await.unwrap_err();
+    assert!(matches!(error, ClientError::Http(_)), "{error:?}");
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+}
+
 /// A token file path in the temp dir. The file is removed on drop, also when the test fails.
 struct TokenFile(std::path::PathBuf);
 
@@ -442,10 +689,14 @@ enum Break {
     Stall,
 }
 
-/// A raw HTTP server. Each connection gets the headers of a `200` with a 5-byte body; the
-/// first `broken` connections then break as `how` says, later ones send `hello`. Returns
-/// the URL and the number of connections served.
-async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicUsize>) {
+/// A raw HTTP server. Each connection gets the headers of a `status` (such as `200 OK`) with a
+/// 5-byte body; the first `broken` connections then break as `how` says, later ones send
+/// `hello`. Returns the URL and the number of connections served.
+async fn breaks_after_headers(
+    broken: usize,
+    how: Break,
+    status: &'static str,
+) -> (String, Arc<AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -460,8 +711,10 @@ async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicU
             tokio::spawn(async move {
                 let mut request = vec![0u8; 64 * 1024];
                 let _ = socket.read(&mut request).await;
-                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
-                            content-length: 5\r\nconnection: close\r\n\r\n";
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/octet-stream\r\n\
+                     content-length: 5\r\nconnection: close\r\n\r\n"
+                );
                 let _ = socket.write_all(head.as_bytes()).await;
                 if index < broken {
                     if let Break::Stall = how {
@@ -478,7 +731,7 @@ async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicU
 
 #[tokio::test]
 async fn a_body_cut_off_after_the_headers_is_retried() {
-    let (url, served) = breaks_after_headers(2, Break::Cut).await;
+    let (url, served) = breaks_after_headers(2, Break::Cut, "200 OK").await;
     let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
     assert_eq!(served.load(Ordering::SeqCst), 3);
@@ -486,7 +739,7 @@ async fn a_body_cut_off_after_the_headers_is_retried() {
 
 #[tokio::test]
 async fn a_body_that_stalls_after_the_headers_is_retried() {
-    let (url, served) = breaks_after_headers(1, Break::Stall).await;
+    let (url, served) = breaks_after_headers(1, Break::Stall, "200 OK").await;
     let config = ClientConfig {
         stall_timeout: Duration::from_millis(200),
         ..fast_config(2)
@@ -496,9 +749,73 @@ async fn a_body_that_stalls_after_the_headers_is_retried() {
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
 
+/// A streamed read is the caller's to consume, so it is not retried; a chunk that does not
+/// come within the stall timeout fails it instead of waiting forever (B-01).
+#[tokio::test]
+async fn a_streamed_read_that_stalls_after_the_headers_times_out() {
+    let (url, _) = breaks_after_headers(1, Break::Stall, "200 OK").await;
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let mut download = fs.read_response(&p("/a")).await.unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(2), download.chunk())
+        .await
+        .expect("the stall timeout ends the read");
+    assert!(matches!(chunk, Err(ClientError::Timeout)), "{chunk:?}");
+}
+
+/// An error response whose body stalls is reported after the stall timeout.
+#[tokio::test]
+async fn an_error_body_that_stalls_is_given_up_after_the_stall_timeout() {
+    let (url, _) = breaks_after_headers(1, Break::Stall, "500 Internal Server Error").await;
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), fs.read_response(&p("/a")))
+        .await
+        .expect("the stall timeout ends the error body");
+    assert_eq!(result.unwrap_err().status(), Some(500));
+}
+
+/// The stall timeout bounds each chunk, not the whole body: a body whose bytes come slower
+/// than one stall timeout in total, but each well within it, is read to the end.
+#[tokio::test]
+async fn a_slow_but_live_download_is_not_cut() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const CHUNK_PAUSE: Duration = Duration::from_millis(120);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut request = vec![0u8; 64 * 1024];
+        let _ = socket.read(&mut request).await;
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+                    content-length: 3\r\nconnection: close\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        for byte in [b"a", b"b", b"c"] {
+            tokio::time::sleep(CHUNK_PAUSE).await;
+            let _ = socket.write_all(byte).await;
+            let _ = socket.flush().await;
+        }
+    });
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let download = fs.read_response(&p("/a")).await.unwrap();
+    assert_eq!(download.bytes().await.unwrap().as_ref(), b"abc");
+}
+
 #[tokio::test]
 async fn an_unconditional_write_is_not_retried_after_a_cut_body() {
-    let (url, served) = breaks_after_headers(1, Break::Cut).await;
+    let (url, served) = breaks_after_headers(1, Break::Cut, "200 OK").await;
     let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     let error = fs.put(&p("/a"), "x", None).await.unwrap_err();
     assert!(matches!(error, ClientError::Http(_)), "{error:?}");
@@ -523,6 +840,101 @@ async fn an_upload_may_take_longer_than_the_stall_timeout_to_be_answered() {
     let started = std::time::Instant::now();
     fs.put(&p("/a"), "x", None).await.unwrap();
     assert!(started.elapsed() > Duration::from_millis(500));
+}
+
+/// A raw HTTP server that reads a request's head and its chunked body up to the last chunk,
+/// then answers nothing for 5 s. Returns its URL.
+async fn answers_nothing_after_the_body() -> String {
+    use tokio::io::AsyncReadExt;
+    const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !received.ends_with(LAST_CHUNK) {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => received.extend_from_slice(&buffer[..read]),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    url
+}
+
+/// An upload of unknown length (stdin) has no total deadline, but once its body has ended
+/// the answer must come within `queued_timeout` (B-02).
+#[tokio::test]
+async fn an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end() {
+    let url = answers_nothing_after_the_body().await;
+    let config = ClientConfig {
+        queued_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let body = reqwest::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+        bytes::Bytes::from_static(b"hello"),
+    )]));
+    let put = tokio::time::timeout(Duration::from_secs(2), fs.put(&p("/a"), body, None))
+        .await
+        .expect("the answer deadline after the body ends");
+    assert!(matches!(put, Err(ClientError::Timeout)), "{put:?}");
+}
+
+/// After its body ends, an upload of unknown length may wait for its answer longer than
+/// `request_timeout`: the server may hold it until an upload slot frees.
+#[tokio::test]
+async fn an_upload_of_unknown_length_may_wait_for_an_upload_slot() {
+    let app = Router::new().fallback(|_body: axum::body::Bytes| async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        axum::Json(entry_meta_json())
+    });
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(100),
+        queued_timeout: Duration::from_secs(2),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(serve(app).await, open_auth(), config).unwrap();
+    let body = reqwest::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+        bytes::Bytes::from_static(b"hello"),
+    )]));
+    let put = fs.put(&p("/a"), body, None).await;
+    assert!(put.is_ok(), "{put:?}");
+}
+
+/// The answer deadline of an upload of unknown length starts when its body ends: a body that
+/// pauses for longer than `request_timeout` (a slow pipe into `put -`) is sent to its end.
+#[tokio::test]
+async fn a_slow_stream_upload_is_not_cut_before_its_end() {
+    use futures::StreamExt;
+    let app = Router::new().fallback(|body: axum::body::Bytes| async move {
+        if body.as_ref() != b"hello" {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        axum::Json(agent_fs_proto::types::EntryMeta::implicit_dir(
+            p("/a"),
+            true,
+        ))
+        .into_response()
+    });
+    let url = serve(app).await;
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let parts = [(Duration::ZERO, "he"), (Duration::from_millis(400), "llo")];
+    let body = futures::stream::iter(parts).then(|(pause, part)| async move {
+        tokio::time::sleep(pause).await;
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes()))
+    });
+    fs.put(&p("/a"), reqwest::Body::wrap_stream(body), None)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -825,4 +1237,119 @@ async fn subtree_pages_follow_the_cursor() {
     }
     assert_eq!(paths.len(), 10);
     assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+/// Each request's method and `If-Match` header, in order.
+type MethodsAndIfMatch = Arc<Mutex<Vec<(Method, Option<String>)>>>;
+
+/// Another admin's change between our read and our write is kept: we read again and
+/// re-apply our own key (B-21, Review Focus 5).
+#[tokio::test]
+async fn update_tenant_settings_reapplies_its_change_after_a_conflict() {
+    let seen: MethodsAndIfMatch = Arc::default();
+    let recorded = seen.clone();
+    let app = Router::new().fallback(move |request: Request| {
+        let recorded = recorded.clone();
+        async move {
+            let method = request.method().clone();
+            let if_match = request
+                .headers()
+                .get("if-match")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let earlier_of_this_method = {
+                let mut seen = recorded.lock().unwrap();
+                let earlier = seen.iter().filter(|(seen, _)| *seen == method).count();
+                seen.push((method.clone(), if_match));
+                earlier
+            };
+            match (method, earlier_of_this_method) {
+                (Method::GET, 0) => ([("etag", "\"settings-1\"")], "{}").into_response(),
+                (Method::GET, _) => {
+                    ([("etag", "\"settings-2\"")], r#"{"snapshot_keep_last":7}"#).into_response()
+                }
+                (Method::PUT, 0) => (
+                    StatusCode::PRECONDITION_FAILED,
+                    axum::Json(serde_json::json!({
+                        "code": "version_conflict",
+                        "message": "settings changed since they were read",
+                        "request_id": "r",
+                    })),
+                )
+                    .into_response(),
+                (Method::PUT, _) => {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    ([("etag", "\"settings-3\"")], body).into_response()
+                }
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            }
+        }
+    });
+    let fs = Client::with_config(serve(app).await, open_auth(), fast_config(1)).unwrap();
+
+    let settings = fs
+        .update_tenant_settings(|settings| settings.snapshot_retention_days = Some(30))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        settings,
+        agent_fs_proto::api::TenantSettings {
+            inline_text_max_bytes: None,
+            snapshot_retention_days: Some(30),
+            snapshot_keep_last: Some(7),
+        }
+    );
+    let methods: Vec<Method> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
+    assert_eq!(
+        methods,
+        [Method::GET, Method::PUT, Method::GET, Method::PUT]
+    );
+    let last_if_match = seen.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(last_if_match.as_deref(), Some("\"settings-2\""));
+}
+
+/// Settings that change under every write make the update give up after
+/// `SETTINGS_UPDATE_ATTEMPTS` rounds of one read and one write each, with the conflict.
+#[tokio::test]
+async fn update_tenant_settings_gives_up_after_its_attempts() {
+    let seen: Arc<Mutex<Vec<Method>>> = Arc::default();
+    let recorded = seen.clone();
+    let app = Router::new().fallback(move |method: Method| {
+        recorded.lock().unwrap().push(method.clone());
+        async move {
+            if method == Method::GET {
+                return ([("etag", "\"settings-1\"")], "{}").into_response();
+            }
+            (
+                StatusCode::PRECONDITION_FAILED,
+                axum::Json(serde_json::json!({
+                    "code": "version_conflict",
+                    "message": "settings changed since they were read",
+                    "request_id": "r",
+                })),
+            )
+                .into_response()
+        }
+    });
+    let fs = Client::with_config(serve(app).await, open_auth(), fast_config(1)).unwrap();
+
+    let error = fs
+        .update_tenant_settings(|settings| settings.snapshot_retention_days = Some(30))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), Some(ErrorCode::VersionConflict), "{error:?}");
+    let methods = seen.lock().unwrap().clone();
+    let count = |wanted: Method| methods.iter().filter(|m| **m == wanted).count();
+    let rounds = SETTINGS_UPDATE_ATTEMPTS as usize;
+    assert_eq!(count(Method::GET), rounds, "{methods:?}");
+    assert_eq!(count(Method::PUT), rounds, "{methods:?}");
 }

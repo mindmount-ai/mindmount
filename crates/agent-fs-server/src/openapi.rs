@@ -73,10 +73,16 @@ pub mod error_responses {
     #[response(status = 413)]
     pub struct PayloadTooLarge(pub ApiError);
 
-    /// Busy or a dependency is down; the client retries after `Retry-After`.
+    /// Busy or a dependency is down; includes `Retry-After`.
     #[derive(IntoResponses)]
     #[response(status = 503)]
     pub struct Unavailable(pub ApiError);
+
+    /// `Unavailable`, and when the request waited too long to start it says so: it did
+    /// nothing, and the client sends it again after `Retry-After`.
+    #[derive(IntoResponses)]
+    #[response(status = 503, headers(("x-agent-fs-not-started" = String, description = "true: the request did not start and may be sent again")))]
+    pub struct UnavailableNotStarted(pub ApiError);
 }
 
 /// Parameters many operations share, defined once. A handler lists them in `params(..)`

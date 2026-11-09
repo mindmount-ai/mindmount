@@ -5,6 +5,7 @@ use std::sync::Arc;
 use agent_fs_proto::error::{ApiError, ErrorCode};
 use agent_fs_proto::ids::CarrierId;
 use agent_fs_proto::path::{FsPath, PathError};
+use agent_fs_proto::wire::NOT_STARTED_HEADER;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -39,6 +40,8 @@ pub struct AppError {
     /// The database cancelled a statement at the search time budget. Search and tree walks
     /// answer a partial result for this and for nothing else.
     statement_timeout: bool,
+    /// The handler never started, so the request changed nothing (`not_started`).
+    not_started: bool,
 }
 
 impl fmt::Display for AppError {
@@ -105,6 +108,7 @@ impl AppError {
             obstruction: None,
             source: None,
             statement_timeout: false,
+            not_started: false,
         }
     }
 
@@ -145,6 +149,10 @@ impl AppError {
     pub fn changed_since_read() -> Self {
         Self::version_conflict("file changed since it was read")
     }
+    /// The tenant settings are no longer the ones the client read.
+    pub fn settings_changed_since_read() -> Self {
+        Self::version_conflict("settings changed since they were read")
+    }
     pub fn already_exists(path: impl ToString) -> Self {
         Self::new(ErrorCode::AlreadyExists, "already exists").at(path)
     }
@@ -183,6 +191,13 @@ impl AppError {
         source: impl Error + Send + Sync + 'static,
     ) -> Self {
         Self::internal(context).with_source(source)
+    }
+
+    /// Marks the answer with `x-agent-fs-not-started: true`. Set only where the handler has
+    /// not started: the client sends such a request again, even a write without a key.
+    pub fn not_started(mut self) -> Self {
+        self.not_started = true;
+        self
     }
 
     pub fn with_source(mut self, source: impl Error + Send + Sync + 'static) -> Self {
@@ -270,6 +285,11 @@ impl IntoResponse for AppError {
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        if self.not_started {
+            response
+                .headers_mut()
+                .insert(NOT_STARTED_HEADER, HeaderValue::from_static("true"));
         }
         if self.code == ErrorCode::Unauthenticated {
             response.headers_mut().insert(

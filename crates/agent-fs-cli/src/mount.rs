@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agent_fs_client::{Auth, Client};
+use agent_fs_client::Client;
 use agent_fs_mount::{EntryOwner, MountConfig, MountSettings};
 use agent_fs_proto::path::FsPath;
 use anyhow::Context;
@@ -19,9 +19,6 @@ pub struct MountArgs {
     /// Refuse every write locally.
     #[arg(long)]
     pub read_only: bool,
-    /// JWT file, re-read when it changes and after a 401.
-    #[arg(long, env = "AGENT_FS_TOKEN_FILE")]
-    pub token_file: Option<PathBuf>,
     /// Owner shown for every entry (the workload's user); defaults to this process's user.
     #[arg(long, requires = "gid")]
     pub uid: Option<u32>,
@@ -50,7 +47,7 @@ impl MountArgs {
 
 fn run_blocking(connection: &Connection, args: MountArgs) -> anyhow::Result<()> {
     let config = mount_config(connection, &args)?;
-    let client = Client::new(connection.server.clone(), auth(connection, &args))?;
+    let client = Client::new(connection.server.clone(), connection.auth())?;
     agent_fs_mount::runner::run(&args.mountpoint, config, client).context("mount")
 }
 
@@ -63,7 +60,7 @@ fn mount_config(connection: &Connection, args: &MountArgs) -> anyhow::Result<Mou
     let mut config = MountConfig::new(args.root.clone(), args.cache_dir.clone(), owner);
     config.read_only = args.read_only;
     config.server_label = connection.server.clone();
-    config.token_file = args.token_file.clone();
+    config.token_file = connection.token_file.clone();
     if let Some(path) = &args.config {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -74,21 +71,16 @@ fn mount_config(connection: &Connection, args: &MountArgs) -> anyhow::Result<Mou
     Ok(config)
 }
 
-/// A token file wins over the connection's own auth.
-fn auth(connection: &Connection, args: &MountArgs) -> Auth {
-    args.token_file
-        .clone()
-        .map_or_else(|| connection.auth(), Auth::TokenFile)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_fs_client::Auth;
 
     fn connection() -> Connection {
         Connection {
             server: "http://fs:1".into(),
             token: Some("jwt".into()),
+            token_file: None,
             tenant: "default".into(),
         }
     }
@@ -98,7 +90,6 @@ mod tests {
             mountpoint: "/mnt/fs".into(),
             root: FsPath::parse("/team").unwrap(),
             read_only: true,
-            token_file: None,
             uid: Some(1000),
             gid: Some(2000),
             cache_dir: DEFAULT_CACHE_DIR.into(),
@@ -153,20 +144,14 @@ mod tests {
     }
 
     #[test]
-    fn a_token_file_wins_over_a_token() {
-        let with_file = MountArgs {
-            token_file: Some("/run/token".into()),
-            ..args()
-        };
-        assert!(matches!(
-            auth(&connection(), &with_file),
-            Auth::TokenFile(_)
-        ));
-        assert!(matches!(auth(&connection(), &args()), Auth::Bearer(_)));
-        let open = Connection {
+    fn a_connection_token_file_reaches_the_mount_config() {
+        let with_file = Connection {
             token: None,
+            token_file: Some("/run/token".into()),
             ..connection()
         };
-        assert!(matches!(auth(&open, &args()), Auth::Open(_)));
+        let config = mount_config(&with_file, &args()).unwrap();
+        assert_eq!(config.token_file, Some("/run/token".into()));
+        assert!(matches!(with_file.auth(), Auth::TokenFile(_)));
     }
 }
