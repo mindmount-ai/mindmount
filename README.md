@@ -226,7 +226,7 @@ with `AGENT_FS_*` env vars, `__` separating nested keys:
 | `AGENT_FS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `AGENT_FS_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
 | `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. |
-| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
+| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400), `ORPHAN_SWEEP_INTERVAL_SECS` (21600). |
 | `AGENT_FS_MIGRATE_DATABASE_URL` | — | Owner role for `agent-fs migrate`. |
 | `AGENT_FS_LOG_FORMAT` | — | `json` for JSON logs. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Exports traces over OTLP when set. |
@@ -276,7 +276,8 @@ readable by it.
 4. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at
    a time holds the Postgres advisory lock that elects the runner. The snapshot retention
    pass ranks all of a tenant's snapshots on every tick, so its cost grows with the snapshot
-   count.
+   count. The orphan-object sweep lists the bucket at most every
+   `jobs.orphan_sweep_interval_secs` (6 h) and checks it a page at a time.
 
 5. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
    (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits

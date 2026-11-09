@@ -811,6 +811,9 @@ All limits are configurable. Defaults:
 `serve` runs these on the one instance that holds a Postgres advisory lock:
 
 - **Unreferenced-blob sweep** and **orphan-object sweep**, as defined in "Blob lifecycle".
+  The orphan-object sweep lists the whole tenant prefix, so it runs on its own interval,
+  at most every `jobs.orphan_sweep_interval_secs` (default 6 h), and checks the listing in
+  chunks as it arrives instead of holding it in memory.
 - **Snapshot retention:** prune per tenant settings, always keeping the last M per file.
   Blobs freed by pruning are collected by the next unreferenced-blob sweep.
 
@@ -824,6 +827,8 @@ pub trait BlobStore: Send + Sync {
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>>;
     async fn delete(&self, key: &BlobKey) -> Result<()>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<Url>;
+    /// Keys under `prefix` last modified before `older_than`, as a stream.
+    fn list_older_than(&self, prefix: &str, older_than: SystemTime) -> BlobKeyStream;
 }
 ```
 

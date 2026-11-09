@@ -8,9 +8,11 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::path::Path;
 use object_store::signer::Signer;
-use object_store::{GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, WriteMultipart};
+use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, WriteMultipart};
 
-use super::{BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream};
+use super::{
+    BlobError, BlobKey, BlobKeyStream, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
+};
 use crate::config::{BlobConfig, UploadLimits};
 
 pub struct S3BlobStore {
@@ -125,22 +127,13 @@ impl BlobStore for S3BlobStore {
         Ok(url.to_string())
     }
 
-    async fn list_older_than(
-        &self,
-        prefix: &str,
-        older_than: SystemTime,
-    ) -> Result<Vec<BlobKey>, BlobError> {
+    fn list_older_than(&self, prefix: &str, older_than: SystemTime) -> BlobKeyStream {
         let cutoff: DateTime<Utc> = older_than.into();
-        let objects: Vec<ObjectMeta> = self
-            .store
+        self.store
             .list(Some(&Path::from(prefix)))
-            .try_collect()
-            .await
-            .map_err(map_error)?;
-        Ok(objects
-            .into_iter()
-            .filter(|meta| meta.last_modified < cutoff)
-            .map(|meta| BlobKey::from_stored(meta.location.to_string()))
-            .collect())
+            .map_err(map_error)
+            .try_filter(move |meta| futures::future::ready(meta.last_modified < cutoff))
+            .map_ok(|meta| BlobKey::from_stored(meta.location.to_string()))
+            .boxed()
     }
 }

@@ -74,7 +74,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-11 | Medium | server | **Fixed** (wave 4). Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
 | B-12 | Medium | server | **Fixed** (wave 4). `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
 | B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
-| B-14 | Medium | server | The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
+| B-14 | Medium | server | **Fixed** (wave 4). The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
 | B-15 | Medium | server | **Fixed** (wave 4). `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
 | B-16 | Low | workspace | **Partly fixed** (wave 2: steps 1 and the cast lints of step 2). No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
 | B-17 | Low | client | **Fixed** (wave 1). No jitter in retry backoff | After an outage all clients retry at the same moment; a load spike hits the recovering server. |
@@ -554,6 +554,8 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 - confidence: high
 
 ### B-14: The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory
+
+**Status:** fixed in wave 4 (this commit): the listing is a stream checked `ORPHAN_CHECK_CHUNK` keys at a time, and the sweep runs at most every `jobs.orphan_sweep_interval_secs` (6 h); `PRUNE_SNAPSHOTS_SQL` is left as noted in the README; `it::jobs::an_orphan_listing_that_fails_midway_still_sweeps_what_arrived`, `jobs::tests::the_orphan_sweep_runs_once_per_interval`.
 
 **Where now:** Orphan sweep lists every tenant's whole prefix each pass. `server/src/blobs/s3.rs:128-145` (`list_older_than`, `try_collect`). `jobs.rs:154-191` `sweep_orphan_objects`, `:251` called from `run_for_tenant` every tick (default 300 s). Tenants run sequentially (`jobs.rs:232-243`)
 

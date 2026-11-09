@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_server::blobs::{
-    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, build_blob_store,
+    BlobError, BlobKey, BlobKeyStream, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
+    build_blob_store,
 };
 use agent_fs_server::error::AppError;
 use agent_fs_server::ingest::{IngestLimits, Stored, ingest};
@@ -106,12 +107,8 @@ impl BlobStore for RecordingStore {
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
         self.inner.presign_get(key, ttl).await
     }
-    async fn list_older_than(
-        &self,
-        prefix: &str,
-        older_than: std::time::SystemTime,
-    ) -> Result<Vec<BlobKey>, BlobError> {
-        self.inner.list_older_than(prefix, older_than).await
+    fn list_older_than(&self, prefix: &str, older_than: std::time::SystemTime) -> BlobKeyStream {
+        self.inner.list_older_than(prefix, older_than)
     }
 }
 

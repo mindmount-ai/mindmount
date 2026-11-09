@@ -2,9 +2,11 @@
 //! "Background jobs"). Only the instance holding the leader lock runs them.
 
 use std::collections::HashSet;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
+use futures::stream::TryChunksError;
+use futures::{StreamExt, TryStreamExt};
 use sqlx::pool::PoolConnection;
 use sqlx::{PgConnection, Postgres};
 use tokio::sync::watch;
@@ -151,6 +153,10 @@ async fn delete_unreferenced_batch(
 /// Objects under the tenant's blob prefix with no `blobs` row: uploads whose write never
 /// committed, or objects whose delete failed after their row was swept. Returns how many
 /// were deleted; an object whose delete fails is logged and left for the next pass.
+///
+/// The listing is checked `ORPHAN_CHECK_CHUNK` keys at a time as it arrives, so memory stays
+/// bounded. If it fails partway, the keys already received are still checked and swept before
+/// the error is returned; the next pass lists from the start again.
 pub async fn sweep_orphan_objects(
     state: &AppState,
     tenant: TenantId,
@@ -160,31 +166,54 @@ pub async fn sweep_orphan_objects(
     let older_than = SystemTime::now()
         .checked_sub(grace)
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let candidates = state.blobs.list_older_than(&prefix, older_than).await?;
+    let mut chunks = state
+        .blobs
+        .list_older_than(&prefix, older_than)
+        .try_chunks(ORPHAN_CHECK_CHUNK);
     let mut deleted = 0;
-    for chunk in candidates.chunks(ORPHAN_CHECK_CHUNK) {
-        let keys: Vec<&str> = chunk.iter().map(BlobKey::as_str).collect();
-        let mut tx = state.db.tenant_read_tx(tenant).await?;
-        let known: Vec<String> = sqlx::query_scalar(
-            "SELECT object_key FROM blobs WHERE tenant_id = $1 AND object_key = ANY($2)",
-        )
-        .bind(tenant)
-        .bind(&keys)
-        .fetch_all(&mut *tx)
-        .await
-        .db("sweep_orphan_objects")?;
-        tx.rollback().await?;
-        // Both sides in canonical form: a listing names keys the way object storage does.
-        let known: HashSet<String> = known
-            .into_iter()
-            .map(|key| BlobKey::from_stored(key).canonical())
-            .collect();
-        for key in chunk.iter().filter(|key| !known.contains(&key.canonical())) {
-            match state.blobs.delete(key).await {
-                Ok(()) => deleted += 1,
-                Err(error) => {
-                    tracing::warn!(error = %error_chain(&error), key = key.as_str(), "orphan delete failed; the next pass will retry");
-                }
+    while let Some(chunk) = chunks.next().await {
+        match chunk {
+            Ok(chunk) => deleted += sweep_orphan_chunk(state, tenant, &chunk).await?,
+            Err(TryChunksError(received, error)) => {
+                sweep_orphan_chunk(state, tenant, &received).await?;
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(deleted)
+}
+
+/// Deletes the keys in `chunk` that no `blobs` row names; returns how many.
+async fn sweep_orphan_chunk(
+    state: &AppState,
+    tenant: TenantId,
+    chunk: &[BlobKey],
+) -> AppResult<usize> {
+    if chunk.is_empty() {
+        return Ok(0);
+    }
+    let keys: Vec<&str> = chunk.iter().map(BlobKey::as_str).collect();
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let known: Vec<String> = sqlx::query_scalar(
+        "SELECT object_key FROM blobs WHERE tenant_id = $1 AND object_key = ANY($2)",
+    )
+    .bind(tenant)
+    .bind(&keys)
+    .fetch_all(&mut *tx)
+    .await
+    .db("sweep_orphan_objects")?;
+    tx.rollback().await?;
+    // Both sides in canonical form: a listing names keys the way object storage does.
+    let known: HashSet<String> = known
+        .into_iter()
+        .map(|key| BlobKey::from_stored(key).canonical())
+        .collect();
+    let mut deleted = 0;
+    for key in chunk.iter().filter(|key| !known.contains(&key.canonical())) {
+        match state.blobs.delete(key).await {
+            Ok(()) => deleted += 1,
+            Err(error) => {
+                tracing::warn!(error = %error_chain(&error), key = key.as_str(), "orphan delete failed; the next pass will retry");
             }
         }
     }
@@ -228,14 +257,34 @@ pub async fn prune_idempotency_keys(
     Ok(pruned)
 }
 
+/// Which jobs one pass runs.
+#[derive(Debug, Clone, Copy)]
+pub struct PassPlan {
+    /// The orphan-object sweep lists the whole bucket prefix, so it runs only on the passes
+    /// its own interval (`jobs.orphan_sweep_interval_secs`) allows.
+    pub sweep_orphans: bool,
+}
+
 /// Every tenant, every job. One tenant's failure is logged and does not stop the others.
 pub async fn run_once(state: &AppState) -> AppResult<()> {
+    run_pass(
+        state,
+        PassPlan {
+            sweep_orphans: true,
+        },
+    )
+    .await
+}
+
+/// Every tenant, the jobs `plan` names. One tenant's failure is logged and does not stop the
+/// others.
+pub async fn run_pass(state: &AppState, plan: PassPlan) -> AppResult<()> {
     let tenants: Vec<TenantId> = sqlx::query_scalar("SELECT id FROM tenants")
         .fetch_all(state.db.pool())
         .await
         .db("list_tenants")?;
     for tenant in tenants {
-        if let Err(error) = run_for_tenant(state, tenant).await {
+        if let Err(error) = run_for_tenant(state, tenant, plan).await {
             tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
         }
     }
@@ -244,16 +293,39 @@ pub async fn run_once(state: &AppState) -> AppResult<()> {
 
 /// Pruning runs first, so blobs it frees are collected once their grace period has passed.
 #[tracing::instrument(skip_all, fields(%tenant))]
-async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
+async fn run_for_tenant(state: &AppState, tenant: TenantId, plan: PassPlan) -> AppResult<()> {
     let jobs = &state.config.jobs;
     let pruned = prune_snapshots(state, tenant).await?;
     let swept = sweep_unreferenced_blobs(state, tenant, jobs.unreferenced_grace).await?;
-    let orphans = sweep_orphan_objects(state, tenant, jobs.orphan_grace).await?;
+    let orphans = if plan.sweep_orphans {
+        sweep_orphan_objects(state, tenant, jobs.orphan_grace).await?
+    } else {
+        0
+    };
     let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
     if pruned > 0 || swept > 0 || orphans > 0 || keys > 0 {
         tracing::info!(pruned, swept, orphans, keys, "background jobs");
     }
     Ok(())
+}
+
+/// When the orphan-object sweep runs: at most once per `interval`, on the first pass due.
+struct OrphanSweepSchedule {
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+impl OrphanSweepSchedule {
+    /// Whether a pass starting at `now` sweeps orphans; a `true` answer counts as a sweep.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.interval);
+        if due {
+            self.last = Some(now);
+        }
+        due
+    }
 }
 
 /// The running periodic loop, so shutdown can end it between passes.
@@ -289,6 +361,10 @@ pub fn spawn(state: AppState) -> Option<JobsHandle> {
     let task = tokio::spawn(async move {
         let mut interval = tokio::time::interval(state.config.jobs.interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut orphan_schedule = OrphanSweepSchedule {
+            interval: state.config.jobs.orphan_sweep_interval,
+            last: None,
+        };
         loop {
             tokio::select! {
                 // The first tick is ready at once; a requested stop must never start a pass.
@@ -296,8 +372,11 @@ pub fn spawn(state: AppState) -> Option<JobsHandle> {
                 _ = stopped.changed() => return,
                 _ = interval.tick() => {}
             }
+            let plan = PassPlan {
+                sweep_orphans: orphan_schedule.due(Instant::now()),
+            };
             let pass_state = state.clone();
-            let pass = async move { run_once(&pass_state).await }
+            let pass = async move { run_pass(&pass_state, plan).await }
                 .instrument(tracing::info_span!("jobs_pass"));
             lead_pass(&state.db, pass).await;
         }
@@ -353,5 +432,23 @@ pub async fn lead_pass(
 async fn abandon_lead(leader: PoolConnection<Postgres>) {
     if let Err(error) = leader.close().await {
         tracing::warn!(%error, "could not close the job leader connection");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_orphan_sweep_runs_once_per_interval() {
+        let start = Instant::now();
+        let mut schedule = OrphanSweepSchedule {
+            interval: Duration::from_secs(60),
+            last: None,
+        };
+        assert!(schedule.due(start));
+        assert!(!schedule.due(start + Duration::from_secs(59)));
+        assert!(schedule.due(start + Duration::from_secs(60)));
+        assert!(!schedule.due(start + Duration::from_secs(61)));
     }
 }
