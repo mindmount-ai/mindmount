@@ -79,7 +79,7 @@ pub(crate) enum Deadline {
     Search,
     /// The whole attempt within `request_timeout` plus `length` at the minimum upload rate.
     /// When the length is unknown, unbounded while the body is still being sent; then the
-    /// answer within `request_timeout` (`Client::send_streamed_upload`).
+    /// answer within `queued_timeout` (`Client::send_streamed_upload`).
     Upload { length: Option<u64> },
     /// The headers, and then each body chunk, within `stall_timeout`.
     Stall,
@@ -464,9 +464,10 @@ impl Client {
     }
 
     /// Sends an upload of unknown length once, with no deadline while its body is being sent
-    /// (a slow pipe is not cut), and then requires the answer within `request_timeout` of
-    /// `ended`, the body's end: a server that never answers cannot hold the caller. Not
-    /// retried, since the body cannot be sent again.
+    /// (a slow pipe is not cut), and then requires the answer within `queued_timeout` of
+    /// `ended`, the body's end: the server may hold the upload until an upload slot frees,
+    /// but a server that never answers cannot hold the caller. The answer's body then arrives
+    /// chunk by chunk within `stall_timeout`. Not retried, since the body cannot be sent again.
     pub(crate) async fn send_streamed_upload<T: DeserializeOwned>(
         &self,
         builder: RequestBuilder,
@@ -477,7 +478,7 @@ impl Client {
         let answer_deadline = async {
             // A dropped sender also means the body is over.
             let _ = ended.await;
-            tokio::time::sleep(self.config.request_timeout).await;
+            tokio::time::sleep(self.config.queued_timeout).await;
         };
         let response = tokio::select! {
             response = self.http.execute(request) => response?,

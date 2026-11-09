@@ -73,7 +73,7 @@ pub mod error_responses {
     #[response(status = 413)]
     pub struct PayloadTooLarge(pub ApiError);
 
-    /// Busy or a dependency is down; the client retries after `Retry-After`.
+    /// Busy or a dependency is down; includes `Retry-After`.
     #[derive(IntoResponses)]
     #[response(status = 503)]
     pub struct Unavailable(pub ApiError);

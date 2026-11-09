@@ -101,7 +101,7 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | Walk a folder breadth-first. |
 | `cat <path>...` | `GET /v1/files/{path}` | Print files to stdout, in order. |
 | `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A snapshot of one file. |
-| `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. `put` of a local file sends its length, so the upload has a deadline (10 s plus 1 s per MiB); `put -` (stdin) must be answered within 10 s of the end of its input. |
+| `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. `put` of a local file sends its length, so the upload has a deadline (10 s plus 1 s per MiB); a file that grows while it is sent is uploaded up to its length at open, as with `curl -T`. `put -` (stdin), and a file that reports no length (a FIFO, a `/proc` file), must be answered within 60 s of the end of its input. |
 | `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replace text once, or everywhere with `--all`. |
 | `mv [--overwrite] <from> <to>` | `POST /v1/move` | Move or rename. |
 | `rm <path>` | `DELETE /v1/files/{path}` | Delete one file. |
@@ -204,8 +204,8 @@ Conditional and retried requests:
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
 - `POST /v1/edit` and `POST /v1/write-batch` take no key. A `503` with
   `x-agent-fs-not-started: true` (the buffered-body cap) means the request did nothing, so the
-  client sends it again after its `Retry-After`; any other failure of these two is final.
-  Other retries keep their backoff and do not read `Retry-After`.
+  client sends it again after its `Retry-After` (at most 5 s); any other failure of these two
+  is final. Other retries keep their backoff and do not read `Retry-After`.
 - `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.

@@ -102,11 +102,13 @@ pub enum MetaCommand {
     },
 }
 
-/// The length to send for a local file: only a regular file's. A FIFO, a process
-/// substitution (`/dev/fd/N`), a device or a `/proc` file reports a length of 0 or a
-/// meaningless one, so it is uploaded as stdin is, with an unknown length.
+/// The length to send for a local file: only a non-empty regular file's. A FIFO, a process
+/// substitution (`/dev/fd/N`) or a device has no meaningful length, and a `/proc` file is a
+/// regular file that reports 0 whatever it holds, so these are uploaded as stdin is, with an
+/// unknown length; a truly empty file loses nothing by going that way. A file that grows
+/// while it is sent is uploaded up to its length at open, as with `curl -T`.
 fn known_length(metadata: &std::fs::Metadata) -> Option<u64> {
-    metadata.is_file().then_some(metadata.len())
+    (metadata.is_file() && metadata.len() > 0).then_some(metadata.len())
 }
 
 fn parse_json(raw: &str) -> Result<serde_json::Value, String> {
@@ -354,6 +356,17 @@ mod tests {
         assert_eq!(known_length(&file.as_file().metadata().unwrap()), Some(5));
         let device = std::fs::metadata("/dev/null").unwrap();
         assert_eq!(known_length(&device), None);
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        assert_eq!(known_length(&empty.as_file().metadata().unwrap()), None);
+    }
+
+    /// A `/proc` file is a regular file that reports a length of 0 whatever it holds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_file_has_no_known_length() {
+        let status = std::fs::metadata("/proc/self/status").unwrap();
+        assert!(status.is_file());
+        assert_eq!(known_length(&status), None);
     }
 
     #[test]

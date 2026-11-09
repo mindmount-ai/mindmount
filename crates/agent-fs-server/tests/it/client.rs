@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_fs_client::{
-    Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy, Uuid, WriteCondition,
-    WriteOptions,
+    Auth, Client, ClientConfig, ClientError, Fetched, RetryPolicy, SETTINGS_UPDATE_ATTEMPTS, Uuid,
+    WriteCondition, WriteOptions,
 };
 use agent_fs_proto::api::{
     EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest, MoveRequest, ReadBatchRequest,
@@ -552,6 +552,58 @@ async fn a_plain_retry_ignores_retry_after() {
     );
 }
 
+/// An edit that times out may have been applied, so it is not sent again (only an explicit
+/// not-started 503 is).
+#[tokio::test]
+async fn an_edit_that_times_out_is_not_sent_again() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    let app = Router::new().fallback(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            axum::Json(entry_meta_json())
+        }
+    });
+    let config = ClientConfig {
+        queued_timeout: Duration::from_millis(200),
+        ..fast_config(3)
+    };
+    let fs = Client::with_config(serve(app).await, open_auth(), config).unwrap();
+    let error = fs.edit(&small_edit()).await.unwrap_err();
+    assert!(matches!(error, ClientError::Timeout), "{error:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+/// A raw HTTP server that reads each request and closes the connection without answering.
+/// Returns its URL and the number of connections served.
+async fn closes_without_answering() -> (String, Arc<AtomicUsize>) {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = Arc::new(AtomicUsize::new(0));
+    let counter = served.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut request = vec![0u8; 64 * 1024];
+            let _ = socket.read(&mut request).await;
+        }
+    });
+    (url, served)
+}
+
+/// An edit whose connection is closed before the answer may have been applied, so it is not
+/// sent again.
+#[tokio::test]
+async fn an_edit_whose_connection_is_closed_is_not_sent_again() {
+    let (url, served) = closes_without_answering().await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
+    let error = fs.edit(&small_edit()).await.unwrap_err();
+    assert!(matches!(error, ClientError::Http(_)), "{error:?}");
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+}
+
 /// A token file path in the temp dir. The file is removed on drop, also when the test fails.
 struct TokenFile(std::path::PathBuf);
 
@@ -815,12 +867,12 @@ async fn answers_nothing_after_the_body() -> String {
 }
 
 /// An upload of unknown length (stdin) has no total deadline, but once its body has ended
-/// the answer must come within `request_timeout` (B-02).
+/// the answer must come within `queued_timeout` (B-02).
 #[tokio::test]
 async fn an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end() {
     let url = answers_nothing_after_the_body().await;
     let config = ClientConfig {
-        request_timeout: Duration::from_millis(200),
+        queued_timeout: Duration::from_millis(200),
         ..fast_config(1)
     };
     let fs = Client::with_config(url, open_auth(), config).unwrap();
@@ -831,6 +883,27 @@ async fn an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end() 
         .await
         .expect("the answer deadline after the body ends");
     assert!(matches!(put, Err(ClientError::Timeout)), "{put:?}");
+}
+
+/// After its body ends, an upload of unknown length may wait for its answer longer than
+/// `request_timeout`: the server may hold it until an upload slot frees.
+#[tokio::test]
+async fn an_upload_of_unknown_length_may_wait_for_an_upload_slot() {
+    let app = Router::new().fallback(|_body: axum::body::Bytes| async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        axum::Json(entry_meta_json())
+    });
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(100),
+        queued_timeout: Duration::from_secs(2),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(serve(app).await, open_auth(), config).unwrap();
+    let body = reqwest::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+        bytes::Bytes::from_static(b"hello"),
+    )]));
+    let put = fs.put(&p("/a"), body, None).await;
+    assert!(put.is_ok(), "{put:?}");
 }
 
 /// The answer deadline of an upload of unknown length starts when its body ends: a body that
@@ -1241,4 +1314,42 @@ async fn update_tenant_settings_reapplies_its_change_after_a_conflict() {
     );
     let last_if_match = seen.lock().unwrap().last().unwrap().1.clone();
     assert_eq!(last_if_match.as_deref(), Some("\"settings-2\""));
+}
+
+/// Settings that change under every write make the update give up after
+/// `SETTINGS_UPDATE_ATTEMPTS` rounds of one read and one write each, with the conflict.
+#[tokio::test]
+async fn update_tenant_settings_gives_up_after_its_attempts() {
+    let seen: Arc<Mutex<Vec<Method>>> = Arc::default();
+    let recorded = seen.clone();
+    let app = Router::new().fallback(move |method: Method| {
+        recorded.lock().unwrap().push(method.clone());
+        async move {
+            if method == Method::GET {
+                return ([("etag", "\"settings-1\"")], "{}").into_response();
+            }
+            (
+                StatusCode::PRECONDITION_FAILED,
+                axum::Json(serde_json::json!({
+                    "code": "version_conflict",
+                    "message": "settings changed since they were read",
+                    "request_id": "r",
+                })),
+            )
+                .into_response()
+        }
+    });
+    let fs = Client::with_config(serve(app).await, open_auth(), fast_config(1)).unwrap();
+
+    let error = fs
+        .update_tenant_settings(|settings| settings.snapshot_retention_days = Some(30))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), Some(ErrorCode::VersionConflict), "{error:?}");
+    let methods = seen.lock().unwrap().clone();
+    let count = |wanted: Method| methods.iter().filter(|m| **m == wanted).count();
+    let rounds = SETTINGS_UPDATE_ATTEMPTS as usize;
+    assert_eq!(count(Method::GET), rounds, "{methods:?}");
+    assert_eq!(count(Method::PUT), rounds, "{methods:?}");
 }

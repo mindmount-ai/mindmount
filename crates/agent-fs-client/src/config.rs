@@ -43,7 +43,8 @@ pub struct ClientConfig {
     /// `search_time_budget_ms`.
     pub search_timeout: Duration,
     /// Total deadline of an edit or write-batch, which the server may hold until a slot
-    /// frees.
+    /// frees; also how long an upload of unknown length may wait for its answer after its
+    /// body ends.
     pub queued_timeout: Duration,
     pub connect_timeout: Duration,
     /// A response that delivers no bytes for this long fails.

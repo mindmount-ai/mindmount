@@ -189,7 +189,7 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 
 ### B-02: CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away
 
-**Status:** fixed in wave 5 6fa595d: `put` of a local file sends `Content-Length` (length deadline); an upload of unknown length must be answered within `request_timeout` after its body ends; `agent-fs-cli it::files::put_of_a_local_file_sends_its_length`, `it::client::an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end`.
+**Status:** fixed in wave 5 6fa595d: `put` of a non-empty local file sends `Content-Length` (length deadline; a `/proc` file, which reports 0, goes as unknown length); an upload of unknown length must be answered within `queued_timeout` after its body ends, which covers the server's upload-slot wait; `agent-fs-cli it::files::put_of_a_local_file_sends_its_length`, `it::files::put_of_a_proc_file_stores_its_content`, `it::client::an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end`, `it::client::an_upload_of_unknown_length_may_wait_for_an_upload_slot`. Follow-up: a known-length upload's deadline (`request_timeout` plus length at the minimum rate, shared with the mount) can still end before the server's 30 s slot wait.
 
 **Where now:** CLI `put` streams with unknown length, no deadline. `cli/src/commands/files.rs:~118-127` `Body::wrap_stream(ReaderStream::new(file))`, `client.put(&remote, body, None)`. `client/src/endpoints/files.rs:84-110` `put`/`put_with`. `transport.rs:222-226` (`length.map(..)`, so `None` gives no timeout), `:232` header deadline is `None` for `Upload`
 

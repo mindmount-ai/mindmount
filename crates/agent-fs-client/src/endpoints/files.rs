@@ -131,8 +131,8 @@ impl Client {
 
     /// Uploads `body` under `opts`. A streamed body (`Body::wrap_stream`) is sent once; a
     /// `Bytes` body is retried when the write is keyed. A body of known length is answered
-    /// within its length deadline; one of unknown length within `request_timeout` after it
-    /// ends.
+    /// within its length deadline; one of unknown length within `queued_timeout` after it
+    /// ends, since the server may hold it until an upload slot frees.
     pub async fn put_with(
         &self,
         path: &FsPath,
@@ -188,13 +188,15 @@ impl Client {
         self.delete_with(path, &WriteOptions::default()).await
     }
 
-    /// The checked response, for streaming a file with `Download::chunk`. Returns once the
-    /// headers arrive; the body is the caller's and is not retried.
+    /// A streamed read of the file: returns at the headers; read the body with
+    /// `Download::chunk` or `Download::bytes`, each chunk within the stall timeout. Not
+    /// retried once returned.
     pub async fn read_response(&self, path: &FsPath) -> Result<Download> {
         self.stream_from(&file_url(path)).await
     }
 
-    /// The snapshot change `change_id` took of the file now at `path`, as `read_response`.
+    /// The snapshot change `change_id` took of the file now at `path`, streamed as
+    /// `read_response` is: chunk by chunk, each within the stall timeout.
     pub async fn read_at(&self, path: &FsPath, change_id: ChangeId) -> Result<Download> {
         self.stream_from(&format!("{}?at_change={change_id}", file_url(path)))
             .await

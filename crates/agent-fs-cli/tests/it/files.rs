@@ -221,6 +221,7 @@ async fn put_of_a_local_file_sends_its_length() {
         .env_remove("AGENT_FS_TOKEN")
         .env_remove("AGENT_FS_SERVER")
         .env_remove("AGENT_FS_TENANT")
+        .env_remove("AGENT_FS_TOKEN_FILE")
         .args(["--server", &url, "put"])
         .arg(local.path())
         .arg("/r.txt")
@@ -234,4 +235,21 @@ async fn put_of_a_local_file_sends_its_length() {
     );
     let head = served.await.unwrap();
     assert!(head.contains("\r\ncontent-length: 5\r\n"), "{head}");
+}
+
+/// A `/proc` file reports a length of 0 whatever it holds: `put` sends it as stdin is, so
+/// its content is stored rather than an empty file.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn put_of_a_proc_file_stores_its_content() {
+    let fs = Fs::open().await;
+    fs.run(&["put", "/proc/self/status", "/status.txt"])
+        .await
+        .assert_success();
+    let stored = fs
+        .run(&["cat", "/status.txt"])
+        .await
+        .assert_success()
+        .stdout;
+    assert!(stored.contains("Name:"), "{stored:?}");
 }

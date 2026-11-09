@@ -149,6 +149,10 @@ impl AppError {
     pub fn changed_since_read() -> Self {
         Self::version_conflict("file changed since it was read")
     }
+    /// The tenant settings are no longer the ones the client read.
+    pub fn settings_changed_since_read() -> Self {
+        Self::version_conflict("settings changed since they were read")
+    }
     pub fn already_exists(path: impl ToString) -> Self {
         Self::new(ErrorCode::AlreadyExists, "already exists").at(path)
     }

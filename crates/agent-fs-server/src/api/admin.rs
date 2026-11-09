@@ -13,10 +13,10 @@ use axum::response::{IntoResponse, Response};
 use super::extract::{
     AdminMutation, AdminScope, ApiJson, ApiQuery, Mutation, ReadScope, Tenant, parse_query_path,
 };
-use super::headers::check_read_if_match;
+use super::headers::if_match_passes;
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, Forbidden, NotFound, PreconditionFailed,
 };
@@ -65,7 +65,9 @@ pub async fn put_settings(
     check_whole_tenant(&caller)?;
     let swap_from = if headers.contains_key(header::IF_MATCH) {
         let (current, stored) = tenant_settings::get_stored(&state.db, tenant).await?;
-        check_read_if_match(&headers, &tenant_settings::settings_etag(&current))?;
+        if !if_match_passes(&headers, &tenant_settings::settings_etag(&current))? {
+            return Err(AppError::settings_changed_since_read());
+        }
         Some(stored)
     } else {
         None

@@ -100,7 +100,7 @@ pub async fn put(
     .db("put")?
     .rows_affected();
     if updated == 0 && swap_from.is_some() {
-        return Err(AppError::changed_since_read());
+        return Err(AppError::settings_changed_since_read());
     }
     tracing::info!(%tenant, actor, settings = ?settings, "tenant settings changed");
     state.tenants.invalidate_settings(tenant);

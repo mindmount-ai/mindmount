@@ -80,10 +80,15 @@ impl IfMatch {
 /// `If-Match` on a read: absent, or naming `tag` (or `*`), passes; anything else is `412`.
 /// Callers run it after access checks, so a hidden file still answers `404`.
 pub fn check_read_if_match(headers: &HeaderMap, tag: &ETag) -> AppResult<()> {
-    match IfMatch::parse(headers)? {
-        Some(if_match) if !if_match.matches(tag) => Err(AppError::changed_since_read()),
-        _ => Ok(()),
+    if if_match_passes(headers, tag)? {
+        return Ok(());
     }
+    Err(AppError::changed_since_read())
+}
+
+/// Whether `If-Match` is absent or names `tag` (or `*`); a malformed header is `400`.
+pub fn if_match_passes(headers: &HeaderMap, tag: &ETag) -> AppResult<bool> {
+    Ok(IfMatch::parse(headers)?.is_none_or(|if_match| if_match.matches(tag)))
 }
 
 /// Whether the client's `If-None-Match` names `tag`, so a read answers `304 Not Modified`.

@@ -197,6 +197,9 @@ async fn put_settings_if_match(
         .unwrap()
 }
 
+/// A settings conflict names the settings, not a file.
+const SETTINGS_CHANGED: &str = "settings changed since they were read";
+
 /// Settings carry a tag; a PUT with a tag that no longer names them is refused (B-21).
 #[tokio::test]
 async fn settings_carry_an_etag_and_a_stale_if_match_is_refused() {
@@ -216,7 +219,8 @@ async fn settings_carry_an_etag_and_a_stale_if_match_is_refused() {
     assert_ne!(second, first);
 
     let stale = put_settings_if_match(&app, &inline_limit(20), &first).await;
-    common::assert_refused(stale, 412, ErrorCode::VersionConflict).await;
+    let refused = common::assert_refused(stale, 412, ErrorCode::VersionConflict).await;
+    assert_eq!(refused.message, SETTINGS_CHANGED);
     assert_eq!(stored_settings(&app).await, inline_limit(10));
 
     assert_eq!(put_settings(&app, &inline_limit(30)).await.status(), 200);
@@ -236,5 +240,6 @@ async fn a_settings_swap_against_replaced_json_is_refused() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, ErrorCode::VersionConflict);
+    assert_eq!(refused.message, SETTINGS_CHANGED);
     assert_eq!(stored_settings(&app).await, inline_limit(10));
 }
