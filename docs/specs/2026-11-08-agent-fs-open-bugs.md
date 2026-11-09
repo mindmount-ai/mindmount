@@ -1,6 +1,6 @@
 # agent-fs open bugs
 
-All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
+All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
 
 **Re-verified:** every bug was checked again against `main` at `0e55cae` (after quality-pass themes 1-3) on 2026-11-08. The "Where now" lines refer to `0e55cae`. Each evidence section has a **Verified 0e55cae:** paragraph with the status and any change to the fix. The quoted evidence below it is the original text from before PR #3.
 
@@ -12,11 +12,11 @@ All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07
 
 | Group | Count | Open | Fixed | Closed (decision) |
 |---|---|---|---|---|
-| B: first-pass bugs, medium | 15 | 14 | 1 (B-13) | 0 |
-| B: first-pass bugs, low | 36 | 20 | 14 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50) | 2 (B-34, B-51) |
+| B: first-pass bugs, medium | 15 | 10 | 5 (B-13, B-03, B-08, B-09, B-10) | 0 |
+| B: first-pass bugs, low | 36 | 15 | 19 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50, B-31, B-32, B-33, B-35, B-36) | 2 (B-34, B-51) |
 | H: held fixes | 2 | 2 | 0 | 0 |
 | X: other known bugs | 8 | 5 | 3 (X-4, X-1, X-3) | 0 |
-| Total | 61 | 41 | 18 | 2 |
+| Total | 61 | 32 | 27 | 2 |
 
 B-16 moved from medium to low in the re-verification (code quality only). H-1 is rated medium.
 
@@ -211,7 +211,7 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 
 ### B-03: Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard
 
-**Status:** fixed in wave 3 (this commit): `deny_unknown_fields` on the 14 request bodies (`AclEntry` and responses stay lenient); `api::tests::request_bodies_reject_unknown_fields`, `it::errors::unknown_fields_in_request_bodies_are_rejected`, `openapi::request_body_schemas_forbid_unknown_fields`.
+**Status:** fixed in wave 3 62f3061: `deny_unknown_fields` on the 14 request bodies (`AclEntry` and responses stay lenient); `api::tests::request_bodies_reject_unknown_fields`, `it::errors::unknown_fields_in_request_bodies_are_rejected`, `openapi::request_body_schemas_forbid_unknown_fields`.
 
 **Where now:** Request types accept unknown fields. `proto/src/api.rs`: `deny_unknown_fields` only at `:18` (`TenantSettings`). Missing on `SetMetadataRequest` :99, `EditRequest` :108, `MoveRequest` :120, `DeleteFolderRequest` :142, `WriteBatchItem` :156, `WriteBatchRequest` :168, `ReadBatchRequest` :182, `PutAnchorRequest` :27, `CreateLinkRequest` :35, `SetAclRequest` :67, `LookupRequest` :278, `GlobRequest` :308, `GrepRequest` :398, `RestoreRequest` :520
 
@@ -387,7 +387,7 @@ _Source: first pass, `mount-rest.md`, [MEDIUM]_
 
 ### B-08: No request or body-idle timeout: slow uploaders can hold every large-upload slot
 
-**Status:** fixed in wave 3 (this commit): `RequestBodyTimeoutLayer` (idle, reset per frame; `limits.body_idle_timeout_secs`, 60) and a bounded slot wait (`limits.upload_slot_wait_secs`, 30, then 503); `it::ingest::a_full_upload_queue_answers_unavailable_after_the_slot_wait`, `it::files_write::a_stalled_upload_body_is_cut_after_the_idle_timeout`.
+**Status:** fixed in wave 3 d7ba259: `RequestBodyTimeoutLayer` (idle, reset per frame; `limits.body_idle_timeout_secs`, 60) and a bounded slot wait (`limits.upload_slot_wait_secs`, 30, then 503); `it::ingest::a_full_upload_queue_answers_unavailable_after_the_slot_wait`, `it::files_write::a_stalled_upload_body_is_cut_after_the_idle_timeout`.
 
 **Where now:** No request/body-idle timeout; slow uploaders hold upload slots. `server/src/ingest.rs:134-137` `upload_slots.acquire().await` (no wait bound), the body is read in `pump` after it. `app.rs:206-226` `router()` has only `TraceLayer` and `request_id`. `api/files.rs:202` (PUT body), `:675` (append)
 
@@ -422,7 +422,7 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 
 ### B-09: Extractor rejections bypass `ApiError`: wrong status, plain text, no request id
 
-**Status:** fixed in wave 3 (this commit): `ApiJson`/`ApiQuery` map every extractor rejection to `invalid_request` or `too_large`; every operation with a body or query documents 400; `it::errors::rejected_bodies_and_queries_are_json_errors`, `openapi::every_operation_with_a_body_or_query_documents_400`.
+**Status:** fixed in wave 3 15ade06: `ApiJson`/`ApiQuery` map every extractor rejection to `invalid_request` or `too_large`; every operation with a body or query documents 400; `it::errors::rejected_bodies_and_queries_are_json_errors`, `openapi::every_operation_with_a_body_or_query_documents_400`.
 
 **Where now:** Extractor rejections bypass `ApiError`. Plain `Json(..)` at `server/src/api/batch.rs:27,47,61`, `tree_ops.rs:49,78,94,111`, `search.rs:26,41`, `admin.rs:74,107,148`, `history.rs:72`. Plain `Query(..)` at `browse.rs:26,42`, `search.rs:55`, `admin.rs:89,130,165,182`, `history.rs:30,54`, `files.rs:529,554,693`. Only `admin.rs:54-59` (`put_settings`) maps the rejection
 
@@ -458,7 +458,7 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 
 ### B-10: `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap
 
-**Status:** fixed in wave 3 (this commit): a semaphore middleware on `write-batch` and `edit` (`limits.buffered_body_concurrency`, 8) with a bounded wait (`limits.buffered_body_wait_secs`, 10 s, then 503); `it::batch::buffered_body_requests_wait_for_a_slot_then_are_unavailable`.
+**Status:** fixed in wave 3 8220a17: a semaphore middleware on `write-batch` and `edit` (`limits.buffered_body_concurrency`, 8) with a bounded wait (`limits.buffered_body_wait_secs`, 10 s, then 503); `it::batch::buffered_body_requests_wait_for_a_slot_then_are_unavailable`.
 
 **Where now:** write-batch buffers up to 50 MB with no concurrency cap. `server/src/api/mod.rs:89-93` `DefaultBodyLimit::max(limits.batch.write_batch_max_bytes)`, `:82-85` edit limit. `config.rs:309` `write_batch_max_bytes: 50_000_000`
 
@@ -941,7 +941,7 @@ _Source: first pass, `mount-rest.md`, [LOW]_
 
 ### B-31: Conditional headers: ignored `If-None-Match` tags, `If-Match` dropped, no 304 for lists/`*`/weak tags
 
-**Status:** fixed in wave 3 (this commit): reads parse `If-None-Match` lists, `W/` and `*`; writes accept only `*` and not with `If-Match`; the OpenAPI document lists `If-None-Match` and the write 400; `it::files_read::if_none_match_lists_weak_tags_and_any_answer_304`, `it::files_write::a_write_with_an_if_none_match_tag_or_both_conditions_is_refused`, `openapi::conditional_file_operations_document_if_none_match_and_400`.
+**Status:** fixed in wave 3 6521a58: reads parse `If-None-Match` lists, `W/` and `*`; writes accept only `*` and not with `If-Match`; the OpenAPI document lists `If-None-Match` and the write 400; `it::files_read::if_none_match_lists_weak_tags_and_any_answer_304`, `it::files_write::a_write_with_an_if_none_match_tag_or_both_conditions_is_refused`, `openapi::conditional_file_operations_document_if_none_match_and_400`.
 
 **Where now:** Conditional headers (If-None-Match tags ignored, etc.). `server/src/api/headers.rs:89-94` `client_holds` (raw `==`), `:96-106` `precondition`. Used at `api/files.rs:104,402-403,582,700`
 
@@ -974,7 +974,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 ### B-32: Bearer scheme is case-sensitive and 401s carry no `WWW-Authenticate`
 
-**Status:** fixed in wave 3 (this commit): the scheme is compared ignoring case; every `unauthenticated` answer carries `WWW-Authenticate: Bearer`; `auth::jwt::tests::the_bearer_scheme_is_case_insensitive`, `error::tests::unauthenticated_answers_carry_www_authenticate`.
+**Status:** fixed in wave 3 de65ef1: the scheme is compared ignoring case; every `unauthenticated` answer carries `WWW-Authenticate: Bearer`; `auth::jwt::tests::the_bearer_scheme_is_case_insensitive`, `error::tests::unauthenticated_answers_carry_www_authenticate`.
 
 **Where now:** Bearer scheme case-sensitive; no `WWW-Authenticate`. `server/src/auth/jwt.rs:423-429` `bearer_token` (`strip_prefix("Bearer ")`). `error.rs:248-270` `IntoResponse` adds only Retry-After
 
@@ -996,7 +996,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 ### B-33: `/metrics` is unauthenticated on the public listener
 
-**Status:** fixed in wave 3 (this commit): `/metrics` is served only on `metrics_listen_addr` (default `0.0.0.0:9464`); `it::health::metrics_are_served_on_their_own_listener_only`.
+**Status:** fixed in wave 3 88543d1: `/metrics` is served only on `metrics_listen_addr` (default `0.0.0.0:9464`); `it::health::metrics_are_served_on_their_own_listener_only`.
 
 **Where now:** `/metrics` unauthenticated on the public listener. `server/src/app.rs:213-217` (`operations` router), `telemetry.rs:76-78`
 
@@ -1046,7 +1046,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 ### B-35: Issuer key loading: any EC PEM is labelled ES256; a key-file read error has no path
 
-**Status:** fixed in wave 3 (this commit): a PEM must carry the P-256 OID and a JWK must be EC P-256 to be ES256; `auth::jwt::tests::an_ec_pem_on_another_curve_is_refused`, `auth::jwt::tests::a_jwk_on_another_curve_is_skipped`.
+**Status:** fixed in wave 3 16e2ccd: a PEM must carry the P-256 OID and a JWK must be EC P-256 to be ES256; `auth::jwt::tests::an_ec_pem_on_another_curve_is_refused`, `auth::jwt::tests::a_jwk_on_another_curve_is_skipped`.
 
 **Where now:** Issuer key loading. PEM: `server/src/auth/jwt.rs:197-221` `pem_key` (`from_ec_pem` gives `Algorithm::ES256` for any curve). JWK: `:231-232`. Key-file context: `:351-352`
 
@@ -1073,7 +1073,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 ### B-36: Every rejected token with a known `kid` is signature-checked twice
 
-**Status:** fixed in wave 3 (this commit): a kid known before the first verification never triggers a second one, and the middleware's failed authentication is reused by the extractor; `auth::jwt::tests::a_rejected_token_with_a_known_kid_is_verified_once`, `it::scopes::a_rejected_token_is_verified_once_per_request`.
+**Status:** fixed in wave 3 c947cec: a kid known before the first verification never triggers a second one, and the middleware's failed authentication is reused by the extractor; `auth::jwt::tests::a_rejected_token_with_a_known_kid_is_verified_once`, `it::scopes::a_rejected_token_is_verified_once_per_request`.
 
 **Where now:** Rejected token with a known kid is verified more than once. `server/src/auth/jwt.rs:321-341` `verify_with_refresh`, `:166-172` `obtain_kid` (returns `true` at once for a known kid). `app.rs:139-143` `conceal_obstructions`, `:52-67` `Identity`
 
