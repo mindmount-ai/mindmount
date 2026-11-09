@@ -90,10 +90,13 @@ pub struct TreeQuery<P = FsPath> {
 }
 
 /// Exactly one of `path` and `node_id`; a deleted file is reached by its `node_id`.
+/// `cursor` is a previous page's `next_cursor`: versions older than that change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionsQuery<P = FsPath> {
     pub path: Option<P>,
     pub node_id: Option<NodeId>,
+    pub cursor: Option<ChangeId>,
+    pub limit: Option<usize>,
 }
 
 #[cfg(test)]
@@ -159,14 +162,28 @@ mod tests {
                 encoded(VersionsQuery {
                     path: Some(path("/a")),
                     node_id: None,
+                    cursor: None,
+                    limit: None,
                 }),
                 "path=%2Fa",
+            ),
+            (
+                "versions with cursor and limit",
+                encoded(VersionsQuery {
+                    path: Some(path("/a")),
+                    node_id: None,
+                    cursor: Some(ChangeId::new(7)),
+                    limit: Some(5),
+                }),
+                "path=%2Fa&cursor=7&limit=5",
             ),
             (
                 "versions by node id",
                 encoded(VersionsQuery::<FsPath> {
                     path: None,
                     node_id: Some(NodeId::new(uuid::Uuid::from_u128(1))),
+                    cursor: None,
+                    limit: None,
                 }),
                 "node_id=00000000-0000-0000-0000-000000000001",
             ),

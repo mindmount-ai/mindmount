@@ -57,7 +57,7 @@ async fn at_reads_a_snapshot() {
     let versions = fs
         .server
         .client()
-        .versions(&agent_fs_testkit::p("/n/plan.md"))
+        .versions(&agent_fs_testkit::p("/n/plan.md"), None)
         .await
         .unwrap();
     let oldest = versions.versions.last().unwrap().change_id.to_string();

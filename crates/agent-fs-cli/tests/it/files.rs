@@ -135,3 +135,26 @@ async fn versions_and_restore() {
         "first"
     );
 }
+
+#[tokio::test]
+async fn versions_with_more_print_a_notice() {
+    let fs = Fs::open().await;
+    fs.run(&["anchor", "set", "/n", "--snapshots", "on"])
+        .await
+        .assert_success();
+    for body in [b"first".as_slice(), b"second"] {
+        fs.run_stdin(&["put", "-", "/n/p.md"], body)
+            .await
+            .assert_success();
+    }
+    let listed = fs
+        .run(&["versions", "/n/p.md", "-n", "1"])
+        .await
+        .assert_success();
+    assert_eq!(listed.stdout.lines().count(), 1);
+    assert!(
+        listed.stderr.contains("more versions exist"),
+        "{}",
+        listed.stderr
+    );
+}

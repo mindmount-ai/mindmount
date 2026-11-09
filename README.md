@@ -114,7 +114,7 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `grep [-i] [-F] [-l] [-c] [--include <glob>] <pattern> <path>` | `POST /v1/grep` | Search file contents. |
 | `glob <pattern> <path>` | `POST /v1/glob` | Find paths by glob. |
 | `log [-r] [-n <limit>] <path>` | `GET /v1/changes` | The change log. |
-| `versions <path>` | `GET /v1/versions` | A file's snapshots, newest first. |
+| `versions <path> [-n N]` | `GET /v1/versions` | A file's snapshots, newest first, at most N (50). |
 | `restore <change_id> [--to <path>] [--if-version <v>]` | `POST /v1/restore` | Write a snapshot back. |
 
 **Administration** (needs `fs:admin`, except `acl readable`, which needs `fs:read`)
@@ -200,6 +200,8 @@ Conditional and retried requests:
   `include_links_and_anchors` also returns links and readable anchors. A prefix read stops at
   the search time budget (`limits.search_time_budget_ms`) with `complete: false`, or answers
   `503` if it found nothing to return yet.
+- `GET /v1/versions` pages with `limit` (100, at most 1000) and `cursor`; keep following
+  `next_cursor` while it is set, since a page can be empty.
 - An entry whose path through a link would be over 4096 bytes is left out of `list` and
   read-batch, as in `tree`, `glob` and `grep`.
 

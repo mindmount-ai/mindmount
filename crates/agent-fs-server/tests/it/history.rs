@@ -1095,3 +1095,116 @@ async fn blob_snapshots_are_served_and_restored_from_their_blob() {
     );
     assert_eq!(count(&app, "SELECT count(*) FROM blobs").await, 2);
 }
+
+/// `GET /v1/versions` with `query`, as `actor`, read as JSON with its status.
+async fn versions_page(actor: Actor<'_>, query: &[(&str, String)]) -> serde_json::Value {
+    let response = versions(actor, query).await;
+    assert_eq!(response.status(), 200, "{query:?}");
+    response.json().await.unwrap()
+}
+
+fn change_ids(page: &serde_json::Value) -> Vec<i64> {
+    page["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|version| version["change_id"].as_i64().unwrap())
+        .collect()
+}
+
+/// The versions query `selector` with `limit`, after `cursor` when set.
+fn paged(
+    selector: (&'static str, String),
+    limit: usize,
+    cursor: Option<i64>,
+) -> Vec<(&'static str, String)> {
+    let mut query = vec![selector, ("limit", limit.to_string())];
+    query.extend(cursor.map(|cursor| ("cursor", cursor.to_string())));
+    query
+}
+
+/// Three snapshots, two per page: the first page has a cursor, the second does not.
+#[tokio::test]
+async fn versions_are_paged() {
+    let app = TestApp::spawn().await;
+    app.anchor("/n", Some(true)).await;
+    for body in ["v1", "v2", "v3"] {
+        app.root().seed_text("/n/p.md", body).await;
+    }
+    let all = change_ids(&versions_page(app.root(), &[("path", "/n/p.md".to_owned())]).await);
+    assert_eq!(all.len(), 3);
+
+    let query = |cursor| paged(("path", "/n/p.md".to_owned()), 2, cursor);
+    let first = versions_page(app.root(), &query(None)).await;
+    assert_eq!(change_ids(&first), all[..2]);
+    assert_eq!(first["next_cursor"].as_i64(), Some(all[1]));
+    let second = versions_page(app.root(), &query(Some(all[1]))).await;
+    assert_eq!(change_ids(&second), all[2..]);
+    assert!(second["next_cursor"].is_null(), "{second}");
+}
+
+/// One file written `first.1` times at `first.0`, moved to `then.0` and written `then.1`
+/// times there, under a snapshots anchor at `/kept`. Only writes take snapshots, so each
+/// snapshot's recorded path is where it was written. Returns the file's node id.
+async fn snapshots_across_a_move(
+    app: &TestApp,
+    full: &str,
+    first: (&str, usize),
+    then: (&str, usize),
+) -> NodeId {
+    kept_anchor_as(app, full).await;
+    let admin = || app.with_token(full);
+    let mut node_id = None;
+    for _ in 0..first.1 {
+        node_id = admin().seed_text(first.0, "x").await.node_id;
+    }
+    let body = MoveRequest {
+        from: p(first.0),
+        to: p(then.0),
+        overwrite: false,
+        target_if_match: None,
+    };
+    assert_eq!(admin().move_path(&body).await.status(), 200);
+    for _ in 0..then.1 {
+        admin().seed_text(then.0, "y").await;
+    }
+    node_id.unwrap()
+}
+
+/// Rows are filtered after the query: a page of hidden snapshots is empty but not the end.
+#[tokio::test]
+async fn a_versions_page_of_hidden_snapshots_still_moves_on() {
+    let (app, jwt, full) = jwt_app().await;
+    let node_id =
+        snapshots_across_a_move(&app, &full, ("/kept/old/p.md", 2), ("/kept/new/p.md", 1)).await;
+    let fenced = jwt.token(&app.tenant, "agent", "fs:read", Some(&["/kept/new"]));
+    let page = |cursor| paged(("node_id", node_id.to_string()), 1, cursor);
+
+    let first = versions_page(app.with_token(&fenced), &page(None)).await;
+    assert_eq!(change_ids(&first).len(), 1);
+    let mut cursor = first["next_cursor"].as_i64();
+    assert!(cursor.is_some(), "{first}");
+    let mut hidden_pages = 0;
+    while let Some(next) = cursor {
+        let later = versions_page(app.with_token(&fenced), &page(Some(next))).await;
+        assert!(change_ids(&later).is_empty(), "{later}");
+        hidden_pages += 1;
+        cursor = later["next_cursor"].as_i64();
+    }
+    assert_eq!(hidden_pages, 2);
+}
+
+/// The newest snapshots are hidden from a path-fenced token and an older one is visible:
+/// the first page by node id finds the older one instead of answering 404.
+#[tokio::test]
+async fn a_first_versions_page_skips_past_hidden_newest_snapshots() {
+    let (app, jwt, full) = jwt_app().await;
+    let node_id =
+        snapshots_across_a_move(&app, &full, ("/kept/new/p.md", 1), ("/kept/old/p.md", 2)).await;
+    let fenced = jwt.token(&app.tenant, "agent", "fs:read", Some(&["/kept/new"]));
+    let query = [("node_id", node_id.to_string()), ("limit", "1".to_owned())];
+    let all = change_ids(&versions_page(app.with_token(&full), &query[..1]).await);
+    assert_eq!(all.len(), 3);
+    let first = versions_page(app.with_token(&fenced), &query).await;
+    assert_eq!(change_ids(&first), all[2..]);
+}

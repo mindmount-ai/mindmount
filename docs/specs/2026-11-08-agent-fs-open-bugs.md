@@ -72,7 +72,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-09 | Medium | server | **Fixed** (wave 3). Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
 | B-10 | Medium | server | **Fixed** (wave 3). `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
 | B-11 | Medium | server | **Fixed** (wave 4). Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
-| B-12 | Medium | server | `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
+| B-12 | Medium | server | **Fixed** (wave 4). `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
 | B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
 | B-14 | Medium | server | The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
 | B-15 | Medium | server | **Fixed** (wave 4). `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
@@ -507,6 +507,8 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 - confidence: high
 
 ### B-12: `list_versions` returns every snapshot of a node with no limit or pagination
+
+**Status:** fixed in wave 4 (this commit): `limit` and `cursor` with a keyset on `change_id`, `next_cursor` from the last row scanned; client `versions(path, limit)`, CLI `-n`; `it::history::versions_are_paged`, `it::history::a_versions_page_of_hidden_snapshots_still_moves_on`, `it::history::a_first_versions_page_skips_past_hidden_newest_snapshots`, CLI `files::versions_with_more_print_a_notice`.
 
 **Where now:** `list_versions` has no limit or pagination. `server/src/store/history.rs:294-302` (`VERSIONS_SQL`, no LIMIT), `:406-410` `fetch_all`. Proto `VersionsQuery` (`wire.rs:94-97`), `VersionsResponse` (`api.rs:509-513`). The index `snapshots_node` (`migrations/0001_init.sql:131`) fits the keyset
 

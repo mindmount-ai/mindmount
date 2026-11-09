@@ -480,7 +480,11 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         .await;
     planner
         .check("versions", VERSIONS_SQL, |q| {
-            q.bind(tenant).bind(doc).bind(readable.clone())
+            q.bind(tenant)
+                .bind(doc)
+                .bind(readable.clone())
+                .bind(None::<i64>)
+                .bind(PAGE)
         })
         .await;
 
