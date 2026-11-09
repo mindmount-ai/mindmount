@@ -66,7 +66,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-03 | Medium | proto/server | **Fixed** (wave 3). Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
 | B-04 | Medium | mount | Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
 | B-05 | Medium | mount | **Fixed** (wave 6). A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
-| B-06 | Medium | mount | Multi-GiB file I/O and hashing run synchronously on Tokio worker threads | While a big file saves, other file operations on the mount stall. |
+| B-06 | Medium | mount | **Fixed** (wave 6). Multi-GiB file I/O and hashing run synchronously on Tokio worker threads | While a big file saves, other file operations on the mount stall. |
 | B-07 | Medium | mount | **Partly fixed** (wave 6). Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed | Mount memory grows with every path it has seen; a long-running mount leaks memory (backlog item M14). |
 | B-08 | Medium | server | **Fixed** (wave 3). No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
 | B-09 | Medium | server | **Fixed** (wave 3). Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
@@ -321,6 +321,8 @@ _Source: first pass, `mount-core.md`, [MEDIUM]_
 - confidence: high (code path); the trigger needs a concurrent writer
 
 ### B-06: Multi-GiB file I/O and hashing run synchronously on Tokio worker threads
+
+**Status:** fixed in wave 6 (this commit): the upload body (read and hash), the append-to-whole copy and the content-cache copies run in `spawn_blocking`; the saved-file cache copy is detached so a save publishes its new record without an await; `buffer::tests::building_an_upload_body_yields_to_other_tasks`.
 
 **Where now:** Multi-GiB hashing/copying runs synchronously on Tokio workers. `mount/src/buffer.rs:141-164` `upload_body`/`sha256`, `:117-123` `append_from`, `:127-136` `drop_front`, `:83-97` `copy_from`. Callers `core/write/upload.rs:192-195,271-289`, `core/write/mod.rs:213-238`, `core/write/open.rs:231-235`, `core/read.rs:228-230`. The only `spawn_blocking` is `read.rs:414`
 

@@ -116,7 +116,31 @@ impl WriteBuffer {
 
     /// Appends another buffer's content, 1 MiB at a time (turning an append-only buffer into
     /// a whole-file buffer without holding either in memory).
-    pub fn append_from(&mut self, other: &WriteBuffer) -> io::Result<()> {
+    pub async fn append_from(&mut self, other: &WriteBuffer) -> io::Result<()> {
+        let mut target = self.try_clone()?;
+        let source = other.try_clone()?;
+        off_runtime(move || target.append_chunks(&source)).await?;
+        self.len += other.len;
+        Ok(())
+    }
+
+    /// Appends `len` bytes of `source` from its current position, 1 MiB at a time.
+    pub async fn append_file(&mut self, mut source: File, len: u64) -> io::Result<()> {
+        let mut target = self.try_clone()?;
+        off_runtime(move || target.copy_from(&mut source, len)).await?;
+        self.len += len;
+        Ok(())
+    }
+
+    /// The same temp file and length: a copy that blocking work can own.
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
+            len: self.len,
+        })
+    }
+
+    fn append_chunks(&mut self, other: &WriteBuffer) -> io::Result<()> {
         for chunk in other.chunks_from(0) {
             let at = self.len;
             self.write_at(at, &chunk?)?;
@@ -140,13 +164,18 @@ impl WriteBuffer {
     /// The upload body and the SHA-256 (lowercase hex) of exactly what it sends. In memory
     /// (so the client can retry it) up to 64 MiB, else streamed from the temp file (sent
     /// once; a failed upload keeps its buffer for the next `flush`/`fsync`).
-    pub fn upload_body(&self) -> io::Result<(reqwest::Body, String)> {
+    pub async fn upload_body(&self) -> io::Result<(reqwest::Body, String)> {
+        let content = self.try_clone()?;
         if self.len <= IN_MEMORY_UPLOAD_MAX_BYTES {
-            let bytes = self.read_all()?;
-            let sha = hex::encode(Sha256::digest(&bytes));
+            let (bytes, sha) = off_runtime(move || {
+                let bytes = content.read_all()?;
+                let sha = hex::encode(Sha256::digest(&bytes));
+                Ok((bytes, sha))
+            })
+            .await?;
             return Ok((reqwest::Body::from(bytes), sha));
         }
-        let sha = self.sha256()?;
+        let sha = off_runtime(move || content.sha256()).await?;
         let mut reader = self.file.try_clone()?;
         reader.seek(SeekFrom::Start(0))?;
         let file = tokio::fs::File::from_std(reader);
@@ -164,6 +193,17 @@ impl WriteBuffer {
         }
         Ok(hex::encode(hasher.finalize()))
     }
+}
+
+/// Runs blocking file work on tokio's blocking pool. FUSE requests are answered from the
+/// runtime's workers, so work that reads or hashes up to 5 GiB must not run on them: every
+/// other operation on the mount would wait for it.
+pub(crate) async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// An upload whose outcome is unknown: the next commit reuses its key (Concurrency model
@@ -231,6 +271,9 @@ pub struct WriteFacts {
     /// Nanoseconds since the epoch of the last change no upload has saved yet; 0 when the
     /// server holds every change.
     unsaved_change_nanos: AtomicU64,
+    /// Counts changes to the buffer's content, each counted before it touches the file: a
+    /// copy made without the state's lock saw a single version when this did not move.
+    changes: AtomicU64,
 }
 
 impl WriteFacts {
@@ -262,6 +305,14 @@ impl WriteFacts {
 
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Acquire)
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+
+    fn note_content_change(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -388,6 +439,7 @@ impl WriteState {
 
     /// An append buffer became `whole`: the old content followed by the appended bytes.
     pub fn replace_with_whole(&mut self, whole: WriteBuffer) {
+        self.facts.note_content_change();
         self.buffer = whole;
         self.become_whole();
         self.publish_size();
@@ -418,6 +470,7 @@ impl WriteState {
         sent_len: u64,
     ) -> io::Result<()> {
         debug_assert!(self.is_appending());
+        self.facts.note_content_change();
         self.mode = BufferMode::Append {
             base_size,
             base_etag,
@@ -544,6 +597,7 @@ impl WriteState {
             BufferMode::Whole { .. } => offset,
             BufferMode::Append { base_size, .. } => offset - base_size,
         };
+        self.facts.note_content_change();
         self.buffer.write_at(at, data)?;
         self.mark_dirty();
         self.written_since_upload = true;
@@ -560,6 +614,7 @@ impl WriteState {
             debug_assert_eq!(len, 0, "an append buffer loads the old content first");
             self.become_whole();
         }
+        self.facts.note_content_change();
         self.buffer.set_len(len)?;
         self.mark_dirty();
         self.publish_size();
@@ -582,14 +637,14 @@ mod tests {
         assert_eq!(&buffer.read_all().unwrap()[..], b"aX");
     }
 
-    #[test]
-    fn append_from_turns_a_suffix_into_the_whole_file() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn append_from_turns_a_suffix_into_the_whole_file() {
         let dir = tempfile::tempdir().unwrap();
         let mut suffix = WriteBuffer::new(dir.path()).unwrap();
         suffix.write_at(0, b"row\n").unwrap();
         let mut whole = WriteBuffer::new(dir.path()).unwrap();
         whole.copy_from(&mut &b"old\n"[..], 4).unwrap();
-        whole.append_from(&suffix).unwrap();
+        whole.append_from(&suffix).await.unwrap();
         assert_eq!(&whole.read_all().unwrap()[..], b"old\nrow\n");
     }
 
@@ -625,8 +680,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn the_buffer_matches_a_byte_vector_model() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_buffer_matches_a_byte_vector_model() {
         const MIB: usize = COPY_CHUNK_BYTES;
         let cases: [(&str, &[Step]); 12] = [
             ("a write into an empty buffer", &[Step::WriteAt(0, 10)]),
@@ -717,7 +772,7 @@ mod tests {
                         let data = pattern(len, index);
                         let mut other = WriteBuffer::new(dir.path()).unwrap();
                         other.write_at(0, &data).unwrap();
-                        buffer.append_from(&other).unwrap();
+                        buffer.append_from(&other).await.unwrap();
                         model.extend_from_slice(&data);
                     }
                     Step::ReadAt(offset, size) => {
@@ -801,16 +856,50 @@ mod tests {
         assert!(chunk_lengths(&buffer, data.len() as u64).is_empty());
     }
 
-    #[test]
-    fn the_upload_hash_matches_the_content() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_upload_hash_matches_the_content() {
         let dir = tempfile::tempdir().unwrap();
         let mut buffer = WriteBuffer::new(dir.path()).unwrap();
         buffer.write_at(0, b"hello").unwrap();
-        let (_, sha) = buffer.upload_body().unwrap();
+        let (_, sha) = buffer.upload_body().await.unwrap();
         assert_eq!(
             sha,
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    /// Building an upload body awaits its file work, so other tasks on the runtime run
+    /// meanwhile (FUSE requests are answered from the same workers). The runtime's only
+    /// blocking thread is busy until the other task has run, so the body cannot be built
+    /// before the first await: no timing decides the outcome.
+    #[test]
+    fn building_an_upload_body_yields_to_other_tasks() {
+        const NEVER_RELEASED: Duration = Duration::from_secs(10);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+            buffer.write_at(0, &[7u8; 4096]).unwrap();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let busy = tokio::task::spawn_blocking(move || released.recv_timeout(NEVER_RELEASED));
+            let ran = Arc::new(AtomicBool::new(false));
+            tokio::spawn({
+                let ran = ran.clone();
+                async move {
+                    ran.store(true, Ordering::SeqCst);
+                    let _ = release.send(());
+                }
+            });
+            buffer.upload_body().await.unwrap();
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "the other task ran while the body was built"
+            );
+            busy.await.unwrap().unwrap();
+        });
     }
 
     fn state(dir: &tempfile::TempDir) -> WriteState {

@@ -10,7 +10,7 @@ use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 
 use crate::attr::{Fh, Ino, Kind, OpenMode, Opened, file_size};
-use crate::buffer::WriteState;
+use crate::buffer::{WriteState, off_runtime};
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 
@@ -196,7 +196,7 @@ impl MountCore {
         };
         let (key, etag, file) = match fetched {
             Fetched::Content { bytes, etag } => {
-                self.store_whole(ino, path, recorded, &bytes, etag)?
+                self.store_whole(ino, path, recorded, bytes, etag).await?
             }
             Fetched::NotModified => {
                 let still_cached = cached.and_then(|CachedWhole { key, etag }| {
@@ -208,7 +208,7 @@ impl MountCore {
                     None => match self.get_whole(path, None, if_match).await? {
                         None => return Ok(WholeOpen::Changed),
                         Some(Fetched::Content { bytes, etag }) => {
-                            self.store_whole(ino, path, recorded, &bytes, etag)?
+                            self.store_whole(ino, path, recorded, bytes, etag).await?
                         }
                         Some(Fetched::NotModified) => {
                             return Err(self.log_failure(
@@ -247,12 +247,12 @@ impl MountCore {
         }
     }
 
-    fn store_whole(
+    async fn store_whole(
         &self,
         ino: Ino,
         path: &FsPath,
         recorded: Option<ContentKey>,
-        bytes: &[u8],
+        bytes: Bytes,
         etag: ETag,
     ) -> Result<(ContentKey, ETag, std::fs::File), Errno> {
         let (node, version) = etag.current_version().ok_or_else(|| {
@@ -270,10 +270,10 @@ impl MountCore {
             self.inner.meta.lock().invalidate(path);
             self.inner.notifier.inval_inode(ino);
         }
-        let file =
-            self.inner.content.insert(key, bytes).map_err(|error| {
-                self.log_failure(Op::Read, path, Errno::EIO, &error.to_string())
-            })?;
+        let core = self.clone();
+        let file = off_runtime(move || core.inner.content.insert(key, &bytes))
+            .await
+            .map_err(|error| self.log_failure(Op::Read, path, Errno::EIO, &error.to_string()))?;
         Ok((key, etag, file))
     }
 

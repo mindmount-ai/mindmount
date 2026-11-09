@@ -236,6 +236,7 @@ impl MountCore {
         }
         whole
             .append_from(state.buffer())
+            .await
             .map_err(|error| self.buffer_failure(&path, &error))?;
         state.replace_with_whole(whole);
         Ok(())

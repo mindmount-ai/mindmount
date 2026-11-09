@@ -237,9 +237,9 @@ impl MountCore {
             return Ok(());
         }
         if let Some((node, version)) = etag.current_version()
-            && let Some(mut file) = self.inner.content.get(&ContentKey::whole(node, version))
+            && let Some(file) = self.inner.content.get(&ContentKey::whole(node, version))
         {
-            return buffer.copy_from(&mut file, len).map_err(local);
+            return buffer.append_file(file, len).await.map_err(local);
         }
         let step = self.inner.config.range_chunk_bytes;
         let mut start = 0;

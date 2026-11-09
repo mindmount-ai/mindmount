@@ -192,12 +192,25 @@ impl ContentCache {
         self.store(key, bytes.len() as u64, |file| file.write_all(bytes))
     }
 
-    /// Copies `len` bytes of `source` from its start (a write buffer after an upload).
-    pub fn insert_from(&self, key: ContentKey, source: &File, len: u64) -> io::Result<File> {
+    /// Copies `len` bytes of `source` from its start (a write buffer after an upload). The
+    /// source may change during the copy: `still_current` is asked after it, and when false
+    /// nothing is cached, so `key` never names bytes of another version.
+    pub fn insert_from(
+        &self,
+        key: ContentKey,
+        source: &File,
+        len: u64,
+        still_current: impl FnOnce() -> bool,
+    ) -> io::Result<File> {
         let mut reader = source.try_clone()?;
         reader.seek(SeekFrom::Start(0))?;
         self.store(key, len, |file| {
-            io::copy(&mut reader.take(len), file).map(|_| ())
+            io::copy(&mut reader.take(len), file)?;
+            if still_current() {
+                Ok(())
+            } else {
+                Err(io::Error::other("the source changed while it was copied"))
+            }
         })
     }
 
@@ -320,6 +333,25 @@ mod tests {
         assert!(cache.get(&key).is_none());
         assert!(!cache.contains(&key), "a later read fetches it again");
         assert_eq!(cache.used_bytes(), 0);
+    }
+
+    /// A saved file is copied while its write handles may still change it: a copy that saw a
+    /// change is not cached under the saved version's key.
+    #[test]
+    fn a_copy_whose_source_changed_meanwhile_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ContentCache::new(dir.path().join("c"), 1024).unwrap();
+        let mut source = tempfile::tempfile_in(dir.path()).unwrap();
+        source.write_all(b"saved").unwrap();
+        let changed = ContentKey::whole(NodeId::new_v4(), Version::new(1));
+        let current = ContentKey::whole(NodeId::new_v4(), Version::new(1));
+
+        assert!(cache.insert_from(changed, &source, 5, || false).is_err());
+        cache.insert_from(current, &source, 5, || true).unwrap();
+
+        assert!(!cache.contains(&changed));
+        assert_eq!(read_all(cache.get(&current).unwrap()), b"saved");
+        assert_eq!(cache.used_bytes(), 5);
     }
 
     #[test]

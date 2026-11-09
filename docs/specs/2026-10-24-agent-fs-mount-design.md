@@ -292,7 +292,13 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
   - `release` still never uploads written data: a mapping written after the last close
     is discarded and logged, together with any truncate not yet saved.
-- After a successful upload, the new size, ETag and content go into the caches.
+- After a successful upload, the new size, ETag and content go into the caches. The
+  content copy runs in the background, so the new size and times are visible as soon as
+  the upload answers; a write during the copy leaves that version uncached.
+- **Large file work stays off the request threads.** Reading and hashing a buffer for its
+  upload, copying an append buffer into a whole-file one, and copies into or out of the
+  content cache run on Tokio's blocking pool: every kernel request is answered from the
+  runtime's workers, so a multi-gigabyte save must not stall `stat` or reads of other files.
 - **Buffers belong to the inode, not the path.**
   - `rename` of a file with open handles updates the inode's path; the next upload goes
     to the new path with the same base ETag.
