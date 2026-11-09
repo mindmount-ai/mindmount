@@ -320,5 +320,8 @@ async fn an_append_larger_than_an_in_memory_body_is_saved_as_a_whole_file() {
         "one streamed whole-file upload"
     );
     let meta = h.api().stat(&p("/big.log")).await.unwrap();
-    assert_eq!(meta.size_bytes, Some((5 + APPENDED_MIB * MIB) as i64));
+    assert_eq!(
+        meta.size_bytes,
+        Some(i64::try_from(5 + APPENDED_MIB * MIB).unwrap())
+    );
 }

@@ -1,6 +1,6 @@
 # agent-fs open bugs
 
-All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, and one is mostly not a bug (B-34); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
+All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
 
 **Re-verified:** every bug was checked again against `main` at `0e55cae` (after quality-pass themes 1-3) on 2026-11-08. The "Where now" lines refer to `0e55cae`. Each evidence section has a **Verified 0e55cae:** paragraph with the status and any change to the fix. The quoted evidence below it is the original text from before PR #3.
 
@@ -10,13 +10,13 @@ All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07
 
 ## Summary
 
-| Group | Count | Open | Fixed | Not a bug |
+| Group | Count | Open | Fixed | Closed (decision) |
 |---|---|---|---|---|
 | B: first-pass bugs, medium | 15 | 14 | 1 (B-13) | 0 |
-| B: first-pass bugs, low | 36 | 28 | 7 (B-24, B-17, B-23, B-29, B-30, B-39, B-42) | 1 (B-34, mostly) |
+| B: first-pass bugs, low | 36 | 20 | 14 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50) | 2 (B-34, B-51) |
 | H: held fixes | 2 | 2 | 0 | 0 |
 | X: other known bugs | 8 | 5 | 3 (X-4, X-1, X-3) | 0 |
-| Total | 61 | 49 | 11 | 1 |
+| Total | 61 | 41 | 18 | 2 |
 
 B-16 moved from medium to low in the re-verification (code quality only). H-1 is rated medium.
 
@@ -76,11 +76,11 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
 | B-14 | Medium | server | The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
 | B-15 | Medium | server | `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
-| B-16 | Low | workspace | No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
+| B-16 | Low | workspace | **Partly fixed** (wave 2: steps 1 and the cast lints of step 2). No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
 | B-17 | Low | client | **Fixed** (wave 1). No jitter in retry backoff | After an outage all clients retry at the same moment; a load spike hits the recovering server. |
 | B-18 | Low | client | An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
 | B-19 | Low | proto/CLI | FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
-| B-20 | Low | testkit | Testkit re-starts containers on every later test after a failed start (the Postgres leak is mostly not true: testcontainers removes the container on unwind) | Tests only: after one failed start, every later test in the binary starts a new container pair and can wait up to 180 s. |
+| B-20 | Low | testkit | **Fixed** (wave 2). Testkit re-starts containers on every later test after a failed start (the Postgres leak is mostly not true: testcontainers removes the container on unwind) | Tests only: after one failed start, every later test in the binary starts a new container pair and can wait up to 180 s. |
 | B-21 | Low | CLI | `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
 | B-22 | Low | CLI | `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
 | B-23 | Low | CLI | **Fixed** (wave 1). Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`) | `agent-fs cat x | head` reports failure; scripts with `pipefail` break. |
@@ -94,7 +94,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-31 | Low | server | Conditional headers: ignored `If-None-Match` tags, `If-Match` dropped, no 304 for lists/`*`/weak tags | Standard HTTP caching does not fully work; clients get full responses where 304 is correct. |
 | B-32 | Low | server | Bearer scheme is case-sensitive and 401s carry no `WWW-Authenticate` | `bearer xyz` is refused; clients cannot tell what kind of auth error happened. |
 | B-33 | Low | server | `/metrics` is unauthenticated on the public listener | Anyone who reaches the server can read its metrics. Already documented in the README (l.259-261). Needs a decision: separate port (recommended), keep as documented, or auth. |
-| B-34 | Low | server | **Mostly not a bug.** Auto-create is the specified design (server spec, l.177-181); the caches are bounded by the tenant count in the database. Only open mode (`auth.mode = none`, documented as fully open) remains | Memory grows with the tenants the database already holds. Recommended: close as by design. |
+| B-34 | Low | server | **Closed** (owner decision). Auto-create is the specified design (server spec, l.177-181); the caches are bounded by the tenant count in the database. Only open mode (`auth.mode = none`, documented as fully open) remains | Memory grows with the tenants the database already holds. |
 | B-35 | Low | server | Issuer key loading: any EC PEM (and any EC JWK without `alg`) is labelled ES256. **Half fixed:** the key-file read error now names the issuer and the file (0e55cae) | A key on the wrong curve loads, then every token fails with "invalid or expired token". |
 | B-36 | Low | server | Every rejected token with a known `kid` is signature-checked twice | Extra CPU for every bad token: up to 4 verifications (the known-kid retry, plus the middleware and the extractor repeat). |
 | B-37 | Low | server | `put_settings` changes are not audited | No record of who changed tenant settings. A log line needs no migration; an audit row needs a migration and a new `ChangeOp`. |
@@ -105,13 +105,13 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 412 instead of a new run. |
 | B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
 | B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
-| B-45 | Low | testkit/server | `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
-| B-46 | Low | workspace | Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. Needs a decision: which version. |
-| B-47 | Low | workspace | Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
-| B-48 | Low | workspace | `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
-| B-49 | Low | workspace | No `[workspace.dependencies]`; versions repeated per crate and already drifting | Versions drift (`uuid` 1.28 vs 1.29). |
-| B-50 | Low | workspace | CI builds without `--locked` (four cargo commands) | CI can test other dependency versions than `Cargo.lock`. |
-| B-51 | Low | mount | `std::sync::Mutex` poisoning wedges the mount after one panic; theme 3 recorded "poison means a bug, fail loudly" in `core/tables.rs` | A panic does not kill the mount (tokio catches it, EIO), but every later op that touches the poisoned table fails with EIO. Needs a decision: keep the policy and close, or recover the lock or add `parking_lot`. |
+| B-45 | Low | testkit/server | **Fixed** (wave 2). `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
+| B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
+| B-47 | Low | workspace | **Fixed** (wave 2). Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
+| B-48 | Low | workspace | **Fixed** (wave 2). `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
+| B-49 | Low | workspace | **Fixed** (wave 2). No `[workspace.dependencies]`; versions repeated per crate and already drifting | Versions drift (`uuid` 1.28 vs 1.29). |
+| B-50 | Low | workspace | **Fixed** (wave 2). CI builds without `--locked` (four cargo commands) | CI can test other dependency versions than `Cargo.lock`. |
+| B-51 | Low | mount | **Closed** (owner decision). `std::sync::Mutex` poisoning wedges the mount after one panic; theme 3 recorded "poison means a bug, fail loudly" in `core/tables.rs` | A panic does not kill the mount (tokio catches it, EIO), but every later op that touches the poisoned table fails with EIO. |
 
 ## H: fixes held back as risky
 
@@ -580,6 +580,8 @@ _Source: first pass, `server-store-b.md`, [MEDIUM]_
 
 ### B-16: No `[workspace.lints]`; a curated set would have caught the items below
 
+**Status:** step 1 fixed in wave 2 (bd81056): `[workspace.lints]` with `unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`, `unchecked_time_subtraction` (the current name of `unchecked_duration_subtraction`), `dbg_macro`, `todo`, `print_stdout` (allowed in the CLI and the server benchmark); every crate inherits them. Step 2's cast lints (`cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`) fixed in wave 2 (d2072c7): 54 hits, each a `try_from` or a scoped `#[expect]` with its reason. Open: `significant_drop_tightening` (about 20 guard drops in the mount's lock code; it changes lock hold times, which the mount spec governs, and it is a nursery lint).
+
 **Where now:** No `[workspace.lints]`. `Cargo.toml` has only `[workspace]`, `[workspace.package]`, `[profile.dev]`. No `[lints]` in any `crates/*/Cargo.toml`
 
 **Verified 0e55cae:** OPEN. Severity changed from Medium to Low: it is code quality only. Stage the fix. Step 1 (S): the zero-noise set (`unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks` with 1 hit at `mount/tests/write_memory.rs:17-19`, `dbg_macro`, `todo`, `unchecked_duration_subtraction`, `print_stdout` allowed in the CLI). Step 2 (M): the cast lints; about 55 `as` casts remain in `*/src`. The mount's Linux-only code is linted only by `docker/dev/linux-check.sh`.
@@ -667,6 +669,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - confidence: high
 
 ### B-20: Testkit leaks the Postgres container when s3mock fails to start, and re-starts containers on every later test
+
+**Status:** fixed in wave 2 (f163360): a failed start is cached as an `Err` and later tests fail at once; container ids are registered as each container starts, with `atexit` installed first; readiness probes time out after 2 s; test `tests::a_failed_start_is_not_tried_again` (testkit lib).
 
 **Where now:** Testkit re-starts containers on every later test after a failed start. `testkit/src/lib.rs:69-116` `env()` (`start_s3_mock()` at `:78`, ids registered `:79-82`, `atexit` `:84`). `:160-169` `wait_for_http` (`reqwest::Client::new()`, no timeout)
 
@@ -1001,6 +1005,8 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 ### B-34: Tenant caches grow without bound, and any request auto-creates a tenant
 
+**Status:** closed by owner decision (2026-11-08): the server spec says the first request creates the tenant.
+
 **Where now:** Tenant caches and tenant auto-create. `server/src/tenancy.rs:40-65` `resolve`, `:67-85` settings cache, `:105-145` `create`. Called from `api/extract.rs:42` for every authenticated route
 
 **Verified 0e55cae:** MOSTLY NOT A BUG. Auto-create is the specified design (`docs/specs/2026-10-23-agent-fs-server-design.md:177-181`: the first valid request for an unknown tenant creates it). In JWT mode only a trusted issuer names tenants. In open mode (`auth.mode = none`) anyone can, but that mode is documented as fully open and warns at startup (`auth/mod.rs:123`). Each cache entry matches a tenant row, so memory grows with the data. Recommended: close as by design; optionally drop stale settings entries or note open mode in the README.
@@ -1283,6 +1289,8 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 
 ### B-45: `set_var` SAFETY comments state the wrong invariant (test code)
 
+**Status:** fixed in wave 2 (10dd7ac): the testkit comment states the real invariant and why it is accepted; the jwt test checks the `VarError` mapping (`secret_from_var`) without touching the process environment; tests `auth::jwt::tests::a_non_utf8_hs256_secret_is_rejected_without_echoing_it` and `auth::jwt::tests::an_unset_hs256_secret_env_is_named`.
+
 **Where now:** `set_var` SAFETY comments state the wrong invariant. `testkit/src/lib.rs:118-125` `set_aws_credentials` (called from `env()` at `:71`). `server/src/auth/jwt.rs:699-700` (read back at `:386`)
 
 **Verified 0e55cae:** OPEN. Minimum (S): state the true invariant (UB if any thread reads any env var concurrently; accepted in test code because ...). Better: pass credentials explicitly, but `S3BlobStore` uses `AmazonS3Builder::from_env()` (`blobs/s3.rs:32`), so that needs a test-only seam. Default: fix the comments now; inject the secret lookup for the jwt test only.
@@ -1311,9 +1319,11 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 ### B-46: Unpinned toolchain with `-D warnings` and no `rust-version`
 
+**Status:** fixed in wave 2 (45978ad): Rust 1.99.1 pinned in `rust-toolchain.toml`, CI, `Dockerfile` and `linux-check.sh`; `rust-version = "1.99"` in `[workspace.package]`; checked by `grep` and `cargo metadata`.
+
 **Where now:** Unpinned toolchain, no `rust-version`. `rust-toolchain.toml` `channel = "stable"`. `.github/workflows/ci.yml:18` `dtolnay/rust-toolchain@stable`. `Dockerfile:4` and `docker/dev/linux-check.sh:15` `rust:1-bookworm`
 
-**Verified 0e55cae:** OPEN. **Owner decision (2026-11-08):** links into the host are not supported; fix with the relative dangling text below. Current stable seen: 1.99.1 (2026-10-13); 1.100 is due about mid-November. Recommended: pin 1.99.1 in `rust-toolchain.toml`, `Dockerfile`, `linux-check.sh` and CI; set `rust-version = "1.99"` in `[workspace.package]` (declare the pinned version; nothing tests an older compiler). Bump in its own PR. Size S.
+**Verified 0e55cae:** OPEN. **Owner decision (2026-11-08):** pin 1.99.1 and set `rust-version = "1.99"`. Current stable seen: 1.99.1 (2026-10-13); 1.100 is due about mid-November. Recommended: pin 1.99.1 in `rust-toolchain.toml`, `Dockerfile`, `linux-check.sh` and CI; set `rust-version = "1.99"` in `[workspace.package]` (declare the pinned version; nothing tests an older compiler). Bump in its own PR. Size S.
 
 _Source: first pass, `workspace.md`, [LOW]_
 
@@ -1329,6 +1339,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 - confidence: high
 
 ### B-47: Server image runs as root; build context copies everything but `target`
+
+**Status:** fixed in wave 2 (d5910bc): the server stage runs as `agentfs` (`USER 10001:10001`); `.dockerignore` keeps `.git`, `.claude`, `.agents`, `.superpowers`, `dev-keys`, `docs`, `docker/*/tests` and `**/.data` out of the context; the playground `keys` service runs as `0:0`; checked with `id -u`, a write probe, a listing of the build stage, a playground run and the mount e2e (Task 10).
 
 **Where now:** Server image runs as root; broad build context. `Dockerfile:22-27` (server stage, no `USER`). `.dockerignore` is `target` only (the context also holds `.git`, `.superpowers`, `docs`, `.agents`, `.claude`, `dev-keys/`)
 
@@ -1356,6 +1368,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 ### B-48: `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack
 
+**Status:** fixed in wave 2 (54e0750): `aws-sdk-s3` builds without its `rustls` default (keeping `default-https-client`; `aws-config` keeps its defaults), so rustls 0.21, hyper 0.14 and h2 0.3 leave the graph; test `it::local::migrate_installs_the_s3_lifecycle_rule`.
+
 **Where now:** aws-sdk default features pull a second HTTP/TLS stack. `crates/agent-fs-cli/Cargo.toml:13-14`, used only in `cli/src/lifecycle.rs:3-30`. `Cargo.lock` still has rustls 0.21.12 and 0.23.46, hyper 0.14.32 and 1.12.0
 
 **Verified 0e55cae:** OPEN. Drop the "through `object_store`" option: it has no bucket-lifecycle API. Keep the feature trim (`default-features = false`, `rt-tokio`, `behavior-version-latest`, an HTTPS client feature on hyper 1 and rustls 0.23) and check `cargo tree -i rustls@0.21.12`. It needs a trial build; if no feature set removes the legacy stack, close as won't fix (it is not a bug). Size S-M.
@@ -1380,6 +1394,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 ### B-49: No `[workspace.dependencies]`; versions repeated per crate and already drifting
 
+**Status:** fixed in wave 2 (cfb948c): the 20 crates.io dependencies shared by two or more crates take their version from `[workspace.dependencies]` (`uuid` unified on 1.29.0); `Cargo.lock` unchanged.
+
 **Where now:** No `[workspace.dependencies]`; versions drift. `uuid = "1.28.0"` in `proto/Cargo.toml:15` and `server/Cargo.toml:44`; `"1.29.0"` in client `:15`, mount `:23`, testkit `:15`
 
 **Verified 0e55cae:** OPEN, detail changed. The CLI no longer lists `uuid` (theme 1). tokio, sqlx, reqwest, serde, chrono, base64, sha2 and tracing repeat in 2-6 manifests, all equal today. Fix as written; keep per-crate features and the target-gated `fuser = "=0.18.0"` in the mount. Size S.
@@ -1397,6 +1413,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 ### B-50: CI builds without `--locked`
 
+**Status:** fixed in wave 2 (ebf9e5d): the four CI cargo commands use `--locked`; checked by `grep` and a `--locked` clippy run.
+
 **Where now:** CI builds without `--locked`. `.github/workflows/ci.yml:28,31,36,41` (four cargo commands). `linux-check.sh:17-19` and `Dockerfile:10` already use `--locked`
 
 **Verified 0e55cae:** OPEN. Four commands, not three. Add `--locked` to all four; `cargo fmt` needs none. Size S.
@@ -1412,6 +1430,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 - confidence: high
 
 ### B-51: `std::sync::Mutex` poisoning turns one panic into a dead mount
+
+**Status:** closed by owner decision (2026-11-08): a poisoned lock means a bug and fails loudly; no `parking_lot`.
 
 **Where now:** `std::sync::Mutex` poisoning wedges the mount. `mount/src/core/tables.rs:1-4` (policy comment), `Inodes::lock` `:22-24`, `Metadata::lock` `:36-38`, `HandleTable::lock` `:56-58`. About 32 `lock().unwrap()` sites remain outside it: `core/file_table.rs` 10, `content.rs` 5, `core/chunk_fetches.rs` 4, `core/write/release.rs` 2, `notify.rs` 2, `status.rs` 2, `prefetch.rs` 2, `locks.rs` 1, `core/prefetcher.rs` 1
 

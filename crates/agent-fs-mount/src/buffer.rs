@@ -17,7 +17,8 @@ use crate::config::IN_MEMORY_UPLOAD_MAX_BYTES;
 use crate::errno::Errno;
 
 /// Copies between files move at most this much at a time (Concurrency model rule 6).
-const COPY_CHUNK_BYTES: usize = 1 << 20;
+const COPY_CHUNK_BYTES_U32: u32 = 1 << 20;
+const COPY_CHUNK_BYTES: usize = COPY_CHUNK_BYTES_U32 as usize;
 
 /// A file being written, held in an unnamed temp file in the mount's storage.
 pub struct WriteBuffer {
@@ -57,7 +58,7 @@ impl WriteBuffer {
         if offset >= end {
             return Ok(Bytes::new());
         }
-        let mut out = vec![0u8; (end - offset) as usize];
+        let mut out = vec![0u8; usize::try_from(end - offset).map_err(io::Error::other)?];
         self.file.read_exact_at(&mut out, offset)?;
         Ok(Bytes::from(out))
     }
@@ -84,7 +85,8 @@ impl WriteBuffer {
         let mut chunk = vec![0u8; COPY_CHUNK_BYTES];
         let mut copied = 0;
         while copied < len {
-            let want = (len - copied).min(COPY_CHUNK_BYTES as u64) as usize;
+            let want = usize::try_from(len - copied)
+                .map_or(COPY_CHUNK_BYTES, |left| left.min(COPY_CHUNK_BYTES));
             let read = reader.read(&mut chunk[..want])?;
             if read == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
@@ -103,7 +105,7 @@ impl WriteBuffer {
             if offset >= self.len {
                 return None;
             }
-            let chunk = self.read_at(offset, COPY_CHUNK_BYTES as u32);
+            let chunk = self.read_at(offset, COPY_CHUNK_BYTES_U32);
             offset = match &chunk {
                 Ok(bytes) => offset + bytes.len() as u64,
                 Err(_) => self.len,
@@ -596,7 +598,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut buffer = WriteBuffer::new(dir.path()).unwrap();
         let data: Vec<u8> = (0..(3 * COPY_CHUNK_BYTES + 17))
-            .map(|i| (i % 251) as u8)
+            .map(|i| u8::try_from(i % 251).unwrap())
             .collect();
         buffer.write_at(0, &data).unwrap();
         buffer.drop_front(COPY_CHUNK_BYTES as u64 + 5).unwrap();
@@ -618,7 +620,9 @@ mod tests {
     }
 
     fn pattern(len: usize, seed: usize) -> Vec<u8> {
-        (0..len).map(|i| ((i + seed) % 251) as u8).collect()
+        (0..len)
+            .map(|i| u8::try_from((i + seed) % 251).unwrap())
+            .collect()
     }
 
     #[test]
@@ -693,7 +697,8 @@ mod tests {
                     Step::WriteAt(offset, len) => {
                         let data = pattern(len, index);
                         buffer.write_at(offset, &data).unwrap();
-                        let (start, end) = (offset as usize, offset as usize + len);
+                        let start = usize::try_from(offset).unwrap();
+                        let end = start + len;
                         if model.len() < end {
                             model.resize(end, 0);
                         }
@@ -701,11 +706,11 @@ mod tests {
                     }
                     Step::SetLen(len) => {
                         buffer.set_len(len).unwrap();
-                        model.resize(len as usize, 0);
+                        model.resize(usize::try_from(len).unwrap(), 0);
                     }
                     Step::DropFront(count) => {
                         buffer.drop_front(count).unwrap();
-                        let cut = (count as usize).min(model.len());
+                        let cut = usize::try_from(count).unwrap().min(model.len());
                         model = model.split_off(cut);
                     }
                     Step::AppendFrom(len) => {
@@ -716,8 +721,9 @@ mod tests {
                         model.extend_from_slice(&data);
                     }
                     Step::ReadAt(offset, size) => {
-                        let start = (offset as usize).min(model.len());
-                        let end = (offset as usize + size as usize).min(model.len());
+                        let offset_index = usize::try_from(offset).unwrap();
+                        let start = offset_index.min(model.len());
+                        let end = (offset_index + size as usize).min(model.len());
                         assert_eq!(
                             &buffer.read_at(offset, size).unwrap()[..],
                             &model[start..end],
@@ -737,7 +743,7 @@ mod tests {
 
     fn buffer_holding(dir: &tempfile::TempDir, len: usize) -> (WriteBuffer, Vec<u8>) {
         let mut buffer = WriteBuffer::new(dir.path()).unwrap();
-        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
         buffer.write_at(0, &data).unwrap();
         (buffer, data)
     }

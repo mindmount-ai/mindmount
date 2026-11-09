@@ -12,7 +12,7 @@ docker run --rm \
   -v agent-fs-linux-registry:/usr/local/cargo/registry \
   -e CARGO_TARGET_DIR=/target \
   -w /src \
-  rust:1-bookworm \
+  rust:1.99.1-bookworm \
   bash -c 'rustup component add clippy >/dev/null &&
     cargo clippy --locked --workspace --all-targets --features agent-fs-cli/mount -- -D warnings &&
     cargo test --locked -p agent-fs-mount --lib -- adapter:: runner:: &&

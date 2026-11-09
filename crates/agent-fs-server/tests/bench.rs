@@ -2,6 +2,8 @@
 //! 110k files and neighbour tenants in its hash partition. Also reports the advisory-lock
 //! volume of 1,000-item write batches, which sizes `max_locks_per_transaction`.
 
+#![expect(clippy::print_stdout, reason = "the benchmark prints its report")]
+
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
 
@@ -51,6 +53,11 @@ fn seed_files_sql(tenants: &str, files: i64) -> String {
     )
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "`pct` is in `0..=1`, so the index is in `0..samples.len()`"
+)]
 fn percentile(samples: &mut [Duration], pct: f64) -> Duration {
     samples.sort();
     samples[((samples.len() as f64 - 1.0) * pct).round() as usize]
@@ -100,7 +107,7 @@ async fn warm_up(app: &TestApp, kinds: &[&dyn Fn(usize) -> RequestBuilder]) {
 }
 
 fn doc_path(i: usize) -> String {
-    let n = (i * 523) % SEEDED_FILES as usize + 1;
+    let n = (i * 523) % usize::try_from(SEEDED_FILES).unwrap() + 1;
     format!("/kb/companies/c{}/doc{n}.md", n / 5)
 }
 

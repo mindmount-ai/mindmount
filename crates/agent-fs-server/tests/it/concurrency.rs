@@ -97,7 +97,8 @@ async fn hold_path_lock(app: &TestApp, path: &str) -> Transaction<'static, Postg
 }
 
 /// Waits until `expected` requests are queued for the advisory lock on `path`.
-async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
+async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: usize) {
+    let expected = i64::try_from(expected).unwrap();
     let key = lock_key(app.tenant_id().await, path);
     let what = format!("{expected} requests queued on {path}");
     common::wait_until(&what, async || {
@@ -122,8 +123,8 @@ async fn wait_for_lock_waiters(app: &TestApp, path: &str, expected: i64) {
 async fn queued_in_order<A, B>(
     app: &TestApp,
     path: &str,
-    first: (impl Future<Output = A>, i64),
-    second: (impl Future<Output = B>, i64),
+    first: (impl Future<Output = A>, usize),
+    second: (impl Future<Output = B>, usize),
 ) -> (A, B) {
     let held = hold_path_lock(app, path).await;
     let (first, first_waiters) = first;
@@ -302,10 +303,10 @@ async fn writes_during_a_folder_move_land_at_the_old_or_the_new_location() {
         let writes = put_all(&app, numbered("/src/w"));
         let (moved, written) = if writes_first {
             let (written, moved) =
-                queued_in_order(&app, "/src", (writes, QUEUED_WRITERS as i64), (mv, 1)).await;
+                queued_in_order(&app, "/src", (writes, QUEUED_WRITERS), (mv, 1)).await;
             (moved, written)
         } else {
-            queued_in_order(&app, "/src", (mv, 1), (writes, QUEUED_WRITERS as i64)).await
+            queued_in_order(&app, "/src", (mv, 1), (writes, QUEUED_WRITERS)).await
         };
         assert_eq!(moved, 200);
         assert!(written.iter().all(|s| *s == 201), "{written:?}");
@@ -345,22 +346,11 @@ async fn writes_through_a_link_follow_its_target_when_it_moves() {
         let mv = move_as_root(&app, "/projects/p-1", "/archive/p-1");
         let writes = put_all(&app, numbered("/me/p-1/x"));
         let (moved, written) = if writes_first {
-            let (written, moved) = queued_in_order(
-                &app,
-                "/projects/p-1",
-                (writes, QUEUED_WRITERS as i64),
-                (mv, 1),
-            )
-            .await;
+            let (written, moved) =
+                queued_in_order(&app, "/projects/p-1", (writes, QUEUED_WRITERS), (mv, 1)).await;
             (moved, written)
         } else {
-            queued_in_order(
-                &app,
-                "/projects/p-1",
-                (mv, 1),
-                (writes, QUEUED_WRITERS as i64),
-            )
-            .await
+            queued_in_order(&app, "/projects/p-1", (mv, 1), (writes, QUEUED_WRITERS)).await
         };
         assert_eq!(moved, 200);
         assert!(written.iter().all(|s| *s == 201), "{written:?}");
@@ -409,10 +399,10 @@ async fn acl_changes_during_writes_keep_invariant_six() {
         let writes = put_all(&app, numbered("/team/f"));
         let (set, written) = if writes_first {
             let (written, set) =
-                queued_in_order(&app, "/team", (writes, QUEUED_WRITERS as i64), (acl, 1)).await;
+                queued_in_order(&app, "/team", (writes, QUEUED_WRITERS), (acl, 1)).await;
             (set, written)
         } else {
-            queued_in_order(&app, "/team", (acl, 1), (writes, QUEUED_WRITERS as i64)).await
+            queued_in_order(&app, "/team", (acl, 1), (writes, QUEUED_WRITERS)).await
         };
         assert_eq!(set, 200);
         assert!(written.iter().all(|s| *s == 201), "{written:?}");

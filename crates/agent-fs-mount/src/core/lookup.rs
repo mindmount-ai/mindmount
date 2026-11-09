@@ -5,7 +5,7 @@ use agent_fs_proto::path::FsPath;
 
 use crate::attr::{Attr, BLOCK_SIZE, Entry, Ino, Kind, Lookup, ROOT_INO, StatFs};
 use crate::errno::Errno;
-use crate::names::MAX_NAME_BYTES;
+use crate::names::MAX_NAME_BYTES_U32;
 
 use super::{Binding, MountCore, VirtualNode};
 
@@ -159,7 +159,7 @@ impl MountCore {
             block_size: BLOCK_SIZE,
             files: SYNTHETIC_FILE_COUNT,
             free_files: SYNTHETIC_FILE_COUNT,
-            name_max: MAX_NAME_BYTES as u32,
+            name_max: MAX_NAME_BYTES_U32,
         }
     }
 

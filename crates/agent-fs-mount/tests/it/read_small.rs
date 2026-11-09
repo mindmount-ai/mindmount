@@ -88,8 +88,11 @@ async fn a_cached_file_grown_past_the_whole_file_limit_downloads_no_body_at_open
     h.put("/a.txt", "small").await;
     let ino = h.ino("/a.txt").await;
     h.read_file("/a.txt").await.unwrap();
-    h.put("/a.txt", "x".repeat(4 * WHOLE_FILE_MAX_BYTES as usize))
-        .await;
+    h.put(
+        "/a.txt",
+        "x".repeat(4 * usize::try_from(WHOLE_FILE_MAX_BYTES).unwrap()),
+    )
+    .await;
     tokio::time::sleep(PAST_FRESHNESS).await;
     let before = h.counts();
     let opened = h.core.open(ino, OpenMode::read_only()).await;

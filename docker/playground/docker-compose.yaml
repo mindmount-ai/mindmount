@@ -36,9 +36,12 @@ services:
       AGENT_FS_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
     depends_on: { postgres: { condition: service_healthy } }
 
-  # The token issuer's key pair, generated once into .data/keys on the host.
+  # The token issuer's key pair, generated once into .data/keys on the host. The server image
+  # runs as a non-root user, which cannot write into the host directory, so this one runs as
+  # root.
   keys:
     <<: *server-build
+    user: "0:0"
     entrypoint: ["sh", "-c", "[ -f /keys/issuer.pub ] || agent-fs keys generate --out /keys"]
     command: []
     volumes: ["./.data/keys:/keys"]

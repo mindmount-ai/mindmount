@@ -1,3 +1,8 @@
+#![expect(
+    clippy::print_stdout,
+    reason = "the local commands print their one-line result"
+)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
