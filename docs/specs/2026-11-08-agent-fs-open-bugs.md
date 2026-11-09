@@ -61,7 +61,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 
 | ID | Severity | Area | Bug | Effect on the system |
 |---|---|---|---|---|
-| B-01 | Medium | CLI | `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `agent-fs cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
+| B-01 | Medium | CLI | **Fixed** (wave 5). `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `agent-fs cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
 | B-02 | Medium | CLI | CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
 | B-03 | Medium | proto/server | **Fixed** (wave 3). Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
 | B-04 | Medium | mount | Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
@@ -162,6 +162,8 @@ Groups proposed by the re-verification. Fix each group in one change where it ma
 The original findings, unchanged except for the ID heading. "Where now" is the location on `main` at `0e55cae`, and the **Verified 0e55cae:** paragraph is the result of the re-verification on 2026-11-08. The X bugs have no first-pass evidence; their verified notes are at the end.
 
 ### B-01: `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body
+
+**Status:** fixed in wave 5 (this commit): `read_response`/`read_at` return a `Download` whose every chunk must arrive within `stall_timeout`, and an error body is read under the same timeout; `it::client::a_streamed_read_that_stalls_after_the_headers_times_out`, `it::client::an_error_body_that_stalls_is_given_up_after_the_stall_timeout`.
 
 **Where now:** `cat` can hang forever on a stalled body. `cli/src/commands/cat.rs` `stream_to_stdout` (`bytes_stream()` loop, ~:124-131) and `CatFile::read` (`response.bytes().await?`, ~:66). `client/src/transport.rs:227` `Deadline::Stall => None` (no total timeout), `:234` header deadline only. `client/src/endpoints/files.rs:150-168` `read_response`/`read_at`/`stream_from`. `transport.rs:348` `Client::checked` reads the error body with no timeout
 

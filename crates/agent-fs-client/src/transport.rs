@@ -253,6 +253,11 @@ impl Client {
         }
     }
 
+    /// How long each chunk of a response body may take to arrive.
+    pub(crate) fn stall_timeout(&self) -> Duration {
+        self.config.stall_timeout
+    }
+
     /// The deadline `deadline` sets for the response headers, if any.
     fn header_deadline(&self, deadline: Deadline) -> Option<Duration> {
         match deadline {
@@ -370,12 +375,17 @@ impl Client {
         .map_err(ClientError::from)
     }
 
-    pub(crate) async fn checked(response: Response) -> Result<Response> {
+    /// `response` if it succeeded, else the server's error. The error body is read under the
+    /// stall timeout, so a server that stalls in it cannot hold the caller; an unread body
+    /// reports as none.
+    pub(crate) async fn checked(&self, response: Response) -> Result<Response> {
         if response.status().is_success() {
             return Ok(response);
         }
         let status = response.status();
-        let body = response.bytes().await.unwrap_or_default();
+        let body = read_body(response, self.config.stall_timeout)
+            .await
+            .unwrap_or_default();
         Err(ClientError::from_response(status, &body))
     }
 
@@ -400,7 +410,7 @@ impl Client {
 }
 
 /// The whole body, where every chunk must arrive within `stall_timeout`.
-async fn read_body(mut response: Response, stall_timeout: Duration) -> Result<Bytes> {
+pub(crate) async fn read_body(mut response: Response, stall_timeout: Duration) -> Result<Bytes> {
     let mut body = Vec::new();
     while let Some(chunk) = tokio::time::timeout(stall_timeout, response.chunk())
         .await

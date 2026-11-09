@@ -442,10 +442,14 @@ enum Break {
     Stall,
 }
 
-/// A raw HTTP server. Each connection gets the headers of a `200` with a 5-byte body; the
-/// first `broken` connections then break as `how` says, later ones send `hello`. Returns
-/// the URL and the number of connections served.
-async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicUsize>) {
+/// A raw HTTP server. Each connection gets the headers of a `status` (such as `200 OK`) with a
+/// 5-byte body; the first `broken` connections then break as `how` says, later ones send
+/// `hello`. Returns the URL and the number of connections served.
+async fn breaks_after_headers(
+    broken: usize,
+    how: Break,
+    status: &'static str,
+) -> (String, Arc<AtomicUsize>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -460,8 +464,10 @@ async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicU
             tokio::spawn(async move {
                 let mut request = vec![0u8; 64 * 1024];
                 let _ = socket.read(&mut request).await;
-                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
-                            content-length: 5\r\nconnection: close\r\n\r\n";
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/octet-stream\r\n\
+                     content-length: 5\r\nconnection: close\r\n\r\n"
+                );
                 let _ = socket.write_all(head.as_bytes()).await;
                 if index < broken {
                     if let Break::Stall = how {
@@ -478,7 +484,7 @@ async fn breaks_after_headers(broken: usize, how: Break) -> (String, Arc<AtomicU
 
 #[tokio::test]
 async fn a_body_cut_off_after_the_headers_is_retried() {
-    let (url, served) = breaks_after_headers(2, Break::Cut).await;
+    let (url, served) = breaks_after_headers(2, Break::Cut, "200 OK").await;
     let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"hello");
     assert_eq!(served.load(Ordering::SeqCst), 3);
@@ -486,7 +492,7 @@ async fn a_body_cut_off_after_the_headers_is_retried() {
 
 #[tokio::test]
 async fn a_body_that_stalls_after_the_headers_is_retried() {
-    let (url, served) = breaks_after_headers(1, Break::Stall).await;
+    let (url, served) = breaks_after_headers(1, Break::Stall, "200 OK").await;
     let config = ClientConfig {
         stall_timeout: Duration::from_millis(200),
         ..fast_config(2)
@@ -496,9 +502,73 @@ async fn a_body_that_stalls_after_the_headers_is_retried() {
     assert_eq!(served.load(Ordering::SeqCst), 2);
 }
 
+/// A streamed read is the caller's to consume, so it is not retried; a chunk that does not
+/// come within the stall timeout fails it instead of waiting forever (B-01).
+#[tokio::test]
+async fn a_streamed_read_that_stalls_after_the_headers_times_out() {
+    let (url, _) = breaks_after_headers(1, Break::Stall, "200 OK").await;
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let mut download = fs.read_response(&p("/a")).await.unwrap();
+    let chunk = tokio::time::timeout(Duration::from_secs(2), download.chunk())
+        .await
+        .expect("the stall timeout ends the read");
+    assert!(matches!(chunk, Err(ClientError::Timeout)), "{chunk:?}");
+}
+
+/// An error response whose body stalls is reported after the stall timeout.
+#[tokio::test]
+async fn an_error_body_that_stalls_is_given_up_after_the_stall_timeout() {
+    let (url, _) = breaks_after_headers(1, Break::Stall, "500 Internal Server Error").await;
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), fs.read_response(&p("/a")))
+        .await
+        .expect("the stall timeout ends the error body");
+    assert_eq!(result.unwrap_err().status(), Some(500));
+}
+
+/// The stall timeout bounds each chunk, not the whole body: a body whose bytes come slower
+/// than one stall timeout in total, but each well within it, is read to the end.
+#[tokio::test]
+async fn a_slow_but_live_download_is_not_cut() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const CHUNK_PAUSE: Duration = Duration::from_millis(120);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut request = vec![0u8; 64 * 1024];
+        let _ = socket.read(&mut request).await;
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+                    content-length: 3\r\nconnection: close\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        for byte in [b"a", b"b", b"c"] {
+            tokio::time::sleep(CHUNK_PAUSE).await;
+            let _ = socket.write_all(byte).await;
+            let _ = socket.flush().await;
+        }
+    });
+    let config = ClientConfig {
+        stall_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let download = fs.read_response(&p("/a")).await.unwrap();
+    assert_eq!(download.bytes().await.unwrap().as_ref(), b"abc");
+}
+
 #[tokio::test]
 async fn an_unconditional_write_is_not_retried_after_a_cut_body() {
-    let (url, served) = breaks_after_headers(1, Break::Cut).await;
+    let (url, served) = breaks_after_headers(1, Break::Cut, "200 OK").await;
     let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
     let error = fs.put(&p("/a"), "x", None).await.unwrap_err();
     assert!(matches!(error, ClientError::Http(_)), "{error:?}");

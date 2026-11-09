@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::time::Duration;
 
 use agent_fs_proto::api::EditRequest;
 use agent_fs_proto::ids::{ChangeId, ETag};
@@ -6,11 +7,12 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::routes;
 use bytes::Bytes;
+use reqwest::header::HeaderMap;
 use reqwest::{Method, Response, StatusCode};
 use uuid::Uuid;
 
 use crate::error::{ClientError, Result};
-use crate::transport::{Call, Client, IdempotentExt, Retry};
+use crate::transport::{Call, Client, IdempotentExt, Retry, read_body};
 
 const ANY_ETAG: &str = "*";
 
@@ -66,6 +68,38 @@ impl WriteOptions {
             builder = builder.header(reqwest::header::CONTENT_LENGTH, length);
         }
         builder
+    }
+}
+
+/// A file's body as it streams in. Every chunk must arrive within the stall timeout: a server
+/// that stops mid-body would otherwise hold the caller forever.
+#[derive(Debug)]
+pub struct Download {
+    response: Response,
+    stall_timeout: Duration,
+}
+
+impl Download {
+    pub fn status(&self) -> StatusCode {
+        self.response.status()
+    }
+
+    pub fn headers(&self) -> &HeaderMap {
+        self.response.headers()
+    }
+
+    /// The next chunk, or `None` at the end of the body; `Timeout` when it does not come
+    /// within the stall timeout.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>> {
+        let chunk = tokio::time::timeout(self.stall_timeout, self.response.chunk())
+            .await
+            .map_err(|_| ClientError::Timeout)?;
+        Ok(chunk?)
+    }
+
+    /// The rest of the body, each chunk within the stall timeout.
+    pub async fn bytes(self) -> Result<Bytes> {
+        read_body(self.response, self.stall_timeout).await
     }
 }
 
@@ -145,26 +179,29 @@ impl Client {
         self.delete_with(path, &WriteOptions::default()).await
     }
 
-    /// The checked response, for streaming a file with `bytes_stream()`. Returns once the
-    /// headers arrive; the body stream is the caller's and is not retried.
-    pub async fn read_response(&self, path: &FsPath) -> Result<Response> {
+    /// The checked response, for streaming a file with `Download::chunk`. Returns once the
+    /// headers arrive; the body is the caller's and is not retried.
+    pub async fn read_response(&self, path: &FsPath) -> Result<Download> {
         self.stream_from(&file_url(path)).await
     }
 
     /// The snapshot change `change_id` took of the file now at `path`, as `read_response`.
-    pub async fn read_at(&self, path: &FsPath, change_id: ChangeId) -> Result<Response> {
+    pub async fn read_at(&self, path: &FsPath, change_id: ChangeId) -> Result<Download> {
         self.stream_from(&format!("{}?at_change={change_id}", file_url(path)))
             .await
     }
 
-    async fn stream_from(&self, url: &str) -> Result<Response> {
+    async fn stream_from(&self, url: &str) -> Result<Download> {
         let builder = self.request(Method::GET, url);
         let response = self
             .attempts(builder, Call::stall(Retry::Yes), |response| async move {
                 Ok(response)
             })
             .await?;
-        Self::checked(response).await
+        Ok(Download {
+            response: self.checked(response).await?,
+            stall_timeout: self.stall_timeout(),
+        })
     }
 
     /// The whole file. Read inside the retry boundary: a body cut off mid-way is retried.

@@ -156,7 +156,8 @@ example `not_found: /docs/a.txt`), `error: <message>` for a client error. With `
 a request error is the server's error body, or `{"code": "client_error", "message": ...}`.
 `cat` of several paths prints the ones it can read and exits 1 if any failed. A closed stdout
 (`agent-fs ls / | head -1`) is not an error: the command stops and exits 0, unless an earlier
-path of the same `cat` already failed (then it exits 1).
+path of the same `cat` already failed (then it exits 1). `cat` gives up on a file whose body
+sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 
 ## Concepts
 
