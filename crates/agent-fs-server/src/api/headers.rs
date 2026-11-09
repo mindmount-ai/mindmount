@@ -21,6 +21,7 @@ const CONTENT_DIGEST_HEADER: &str = "content-digest";
 const GENERIC_BINARY: &str = "application/octet-stream";
 const SHA256_DIGEST_PREFIX: &str = "sha-256=:";
 const ANY_ETAG: &str = "*";
+const WEAK_PREFIX: &str = "W/";
 
 /// The audit context for a mutating request, from the optional context header.
 pub fn request_context(
@@ -86,23 +87,43 @@ pub fn check_read_if_match(headers: &HeaderMap, tag: &ETag) -> AppResult<()> {
 }
 
 /// Whether the client's `If-None-Match` names `tag`, so a read answers `304 Not Modified`.
+/// RFC 9110 weak comparison: a list, `W/` prefixes and `*` all count.
 pub fn client_holds(headers: &HeaderMap, tag: &ETag) -> bool {
-    headers
+    let Some(value) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        == Some(tag.as_str())
+    else {
+        return false;
+    };
+    value.split(',').map(str::trim).any(|candidate| {
+        candidate == ANY_ETAG || strip_weak_prefix(candidate) == strip_weak_prefix(tag.as_str())
+    })
 }
 
+fn strip_weak_prefix(tag: &str) -> &str {
+    tag.strip_prefix(WEAK_PREFIX).unwrap_or(tag)
+}
+
+/// A write is conditional on `If-Match` or on `If-None-Match: *` (create only), never both;
+/// any other `If-None-Match` has no meaning for a write, so it is refused rather than ignored.
 pub fn precondition(headers: &HeaderMap) -> AppResult<Precondition> {
-    if let Some(value) = text_header(headers, header::IF_NONE_MATCH.as_str())?
-        && value.trim() == ANY_ETAG
-    {
-        return Ok(Precondition::CreateOnly);
+    let if_match = IfMatch::parse(headers)?;
+    let Some(if_none_match) = text_header(headers, header::IF_NONE_MATCH.as_str())? else {
+        return if_match.map_or(Ok(Precondition::None), |if_match| {
+            if_match.as_precondition()
+        });
+    };
+    if if_none_match.trim() != ANY_ETAG {
+        return Err(AppError::invalid_request(
+            "a write accepts only If-None-Match: *",
+        ));
     }
-    match IfMatch::parse(headers)? {
-        None => Ok(Precondition::None),
-        Some(if_match) => if_match.as_precondition(),
+    if if_match.is_some() {
+        return Err(AppError::invalid_request(
+            "If-None-Match and If-Match cannot be combined on a write",
+        ));
     }
+    Ok(Precondition::CreateOnly)
 }
 
 /// Header values carry base64 of UTF-8 JSON so that any characters survive proxies.

@@ -386,9 +386,10 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
     The client library and CLI encode automatically.
 - **Version tags:**
   - `ETag: "{node_id}:{version}"` on every file response.
-  - Writes accept `If-Match` (reject if the file changed since it was read) and
-    `If-None-Match: *` (create only).
-  - Reads accept `If-None-Match` and return `304`.
+  - Writes accept `If-Match` (reject if the file changed since it was read) or
+    `If-None-Match: *` (create only), never both; any other `If-None-Match` is `400`.
+  - Reads accept `If-None-Match` with one tag, a list, weak tags or `*`, and return `304` when
+    any names the current version.
 - **Request headers:**
   - `X-Agent-Fs-Context`: base64 of UTF-8 JSON, at most 1 KB. Stored on the request's audit rows.
   - `X-Agent-Fs-Metadata`: base64 of UTF-8 JSON, at most 4 KB. Stored in `nodes.metadata`.

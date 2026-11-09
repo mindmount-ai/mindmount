@@ -307,3 +307,32 @@ async fn if_match_on_a_missing_or_hidden_file_answers_like_without_it() {
         .unwrap();
     common::assert_refused(hidden, 404, ErrorCode::NotFound).await;
 }
+
+#[tokio::test]
+async fn if_none_match_lists_weak_tags_and_any_answer_304() {
+    let app = TestApp::spawn().await;
+    let etag = etag_of(&app.root().put_text("/a.md", "x").await);
+    for header in [
+        etag.as_str().to_owned(),
+        format!("W/{}", etag.as_str()),
+        format!(r#""other", {}"#, etag.as_str()),
+        "*".to_owned(),
+    ] {
+        let response = app
+            .root()
+            .request(Method::GET, &Actor::file_url("/a.md"))
+            .header("if-none-match", &header)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 304, "If-None-Match: {header}");
+    }
+    let other = app
+        .root()
+        .request(Method::GET, &Actor::file_url("/a.md"))
+        .header("if-none-match", r#""other""#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status(), 200);
+}

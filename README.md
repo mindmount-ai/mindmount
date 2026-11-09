@@ -185,6 +185,9 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 Conditional and retried requests:
 
 - `If-Match` on `GET`/`HEAD` (also with `Range`) serves only that version; `412` otherwise.
+- `If-None-Match` on `GET`/`HEAD`: one tag, a list, weak tags (`W/"…"`) or `*`; `304` when
+  any names the current version. On `PUT`, `DELETE` and appends only `If-None-Match: *`
+  (create only) is accepted, and never together with `If-Match`: `400` otherwise.
 - `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).

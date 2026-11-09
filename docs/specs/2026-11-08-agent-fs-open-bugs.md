@@ -91,7 +91,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-28 | Low | mount | An inode number is reused when a path changes kind, with a constant generation | Rare, but worse than first written: when a path changes from file to folder, every open handle on the old file gets `EIO`. |
 | B-29 | Low | mount | **Fixed** (wave 1). Content cache: rename outside the index lock can leave an index entry with no file, and a failed open keeps it | Rare race in the local read cache: an entry can be lost or wrong. |
 | B-30 | Low | mount | **Fixed** (wave 1). A second SIGINT/SIGTERM during shutdown is swallowed | Ctrl-C twice does not force the mount to stop; it looks frozen. |
-| B-31 | Low | server | Conditional headers: ignored `If-None-Match` tags, `If-Match` dropped, no 304 for lists/`*`/weak tags | Standard HTTP caching does not fully work; clients get full responses where 304 is correct. |
+| B-31 | Low | server | **Fixed** (wave 3). Conditional headers: ignored `If-None-Match` tags, `If-Match` dropped, no 304 for lists/`*`/weak tags | Standard HTTP caching does not fully work; clients get full responses where 304 is correct. |
 | B-32 | Low | server | Bearer scheme is case-sensitive and 401s carry no `WWW-Authenticate` | `bearer xyz` is refused; clients cannot tell what kind of auth error happened. |
 | B-33 | Low | server | `/metrics` is unauthenticated on the public listener | Anyone who reaches the server can read its metrics. Already documented in the README (l.259-261). Needs a decision: separate port (recommended), keep as documented, or auth. |
 | B-34 | Low | server | **Closed** (owner decision). Auto-create is the specified design (server spec, l.177-181); the caches are bounded by the tenant count in the database. Only open mode (`auth.mode = none`, documented as fully open) remains | Memory grows with the tenants the database already holds. |
@@ -940,6 +940,8 @@ _Source: first pass, `mount-rest.md`, [LOW]_
 - workdir.rs: crash leftovers are removed only when marked, a real dir and unlocked. Staging plus rename prevents a sibling deleting a folder that is still being built.
 
 ### B-31: Conditional headers: ignored `If-None-Match` tags, `If-Match` dropped, no 304 for lists/`*`/weak tags
+
+**Status:** fixed in wave 3 (this commit): reads parse `If-None-Match` lists, `W/` and `*`; writes accept only `*` and not with `If-Match`; the OpenAPI document lists `If-None-Match` and the write 400; `it::files_read::if_none_match_lists_weak_tags_and_any_answer_304`, `it::files_write::a_write_with_an_if_none_match_tag_or_both_conditions_is_refused`, `openapi::conditional_file_operations_document_if_none_match_and_400`.
 
 **Where now:** Conditional headers (If-None-Match tags ignored, etc.). `server/src/api/headers.rs:89-94` `client_holds` (raw `==`), `:96-106` `precondition`. Used at `api/files.rs:104,402-403,582,700`
 

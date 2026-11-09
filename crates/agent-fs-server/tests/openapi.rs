@@ -487,3 +487,26 @@ async fn request_body_schemas_forbid_unknown_fields() {
         );
     }
 }
+
+/// The document says which conditional headers each file operation takes, and that a
+/// write can refuse a malformed condition.
+#[tokio::test]
+async fn conditional_file_operations_document_if_none_match_and_400() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let file = &document["paths"]["/v1/files/{path}"];
+    for method in ["get", "head", "put", "delete"] {
+        let documents_header = file[method]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|parameter| parameter["in"] == "header" && parameter["name"] == "if-none-match");
+        assert!(documents_header, "{method} documents If-None-Match");
+    }
+    for method in ["put", "delete"] {
+        assert!(
+            file[method]["responses"].get("400").is_some(),
+            "{method} documents 400"
+        );
+    }
+}

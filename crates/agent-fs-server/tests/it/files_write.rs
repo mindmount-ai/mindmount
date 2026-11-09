@@ -450,3 +450,32 @@ async fn a_stalled_upload_body_is_cut_after_the_idle_timeout() {
         .unwrap();
     assert_eq!(response.status(), 201);
 }
+
+#[tokio::test]
+async fn a_write_with_an_if_none_match_tag_or_both_conditions_is_refused() {
+    let app = TestApp::spawn().await;
+    let etag = common::etag_of(&app.root().put_text("/a.md", "x").await);
+    let tagged = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/a.md"))
+        .header("if-none-match", etag.as_str())
+        .body("y")
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(tagged, 400, ErrorCode::InvalidRequest).await;
+    let both = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/a.md"))
+        .header("if-none-match", "*")
+        .header("if-match", etag.as_str())
+        .body("y")
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(both, 400, ErrorCode::InvalidRequest).await;
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "x"
+    );
+}
