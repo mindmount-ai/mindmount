@@ -107,7 +107,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
 | B-45 | Low | testkit/server | **Fixed** (wave 2). `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
 | B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
-| B-47 | Low | workspace | Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
+| B-47 | Low | workspace | **Fixed** (wave 2). Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
 | B-48 | Low | workspace | **Fixed** (wave 2). `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
 | B-49 | Low | workspace | **Fixed** (wave 2). No `[workspace.dependencies]`; versions repeated per crate and already drifting | Versions drift (`uuid` 1.28 vs 1.29). |
 | B-50 | Low | workspace | **Fixed** (wave 2). CI builds without `--locked` (four cargo commands) | CI can test other dependency versions than `Cargo.lock`. |
@@ -1337,6 +1337,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 - confidence: high
 
 ### B-47: Server image runs as root; build context copies everything but `target`
+
+**Status:** fixed in wave 2 (this commit): the server stage runs as `agentfs` (`USER 10001:10001`); `.dockerignore` keeps `.git`, `.claude`, `.agents`, `.superpowers`, `dev-keys`, `docs`, `docker/*/tests` and `**/.data` out of the context; the playground `keys` service runs as `0:0`; checked with `id -u`, a write probe, a listing of the build stage, a playground run and the mount e2e (Task 10).
 
 **Where now:** Server image runs as root; broad build context. `Dockerfile:22-27` (server stage, no `USER`). `.dockerignore` is `target` only (the context also holds `.git`, `.superpowers`, `docs`, `.agents`, `.claude`, `dev-keys/`)
 

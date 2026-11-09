@@ -1,1 +1,9 @@
 target
+.git
+.claude
+.agents
+.superpowers
+dev-keys
+docs
+docker/*/tests
+**/.data

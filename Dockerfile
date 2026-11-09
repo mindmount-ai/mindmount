@@ -19,8 +19,12 @@ ENTRYPOINT ["agent-fs"]
 CMD ["mount", "/shared/fs"]
 
 FROM debian:bookworm-slim AS server
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
+ && useradd --uid 10001 --user-group --no-create-home agentfs
 COPY --from=build /agent-fs /usr/local/bin/agent-fs
+# `serve` needs no privileges. The mount stage stays root: FUSE needs SYS_ADMIN.
+# Numeric, so a runtime (Kubernetes `runAsNonRoot`) can check it is not root.
+USER 10001:10001
 EXPOSE 7070
 ENTRYPOINT ["agent-fs"]
 CMD ["serve"]
