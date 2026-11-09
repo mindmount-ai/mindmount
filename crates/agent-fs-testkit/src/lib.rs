@@ -142,7 +142,12 @@ fn register_for_removal(id: &str) {
 }
 
 fn set_aws_credentials() {
-    // SAFETY: called once, before any test spawns S3 clients that read these variables.
+    // SAFETY: not guaranteed. `set_var` is undefined behaviour while another thread reads or
+    // writes any environment variable, and this runs inside the first test that needs the
+    // environment while libtest may run other tests. Accepted in test code: it runs once,
+    // before this process builds an S3 client, and the risk is a rare crash of a test run.
+    // Passing the credentials explicitly needs a test-only seam in the server's
+    // `S3BlobStore`, which reads them through `AmazonS3Builder::from_env`.
     unsafe {
         std::env::set_var("AWS_ACCESS_KEY_ID", AWS_TEST_CREDENTIAL);
         std::env::set_var("AWS_SECRET_ACCESS_KEY", AWS_TEST_CREDENTIAL);

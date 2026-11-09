@@ -105,7 +105,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 412 instead of a new run. |
 | B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
 | B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
-| B-45 | Low | testkit/server | `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
+| B-45 | Low | testkit/server | **Fixed** (wave 2). `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
 | B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
 | B-47 | Low | workspace | Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
 | B-48 | Low | workspace | **Fixed** (wave 2). `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
@@ -1286,6 +1286,8 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 - confidence: high (behaviour); impact is cost only
 
 ### B-45: `set_var` SAFETY comments state the wrong invariant (test code)
+
+**Status:** fixed in wave 2 (this commit): the testkit comment states the real invariant and why it is accepted; the jwt test checks the `VarError` mapping (`secret_from_var`) without touching the process environment; tests `auth::jwt::tests::a_non_utf8_hs256_secret_is_rejected_without_echoing_it` and `auth::jwt::tests::an_unset_hs256_secret_env_is_named`.
 
 **Where now:** `set_var` SAFETY comments state the wrong invariant. `testkit/src/lib.rs:118-125` `set_aws_credentials` (called from `env()` at `:71`). `server/src/auth/jwt.rs:699-700` (read back at `:386`)
 

@@ -381,9 +381,16 @@ fn load_hs256_issuer(config: &IssuerConfig, env_name: &str) -> anyhow::Result<Ar
     )))
 }
 
-/// `VarError::NotUnicode` displays the value, so the error is rebuilt without it.
 fn read_secret_env(name: &str) -> anyhow::Result<String> {
-    std::env::var(name).map_err(|error| match error {
+    secret_from_var(name, std::env::var(name))
+}
+
+/// `VarError::NotUnicode` displays the value, so the error is rebuilt without it.
+fn secret_from_var(
+    name: &str,
+    value: Result<String, std::env::VarError>,
+) -> anyhow::Result<String> {
+    value.map_err(|error| match error {
         std::env::VarError::NotPresent => anyhow::anyhow!("environment variable {name} is not set"),
         std::env::VarError::NotUnicode(_) => {
             anyhow::anyhow!("environment variable {name} is not valid UTF-8")
@@ -690,26 +697,39 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_non_utf8_hs256_secret_is_rejected_without_echoing_it() {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt;
+    #[test]
+    fn a_non_utf8_hs256_secret_is_rejected_without_echoing_it() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
 
-        const ENV_NAME: &str = "AGENT_FS_TEST_NON_UTF8_HS256_SECRET";
-        // SAFETY: no other test reads or writes this variable.
-        unsafe { std::env::set_var(ENV_NAME, OsStr::from_bytes(b"do-not-print-me-\xff")) };
+        let value = Err(std::env::VarError::NotUnicode(OsString::from_vec(
+            b"do-not-print-me-\xff".to_vec(),
+        )));
+        let error = secret_from_var("AGENT_FS_TEST_HS256_SECRET", value)
+            .expect_err("a non-UTF-8 secret is rejected");
+        let message = format!("{error:#} {error:?}");
+        assert!(!message.contains("do-not-print-me"), "{message}");
+        assert!(message.contains("not valid UTF-8"), "{message}");
+    }
+
+    /// The only test of the whole `Hs256Env` path (`load_issuer` -> `read_secret_env`): an
+    /// error must go through the mapping above, so a secret is never echoed. Reading the
+    /// environment needs no `set_var`; only `set_var` is unsafe.
+    #[tokio::test]
+    async fn an_unset_hs256_secret_env_is_named() {
+        const UNSET: &str = "AGENT_FS_TEST_UNSET_HS256_SECRET";
         let config = IssuerConfig {
             issuer: ISSUER.into(),
             audience: AUDIENCE.into(),
-            keys: IssuerKeys::Hs256Env(ENV_NAME.into()),
+            keys: IssuerKeys::Hs256Env(UNSET.into()),
         };
         let error = load_issuer(&reqwest::Client::new(), &config)
             .await
             .err()
-            .expect("a non-UTF-8 secret is rejected");
-        let message = format!("{error:#} {error:?}");
-        assert!(!message.contains("do-not-print-me"), "{message}");
-        assert!(message.contains("not valid UTF-8"), "{message}");
+            .expect("an unset secret variable is rejected");
+        let message = format!("{error:#}");
+        assert!(message.contains(UNSET), "{message}");
+        assert!(message.contains("is not set"), "{message}");
     }
 
     #[test]
