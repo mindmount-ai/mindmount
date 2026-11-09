@@ -198,6 +198,12 @@ removes its own folder.
     (`notify_inval_inode`), so a reader never sees new bytes cut to an old size. (A
     conditional `GET` before the size check could download a grown file whole into
     memory.)
+  - The whole `GET` carries `If-Match` with the record's ETag (none when the record has
+    none), so it never returns a version the size check did not see. A file that changed
+    since its record (even a fresh one: another writer can save between `stat` and `GET`)
+    answers `412`: the record and the kernel's cached size are dropped, and the open
+    re-stats once and decides again, so a file now large switches to ranged reads. A
+    second `412` fails the open with `ESTALE`, logged.
 - **Large files** (> 8 MiB) fetch nothing on open. Reads become `Range` requests in
   1 MiB chunks, cached per chunk under the same version key. A sequential reader keeps
   `read_ahead_chunks` (4) chunks fetched ahead of it. Each chunk is fetched once:

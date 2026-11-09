@@ -65,7 +65,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-02 | Medium | CLI | **Fixed** (wave 5). CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
 | B-03 | Medium | proto/server | **Fixed** (wave 3). Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
 | B-04 | Medium | mount | Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
-| B-05 | Medium | mount | A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
+| B-05 | Medium | mount | **Fixed** (wave 6). A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
 | B-06 | Medium | mount | Multi-GiB file I/O and hashing run synchronously on Tokio worker threads | While a big file saves, other file operations on the mount stall. |
 | B-07 | Medium | mount | **Partly fixed** (wave 6). Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed | Mount memory grows with every path it has seen; a long-running mount leaks memory (backlog item M14). |
 | B-08 | Medium | server | **Fixed** (wave 3). No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
@@ -284,6 +284,8 @@ _Source: first pass, `mount-core.md`, [MEDIUM]_
 - confidence: medium (the interleaving is real; the window is one move round trip)
 
 ### B-05: A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB
+
+**Status:** fixed in wave 6 (this commit): the whole `GET` sends `If-Match` with the record's ETag and a `412` drops the record and the kernel's size and re-runs the size decision once; `it::read_small::a_file_that_grew_after_its_record_opens_by_ranges`.
 
 **Where now:** A small file that grew between stat and GET is read whole into memory. `mount/src/core/read.rs:47-80` `open` (size decision `:75-78`), `:136-145` `open_whole`, `:149-190` `fetch_whole`, `:205-233` `store_whole`. `client/src/endpoints/files.rs:177-204` `get_if_changed` (no body cap)
 

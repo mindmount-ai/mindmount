@@ -1,4 +1,7 @@
 use crate::common;
+use crate::read_large::pattern;
+
+use std::time::Duration;
 
 use agent_fs_mount::OpenMode;
 use agent_fs_mount::attr::STATUS_FILE_INO;
@@ -111,6 +114,39 @@ async fn a_cached_file_grown_past_the_whole_file_limit_downloads_no_body_at_open
         "read by range"
     );
     h.core.release(opened.fh).await;
+}
+
+/// The record (with an ETag) still says 8 KiB, fresh, while the server holds 1 MiB: the
+/// whole `GET` pinned to the recorded version answers `412`, and the open re-runs the size
+/// decision on a fresh `stat`. (A record without an ETag still opens whole, with no
+/// `If-Match`; the tests above cover that path.)
+#[tokio::test]
+async fn a_file_that_grew_after_its_record_opens_by_ranges() {
+    let h = Harness::with_config(|config| {
+        config.whole_file_max_bytes = 64 * 1024;
+        config.metadata_freshness = Duration::from_secs(60);
+    })
+    .await;
+    h.put("/g", vec![b'g'; 8 * 1024]).await;
+    let ino = h.ino("/g").await; // records 8 KiB
+    let grown = pattern(1024 * 1024, 5);
+    h.put("/g", grown.clone()).await;
+    let before = h.counts();
+    let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    let read = h.core.read(opened.fh, 512 * 1024, 4 * 1024).await.unwrap();
+    h.core.release(opened.fh).await;
+    assert_eq!(read, grown[512 * 1024..516 * 1024]);
+    assert!(
+        !h.cached_content_files()
+            .iter()
+            .any(|(name, _)| name.ends_with("-whole")),
+        "the grown file was not downloaded whole"
+    );
+    assert!(h.counts().since(&before)[RequestKind::Range] > 0);
+    assert!(
+        h.notifier.invalidated_inodes().contains(&ino),
+        "the kernel re-reads the size"
+    );
 }
 
 #[tokio::test]

@@ -378,9 +378,10 @@ How it behaves:
   `opendir`, and file content is cached on disk, validated by the file's ETag. Files
   larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
   fetched whole; a sequential reader keeps four chunks fetched ahead
-  (`read_ahead_chunks`). If another writer saves a new version of a large file while it
-  is open, reads fail rather than mix versions: `EIO` for ordinary (page-cached) reads,
-  since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
+  (`read_ahead_chunks`). A file that grows past 8 MiB just before it is opened is still
+  read by ranges, never downloaded whole. If another writer saves a new version of a
+  large file while it is open, reads fail rather than mix versions: `EIO` for ordinary
+  (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
   reads. The conflict is listed in `/.agent-fs/errors`; opening the file again reads the
   new version.
 - Written data is saved on `close` and `fsync`. A file only created or truncated is saved

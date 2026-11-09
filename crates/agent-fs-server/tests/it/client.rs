@@ -948,9 +948,12 @@ async fn conditional_and_ranged_reads() {
         .etag
         .unwrap();
 
-    let unchanged = fs.get_if_changed(&p("/c.txt"), Some(&etag)).await.unwrap();
+    let unchanged = fs
+        .get_if_changed(&p("/c.txt"), Some(&etag), None)
+        .await
+        .unwrap();
     assert!(matches!(unchanged, Fetched::NotModified), "{unchanged:?}");
-    match fs.get_if_changed(&p("/c.txt"), None).await.unwrap() {
+    match fs.get_if_changed(&p("/c.txt"), None, None).await.unwrap() {
         Fetched::Content { bytes, etag: tag } => {
             assert_eq!(bytes.as_ref(), b"0123456789");
             assert_eq!(tag, etag);

@@ -221,15 +221,20 @@ impl Client {
         Ok(self.send(builder, Call::stall(Retry::Yes)).await?.body)
     }
 
-    /// The whole file unless `if_none_match` still names its current version.
+    /// The whole file unless `if_none_match` still names its current version. With `if_match`,
+    /// only the version it names: `412` (`VersionConflict`) once the file changed.
     pub async fn get_if_changed(
         &self,
         path: &FsPath,
         if_none_match: Option<&ETag>,
+        if_match: Option<&ETag>,
     ) -> Result<Fetched> {
         let mut builder = self.request(Method::GET, &file_url(path));
         if let Some(tag) = if_none_match {
             builder = builder.header(reqwest::header::IF_NONE_MATCH, tag.as_str());
+        }
+        if let Some(tag) = if_match {
+            builder = builder.header(reqwest::header::IF_MATCH, tag.as_str());
         }
         // Buffered: a body cut off mid-way is retried.
         let answer = self

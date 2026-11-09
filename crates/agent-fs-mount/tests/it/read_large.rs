@@ -13,7 +13,7 @@ const CHUNK: u64 = CHUNK_U32 as u64;
 /// The two chunks a sequential test reads, then the default read-ahead window of four.
 const READ_AND_WINDOW: u64 = 2 + 4;
 
-fn pattern(len: usize, seed: u8) -> Vec<u8> {
+pub(crate) fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| u8::try_from(i % 251).unwrap() ^ seed)
         .collect()
