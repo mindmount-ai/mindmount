@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use agent_fs_mount::attr::{ERRORS_FILE_INO, Fh, Kind, ROOT_INO, STATUS_FILE_INO, mtime_of};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
-use agent_fs_mount::{OpenMode, SetAttr};
+use agent_fs_mount::{Lookup, OpenMode, SetAttr};
 use agent_fs_proto::api::PrincipalType;
 use bytes::Bytes;
 use common::proxy::Mode;
@@ -1001,6 +1001,41 @@ async fn a_listing_of_a_file_at_an_emptied_folder_keeps_the_unsaved_file_below()
         flushed.is_err(),
         "the save cannot land below a file and says so"
     );
+    let shown = h.core.lookup(ROOT_INO, "d").await.unwrap();
+    assert!(
+        matches!(shown, Lookup::Found(entry) if entry.attr.kind == Kind::File && entry.attr.ino != folder),
+        "with nothing unsaved below, the folder is handed back and the server's file shows"
+    );
+}
+
+/// The folders between the replaced one and the unsaved file are kept too, so the file stays
+/// reachable by name (to be moved out and saved).
+#[tokio::test]
+async fn an_unsaved_file_deep_below_a_folder_replaced_by_a_file_stays_reachable() {
+    let h = Harness::with_short_freshness().await;
+    let other = h.second_mount();
+    h.put("/d/e/x", "x").await;
+    let middle = h.ino("/d/e").await;
+    let (_, opened) = h.core.create(middle, "f", write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"unsaved"))
+        .await
+        .unwrap();
+    let (parent, name) = other.parent_and_name("/d/e/x").await;
+    other.core.unlink(parent, &name).await.unwrap();
+    h.put("/d", "another client's file").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert!(h.names_in(ROOT_INO).await.contains(&"d".to_owned()));
+
+    let folder = h.ino("/d").await;
+    assert_eq!(h.names_in(folder).await, [".", "..", "e"]);
+    assert!(matches!(
+        h.core.lookup(folder, "e").await.unwrap(),
+        Lookup::Found(entry) if entry.attr.ino == middle
+    ));
+    let flushed = h.core.flush(opened.fh).await;
+    h.core.release(opened.fh).await;
+    assert!(flushed.is_err(), "the save cannot land below a file");
 }
 
 /// X-5: the folder's fresh record says it is not writable, so no request is worth sending.

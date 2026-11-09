@@ -184,8 +184,11 @@ removes its own folder.
   The mount root keeps its number. A local folder or a file not uploaded yet keeps its
   number and kind whatever a listing reports at its path (local entries win, as in
   `lookup`): its unsaved data stays, and the conflict surfaces when it is saved. A server
-  folder with such entries below it that the server now reports as a file is kept the
-  same way, as a local folder.
+  folder that the server now reports as a file while a file not uploaded yet lies below
+  it is kept as a local folder, with the folders down to that file, so the file stays
+  reachable by name (move it out to save it). Once no such file is left below (saved,
+  moved, released or removed), the folder is the server's again and the next lookup shows
+  the server's file under a new number.
 - A listing never answers "not found" for a name that was not looked up.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
