@@ -120,3 +120,166 @@ async fn an_invalid_query_path_answers_invalid_path() {
         assert_eq!(error.message, "path must start with '/'", "{route}");
     }
 }
+
+/// axum's own rejections answer in plain text with their own statuses; every one must be
+/// the API's JSON error with the request id, 400 or 413 as the OpenAPI document says.
+#[tokio::test]
+async fn rejected_bodies_and_queries_are_json_errors() {
+    let app = TestApp::spawn_with(|config| {
+        config.limits.batch.write_batch_max_bytes = 1_000;
+        // The edit route's body limit is twice this plus 64 KiB of JSON room (`api::edit_body_limit`).
+        config.limits.upload.edit_blob_max_bytes = 1_000;
+    })
+    .await;
+    let over_the_edit_limit = "x".repeat(70_000);
+    let cases = [
+        // a body missing a required field (axum: 422)
+        (
+            app.root()
+                .request(Method::POST, "/v1/move")
+                .json(&serde_json::json!({"from": "/a"})),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        // no content type (axum: 415)
+        (
+            app.root()
+                .request(Method::POST, "/v1/move")
+                .body(r#"{"from":"/a","to":"/b"}"#),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        // a query value of the wrong type (axum: plain-text 400)
+        (
+            app.root().request(Method::GET, "/v1/list?path=/&limit=abc"),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        // a body over the route's limit (axum: plain-text 413)
+        (
+            app.root().request(Method::POST, "/v1/write-batch").json(
+                &serde_json::json!({"items": [{"path": "/a", "content": "x".repeat(2_000)}]}),
+            ),
+            413,
+            ErrorCode::TooLarge,
+        ),
+        // an edit body over the edit route's limit (axum: plain-text 413)
+        (
+            app.root()
+                .request(Method::POST, "/v1/edit")
+                .json(&serde_json::json!({"path": "/a.md", "old": over_the_edit_limit, "new": ""})),
+            413,
+            ErrorCode::TooLarge,
+        ),
+    ];
+    for (request, status, code) in cases {
+        let response = request.send().await.unwrap();
+        let error = common::assert_refused(response, status, code).await;
+        assert!(!error.request_id.is_empty(), "{error:?}");
+    }
+}
+
+/// Every route that takes one of the strict request bodies refuses a misspelled field with
+/// 400 naming it, before it runs. The bodies are the minimal valid ones of
+/// `scopes.rs:102-147`, plus the misspelling.
+#[tokio::test]
+async fn unknown_fields_in_request_bodies_are_rejected() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/a.md", "x").await;
+    let misspelled = |mut body: serde_json::Value| {
+        body["if_verison"] = serde_json::json!(1);
+        body
+    };
+    let item = misspelled(serde_json::json!({"path": "/a.md", "content": "x"}));
+    let cases = [
+        (
+            Method::POST,
+            "/v1/edit",
+            misspelled(serde_json::json!({"path": "/a.md", "old": "x", "new": "y"})),
+        ),
+        (
+            Method::PATCH,
+            "/v1/metadata",
+            misspelled(serde_json::json!({"path": "/a.md", "metadata": {}})),
+        ),
+        (
+            Method::POST,
+            "/v1/move",
+            misspelled(serde_json::json!({"from": "/a.md", "to": "/b.md"})),
+        ),
+        (
+            Method::POST,
+            "/v1/delete-folder",
+            misspelled(serde_json::json!({"path": "/a"})),
+        ),
+        (
+            Method::POST,
+            "/v1/restore",
+            misspelled(serde_json::json!({"change_id": 1})),
+        ),
+        (
+            Method::POST,
+            "/v1/write-batch",
+            misspelled(serde_json::json!({"items": [{"path": "/a.md", "content": "x"}]})),
+        ),
+        (
+            Method::POST,
+            "/v1/write-batch",
+            serde_json::json!({"items": [item]}),
+        ),
+        (
+            Method::POST,
+            "/v1/read-batch",
+            misspelled(serde_json::json!({"paths": ["/a.md"]})),
+        ),
+        (
+            Method::POST,
+            "/v1/lookup",
+            misspelled(serde_json::json!({"node_ids": []})),
+        ),
+        (
+            Method::POST,
+            "/v1/glob",
+            misspelled(serde_json::json!({"path": "/", "pattern": "*"})),
+        ),
+        (
+            Method::POST,
+            "/v1/grep",
+            misspelled(serde_json::json!({"path": "/", "pattern": "x"})),
+        ),
+        (
+            Method::PUT,
+            "/v1/acl",
+            misspelled(serde_json::json!({"path": "/a", "entries": []})),
+        ),
+        (
+            Method::PUT,
+            "/v1/anchors",
+            misspelled(serde_json::json!({"path": "/a"})),
+        ),
+        (
+            Method::POST,
+            "/v1/links",
+            misspelled(serde_json::json!({"path": "/l", "target": "/a.md"})),
+        ),
+    ];
+    for (method, route, body) in cases {
+        let response = app
+            .root()
+            .request(method.clone(), route)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
+        assert!(
+            error.message.contains("if_verison"),
+            "{method} {route}: {error:?}"
+        );
+    }
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "x",
+        "no write ran"
+    );
+}

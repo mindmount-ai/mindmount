@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, MatchedPath, Request, State};
@@ -10,6 +11,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tower_http::timeout::RequestBodyTimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::Span;
 use uuid::Uuid;
@@ -35,6 +37,7 @@ pub struct AppState {
     pub tenants: Arc<TenantRegistry>,
     pub blobs: Arc<dyn BlobStore>,
     pub upload_slots: Arc<Semaphore>,
+    pub buffered_bodies: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -57,15 +60,23 @@ impl FromRequestParts<AppState> for Identity {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         // The concealment middleware, or an earlier extractor of this request, has usually
-        // authenticated already; a token is verified once.
+        // authenticated already, successfully or not; a token is verified once per request.
         if let Some(identity) = parts.extensions.get::<Identity>() {
             return Ok(identity.clone());
+        }
+        if let Some(failure) = parts.extensions.get::<AuthFailure>() {
+            return Err(failure.0.clone());
         }
         let identity = state.auth.authenticate(&parts.headers).await?;
         parts.extensions.insert(identity.clone());
         Ok(identity)
     }
 }
+
+/// The concealment middleware's failed authentication, kept so the `Identity` extractor
+/// answers with it instead of verifying the token again.
+#[derive(Clone)]
+struct AuthFailure(AppError);
 
 pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
     let db = Db::connect(
@@ -79,6 +90,9 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
     let upload_slots = Arc::new(Semaphore::new(
         config.limits.upload.large_upload_concurrency,
     ));
+    let buffered_bodies = Arc::new(Semaphore::new(
+        config.limits.batch.buffered_body_concurrency,
+    ));
     Ok(AppState {
         config: Arc::new(config),
         db,
@@ -86,6 +100,7 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
         tenants: Arc::new(TenantRegistry::new()),
         blobs,
         upload_slots,
+        buffered_bodies,
     })
 }
 
@@ -127,18 +142,25 @@ async fn request_id(mut request: Request, next: Next) -> Response {
 /// be allowed to see. The caller gets the answer the route they asked about would give
 /// (`obstruction_answer`); when that cannot be decided, the path does not exist for them.
 ///
-/// The caller is authenticated here and left in the request extensions, where the `Identity`
-/// extractor finds it, so a token is verified once. A failed authentication is not kept:
-/// the extractor repeats it and answers with its error.
+/// The caller is authenticated here and the outcome left in the request extensions, where
+/// the `Identity` extractor finds it, so a token is verified once per request: an identity,
+/// or an `AuthFailure` the extractor answers with. A route without the extractor (`/health`)
+/// ignores a failure.
 async fn conceal_obstructions(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let identity = state.auth.authenticate(request.headers()).await.ok();
-    if let Some(identity) = &identity {
-        request.extensions_mut().insert(identity.clone());
-    }
+    let identity = match state.auth.authenticate(request.headers()).await {
+        Ok(identity) => {
+            request.extensions_mut().insert(identity.clone());
+            Some(identity)
+        }
+        Err(error) => {
+            request.extensions_mut().insert(AuthFailure(error));
+            None
+        }
+    };
     let response = next.run(request).await;
     let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
         return response;
@@ -204,22 +226,39 @@ async fn record_route(request: Request, next: Next) -> Response {
 /// status the caller saw, never a concealed one.
 pub fn router(state: AppState) -> Router {
     let conceal = middleware::from_fn_with_state(state.clone(), conceal_obstructions);
-    let api = crate::api::routes(&state.config.limits)
+    let api = crate::api::routes(&state)
         .route("/v1/openapi.json", get(crate::openapi::openapi_json))
         .route_layer(conceal.clone())
         .route_layer(middleware::from_fn(crate::telemetry::track_requests))
         .route_layer(middleware::from_fn(record_route));
     let operations = Router::new()
         .route("/health", get(health))
-        .route("/metrics", get(crate::telemetry::render_metrics))
         .route_layer(conceal)
         .route_layer(middleware::from_fn(record_route));
     Router::new()
         .merge(operations)
         .merge(api)
+        // The timeout restarts on every body frame: it cuts a client that stopped sending,
+        // never a long upload that keeps sending.
+        .layer(RequestBodyTimeoutLayer::new(
+            state.config.limits.upload.body_idle_timeout,
+        ))
         .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(middleware::from_fn(request_id))
         .with_state(state)
+}
+
+/// `/metrics` is unauthenticated operational data, so it is a router of its own, served on
+/// `metrics_listen_addr` and never on the API port.
+pub fn metrics_router() -> Router {
+    Router::new()
+        .route("/metrics", get(crate::telemetry::render_metrics))
+        .layer(middleware::from_fn(request_id))
+}
+
+pub async fn serve_metrics_on(listener: TcpListener) -> anyhow::Result<()> {
+    axum::serve(listener, metrics_router()).await?;
+    Ok(())
 }
 
 pub async fn serve_on(listener: TcpListener, state: AppState) -> anyhow::Result<()> {
@@ -230,12 +269,23 @@ pub async fn serve_on(listener: TcpListener, state: AppState) -> anyhow::Result<
 }
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(config.listen_addr).await?;
-    tracing::info!(addr = %config.listen_addr, "agent-fs listening");
+    let listener = TcpListener::bind(config.listen_addr)
+        .await
+        .with_context(|| format!("binding listen_addr {}", config.listen_addr))?;
+    let metrics_listener = TcpListener::bind(config.metrics_listen_addr)
+        .await
+        .with_context(|| format!("binding metrics_listen_addr {}", config.metrics_listen_addr))?;
+    tracing::info!(addr = %config.listen_addr, metrics_addr = %config.metrics_listen_addr, "agent-fs listening");
     let state = build_state(config).await?;
     warn_if_isolation_is_bypassed(&state.db).await;
     let jobs = crate::jobs::spawn(state.clone());
+    let metrics = tokio::spawn(async move {
+        if let Err(error) = serve_metrics_on(metrics_listener).await {
+            tracing::error!(%error, "the metrics listener stopped");
+        }
+    });
     let served = serve_on(listener, state).await;
+    metrics.abort();
     if let Some(jobs) = jobs {
         jobs.stop().await;
     }

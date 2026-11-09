@@ -72,6 +72,11 @@ pub mod error_responses {
     #[derive(IntoResponses)]
     #[response(status = 413)]
     pub struct PayloadTooLarge(pub ApiError);
+
+    /// Busy or a dependency is down; the client retries after `Retry-After`.
+    #[derive(IntoResponses)]
+    #[response(status = 503)]
+    pub struct Unavailable(pub ApiError);
 }
 
 /// Parameters many operations share, defined once. A handler lists them in `params(..)`

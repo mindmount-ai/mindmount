@@ -26,8 +26,8 @@ async fn public_routes_ignore_a_bad_bearer_token_in_jwt_mode() {
         .unwrap();
     // the expired token is rejected elsewhere
     common::assert_refused(rejected, 401, ErrorCode::Unauthenticated).await;
-    let answer = |path: &'static str, token: Option<&str>| {
-        let mut request = app.client.get(app.url(path));
+    let answer = |url: String, token: Option<&str>| {
+        let mut request = app.client.get(url);
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
@@ -37,21 +37,46 @@ async fn public_routes_ignore_a_bad_bearer_token_in_jwt_mode() {
         }
     };
 
-    let health = answer("/health", None).await;
+    let health = answer(app.url("/health"), None).await;
     assert_eq!(health.0, 200, "/health: {}", health.1);
-    assert_eq!(answer("/health", Some("garbage")).await, health);
-    assert_eq!(answer("/health", Some(&expired)).await, health);
+    assert_eq!(answer(app.url("/health"), Some("garbage")).await, health);
+    assert_eq!(answer(app.url("/health"), Some(&expired)).await, health);
 
     // The metrics recorder is process-wide and parallel tests in this binary add samples
     // between calls, so only the status and the absence of an error body are comparable.
     for token in [None, Some("garbage"), Some(expired.as_str())] {
-        let (status, body) = answer("/metrics", token).await;
+        let (status, body) = answer(app.metrics_url("/metrics"), token).await;
         assert_eq!(status, 200, "/metrics with {token:?}: {body}");
         assert!(
             !body.contains("\"code\""),
             "/metrics with {token:?}: {body}"
         );
     }
+}
+
+/// Metrics are operational data: they are served on their own listener, which a deployment
+/// keeps off the public network, and never on the API port.
+#[tokio::test]
+async fn metrics_are_served_on_their_own_listener_only() {
+    let app = common::TestApp::spawn().await;
+    assert_ne!(app.metrics_base_url, app.base_url);
+    let metrics = app
+        .client
+        .get(app.metrics_url("/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics.status(), 200);
+    assert!(
+        metrics
+            .text()
+            .await
+            .unwrap()
+            .contains("agent_fs_http_requests_total")
+    );
+    let on_api_port = app.client.get(app.url("/metrics")).send().await.unwrap();
+    assert_eq!(on_api_port.status(), 404);
+    assert!(on_api_port.headers().contains_key("x-request-id"));
 }
 
 #[tokio::test]

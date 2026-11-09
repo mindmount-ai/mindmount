@@ -7,12 +7,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use super::extract::{IdempotencyKey, Mutation};
+use super::extract::{ApiJson, IdempotencyKey, Mutation};
 use super::idempotency::or_replay;
 use super::responses::entry_response;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
-use crate::openapi::error_responses::{Conflict, NotFound, PayloadTooLarge, PreconditionFailed};
+use crate::openapi::error_responses::{
+    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
+};
 use crate::openapi::params::{ContextHeader, IdempotencyHeader};
 use crate::store::access::check_requested_path;
 use crate::store::edit::{edit_file, set_metadata};
@@ -39,14 +41,14 @@ fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
     post, path = "/v1/move",
     params(ContextHeader, IdempotencyHeader),
     request_body = agent_fs_proto::api::MoveRequest,
-    responses((status = 200, body = agent_fs_proto::api::MoveResponse), NotFound, Conflict, PreconditionFailed),
+    responses((status = 200, body = agent_fs_proto::api::MoveResponse), BadRequest, NotFound, Conflict, PreconditionFailed),
     tag = "tree"
 )]
 pub async fn move_handler(
     State(state): State<AppState>,
     Mutation(op): Mutation,
     IdempotencyKey(key): IdempotencyKey,
-    Json(body): Json<MoveRequest>,
+    ApiJson(body): ApiJson<MoveRequest>,
 ) -> AppResult<Response> {
     check_requested_path(&op.caller, &body.from)?;
     check_requested_path(&op.caller, &body.to)?;
@@ -69,13 +71,13 @@ pub async fn move_handler(
     post, path = "/v1/delete-folder",
     params(ContextHeader),
     request_body = agent_fs_proto::api::DeleteFolderRequest,
-    responses((status = 200, body = agent_fs_proto::api::DeleteFolderResponse), NotFound, Conflict),
+    responses((status = 200, body = agent_fs_proto::api::DeleteFolderResponse), BadRequest, NotFound, Conflict),
     tag = "tree"
 )]
 pub async fn delete_folder_handler(
     State(state): State<AppState>,
     Mutation(op): Mutation,
-    Json(body): Json<DeleteFolderRequest>,
+    ApiJson(body): ApiJson<DeleteFolderRequest>,
 ) -> AppResult<Json<DeleteFolderResponse>> {
     check_requested_path(&op.caller, &body.path)?;
     Ok(Json(delete_folder(&state, &op, &body.path).await?))
@@ -85,13 +87,13 @@ pub async fn delete_folder_handler(
     post, path = "/v1/edit",
     params(ContextHeader),
     request_body = agent_fs_proto::api::EditRequest,
-    responses((status = 200, body = agent_fs_proto::types::EntryMeta), NotFound, Conflict, PayloadTooLarge),
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PayloadTooLarge, Unavailable),
     tag = "tree"
 )]
 pub async fn edit_handler(
     State(state): State<AppState>,
     Mutation(op): Mutation,
-    Json(body): Json<EditRequest>,
+    ApiJson(body): ApiJson<EditRequest>,
 ) -> AppResult<Response> {
     check_requested_path(&op.caller, &body.path)?;
     let entry = edit_file(&state, &op, &body).await?;
@@ -102,13 +104,13 @@ pub async fn edit_handler(
     patch, path = "/v1/metadata",
     params(ContextHeader),
     request_body = agent_fs_proto::api::SetMetadataRequest,
-    responses((status = 200, body = agent_fs_proto::types::EntryMeta), NotFound, Conflict),
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict),
     tag = "tree"
 )]
 pub async fn metadata_handler(
     State(state): State<AppState>,
     Mutation(op): Mutation,
-    Json(body): Json<SetMetadataRequest>,
+    ApiJson(body): ApiJson<SetMetadataRequest>,
 ) -> AppResult<Response> {
     check_requested_path(&op.caller, &body.path)?;
     let entry = set_metadata(&state, &op, &body).await?;

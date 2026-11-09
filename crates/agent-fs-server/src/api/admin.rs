@@ -6,14 +6,15 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::PathQuery;
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 
-use super::extract::{AdminMutation, AdminScope, Mutation, ReadScope, Tenant, parse_query_path};
+use super::extract::{
+    AdminMutation, AdminScope, ApiJson, ApiQuery, Mutation, ReadScope, Tenant, parse_query_path,
+};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::openapi::error_responses::{BadRequest, Conflict, Forbidden, NotFound};
 use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::access::check_requested_path;
@@ -51,12 +52,9 @@ pub async fn get_settings(
 pub async fn put_settings(
     State(state): State<AppState>,
     AdminScope(Tenant { id: tenant, caller }): AdminScope,
-    body: Result<Json<TenantSettings>, JsonRejection>,
+    ApiJson(settings): ApiJson<TenantSettings>,
 ) -> AppResult<Json<TenantSettings>> {
     check_whole_tenant(&caller)?;
-    let Json(settings) = body.map_err(|rejection| {
-        AppError::invalid_request(format!("invalid settings: {}", rejection.body_text()))
-    })?;
     tenant_settings::put(&state, tenant, &settings).await?;
     Ok(Json(settings))
 }
@@ -65,13 +63,13 @@ pub async fn put_settings(
     put, path = "/v1/acl",
     params(ContextHeader),
     request_body = agent_fs_proto::api::SetAclRequest,
-    responses((status = 200, body = agent_fs_proto::api::AclResponse), Forbidden, NotFound),
+    responses((status = 200, body = agent_fs_proto::api::AclResponse), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
 pub async fn put_acl(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Json(body): Json<SetAclRequest>,
+    ApiJson(body): ApiJson<SetAclRequest>,
 ) -> AppResult<Json<AclResponse>> {
     check_requested_path(&op.caller, &body.path)?;
     Ok(Json(set_acl(&state, &op, &body.path, &body.entries).await?))
@@ -80,13 +78,13 @@ pub async fn put_acl(
 #[utoipa::path(
     delete, path = "/v1/acl",
     params(QueryPath, ContextHeader),
-    responses((status = 204, description = "The path inherits its ACL again"), Forbidden, NotFound),
+    responses((status = 204, description = "The path inherits its ACL again"), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
 pub async fn delete_acl(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Query(query): Query<PathQuery<String>>,
+    ApiQuery(query): ApiQuery<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&op.caller, &path)?;
@@ -98,13 +96,13 @@ pub async fn delete_acl(
     put, path = "/v1/anchors",
     params(ContextHeader),
     request_body = agent_fs_proto::api::PutAnchorRequest,
-    responses((status = 200, body = agent_fs_proto::types::EntryMeta), Forbidden, Conflict),
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), BadRequest, Forbidden, Conflict),
     tag = "admin"
 )]
 pub async fn put_anchor_handler(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Json(body): Json<PutAnchorRequest>,
+    ApiJson(body): ApiJson<PutAnchorRequest>,
 ) -> AppResult<Json<EntryMeta>> {
     check_requested_path(&op.caller, &body.path)?;
     Ok(Json(
@@ -121,13 +119,13 @@ pub async fn put_anchor_handler(
 #[utoipa::path(
     delete, path = "/v1/anchors",
     params(QueryPath, ContextHeader),
-    responses((status = 204, description = "Anchor removed"), Forbidden, NotFound),
+    responses((status = 204, description = "Anchor removed"), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
 pub async fn delete_anchor_handler(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Query(query): Query<PathQuery<String>>,
+    ApiQuery(query): ApiQuery<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&op.caller, &path)?;
@@ -139,13 +137,13 @@ pub async fn delete_anchor_handler(
     post, path = "/v1/links",
     params(ContextHeader),
     request_body = agent_fs_proto::api::CreateLinkRequest,
-    responses((status = 201, body = agent_fs_proto::types::EntryMeta), Forbidden, Conflict),
+    responses((status = 201, body = agent_fs_proto::types::EntryMeta), BadRequest, Forbidden, Conflict),
     tag = "admin"
 )]
 pub async fn create_link_handler(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Json(body): Json<CreateLinkRequest>,
+    ApiJson(body): ApiJson<CreateLinkRequest>,
 ) -> AppResult<(StatusCode, Json<EntryMeta>)> {
     check_requested_path(&op.caller, &body.path)?;
     check_requested_path(&op.caller, &body.target)?;
@@ -156,13 +154,13 @@ pub async fn create_link_handler(
 #[utoipa::path(
     delete, path = "/v1/links",
     params(QueryPath, ContextHeader),
-    responses((status = 204, description = "Link removed"), Forbidden, NotFound),
+    responses((status = 204, description = "Link removed"), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
 pub async fn delete_link_handler(
     State(state): State<AppState>,
     AdminMutation(Mutation(op)): AdminMutation,
-    Query(query): Query<PathQuery<String>>,
+    ApiQuery(query): ApiQuery<PathQuery<String>>,
 ) -> AppResult<StatusCode> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&op.caller, &path)?;
@@ -173,13 +171,13 @@ pub async fn delete_link_handler(
 #[utoipa::path(
     get, path = "/v1/acl",
     params(QueryPath),
-    responses((status = 200, body = agent_fs_proto::api::AclResponse), Forbidden, NotFound),
+    responses((status = 200, body = agent_fs_proto::api::AclResponse), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
 pub async fn read_acl(
     State(state): State<AppState>,
     AdminScope(Tenant { id: tenant, caller }): AdminScope,
-    Query(query): Query<PathQuery<String>>,
+    ApiQuery(query): ApiQuery<PathQuery<String>>,
 ) -> AppResult<Json<AclResponse>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;

@@ -11,7 +11,7 @@ use agent_fs_proto::api::{
     AclEntry, CreateLinkRequest, PrincipalType, PutAnchorRequest, SetAclRequest,
 };
 use agent_fs_proto::path::FsPath;
-use agent_fs_server::app::{AppState, build_state, serve_on};
+use agent_fs_server::app::{AppState, build_state, serve_metrics_on, serve_on};
 use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
 use agent_fs_server::config::{
     AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, DatabaseLimits, IssuerConfig,
@@ -209,6 +209,7 @@ pub fn test_config() -> Config {
     let env = env();
     Config {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
+        metrics_listen_addr: "127.0.0.1:0".parse().unwrap(),
         database_url: env.app_db_url.clone(),
         auth: AuthConfig {
             mode: AuthMode::None,
@@ -240,6 +241,8 @@ pub fn test_config() -> Config {
 #[derive(Clone)]
 pub struct TestServer {
     pub base_url: String,
+    /// `/metrics` is on its own listener, not on `base_url`.
+    pub metrics_base_url: String,
     pub tenant: String,
     pub state: AppState,
 }
@@ -261,11 +264,19 @@ impl TestServer {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(serve_on(listener, state.clone()));
+        let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let metrics_base_url = format!("http://{}", metrics_listener.local_addr().unwrap());
+        tokio::spawn(serve_metrics_on(metrics_listener));
         Self {
+            metrics_base_url,
             base_url,
             tenant: format!("t-{}", Uuid::new_v4()),
             state,
         }
+    }
+
+    pub fn metrics_url(&self, path: &str) -> String {
+        format!("{}{path}", self.metrics_base_url)
     }
 
     /// Root in this tenant: no identity headers, so the ACL does not apply.

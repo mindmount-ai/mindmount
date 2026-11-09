@@ -6,6 +6,7 @@ use crate::common;
 
 use std::collections::BTreeSet;
 
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::ids::{ETag, NodeId, Version};
 use agent_fs_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
 use common::{Actor, READ_WRITE_SCOPES, TestApp, routed_operations};
@@ -222,6 +223,27 @@ async fn a_bad_file_path_and_a_missing_scope_answer_as_before() {
     let (status, body) = error_of(app.bearer(&writer, Method::GET, INVALID_FILE_URL)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "invalid_path");
+}
+
+/// The concealment middleware authenticates every request; the route's extractor must use
+/// that outcome, a failure included, instead of verifying the token again.
+#[tokio::test]
+async fn a_rejected_token_is_verified_once_per_request() {
+    let (_guard, logs) = common::logs::capture();
+    let (app, issuer) = common::TestApp::spawn_jwt().await;
+    let expired = issuer.expired_token(&app.tenant, "alice", common::ADMIN_SCOPES);
+    let response = app
+        .bearer(&expired, Method::GET, "/v1/tenant/settings")
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(response, 401, ErrorCode::Unauthenticated).await;
+    assert_eq!(
+        logs.text().matches("token rejected").count(),
+        1,
+        "{}",
+        logs.text()
+    );
 }
 
 /// Open mode without identity headers is root and holds every scope.

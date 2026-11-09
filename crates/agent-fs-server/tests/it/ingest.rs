@@ -15,6 +15,7 @@ use futures::TryStreamExt;
 use tokio::sync::Semaphore;
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
+const SLOT_WAIT: Duration = Duration::from_millis(50);
 
 fn limits(inline_max: usize, max_file_bytes: u64) -> IngestLimits {
     IngestLimits {
@@ -22,6 +23,7 @@ fn limits(inline_max: usize, max_file_bytes: u64) -> IngestLimits {
         max_file_bytes,
         part_bytes: PART_BYTES,
         key_prefix: "ingest-test".into(),
+        slot_wait: SLOT_WAIT,
     }
 }
 
@@ -345,4 +347,27 @@ async fn a_storage_error_in_the_stream_passes_through_unchanged() {
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::Unavailable);
     assert_upload_aborted(&store);
+}
+
+/// Every slot is held: the upload waits at most the slot wait, then is told to retry.
+#[tokio::test]
+async fn a_full_upload_queue_answers_unavailable_after_the_slot_wait() {
+    let store = RecordingStore::new();
+    let no_slots = Semaphore::new(0);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        ingest(
+            chunks(&[b'x'; 2_000], 500),
+            &store,
+            TenantId::new_v4(),
+            &limits(100, 1 << 20),
+            None,
+            &no_slots,
+        ),
+    )
+    .await
+    .expect("the slot wait is bounded");
+    let error = outcome.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(error.retry_after_secs.is_some());
 }

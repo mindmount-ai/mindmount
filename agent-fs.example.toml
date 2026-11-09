@@ -1,4 +1,5 @@
 listen_addr = "0.0.0.0:7070"
+metrics_listen_addr = "0.0.0.0:9464"
 database_url = "postgres://agent_fs_server:change-me@localhost:5433/agent_fs"
 
 [auth]

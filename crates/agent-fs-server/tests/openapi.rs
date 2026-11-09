@@ -195,7 +195,7 @@ async fn metrics_count_requests_by_route() {
     app.root().put_text("/m.md", "x").await;
     let body = app
         .client
-        .get(app.url("/metrics"))
+        .get(app.metrics_url("/metrics"))
         .send()
         .await
         .unwrap()
@@ -232,7 +232,7 @@ async fn metrics_count_the_concealed_status() {
 
     let body = app
         .client
-        .get(app.url("/metrics"))
+        .get(app.metrics_url("/metrics"))
         .send()
         .await
         .unwrap()
@@ -251,10 +251,10 @@ async fn metrics_count_the_concealed_status() {
 #[tokio::test]
 async fn metrics_and_openapi_carry_the_request_id() {
     let app = common::TestApp::spawn().await;
-    for path in ["/metrics", "/v1/openapi.json"] {
-        let response = app.client.get(app.url(path)).send().await.unwrap();
-        assert_eq!(response.status(), 200, "{path}");
-        assert!(response.headers().contains_key("x-request-id"), "{path}");
+    for url in [app.metrics_url("/metrics"), app.url("/v1/openapi.json")] {
+        let response = app.client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{url}");
+        assert!(response.headers().contains_key("x-request-id"), "{url}");
     }
 }
 
@@ -274,7 +274,7 @@ async fn metrics_label_unknown_methods_as_other() {
 
     let body = app
         .client
-        .get(app.url("/metrics"))
+        .get(app.metrics_url("/metrics"))
         .send()
         .await
         .unwrap()
@@ -443,4 +443,70 @@ async fn an_oversized_request_id_is_replaced() {
     let id = replaced.headers()["x-request-id"].to_str().unwrap();
     assert_ne!(id, oversized);
     assert!(uuid::Uuid::parse_str(id).is_ok(), "{id}");
+}
+
+/// Every operation that parses a JSON body or a query string can answer 400 for a
+/// malformed one, so the document must say so.
+#[tokio::test]
+async fn every_operation_with_a_body_or_query_documents_400() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let mut missing = Vec::new();
+    for (path, operations) in document["paths"].as_object().unwrap() {
+        for (method, operation) in operations.as_object().unwrap() {
+            if !OPENAPI_METHODS.contains(&method.as_str()) && method != OPENAPI_PATCH {
+                continue;
+            }
+            let json_body = operation["requestBody"]["content"]
+                .get("application/json")
+                .is_some();
+            let query = operation["parameters"]
+                .as_array()
+                .is_some_and(|parameters| {
+                    parameters
+                        .iter()
+                        .any(|parameter| parameter["in"] == "query")
+                });
+            if (json_body || query) && operation["responses"].get("400").is_none() {
+                missing.push(format!("{method} {path}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "no 400 documented: {missing:?}");
+}
+
+/// Request bodies are strict (`deny_unknown_fields`), and the document must say so.
+#[tokio::test]
+async fn request_body_schemas_forbid_unknown_fields() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    for name in ["EditRequest", "WriteBatchItem", "MoveRequest"] {
+        assert_eq!(
+            document["components"]["schemas"][name]["additionalProperties"], false,
+            "{name}"
+        );
+    }
+}
+
+/// The document says which conditional headers each file operation takes, and that a
+/// write can refuse a malformed condition.
+#[tokio::test]
+async fn conditional_file_operations_document_if_none_match_and_400() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let file = &document["paths"]["/v1/files/{path}"];
+    for method in ["get", "head", "put", "delete"] {
+        let documents_header = file[method]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|parameter| parameter["in"] == "header" && parameter["name"] == "if-none-match");
+        assert!(documents_header, "{method} documents If-None-Match");
+    }
+    for method in ["put", "delete"] {
+        assert!(
+            file[method]["responses"].get("400").is_some(),
+            "{method} documents 400"
+        );
+    }
 }

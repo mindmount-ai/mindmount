@@ -99,7 +99,7 @@ apps/agent-fs/
 
 - Stateless; scales horizontally. State lives in Postgres and object storage.
 - Configured by `agent-fs.toml`, overridden by `AGENT_FS_*` environment variables.
-- `tracing` with an OpenTelemetry (OTLP) exporter; Prometheus metrics at `/metrics`.
+- `tracing` with an OpenTelemetry (OTLP) exporter; Prometheus metrics at `/metrics`, on its own listener (`metrics_listen_addr`).
 
 ### Request flow
 
@@ -157,8 +157,9 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 
 - Signature, `iss`, `aud` and `exp` are required, with 60 s of clock skew allowed. `nbf`,
   when present, is checked with the same skew.
-- Allowed algorithms: EdDSA, ES256, RS256. `none` is always rejected. HS256 is accepted
+- Allowed algorithms: EdDSA, ES256, RS256. ES256 keys must be on P-256. `none` is always rejected. HS256 is accepted
   only when explicitly configured.
+- The `Authorization` scheme is matched ignoring case; a 401 carries `WWW-Authenticate: Bearer`.
 - Keys rotate by `kid` through the key set. Revocation relies on short lifetimes
   (5–15 minutes recommended); there is no server-side token state.
 
@@ -386,17 +387,18 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
     The client library and CLI encode automatically.
 - **Version tags:**
   - `ETag: "{node_id}:{version}"` on every file response.
-  - Writes accept `If-Match` (reject if the file changed since it was read) and
-    `If-None-Match: *` (create only).
-  - Reads accept `If-None-Match` and return `304`.
+  - Writes accept `If-Match` (reject if the file changed since it was read) or
+    `If-None-Match: *` (create only), never both; any other `If-None-Match` is `400`.
+  - Reads accept `If-None-Match` with one tag, a list, weak tags or `*`, and return `304` when
+    any names the current version.
 - **Request headers:**
   - `X-Agent-Fs-Context`: base64 of UTF-8 JSON, at most 1 KB. Stored on the request's audit rows.
   - `X-Agent-Fs-Metadata`: base64 of UTF-8 JSON, at most 4 KB. Stored in `nodes.metadata`.
     Larger metadata goes through `PATCH /v1/metadata`.
   - `X-Agent-Fs-External-Key`: optional; sets `nodes.external_key`.
 - **Errors:** JSON `{ "code", "message", "path", "request_id" }` (see "Errors").
-- **OpenAPI** is generated with `utoipa` and served at `/v1/openapi.json`. `/health` and
-  `/metrics` sit outside `/v1`.
+- **OpenAPI** is generated with `utoipa` and served at `/v1/openapi.json`. `/health` sits
+  outside `/v1`; `/metrics` is served on its own listener (`metrics_listen_addr`), not on the API port.
 
 ### Files (`fs:read`, `fs:write`)
 
@@ -760,14 +762,14 @@ access to a folder also hides its history.
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch |
+| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch, a malformed JSON body or query string, an unknown field in a request body, a request body idle past `limits.body_idle_timeout_secs` |
 | 401 | `unauthenticated` | Missing, expired, or untrusted token |
 | 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
 | 404 | `not_found` | Missing, or not readable by the caller |
 | 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts on readable paths; a batch item's `external_key` belongs to a node at another path, including when a concurrent batch claimed it first |
 | 412 | `version_conflict` | `If-Match` or `if_version` mismatch |
-| 413 | `too_large` | A size limit was exceeded |
-| 503 | `unavailable` | Postgres or S3 unreachable; includes `Retry-After` |
+| 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit |
+| 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
 - A failed `write-batch` adds `item_index` to the error body, including for resolution

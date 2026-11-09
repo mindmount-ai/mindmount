@@ -8,7 +8,9 @@ use agent_fs_proto::types::EntryMeta;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Actor, TestApp, count};
+use futures::StreamExt;
 use reqwest::Method;
+use std::time::Duration;
 
 #[tokio::test]
 async fn creates_then_updates_with_versions_and_audit() {
@@ -409,5 +411,71 @@ async fn one_gib_upload_keeps_memory_bounded() {
         after.saturating_sub(before) < 256 * 1024 * 1024,
         "grew by {} bytes",
         after.saturating_sub(before)
+    );
+}
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A body that stops sending is cut after the idle timeout; one that pauses for less, more
+/// than once, is stored.
+#[tokio::test]
+async fn a_stalled_upload_body_is_cut_after_the_idle_timeout() {
+    let app =
+        TestApp::spawn_with(|config| config.limits.upload.body_idle_timeout = IDLE_TIMEOUT).await;
+    let first = futures::stream::once(async {
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"start"))
+    });
+    let stalled = first.chain(futures::stream::pending());
+    let request = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/stalled.md"))
+        .body(reqwest::Body::wrap_stream(stalled));
+    let response = tokio::time::timeout(Duration::from_secs(10), request.send())
+        .await
+        .expect("the server ends a stalled upload");
+    let error = common::assert_refused(response.unwrap(), 400, ErrorCode::InvalidRequest).await;
+    assert!(error.message.contains("upload interrupted"), "{error:?}");
+
+    let pause = IDLE_TIMEOUT / 10;
+    let slow = futures::stream::iter(["a", "b", "c"]).then(move |part| async move {
+        tokio::time::sleep(pause).await;
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes()))
+    });
+    let response = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/slow.md"))
+        .body(reqwest::Body::wrap_stream(slow))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+}
+
+#[tokio::test]
+async fn a_write_with_an_if_none_match_tag_or_both_conditions_is_refused() {
+    let app = TestApp::spawn().await;
+    let etag = common::etag_of(&app.root().put_text("/a.md", "x").await);
+    let tagged = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/a.md"))
+        .header("if-none-match", etag.as_str())
+        .body("y")
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(tagged, 400, ErrorCode::InvalidRequest).await;
+    let both = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/a.md"))
+        .header("if-none-match", "*")
+        .header("if-match", etag.as_str())
+        .body("y")
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(both, 400, ErrorCode::InvalidRequest).await;
+    assert_eq!(
+        app.root().get_file("/a.md").await.text().await.unwrap(),
+        "x"
     );
 }

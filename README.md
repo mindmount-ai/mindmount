@@ -34,7 +34,8 @@ so the server logs that row-level security is bypassed; production does not (see
 
   Tokens carry `tenant`, `sub`, optional `groups`, `scope` (`fs:read fs:write fs:admin`),
   and optional `paths` (prefixes the token is limited to). Allowed algorithms: EdDSA, ES256,
-  RS256. A token naming an unknown key id triggers a JWKS refetch, at most once every 30 s
+  RS256. ES256 keys must be on P-256: another curve fails at startup (a key file) or is skipped (a JWKS). The `Authorization` scheme is matched case-insensitively (`Bearer`, `bearer`), and a 401
+  carries `WWW-Authenticate: Bearer`. A token naming an unknown key id triggers a JWKS refetch, at most once every 30 s
   per issuer.
 
   HS256 (a shared secret) is off by default. To accept it from one issuer, set
@@ -185,6 +186,9 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 Conditional and retried requests:
 
 - `If-Match` on `GET`/`HEAD` (also with `Range`) serves only that version; `412` otherwise.
+- `If-None-Match` on `GET`/`HEAD`: one tag, a list, weak tags (`W/"…"`) or `*`; `304` when
+  any names the current version. On `PUT`, `DELETE` and appends only `If-None-Match: *`
+  (create only) is accepted, and never together with `If-Match`: `400` otherwise.
 - `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
@@ -195,7 +199,13 @@ Conditional and retried requests:
   `next_cursor`), caps inline content with `inline_max_bytes` (`0`: metadata only), and with
   `include_links_and_anchors` also returns links and readable anchors.
 
-Outside `/v1`: `/health` and `/metrics`.
+Errors: every error an operation returns is a JSON `ApiError` (`code`, `message`,
+`request_id`, ...), including a malformed body or query string (`400 invalid_request`) and
+a body over a route's limit (`413 too_large`).
+A request body with a field the API does not know is refused with 400 naming it, so that a
+misspelled option (such as `if_version`) never runs unconditionally.
+
+Outside `/v1`: `/health` on the API port, and `/metrics` on its own listener (`metrics_listen_addr`).
 
 ## Configuration
 
@@ -207,6 +217,7 @@ with `AGENT_FS_*` env vars, `__` separating nested keys:
 | `AGENT_FS_DATABASE_URL` | `database_url` | The server's (non-owner) login role. |
 | `AGENT_FS_AUTH_MODE` | `auth.mode` | `jwt` (default) or `none`. |
 | `AGENT_FS_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
+| `AGENT_FS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `AGENT_FS_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
 | `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits. |
 | `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
@@ -261,9 +272,17 @@ readable by it.
    pass ranks all of a tenant's snapshots on every tick, so its cost grows with the snapshot
    count.
 
-5. **Observability.** Prometheus metrics at `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` to
-   export traces. `/metrics` is unauthenticated and served on the API port: restrict it with
-   a network policy, or keep it off the public ingress.
+5. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
+   (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits
+   at most `limits.upload_slot_wait_secs` (30) for one of `limits.large_upload_concurrency`
+   slots, then gets 503 with `Retry-After`. `write-batch` and `edit` read their whole body
+   before they run; at most `limits.buffered_body_concurrency` (8) of them run at once per
+   server, and the next waits up to `limits.buffered_body_wait_secs` (10) for its turn, then
+   gets 503 with `Retry-After`.
+
+6. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
+   `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
+   to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces.
 
 ## Performance
 

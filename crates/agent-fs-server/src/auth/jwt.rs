@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use agent_fs_proto::path::FsPath;
 use anyhow::Context;
 use axum::http::{HeaderMap, header};
+use base64::Engine;
 use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::jwk::{AlgorithmParameters, JwkSet, KeyAlgorithm};
+use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use reqwest::Url;
 use serde::Deserialize;
@@ -24,6 +25,9 @@ const JWKS_REFRESH: Duration = Duration::from_secs(600);
 const JWKS_ON_DEMAND_INTERVAL: Duration = Duration::from_secs(30);
 const ASYMMETRIC_ALGORITHMS: [Algorithm; 3] =
     [Algorithm::EdDSA, Algorithm::ES256, Algorithm::RS256];
+
+/// DER of the prime256v1 (P-256) curve OID, 1.2.840.10045.3.1.7.
+const P256_CURVE_OID_DER: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 
 #[derive(Deserialize)]
 struct Claims {
@@ -194,6 +198,24 @@ fn on_demand_fetch_due(last_fetch: Option<Instant>, now: Instant) -> bool {
     last_fetch.is_none_or(|at| now.saturating_duration_since(at) >= JWKS_ON_DEMAND_INTERVAL)
 }
 
+/// ES256 signatures are only defined on P-256, and `from_ec_pem` accepts other curves, so a
+/// key on another curve would load and then fail every token with a misleading error.
+fn is_p256_spki(pem: &str) -> bool {
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("-----BEGIN"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("-----END"))
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .is_ok_and(|der| {
+            der.windows(P256_CURVE_OID_DER.len())
+                .any(|window| window == P256_CURVE_OID_DER)
+        })
+}
+
 fn pem_key(pem: &str) -> anyhow::Result<VerifyKey> {
     let bytes = pem.as_bytes();
     if let Ok(key) = DecodingKey::from_ed_pem(bytes) {
@@ -204,6 +226,10 @@ fn pem_key(pem: &str) -> anyhow::Result<VerifyKey> {
         });
     }
     if let Ok(key) = DecodingKey::from_ec_pem(bytes) {
+        anyhow::ensure!(
+            is_p256_spki(pem),
+            "unsupported EC public key: only P-256 (ES256) is accepted"
+        );
         return Ok(VerifyKey {
             kid: None,
             algorithm: Algorithm::ES256,
@@ -228,8 +254,10 @@ fn jwks_keys(set: &JwkSet) -> Vec<VerifyKey> {
                 match (jwk.common.key_algorithm, &jwk.algorithm) {
                     (Some(KeyAlgorithm::EdDSA), _)
                     | (None, AlgorithmParameters::OctetKeyPair(_)) => Algorithm::EdDSA,
-                    (Some(KeyAlgorithm::ES256), _)
-                    | (None, AlgorithmParameters::EllipticCurve(_)) => Algorithm::ES256,
+                    (
+                        Some(KeyAlgorithm::ES256) | None,
+                        AlgorithmParameters::EllipticCurve(params),
+                    ) if params.curve == EllipticCurve::P256 => Algorithm::ES256,
                     (Some(KeyAlgorithm::RS256), _) | (None, AlgorithmParameters::RSA(_)) => {
                         Algorithm::RS256
                     }
@@ -291,6 +319,8 @@ impl JwtAuthenticator {
     }
 
     fn verify(&self, token: &str) -> Result<Claims, Rejection> {
+        #[cfg(test)]
+        VERIFICATIONS.with(|count| count.set(count.get() + 1));
         let header = decode_header(token)
             .map_err(|error| Rejection::Header(safe_kind(error.into_kind())))?;
         if !self.algorithm_allowed(header.alg) {
@@ -314,23 +344,35 @@ impl JwtAuthenticator {
         Err(rejection)
     }
 
-    /// When verification fails for a token naming a key id, each JWKS issuer makes sure it
-    /// has that key (refetching at most once per `JWKS_ON_DEMAND_INTERVAL`), and the token is
-    /// verified again if any issuer has it. The rejection is the second verification's when
-    /// a key was obtained, the first's otherwise.
+    /// When verification fails for a token naming a key id, each JWKS issuer that did not
+    /// know that key before the verification makes sure it has it now (refetching at most
+    /// once per `JWKS_ON_DEMAND_INTERVAL`), and the token is verified again if any of them
+    /// has it. A key known beforehand was already tried: a second verification could not
+    /// change the answer. The rejection is the second verification's when a key was
+    /// obtained, the first's otherwise.
     async fn verify_with_refresh(&self, token: &str) -> Result<Claims, Rejection> {
+        let kid = decode_header(token)
+            .ok()
+            .filter(|header| self.algorithm_allowed(header.alg))
+            .and_then(|header| header.kid);
+        let lacking_kid: Vec<&TrustedIssuer> = match &kid {
+            Some(kid) => self
+                .issuers
+                .iter()
+                .filter(|issuer| issuer.jwks.is_some() && !issuer.knows_kid(kid))
+                .map(|issuer| &**issuer)
+                .collect(),
+            None => Vec::new(),
+        };
         let rejection = match self.verify(token) {
             Ok(claims) => return Ok(claims),
             Err(rejection) => rejection,
         };
-        let Ok(header) = decode_header(token) else {
-            return Err(rejection);
-        };
-        let Some(kid) = header.kid.filter(|_| self.algorithm_allowed(header.alg)) else {
+        let Some(kid) = kid else {
             return Err(rejection);
         };
         let mut obtained = false;
-        for issuer in &self.issuers {
+        for issuer in lacking_kid {
             obtained |= issuer.obtain_kid(&kid).await;
         }
         if obtained {
@@ -339,6 +381,12 @@ impl JwtAuthenticator {
             Err(rejection)
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `verify` calls on this thread; `#[tokio::test]` runs a test on one thread.
+    static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Returns an `Arc` because a JWKS issuer is shared with its background refresher.
@@ -427,11 +475,18 @@ fn spawn_jwks_refresh(issuer: &Arc<TrustedIssuer>) {
     });
 }
 
+const BEARER_SCHEME: &str = "Bearer";
+
+/// The token of an `Authorization: Bearer <token>` header. The scheme is matched ignoring ASCII
+/// case (RFC 9110 §11.1: auth schemes are case-insensitive).
 fn bearer_token(headers: &HeaderMap) -> AppResult<&str> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case(BEARER_SCHEME))
+        .map(|(_, token)| token.trim_start_matches(' '))
+        .filter(|token| !token.is_empty())
         .ok_or_else(|| AppError::unauthenticated("missing bearer token"))
 }
 
@@ -479,7 +534,6 @@ mod tests {
     use std::sync::Arc;
 
     use axum::http::{HeaderMap, HeaderValue, header};
-    use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
     use super::*;
@@ -537,6 +591,33 @@ mod tests {
             .expect_err("the request is rejected");
         assert_eq!(error.code, ErrorCode::Unauthenticated, "{error}");
         error.message
+    }
+
+    #[tokio::test]
+    async fn the_bearer_scheme_is_case_insensitive() {
+        let keys = generate_keypair();
+        let token = mint_token(&keys.private_pem, &request(now() + 300)).unwrap();
+        let auth = authenticator(&keys.public_pem, AUDIENCE);
+        for scheme in ["bearer", "BEARER", "Bearer"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("{scheme} {token}")).unwrap(),
+            );
+            assert!(auth.authenticate(&headers).await.is_ok(), "{scheme}");
+        }
+        for refused in [
+            format!("Basic {token}"),
+            "Bearer".to_owned(),
+            "Bearer ".to_owned(),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&refused).unwrap(),
+            );
+            assert!(auth.authenticate(&headers).await.is_err(), "{refused}");
+        }
     }
 
     #[tokio::test]
@@ -846,6 +927,26 @@ mod tests {
         }
     }
 
+    /// A token whose key is already known failed on its claims (here the audience), not for a
+    /// missing key: verifying it again cannot change the answer.
+    #[tokio::test]
+    async fn a_rejected_token_with_a_known_kid_is_verified_once() {
+        let key = KidKey::new("a");
+        let server = JwksServer::start(key_set(&[&key])).await;
+        let mut config = jwks_config(&server.url);
+        config.issuers[0].audience = "someone-else".into();
+        let authenticator = JwtAuthenticator::from_config(&config).await.unwrap();
+        let before = VERIFICATIONS.with(std::cell::Cell::get);
+        assert!(
+            authenticator
+                .authenticate(&bearer(&key.token()))
+                .await
+                .is_err()
+        );
+        assert_eq!(VERIFICATIONS.with(std::cell::Cell::get) - before, 1);
+        assert_eq!(server.fetches(), 1, "only the startup fetch");
+    }
+
     /// Requests that arrive together with a rotated-in key share one fetch, and each is
     /// accepted once the key is there, instead of all but the first being turned away.
     #[tokio::test]
@@ -933,6 +1034,55 @@ mod tests {
                 rejection(&authenticator(&keys.public_pem, AUDIENCE), &bearer(&token)).await,
                 "token has an invalid tenant claim"
             );
+        }
+    }
+
+    const P256_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEK0xOVLAw7bUs4Cy3fyK5bNcQxoJ2
+QPLLAkzK0Zpr7sHVzNIJwv5zRpaKjp802/tqpgLq1KRbY/d5aahN4breTA==
+-----END PUBLIC KEY-----
+";
+    const P384_PUBLIC_PEM: &str = "-----BEGIN PUBLIC KEY-----
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAElYbk18bIZARYeUlSOnOyTWGqtXJVOASv
+odixQKJMkYci0+TRt1s4CHH0g8Z6h/+34dNYzDKc5Z9YerqJEZBtbMSrWNCg3r51
+8sWoAkN4yjZOEcamMKdtuIHo0Cs+6eyB
+-----END PUBLIC KEY-----
+";
+    /// The P-384 key above as JWK coordinates.
+    const P384_X: &str = "lYbk18bIZARYeUlSOnOyTWGqtXJVOASvodixQKJMkYci0-TRt1s4CHH0g8Z6h_-3";
+    const P384_Y: &str = "4dNYzDKc5Z9YerqJEZBtbMSrWNCg3r518sWoAkN4yjZOEcamMKdtuIHo0Cs-6eyB";
+
+    #[test]
+    fn an_ec_pem_on_another_curve_is_refused() {
+        assert_eq!(
+            pem_key(P256_PUBLIC_PEM).unwrap().algorithm,
+            Algorithm::ES256
+        );
+        let error = pem_key(P384_PUBLIC_PEM)
+            .err()
+            .expect("a P-384 key is refused");
+        assert!(format!("{error:#}").contains("P-256"), "{error:#}");
+    }
+
+    #[test]
+    fn a_p256_pem_with_comments_extra_blocks_or_crlf_loads() {
+        let noisy = format!(
+            "# issuer key, rotated 2026-11\n{P256_PUBLIC_PEM}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        );
+        assert_eq!(pem_key(&noisy).unwrap().algorithm, Algorithm::ES256);
+        let crlf = P256_PUBLIC_PEM.replace('\n', "\r\n");
+        assert_eq!(pem_key(&crlf).unwrap().algorithm, Algorithm::ES256);
+    }
+
+    #[test]
+    fn a_jwk_on_another_curve_is_skipped() {
+        for alg in [None, Some("ES256")] {
+            let mut jwk = serde_json::json!({"kty": "EC", "crv": "P-384", "kid": "p384", "x": P384_X, "y": P384_Y});
+            if let Some(alg) = alg {
+                jwk["alg"] = alg.into();
+            }
+            let set: JwkSet = serde_json::from_value(serde_json::json!({"keys": [jwk]})).unwrap();
+            assert!(jwks_keys(&set).is_empty(), "alg {alg:?}");
         }
     }
 }

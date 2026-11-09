@@ -2,7 +2,7 @@ use agent_fs_proto::ids::{ChangeId, ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::wire::{EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -11,7 +11,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sqlx::{PgConnection, Postgres, Transaction};
 
-use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
+use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
     byte_range, check_read_if_match, client_holds, content_digest, content_length,
     json_object_header, media_type_for, precondition,
@@ -26,7 +26,7 @@ use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
 use crate::ingest::{IngestLimits, Stored, ingest, interrupted};
 use crate::openapi::error_responses::{
-    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,
+    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
 };
 use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
@@ -177,9 +177,9 @@ where
 
 #[utoipa::path(
     put, path = "/v1/files/{path}",
-    params(FilePath, ContextHeader, ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader),
+    params(FilePath, ContextHeader, ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`")),
     request_body(content = Vec<u8>, description = "File content", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), Conflict, PreconditionFailed, PayloadTooLarge),
+    responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), BadRequest, Conflict, PreconditionFailed, PayloadTooLarge, Unavailable),
     tag = "files"
 )]
 pub async fn put_file(
@@ -522,15 +522,15 @@ fn headers_response(mut content: FileContent) -> Response {
 
 #[utoipa::path(
     get, path = "/v1/files/{path}",
-    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
-    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), PreconditionFailed, NotFound),
+    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn get_file(
     State(state): State<AppState>,
     FsPathParam(path): FsPathParam,
     ReadScope(tenant): ReadScope,
-    Query(query): Query<ReadQuery>,
+    ApiQuery(query): ApiQuery<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let options = ReadOptions {
@@ -547,15 +547,15 @@ pub async fn get_file(
 
 #[utoipa::path(
     head, path = "/v1/files/{path}",
-    params(FilePath, ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
-    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), PreconditionFailed, NotFound),
+    params(FilePath, ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn head_file(
     State(state): State<AppState>,
     FsPathParam(path): FsPathParam,
     ReadScope(tenant): ReadScope,
-    Query(query): Query<ReadQuery>,
+    ApiQuery(query): ApiQuery<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let options = ReadOptions {
@@ -572,8 +572,8 @@ pub async fn head_file(
 
 #[utoipa::path(
     delete, path = "/v1/files/{path}",
-    params(FilePath, ContextHeader, IdempotencyHeader),
-    responses((status = 204, description = "Deleted"), NotFound, PreconditionFailed),
+    params(FilePath, ContextHeader, IdempotencyHeader, ("if-none-match" = Option<String>, Header, description = "Only `*`: create only; never with `If-Match`")),
+    responses((status = 204, description = "Deleted"), BadRequest, NotFound, PreconditionFailed),
     tag = "files"
 )]
 pub async fn delete_file_handler(
@@ -686,7 +686,7 @@ async fn append_to(
     post, path = "/v1/files/{path}",
     params(FilePath, ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), IdempotencyHeader, ContextHeader),
     request_body(content = Vec<u8>, description = "Bytes to append", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge),
+    responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, Unavailable),
     tag = "files"
 )]
 pub async fn append_file(
@@ -694,7 +694,7 @@ pub async fn append_file(
     Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
-    Query(query): Query<AppendQuery>,
+    ApiQuery(query): ApiQuery<AppendQuery>,
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Response> {

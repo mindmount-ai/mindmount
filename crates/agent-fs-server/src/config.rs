@@ -35,6 +35,10 @@ pub enum ConfigError {
 pub struct Config {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
+    /// Prometheus `/metrics` has no authentication, so it has its own listener that a
+    /// deployment keeps off the public network.
+    #[serde(default = "default_metrics_listen_addr")]
+    pub metrics_listen_addr: SocketAddr,
     pub database_url: String,
     #[serde(default)]
     pub auth: AuthConfig,
@@ -50,6 +54,7 @@ impl fmt::Debug for Config {
         formatter
             .debug_struct("Config")
             .field("listen_addr", &self.listen_addr)
+            .field("metrics_listen_addr", &self.metrics_listen_addr)
             .field("database_url", &REDACTED)
             .field("auth", &self.auth)
             .field("blobs", &self.blobs)
@@ -249,6 +254,12 @@ fn duration_from_millis<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Du
     u64::deserialize(deserializer).map(Duration::from_millis)
 }
 
+/// Long enough for a client that pauses between writes; a body silent for longer has stalled.
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Long enough to ride out a burst of large uploads; a client queued for longer is better told
+/// to retry than left hanging.
+const UPLOAD_SLOT_WAIT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct UploadLimits {
@@ -259,6 +270,16 @@ pub struct UploadLimits {
     pub upload_parts_in_flight: usize,
     #[serde(rename = "presign_ttl_secs", deserialize_with = "duration_from_secs")]
     pub presign_ttl: Duration,
+    #[serde(
+        rename = "body_idle_timeout_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub body_idle_timeout: Duration,
+    #[serde(
+        rename = "upload_slot_wait_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub upload_slot_wait: Duration,
 }
 
 impl Default for UploadLimits {
@@ -270,12 +291,14 @@ impl Default for UploadLimits {
             upload_part_bytes: 8 * MIB,
             upload_parts_in_flight: 2,
             presign_ttl: Duration::from_secs(300),
+            body_idle_timeout: BODY_IDLE_TIMEOUT,
+            upload_slot_wait: UPLOAD_SLOT_WAIT,
         }
     }
 }
 
 impl UploadLimits {
-    fn positive_limits(&self) -> [NamedLimit; 5] {
+    fn positive_limits(&self) -> [NamedLimit; 7] {
         [
             ("max_file_bytes", self.max_file_bytes),
             ("upload_part_bytes", widen(self.upload_part_bytes)),
@@ -285,6 +308,8 @@ impl UploadLimits {
                 widen(self.large_upload_concurrency),
             ),
             ("presign_ttl_secs", self.presign_ttl.as_secs()),
+            ("body_idle_timeout_secs", self.body_idle_timeout.as_secs()),
+            ("upload_slot_wait_secs", self.upload_slot_wait.as_secs()),
         ]
     }
 
@@ -293,6 +318,13 @@ impl UploadLimits {
     }
 }
 
+/// A buffered body costs about twice its size in memory (up to 50 MB for a `write-batch`), so
+/// only a few run at once.
+const BUFFERED_BODY_CONCURRENCY: usize = 8;
+/// Long enough to ride out a few large batches; a client queued for longer is better told to
+/// retry than left hanging.
+const BUFFERED_BODY_WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct BatchLimits {
@@ -300,6 +332,12 @@ pub struct BatchLimits {
     pub write_batch_max_bytes: usize,
     pub read_batch_max_bytes: usize,
     pub batch_max_paths: usize,
+    pub buffered_body_concurrency: usize,
+    #[serde(
+        rename = "buffered_body_wait_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub buffered_body_wait: Duration,
 }
 
 impl Default for BatchLimits {
@@ -309,17 +347,24 @@ impl Default for BatchLimits {
             write_batch_max_bytes: 50_000_000,
             read_batch_max_bytes: 32 * MIB,
             batch_max_paths: 1_000,
+            buffered_body_concurrency: BUFFERED_BODY_CONCURRENCY,
+            buffered_body_wait: BUFFERED_BODY_WAIT,
         }
     }
 }
 
 impl BatchLimits {
-    fn positive_limits(&self) -> [NamedLimit; 4] {
+    fn positive_limits(&self) -> [NamedLimit; 6] {
         [
             ("write_batch_max_items", widen(self.write_batch_max_items)),
             ("write_batch_max_bytes", widen(self.write_batch_max_bytes)),
             ("read_batch_max_bytes", widen(self.read_batch_max_bytes)),
             ("batch_max_paths", widen(self.batch_max_paths)),
+            (
+                "buffered_body_concurrency",
+                widen(self.buffered_body_concurrency),
+            ),
+            ("buffered_body_wait_secs", self.buffered_body_wait.as_secs()),
         ]
     }
 
@@ -582,6 +627,10 @@ fn default_listen_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 7070))
 }
 
+fn default_metrics_listen_addr() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 9464))
+}
+
 fn default_region() -> String {
     "us-east-1".to_owned()
 }
@@ -702,6 +751,7 @@ mod tests {
             assert_eq!(config.limits.upload.max_file_bytes, 5 * 1024 * 1024 * 1024);
             assert_eq!(config.blobs.prefix, "agent-fs");
             assert_eq!(config.listen_addr.port(), 7070);
+            assert_eq!(config.metrics_listen_addr.port(), 9464);
             Ok(())
         });
     }
@@ -713,7 +763,9 @@ mod tests {
             jail.set_env("AGENT_FS_AUTH_MODE", "none");
             jail.set_env("AGENT_FS_BLOBS__BUCKET", "other");
             jail.set_env("AGENT_FS_LIMITS__LIST_MAX", "50");
+            jail.set_env("AGENT_FS_METRICS_LISTEN_ADDR", "127.0.0.1:9999");
             let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+            assert_eq!(config.metrics_listen_addr.port(), 9999);
             assert_eq!(config.auth.mode, AuthMode::None);
             assert_eq!(config.blobs.bucket, "other");
             assert_eq!(config.limits.listing.list_max, 50);
@@ -724,7 +776,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 34] = [
+        const KEYS: [&str; 38] = [
             "max_file_bytes",
             "inline_text_max_bytes",
             "edit_blob_max_bytes",
@@ -759,6 +811,10 @@ mod tests {
             "tree_per_dir",
             "tree_max_entries",
             "db_max_connections",
+            "body_idle_timeout_secs",
+            "upload_slot_wait_secs",
+            "buffered_body_concurrency",
+            "buffered_body_wait_secs",
         ];
         const FIRST_VALUE: usize = 101;
         Jail::expect_with(|jail| {
@@ -802,6 +858,10 @@ mod tests {
             assert_eq!(limits.listing.tree_per_dir, 132);
             assert_eq!(limits.listing.tree_max_entries, 133);
             assert_eq!(limits.database.db_max_connections, 134);
+            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(135));
+            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(136));
+            assert_eq!(limits.batch.buffered_body_concurrency, 137);
+            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(138));
             Ok(())
         });
     }
@@ -829,16 +889,20 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 21] = [
+        const POSITIVE: [&str; 25] = [
             "max_file_bytes",
             "upload_part_bytes",
             "upload_parts_in_flight",
             "large_upload_concurrency",
             "presign_ttl_secs",
+            "body_idle_timeout_secs",
+            "upload_slot_wait_secs",
             "write_batch_max_items",
             "write_batch_max_bytes",
             "read_batch_max_bytes",
             "batch_max_paths",
+            "buffered_body_concurrency",
+            "buffered_body_wait_secs",
             "list_max",
             "tree_max_depth",
             "tree_max_entries",
