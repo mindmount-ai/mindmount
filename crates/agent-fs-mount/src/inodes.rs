@@ -76,7 +76,7 @@ impl InodeTable {
     /// reports: local entries win, and a conflict surfaces at its save instead of silently
     /// orphaning unsaved data. For the same reason a server folder with an unsaved file below
     /// it that the server now reports as another kind is kept, with the folders down to that
-    /// file, as local folders: the file stays reachable by name, to be moved out and saved.
+    /// file, as local folders: the file stays readable by name, to be copied elsewhere.
     /// They are handed back to the server once no unsaved file is left below them.
     pub fn ino_for(&mut self, path: &FsPath, kind: Kind) -> Ino {
         if let Some(&ino) = self.by_path.get(path)
