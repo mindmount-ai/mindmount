@@ -175,6 +175,11 @@ removes its own folder.
   version, so `mtime` can differ across mounts and moves once on remount.
 - An unlinked or replaced file that is still open answers `getattr` from its inode (the
   last attributes reported, with its buffer's size), never by its old path.
+- **Inode numbers are never reused.** A path that changes kind (a file replaced by a folder
+  on another client, or the reverse) gets a new number; the old inode is an orphan for its
+  open handles, and a folder's children are orphaned with it. The kernel treats a number
+  that comes back with another type as corruption and fails every handle on it with `EIO`.
+  The mount root keeps its number.
 - A listing never answers "not found" for a name that was not looked up.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.

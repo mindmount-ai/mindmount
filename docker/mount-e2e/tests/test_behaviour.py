@@ -11,8 +11,8 @@ import urllib.error
 
 import pytest
 
-from conftest import (MOUNT_A, MOUNT_RO, PAST_FRESHNESS_SECONDS, api, delta, editor_save,
-                      errors_of, get, put, requests_of, wait_until, write_batch)
+from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, PAST_FRESHNESS_SECONDS, api, delta,
+                      editor_save, errors_of, get, put, requests_of, wait_until, write_batch)
 
 MIB = 1024 * 1024
 
@@ -301,3 +301,18 @@ def test_a_mapping_written_after_close_without_msync_is_logged_when_discarded(fo
     edit_through_a_shared_mapping(f"{MOUNT_A}{folder}/mapped", close_first=True, msync=False)
     wait_until(lambda: f"{folder}/mapped" in errors_of(MOUNT_A))
     assert not mapped_edit_saved(folder, "mapped")
+
+
+def test_a_file_replaced_by_a_folder_shows_as_a_folder_and_its_handle_keeps_working(folder):
+    put(f"{folder}/f", "old")
+    fd = os.open(f"{MOUNT_B}{folder}/f", os.O_RDONLY)
+    try:
+        assert os.read(fd, 16) == b"old"
+        api("DELETE", f"/v1/files{folder}/f")
+        put(f"{folder}/f/inner", "x")
+        time.sleep(PAST_FRESHNESS_SECONDS)
+        assert os.path.isdir(f"{MOUNT_B}{folder}/f")  # was EIO: the old inode kept its number
+        assert os.fstat(fd).st_size == 3
+        assert os.pread(fd, 16, 0) == b"old"
+    finally:
+        os.close(fd)

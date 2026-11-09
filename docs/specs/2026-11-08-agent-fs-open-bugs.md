@@ -88,7 +88,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-25 | Low | mount | Per-file facts (`FileTable`) are never dropped for files that stay live | Slow memory growth (smaller than B-07). |
 | B-26 | Low | mount | **Fixed** (wave 6). `load_into` accepts a short range answer, and `switch_to_whole` can ask for more bytes than the base version has (smaller impact than first written: the range request sends `If-Match`, so a stale ETag gives 412 and `ESTALE`) | A short answer leaves the local copy short. Hard to reach: a stale served ETag already ends in `ESTALE`. |
 | B-27 | Low | mount | **Fixed** (wave 6). `open(O_RDWR)` on a file with an unsettled append fails with `EIO` although it holds the InodeLock | Opening a file read-write after an append with an unknown result gives EIO. |
-| B-28 | Low | mount | An inode number is reused when a path changes kind, with a constant generation | Rare, but worse than first written: when a path changes from file to folder, every open handle on the old file gets `EIO`. |
+| B-28 | Low | mount | **Fixed** (wave 6). An inode number is reused when a path changes kind, with a constant generation | Rare, but worse than first written: when a path changes from file to folder, every open handle on the old file gets `EIO`. |
 | B-29 | Low | mount | **Fixed** (wave 1). Content cache: rename outside the index lock can leave an index entry with no file, and a failed open keeps it | Rare race in the local read cache: an entry can be lost or wrong. |
 | B-30 | Low | mount | **Fixed** (wave 1). A second SIGINT/SIGTERM during shutdown is swallowed | Ctrl-C twice does not force the mount to stop; it looks frozen. |
 | B-31 | Low | server | **Fixed** (wave 3). Conditional headers: ignored `If-None-Match` tags, `If-Match` dropped, no 304 for lists/`*`/weak tags | Standard HTTP caching does not fully work; clients get full responses where 304 is correct. |
@@ -890,6 +890,8 @@ _Source: first pass, `mount-core.md`, [LOW]_
 - confidence: high
 
 ### B-28: An inode number is reused when a path changes kind, with a constant generation
+
+**Status:** fixed in wave 6 (this commit): `ino_for` orphans the old inode (and a folder's children) and gives the path a new number when its kind changes; `inodes::tests::a_path_that_changes_kind_gets_a_new_inode`, `it::lookup::a_file_replaced_by_a_folder_gets_a_new_inode_and_its_handle_keeps_reading`, `it::write::a_write_handle_on_a_file_replaced_by_a_folder_saves_nothing`, e2e `test_a_file_replaced_by_a_folder_shows_as_a_folder_and_its_handle_keeps_working`.
 
 **Where now:** Inode number reused when a path changes kind. `mount/src/inodes.rs:63-72` `ino_for` (`inode.kind = kind;`). `adapter.rs:58-59` ("never reused within a mount")
 

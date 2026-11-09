@@ -872,3 +872,32 @@ async fn a_partial_write_to_a_large_file_loads_it_in_one_mib_ranges() {
     assert_eq!(saved.len(), size);
     assert_eq!(&saved[..6], &[7, 7, 7, b'X', b'Y', 7]);
 }
+
+#[tokio::test]
+async fn a_write_handle_on_a_file_replaced_by_a_folder_saves_nothing() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/w", "old").await;
+    let ino = h.ino("/w").await;
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    h.api().delete(&p("/w")).await.unwrap();
+    h.put("/w/inner", "x").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert_eq!(
+        h.core.getattr(h.ino("/w").await).await.unwrap().attr.kind,
+        Kind::Dir
+    );
+
+    let before = h.counts();
+    assert_eq!(h.core.flush(opened.fh).await, Ok(()));
+    h.core.release(opened.fh).await;
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Put],
+        0,
+        "the old file is an orphan"
+    );
+    assert_eq!(h.server_bytes("/w/inner").await, b"x");
+}

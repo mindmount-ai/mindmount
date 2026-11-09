@@ -28,7 +28,10 @@ pub struct Inode {
 }
 
 /// Inode numbers ↔ server paths. Inodes live for the mount's lifetime (`forget` is
-/// ignored); a rename moves the path, so open handles follow the file.
+/// ignored) and their numbers are never reused; a rename moves the path, so open handles
+/// follow the file. A path that changes kind gets a new number: the kernel treats a number
+/// that comes back with another type as corruption, and the old inode stays an orphan for
+/// its handles.
 pub struct InodeTable {
     by_ino: HashMap<Ino, Inode>,
     by_path: HashMap<FsPath, Ino>,
@@ -62,14 +65,18 @@ impl InodeTable {
         table
     }
 
-    /// The inode for a path, created on first sight. Updates the kind (a path can change
-    /// from file to folder remotely).
+    /// The inode for a path, created on first sight. A path that changed kind remotely
+    /// (a file replaced by a folder, or the reverse) is detached with everything below it
+    /// and gets a new number; the root keeps its number whatever it reports.
     pub fn ino_for(&mut self, path: &FsPath, kind: Kind) -> Ino {
         if let Some(&ino) = self.by_path.get(path) {
-            if let Some(inode) = self.by_ino.get_mut(&ino) {
+            if let Some(inode) = self.by_ino.get_mut(&ino)
+                && (inode.kind == kind || ino == ROOT_INO)
+            {
                 inode.kind = kind;
+                return ino;
             }
-            return ino;
+            self.detach_subtree(path);
         }
         let ino = self.next;
         self.next.0 += 1;
@@ -243,6 +250,19 @@ impl InodeTable {
         }
     }
 
+    /// Detaches `top` and every path below it.
+    fn detach_subtree(&mut self, top: &FsPath) {
+        let below: Vec<FsPath> = self
+            .by_path
+            .keys()
+            .filter(|path| path.is_same_or_descendant_of(top))
+            .cloned()
+            .collect();
+        for path in below {
+            self.detach(&path);
+        }
+    }
+
     /// Detaches `target` and every path below it, except `moving` and what lies below it.
     /// Returns the inode that was at `target`.
     fn detach_replaced(&mut self, target: &FsPath, moving: &FsPath) -> Option<Ino> {
@@ -297,6 +317,35 @@ mod tests {
         assert_eq!(table.ino_for(&p("/a"), Kind::File), a);
         assert!(a >= FIRST_DYNAMIC_INO);
         assert_eq!(table.find(&FsPath::root()), Some(ROOT_INO));
+    }
+
+    #[test]
+    fn a_path_that_changes_kind_gets_a_new_inode() {
+        let mut table = InodeTable::new(FsPath::root());
+        let file = table.ino_for(&p("/a"), Kind::File);
+        let dir = table.ino_for(&p("/a"), Kind::Dir);
+        assert_ne!(dir, file);
+        let old = table.get(file).unwrap();
+        assert!(old.orphaned);
+        assert_eq!(old.kind, Kind::File);
+        assert_eq!(table.find(&p("/a")), Some(dir));
+        assert_eq!(table.ino_for(&p("/a"), Kind::Dir), dir);
+    }
+
+    #[test]
+    fn a_folder_that_becomes_a_file_orphans_its_children() {
+        let mut table = InodeTable::new(FsPath::root());
+        table.ino_for(&p("/a"), Kind::Dir);
+        let child = table.ino_for(&p("/a/x"), Kind::File);
+        table.ino_for(&p("/a"), Kind::File);
+        assert_eq!(table.find(&p("/a/x")), None);
+        assert!(table.get(child).unwrap().orphaned);
+    }
+
+    #[test]
+    fn the_root_keeps_its_number() {
+        let mut table = InodeTable::new(FsPath::root());
+        assert_eq!(table.ino_for(&FsPath::root(), Kind::File), ROOT_INO);
     }
 
     #[test]

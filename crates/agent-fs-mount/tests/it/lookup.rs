@@ -2,12 +2,12 @@ use crate::common;
 
 use std::time::Duration;
 
-use agent_fs_mount::Lookup;
 use agent_fs_mount::attr::{ERRORS_FILE_INO, Kind, ROOT_INO, STATUS_DIR_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
+use agent_fs_mount::{Lookup, OpenMode};
 use agent_fs_proto::api::PrincipalType;
-use common::{Harness, p, unreachable_core};
+use common::{Harness, PAST_FRESHNESS, p, unreachable_core};
 
 #[tokio::test]
 async fn statfs_reports_free_space_without_asking_the_server() {
@@ -142,4 +142,25 @@ async fn the_status_folder_hides_a_server_entry_with_its_name() {
         h.core.lookup(STATUS_DIR_INO, "real.txt").await.unwrap(),
         Lookup::NotFound { .. }
     ));
+}
+
+#[tokio::test]
+async fn a_file_replaced_by_a_folder_gets_a_new_inode_and_its_handle_keeps_reading() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/a", "file").await;
+    let old_ino = h.ino("/a").await;
+    let opened = h.core.open(old_ino, OpenMode::read_only()).await.unwrap();
+    assert_eq!(&h.core.read(opened.fh, 0, 16).await.unwrap()[..], b"file");
+    h.api().delete(&p("/a")).await.unwrap();
+    h.put("/a/inner", "x").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+
+    let Lookup::Found(entry) = h.core.lookup(ROOT_INO, "a").await.unwrap() else {
+        panic!("/a not found");
+    };
+    assert_eq!(entry.attr.kind, Kind::Dir);
+    assert_ne!(entry.attr.ino, old_ino);
+    assert_eq!(&h.core.read(opened.fh, 0, 16).await.unwrap()[..], b"file");
+    assert_eq!(h.core.getattr(old_ino).await.unwrap().attr.kind, Kind::File);
+    h.core.release(opened.fh).await;
 }
