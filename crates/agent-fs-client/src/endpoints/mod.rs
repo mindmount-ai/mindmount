@@ -7,5 +7,6 @@ mod history;
 mod search;
 mod tree;
 
+pub use admin::SETTINGS_UPDATE_ATTEMPTS;
 pub use batch::ReadBatchPage;
 pub use files::{Download, Fetched, WriteCondition, WriteOptions};

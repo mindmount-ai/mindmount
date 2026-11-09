@@ -81,7 +81,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-18 | Low | client | **Fixed** (wave 5). An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
 | B-19 | Low | proto/CLI | **Fixed** (wave 5). FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
 | B-20 | Low | testkit | **Fixed** (wave 2). Testkit re-starts containers on every later test after a failed start (the Postgres leak is mostly not true: testcontainers removes the container on unwind) | Tests only: after one failed start, every later test in the binary starts a new container pair and can wait up to 180 s. |
-| B-21 | Low | CLI | `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
+| B-21 | Low | CLI | **Fixed** (wave 5). `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
 | B-22 | Low | CLI | **Fixed** (wave 5). `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
 | B-23 | Low | CLI | **Fixed** (wave 1). Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`) | `agent-fs cat x | head` reports failure; scripts with `pipefail` break. |
 | B-24 | Low | CLI | **Fixed.** In `main` since theme 2 (task 9, f90ae27, `Text::notices` hook in `cli/src/output.rs`). Search/tree "truncated" notices bypass the writer and print enum Debug names | Was: the notice showed a Rust name, not the wire name. The `--json` part was never true: the JSON carries `truncated_reason`. |
@@ -716,6 +716,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - confidence: high
 
 ### B-21: `settings set` is an unguarded read-modify-write
+
+**Status:** fixed in wave 5 (this commit): settings `ETag` (hash of the stored settings) and `If-Match` with compare-and-swap (412), and `settings set` re-reads and re-applies on a conflict; `it::settings::settings_carry_an_etag_and_a_stale_if_match_is_refused`, `it::settings::a_settings_swap_against_replaced_json_is_refused`, `it::client::update_tenant_settings_reapplies_its_change_after_a_conflict`, `openapi::tenant_settings_document_their_etag_and_if_match`.
 
 **Where now:** `settings set` is an unguarded read-modify-write. `cli/src/commands/admin.rs:~183-190`. The server `PUT /v1/tenant/settings` replaces all
 

@@ -448,7 +448,7 @@ Every endpoint here follows "History access".
 | `DELETE /v1/acl?path=` | Stop the path being a carrier: its nodes inherit again. An anchor that has no snapshot policy and no link pointing at it is removed. |
 | `GET /v1/acl?path=` | The explicit and effective entries. |
 | `GET /v1/acl/readable-ids` | The caller's readable ACL carrier IDs, for integrators that filter their own derived data. Available with `fs:read`. `all: true` only for an ACL-bypassing token without a `paths` restriction. A restricted token gets only carriers on the way to or inside its prefixes, plus its `paths`, which integrators must also apply. |
-| `PUT /v1/tenant/settings` | Inline text limit and snapshot retention. |
+| `PUT /v1/tenant/settings` | Inline text limit and snapshot retention. `GET` and `PUT` answer with an `ETag` (`"settings-<16 hex>"`, from a hash of the settings); a `PUT` with `If-Match` stores only while the settings still have that tag, compared and swapped in one `UPDATE`, `412 version_conflict` otherwise. Without `If-Match` it replaces them. |
 
 ## Behaviour
 

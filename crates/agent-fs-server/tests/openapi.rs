@@ -510,3 +510,18 @@ async fn conditional_file_operations_document_if_none_match_and_400() {
         );
     }
 }
+
+/// A settings change can be made conditional on the settings an admin read (B-21).
+#[tokio::test]
+async fn tenant_settings_document_their_etag_and_if_match() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let put = &document["paths"]["/v1/tenant/settings"]["put"];
+    let documents_if_match = put["parameters"].as_array().is_some_and(|parameters| {
+        parameters
+            .iter()
+            .any(|parameter| parameter["in"] == "header" && parameter["name"] == "if-match")
+    });
+    assert!(documents_if_match, "{put}");
+    assert!(put["responses"].get("412").is_some(), "{put}");
+}

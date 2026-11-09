@@ -1024,3 +1024,80 @@ async fn subtree_pages_follow_the_cursor() {
     assert_eq!(paths.len(), 10);
     assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
 }
+
+/// Each request's method and `If-Match` header, in order.
+type MethodsAndIfMatch = Arc<Mutex<Vec<(Method, Option<String>)>>>;
+
+/// Another admin's change between our read and our write is kept: we read again and
+/// re-apply our own key (B-21, Review Focus 5).
+#[tokio::test]
+async fn update_tenant_settings_reapplies_its_change_after_a_conflict() {
+    let seen: MethodsAndIfMatch = Arc::default();
+    let recorded = seen.clone();
+    let app = Router::new().fallback(move |request: Request| {
+        let recorded = recorded.clone();
+        async move {
+            let method = request.method().clone();
+            let if_match = request
+                .headers()
+                .get("if-match")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let earlier_of_this_method = {
+                let mut seen = recorded.lock().unwrap();
+                let earlier = seen.iter().filter(|(seen, _)| *seen == method).count();
+                seen.push((method.clone(), if_match));
+                earlier
+            };
+            match (method, earlier_of_this_method) {
+                (Method::GET, 0) => ([("etag", "\"settings-1\"")], "{}").into_response(),
+                (Method::GET, _) => {
+                    ([("etag", "\"settings-2\"")], r#"{"snapshot_keep_last":7}"#).into_response()
+                }
+                (Method::PUT, 0) => (
+                    StatusCode::PRECONDITION_FAILED,
+                    axum::Json(serde_json::json!({
+                        "code": "version_conflict",
+                        "message": "settings changed since they were read",
+                        "request_id": "r",
+                    })),
+                )
+                    .into_response(),
+                (Method::PUT, _) => {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    ([("etag", "\"settings-3\"")], body).into_response()
+                }
+                _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+            }
+        }
+    });
+    let fs = Client::with_config(serve(app).await, open_auth(), fast_config(1)).unwrap();
+
+    let settings = fs
+        .update_tenant_settings(|settings| settings.snapshot_retention_days = Some(30))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        settings,
+        agent_fs_proto::api::TenantSettings {
+            inline_text_max_bytes: None,
+            snapshot_retention_days: Some(30),
+            snapshot_keep_last: Some(7),
+        }
+    );
+    let methods: Vec<Method> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
+    assert_eq!(
+        methods,
+        [Method::GET, Method::PUT, Method::GET, Method::PUT]
+    );
+    let last_if_match = seen.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(last_if_match.as_deref(), Some("\"settings-2\""));
+}

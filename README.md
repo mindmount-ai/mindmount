@@ -132,10 +132,12 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `anchor set <path> [--snapshots on\|off\|inherit]` | `PUT /v1/anchors` | Make a folder an anchor (default `inherit`). |
 | `anchor rm <path>` | `DELETE /v1/anchors` | Remove an anchor. |
 | `settings get` | `GET /v1/tenant/settings` | Tenant settings. |
-| `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` | Change only the named keys; `key=default` clears one. |
+| `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` with `If-Match` | Change only the named keys; `key=default` clears one. |
 
-`settings set` reads the current settings and writes them back with only the named keys
-changed, because the route replaces every setting. Tenant settings need an `fs:admin` token without
+`settings set` reads the current settings with their `ETag` and writes them back with only the
+named keys changed, because the route replaces every setting. The write carries `If-Match`: when
+another admin changed the settings in between, it reads them again and re-applies the named keys
+(up to 3 times), so neither change is lost. Tenant settings need an `fs:admin` token without
 `paths`, or with `/` among them.
 
 An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id>` or
@@ -192,6 +194,8 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 Conditional and retried requests:
 
 - `If-Match` on `GET`/`HEAD` (also with `Range`) serves only that version; `412` otherwise.
+- `GET` and `PUT /v1/tenant/settings` carry an `ETag`; `PUT` with `If-Match` stores the
+  settings only while they still have that tag (`412` otherwise); without it, it replaces them.
 - `If-None-Match` on `GET`/`HEAD`: one tag, a list, weak tags (`W/"…"`) or `*`; `304` when
   any names the current version. On `PUT`, `DELETE` and appends only `If-None-Match: *`
   (create only) is accepted, and never together with `If-Match`: `400` otherwise.

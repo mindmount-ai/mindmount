@@ -457,7 +457,7 @@ pub(crate) async fn read_body(mut response: Response, stall_timeout: Duration) -
 
 /// A `Decode` error for a body read as `T`. The type is named without module paths, so the
 /// message stays short and does not leak crate layout.
-fn decode_error<T>(source: serde_json::Error) -> ClientError {
+pub(crate) fn decode_error<T>(source: serde_json::Error) -> ClientError {
     ClientError::Decode {
         what: short_type_name(std::any::type_name::<T>()),
         source,

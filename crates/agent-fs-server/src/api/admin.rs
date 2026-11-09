@@ -7,15 +7,19 @@ use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::PathQuery;
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 use super::extract::{
     AdminMutation, AdminScope, ApiJson, ApiQuery, Mutation, ReadScope, Tenant, parse_query_path,
 };
+use super::headers::check_read_if_match;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::error::AppResult;
-use crate::openapi::error_responses::{BadRequest, Conflict, Forbidden, NotFound};
+use crate::openapi::error_responses::{
+    BadRequest, Conflict, Forbidden, NotFound, PreconditionFailed,
+};
 use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::access::check_requested_path;
 use crate::store::acl::{get_acl, get_readable_ids, remove_acl, set_acl};
@@ -32,31 +36,60 @@ fn check_whole_tenant(caller: &Caller) -> AppResult<()> {
 
 #[utoipa::path(
     get, path = "/v1/tenant/settings",
-    responses((status = 200, body = agent_fs_proto::api::TenantSettings), Forbidden),
+    responses((status = 200, body = agent_fs_proto::api::TenantSettings, headers(("etag" = String, description = "The settings' tag, for If-Match on a PUT"))), Forbidden),
     tag = "admin"
 )]
 pub async fn get_settings(
     State(state): State<AppState>,
     AdminScope(Tenant { id: tenant, caller }): AdminScope,
-) -> AppResult<Json<TenantSettings>> {
+) -> AppResult<Response> {
     check_whole_tenant(&caller)?;
-    Ok(Json(tenant_settings::get(&state.db, tenant).await?))
+    Ok(settings_response(
+        tenant_settings::get(&state.db, tenant).await?,
+    ))
 }
 
 #[utoipa::path(
     put, path = "/v1/tenant/settings",
+    params(("if-match" = Option<String>, Header, description = "Store only if the settings still have this ETag; 412 otherwise")),
     request_body = agent_fs_proto::api::TenantSettings,
-    responses((status = 200, body = agent_fs_proto::api::TenantSettings), BadRequest, Forbidden),
+    responses((status = 200, body = agent_fs_proto::api::TenantSettings, headers(("etag" = String, description = "The stored settings' tag"))), BadRequest, Forbidden, PreconditionFailed),
     tag = "admin"
 )]
 pub async fn put_settings(
     State(state): State<AppState>,
     AdminScope(Tenant { id: tenant, caller }): AdminScope,
+    headers: HeaderMap,
     ApiJson(settings): ApiJson<TenantSettings>,
-) -> AppResult<Json<TenantSettings>> {
+) -> AppResult<Response> {
     check_whole_tenant(&caller)?;
-    tenant_settings::put(&state, tenant, &caller.principal, &settings).await?;
-    Ok(Json(settings))
+    let swap_from = if headers.contains_key(header::IF_MATCH) {
+        let (current, stored) = tenant_settings::get_stored(&state.db, tenant).await?;
+        check_read_if_match(&headers, &tenant_settings::settings_etag(&current))?;
+        Some(stored)
+    } else {
+        None
+    };
+    tenant_settings::put(
+        &state,
+        tenant,
+        &caller.principal,
+        &settings,
+        swap_from.as_ref(),
+    )
+    .await?;
+    Ok(settings_response(settings))
+}
+
+/// The settings as JSON, with the `ETag` a later `PUT` names in `If-Match`.
+fn settings_response(settings: TenantSettings) -> Response {
+    let etag = tenant_settings::settings_etag(&settings);
+    let mut response = Json(settings).into_response();
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(etag.as_str()).expect("a settings tag is ASCII"),
+    );
+    response
 }
 
 #[utoipa::path(

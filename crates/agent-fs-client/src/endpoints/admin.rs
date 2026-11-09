@@ -2,13 +2,19 @@ use agent_fs_proto::api::{
     AclResponse, CreateLinkRequest, PutAnchorRequest, ReadableIdsResponse, SetAclRequest,
     TenantSettings,
 };
+use agent_fs_proto::error::ErrorCode;
+use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::{PathQuery, routes};
 use reqwest::Method;
 
-use crate::error::Result;
-use crate::transport::{Call, Client, Retry};
+use crate::error::{ClientError, Result};
+use crate::transport::{Call, Client, Retry, decode_error};
+
+/// Rounds of read, change and conditional write before `update_tenant_settings` gives up:
+/// each lost round means another admin changed the settings within one round trip.
+pub const SETTINGS_UPDATE_ATTEMPTS: u32 = 3;
 
 fn path_query(path: &FsPath) -> PathQuery {
     PathQuery { path: path.clone() }
@@ -69,6 +75,48 @@ impl Client {
     /// Removes the link at `path`, not its target. Sent once.
     pub async fn delete_link(&self, path: &FsPath) -> Result<()> {
         self.delete_by_path(routes::LINKS, path).await
+    }
+
+    /// Reads the settings with their tag, applies `change` and stores the result only if the
+    /// settings still have that tag. When another admin changed them in between (`412`), it
+    /// reads them again and re-applies `change`, at most `SETTINGS_UPDATE_ATTEMPTS` times, so
+    /// neither change is lost. `change` must set absolute values, which re-applying keeps right.
+    pub async fn update_tenant_settings(
+        &self,
+        change: impl Fn(&mut TenantSettings),
+    ) -> Result<TenantSettings> {
+        let mut attempt = 1;
+        loop {
+            let (mut settings, etag) = self.tenant_settings_with_tag().await?;
+            change(&mut settings);
+            let builder = self
+                .request(Method::PUT, routes::TENANT_SETTINGS)
+                .header(reqwest::header::IF_MATCH, etag.as_str())
+                .json(&settings);
+            match self.json(builder, Call::metadata(Retry::No)).await {
+                Err(error)
+                    if error.code() == Some(ErrorCode::VersionConflict)
+                        && attempt < SETTINGS_UPDATE_ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
+    async fn tenant_settings_with_tag(&self) -> Result<(TenantSettings, ETag)> {
+        let builder = self.request(Method::GET, routes::TENANT_SETTINGS);
+        let answer = self.send(builder, Call::metadata(Retry::Yes)).await?;
+        let etag = answer
+            .headers
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(ETag::from)
+            .ok_or(ClientError::MissingHeader("ETag"))?;
+        let settings =
+            serde_json::from_slice(&answer.body).map_err(decode_error::<TenantSettings>)?;
+        Ok((settings, etag))
     }
 
     /// Replaces every setting: a field left `None` reverts to the server default. Sent once.
