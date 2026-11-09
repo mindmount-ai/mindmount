@@ -316,6 +316,8 @@ impl JwtAuthenticator {
     }
 
     fn verify(&self, token: &str) -> Result<Claims, Rejection> {
+        #[cfg(test)]
+        VERIFICATIONS.with(|count| count.set(count.get() + 1));
         let header = decode_header(token)
             .map_err(|error| Rejection::Header(safe_kind(error.into_kind())))?;
         if !self.algorithm_allowed(header.alg) {
@@ -339,23 +341,35 @@ impl JwtAuthenticator {
         Err(rejection)
     }
 
-    /// When verification fails for a token naming a key id, each JWKS issuer makes sure it
-    /// has that key (refetching at most once per `JWKS_ON_DEMAND_INTERVAL`), and the token is
-    /// verified again if any issuer has it. The rejection is the second verification's when
-    /// a key was obtained, the first's otherwise.
+    /// When verification fails for a token naming a key id, each JWKS issuer that did not
+    /// know that key before the verification makes sure it has it now (refetching at most
+    /// once per `JWKS_ON_DEMAND_INTERVAL`), and the token is verified again if any of them
+    /// has it. A key known beforehand was already tried: a second verification could not
+    /// change the answer. The rejection is the second verification's when a key was
+    /// obtained, the first's otherwise.
     async fn verify_with_refresh(&self, token: &str) -> Result<Claims, Rejection> {
+        let kid = decode_header(token)
+            .ok()
+            .filter(|header| self.algorithm_allowed(header.alg))
+            .and_then(|header| header.kid);
+        let lacking_kid: Vec<&TrustedIssuer> = match &kid {
+            Some(kid) => self
+                .issuers
+                .iter()
+                .filter(|issuer| issuer.jwks.is_some() && !issuer.knows_kid(kid))
+                .map(|issuer| &**issuer)
+                .collect(),
+            None => Vec::new(),
+        };
         let rejection = match self.verify(token) {
             Ok(claims) => return Ok(claims),
             Err(rejection) => rejection,
         };
-        let Ok(header) = decode_header(token) else {
-            return Err(rejection);
-        };
-        let Some(kid) = header.kid.filter(|_| self.algorithm_allowed(header.alg)) else {
+        let Some(kid) = kid else {
             return Err(rejection);
         };
         let mut obtained = false;
-        for issuer in &self.issuers {
+        for issuer in lacking_kid {
             obtained |= issuer.obtain_kid(&kid).await;
         }
         if obtained {
@@ -364,6 +378,12 @@ impl JwtAuthenticator {
             Err(rejection)
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `verify` calls on this thread; `#[tokio::test]` runs a test on one thread.
+    static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Returns an `Arc` because a JWKS issuer is shared with its background refresher.
@@ -902,6 +922,26 @@ mod tests {
             }],
             allow_hs256: false,
         }
+    }
+
+    /// A token whose key is already known failed on its claims (here the audience), not for a
+    /// missing key: verifying it again cannot change the answer.
+    #[tokio::test]
+    async fn a_rejected_token_with_a_known_kid_is_verified_once() {
+        let key = KidKey::new("a");
+        let server = JwksServer::start(key_set(&[&key])).await;
+        let mut config = jwks_config(&server.url);
+        config.issuers[0].audience = "someone-else".into();
+        let authenticator = JwtAuthenticator::from_config(&config).await.unwrap();
+        let before = VERIFICATIONS.with(std::cell::Cell::get);
+        assert!(
+            authenticator
+                .authenticate(&bearer(&key.token()))
+                .await
+                .is_err()
+        );
+        assert_eq!(VERIFICATIONS.with(std::cell::Cell::get) - before, 1);
+        assert_eq!(server.fetches(), 1, "only the startup fetch");
     }
 
     /// Requests that arrive together with a rotated-in key share one fetch, and each is

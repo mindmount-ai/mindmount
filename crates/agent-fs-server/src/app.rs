@@ -59,15 +59,23 @@ impl FromRequestParts<AppState> for Identity {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         // The concealment middleware, or an earlier extractor of this request, has usually
-        // authenticated already; a token is verified once.
+        // authenticated already, successfully or not; a token is verified once per request.
         if let Some(identity) = parts.extensions.get::<Identity>() {
             return Ok(identity.clone());
+        }
+        if let Some(failure) = parts.extensions.get::<AuthFailure>() {
+            return Err(failure.0.clone());
         }
         let identity = state.auth.authenticate(&parts.headers).await?;
         parts.extensions.insert(identity.clone());
         Ok(identity)
     }
 }
+
+/// The concealment middleware's failed authentication, kept so the `Identity` extractor
+/// answers with it instead of verifying the token again.
+#[derive(Clone)]
+struct AuthFailure(AppError);
 
 pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
     let db = Db::connect(
@@ -133,18 +141,25 @@ async fn request_id(mut request: Request, next: Next) -> Response {
 /// be allowed to see. The caller gets the answer the route they asked about would give
 /// (`obstruction_answer`); when that cannot be decided, the path does not exist for them.
 ///
-/// The caller is authenticated here and left in the request extensions, where the `Identity`
-/// extractor finds it, so a token is verified once. A failed authentication is not kept:
-/// the extractor repeats it and answers with its error.
+/// The caller is authenticated here and the outcome left in the request extensions, where
+/// the `Identity` extractor finds it, so a token is verified once per request: an identity,
+/// or an `AuthFailure` the extractor answers with. A route without the extractor (`/health`)
+/// ignores a failure.
 async fn conceal_obstructions(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let identity = state.auth.authenticate(request.headers()).await.ok();
-    if let Some(identity) = &identity {
-        request.extensions_mut().insert(identity.clone());
-    }
+    let identity = match state.auth.authenticate(request.headers()).await {
+        Ok(identity) => {
+            request.extensions_mut().insert(identity.clone());
+            Some(identity)
+        }
+        Err(error) => {
+            request.extensions_mut().insert(AuthFailure(error));
+            None
+        }
+    };
     let response = next.run(request).await;
     let Some(obstruction) = response.extensions().get::<Obstruction>().cloned() else {
         return response;
