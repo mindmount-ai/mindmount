@@ -94,7 +94,9 @@ impl MountCore {
 
     /// Writes into the file's shared buffer. Past `MAX_FILE_BYTES` it is `EFBIG` before
     /// anything else; a write that does not continue an append-only buffer switches it to a
-    /// whole-file buffer first. A handle released lately (a memory mapping's write-back) is
+    /// whole-file buffer first. A single write longer than `u32::MAX` bytes is `EINVAL` before
+    /// anything is written, because the reply cannot count it (the kernel's `max_write` keeps real
+    /// writes far below that). A handle released lately (a memory mapping's write-back) is
     /// `EBADF`, logged once.
     pub async fn write(&self, fh: Fh, offset: u64, data: Bytes) -> Result<u32, Errno> {
         check_file_size(offset.saturating_add(data.len() as u64))?;

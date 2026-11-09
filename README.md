@@ -216,6 +216,9 @@ with `AGENT_FS_*` env vars, `__` separating nested keys:
 
 See `agent-fs.example.toml` for a full file.
 
+The server image runs as the non-root uid/gid 10001, so bind-mounted config and key files must be
+readable by it.
+
 ## Production setup
 
 1. **Database roles.** Run migrations as an owner role:
