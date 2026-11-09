@@ -5,7 +5,7 @@ use futures::TryStreamExt;
 use sqlx::PgConnection;
 
 use super::access::Need;
-use super::audit::{ChangeRecord, RequestContext, record_change};
+use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::blob_rows::blob_object_key;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
@@ -133,27 +133,17 @@ pub async fn delete_file_locked(
     .await
     .db("delete_file_locked")?;
     delete_node(conn, tenant, node.id).await?;
-    record_change(
-        conn,
-        tenant,
-        request,
-        &ChangeRecord::delete(
-            node.id,
-            physical,
-            node.carrier_id,
-            node.content_sha256,
-            node.size_bytes,
-        ),
-    )
-    .await?;
-    for link in &links {
-        record_change(
-            conn,
-            tenant,
-            request,
-            &ChangeRecord::unlink(link.id, &link.path, link.carrier_id),
-        )
-        .await?;
-    }
+    let deleted = ChangeRecord::delete(
+        node.id,
+        physical,
+        node.carrier_id,
+        node.content_sha256,
+        node.size_bytes,
+    );
+    let unlinked = links
+        .iter()
+        .map(|link| ChangeRecord::unlink(link.id, &link.path, link.carrier_id));
+    let records: Vec<ChangeRecord<'_>> = std::iter::once(deleted).chain(unlinked).collect();
+    record_changes(conn, tenant, request, &records).await?;
     Ok(())
 }

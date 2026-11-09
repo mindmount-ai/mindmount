@@ -3,8 +3,9 @@ use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::NodeKind;
 use sqlx::PgConnection;
 
-use crate::error::{AppResult, DbContext};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
+use crate::store::sql_count;
 
 /// SQL: `column` is the subtree root `$2` or lies strictly between its descendant bounds `$3`
 /// and `$4` (`FsPath::descendant_bounds`). The bounds are bound parameters, never expressions
@@ -37,24 +38,34 @@ pub struct SubtreeRow {
     pub size_bytes: Option<i64>,
 }
 
-/// The root's own node, if any, and every node under it, in path order.
+/// The root's own node, if any, and every node under it, in path order. A subtree of more
+/// than `max_nodes` is refused (`too_large`) after reading one row past the cap: a delete or
+/// move holds every row in memory and in one transaction.
 pub async fn subtree(
     conn: &mut PgConnection,
     tenant: TenantId,
     root: &FsPath,
+    max_nodes: usize,
 ) -> AppResult<Vec<SubtreeRow>> {
     let (lower, upper) = root.descendant_bounds();
-    sqlx::query_as(concat!(
+    let rows: Vec<SubtreeRow> = sqlx::query_as(concat!(
         "SELECT id, path, kind, acl_node_id, content_sha256, size_bytes FROM nodes
          WHERE tenant_id = $1 AND ",
         in_subtree!("path"),
-        " ORDER BY path"
+        " ORDER BY path LIMIT $5"
     ))
     .bind(tenant)
     .bind(root.as_str())
     .bind(lower)
     .bind(upper)
+    .bind(sql_count(max_nodes.saturating_add(1)))
     .fetch_all(&mut *conn)
     .await
-    .db("subtree")
+    .db("subtree")?;
+    if rows.len() > max_nodes {
+        return Err(AppError::too_large(format!(
+            "the folder holds more than {max_nodes} entries; delete or move it in smaller parts"
+        )));
+    }
+    Ok(rows)
 }

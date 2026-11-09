@@ -14,6 +14,9 @@ use crate::auth::Caller;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, Need, Perm, check_requested_path};
+use crate::store::budget::{
+    BudgetOutcome, limit_statement_time, ran_out_of_time, search_deadline, within_budget,
+};
 use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
@@ -27,6 +30,8 @@ struct ResponseBudget {
     remaining_bytes: usize,
     remaining_lines: usize,
     complete: bool,
+    /// The walk stopped because the search time budget ran out.
+    out_of_time: bool,
 }
 
 impl ResponseBudget {
@@ -37,7 +42,14 @@ impl ResponseBudget {
                 .min(limits.batch.read_batch_max_bytes),
             remaining_lines: limits.batch.batch_max_paths,
             complete: true,
+            out_of_time: false,
         }
+    }
+
+    /// Stops the walk at the search time budget; the response reports itself incomplete.
+    fn run_out_of_time(&mut self) {
+        self.stop();
+        self.out_of_time = true;
     }
 
     /// Stops the batch: the response reports itself incomplete.
@@ -100,6 +112,13 @@ pub async fn read_batch(
             read_prefix(state, tenant, caller, request, prefix, &mut budget).await?
         }
     };
+    // A walk that ran out of time before returning anything has no cursor to offer; the
+    // reader retries instead of taking an empty answer for the end of the folder.
+    if budget.out_of_time && last_item_path(&lines).is_none() {
+        return Err(AppError::unavailable(
+            "the read exceeded its time budget before returning anything; retry",
+        ));
+    }
     let next_cursor = match (target, budget.complete) {
         (ReadBatchTarget::Prefix(_), false) => match last_item_path(&lines) {
             Some(path) => Some(path),
@@ -459,9 +478,14 @@ async fn read_prefix(
         &FILE_KINDS
     };
     let readable = access.readable(&mut tx).await?;
+    let deadline = search_deadline(&state.config.limits.search);
     let mut lines = Vec::new();
     loop {
-        let page: Vec<PrefixRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        if limit_statement_time(&mut tx, deadline).await? == BudgetOutcome::Exceeded {
+            budget.run_out_of_time();
+            break;
+        }
+        let page = sqlx::query_as::<_, PrefixRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes
              FROM {NODE_FROM}
              WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = ANY($6)
@@ -475,37 +499,77 @@ async fn read_prefix(
         .bind(sql_count(PREFIX_PAGE))
         .bind(kinds)
         .fetch_all(&mut *tx)
-        .await
-        .db("read_prefix")?;
+        .await;
+        let Some(page) = within_budget(page)? else {
+            budget.run_out_of_time();
+            break;
+        };
         let Some(last) = page.last() else { break };
         // Rows left out below (hidden links) still advance the walk; only a short page ends it.
         after = last.node.path.as_str().to_owned();
         let full_page = page.len() == PREFIX_PAGE;
 
-        let mut candidates = Vec::with_capacity(page.len());
-        for row in &page {
-            // The walk returns only readable files and anchors; a link also needs its target.
-            if !access.can_see_target(&mut tx, &row.node).await? {
-                continue;
+        let page_lines = prefix_page_lines(
+            &mut tx,
+            tenant,
+            &mut access,
+            request,
+            (&resolved.physical, prefix),
+            &page,
+            budget,
+        )
+        .await;
+        match page_lines {
+            Ok(page_lines) => lines.extend(page_lines),
+            Err(error) if ran_out_of_time(&error) => {
+                budget.run_out_of_time();
+                break;
             }
-            let perm = access.perm(&mut tx, row.node.carrier_id).await?;
-            candidates.push(Candidate::Entry {
-                shown: row.node.path.rebase(&resolved.physical, prefix),
-                node: &row.node,
-                perm,
-                content_bytes: row
-                    .content_bytes
-                    .map(|bytes| usize::try_from(bytes).unwrap_or(0))
-                    .filter(|bytes| inline_fits(*bytes, request.inline_max_bytes)),
-            });
+            Err(error) => return Err(error),
         }
-        lines.extend(fill_lines(&mut tx, tenant, candidates, budget).await?);
         if !budget.complete || !full_page {
             break;
         }
     }
-    tx.commit().await?;
+    // After a statement timeout the transaction is aborted; a read has nothing to commit.
+    tx.rollback().await?;
     Ok(lines)
+}
+
+/// The lines for one page of a prefix walk, in order, while they fit the budget.
+/// `(physical, prefix)` is the walked physical path and the prefix it is shown under.
+async fn prefix_page_lines(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    access: &mut Access<'_>,
+    request: &ReadBatchRequest,
+    (physical, prefix): (&FsPath, &FsPath),
+    page: &[PrefixRow],
+    budget: &mut ResponseBudget,
+) -> AppResult<Vec<ReadBatchLine>> {
+    let mut candidates = Vec::with_capacity(page.len());
+    for row in page {
+        // The walk returns only readable files and anchors; a link also needs its target.
+        if !access.can_see_target(conn, &row.node).await? {
+            continue;
+        }
+        // A path too long to parse is left out, as in `tree`; the walk advances by the
+        // physical path, so nothing after it is skipped.
+        let Ok(shown) = row.node.path.try_rebase(physical, prefix) else {
+            continue;
+        };
+        let perm = access.perm(conn, row.node.carrier_id).await?;
+        candidates.push(Candidate::Entry {
+            shown,
+            node: &row.node,
+            perm,
+            content_bytes: row
+                .content_bytes
+                .map(|bytes| usize::try_from(bytes).unwrap_or(0))
+                .filter(|bytes| inline_fits(*bytes, request.inline_max_bytes)),
+        });
+    }
+    fill_lines(conn, tenant, candidates, budget).await
 }
 
 #[cfg(test)]

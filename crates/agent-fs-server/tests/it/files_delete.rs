@@ -124,3 +124,38 @@ async fn missing_and_hidden_paths_answer_not_found() {
     )
     .await;
 }
+
+/// A file with three links: one `delete` row and one `unlink` row per link, written in
+/// one statement inside the locked delete.
+#[tokio::test]
+async fn a_file_delete_audits_its_links_in_one_statement() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/real.md", "x").await;
+    for alias in ["/l1", "/l2", "/l3"] {
+        app.db_insert_link(alias, "/real.md", false).await;
+    }
+    let (_guard, logs) = common::logs::capture();
+    assert_eq!(app.root().delete_file("/real.md").await.status(), 204);
+    let inserts = logs
+        .text()
+        .lines()
+        .filter(|line| line.contains("sqlx::query") && line.contains("INSERT INTO changes"))
+        .count();
+    assert_eq!(inserts, 1, "{}", logs.text());
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op = 'delete' AND path = '/real.md'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op = 'unlink' AND path IN ('/l1', '/l2', '/l3')"
+        )
+        .await,
+        3
+    );
+}

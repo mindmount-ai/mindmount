@@ -54,7 +54,7 @@ async fn versions_names_the_file_even_without_snapshots() {
     let app = TestApp::spawn().await;
     let fs = root(&app);
     let written = fs.put(&p("/v.md"), "one", None).await.unwrap();
-    let versions = fs.versions(&p("/v.md")).await.unwrap();
+    let versions = fs.versions(&p("/v.md"), None).await.unwrap();
     assert_eq!(Some(versions.node_id), written.node_id);
     assert!(versions.versions.is_empty());
 }
@@ -128,7 +128,7 @@ async fn restore_brings_back_an_old_version_that_read_at_also_serves() {
     snapshotted(&fs, "/n").await;
     fs.put(&p("/n/plan.md"), "first", None).await.unwrap();
     fs.put(&p("/n/plan.md"), "second", None).await.unwrap();
-    let versions = fs.versions(&p("/n/plan.md")).await.unwrap();
+    let versions = fs.versions(&p("/n/plan.md"), None).await.unwrap();
     let oldest = versions.versions.last().unwrap().change_id;
 
     let mut old = Vec::new();

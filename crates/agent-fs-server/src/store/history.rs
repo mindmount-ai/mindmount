@@ -291,6 +291,7 @@ WHERE s.tenant_id = $1 AND s.change_id = $2";
 
 /// `$3` is the caller's readable carriers (`NULL` = admin). Visibility follows the history
 /// rule of `CHANGES_SQL`: the recorded carrier, and the current one while the node exists.
+/// `$4` is the cursor (versions older than that change) and `$5` the page size.
 pub const VERSIONS_SQL: &str = "
 SELECT s.change_id, c.op, c.path AS recorded_path, s.created_at, c.actor, s.size_bytes,
        s.content_sha256
@@ -299,7 +300,9 @@ JOIN changes c ON c.tenant_id = s.tenant_id AND c.id = s.change_id
 LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
 WHERE s.tenant_id = $1 AND s.node_id = $2
   AND ($3::uuid[] IS NULL OR (s.acl_node_id = ANY($3) AND (n.id IS NULL OR n.acl_node_id = ANY($3))))
-ORDER BY s.change_id DESC";
+  AND ($4::bigint IS NULL OR s.change_id < $4)
+ORDER BY s.change_id DESC
+LIMIT $5";
 
 /// Names no path: a change id says nothing about where the caller looked.
 fn change_not_found() -> AppError {
@@ -366,14 +369,21 @@ struct VersionRow {
     content_sha256: Sha256,
 }
 
+/// One page of `GET /v1/versions`: versions older than `cursor`, at most `limit` of them.
+pub struct VersionsPage {
+    pub cursor: Option<ChangeId>,
+    pub limit: usize,
+}
+
 /// The snapshots of the file at `path`, or of the node `node_id` (which also reaches deleted
-/// files), newest first. Snapshots the caller may not see are left out.
+/// files), newest first, one `page` at a time. Snapshots the caller may not see are left out.
 pub async fn list_versions(
     state: &AppState,
     tenant: TenantId,
     caller: &Caller,
     path: Option<&FsPath>,
     node_id: Option<NodeId>,
+    page: &VersionsPage,
 ) -> AppResult<VersionsResponse> {
     if let Some(path) = path {
         check_requested_path(caller, path)?;
@@ -403,32 +413,70 @@ pub async fn list_versions(
         }
     };
     let readable = access.readable(&mut tx).await?;
-    let rows: Vec<VersionRow> = sqlx::query_as(VERSIONS_SQL)
-        .bind(tenant)
-        .bind(node_id)
-        .bind(readable.sql_filter())
-        .fetch_all(&mut *tx)
-        .await
-        .db("list_versions")?;
-    tx.rollback().await?;
+    // By node id, a node whose snapshots are all hidden must answer like an unknown one. So
+    // every page looks past snapshots hidden by the token's `paths` until one is visible: an
+    // empty page, or a cursor over hidden rows, would confirm that the node exists. When none
+    // is visible, an unknown node answers 404 without a cursor and an empty last page with
+    // one, and so does this node.
+    let conceal_node = path.is_none();
+    let mut cursor = page.cursor;
+    let response = loop {
+        let mut rows: Vec<VersionRow> = sqlx::query_as(VERSIONS_SQL)
+            .bind(tenant)
+            .bind(node_id)
+            .bind(readable.sql_filter())
+            .bind(cursor)
+            .bind(
+                i64::try_from(page.limit)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(1),
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .db("list_versions")?;
 
-    let mut versions = Vec::with_capacity(rows.len());
-    for row in rows {
-        if recorded_path_allowed(caller, &row.recorded_path) {
-            versions.push(VersionEntry {
-                change_id: row.change_id,
-                op: row.op,
-                created_at: row.created_at,
-                actor: row.actor,
-                size_bytes: row.size_bytes,
-                content_sha256: row.content_sha256.to_hex(),
-            });
+        // The cursor follows the rows scanned, not the rows shown, as in `list_changes`.
+        let has_more = rows.len() > page.limit;
+        rows.truncate(page.limit);
+        let next_cursor = rows.last().filter(|_| has_more).map(|row| row.change_id);
+        let versions: Vec<VersionEntry> = rows
+            .into_iter()
+            .filter(|row| recorded_path_allowed(caller, &row.recorded_path))
+            .map(VersionEntry::from)
+            .collect();
+        if versions.is_empty() && conceal_node {
+            match next_cursor {
+                Some(next) => {
+                    cursor = Some(next);
+                    continue;
+                }
+                None if page.cursor.is_none() => {
+                    break Err(AppError::new(ErrorCode::NotFound, "file not found"));
+                }
+                None => {}
+            }
+        }
+        break Ok(VersionsResponse {
+            node_id,
+            versions,
+            next_cursor,
+        });
+    };
+    tx.rollback().await?;
+    response
+}
+
+impl From<VersionRow> for VersionEntry {
+    fn from(row: VersionRow) -> Self {
+        VersionEntry {
+            change_id: row.change_id,
+            op: row.op,
+            created_at: row.created_at,
+            actor: row.actor,
+            size_bytes: row.size_bytes,
+            content_sha256: row.content_sha256.to_hex(),
         }
     }
-    if versions.is_empty() && path.is_none() {
-        return Err(AppError::new(ErrorCode::NotFound, "file not found"));
-    }
-    Ok(VersionsResponse { node_id, versions })
 }
 
 /// Writes snapshot `body.change_id` to `body.path`, or over the file's current path, through

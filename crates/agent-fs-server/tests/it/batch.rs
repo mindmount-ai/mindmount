@@ -1595,3 +1595,43 @@ async fn buffered_body_requests_wait_for_a_slot_then_are_unavailable() {
     let response = waiting.await.unwrap().unwrap();
     assert_eq!(response.status(), 200);
 }
+
+/// A prefix read never returns a path a client cannot parse.
+#[tokio::test]
+async fn a_prefix_read_through_a_long_link_leaves_out_too_long_paths() {
+    let app = TestApp::spawn().await;
+    let long = format!("/{}", vec!["s".repeat(250); 16].join("/"));
+    let link = format!("{long}/l");
+    app.db_insert_anchor("/x").await;
+    for name in ["a.md".to_owned(), "n".repeat(200), "z.md".to_owned()] {
+        app.root().seed_text(&format!("/x/{name}"), "x").await;
+    }
+    app.db_insert_link(&link, "/x", true).await;
+
+    let lines = read_batch(app.root(), &prefix_request(&link, None)).await;
+    assert_eq!(
+        shown_paths(&lines),
+        [format!("{link}/a.md"), format!("{link}/z.md")]
+    );
+    assert!(is_complete(&lines));
+}
+
+/// With no time left, a prefix read that has returned nothing yet says so instead of
+/// walking without a bound.
+#[tokio::test]
+async fn a_prefix_read_out_of_time_answers_unavailable() {
+    let app = TestApp::spawn_with(|config| {
+        config.limits.search.search_time_budget = Duration::ZERO;
+    })
+    .await;
+    app.root().seed_text("/p/a.md", "a").await;
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/read-batch")
+        .json(&prefix_request("/p", None))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.headers().contains_key("retry-after"));
+    common::assert_refused(response, 503, ErrorCode::Unavailable).await;
+}

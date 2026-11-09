@@ -41,7 +41,7 @@ fn target_condition(body: &MoveRequest) -> AppResult<Precondition> {
     post, path = "/v1/move",
     params(ContextHeader, IdempotencyHeader),
     request_body = agent_fs_proto::api::MoveRequest,
-    responses((status = 200, body = agent_fs_proto::api::MoveResponse), BadRequest, NotFound, Conflict, PreconditionFailed),
+    responses((status = 200, body = agent_fs_proto::api::MoveResponse), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge),
     tag = "tree"
 )]
 pub async fn move_handler(
@@ -71,7 +71,7 @@ pub async fn move_handler(
     post, path = "/v1/delete-folder",
     params(ContextHeader),
     request_body = agent_fs_proto::api::DeleteFolderRequest,
-    responses((status = 200, body = agent_fs_proto::api::DeleteFolderResponse), BadRequest, NotFound, Conflict),
+    responses((status = 200, body = agent_fs_proto::api::DeleteFolderResponse), BadRequest, NotFound, Conflict, PayloadTooLarge),
     tag = "tree"
 )]
 pub async fn delete_folder_handler(

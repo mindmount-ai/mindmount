@@ -337,6 +337,7 @@ pub async fn move_path(
         ));
     }
     let max_hops = state.config.limits.links.max_link_hops;
+    let max_nodes = state.config.limits.listing.max_subtree_nodes;
     let retention = state.config.jobs.idempotency_retention;
     let lock = LockMove { from, to };
     with_locked_retry(
@@ -345,7 +346,9 @@ pub async fn move_path(
         lock,
         "the move",
         |Locked { tx, resolved, .. }| {
-            Box::pin(move_locked(tx, op, options, max_hops, retention, resolved))
+            Box::pin(move_locked(
+                tx, op, options, max_hops, max_nodes, retention, resolved,
+            ))
         },
     )
     .await
@@ -358,6 +361,7 @@ async fn move_locked(
     op: &Operation,
     options: MoveOptions,
     max_hops: u8,
+    max_nodes: usize,
     retention: Duration,
     locked: &LockedMove,
 ) -> AppResult<MoveResponse> {
@@ -380,7 +384,7 @@ async fn move_locked(
     }
     let replaced =
         replaced_destination(conn, &mut access, source, destination, found, options).await?;
-    let rows = subtree(conn, op.tenant, &source.physical).await?;
+    let rows = subtree(conn, op.tenant, &source.physical, max_nodes).await?;
     let carrier_id = destination_carrier(conn, op.tenant, destination, replaced, max_hops).await?;
     let rebase = Rebase {
         source: &source.physical,

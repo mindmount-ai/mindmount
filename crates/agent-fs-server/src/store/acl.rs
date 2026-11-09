@@ -66,6 +66,13 @@ pub fn validate_entries(entries: &[AclEntry]) -> AppResult<()> {
     Ok(())
 }
 
+/// A node made a carrier, and whether that created the anchor node (so the caller can audit
+/// its creation).
+pub struct CarrierMade {
+    pub carrier_id: CarrierId,
+    pub anchor_created: bool,
+}
+
 /// Turns `resolved.physical` into a carrier (creating a dir anchor when no node exists there)
 /// and repoints the descendants that inherited from the previous carrier. Nested carriers'
 /// subtrees point at the nested carrier, so the `acl_node_id = previous` condition leaves
@@ -75,9 +82,14 @@ pub async fn make_carrier_locked(
     tenant: TenantId,
     resolved: &Resolved,
     actor: &str,
-) -> AppResult<CarrierId> {
-    let (carrier_id, previous) = match &resolved.node {
-        Some(node) if node.is_carrier() => return Ok(node.id.as_carrier()),
+) -> AppResult<CarrierMade> {
+    let (carrier_id, previous, anchor_created) = match &resolved.node {
+        Some(node) if node.is_carrier() => {
+            return Ok(CarrierMade {
+                carrier_id: node.id.as_carrier(),
+                anchor_created: false,
+            });
+        }
         Some(node) => {
             sqlx::query("UPDATE nodes SET acl_node_id = id WHERE tenant_id = $1 AND id = $2")
                 .bind(tenant)
@@ -85,7 +97,7 @@ pub async fn make_carrier_locked(
                 .execute(&mut *conn)
                 .await
                 .db("make_carrier_locked")?;
-            (node.id.as_carrier(), node.carrier_id)
+            (node.id.as_carrier(), node.carrier_id, false)
         }
         None => {
             let anchor: NodeId = sqlx::query_scalar(
@@ -98,11 +110,14 @@ pub async fn make_carrier_locked(
             .bind(actor)
             .fetch_one(&mut *conn)
             .await.db("make_carrier_locked")?;
-            (anchor.as_carrier(), resolved.carrier_id)
+            (anchor.as_carrier(), resolved.carrier_id, true)
         }
     };
     repoint_descendants(conn, tenant, &resolved.physical, previous, carrier_id).await?;
-    Ok(carrier_id)
+    Ok(CarrierMade {
+        carrier_id,
+        anchor_created,
+    })
 }
 
 /// Points the nodes under `root` that reference carrier `from` at carrier `to`.
@@ -292,8 +307,25 @@ pub async fn set_acl(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 op.access().check_route(tx, resolved).await?;
-                let carrier_id =
-                    make_carrier_locked(tx, op.tenant, resolved, &op.ctx.actor).await?;
+                let CarrierMade {
+                    carrier_id,
+                    anchor_created,
+                } = make_carrier_locked(tx, op.tenant, resolved, &op.ctx.actor).await?;
+                if anchor_created {
+                    audit_policy(
+                        tx,
+                        op.tenant,
+                        &op.ctx,
+                        &AnchorRecord {
+                            anchor_id: carrier_id.node(),
+                            physical: &resolved.physical,
+                            carrier_id,
+                            old_carrier_id: None,
+                        },
+                        AnchorChange::CreatedForAcl,
+                    )
+                    .await?;
+                }
                 replace_entries(tx, op.tenant, carrier_id, entries, &op.ctx.actor).await?;
                 record_change(
                     tx,

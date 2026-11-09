@@ -1,6 +1,6 @@
 # agent-fs open bugs
 
-All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
+All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, wave 4 fixed B-11, B-12, B-14, B-15, X-2, B-37, B-38, B-40, B-41, B-43 and B-44, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
 
 **Re-verified:** every bug was checked again against `main` at `0e55cae` (after quality-pass themes 1-3) on 2026-11-08. The "Where now" lines refer to `0e55cae`. Each evidence section has a **Verified 0e55cae:** paragraph with the status and any change to the fix. The quoted evidence below it is the original text from before PR #3.
 
@@ -12,11 +12,11 @@ All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07
 
 | Group | Count | Open | Fixed | Closed (decision) |
 |---|---|---|---|---|
-| B: first-pass bugs, medium | 15 | 10 | 5 (B-13, B-03, B-08, B-09, B-10) | 0 |
-| B: first-pass bugs, low | 36 | 15 | 19 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50, B-31, B-32, B-33, B-35, B-36) | 2 (B-34, B-51) |
+| B: first-pass bugs, medium | 15 | 6 | 9 (B-13, B-03, B-08, B-09, B-10, B-11, B-12, B-14, B-15) | 0 |
+| B: first-pass bugs, low | 36 | 9 | 25 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50, B-31, B-32, B-33, B-35, B-36, B-37, B-38, B-40, B-41, B-43, B-44) | 2 (B-34, B-51) |
 | H: held fixes | 2 | 2 | 0 | 0 |
-| X: other known bugs | 8 | 5 | 3 (X-4, X-1, X-3) | 0 |
-| Total | 61 | 32 | 27 | 2 |
+| X: other known bugs | 8 | 4 | 4 (X-4, X-1, X-3, X-2) | 0 |
+| Total | 61 | 21 | 38 | 2 |
 
 B-16 moved from medium to low in the re-verification (code quality only). H-1 is rated medium.
 
@@ -71,11 +71,11 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-08 | Medium | server | **Fixed** (wave 3). No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
 | B-09 | Medium | server | **Fixed** (wave 3). Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
 | B-10 | Medium | server | **Fixed** (wave 3). `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
-| B-11 | Medium | server | Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
-| B-12 | Medium | server | `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
+| B-11 | Medium | server | **Fixed** (wave 4). Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
+| B-12 | Medium | server | **Fixed** (wave 4). `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
 | B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
-| B-14 | Medium | server | The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
-| B-15 | Medium | server | `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
+| B-14 | Medium | server | **Fixed** (wave 4). The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
+| B-15 | Medium | server | **Fixed** (wave 4). `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
 | B-16 | Low | workspace | **Partly fixed** (wave 2: steps 1 and the cast lints of step 2). No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
 | B-17 | Low | client | **Fixed** (wave 1). No jitter in retry backoff | After an outage all clients retry at the same moment; a load spike hits the recovering server. |
 | B-18 | Low | client | An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
@@ -97,14 +97,14 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-34 | Low | server | **Closed** (owner decision). Auto-create is the specified design (server spec, l.177-181); the caches are bounded by the tenant count in the database. Only open mode (`auth.mode = none`, documented as fully open) remains | Memory grows with the tenants the database already holds. |
 | B-35 | Low | server | **Fixed** (wave 3). Issuer key loading: any EC PEM (and any EC JWK without `alg`) is labelled ES256. The key-file half was fixed in 0e55cae: the read error names the issuer and the file. | A key on the wrong curve loads, then every token fails with "invalid or expired token". |
 | B-36 | Low | server | **Fixed** (wave 3). Every rejected token with a known `kid` is signature-checked twice | Extra CPU for every bad token: up to 4 verifications (the known-kid retry, plus the middleware and the extractor repeat). |
-| B-37 | Low | server | `put_settings` changes are not audited | No record of who changed tenant settings. A log line needs no migration; an audit row needs a migration and a new `ChangeOp`. |
-| B-38 | Low | server | `delete_file_locked` writes one audit row per incoming link (N+1) | One statement (round trip) per link inside the locked delete transaction. The audit rows themselves are required. |
+| B-37 | Low | server | **Fixed** (wave 4). `put_settings` changes are not audited | No record of who changed tenant settings. A log line needs no migration; an audit row needs a migration and a new `ChangeOp`. |
+| B-38 | Low | server | **Fixed** (wave 4). `delete_file_locked` writes one audit row per incoming link (N+1) | One statement (round trip) per link inside the locked delete transaction. The audit rows themselves are required. |
 | B-39 | Low | server | **Fixed** (wave 1). Readable-carrier membership is a linear scan, repeated for each row or link (now centralised in `Readable::allows`) | Reads get slower as a user's ACL entries grow. |
-| B-40 | Low | server | An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
-| B-41 | Low | server | Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
+| B-40 | Low | server | **Fixed** (wave 4). An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
+| B-41 | Low | server | **Fixed** (wave 4). Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
 | B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 412 instead of a new run. |
-| B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
-| B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
+| B-43 | Low | server | **Fixed** (wave 4). Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
+| B-44 | Low | server | **Fixed** (wave 4). Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
 | B-45 | Low | testkit/server | **Fixed** (wave 2). `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
 | B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
 | B-47 | Low | workspace | **Fixed** (wave 2). Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
@@ -125,7 +125,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | ID | Area | Bug | Effect / where |
 |---|---|---|---|
 | X-1 | proto | **Fixed** (wave 1). `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/` (expected `/z`) | `FsPath::rebase` in `crates/agent-fs-proto/src/path.rs`. Fixed by an early return in `FsPath::rebase` when `self == from`; test `path::tests::the_root_rebased_from_itself_is_the_target`. Evidence: P-T04 in `docs/specs/2026-11-07-agent-fs-quality-review.md` |
-| X-2 | server | Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/agent-fs-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
+| X-2 | server | **Fixed** (wave 4). Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/agent-fs-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
 | X-3 | docs | **Fixed** (wave 1). README "Development tokens" (line 80) says a new tenant's root has no ACL entries; in fact the root grants `tenant:*` read and write | The playground README is right |
 | X-4 | mount | **Fixed.** The mount panicked with "No CA certificates were loaded" on a box without `ca-certificates` | **Fixed** by plan task T11 and theme 3: `Client::new` returns a `Result`, and the CLI and mount fail with `cannot build the HTTP client` (`ClientError::Build`). Bundling roots is not done. Confirm in docker without `ca-certificates` |
 | X-5 | mount | Creating a file in a read-only folder behaves oddly | Seen in the playground. Cause found by reading the code: as root the kernel skips the mode bits, a plain create is mount-local, and the 403 shows only at release. Not yet reproduced. Fix: refuse with `EACCES` in `create` and `mkdir` when the parent's record says `can_write == false` |
@@ -484,6 +484,8 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 
 ### B-11: Folder delete loads and audits an unbounded subtree in one transaction
 
+**Status:** fixed in wave 4 (38bfabf): `subtree` reads at most `max_subtree_nodes + 1` rows and delete and move answer `too_large` past the cap (default 100000; the mount keeps `EFBIG`); `it::folders::a_subtree_over_the_cap_is_too_large_to_delete_or_move`.
+
 **Where now:** Folder delete loads and audits an unbounded subtree in one tx. `server/src/store/folders.rs:144-150` (`subtree`, `check_subtree_writable`, `links_into_from_outside`, `delete_subtree`, `record_folder_delete`). `store/subtree.rs:41-60` (`fetch_all`, no LIMIT). Move has the same pattern at `store/moves.rs:377`
 
 **Verified 0e55cae:** OPEN, lines moved. Fix: `limits.tree.max_subtree_nodes` (for example 100k), `LIMIT cap+1` in `subtree`, and `too_large` when it is exceeded, for both delete and move. Chunking saves memory but not lock time. This adds a 413 to `POST /v1/folders/delete` and `/v1/move` (OpenAPI). The mount maps `TooLarge` to `EFBIG`, an odd errno for `rename`; decide per operation. Size M.
@@ -505,6 +507,8 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 - confidence: high
 
 ### B-12: `list_versions` returns every snapshot of a node with no limit or pagination
+
+**Status:** fixed in wave 4 (4fb08bd): `limit` and `cursor` with a keyset on `change_id`, `next_cursor` from the last row scanned; client `versions(path, limit)`, CLI `-n`; `it::history::versions_are_paged`, `it::history::a_versions_page_of_hidden_snapshots_still_moves_on`, `it::history::a_first_versions_page_skips_past_hidden_newest_snapshots`; after the final review every `node_id` page scans past hidden snapshots, so a node whose snapshots are all hidden answers like an unknown node id with or without a cursor (`it::history::a_hidden_node_with_a_cursor_answers_like_an_unknown_node`); CLI `files::versions_with_more_print_a_notice`.
 
 **Where now:** `list_versions` has no limit or pagination. `server/src/store/history.rs:294-302` (`VERSIONS_SQL`, no LIMIT), `:406-410` `fetch_all`. Proto `VersionsQuery` (`wire.rs:94-97`), `VersionsResponse` (`api.rs:509-513`). The index `snapshots_node` (`migrations/0001_init.sql:131`) fits the keyset
 
@@ -551,6 +555,8 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
 ### B-14: The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory
 
+**Status:** fixed in wave 4 (b5656c1): the listing is a stream checked `ORPHAN_CHECK_CHUNK` keys at a time, and the sweep runs at most every `jobs.orphan_sweep_interval_secs` (6 h); `PRUNE_SNAPSHOTS_SQL` is left as noted in the README; `it::jobs::an_orphan_listing_that_fails_midway_still_sweeps_what_arrived`, `jobs::tests::the_orphan_sweep_runs_once_per_interval`.
+
 **Where now:** Orphan sweep lists every tenant's whole prefix each pass. `server/src/blobs/s3.rs:128-145` (`list_older_than`, `try_collect`). `jobs.rs:154-191` `sweep_orphan_objects`, `:251` called from `run_for_tenant` every tick (default 300 s). Tenants run sequentially (`jobs.rs:232-243`)
 
 **Verified 0e55cae:** OPEN. The `BlobStore` trait returns a `Vec`, so the fix changes the trait (a stream or a page callback) and the test fakes. Then chunk with `try_chunks(ORPHAN_CHECK_CHUNK)`. Add `jobs.orphan_sweep_interval_secs` (for example 6 h) and track the last sweep per pass. `PRUNE_SNAPSHOTS_SQL` (`jobs.rs:49-54`) ranks every snapshot each tick; fix it in the same PR or leave it noted (README l.255-257). Size M.
@@ -569,6 +575,8 @@ _Source: first pass, `server-store-b.md`, [MEDIUM]_
 - confidence: high
 
 ### B-15: `list` of a folder reached through a link fails entirely when one child's shown path is too long
+
+**Status:** fixed in wave 4 (e5348e8): a child whose shown path is too long is skipped and the cursor is checked as a name; `it::browse::a_folder_through_a_long_link_lists_without_its_too_long_children`, `it::browse::a_cursor_under_a_long_path_is_accepted`.
 
 **Where now:** `list` through a link fails when one child's shown path is too long. `server/src/store/listing.rs:338` `let shown = path.join(&child.name).map_err(AppError::invalid_path)?;`. Cursor check at `:289-292`
 
@@ -1102,6 +1110,8 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 ### B-37: `put_settings` changes are not audited
 
+**Status:** fixed in wave 4 (771767c): owner decision level 1, an `info!` line with tenant, actor and the new settings; `it::settings::a_settings_change_is_logged`.
+
 **Where now:** `put_settings` changes not audited. `server/src/api/admin.rs:51-62` (`AdminScope`, no `RequestContext`). `store/settings.rs:55-66` (`UPDATE tenants SET settings`, no audit, no log line)
 
 **Verified 0e55cae:** OPEN, owner decision on depth. Level 1 (S, no migration): take `AdminMutation` and log `tracing::info!` with tenant, actor and the new values. Level 2 (M): a real change row needs a migration (the `changes.op` CHECK in `0001_init.sql:97-99` has no settings value), a `ChangeOp::Settings` in `proto/src/types.rs:35` (a wire change: older clients fail to parse a log that contains it) and admin-only visibility. Default: level 1 now.
@@ -1153,6 +1163,8 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 ### B-38: `delete_file_locked` writes one audit row per incoming link (N+1)
 
+**Status:** fixed in wave 4 (65071eb): the `delete` row and every `unlink` row go in one `record_changes` statement; `it::files_delete::a_file_delete_audits_its_links_in_one_statement`.
+
 **Where now:** `delete_file_locked` one audit row per incoming link. `server/src/store/files.rs:110-150` (loop at `:139-147`). Callers `files.rs:98`, `moves.rs:395`
 
 **Verified 0e55cae:** OPEN-CHANGED, wording. The effect is round trips, not noise: one `unlink` row per removed link is required (folder delete writes the same). The bug is one statement per link inside the locked transaction. Fix as written: one `Vec<ChangeRecord>` and one `record_changes` call (`audit.rs:222`), as `folders.rs:96-118` does. Size S.
@@ -1195,6 +1207,8 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 
 ### B-40: An anchor created by `set_acl` has no `policy` creation row, but its removal gets one
 
+**Status:** fixed in wave 4 (ac5951a): `set_acl` audits a `policy` row with `created_for_acl` when it creates the anchor; `it::acl::an_anchor_created_by_set_acl_is_audited`.
+
 **Where now:** `set_acl` anchor creation has no policy row; removal does. `server/src/store/acl.rs:73-106` `make_carrier_locked` (insert at `:90-101`), `:276-326` `set_acl` (only the `acl` row), `:328-376` `remove_acl` (`AnchorChange::Deleted` at `:356-370`). `store/anchors.rs:42-49` `AnchorChange`
 
 **Verified 0e55cae:** OPEN. Fix as written: `make_carrier_locked` returns whether it created an anchor (its only caller is `set_acl`), and `set_acl` then audits `AnchorChange::CreatedForAcl` (a new `created_for_acl` field next to `created_for_link`). Additive JSON in the row's context; update the server spec. No migration. Size S.
@@ -1217,6 +1231,8 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 - confidence: high
 
 ### B-41: Read-batch prefix walk has no time or row bound when rows are skipped
+
+**Status:** fixed in wave 4 (9c2823d): the prefix walk runs under the search time budget and stops with `complete: false`, or `503` when nothing was emitted; the test covers a budget spent before the first page (a timeout in mid-walk is not timed in a test); `it::batch::a_prefix_read_out_of_time_answers_unavailable`.
 
 **Where now:** Read-batch prefix walk unbounded when rows are skipped. `server/src/store/batch/read.rs:434-509` `read_prefix` (loop `:463-506`, skip `:488-490`, `PREFIX_PAGE = 200` at `:24`). `store/access.rs:378-412` `target_visible`
 
@@ -1270,6 +1286,8 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 
 ### B-43: Ingest swallows abort errors, and `finish` failures are never aborted
 
+**Status:** fixed in wave 4 (0ad4eca): a failed abort is logged and the doc comment names the lifecycle rule as the backstop (`finish` consumes the writer, so a failed finish cannot be aborted); `it::ingest::a_failed_abort_is_logged`.
+
 **Where now:** Ingest swallows abort errors; `finish` failures not aborted. `server/src/ingest.rs:150-154` (`let _ = upload.abort().await;` at `:151`, `upload.finish().await?` at `:154`), doc comment `:88-89`. `blobs/s3.rs:68-74`
 
 **Verified 0e55cae:** OPEN, fix narrowed. `BlobUpload::finish(self: Box<Self>)` (and object_store's `WriteMultipart::finish`) consumes the writer, so aborting after a failed `finish` is not possible with this API. Fix: log the abort failure with `tracing::warn!`, and reword the doc comment to name the bucket's abort-incomplete-multipart lifecycle rule as the backstop for `finish` failure and cancellation. Size S.
@@ -1291,6 +1309,8 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 - confidence: high
 
 ### B-44: Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs
+
+**Status:** fixed in wave 4 (b5b075a): a refused write (4xx, including an idempotent replay) deletes its own upload, never after a 5xx; `it::files_write::the_upload_of_a_refused_write_is_deleted`, `it::files_write::a_replayed_large_put_deletes_its_own_upload`.
 
 **Where now:** Uploads from rolled-back writes stay 24 h. `server/src/api/files.rs:142-176` `ingest_and_commit` (`commit_write(..).await?` at `:170` returns early; `orphaned_upload` at `:172-174` runs only on success). `store/write.rs:444-455` `delete_orphaned_upload`. Grace in `config.rs:565`
 
@@ -1564,6 +1584,8 @@ _Source: first pass, `mount-rest.md`_
 **Verified 0e55cae:** OPEN, description accurate. When `self == from == root`, `rest` is `"/"` (non-empty), so the early `rest.is_empty()` return does not fire and the result is `/z/`. The tests at `path.rs:459-477` cover other cases but not `root.rebase(&root, &p("/z"))`. Fix: `if self == from { return to.clone(); }` at the top; `try_rebase` inherits it. Add that test. Size S. Latent.
 
 ### X-2: Read-batch can build a shown path over 4096 bytes
+
+**Status:** fixed in wave 4 (e5348e8): `try_rebase` and skip; `it::batch::a_prefix_read_through_a_long_link_leaves_out_too_long_paths`.
 
 **Where now:** `crates/agent-fs-server/src/store/batch/read.rs:427` and `:493`
 

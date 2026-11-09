@@ -141,7 +141,8 @@ pub async fn delete_folder(
             Box::pin(async move {
                 let mut access = op.access();
                 check_folder_target(tx, &mut access, resolved).await?;
-                let rows = subtree(tx, op.tenant, &resolved.physical).await?;
+                let max_nodes = state.config.limits.listing.max_subtree_nodes;
+                let rows = subtree(tx, op.tenant, &resolved.physical, max_nodes).await?;
                 access.check_subtree_writable(tx, &rows).await?;
 
                 let outside_links =

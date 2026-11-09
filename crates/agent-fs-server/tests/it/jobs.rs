@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use agent_fs_proto::api::TenantSettings;
 use agent_fs_server::blobs::{
-    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
+    BlobError, BlobKey, BlobKeyStream, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
 };
 use agent_fs_server::db::Db;
 use agent_fs_server::error::{AppError, AppResult};
@@ -20,6 +20,7 @@ use agent_fs_server::store::ids::Sha256;
 use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp, count};
+use futures::{StreamExt, stream};
 use reqwest::Method;
 use sqlx::Postgres;
 use sqlx::pool::PoolConnection;
@@ -336,12 +337,43 @@ impl BlobStore for FailingDelete {
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
         self.inner.presign_get(key, ttl).await
     }
-    async fn list_older_than(
-        &self,
-        prefix: &str,
-        older_than: SystemTime,
-    ) -> Result<Vec<BlobKey>, BlobError> {
-        self.inner.list_older_than(prefix, older_than).await
+    fn list_older_than(&self, prefix: &str, older_than: SystemTime) -> BlobKeyStream {
+        self.inner.list_older_than(prefix, older_than)
+    }
+}
+
+/// Lists `first`, then fails, and passes everything else to the real store.
+struct ListingFailsAfter {
+    inner: Arc<dyn BlobStore>,
+    first: BlobKey,
+}
+
+#[async_trait]
+impl BlobStore for ListingFailsAfter {
+    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError> {
+        self.inner.start_upload(key).await
+    }
+    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
+        self.inner.get(key, range).await
+    }
+    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(key).await
+    }
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+        self.inner.delete(key).await
+    }
+    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
+        self.inner.presign_get(key, ttl).await
+    }
+    fn list_older_than(&self, _prefix: &str, _older_than: SystemTime) -> BlobKeyStream {
+        stream::iter([
+            Ok(self.first.clone()),
+            Err(BlobError::Storage(object_store::Error::Generic {
+                store: "test",
+                source: "injected listing failure".into(),
+            })),
+        ])
+        .boxed()
     }
 }
 
@@ -373,6 +405,29 @@ async fn a_failed_orphan_delete_does_not_stop_the_sweep() {
     assert_eq!(deleted, 1);
     assert!(app.state.blobs.head(&other).await.unwrap().is_none());
     assert!(app.state.blobs.head(&stuck).await.unwrap().is_some());
+}
+
+/// The listing fails after its first key: what arrived is still checked and swept, and
+/// the error is returned for the next pass to retry.
+#[tokio::test]
+async fn an_orphan_listing_that_fails_midway_still_sweeps_what_arrived() {
+    let app = TestApp::spawn().await;
+    let orphan = upload_orphan(&app).await;
+    let mut state = app.state.clone();
+    state.blobs = Arc::new(ListingFailsAfter {
+        inner: app.state.blobs.clone(),
+        first: orphan.clone(),
+    });
+    let tenant = app.tenant_id().await;
+    assert!(
+        sweep_orphan_objects(&state, tenant, Duration::ZERO)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.state.blobs.head(&orphan).await.unwrap().is_none(),
+        "the listed orphan was swept"
+    );
 }
 
 #[tokio::test]

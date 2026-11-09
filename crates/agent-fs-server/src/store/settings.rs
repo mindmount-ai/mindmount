@@ -51,8 +51,13 @@ pub async fn get(db: &Db, tenant: TenantId) -> AppResult<TenantSettings> {
         .map_err(|error| AppError::internal_from("decoding the stored settings", error))
 }
 
-/// Validates and stores `settings`, then drops the cached copy so the next request sees them.
-pub async fn put(state: &AppState, tenant: TenantId, settings: &TenantSettings) -> AppResult<()> {
+/// Validates and stores `settings`, logs who changed them, then drops the cached copy so the next request sees them.
+pub async fn put(
+    state: &AppState,
+    tenant: TenantId,
+    actor: &str,
+    settings: &TenantSettings,
+) -> AppResult<()> {
     settings.validate(&state.config.limits.tenant_defaults)?;
     let stored = to_json(settings)?;
     sqlx::query("UPDATE tenants SET settings = $2 WHERE id = $1")
@@ -61,6 +66,7 @@ pub async fn put(state: &AppState, tenant: TenantId, settings: &TenantSettings) 
         .execute(state.db.pool())
         .await
         .db("put")?;
+    tracing::info!(%tenant, actor, settings = ?settings, "tenant settings changed");
     state.tenants.invalidate_settings(tenant);
     Ok(())
 }

@@ -409,8 +409,8 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`) and `Content-Digest: sha-256=…` (integrity check). Returns metadata and the new ETag. |
 | `DELETE /v1/files/{*path}` | Delete one file. Accepts `If-Match`. |
 | `POST /v1/edit` | `{path, old, new, replace_all, if_version}`: atomic replacement on the server. |
-| `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. |
-| `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. |
+| `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
+| `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
 | `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
 | `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. |
 | `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
@@ -433,7 +433,7 @@ Every endpoint here follows "History access".
 | Endpoint | Behaviour |
 |---|---|
 | `GET /v1/changes?path=&recursive=&since=&until=&actor=&op=&cursor=&limit=` | Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. |
-| `GET /v1/versions?path=` or `?node_id=` | The snapshots of a file. `node_id` reaches the versions of a deleted file. Snapshots whose recorded path is outside the token's `paths` are never returned. |
+| `GET /v1/versions?path=` or `?node_id=` | The snapshots of a file. `node_id` reaches the versions of a deleted file. Snapshots whose recorded path is outside the token's `paths` are never returned; by `node_id` a page scans past them, so a node with none visible answers like an unknown id (404, or an empty last page when a `cursor` is given). Paged: `limit` (default 100, at most 1000) and `cursor` (versions older than that change id); the answer's `next_cursor` continues. |
 | `POST /v1/restore` | `{change_id, path, if_version}` (`fs:write`): writes a snapshot's content to `path` as a new change (`op = restore`). `path` defaults to the file's current path; it is required when the file was deleted. |
 
 ### Admin (`fs:admin`)
@@ -531,7 +531,9 @@ blob and collecting it are therefore serialized through the `blobs` row lock:
 
   The upsert locks the row until commit. The node references the returned `object_key`'s
   blob. After commit, if the returned key differs from the key just uploaded, the new
-  object is deleted. On rollback, the new object is left for the orphan-object sweep.
+  object is deleted. On a rollback the write was refused for (any 4xx), the new object is
+  deleted at once; after a system failure (5xx), whose commit may have succeeded, it is left
+  for the orphan-object sweep.
 - **Unreferenced-blob sweep** (background):
   1. In one transaction, delete the `blobs` rows with no referencing node or snapshot
      and `last_used_at` older than one hour, locking with `FOR UPDATE SKIP LOCKED` and
@@ -680,6 +682,9 @@ access to a folder also hides its history.
   cannot read is redacted: the path is returned as `null` with `"redacted": true`. A
   move into a restricted folder therefore shows that a file left, not where it went.
 - **`acl` and `policy` rows** are visible to `fs:admin` only.
+  A `policy` row's context says what happened to the anchor: `snapshots` for a set,
+  `created_for_link` or `created_for_acl` for an anchor created by a link or an ACL,
+  `deleted` for a removal.
 - **Snapshots** are bound to a node, not a path:
   - `GET /v1/files/{path}?at_change={id}` succeeds only if `id` is a snapshot of the node
     currently at `path`. Otherwise the answer is `not_found`, even if the path once held a
@@ -795,6 +800,7 @@ All limits are configurable. Defaults:
 | `read-batch` | 32 MB per response |
 | `list` page | 1,000 |
 | `tree` | depth ≤ 10, 20 per folder, 500 total |
+| Nodes in a folder delete or move | 100,000 |
 | `glob` results | 1,000 |
 | `grep` | 1,000 matches; 50 scopes; 10 s; 200 MB scanned without a literal |
 | Link hops when resolving / link depth when searching | 8 / 4 |
@@ -807,6 +813,9 @@ All limits are configurable. Defaults:
 `serve` runs these on the one instance that holds a Postgres advisory lock:
 
 - **Unreferenced-blob sweep** and **orphan-object sweep**, as defined in "Blob lifecycle".
+  The orphan-object sweep lists the whole tenant prefix, so it runs on its own interval,
+  at most every `jobs.orphan_sweep_interval_secs` (default 6 h), and checks the listing in
+  chunks as it arrives instead of holding it in memory.
 - **Snapshot retention:** prune per tenant settings, always keeping the last M per file.
   Blobs freed by pruning are collected by the next unreferenced-blob sweep.
 
@@ -820,6 +829,8 @@ pub trait BlobStore: Send + Sync {
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>>;
     async fn delete(&self, key: &BlobKey) -> Result<()>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<Url>;
+    /// Keys under `prefix` last modified before `older_than`, as a stream.
+    fn list_older_than(&self, prefix: &str, older_than: SystemTime) -> BlobKeyStream;
 }
 ```
 

@@ -20,7 +20,11 @@ pub enum HistoryCommand {
         limit: usize,
     },
     /// List a file's snapshots, newest first (needs an anchor with snapshots on).
-    Versions { path: FsPath },
+    Versions {
+        path: FsPath,
+        #[arg(short = 'n', default_value_t = 50)]
+        limit: usize,
+    },
     /// Write a snapshot back, to its file's path or --to.
     Restore {
         change_id: i64,
@@ -40,7 +44,9 @@ impl Respond for HistoryCommand {
                 recursive,
                 limit,
             } => printer.print(&client.changes(&path, recursive, Some(limit)).await?),
-            Self::Versions { path } => printer.print(&client.versions(&path).await?),
+            Self::Versions { path, limit } => {
+                printer.print(&client.versions(&path, Some(limit)).await?)
+            }
             Self::Restore {
                 change_id,
                 to,
@@ -56,6 +62,11 @@ impl Respond for HistoryCommand {
         }
     }
 }
+
+// `-n` above the server's page cap of 1000 still gets 1000, so the notice says so.
+const CHANGES_NOTICE: &str =
+    "more changes exist; raise -n (the server returns at most 1000) or narrow the query";
+const VERSIONS_NOTICE: &str = "more versions exist; raise -n (the server returns at most 1000)";
 
 impl Text for ChangesResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
@@ -77,7 +88,7 @@ impl Text for ChangesResponse {
 
     fn notices(&self) -> Vec<String> {
         match self.next_cursor {
-            Some(_) => vec!["more changes exist; raise -n or narrow the query".to_owned()],
+            Some(_) => vec![CHANGES_NOTICE.to_owned()],
             None => Vec::new(),
         }
     }
@@ -97,6 +108,13 @@ impl Text for VersionsResponse {
             )?;
         }
         Ok(())
+    }
+
+    fn notices(&self) -> Vec<String> {
+        match self.next_cursor {
+            Some(_) => vec![VERSIONS_NOTICE.to_owned()],
+            None => Vec::new(),
+        }
     }
 }
 
@@ -175,7 +193,7 @@ mod tests {
         };
         assert_eq!(
             noticed(false, &page(Some(ChangeId::new(8)))),
-            "more changes exist; raise -n or narrow the query\n"
+            "more changes exist; raise -n (the server returns at most 1000) or narrow the query\n"
         );
         assert_eq!(noticed(false, &page(None)), "");
     }
@@ -188,11 +206,26 @@ mod tests {
                 version(42, ChangeOp::Write, 5),
                 version(7, ChangeOp::Create, 3),
             ],
+            next_cursor: None,
         };
         assert_eq!(
             printed(false, &versions),
             format!("42\twrite\t{AT_PRINTED}\tann\t5\n7\tcreate\t{AT_PRINTED}\tann\t3\n")
         );
+    }
+
+    #[test]
+    fn versions_say_on_stderr_when_more_versions_exist() {
+        let page = |next_cursor| VersionsResponse {
+            node_id: NodeId::new(Uuid::nil()),
+            versions: vec![],
+            next_cursor,
+        };
+        assert_eq!(
+            noticed(false, &page(Some(ChangeId::new(8)))),
+            "more versions exist; raise -n (the server returns at most 1000)\n"
+        );
+        assert_eq!(noticed(false, &page(None)), "");
     }
 
     #[test]
@@ -216,7 +249,8 @@ mod tests {
                 "versions": [{
                     "change_id": 42, "op": "write", "created_at": AT, "actor": "ann",
                     "size_bytes": 5, "content_sha256": "ab12"
-                }]
+                }],
+                "next_cursor": null
             }),
         );
     }

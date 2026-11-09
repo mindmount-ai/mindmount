@@ -18,6 +18,8 @@ pub enum ConfigError {
     NotPositive(&'static str),
     #[error("jobs.interval_secs must be at least 1")]
     ZeroJobInterval,
+    #[error("jobs.orphan_sweep_interval_secs must be at least 1")]
+    ZeroOrphanSweepInterval,
     #[error("blobs.prefix {0:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]")]
     NonCanonicalBlobPrefix(String),
     #[error("issuer {0}: set public_key_file or jwks_url, not both")]
@@ -382,7 +384,11 @@ pub struct ListingLimits {
     pub tree_max_depth: u32,
     pub tree_per_dir: usize,
     pub tree_max_entries: usize,
+    pub max_subtree_nodes: usize,
 }
+
+/// Nodes a folder delete or move may touch in one transaction.
+const MAX_SUBTREE_NODES: usize = 100_000;
 
 impl Default for ListingLimits {
     fn default() -> Self {
@@ -392,16 +398,18 @@ impl Default for ListingLimits {
             tree_max_depth: 10,
             tree_per_dir: 20,
             tree_max_entries: 500,
+            max_subtree_nodes: MAX_SUBTREE_NODES,
         }
     }
 }
 
 impl ListingLimits {
-    fn positive_limits(&self) -> [NamedLimit; 3] {
+    fn positive_limits(&self) -> [NamedLimit; 4] {
         [
             ("list_max", widen(self.list_max)),
             ("tree_max_depth", u64::from(self.tree_max_depth)),
             ("tree_max_entries", widen(self.tree_max_entries)),
+            ("max_subtree_nodes", widen(self.max_subtree_nodes)),
         ]
     }
 
@@ -591,6 +599,13 @@ pub struct JobsConfig {
     pub unreferenced_grace: Duration,
     #[serde(rename = "orphan_grace_secs", deserialize_with = "duration_from_secs")]
     pub orphan_grace: Duration,
+    /// The least time between two orphan-object sweeps: each one lists the tenant's whole
+    /// blob prefix, which costs more than the other jobs, so it runs less often than a pass.
+    #[serde(
+        rename = "orphan_sweep_interval_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub orphan_sweep_interval: Duration,
     /// How long a keyed write's result is replayed to a retry.
     #[serde(
         rename = "idempotency_retention_secs",
@@ -600,6 +615,7 @@ pub struct JobsConfig {
 }
 
 const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(86_400);
+const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(21_600);
 
 impl Default for JobsConfig {
     fn default() -> Self {
@@ -608,6 +624,7 @@ impl Default for JobsConfig {
             interval: Duration::from_secs(300),
             unreferenced_grace: Duration::from_secs(3_600),
             orphan_grace: Duration::from_secs(86_400),
+            orphan_sweep_interval: ORPHAN_SWEEP_INTERVAL,
             idempotency_retention: IDEMPOTENCY_RETENTION,
         }
     }
@@ -618,6 +635,9 @@ impl JobsConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.interval.is_zero() {
             return Err(ConfigError::ZeroJobInterval);
+        }
+        if self.orphan_sweep_interval.is_zero() {
+            return Err(ConfigError::ZeroOrphanSweepInterval);
         }
         Ok(())
     }
@@ -776,7 +796,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 38] = [
+        const KEYS: [&str; 39] = [
             "max_file_bytes",
             "inline_text_max_bytes",
             "edit_blob_max_bytes",
@@ -815,6 +835,7 @@ mod tests {
             "upload_slot_wait_secs",
             "buffered_body_concurrency",
             "buffered_body_wait_secs",
+            "max_subtree_nodes",
         ];
         const FIRST_VALUE: usize = 101;
         Jail::expect_with(|jail| {
@@ -862,6 +883,7 @@ mod tests {
             assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(136));
             assert_eq!(limits.batch.buffered_body_concurrency, 137);
             assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(138));
+            assert_eq!(limits.listing.max_subtree_nodes, 139);
             Ok(())
         });
     }
@@ -889,7 +911,7 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 25] = [
+        const POSITIVE: [&str; 26] = [
             "max_file_bytes",
             "upload_part_bytes",
             "upload_parts_in_flight",
@@ -906,6 +928,7 @@ mod tests {
             "list_max",
             "tree_max_depth",
             "tree_max_entries",
+            "max_subtree_nodes",
             "search_max_scopes",
             "glob_max",
             "grep_max",
@@ -979,6 +1002,23 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_orphan_sweep_interval_is_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            jail.set_env("AGENT_FS_JOBS__ORPHAN_SWEEP_INTERVAL_SECS", "0");
+            let error = Config::load(Some(Path::new("agent-fs.toml")))
+                .expect_err("a zero orphan sweep interval is rejected");
+            assert!(
+                error
+                    .to_string()
+                    .contains("jobs.orphan_sweep_interval_secs"),
+                "{error}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
     fn an_issuer_with_both_a_public_key_file_and_a_jwks_url_is_rejected() {
         Jail::expect_with(|jail| {
             jail.create_file(
@@ -1031,6 +1071,7 @@ mod tests {
                     unreferenced_grace_secs = 8
                     orphan_grace_secs = 9
                     idempotency_retention_secs = 10
+                    orphan_sweep_interval_secs = 11
                     "#
                 ),
             )?;
@@ -1041,6 +1082,7 @@ mod tests {
             assert_eq!(config.jobs.unreferenced_grace, Duration::from_secs(8));
             assert_eq!(config.jobs.orphan_grace, Duration::from_secs(9));
             assert_eq!(config.jobs.idempotency_retention, Duration::from_secs(10));
+            assert_eq!(config.jobs.orphan_sweep_interval, Duration::from_secs(11));
             assert!(matches!(
                 config.auth.issuers[0].keys,
                 IssuerKeys::PublicKeyFile(_)

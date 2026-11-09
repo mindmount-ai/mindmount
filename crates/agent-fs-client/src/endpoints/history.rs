@@ -9,12 +9,15 @@ use crate::error::Result;
 use crate::transport::{Call, Client, Retry};
 
 impl Client {
-    /// The file's snapshots, newest first. Empty when no anchor above it keeps snapshots.
-    /// Retried on transient failures.
-    pub async fn versions(&self, path: &FsPath) -> Result<VersionsResponse> {
+    /// The first page of the file's snapshots, newest first (at most `limit`, or the
+    /// server's default). Empty when no anchor above it keeps snapshots. Retried on transient
+    /// failures.
+    pub async fn versions(&self, path: &FsPath, limit: Option<usize>) -> Result<VersionsResponse> {
         let query = VersionsQuery {
             path: Some(path.clone()),
             node_id: None,
+            cursor: None,
+            limit,
         };
         let builder = self.request(Method::GET, routes::VERSIONS).query(&query);
         self.json(builder, Call::metadata(Retry::Yes)).await

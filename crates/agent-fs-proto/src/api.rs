@@ -519,12 +519,18 @@ pub struct VersionEntry {
 }
 
 /// A file's snapshots, newest first. Read one with `GET /v1/files/{path}?at_change={change_id}`.
+/// `next_cursor` is passed back as `cursor` for the next page. A page may be empty while
+/// `next_cursor` is set (its rows were all hidden): keep paging while a cursor is returned.
+/// It defaults to `None` so that a client still reads a server that does not page.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionsResponse {
     #[cfg_attr(feature = "openapi", schema(value_type = uuid::Uuid))]
     pub node_id: NodeId,
     pub versions: Vec<VersionEntry>,
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub next_cursor: Option<ChangeId>,
 }
 
 /// `POST /v1/restore`: writes snapshot `change_id` to `path`, which defaults to the file's

@@ -68,6 +68,7 @@ impl From<BlobError> for AppError {
 }
 
 pub type ByteStream = BoxStream<'static, Result<Bytes, BlobError>>;
+pub type BlobKeyStream = BoxStream<'static, Result<BlobKey, BlobError>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
@@ -94,12 +95,9 @@ pub trait BlobStore: Send + Sync {
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError>;
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError>;
-    /// Keys under `prefix` (no trailing slash) last modified before `older_than`.
-    async fn list_older_than(
-        &self,
-        prefix: &str,
-        older_than: SystemTime,
-    ) -> Result<Vec<BlobKey>, BlobError>;
+    /// Keys under `prefix` (no trailing slash) last modified before `older_than`, as a stream:
+    /// a bucket can hold more keys than fit in memory, so the caller consumes them as listed.
+    fn list_older_than(&self, prefix: &str, older_than: SystemTime) -> BlobKeyStream;
 }
 
 pub fn build_blob_store(

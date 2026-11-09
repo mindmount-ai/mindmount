@@ -114,7 +114,7 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `grep [-i] [-F] [-l] [-c] [--include <glob>] <pattern> <path>` | `POST /v1/grep` | Search file contents. |
 | `glob <pattern> <path>` | `POST /v1/glob` | Find paths by glob. |
 | `log [-r] [-n <limit>] <path>` | `GET /v1/changes` | The change log. |
-| `versions <path>` | `GET /v1/versions` | A file's snapshots, newest first. |
+| `versions <path> [-n N]` | `GET /v1/versions` | A file's snapshots, newest first, at most N (50). |
 | `restore <change_id> [--to <path>] [--if-version <v>]` | `POST /v1/restore` | Write a snapshot back. |
 
 **Administration** (needs `fs:admin`, except `acl readable`, which needs `fs:read`)
@@ -197,7 +197,14 @@ Conditional and retried requests:
   while it is still that version.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's
   `next_cursor`), caps inline content with `inline_max_bytes` (`0`: metadata only), and with
-  `include_links_and_anchors` also returns links and readable anchors.
+  `include_links_and_anchors` also returns links and readable anchors. A prefix read stops at
+  the search time budget (`limits.search_time_budget_ms`) with `complete: false`, or answers
+  `503` if it found nothing to return yet.
+- `GET /v1/versions` pages with `limit` (100, at most 1000) and `cursor`; keep following
+  `next_cursor` while it is set, since a page can be empty.
+- An entry whose path through a link would be over 4096 bytes is left out of `list` and
+  read-batch, as in `tree`, `glob` and `grep`. So a `list` or read-batch page can be empty
+  while `next_cursor` is set: keep following it until it is null.
 
 Errors: every error an operation returns is a JSON `ApiError` (`code`, `message`,
 `request_id`, ...), including a malformed body or query string (`400 invalid_request`) and
@@ -219,8 +226,8 @@ with `AGENT_FS_*` env vars, `__` separating nested keys:
 | `AGENT_FS_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
 | `AGENT_FS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `AGENT_FS_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
-| `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits. |
-| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
+| `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. |
+| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400), `ORPHAN_SWEEP_INTERVAL_SECS` (21600). |
 | `AGENT_FS_MIGRATE_DATABASE_URL` | — | Owner role for `agent-fs migrate`. |
 | `AGENT_FS_LOG_FORMAT` | — | `json` for JSON logs. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Exports traces over OTLP when set. |
@@ -270,7 +277,8 @@ readable by it.
 4. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at
    a time holds the Postgres advisory lock that elects the runner. The snapshot retention
    pass ranks all of a tenant's snapshots on every tick, so its cost grows with the snapshot
-   count.
+   count. The orphan-object sweep lists the bucket at most every
+   `jobs.orphan_sweep_interval_secs` (6 h) and checks it a page at a time.
 
 5. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
    (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits
@@ -502,6 +510,7 @@ spec:
 
 ## Mount limitations
 
+- Renaming a folder with more than `limits.max_subtree_nodes` (100000) nodes fails with `EFBIG`.
 - Ctrl-C does not interrupt a hung request: `fuser` 0.18 does not handle `FUSE_INTERRUPT`,
   so the request ends at its timeout. `SIGKILL` works at once.
 - Shared writable `mmap` works when the program writes through the mapping and then

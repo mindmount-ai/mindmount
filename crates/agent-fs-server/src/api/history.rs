@@ -13,10 +13,12 @@ use crate::config::bounded;
 use crate::error::AppResult;
 use crate::openapi::error_responses::{BadRequest, Conflict, NotFound};
 use crate::openapi::params::{ContextHeader, QueryPath};
-use crate::store::history::{ChangesFilter, list_changes, list_versions, restore};
+use crate::store::history::{ChangesFilter, VersionsPage, list_changes, list_versions, restore};
 
 const DEFAULT_CHANGES_LIMIT: usize = 100;
 const MAX_CHANGES_LIMIT: usize = 1_000;
+const DEFAULT_VERSIONS_LIMIT: usize = 100;
+const MAX_VERSIONS_LIMIT: usize = 1_000;
 
 #[utoipa::path(
     get, path = "/v1/changes",
@@ -44,7 +46,7 @@ pub async fn changes_handler(
 
 #[utoipa::path(
     get, path = "/v1/versions",
-    params(("path" = Option<String>, Query, description = "Exactly one of `path` and `node_id`"), ("node_id" = Option<String>, Query, format = Uuid)),
+    params(("path" = Option<String>, Query, description = "Exactly one of `path` and `node_id`"), ("node_id" = Option<String>, Query, format = Uuid), ("cursor" = Option<i64>, Query, description = "A previous page's `next_cursor`: versions older than that change"), ("limit" = Option<usize>, Query, description = "Page size: default 100, at most 1000")),
     responses((status = 200, body = agent_fs_proto::api::VersionsResponse), BadRequest, NotFound),
     tag = "history"
 )]
@@ -54,8 +56,12 @@ pub async fn versions_handler(
     ApiQuery(query): ApiQuery<VersionsQuery<String>>,
 ) -> AppResult<Json<VersionsResponse>> {
     let path = query.path.as_deref().map(parse_query_path).transpose()?;
+    let page = VersionsPage {
+        cursor: query.cursor,
+        limit: bounded(query.limit, DEFAULT_VERSIONS_LIMIT, MAX_VERSIONS_LIMIT),
+    };
     Ok(Json(
-        list_versions(&state, tenant, &caller, path.as_ref(), query.node_id).await?,
+        list_versions(&state, tenant, &caller, path.as_ref(), query.node_id, &page).await?,
     ))
 }
 

@@ -141,3 +141,33 @@ async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
     let unrestricted = issuer.token(&app.tenant, "admin", "fs:admin", None);
     assert_eq!(put(&unrestricted).await.unwrap().status(), 200);
 }
+
+/// Who changed which tenant setting is in the log (owner decision B-37: a log line, no
+/// audit row).
+#[tokio::test]
+async fn a_settings_change_is_logged() {
+    let app = TestApp::spawn().await;
+    let change = TenantSettings {
+        inline_text_max_bytes: None,
+        snapshot_retention_days: None,
+        snapshot_keep_last: Some(3),
+    };
+    let (_guard, logs) = common::logs::capture();
+    assert_eq!(put_settings(&app, &change).await.status(), 200);
+    let log = logs.text();
+    let line = log
+        .lines()
+        .find(|line| line.contains("tenant settings changed"));
+    let line = line.unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("snapshot_keep_last: Some(3)"), "{line}");
+    assert!(line.contains("actor=\"root\""), "{line}");
+}
+
+async fn put_settings(app: &TestApp, settings: &TenantSettings) -> reqwest::Response {
+    app.root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(settings)
+        .send()
+        .await
+        .unwrap()
+}

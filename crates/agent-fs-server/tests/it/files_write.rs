@@ -2,15 +2,18 @@ use crate::common;
 
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::ids::Version;
-use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
+use agent_fs_proto::wire::{
+    CONTEXT_HEADER, EXTERNAL_KEY_HEADER, IDEMPOTENCY_KEY_HEADER, METADATA_HEADER,
+};
+use agent_fs_server::blobs::{BlobKey, tenant_blob_prefix};
 
 use agent_fs_proto::types::EntryMeta;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Actor, TestApp, count};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use reqwest::Method;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[tokio::test]
 async fn creates_then_updates_with_versions_and_audit() {
@@ -478,4 +481,80 @@ async fn a_write_with_an_if_none_match_tag_or_both_conditions_is_refused() {
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "x"
     );
+}
+
+/// A body with a NUL byte, which `TEXT` cannot hold, so it always goes to object storage.
+const BLOB_BODY: &[u8] = b"blob\0content";
+
+/// Every object stored under the app's tenant, however new.
+async fn stored_objects(app: &TestApp) -> Vec<BlobKey> {
+    let tenant = app.tenant_id().await;
+    let any_age = SystemTime::now() + Duration::from_secs(3_600);
+    app.state
+        .blobs
+        .list_older_than(
+            &tenant_blob_prefix(&app.state.config.blobs.prefix, tenant),
+            any_age,
+        )
+        .try_collect()
+        .await
+        .unwrap()
+}
+
+/// A blob-sized PUT refused by its precondition rolls back; its upload is deleted.
+#[tokio::test]
+async fn the_upload_of_a_refused_write_is_deleted() {
+    let app = TestApp::spawn().await;
+    let first = app.root().put_text("/x.bin", "one").await;
+    assert_eq!(first.status(), 201);
+    let stale = first.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(app.root().put_text("/x.bin", "two").await.status(), 200);
+
+    let refused = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/x.bin"))
+        .header("if-match", stale)
+        .body(BLOB_BODY.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 412);
+
+    common::wait_until("the refused upload is deleted", async || {
+        stored_objects(&app).await.is_empty().then_some(())
+    })
+    .await;
+}
+
+/// A retried large PUT whose first attempt committed gets the replay; the retry's own
+/// upload is deleted and the committed object stays.
+#[tokio::test]
+async fn a_replayed_large_put_deletes_its_own_upload() {
+    let app = TestApp::spawn().await;
+    let key = uuid::Uuid::new_v4().to_string();
+    let put = async || {
+        app.root()
+            .request(Method::PUT, &Actor::file_url("/x.bin"))
+            .header(IDEMPOTENCY_KEY_HEADER, key.as_str())
+            .body(BLOB_BODY.to_vec())
+            .send()
+            .await
+            .unwrap()
+    };
+    let first = put().await;
+    assert_eq!(first.status(), 201);
+    let replayed = put().await;
+    assert_eq!(replayed.status(), 201, "the retry gets the replay");
+    assert_eq!(
+        replayed.headers()["etag"],
+        first.headers()["etag"],
+        "the replay names the first attempt's version"
+    );
+
+    common::wait_until("one object is left", async || {
+        (stored_objects(&app).await.len() == 1).then_some(())
+    })
+    .await;
+    let read = app.root().get_file("/x.bin").await;
+    assert_eq!(read.bytes().await.unwrap().as_ref(), BLOB_BODY);
 }
