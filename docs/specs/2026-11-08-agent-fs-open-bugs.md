@@ -110,7 +110,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-47 | Low | workspace | Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
 | B-48 | Low | workspace | `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
 | B-49 | Low | workspace | No `[workspace.dependencies]`; versions repeated per crate and already drifting | Versions drift (`uuid` 1.28 vs 1.29). |
-| B-50 | Low | workspace | CI builds without `--locked` (four cargo commands) | CI can test other dependency versions than `Cargo.lock`. |
+| B-50 | Low | workspace | **Fixed** (wave 2). CI builds without `--locked` (four cargo commands) | CI can test other dependency versions than `Cargo.lock`. |
 | B-51 | Low | mount | `std::sync::Mutex` poisoning wedges the mount after one panic; theme 3 recorded "poison means a bug, fail loudly" in `core/tables.rs` | A panic does not kill the mount (tokio catches it, EIO), but every later op that touches the poisoned table fails with EIO. Needs a decision: keep the policy and close, or recover the lock or add `parking_lot`. |
 
 ## H: fixes held back as risky
@@ -1398,6 +1398,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 - confidence: high
 
 ### B-50: CI builds without `--locked`
+
+**Status:** fixed in wave 2 (this commit): the four CI cargo commands use `--locked`; checked by `grep` and a `--locked` clippy run.
 
 **Where now:** CI builds without `--locked`. `.github/workflows/ci.yml:28,31,36,41` (four cargo commands). `linux-check.sh:17-19` and `Dockerfile:10` already use `--locked`
 

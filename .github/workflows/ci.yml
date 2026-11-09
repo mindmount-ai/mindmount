@@ -25,20 +25,20 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Clippy (mount feature)
-        run: cargo clippy --all-targets --features agent-fs-cli/mount -- -D warnings
+        run: cargo clippy --locked --all-targets --features agent-fs-cli/mount -- -D warnings
 
       # Integration tests start Postgres and S3 containers through testcontainers, using the
       # runner's Docker daemon.
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       # `cargo test --workspace` builds the CLI without the mount feature, so the mount
       # command's own tests run only here.
       - name: Test (mount feature)
-        run: cargo test -p agent-fs-cli --features mount --bin agent-fs
+        run: cargo test --locked -p agent-fs-cli --features mount --bin agent-fs
 
   mount-e2e:
     runs-on: ubuntu-24.04
