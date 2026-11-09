@@ -294,7 +294,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     the last close) is discarded and logged once.
 - `truncate` (`setattr` size) goes into an open buffer, or else becomes load, cut and
   conditional save.
-- Writes beyond the server's max file size (5 GiB) return `EFBIG`.
+- Writes beyond the server's max file size (5 GiB) return `EFBIG`. A `rename` of a folder with more than the server's `limits.max_subtree_nodes` nodes (100,000) also returns `EFBIG`.
 
 Request counts:
 

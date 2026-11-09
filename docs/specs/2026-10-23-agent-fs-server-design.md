@@ -409,8 +409,8 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`) and `Content-Digest: sha-256=…` (integrity check). Returns metadata and the new ETag. |
 | `DELETE /v1/files/{*path}` | Delete one file. Accepts `If-Match`. |
 | `POST /v1/edit` | `{path, old, new, replace_all, if_version}`: atomic replacement on the server. |
-| `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. |
-| `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. |
+| `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
+| `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
 | `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
 | `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. |
 | `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
@@ -795,6 +795,7 @@ All limits are configurable. Defaults:
 | `read-batch` | 32 MB per response |
 | `list` page | 1,000 |
 | `tree` | depth ≤ 10, 20 per folder, 500 total |
+| Nodes in a folder delete or move | 100,000 |
 | `glob` results | 1,000 |
 | `grep` | 1,000 matches; 50 scopes; 10 s; 200 MB scanned without a literal |
 | Link hops when resolving / link depth when searching | 8 / 4 |

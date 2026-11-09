@@ -1,7 +1,7 @@
 use crate::common;
 
 use agent_fs_proto::api::{
-    AclEntry, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, SetAclRequest,
+    AclEntry, DeleteFolderRequest, DeleteFolderResponse, MoveRequest, PrincipalType, SetAclRequest,
 };
 use agent_fs_proto::error::ErrorCode;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, assert_carrier_invariant, count, p};
@@ -298,4 +298,53 @@ async fn tokens_keep_their_paths_restriction_on_folder_deletes() {
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/a/in/f.md'").await,
         0
     );
+}
+
+/// A subtree of exactly the cap is deleted and moved; one node more is refused whole,
+/// before anything changes.
+#[tokio::test]
+async fn a_subtree_over_the_cap_is_too_large_to_delete_or_move() {
+    let app = TestApp::spawn_with(|config| config.limits.listing.max_subtree_nodes = 3).await;
+    for path in [
+        "/small/a", "/small/b", "/small/c", "/big/a", "/big/b", "/big/c", "/big/d",
+    ] {
+        app.root().seed_text(path, "x").await;
+    }
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM nodes WHERE path LIKE '/small/%'"
+        )
+        .await,
+        3
+    );
+
+    let refused = delete_folder(app.root(), "/big").await;
+    common::assert_refused(refused, 413, ErrorCode::TooLarge).await;
+    assert_eq!(app.root().get_file("/big/a").await.status(), 200);
+
+    let refused = app
+        .root()
+        .move_path(&MoveRequest {
+            from: p("/big"),
+            to: p("/moved"),
+            overwrite: false,
+            target_if_match: None,
+        })
+        .await;
+    common::assert_refused(refused, 413, ErrorCode::TooLarge).await;
+    assert_eq!(app.root().get_file("/big/a").await.status(), 200);
+    assert_eq!(app.root().get_file("/moved/a").await.status(), 404);
+
+    let moved = app
+        .root()
+        .move_path(&MoveRequest {
+            from: p("/small"),
+            to: p("/moved"),
+            overwrite: false,
+            target_if_match: None,
+        })
+        .await;
+    assert_eq!(moved.status(), 200);
+    assert_eq!(delete_folder(app.root(), "/moved").await.status(), 200);
 }

@@ -223,7 +223,7 @@ with `AGENT_FS_*` env vars, `__` separating nested keys:
 | `AGENT_FS_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
 | `AGENT_FS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `AGENT_FS_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
-| `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits. |
+| `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. |
 | `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
 | `AGENT_FS_MIGRATE_DATABASE_URL` | — | Owner role for `agent-fs migrate`. |
 | `AGENT_FS_LOG_FORMAT` | — | `json` for JSON logs. |
@@ -506,6 +506,7 @@ spec:
 
 ## Mount limitations
 
+- Renaming a folder with more than `limits.max_subtree_nodes` (100000) nodes fails with `EFBIG`.
 - Ctrl-C does not interrupt a hung request: `fuser` 0.18 does not handle `FUSE_INTERRUPT`,
   so the request ends at its timeout. `SIGKILL` works at once.
 - Shared writable `mmap` works when the program writes through the mapping and then

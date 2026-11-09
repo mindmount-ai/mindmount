@@ -71,7 +71,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-08 | Medium | server | **Fixed** (wave 3). No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
 | B-09 | Medium | server | **Fixed** (wave 3). Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
 | B-10 | Medium | server | **Fixed** (wave 3). `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
-| B-11 | Medium | server | Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
+| B-11 | Medium | server | **Fixed** (wave 4). Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
 | B-12 | Medium | server | `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
 | B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
 | B-14 | Medium | server | The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
@@ -483,6 +483,8 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 - confidence: medium (impact depends on deployment memory)
 
 ### B-11: Folder delete loads and audits an unbounded subtree in one transaction
+
+**Status:** fixed in wave 4 (this commit): `subtree` reads at most `max_subtree_nodes + 1` rows and delete and move answer `too_large` past the cap (default 100000; the mount keeps `EFBIG`); `it::folders::a_subtree_over_the_cap_is_too_large_to_delete_or_move`.
 
 **Where now:** Folder delete loads and audits an unbounded subtree in one tx. `server/src/store/folders.rs:144-150` (`subtree`, `check_subtree_writable`, `links_into_from_outside`, `delete_subtree`, `record_folder_delete`). `store/subtree.rs:41-60` (`fetch_all`, no LIMIT). Move has the same pattern at `store/moves.rs:377`
 

@@ -382,7 +382,11 @@ pub struct ListingLimits {
     pub tree_max_depth: u32,
     pub tree_per_dir: usize,
     pub tree_max_entries: usize,
+    pub max_subtree_nodes: usize,
 }
+
+/// Nodes a folder delete or move may touch in one transaction.
+const MAX_SUBTREE_NODES: usize = 100_000;
 
 impl Default for ListingLimits {
     fn default() -> Self {
@@ -392,16 +396,18 @@ impl Default for ListingLimits {
             tree_max_depth: 10,
             tree_per_dir: 20,
             tree_max_entries: 500,
+            max_subtree_nodes: MAX_SUBTREE_NODES,
         }
     }
 }
 
 impl ListingLimits {
-    fn positive_limits(&self) -> [NamedLimit; 3] {
+    fn positive_limits(&self) -> [NamedLimit; 4] {
         [
             ("list_max", widen(self.list_max)),
             ("tree_max_depth", u64::from(self.tree_max_depth)),
             ("tree_max_entries", widen(self.tree_max_entries)),
+            ("max_subtree_nodes", widen(self.max_subtree_nodes)),
         ]
     }
 
@@ -776,7 +782,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 38] = [
+        const KEYS: [&str; 39] = [
             "max_file_bytes",
             "inline_text_max_bytes",
             "edit_blob_max_bytes",
@@ -815,6 +821,7 @@ mod tests {
             "upload_slot_wait_secs",
             "buffered_body_concurrency",
             "buffered_body_wait_secs",
+            "max_subtree_nodes",
         ];
         const FIRST_VALUE: usize = 101;
         Jail::expect_with(|jail| {
@@ -862,6 +869,7 @@ mod tests {
             assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(136));
             assert_eq!(limits.batch.buffered_body_concurrency, 137);
             assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(138));
+            assert_eq!(limits.listing.max_subtree_nodes, 139);
             Ok(())
         });
     }
@@ -889,7 +897,7 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 25] = [
+        const POSITIVE: [&str; 26] = [
             "max_file_bytes",
             "upload_part_bytes",
             "upload_parts_in_flight",
@@ -906,6 +914,7 @@ mod tests {
             "list_max",
             "tree_max_depth",
             "tree_max_entries",
+            "max_subtree_nodes",
             "search_max_scopes",
             "glob_max",
             "grep_max",
