@@ -108,7 +108,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-45 | Low | testkit/server | `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
 | B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
 | B-47 | Low | workspace | Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
-| B-48 | Low | workspace | `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
+| B-48 | Low | workspace | **Fixed** (wave 2). `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
 | B-49 | Low | workspace | **Fixed** (wave 2). No `[workspace.dependencies]`; versions repeated per crate and already drifting | Versions drift (`uuid` 1.28 vs 1.29). |
 | B-50 | Low | workspace | **Fixed** (wave 2). CI builds without `--locked` (four cargo commands) | CI can test other dependency versions than `Cargo.lock`. |
 | B-51 | Low | mount | `std::sync::Mutex` poisoning wedges the mount after one panic; theme 3 recorded "poison means a bug, fail loudly" in `core/tables.rs` | A panic does not kill the mount (tokio catches it, EIO), but every later op that touches the poisoned table fails with EIO. Needs a decision: keep the policy and close, or recover the lock or add `parking_lot`. |
@@ -1357,6 +1357,8 @@ _Source: first pass, `workspace.md`, [LOW]_
 - confidence: high
 
 ### B-48: `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack
+
+**Status:** fixed in wave 2 (this commit): `aws-sdk-s3` builds without its `rustls` default (keeping `default-https-client`; `aws-config` keeps its defaults), so rustls 0.21, hyper 0.14 and h2 0.3 leave the graph; test `it::local::migrate_installs_the_s3_lifecycle_rule`.
 
 **Where now:** aws-sdk default features pull a second HTTP/TLS stack. `crates/agent-fs-cli/Cargo.toml:13-14`, used only in `cli/src/lifecycle.rs:3-30`. `Cargo.lock` still has rustls 0.21.12 and 0.23.46, hyper 0.14.32 and 1.12.0
 

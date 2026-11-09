@@ -12,7 +12,9 @@ agent-fs-proto = { version = "0.1.0", path = "../agent-fs-proto" }
 agent-fs-server = { version = "0.1.0", path = "../agent-fs-server" }
 anyhow.workspace = true
 aws-config = "1.13.0"
-aws-sdk-s3 = "1.155.0"
+# Its defaults minus `rustls`, which adds a legacy hyper 0.14 / rustls 0.21 client next to
+# the hyper 1 / rustls 0.23 one (`default-https-client`) everything else uses.
+aws-sdk-s3 = { version = "1.155.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 base64.workspace = true
 chrono.workspace = true
 clap = { version = "4.6.7", features = ["derive", "env"] }
