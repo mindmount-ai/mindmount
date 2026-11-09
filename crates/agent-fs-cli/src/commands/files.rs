@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use agent_fs_client::Client;
 use agent_fs_client::reqwest::Body;
+use agent_fs_client::{Client, WriteOptions};
 use agent_fs_proto::api::{
     DeleteFolderResponse, EditRequest, LookupRequest, LookupResponse, MoveResponse,
     SetMetadataRequest, TreeResponse,
@@ -102,6 +102,13 @@ pub enum MetaCommand {
     },
 }
 
+/// The length to send for a local file: only a regular file's. A FIFO, a process
+/// substitution (`/dev/fd/N`), a device or a `/proc` file reports a length of 0 or a
+/// meaningless one, so it is uploaded as stdin is, with an unknown length.
+fn known_length(metadata: &std::fs::Metadata) -> Option<u64> {
+    metadata.is_file().then_some(metadata.len())
+}
+
 fn parse_json(raw: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(raw).map_err(|error| format!("not JSON: {error}"))
 }
@@ -118,15 +125,29 @@ impl Respond for FileCommand {
             }
             Self::Cat { paths, at } => super::cat::cat(client, printer, paths, at).await,
             Self::Put { local, remote } => {
-                let body = if local.as_os_str() == STDIN_MARKER {
-                    Body::wrap_stream(ReaderStream::new(tokio::io::stdin()))
-                } else {
-                    let file = tokio::fs::File::open(&local)
-                        .await
-                        .with_context(|| format!("cannot open local file {}", local.display()))?;
-                    Body::wrap_stream(ReaderStream::new(file))
+                if local.as_os_str() == STDIN_MARKER {
+                    let body = Body::wrap_stream(ReaderStream::new(tokio::io::stdin()));
+                    return printer.print(&Written(client.put(&remote, body, None).await?));
+                }
+                let file = tokio::fs::File::open(&local)
+                    .await
+                    .with_context(|| format!("cannot open local file {}", local.display()))?;
+                let metadata = file
+                    .metadata()
+                    .await
+                    .with_context(|| format!("cannot read local file {}", local.display()))?;
+                let body = Body::wrap_stream(ReaderStream::new(file));
+                let written = match known_length(&metadata) {
+                    Some(length) => {
+                        let opts = WriteOptions {
+                            content_length: Some(length),
+                            ..WriteOptions::default()
+                        };
+                        client.put_with(&remote, body, &opts).await?
+                    }
+                    None => client.put(&remote, body, None).await?,
                 };
-                printer.print(&Written(client.put(&remote, body, None).await?))
+                printer.print(&Written(written))
             }
             Self::Mv {
                 from,
@@ -313,6 +334,15 @@ mod tests {
 
     use super::*;
     use crate::output::tests::{assert_json_round_trip, entry_wire, noticed};
+
+    #[test]
+    fn only_a_regular_file_has_a_known_length() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"hello").unwrap();
+        assert_eq!(known_length(&file.as_file().metadata().unwrap()), Some(5));
+        let device = std::fs::metadata("/dev/null").unwrap();
+        assert_eq!(known_length(&device), None);
+    }
 
     #[test]
     fn ls_prints_kind_size_and_name() {

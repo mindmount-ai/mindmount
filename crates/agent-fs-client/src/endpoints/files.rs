@@ -11,6 +11,7 @@ use reqwest::header::HeaderMap;
 use reqwest::{Method, Response, StatusCode};
 use uuid::Uuid;
 
+use crate::body_end::BodyEnd;
 use crate::error::{ClientError, Result};
 use crate::transport::{Call, Client, IdempotentExt, Retry, read_body};
 
@@ -129,7 +130,9 @@ impl Client {
     }
 
     /// Uploads `body` under `opts`. A streamed body (`Body::wrap_stream`) is sent once; a
-    /// `Bytes` body is retried when the write is keyed.
+    /// `Bytes` body is retried when the write is keyed. A body of known length is answered
+    /// within its length deadline; one of unknown length within `request_timeout` after it
+    /// ends.
     pub async fn put_with(
         &self,
         path: &FsPath,
@@ -139,7 +142,13 @@ impl Client {
         let length = opts
             .content_length
             .or_else(|| body.as_bytes().map(|bytes| bytes.len() as u64));
-        let builder = opts.apply(self.request(Method::PUT, &file_url(path)).body(body));
+        let request = self.request(Method::PUT, &file_url(path));
+        if length.is_none() {
+            let (body, ended) = BodyEnd::new(body);
+            let builder = opts.apply(request.body(reqwest::Body::wrap(body)));
+            return self.send_streamed_upload(builder, ended).await;
+        }
+        let builder = opts.apply(request.body(body));
         self.json(builder, Call::upload(opts.retry(), length)).await
     }
 

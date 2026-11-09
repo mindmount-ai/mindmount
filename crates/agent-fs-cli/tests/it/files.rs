@@ -1,3 +1,6 @@
+use agent_fs_proto::path::FsPath;
+use agent_fs_proto::types::EntryMeta;
+
 use crate::harness::Fs;
 
 #[tokio::test]
@@ -157,4 +160,78 @@ async fn versions_with_more_print_a_notice() {
         "{}",
         listed.stderr
     );
+}
+
+/// A raw HTTP server for one request: it records the request head, reads the body in either
+/// framing (`content-length` bytes or chunks up to the last one), then answers `200` with an
+/// entry's JSON. Returns its URL and the head, once the request has been answered.
+async fn records_one_request_head() -> (String, tokio::task::JoinHandle<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const HEAD_END: &[u8] = b"\r\n\r\n";
+    const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let head_len = loop {
+            if let Some(at) = received.windows(HEAD_END.len()).position(|w| w == HEAD_END) {
+                break at + HEAD_END.len();
+            }
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "the connection closed inside the request head");
+            received.extend_from_slice(&buffer[..read]);
+        };
+        let head = String::from_utf8_lossy(&received[..head_len]).to_lowercase();
+        let content_length = head.lines().find_map(|line| {
+            line.strip_prefix("content-length:")
+                .map(|value| value.trim().parse::<usize>().unwrap())
+        });
+        let body_complete = |body: &[u8]| match content_length {
+            Some(length) => body.len() >= length,
+            None => body.ends_with(LAST_CHUNK),
+        };
+        while !body_complete(&received[head_len..]) {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "the connection closed inside the request body");
+            received.extend_from_slice(&buffer[..read]);
+        }
+        let entry = EntryMeta::implicit_dir(FsPath::parse("/r.txt").unwrap(), true);
+        let json = serde_json::to_string(&entry).unwrap();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{json}",
+            json.len()
+        );
+        socket.write_all(answer.as_bytes()).await.unwrap();
+        head
+    });
+    (url, served)
+}
+
+/// A local file has a known length: `put` sends it as `Content-Length`, which also gives the
+/// upload its deadline (B-02).
+#[tokio::test]
+async fn put_of_a_local_file_sends_its_length() {
+    let local = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(local.path(), b"hello").unwrap();
+    let (url, served) = records_one_request_head().await;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_agent-fs"))
+        .env_remove("AGENT_FS_TOKEN")
+        .env_remove("AGENT_FS_SERVER")
+        .env_remove("AGENT_FS_TENANT")
+        .args(["--server", &url, "put"])
+        .arg(local.path())
+        .arg("/r.txt")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let head = served.await.unwrap();
+    assert!(head.contains("\r\ncontent-length: 5\r\n"), "{head}");
 }

@@ -62,7 +62,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | ID | Severity | Area | Bug | Effect on the system |
 |---|---|---|---|---|
 | B-01 | Medium | CLI | **Fixed** (wave 5). `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `agent-fs cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
-| B-02 | Medium | CLI | CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
+| B-02 | Medium | CLI | **Fixed** (wave 5). CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
 | B-03 | Medium | proto/server | **Fixed** (wave 3). Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
 | B-04 | Medium | mount | Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
 | B-05 | Medium | mount | A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
@@ -188,6 +188,8 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 - confidence: high
 
 ### B-02: CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away
+
+**Status:** fixed in wave 5 (this commit): `put` of a local file sends `Content-Length` (length deadline); an upload of unknown length must be answered within `request_timeout` after its body ends; `agent-fs-cli it::files::put_of_a_local_file_sends_its_length`, `it::client::an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end`.
 
 **Where now:** CLI `put` streams with unknown length, no deadline. `cli/src/commands/files.rs:~118-127` `Body::wrap_stream(ReaderStream::new(file))`, `client.put(&remote, body, None)`. `client/src/endpoints/files.rs:84-110` `put`/`put_with`. `transport.rs:222-226` (`length.map(..)`, so `None` gives no timeout), `:232` header deadline is `None` for `Upload`
 

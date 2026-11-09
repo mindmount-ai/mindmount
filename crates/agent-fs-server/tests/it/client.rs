@@ -595,6 +595,80 @@ async fn an_upload_may_take_longer_than_the_stall_timeout_to_be_answered() {
     assert!(started.elapsed() > Duration::from_millis(500));
 }
 
+/// A raw HTTP server that reads a request's head and its chunked body up to the last chunk,
+/// then answers nothing for 5 s. Returns its URL.
+async fn answers_nothing_after_the_body() -> String {
+    use tokio::io::AsyncReadExt;
+    const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !received.ends_with(LAST_CHUNK) {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => received.extend_from_slice(&buffer[..read]),
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    url
+}
+
+/// An upload of unknown length (stdin) has no total deadline, but once its body has ended
+/// the answer must come within `request_timeout` (B-02).
+#[tokio::test]
+async fn an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end() {
+    let url = answers_nothing_after_the_body().await;
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let body = reqwest::Body::wrap_stream(futures::stream::iter([Ok::<_, std::io::Error>(
+        bytes::Bytes::from_static(b"hello"),
+    )]));
+    let put = tokio::time::timeout(Duration::from_secs(2), fs.put(&p("/a"), body, None))
+        .await
+        .expect("the answer deadline after the body ends");
+    assert!(matches!(put, Err(ClientError::Timeout)), "{put:?}");
+}
+
+/// The answer deadline of an upload of unknown length starts when its body ends: a body that
+/// pauses for longer than `request_timeout` (a slow pipe into `put -`) is sent to its end.
+#[tokio::test]
+async fn a_slow_stream_upload_is_not_cut_before_its_end() {
+    use futures::StreamExt;
+    let app = Router::new().fallback(|body: axum::body::Bytes| async move {
+        if body.as_ref() != b"hello" {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        axum::Json(agent_fs_proto::types::EntryMeta::implicit_dir(
+            p("/a"),
+            true,
+        ))
+        .into_response()
+    });
+    let url = serve(app).await;
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(200),
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let parts = [(Duration::ZERO, "he"), (Duration::from_millis(400), "llo")];
+    let body = futures::stream::iter(parts).then(|(pause, part)| async move {
+        tokio::time::sleep(pause).await;
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes()))
+    });
+    fs.put(&p("/a"), reqwest::Body::wrap_stream(body), None)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn conditional_and_ranged_reads() {
     let app = TestApp::spawn().await;

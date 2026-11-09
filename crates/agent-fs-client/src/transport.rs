@@ -9,6 +9,7 @@ use bytes::Bytes;
 use reqwest::header::HeaderMap;
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::auth::{Auth, AuthState, TokenFile};
@@ -70,8 +71,9 @@ pub(crate) enum Deadline {
     Metadata,
     /// The whole attempt within `search_timeout`.
     Search,
-    /// The whole attempt within `request_timeout` plus `length` at the minimum upload rate;
-    /// unbounded when the length is unknown.
+    /// The whole attempt within `request_timeout` plus `length` at the minimum upload rate.
+    /// When the length is unknown, unbounded while the body is still being sent; then the
+    /// answer within `request_timeout` (`Client::send_streamed_upload`).
     Upload { length: Option<u64> },
     /// The headers, and then each body chunk, within `stall_timeout`.
     Stall,
@@ -387,6 +389,38 @@ impl Client {
             .await
             .unwrap_or_default();
         Err(ClientError::from_response(status, &body))
+    }
+
+    /// Sends an upload of unknown length once, with no deadline while its body is being sent
+    /// (a slow pipe is not cut), and then requires the answer within `request_timeout` of
+    /// `ended`, the body's end: a server that never answers cannot hold the caller. Not
+    /// retried, since the body cannot be sent again.
+    pub(crate) async fn send_streamed_upload<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+        ended: oneshot::Receiver<()>,
+    ) -> Result<T> {
+        let mut request = builder.build()?;
+        AuthState::new(self.token_file.as_deref()).apply(&mut request)?;
+        let answer_deadline = async {
+            // A dropped sender also means the body is over.
+            let _ = ended.await;
+            tokio::time::sleep(self.config.request_timeout).await;
+        };
+        let response = tokio::select! {
+            response = self.http.execute(request) => response?,
+            () = answer_deadline => return Err(ClientError::Timeout),
+        };
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = read_body(response, self.config.stall_timeout).await?;
+        let answer = Buffered {
+            status,
+            headers,
+            body,
+        }
+        .checked()?;
+        serde_json::from_slice(&answer.body).map_err(decode_error::<T>)
     }
 
     pub(crate) async fn json<T: DeserializeOwned>(

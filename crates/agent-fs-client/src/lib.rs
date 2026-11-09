@@ -2,6 +2,7 @@
 //! unencoded `FsPath`; errors are the server's JSON `ApiError` body.
 
 mod auth;
+mod body_end;
 mod config;
 mod endpoints;
 mod error;
