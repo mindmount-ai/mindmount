@@ -680,6 +680,9 @@ access to a folder also hides its history.
   cannot read is redacted: the path is returned as `null` with `"redacted": true`. A
   move into a restricted folder therefore shows that a file left, not where it went.
 - **`acl` and `policy` rows** are visible to `fs:admin` only.
+  A `policy` row's context says what happened to the anchor: `snapshots` for a set,
+  `created_for_link` or `created_for_acl` for an anchor created by a link or an ACL,
+  `deleted` for a removal.
 - **Snapshots** are bound to a node, not a path:
   - `GET /v1/files/{path}?at_change={id}` succeeds only if `id` is a snapshot of the node
     currently at `path`. Otherwise the answer is `not_found`, even if the path once held a

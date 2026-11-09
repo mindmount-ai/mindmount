@@ -540,3 +540,46 @@ async fn readable_ids_respect_the_token_paths() {
     let admin_everywhere = readable_ids_with_token(&app, &unrestricted).await;
     assert!(admin_everywhere.all);
 }
+
+/// `set_acl` on a path with no node creates an anchor; the audit trail records its
+/// creation as well as its later removal.
+#[tokio::test]
+async fn an_anchor_created_by_set_acl_is_audited() {
+    let app = TestApp::spawn().await;
+    assert_eq!(
+        set_acl(&app, "/team", vec![user("alice", false)])
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op = 'policy' AND path = '/team'
+             AND context->>'created_for_acl' = 'true'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes p JOIN changes a ON a.path = p.path
+             WHERE p.op = 'policy' AND a.op = 'acl' AND p.path = '/team' AND p.id < a.id"
+        )
+        .await,
+        1,
+        "the policy row comes before the acl row"
+    );
+    let removed = acl_query(&app.root(), Method::DELETE, "/team").await;
+    assert_eq!(removed.status(), 204);
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE op = 'policy' AND path = '/team'
+             AND context->>'deleted' = 'true'"
+        )
+        .await,
+        1
+    );
+}

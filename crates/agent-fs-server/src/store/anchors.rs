@@ -45,6 +45,8 @@ pub(crate) enum AnchorChange {
     Set { snapshots: SnapshotPolicy },
     /// Created to be the target of a new link.
     CreatedForLink,
+    /// Created by `PUT /v1/acl` on a path with no node.
+    CreatedForAcl,
     /// Removed, by `DELETE /v1/anchors` or as an unused former carrier.
     Deleted,
 }
@@ -52,26 +54,30 @@ pub(crate) enum AnchorChange {
 impl AnchorChange {
     /// The audit fields that say what happened to the anchor.
     fn fields(self) -> AnchorAuditFields {
-        let (snapshots, created_for_link, deleted) = match self {
-            Self::Set { snapshots } => (Option::<bool>::from(snapshots), false, false),
-            Self::CreatedForLink => (None, true, false),
-            Self::Deleted => (None, false, true),
+        let (snapshots, created_for_link, created_for_acl, deleted) = match self {
+            Self::Set { snapshots } => (Option::<bool>::from(snapshots), false, false, false),
+            Self::CreatedForLink => (None, true, false, false),
+            Self::CreatedForAcl => (None, false, true, false),
+            Self::Deleted => (None, false, false, true),
         };
         AnchorAuditFields {
             snapshots,
             created_for_link,
+            created_for_acl,
             deleted,
         }
     }
 }
 
-/// An anchor change as its `policy` row's context records it; the two flags are left out
+/// An anchor change as its `policy` row's context records it; the three flags are left out
 /// when false.
 #[derive(Serialize)]
 struct AnchorAuditFields {
     snapshots: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     created_for_link: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    created_for_acl: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     deleted: bool,
 }

@@ -100,7 +100,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-37 | Low | server | `put_settings` changes are not audited | No record of who changed tenant settings. A log line needs no migration; an audit row needs a migration and a new `ChangeOp`. |
 | B-38 | Low | server | **Fixed** (wave 4). `delete_file_locked` writes one audit row per incoming link (N+1) | One statement (round trip) per link inside the locked delete transaction. The audit rows themselves are required. |
 | B-39 | Low | server | **Fixed** (wave 1). Readable-carrier membership is a linear scan, repeated for each row or link (now centralised in `Readable::allows`) | Reads get slower as a user's ACL entries grow. |
-| B-40 | Low | server | An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
+| B-40 | Low | server | **Fixed** (wave 4). An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
 | B-41 | Low | server | **Fixed** (wave 4). Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
 | B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 412 instead of a new run. |
 | B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
@@ -1200,6 +1200,8 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 - confidence: medium (the cost appears only with many carriers)
 
 ### B-40: An anchor created by `set_acl` has no `policy` creation row, but its removal gets one
+
+**Status:** fixed in wave 4 (this commit): `set_acl` audits a `policy` row with `created_for_acl` when it creates the anchor; `it::acl::an_anchor_created_by_set_acl_is_audited`.
 
 **Where now:** `set_acl` anchor creation has no policy row; removal does. `server/src/store/acl.rs:73-106` `make_carrier_locked` (insert at `:90-101`), `:276-326` `set_acl` (only the `acl` row), `:328-376` `remove_acl` (`AnchorChange::Deleted` at `:356-370`). `store/anchors.rs:42-49` `AnchorChange`
 
