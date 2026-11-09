@@ -1,4 +1,5 @@
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 
 use agent_fs_client::{WriteCondition, reqwest};
@@ -32,8 +33,12 @@ impl MountCore {
     ) -> Result<(Entry, Opened), Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
+        // Held until the new file is in the table (spec "Lock order"), so a rename of a
+        // folder above it never runs between resolving the parent's path and the create.
+        let _pass = self.pass_for(parent).await?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
+        self.check_parent_writable(&parent_path)?;
         let path = parent_path.join(name)?;
 
         let buffer = self.new_buffer(&path)?;
@@ -162,6 +167,12 @@ impl MountCore {
         if mode.truncate {
             self.truncate_buffer(inode, state, 0).await?;
         } else if mode.read {
+            // The InodeLock is held, so an append with an unknown result is settled here the
+            // way `truncate_buffer` settles it; `switch_to_whole` would refuse it with `EIO`.
+            // A lost whole-file save is not: its buffer already holds everything.
+            if state.is_appending() && state.pending().is_some() {
+                self.commit(inode, state).await?;
+            }
             self.switch_to_whole(state).await?;
         }
         state.join_handle();
@@ -215,7 +226,8 @@ impl MountCore {
     /// Fills `buffer` with the first `len` bytes of version `etag`: from the content cache when
     /// that version is cached, else as version-pinned ranges of `range_chunk_bytes` (1 MiB)
     /// written straight to the temp file — memory stays bounded whatever the file size
-    /// (Concurrency model rule 6). A version that changed meanwhile fails with `ESTALE`.
+    /// (Concurrency model rule 6). A version that changed meanwhile, or a range answered with
+    /// another length than asked, fails with `ESTALE`.
     pub(crate) async fn load_into(
         &self,
         path: &FsPath,
@@ -229,9 +241,9 @@ impl MountCore {
             return Ok(());
         }
         if let Some((node, version)) = etag.current_version()
-            && let Some(mut file) = self.inner.content.get(&ContentKey::whole(node, version))
+            && let Some(file) = self.inner.content.get(&ContentKey::whole(node, version))
         {
-            return buffer.copy_from(&mut file, len).map_err(local);
+            return buffer.append_file(file, len).await.map_err(local);
         }
         let step = self.inner.config.range_chunk_bytes;
         let mut start = 0;
@@ -245,9 +257,54 @@ impl MountCore {
                 .map_err(|error| {
                     self.remote_failure(Op::Load, path, &error, RecordOnFailure::DropIfStale)
                 })?;
+            if let Err(mismatch) = check_range_answer(&(start..end), chunk.len()) {
+                self.inner.meta.lock().invalidate(path);
+                return Err(self.log_failure(
+                    Op::Load,
+                    path,
+                    Errno::ESTALE,
+                    &format!(
+                        "range {start}..{end} answered {} bytes, expected {}",
+                        mismatch.received, mismatch.expected
+                    ),
+                ));
+            }
             buffer.write_at(start, &chunk).map_err(local)?;
             start = end;
         }
         Ok(())
+    }
+}
+
+/// A range answer whose length is not the length asked for.
+struct RangeMismatch {
+    expected: u64,
+    received: u64,
+}
+
+/// A range answer must be exactly the bytes asked for: any other length means the version is
+/// not the size the buffer expects, so its bytes would land at the wrong offsets.
+fn check_range_answer(requested: &Range<u64>, received: usize) -> Result<(), RangeMismatch> {
+    let expected = requested.end - requested.start;
+    match u64::try_from(received) {
+        Ok(received) if received == expected => Ok(()),
+        Ok(received) => Err(RangeMismatch { expected, received }),
+        Err(_) => Err(RangeMismatch {
+            expected,
+            received: u64::MAX,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_range_answer_of_another_length_is_stale() {
+        assert!(check_range_answer(&(0..10), 10).is_ok());
+        let short = check_range_answer(&(1_048_576..2_097_152), 4).unwrap_err();
+        assert_eq!((short.expected, short.received), (1_048_576, 4));
+        assert!(check_range_answer(&(0..10), 11).is_err());
     }
 }

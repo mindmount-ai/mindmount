@@ -7,6 +7,7 @@ mod namespace;
 mod own_changes;
 mod prefetcher;
 mod read;
+mod rename_gate;
 mod rename_plan;
 mod shutdown;
 mod tables;
@@ -18,6 +19,7 @@ pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
+use rename_gate::{PathPass, RenameGate};
 pub use shutdown::ShutdownReport;
 use tables::{HandleTable, Inodes, Metadata};
 pub(crate) use virtual_node::VirtualNode;
@@ -85,6 +87,8 @@ pub(crate) struct Inner {
     /// A background refresh of the root's record is in flight (see `getattr_root`).
     pub refreshing_root: AtomicBool,
     pub released_writes: ReleasedWrites,
+    /// Spec "Lock order": saves and creates below a path being renamed wait for the rename.
+    pub renames: RenameGate,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -135,7 +139,10 @@ impl MountCore {
             remote: Remote::new(client, config.max_in_flight),
             notifier,
             inodes: Inodes::new(InodeTable::new(config.root.clone())),
-            meta: Metadata::new(MetaCache::new(config.metadata_freshness)),
+            meta: Metadata::new(MetaCache::new(
+                config.metadata_freshness,
+                config.root.clone(),
+            )),
             errors: ErrorLog::new(config.error_log_capacity),
             next_fh: AtomicU64::new(1),
             handles: HandleTable::default(),
@@ -150,6 +157,7 @@ impl MountCore {
             ),
             refreshing_root: AtomicBool::new(false),
             released_writes: ReleasedWrites::default(),
+            renames: RenameGate::default(),
             config,
         };
         Ok(Self {
@@ -168,6 +176,24 @@ impl MountCore {
 
     pub(crate) async fn lock_inodes(&self, inos: &[Ino]) -> Vec<InodeGuard> {
         self.inner.locks.lock_all(inos).await
+    }
+
+    /// A pass for a save or create at `ino`'s path, taken before its InodeLock (spec "Lock
+    /// order"): it waits while a rename at or above that path is in flight. A rename may move
+    /// the inode during the wait, so the pass is taken again until it names the inode's
+    /// current path. An orphan or a virtual node is never uploaded and needs none.
+    pub(crate) async fn pass_for(&self, ino: Ino) -> Result<Option<PathPass>, Errno> {
+        loop {
+            let path = match self.binding(ino) {
+                Binding::Live { path, .. } => path,
+                Binding::Orphaned | Binding::Virtual(_) => return Ok(None),
+                Binding::Unknown => return Err(Errno::ENOENT),
+            };
+            let pass = self.inner.renames.pass(&path).await;
+            if self.path_of(ino).is_ok_and(|now| now == path) {
+                return Ok(Some(pass));
+            }
+        }
     }
 
     /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.
@@ -284,9 +310,16 @@ impl MountCore {
         Attr::new(ino, kind, size, SystemTime::now(), true, self.owner())
     }
 
-    /// The attributes of a record (assigning the inode), without storing it.
+    /// The attributes of a record (assigning the inode), without storing it. A local entry
+    /// of another kind at `path` wins (`InodeTable::ino_for`): its own attributes are returned,
+    /// so the kernel never sees its number with another type.
     pub(crate) fn attr_of(&self, path: &FsPath, meta: &EntryMeta) -> Attr {
         let ino = self.inner.inodes.lock().ino_for(path, Kind::of(meta));
+        if let Some(local) = self.local_entry(path)
+            && local.attr.kind != Kind::of(meta)
+        {
+            return local.attr;
+        }
         let text = meta
             .link_target
             .as_ref()
@@ -329,11 +362,16 @@ impl MountCore {
     /// A fresh record, or `stat` (whose answer is stored). `Ok(None)` only for a real `404`.
     /// An answer older than this mount's own change of the path is asked for again once.
     /// A path the server has needs no keeping (`keep_emptied_folder`), nor do the folders
-    /// above it: server truth wins.
+    /// above it: server truth wins. Those folders are on the server too, so a local one among
+    /// them is listed from it and refuses `rmdir` from now on.
     pub(crate) async fn fetch_meta(&self, path: &FsPath) -> Result<Option<EntryMeta>, Errno> {
         let meta = self.fetch_record(path).await?;
         if meta.is_some() {
-            self.inner.inodes.lock().forget_emptied_up_to(path);
+            let mut inodes = self.inner.inodes.lock();
+            inodes.forget_emptied_up_to(path);
+            for folder in path.ancestors() {
+                inodes.mark_folder_on_server(&folder);
+            }
         }
         Ok(meta)
     }
@@ -376,6 +414,25 @@ impl MountCore {
             }
         }
         unreachable!("the last attempt returns")
+    }
+
+    /// A create or mkdir in a folder whose fresh record says `can_write: false` is `EACCES` at
+    /// once, for root too: the server would refuse the upload, and a later save must not be
+    /// the first to tell. A local folder or one without a fresh record is not refused here.
+    pub(crate) fn check_parent_writable(&self, parent: &FsPath) -> Result<(), Errno> {
+        if self.local_entry(parent).is_some() {
+            return Ok(());
+        }
+        let read_only = self
+            .inner
+            .meta
+            .lock()
+            .fresh(parent)
+            .is_some_and(|meta| !meta.can_write);
+        if read_only {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
     }
 
     /// Entries that exist only in this mount (local folders, pending creates).

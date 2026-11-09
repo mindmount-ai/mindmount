@@ -17,8 +17,11 @@ impl MountCore {
     pub async fn mkdir(&self, parent: Ino, name: &str) -> Result<Entry, Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
+        // Held until the folder is in the table (spec "Lock order").
+        let _pass = self.pass_for(parent).await?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
+        self.check_parent_writable(&parent_path)?;
         let path = parent_path.join(name)?;
         if self.local_entry(&path).is_some()
             || self.fetch_meta(&path).await?.is_some()
@@ -168,6 +171,9 @@ impl MountCore {
             return Err(Errno::EINVAL);
         }
 
+        // Spec "Lock order": held until the inode table names the new paths, so a save or
+        // create below `from` that starts after the lock set is computed waits for the move.
+        let _root = self.inner.renames.begin_rename(&from).await;
         let (source_ino, target_ino) = {
             let inodes = self.inner.inodes.lock();
             (inodes.find(&from), inodes.find(&to))

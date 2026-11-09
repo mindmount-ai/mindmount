@@ -162,7 +162,9 @@ removes its own folder.
   transport errors return an error and are never cached as absence.
 - Every stat, list and subtree-read result fills a per-inode **metadata record**: kind,
   size, mtime, ETag, version, `can_write`, node id, link target. Records are fresh for
-  1 s, counted from when their request was sent.
+  1 s, counted from when their request was sent. Records whose request was sent more
+  than 120 s ago (or the freshness window, if longer) are dropped from memory, whether
+  used since or not; the mount root's never is.
 - **Newest answer wins.** An answer is dropped when the record already held was asked for
   later, or when this mount changed the path (a save, create, unlink or rename, or a
   rename of a folder above it) after the request was sent. Otherwise a listing generated
@@ -175,6 +177,19 @@ removes its own folder.
   version, so `mtime` can differ across mounts and moves once on remount.
 - An unlinked or replaced file that is still open answers `getattr` from its inode (the
   last attributes reported, with its buffer's size), never by its old path.
+- **Inode numbers are never reused.** A path that changes kind (a file replaced by a folder
+  on another client, or the reverse) gets a new number; the old inode is an orphan for its
+  open handles, and a folder's children are orphaned with it. The kernel treats a number
+  that comes back with another type as corruption and fails every handle on it with `EIO`.
+  The mount root keeps its number. A local folder or a file not uploaded yet keeps its
+  number and kind whatever a listing reports at its path (local entries win, as in
+  `lookup`): its unsaved data stays, and the conflict surfaces when it is saved. A server
+  folder that the server now reports as a file while a file not uploaded yet lies below
+  it is kept as a local folder, with the folders down to that file, so the file stays
+  readable by name: copy it elsewhere (`cp`) and close it to save its contents (a rename
+  first uploads it, which the server refuses). Once no such file is left below (closed,
+  saved or removed), the folder is the server's again and the next lookup shows the
+  server's file under a new number.
 - A listing never answers "not found" for a name that was not looked up.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
@@ -192,6 +207,12 @@ removes its own folder.
     (`notify_inval_inode`), so a reader never sees new bytes cut to an old size. (A
     conditional `GET` before the size check could download a grown file whole into
     memory.)
+  - The whole `GET` carries `If-Match` with the record's ETag (none when the record has
+    none), so it never returns a version the size check did not see. A file that changed
+    since its record (even a fresh one: another writer can save between `stat` and `GET`)
+    answers `412`: the record and the kernel's cached size are dropped, and the open
+    re-stats once and decides again, so a file now large switches to ranged reads. A
+    second `412` fails the open with `ESTALE`, logged.
 - **Large files** (> 8 MiB) fetch nothing on open. Reads become `Range` requests in
   1 MiB chunks, cached per chunk under the same version key. A sequential reader keeps
   `read_ahead_chunks` (4) chunks fetched ahead of it. Each chunk is fetched once:
@@ -261,6 +282,14 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   So two concurrent opens share one buffer, an upload never goes to a name that a rename
   is changing, and an `unlink` racing a new file's first upload deletes the uploaded file
   rather than leaving it behind. Reads and writes into the buffer do not take this lock.
+- **Lock order.** A rename registers its source as an in-flight root before it computes
+  its lock set, waits for the saves and creates already running below it, then takes
+  InodeLocks. A save or create takes a path pass (it waits while a root is at or above its
+  path) before its InodeLock. Nothing waits for a root or a pass while holding an
+  InodeLock; a rename's own saves take no pass. Nothing takes a pass or starts a rename
+  while holding a pass: a nested pass would wait for a root that waits for the outer one.
+  `open_for_write` takes no pass: its commits only settle a pending append, which comes
+  only from a gated save or a state already in the rename's lock set.
 - **Append-only handles** (`O_APPEND`, as `>>` uses) do not load the content. They
   buffer only the new bytes and send them with the server's append operation. A handle
   that seeks or reads switches to the whole-file path (loading the content first).
@@ -279,7 +308,16 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
   - `release` still never uploads written data: a mapping written after the last close
     is discarded and logged, together with any truncate not yet saved.
-- After a successful upload, the new size, ETag and content go into the caches.
+- After a successful upload, the new size, ETag and content go into the caches. The
+  content copy runs in the background, so the new size and times are visible as soon as
+  the upload answers; a write during the copy leaves that version uncached. Copies of a
+  buffer (into the cache, into an upload body) read by position and never move the file
+  offset, which all its descriptors share, since two saves' copies may overlap; a copy
+  shorter than the saved size caches nothing, as a cached version is trusted unchecked.
+- **Large file work stays off the request threads.** Reading and hashing a buffer for its
+  upload, copying an append buffer into a whole-file one, and copies into or out of the
+  content cache run on Tokio's blocking pool: every kernel request is answered from the
+  runtime's workers, so a multi-gigabyte save must not stall `stat` or reads of other files.
 - **Buffers belong to the inode, not the path.**
   - `rename` of a file with open handles updates the inode's path; the next upload goes
     to the new path with the same base ETag.
@@ -334,6 +372,8 @@ on the same mount later read version 8, A's save succeeds against version 8.
 - `rename` to a name believed free uses `overwrite: false`; if someone created it in the
   meantime the move fails and the mount returns `ESTALE`.
 - A folder rename is a folder move.
+- A save or create at or below a path being renamed waits for the rename and then uses
+  the new path (see "Lock order").
 - Renaming onto a rejected name returns `EPERM`.
 
 ### Lost saves
@@ -371,6 +411,7 @@ its key, and the next `flush` or `fsync` sends under that same key:
   change), then any bytes written since, with a new key.
 A `rename` or `unlink` of the file first settles such an upload (a commit under the
 locks it already holds), because the server replays a key only for the same paths.
+An `O_RDWR` open of a file with such an unsettled append replays the append first, for the same reason.
 A false `ESTALE` from a lost response is therefore impossible, and later writes are never
 silently dropped by a replay. The retry needs the file to stay open: after the last
 close unsaved written data is discarded and listed in `/.agent-fs/errors` (see "When
@@ -397,10 +438,11 @@ uploads happen").
   client or mount vanishes, unless this mount removed something from it earlier and has
   not seen the folder on the server since; then it is kept too. A restart forgets the
   kept folders.
-- A local folder (kept, or made by `mkdir`) that a listing of its parent shows as a
-  server folder, because another client wrote inside it, is listed from the server from
-  then on. Until the parent is listed, the folder's own listing shows only this mount's
-  entries (`stat` of another client's file inside it works).
+- A local folder (kept, or made by `mkdir`) that the server lists as a folder in a
+  listing of its parent, because another client wrote inside it, is listed from the
+  server from then on; so is a local folder (and every local folder above it) once a
+  lookup finds an entry below it. Until then the folder's own listing shows only this
+  mount's entries.
 - `rmdir`: a local empty folder is forgotten; a server folder with files returns
   `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API). A folder that holds
   a kept empty folder is not empty. `rmdir` of a kept folder costs one `stat` while the
@@ -412,8 +454,17 @@ uploads happen").
 
 - Server links appear as **symlinks**, matching the server's `lstat`-style stat.
   `readlink` returns the target relative to the link's folder when the target is inside
-  the mount root; otherwise the symlink is dangling (choose `--root` to include link
-  targets).
+  the mount root.
+- A link whose target is outside the mount root (only possible with `--root`) must never
+  resolve on the host (owner decision H-2). An absolute server path would: the kernel
+  resolves it against the host's root, so `/etc/x` on the server would reach the host's
+  `/etc/x`. Its `readlink` text is instead relative and points into the status folder,
+  `[../…/].agent-fs/outside-root/<target without its leading slash>`, climbing one `..` per
+  folder between the mount root and the link. A link at `/l` under root `/r` to
+  `/elsewhere/x` reads `.agent-fs/outside-root/elsewhere/x`; one at `/a/b/l` reads
+  `../../.agent-fs/outside-root/elsewhere/x`. Lookups below the status folder answer
+  `ENOENT`, so the symlink always dangles while the server path stays visible. Choose a
+  wider `--root` to include link targets.
 - `symlink` and `link` (hard links) return `EPERM`: links are admin-managed.
 
 ### Permissions and modes
@@ -423,6 +474,9 @@ uploads happen").
 - With `default_permissions`, the kernel returns `EACCES` for writes to read-only entries
   without a request. A server `403` also returns `EACCES`; the server stays the
   authority.
+- `create` and `mkdir` in a folder whose fresh record says it is not writable answer
+  `EACCES` at once, for root too (the kernel skips mode bits for root), with no request.
+  A folder without a fresh record, or one local to the mount, is not refused here.
 - `chmod`, `chown` and timestamp changes succeed and are not stored, so `cp -p` and
   editors work.
 - **Ownership and access across containers.** The mount uses `allow_other` (allowed for
@@ -499,6 +553,10 @@ has no fixed capacity, and tools that check free space before writing then go ah
 
 ## Known limitations
 
+- The mount keeps an inode and a small per-file entry (`FileTable` facts) for every path
+  it has seen until it exits: FUSE `forget` is not honoured. Orphaned inodes (a path that
+  was replaced, or changed kind) keep their entry too. Metadata records are the exception:
+  they are pruned (see "Metadata"). A long-running mount over a large tree grows slowly.
 - The cold 50 MB read measures 0.36–0.43 s (116–141 MB/s), short of the ≥ 150 MB/s
   target (README "Mount benchmark" has the runs). Range requests no longer gate the
   reader (four chunks are read ahead); what remains is the kernel's read path: FUSE
@@ -506,8 +564,8 @@ has no fixed capacity, and tools that check free space before writing then go ah
   read is about 400 FUSE round trips of 128 KiB. A larger backing-device `read_ahead_kb`
   or larger FUSE reads (`max_pages`) would be needed; not done in v1.
 
-- A new file created inside a folder while that folder is being renamed can be saved
-  under the old folder path (misplaced, not lost).
+- A create inside an empty folder that a rename is replacing is not held back (only the
+  rename's source is).
 - A large file saved remotely while open: the mount answers the next chunk read with
   `ESTALE`, but ordinary (page-cached) reads surface it as `EIO`, because the kernel
   reports any failed page read as `EIO`. `O_DIRECT` reads surface `ESTALE`. Either way no

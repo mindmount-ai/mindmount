@@ -385,10 +385,11 @@ impl Remote {
         &self,
         path: &FsPath,
         if_none_match: Option<&ETag>,
+        if_match: Option<&ETag>,
     ) -> RemoteResult<Fetched> {
         self.call(
             RequestKind::Get,
-            self.client.get_if_changed(path, if_none_match),
+            self.client.get_if_changed(path, if_none_match, if_match),
         )
         .await
     }

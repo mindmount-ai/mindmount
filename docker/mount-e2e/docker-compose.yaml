@@ -73,6 +73,11 @@ services:
     command: ["--server", "http://agent-fs:7070", "mount", "/share/ro/fs", "--read-only", "--uid", "1000", "--gid", "1000"]
     healthcheck: { test: ["CMD", "cat", "/share/ro/fs/.agent-fs/status"], interval: 2s, retries: 60 }
     depends_on: [agent-fs]
+  mount-rooted:
+    <<: *mount
+    command: ["--server", "http://agent-fs:7070", "mount", "/share/rooted/fs", "--root", "/rooted", "--uid", "1000", "--gid", "1000"]
+    healthcheck: { test: ["CMD", "cat", "/share/rooted/fs/.agent-fs/status"], interval: 2s, retries: 60 }
+    depends_on: [agent-fs]
   runner:
     build: { context: ., dockerfile: runner.Dockerfile }
     command: ["sleep", "infinity"]
@@ -91,3 +96,4 @@ services:
       mount-a: { condition: service_healthy }
       mount-b: { condition: service_healthy }
       mount-ro: { condition: service_healthy }
+      mount-rooted: { condition: service_healthy }

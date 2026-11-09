@@ -135,3 +135,17 @@ def test_a_rename_onto_a_name_another_mount_created_meanwhile_is_estale(folder):
             pass
     assert get(f"{folder}/dst") == b"theirs"
     assert get(f"{folder}/src") == b"mine"
+
+
+def test_a_local_folder_shows_another_mounts_files_once_one_is_looked_up(folder):
+    put(f"{folder}/.keep", "")
+    os.mkdir(f"{MOUNT_A}{folder}/d")
+    os.mkdir(f"{MOUNT_B}{folder}/d")
+    with open(f"{MOUNT_B}{folder}/d/f", "w") as f:
+        f.write("x")
+    wait_until(lambda: get(f"{folder}/d/f") == b"x")
+    assert open(f"{MOUNT_A}{folder}/d/f").read() == "x"
+    assert os.listdir(f"{MOUNT_A}{folder}/d") == ["f"]
+    with pytest.raises(OSError) as raised:
+        os.rmdir(f"{MOUNT_A}{folder}/d")
+    assert raised.value.errno == errno.ENOTEMPTY

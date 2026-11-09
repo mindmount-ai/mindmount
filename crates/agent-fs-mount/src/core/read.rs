@@ -3,14 +3,14 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agent_fs_client::Fetched;
+use agent_fs_client::{ClientError, Fetched};
 use agent_fs_proto::ids::{ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
 
 use crate::attr::{Fh, Ino, Kind, OpenMode, Opened, file_size};
-use crate::buffer::WriteState;
+use crate::buffer::{WriteState, off_runtime};
 use crate::content::ContentKey;
 use crate::errno::{Errno, Op, errno_for};
 
@@ -20,6 +20,19 @@ use super::{
 };
 
 const RECORD_WITHOUT_VERSION: &str = "the record names no node, version or ETag";
+
+/// How many times `open` makes the small-or-large decision: on the record, then once more on
+/// a fresh `stat` when the whole `GET` finds the file changed since that record. A file that
+/// keeps changing fails with `ESTALE` rather than looping.
+const WHOLE_OPEN_ATTEMPTS: usize = 2;
+
+/// How a whole open ended.
+enum WholeOpen {
+    Opened(Opened),
+    /// The server answered `412` to `If-Match`: the file is no longer the version (and size)
+    /// the record describes.
+    Changed,
+}
 
 #[derive(Clone)]
 pub(crate) enum ReadSource {
@@ -63,21 +76,32 @@ impl MountCore {
             return Ok(Opened::fresh(fh));
         }
         let path = self.path_of(ino)?;
-        // A fresh record, else `stat`: it decides small vs large and pins ranged reads. A stale
-        // one could pin a large file to a version that is already gone, making the first read
-        // fail with a false `ESTALE`. (The kernel's own lookup or getattr right before `open`
-        // usually leaves a fresh record, so this rarely costs a request.)
-        let meta = self.existing_meta(&path).await?;
-        match Kind::of(&meta) {
-            Kind::Dir => return Err(Errno::EISDIR),
-            Kind::Symlink => return Err(Errno::ELOOP),
-            Kind::File => {}
+        for _ in 0..WHOLE_OPEN_ATTEMPTS {
+            // A fresh record, else `stat`: it decides small vs large and pins ranged reads. A
+            // stale one could pin a large file to a version that is already gone, making the
+            // first read fail with a false `ESTALE`. (The kernel's own lookup or getattr right
+            // before `open` usually leaves a fresh record, so this rarely costs a request.)
+            let meta = self.existing_meta(&path).await?;
+            match Kind::of(&meta) {
+                Kind::Dir => return Err(Errno::EISDIR),
+                Kind::Symlink => return Err(Errno::ELOOP),
+                Kind::File => {}
+            }
+            let size = file_size(&meta);
+            if size > self.inner.config.whole_file_max_bytes {
+                return self.open_ranged(ino, &meta, size);
+            }
+            match self.open_whole(ino, &path, &meta).await? {
+                WholeOpen::Opened(opened) => return Ok(opened),
+                WholeOpen::Changed => {
+                    // The record and the size the kernel got from it are wrong: decide again
+                    // on a fresh `stat` (a file now large opens by ranges).
+                    self.inner.meta.lock().invalidate(&path);
+                    self.inner.notifier.inval_inode(ino);
+                }
+            }
         }
-        let size = file_size(&meta);
-        if size > self.inner.config.whole_file_max_bytes {
-            return self.open_ranged(ino, &meta, size);
-        }
-        self.open_whole(ino, &path, &meta).await
+        Err(self.log_failure(Op::Read, &path, Errno::ESTALE, "changed during open"))
     }
 
     pub async fn read(&self, fh: Fh, offset: u64, size: u32) -> Result<Bytes, Errno> {
@@ -128,32 +152,51 @@ impl MountCore {
     }
 
     /// Spec "Content": a fresh record whose version is cached opens with no request;
-    /// otherwise `GET` with `If-None-Match`. `meta` is always fresh here (see `open`),
-    /// so a file that grew past `whole_file_max_bytes` never reaches this whole-body `GET`.
-    async fn open_whole(&self, ino: Ino, path: &FsPath, meta: &EntryMeta) -> Result<Opened, Errno> {
+    /// otherwise `GET` with `If-None-Match`. The record may be fresh yet older than the file
+    /// (another writer saved since), so the `GET` sends `If-Match` with the record's ETag: a
+    /// file that changed, possibly past `whole_file_max_bytes`, answers `412` (`Changed`)
+    /// instead of a body of a size the decision never saw. A record without an ETag sends no
+    /// `If-Match`.
+    async fn open_whole(
+        &self,
+        ino: Ino,
+        path: &FsPath,
+        meta: &EntryMeta,
+    ) -> Result<WholeOpen, Errno> {
         let recorded = ContentKey::whole_of(meta);
         if let (Some(key), Some(etag)) = (recorded, meta.etag.clone())
             && let Some(file) = self.inner.content.get(&key)
         {
-            return Ok(self.install_whole(ino, key, etag, file));
+            return Ok(WholeOpen::Opened(self.install_whole(ino, key, etag, file)));
         }
-        self.fetch_whole(ino, path, self.cached_whole(ino), recorded)
-            .await
+        self.fetch_whole(
+            ino,
+            path,
+            self.cached_whole(ino),
+            recorded,
+            meta.etag.as_ref(),
+        )
+        .await
     }
 
-    /// `GET`s the file, conditional on `cached` when given. `recorded` is the version the
-    /// metadata record describes: content of another version invalidates the record.
+    /// `GET`s the file, conditional on `cached` when given and pinned to `if_match` (the
+    /// record's ETag) when given. `recorded` is the version the metadata record describes:
+    /// content of another version invalidates the record.
     async fn fetch_whole(
         &self,
         ino: Ino,
         path: &FsPath,
         cached: Option<CachedWhole>,
         recorded: Option<ContentKey>,
-    ) -> Result<Opened, Errno> {
+        if_match: Option<&ETag>,
+    ) -> Result<WholeOpen, Errno> {
         let if_none_match = cached.as_ref().map(|cached| &cached.etag);
-        let (key, etag, file) = match self.get_whole(path, if_none_match).await? {
+        let Some(fetched) = self.get_whole(path, if_none_match, if_match).await? else {
+            return Ok(WholeOpen::Changed);
+        };
+        let (key, etag, file) = match fetched {
             Fetched::Content { bytes, etag } => {
-                self.store_whole(ino, path, recorded, &bytes, etag)?
+                self.store_whole(ino, path, recorded, bytes, etag).await?
             }
             Fetched::NotModified => {
                 let still_cached = cached.and_then(|CachedWhole { key, etag }| {
@@ -162,11 +205,12 @@ impl MountCore {
                 match still_cached {
                     Some(found) => found,
                     // Evicted between the check and the answer: fetch it plainly.
-                    None => match self.get_whole(path, None).await? {
-                        Fetched::Content { bytes, etag } => {
-                            self.store_whole(ino, path, recorded, &bytes, etag)?
+                    None => match self.get_whole(path, None, if_match).await? {
+                        None => return Ok(WholeOpen::Changed),
+                        Some(Fetched::Content { bytes, etag }) => {
+                            self.store_whole(ino, path, recorded, bytes, etag).await?
                         }
-                        Fetched::NotModified => {
+                        Some(Fetched::NotModified) => {
                             return Err(self.log_failure(
                                 Op::Read,
                                 path,
@@ -178,29 +222,37 @@ impl MountCore {
                 }
             }
         };
-        Ok(self.install_whole(ino, key, etag, file))
+        Ok(WholeOpen::Opened(self.install_whole(ino, key, etag, file)))
     }
 
+    /// `None` when the file is no longer the version `if_match` names (`412`). Not logged:
+    /// `open` decides again, and logs only when it gives up.
     async fn get_whole(
         &self,
         path: &FsPath,
         if_none_match: Option<&ETag>,
-    ) -> Result<Fetched, Errno> {
-        self.inner
+        if_match: Option<&ETag>,
+    ) -> Result<Option<Fetched>, Errno> {
+        match self
+            .inner
             .remote
-            .get_if_changed(path, if_none_match)
+            .get_if_changed(path, if_none_match, if_match)
             .await
-            .map_err(|error| {
-                self.remote_failure(Op::Fetch, path, &error, RecordOnFailure::DropIfNotFound)
-            })
+        {
+            Ok(fetched) => Ok(Some(fetched)),
+            Err(ClientError::Api { status: 412, .. }) => Ok(None),
+            Err(error) => {
+                Err(self.remote_failure(Op::Fetch, path, &error, RecordOnFailure::DropIfNotFound))
+            }
+        }
     }
 
-    fn store_whole(
+    async fn store_whole(
         &self,
         ino: Ino,
         path: &FsPath,
         recorded: Option<ContentKey>,
-        bytes: &[u8],
+        bytes: Bytes,
         etag: ETag,
     ) -> Result<(ContentKey, ETag, std::fs::File), Errno> {
         let (node, version) = etag.current_version().ok_or_else(|| {
@@ -218,10 +270,10 @@ impl MountCore {
             self.inner.meta.lock().invalidate(path);
             self.inner.notifier.inval_inode(ino);
         }
-        let file =
-            self.inner.content.insert(key, bytes).map_err(|error| {
-                self.log_failure(Op::Read, path, Errno::EIO, &error.to_string())
-            })?;
+        let core = self.clone();
+        let file = off_runtime(move || core.inner.content.insert(key, &bytes))
+            .await
+            .map_err(|error| self.log_failure(Op::Read, path, Errno::EIO, &error.to_string()))?;
         Ok((key, etag, file))
     }
 

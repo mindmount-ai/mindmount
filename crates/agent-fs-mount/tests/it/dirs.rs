@@ -1,5 +1,6 @@
 use crate::common;
 
+use agent_fs_mount::Lookup;
 use agent_fs_mount::attr::{Fh, Kind, ROOT_INO, STATUS_DIR_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
@@ -120,8 +121,10 @@ async fn local_names_sort_in_among_server_names() {
     assert_eq!(h.names_in(d).await, [".", "..", "a", "b", "c"]);
 }
 
+/// B-28: as in `lookup`, a local entry wins over a server entry of another kind at its name,
+/// so the kernel never sees its number come back with another type.
 #[tokio::test]
-async fn a_server_name_wins_over_a_local_entry_of_the_same_name() {
+async fn a_local_entry_wins_over_a_server_name_of_another_kind() {
     let h = Harness::new().await;
     h.put("/d/other", "x").await;
     let d = h.ino("/d").await;
@@ -137,8 +140,8 @@ async fn a_server_name_wins_over_a_local_entry_of_the_same_name() {
         .collect();
     assert_eq!(
         listed_a,
-        [(Kind::File, 3)],
-        "one entry: the server's record, not the local folder"
+        [(Kind::Dir, 0)],
+        "one entry: the local folder, not the server's record"
     );
 }
 
@@ -197,4 +200,41 @@ async fn opendir_on_a_file_is_not_a_directory() {
     let before = h.counts();
     assert_eq!(h.core.opendir(file).await.unwrap_err(), Errno::ENOTDIR);
     assert_eq!(h.counts().since(&before).total(), 0);
+}
+
+#[tokio::test]
+async fn a_local_folder_lists_another_mounts_files_after_a_lookup_inside() {
+    let h = Harness::new().await;
+    let other = h.second_mount();
+    let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    other.core.mkdir(ROOT_INO, "d").await.unwrap();
+    other.write_file("/d/f", b"x").await.unwrap();
+
+    assert!(matches!(
+        h.core.lookup(d_on_a, "f").await.unwrap(),
+        Lookup::Found(_)
+    ));
+
+    assert_eq!(h.names_in(d_on_a).await, [".", "..", "f"]);
+    assert_eq!(h.core.rmdir(ROOT_INO, "d").await, Err(Errno::ENOTEMPTY));
+}
+
+#[tokio::test]
+async fn nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside() {
+    let h = Harness::new().await;
+    let other = h.second_mount();
+    let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    let e_on_a = h.core.mkdir(d_on_a, "e").await.unwrap().attr.ino;
+    let d_on_b = other.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    other.core.mkdir(d_on_b, "e").await.unwrap();
+    other.write_file("/d/e/f", b"x").await.unwrap();
+
+    assert!(matches!(
+        h.core.lookup(e_on_a, "f").await.unwrap(),
+        Lookup::Found(_)
+    ));
+
+    assert!(h.names_in(d_on_a).await.contains(&"e".to_owned()));
+    assert_eq!(h.names_in(e_on_a).await, [".", "..", "f"]);
+    assert_eq!(h.core.rmdir(ROOT_INO, "d").await, Err(Errno::ENOTEMPTY));
 }

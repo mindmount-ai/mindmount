@@ -2,12 +2,13 @@ use crate::common;
 
 use std::time::Duration;
 
-use agent_fs_mount::attr::ROOT_INO;
+use agent_fs_mount::MountCore;
+use agent_fs_mount::attr::{Fh, Ino, ROOT_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{Lookup, OpenMode, SetAttr};
 use bytes::Bytes;
-use common::{Harness, PAST_FRESHNESS, p, truncate_mode, write_mode};
+use common::{Harness, PAST_FRESHNESS, exclusive_mode, p, truncate_mode, write_mode};
 
 /// Editor-style save: write a temp file next to the target, then rename it over the target.
 async fn editor_save(h: &Harness, path: &str, content: &[u8]) -> Result<(), Errno> {
@@ -291,6 +292,81 @@ async fn a_folder_rename_waits_for_an_upload_inside_it() {
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/e/a.txt").await, b"new");
     assert!(h.server_lacks("/d/a.txt").await);
+}
+
+/// A record fresh for the whole test: opens during a held move make no `stat`.
+const LONG_FRESHNESS: Duration = Duration::from_secs(60);
+/// How long a save or create below a held folder move is given to finish early.
+const EARLY: Duration = Duration::from_millis(300);
+
+/// Spec B-04: the file is opened **after** the rename computed its lock set, so the rename
+/// does not hold its InodeLock. Its save waits for the rename and goes to the new path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_opened_during_a_folder_rename_lands_at_the_new_path() {
+    let h = Harness::with_config(|c| c.metadata_freshness = LONG_FRESHNESS).await;
+    h.put("/d/x", "old").await;
+    h.ino("/d").await;
+    let x = h.ino("/d/x").await;
+    let hold = h.core.hold_answers(RequestKind::Move);
+    let rename = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.rename(ROOT_INO, "d", ROOT_INO, "e", false).await }
+    });
+    hold.entered().await; // the server has moved `d`; the mount has not seen the answer
+    let opened = h.core.open(x, truncate_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    let mut flush = tokio::spawn({
+        let core = h.core.clone();
+        let fh = opened.fh;
+        async move { core.flush(fh).await }
+    });
+    let early = tokio::time::timeout(EARLY, &mut flush).await;
+    hold.release();
+    assert_eq!(rename.await.unwrap(), Ok(()));
+    let flushed = match early {
+        Ok(joined) => joined.unwrap(),
+        Err(_) => flush.await.unwrap(),
+    };
+    assert_eq!(flushed, Ok(()));
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/e/x").await, b"new");
+    assert!(h.server_lacks("/d/x").await);
+}
+
+/// Spec X-8: an `O_EXCL` create in a folder being renamed waits for the rename and claims
+/// its name under the new path, instead of re-creating the old folder on the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exclusive_create_during_a_folder_rename_lands_at_the_new_path() {
+    let h = Harness::with_config(|c| c.metadata_freshness = LONG_FRESHNESS).await;
+    h.put("/d/seed", "seed").await;
+    let d = h.ino("/d").await;
+    let hold = h.core.hold_answers(RequestKind::Move);
+    let rename = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.rename(ROOT_INO, "d", ROOT_INO, "e", false).await }
+    });
+    hold.entered().await;
+    let mut create = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.create(d, "n", exclusive_mode()).await }
+    });
+    let early = tokio::time::timeout(EARLY, &mut create).await;
+    hold.release();
+    assert_eq!(rename.await.unwrap(), Ok(()));
+    let created = match early {
+        Ok(joined) => joined.unwrap(),
+        Err(_) => create.await.unwrap(),
+    };
+    let (_, opened) = created.expect("the create succeeds");
+    h.core.release(opened.fh).await;
+    assert!(
+        h.server_lacks("/d/n").await,
+        "nothing re-created at the old path"
+    );
+    assert_eq!(h.server_bytes("/e/n").await, b"");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -660,4 +736,132 @@ async fn truncating_an_unlinked_open_file_cuts_its_buffer() {
     assert_eq!((attr.ino, attr.size), (ino, 2));
     h.core.release(opened.fh).await;
     assert!(h.server_lacks("/f.txt").await);
+}
+
+/// Rounds of each concurrent rename and save in the deadlock guard.
+const ROUNDS: usize = 20;
+/// The deadlock guard's whole run: far longer than it needs, short of hanging CI.
+const DEADLOCK_GUARD: Duration = Duration::from_secs(60);
+
+/// The inode and name of the first of `names` that `parent` has now.
+async fn first_found<'a>(
+    core: &MountCore,
+    parent: Ino,
+    names: [&'a str; 2],
+) -> Option<(Ino, &'a str)> {
+    for name in names {
+        if let Ok(Lookup::Found(entry)) = core.lookup(parent, name).await {
+            return Some((entry.attr.ino, name));
+        }
+    }
+    None
+}
+
+/// Renames whichever of `a` and `b` is in `parent` to the other. A rename racing a rename of
+/// a folder above it may find its source gone (`ENOENT`); anything else is a failure.
+async fn swap_names(core: &MountCore, parent: Ino, a: &str, b: &str) {
+    let Some((_, from)) = first_found(core, parent, [a, b]).await else {
+        return;
+    };
+    let to = if from == a { b } else { a };
+    match core.rename(parent, from, parent, to, false).await {
+        Ok(()) | Err(Errno::ENOENT) => {}
+        Err(errno) => panic!("rename {from} -> {to}: {errno:?}"),
+    }
+}
+
+/// Opens `ino` with `O_TRUNC`. An open is not held back by a rename: one whose `stat` lands
+/// between the server move and the mount's own record of it finds no file (`ENOENT`), and the
+/// program opens again.
+async fn open_for_save(core: &MountCore, ino: Ino) -> Fh {
+    loop {
+        match core.open(ino, truncate_mode()).await {
+            Ok(opened) => return opened.fh,
+            Err(Errno::ENOENT) => tokio::task::yield_now().await,
+            Err(errno) => panic!("open for a save: {errno:?}"),
+        }
+    }
+}
+
+/// The inner folder (`/o/i` under whichever names they have now).
+async fn inner_folder(core: &MountCore) -> Option<Ino> {
+    let (outer, _) = first_found(core, ROOT_INO, ["o", "o2"]).await?;
+    let (inner, _) = first_found(core, outer, ["i", "j"]).await?;
+    Some(inner)
+}
+
+/// Review Focus 1 and 2: nested folder renames and a rename of the file itself, each in its
+/// own task, while every file below them is opened, saved and closed over and over (a file
+/// opened after a rename computed its lock set is saved through the gate). Nothing waits forever, and
+/// each file's last save is on the server at its final path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_renames_and_saves_never_deadlock() {
+    const FILES: [&str; 3] = ["f0", "f1", "f2"];
+    let h = Harness::new().await;
+    for name in FILES {
+        h.put(&format!("/o/i/{name}"), "initial").await;
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for (k, name) in FILES.into_iter().enumerate() {
+        let ino = h.ino(&format!("/o/i/{name}")).await;
+        let core = h.core.clone();
+        tasks.spawn(async move {
+            for round in 0..ROUNDS {
+                let fh = open_for_save(&core, ino).await;
+                let content = format!("f{k}-v{round:02}");
+                core.write(fh, 0, Bytes::from(content)).await.unwrap();
+                assert_eq!(core.flush(fh).await, Ok(()), "save {round} of f{k}");
+                core.release(fh).await;
+            }
+        });
+    }
+    let core = h.core.clone();
+    tasks.spawn(async move {
+        for _ in 0..2 * ROUNDS {
+            swap_names(&core, ROOT_INO, "o", "o2").await;
+        }
+    });
+    let core = h.core.clone();
+    tasks.spawn(async move {
+        for _ in 0..2 * ROUNDS {
+            if let Some((outer, _)) = first_found(&core, ROOT_INO, ["o", "o2"]).await {
+                swap_names(&core, outer, "i", "j").await;
+            }
+        }
+    });
+    let core = h.core.clone();
+    tasks.spawn(async move {
+        for _ in 0..2 * ROUNDS {
+            if let Some(inner) = inner_folder(&core).await {
+                swap_names(&core, inner, "f0", "g0").await;
+            }
+        }
+    });
+    tokio::time::timeout(DEADLOCK_GUARD, async {
+        while let Some(joined) = tasks.join_next().await {
+            joined.unwrap();
+        }
+    })
+    .await
+    .expect("every rename and save finishes");
+
+    for (k, names) in [["f0", "g0"], ["f1", "f1"], ["f2", "f2"]]
+        .iter()
+        .enumerate()
+    {
+        let mut found = Vec::new();
+        for outer in ["o", "o2"] {
+            for inner in ["i", "j"] {
+                for name in names {
+                    let path = format!("/{outer}/{inner}/{name}");
+                    if !found.contains(&path) && !h.server_lacks(&path).await {
+                        found.push(path);
+                    }
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "f{k} is at exactly one path: {found:?}");
+        let last = format!("f{k}-v{:02}", ROUNDS - 1);
+        assert_eq!(h.server_bytes(&found[0]).await, last.as_bytes());
+    }
 }

@@ -355,6 +355,8 @@ agent-fs mount <mountpoint> [--server URL] [--root /path] [--read-only]
 - `--root` (default `/`): the server path shown at the mount point. Several subtrees mean
   several mounts.
 - `--read-only`: every write returns `EROFS` locally, with no request.
+- A `create` or `mkdir` in a folder the server shows as not writable returns `EACCES` at once, for
+  root too, with no request.
 - `--token-file` (`AGENT_FS_TOKEN_FILE`): a JWT file, re-read when it changes and after a
   `401` (the request is then retried once). It conflicts with `--token`, as for every command.
 - `--token` (`AGENT_FS_TOKEN`): a fixed JWT. With neither, the mount uses open mode (no
@@ -378,9 +380,10 @@ How it behaves:
   `opendir`, and file content is cached on disk, validated by the file's ETag. Files
   larger than 8 MiB are read with ranged requests (1 MiB chunks) instead of being
   fetched whole; a sequential reader keeps four chunks fetched ahead
-  (`read_ahead_chunks`). If another writer saves a new version of a large file while it
-  is open, reads fail rather than mix versions: `EIO` for ordinary (page-cached) reads,
-  since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
+  (`read_ahead_chunks`). A file that grows past 8 MiB just before it is opened is still
+  read by ranges, never downloaded whole. If another writer saves a new version of a
+  large file while it is open, reads fail rather than mix versions: `EIO` for ordinary
+  (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
   reads. The conflict is listed in `/.agent-fs/errors`; opening the file again reads the
   new version.
 - Written data is saved on `close` and `fsync`. A file only created or truncated is saved
@@ -389,6 +392,12 @@ How it behaves:
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
   problem is listed in `/.agent-fs/errors`. There are no conflict copies.
 - Within one mount, a reader sees writes that are not saved yet.
+- A file replaced by a folder (or the reverse) on another client shows as the new kind;
+  descriptors already open on the old file keep reading it and save nothing. A folder made
+  or a file created in this mount and not saved yet keeps its kind instead, and so does a
+  folder with such a file below it: its save then fails with an error rather than losing
+  the data. The unsaved file stays readable by name: copy it elsewhere (`cp`) and close it
+  to save its contents. Once the file is closed, the folder shows the server's file.
 - The `mtime` and `ctime` of a change that waits for its save are the local change time.
   This mount keeps that time for the version it saved. Other mounts, and this mount after
   a restart, show the server's time, so `mtime` can differ across mounts and moves once
@@ -402,8 +411,12 @@ How it behaves:
   `close` or `fsync` while another descriptor keeps the file open, so it is never applied
   twice. A `rename` or `unlink` of the file settles it first. After the last close
   unsaved written data is discarded and listed in `/.agent-fs/errors`.
+- A save or create inside a folder being renamed waits for the rename and lands under the
+  new name.
 - Empty folders exist only in the mount until a file is written inside them.
-- Links appear as symlinks. They cannot be created through the mount.
+- Links appear as symlinks. They cannot be created through the mount. A link whose target
+  is outside the mount root (`--root`) reads as `[../…/].agent-fs/outside-root/<target>`,
+  which never resolves, so it can never reach a file on the host.
 - There are no executable bits: run scripts with their interpreter.
 - Some names are rejected when creating a path below the mount root and return `EPERM`:
   `node_modules`, `.venv`, `venv`, `__pycache__`, `.git`, `target`, `.tox`, `.mypy_cache`,
@@ -526,6 +539,9 @@ spec:
 
 ## Mount limitations
 
+- The mount keeps an inode and a small per-file entry for every path it has seen until it
+  exits (FUSE `forget` is not honoured), so a long-running mount over a large tree grows
+  slowly.
 - Renaming a folder with more than `limits.max_subtree_nodes` (100000) nodes fails with `EFBIG`.
 - Ctrl-C does not interrupt a hung request: `fuser` 0.18 does not handle `FUSE_INTERRUPT`,
   so the request ends at its timeout. `SIGKILL` works at once.
@@ -535,8 +551,8 @@ spec:
   uploaded: it is discarded when the mapping goes away and listed in `/.agent-fs/errors`.
 - Hard links, symlink creation, special files, owners and modes are not supported.
 - A mount does not tell its processes apart for conflicts: one mount, one actor.
-- A new file created inside a folder while that folder is being renamed can be saved under
-  the old folder path (misplaced, not lost).
+- A create inside an empty folder that a rename is replacing is not held back (only the
+  rename's source is).
 - Server folders are implicit. A folder the mount empties itself (`rm`, `mv` of its last
   entry) stays as an empty folder in that mount only, like one made by `mkdir`: other
   mounts do not see it and a restart forgets it. A folder emptied by another client or
@@ -544,8 +560,8 @@ spec:
   removed something from it earlier and has not seen it on the server since (then it is
   kept as well).
 - An empty folder this mount keeps or made with `mkdir` shows only this mount's entries
-  until a listing of its parent shows another client wrote inside it; from then on it
-  is listed from the server.
+  until a listing of its parent shows it, or a lookup finds an entry below it (that folder
+  and every local folder above it); from then on it is listed from the server.
 - Right after `ftruncate`, `stat` can still show the attributes from before it; the new
   times show once the 1 s attribute cache expires.
 

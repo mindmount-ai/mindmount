@@ -192,6 +192,7 @@ impl MountCore {
         let (body, sha) = state
             .buffer()
             .upload_body()
+            .await
             .map_err(|error| self.buffer_failure(path, &error))?;
         let sent_len = state.size();
         state.start_upload(PendingUpload { key, sent_len });
@@ -268,6 +269,9 @@ impl MountCore {
 
     /// Keeps a just-saved small file in the content cache, so the next open needs no `GET`.
     /// A file above `whole_file_max_bytes` is read by ranges, never as a cached whole copy.
+    /// The copy runs detached on the blocking pool: the save publishes its new record with
+    /// no await in between (an await there lets a `getattr` answer the old times). A change
+    /// to the buffer during the copy leaves the version uncached.
     fn cache_saved(&self, state: &WriteState, meta: &EntryMeta) {
         let len = state.buffer().len();
         let fits =
@@ -278,14 +282,22 @@ impl MountCore {
         if !fits {
             return;
         }
-        match self
-            .inner
-            .content
-            .insert_from(key, state.buffer().file(), len)
-        {
-            Ok(_) => self.inner.files.set_cached(state.ino(), key, etag.clone()),
-            Err(error) => tracing::debug!(%error, ?key, "caching a saved file failed"),
-        }
+        let source = match state.buffer().file().try_clone() {
+            Ok(source) => source,
+            Err(error) => {
+                tracing::debug!(%error, ?key, "caching a saved file failed");
+                return;
+            }
+        };
+        let (core, ino, etag, facts) = (self.clone(), state.ino(), etag.clone(), state.facts());
+        let saved = facts.changes();
+        tokio::task::spawn_blocking(move || {
+            let unchanged = || facts.changes() == saved;
+            match core.inner.content.insert_from(key, &source, len, unchanged) {
+                Ok(_) => core.inner.files.set_cached(ino, key, etag),
+                Err(error) => tracing::debug!(%error, ?key, "caching a saved file failed"),
+            }
+        });
     }
 
     /// For the error log: base and current versions, and who changed the file when.

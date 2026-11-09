@@ -68,6 +68,7 @@ impl MountCore {
     async fn save_handle(&self, fh: Fh, may_wait_for_release: bool) -> Result<(), Errno> {
         match self.write_handle_state(fh) {
             Ok((ino, state)) => {
+                let _pass = self.pass_for(ino).await?;
                 let inode = self.lock_inode(ino).await;
                 let mut state = state.lock().await;
                 if may_wait_for_release && state.can_save_at_release() {
@@ -86,6 +87,8 @@ impl MountCore {
     /// (a file changed only by a truncate or a plain create, see `flush`); any other dirty
     /// buffer is discarded (spec "When uploads happen").
     pub(crate) async fn release_write(&self, ino: Ino, state: Arc<AsyncMutex<WriteState>>) {
+        // The handle is gone either way: without a pass the release still drops its share.
+        let _pass = self.pass_for(ino).await.ok().flatten();
         let inode = self.lock_inode(ino).await;
         let mut guard = state.lock().await;
         if !guard.leave_handle() {

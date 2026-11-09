@@ -14,6 +14,8 @@ TENANT = "default"
 MOUNT_A = "/share/a/fs"
 MOUNT_B = "/share/b/fs"
 MOUNT_RO = "/share/ro/fs"
+# Mounts the server folder /rooted, so a server path outside it is outside the mount root.
+MOUNT_ROOTED = "/share/rooted/fs"
 # Names, attributes and metadata records are trusted this long (spec "Freshness").
 FRESHNESS_SECONDS = 1.0
 PAST_FRESHNESS_SECONDS = FRESHNESS_SECONDS + 0.1

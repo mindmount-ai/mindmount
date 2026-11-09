@@ -2,10 +2,11 @@ use crate::common;
 
 use std::time::{Duration, SystemTime};
 
-use agent_fs_mount::attr::{ERRORS_FILE_INO, Fh, Kind, STATUS_FILE_INO, mtime_of};
+use agent_fs_mount::attr::{ERRORS_FILE_INO, Fh, Kind, ROOT_INO, STATUS_FILE_INO, mtime_of};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
-use agent_fs_mount::{OpenMode, SetAttr};
+use agent_fs_mount::{Lookup, OpenMode, SetAttr};
+use agent_fs_proto::api::PrincipalType;
 use bytes::Bytes;
 use common::proxy::Mode;
 use common::{Harness, PAST_FRESHNESS, append_mode, exclusive_mode, p, truncate_mode, write_mode};
@@ -535,6 +536,30 @@ async fn lose_a_save_response(h: &Harness, proxy: &common::proxy::Proxy, path: &
     opened.fh
 }
 
+/// Only a lost append is replayed at an `O_RDWR` open: a lost whole-file save stays pending
+/// and the open joins the state without a request.
+#[tokio::test]
+async fn an_rdwr_open_after_a_lost_whole_file_save_makes_no_request() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let fh = lose_a_save_response(&h, &proxy, "/notes.txt").await;
+    let ino = h.ino("/notes.txt").await;
+    let rdwr = OpenMode {
+        read: true,
+        write: true,
+        ..OpenMode::default()
+    };
+    let before = h.counts();
+    let opened = h
+        .core
+        .open(ino, rdwr)
+        .await
+        .expect("the open joins the state");
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Append]), (0, 0));
+    h.core.release(opened.fh).await;
+    h.core.release(fh).await;
+}
+
 #[tokio::test]
 async fn a_rename_after_a_lost_save_response_settles_it_first() {
     let (h, proxy) = Harness::behind_proxy().await;
@@ -871,4 +896,209 @@ async fn a_partial_write_to_a_large_file_loads_it_in_one_mib_ranges() {
     let saved = h.server_bytes("/big.bin").await;
     assert_eq!(saved.len(), size);
     assert_eq!(&saved[..6], &[7, 7, 7, b'X', b'Y', 7]);
+}
+
+#[tokio::test]
+async fn a_write_handle_on_a_file_replaced_by_a_folder_saves_nothing() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/w", "old").await;
+    let ino = h.ino("/w").await;
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    h.api().delete(&p("/w")).await.unwrap();
+    h.put("/w/inner", "x").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert_eq!(
+        h.core.getattr(h.ino("/w").await).await.unwrap().attr.kind,
+        Kind::Dir
+    );
+
+    let before = h.counts();
+    assert_eq!(h.core.flush(opened.fh).await, Ok(()));
+    h.core.release(opened.fh).await;
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Put],
+        0,
+        "the old file is an orphan"
+    );
+    assert_eq!(h.server_bytes("/w/inner").await, b"x");
+}
+
+/// B-28: local entries win in a listing as in `lookup`. A listing that shows another kind at
+/// a local folder keeps it, so the unsaved file below it still saves or fails loudly; it is
+/// never silently dropped.
+#[tokio::test]
+async fn a_listing_of_a_file_at_a_local_folder_keeps_the_unsaved_file_below() {
+    let h = Harness::with_short_freshness().await;
+    let folder = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    let (_, opened) = h.core.create(folder, "f", write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"unsaved"))
+        .await
+        .unwrap();
+    h.put("/d", "another client's file").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert!(h.names_in(ROOT_INO).await.contains(&"d".to_owned()));
+
+    let flushed = h.core.flush(opened.fh).await;
+    h.core.release(opened.fh).await;
+    assert!(
+        flushed.is_err(),
+        "the save cannot land below a file and says so"
+    );
+}
+
+/// B-28, the same for a pending create the server now lists as a folder.
+#[tokio::test]
+async fn a_listing_of_a_folder_at_a_pending_create_keeps_its_unsaved_bytes() {
+    let h = Harness::with_short_freshness().await;
+    let (_, opened) = h.core.create(ROOT_INO, "g", write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"unsaved"))
+        .await
+        .unwrap();
+    h.put("/g/x", "another client's file").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert!(h.names_in(ROOT_INO).await.contains(&"g".to_owned()));
+
+    let flushed = h.core.flush(opened.fh).await;
+    h.core.release(opened.fh).await;
+    assert!(flushed.is_err(), "the save meets the folder and says so");
+}
+
+/// B-28 with X-7: a local folder that still has a record from when it was a server folder
+/// (this mount emptied it) is not adopted when the server now lists a file at its name, so
+/// the unsaved file below it still fails loudly instead of being dropped.
+#[tokio::test]
+async fn a_listing_of_a_file_at_an_emptied_folder_keeps_the_unsaved_file_below() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/d/old", "x").await;
+    let folder = h.ino("/d").await;
+    h.ino("/d/old").await;
+    h.core.unlink(folder, "old").await.unwrap(); // `/d` is kept as a local folder
+    let (_, opened) = h.core.create(folder, "f", write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"unsaved"))
+        .await
+        .unwrap();
+    h.put("/d", "another client's file").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert!(h.names_in(ROOT_INO).await.contains(&"d".to_owned()));
+    let before = h.counts();
+    assert_eq!(h.names_in(folder).await, [".", "..", "f"]);
+    assert_eq!(
+        h.counts().since(&before).total(),
+        0,
+        "a local folder now (not adopted): listed without asking the server"
+    );
+
+    let flushed = h.core.flush(opened.fh).await;
+    h.core.release(opened.fh).await;
+    assert!(
+        flushed.is_err(),
+        "the save cannot land below a file and says so"
+    );
+    let shown = h.core.lookup(ROOT_INO, "d").await.unwrap();
+    assert!(
+        matches!(shown, Lookup::Found(entry) if entry.attr.kind == Kind::File && entry.attr.ino != folder),
+        "with nothing unsaved below, the folder is handed back and the server's file shows"
+    );
+}
+
+/// The folders between the replaced one and the unsaved file are kept too, so the file stays
+/// reachable by name (to be moved out and saved).
+#[tokio::test]
+async fn an_unsaved_file_deep_below_a_folder_replaced_by_a_file_stays_reachable() {
+    let h = Harness::with_short_freshness().await;
+    let other = h.second_mount();
+    h.put("/d/e/x", "x").await;
+    let middle = h.ino("/d/e").await;
+    let (_, opened) = h.core.create(middle, "f", write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"unsaved"))
+        .await
+        .unwrap();
+    let (parent, name) = other.parent_and_name("/d/e/x").await;
+    other.core.unlink(parent, &name).await.unwrap();
+    h.put("/d", "another client's file").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert!(h.names_in(ROOT_INO).await.contains(&"d".to_owned()));
+
+    let folder = h.ino("/d").await;
+    assert_eq!(h.names_in(folder).await, [".", "..", "e"]);
+    assert!(matches!(
+        h.core.lookup(folder, "e").await.unwrap(),
+        Lookup::Found(entry) if entry.attr.ino == middle
+    ));
+    let flushed = h.core.flush(opened.fh).await;
+    h.core.release(opened.fh).await;
+    assert!(flushed.is_err(), "the save cannot land below a file");
+}
+
+/// X-5: the folder's fresh record says it is not writable, so no request is worth sending.
+#[tokio::test]
+async fn a_create_in_a_read_only_folder_is_refused_at_once() {
+    let h = Harness::as_user("alice").await;
+    h.put("/ro/seed", "x").await;
+    h.server
+        .set_acl("/ro", &[(PrincipalType::User, "alice", true, false)])
+        .await;
+    let ro = h.ino("/ro").await;
+    let before = h.counts();
+    assert_eq!(
+        h.core.create(ro, "x", write_mode()).await.err(),
+        Some(Errno::EACCES)
+    );
+    assert_eq!(h.core.mkdir(ro, "d").await.err(), Some(Errno::EACCES));
+    assert_eq!(h.counts(), before, "no request was sent");
+}
+
+/// X-5's safety rule: only a fresh record refuses. An expired record, or none (this mount's
+/// own save in the folder drops it), never gives `EACCES`: the server decides at the save.
+#[tokio::test]
+async fn a_create_without_a_fresh_parent_record_is_never_refused() {
+    let h = Harness::build(Some("alice"), common::short_freshness).await;
+    h.put("/ro/seed", "x").await;
+    h.server
+        .set_acl("/ro", &[(PrincipalType::User, "alice", true, false)])
+        .await;
+    let ro = h.ino("/ro").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    let (_, expired) = h
+        .core
+        .create(ro, "expired", write_mode())
+        .await
+        .expect("an expired record does not refuse");
+    h.core.release(expired.fh).await;
+
+    h.put("/rw/seed", "x").await;
+    let rw = h.ino("/rw").await;
+    h.write_file("/rw/own", b"saved").await.unwrap();
+    h.server
+        .set_acl("/rw", &[(PrincipalType::User, "alice", true, false)])
+        .await;
+    let (_, missing) = h
+        .core
+        .create(rw, "missing", write_mode())
+        .await
+        .expect("a missing record does not refuse");
+    h.core.release(missing.fh).await;
+}
+
+/// A folder whose record came from a subtree prefetch inherits the walk root's `can_write`:
+/// the answer follows the record the mount has.
+#[tokio::test]
+async fn a_create_in_a_prefetched_folder_follows_its_record() {
+    let h = Harness::new().await;
+    h.put("/p/q/r/seed", "x").await;
+    for folder in ["/p", "/p/q", "/p/q/r"] {
+        let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
+        h.core.releasedir(fh);
+    }
+    assert_eq!(h.counts()[RequestKind::ReadBatch], 1);
+    let folder = h.ino("/p/q/r").await;
+    assert!(h.core.create(folder, "x", write_mode()).await.is_ok());
 }
