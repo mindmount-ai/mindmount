@@ -98,7 +98,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-35 | Low | server | **Fixed** (wave 3). Issuer key loading: any EC PEM (and any EC JWK without `alg`) is labelled ES256. The key-file half was fixed in 0e55cae: the read error names the issuer and the file. | A key on the wrong curve loads, then every token fails with "invalid or expired token". |
 | B-36 | Low | server | **Fixed** (wave 3). Every rejected token with a known `kid` is signature-checked twice | Extra CPU for every bad token: up to 4 verifications (the known-kid retry, plus the middleware and the extractor repeat). |
 | B-37 | Low | server | `put_settings` changes are not audited | No record of who changed tenant settings. A log line needs no migration; an audit row needs a migration and a new `ChangeOp`. |
-| B-38 | Low | server | `delete_file_locked` writes one audit row per incoming link (N+1) | One statement (round trip) per link inside the locked delete transaction. The audit rows themselves are required. |
+| B-38 | Low | server | **Fixed** (wave 4). `delete_file_locked` writes one audit row per incoming link (N+1) | One statement (round trip) per link inside the locked delete transaction. The audit rows themselves are required. |
 | B-39 | Low | server | **Fixed** (wave 1). Readable-carrier membership is a linear scan, repeated for each row or link (now centralised in `Readable::allows`) | Reads get slower as a user's ACL entries grow. |
 | B-40 | Low | server | An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
 | B-41 | Low | server | **Fixed** (wave 4). Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
@@ -1156,6 +1156,8 @@ _Source: first pass, `server-api.md`, [LOW]_
 - Concurrent tenant creation handled with `ON CONFLICT DO NOTHING` + re-read.
 
 ### B-38: `delete_file_locked` writes one audit row per incoming link (N+1)
+
+**Status:** fixed in wave 4 (this commit): the `delete` row and every `unlink` row go in one `record_changes` statement; `it::files_delete::a_file_delete_audits_its_links_in_one_statement`.
 
 **Where now:** `delete_file_locked` one audit row per incoming link. `server/src/store/files.rs:110-150` (loop at `:139-147`). Callers `files.rs:98`, `moves.rs:395`
 
