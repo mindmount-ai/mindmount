@@ -10,12 +10,12 @@ use crate::meta::Scope;
 /// How long an own change outdates server answers sent before it: longer than any request
 /// can stay in flight (client timeouts and retries), so an answer sent before the change is
 /// always recognised as older.
-const ANSWER_WINDOW: Duration = Duration::from_secs(120);
+pub(crate) const ANSWER_WINDOW: Duration = Duration::from_secs(120);
 /// Remembered changes are not pruned below this many.
-const PRUNE_AT: usize = 1024;
+pub(crate) const PRUNE_AT: usize = 1024;
 /// Above `PRUNE_AT`, the log is pruned when it has doubled since the last prune, or after
 /// this long, so a bulk write never scans it on every upload.
-const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What this mount changed, and when. It answers two questions: is a server answer sent at
 /// `t` older than an own change (`changed_since`), and which paths changed since a subtree

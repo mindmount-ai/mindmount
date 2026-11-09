@@ -135,7 +135,10 @@ impl MountCore {
             remote: Remote::new(client, config.max_in_flight),
             notifier,
             inodes: Inodes::new(InodeTable::new(config.root.clone())),
-            meta: Metadata::new(MetaCache::new(config.metadata_freshness)),
+            meta: Metadata::new(MetaCache::new(
+                config.metadata_freshness,
+                config.root.clone(),
+            )),
             errors: ErrorLog::new(config.error_log_capacity),
             next_fh: AtomicU64::new(1),
             handles: HandleTable::default(),

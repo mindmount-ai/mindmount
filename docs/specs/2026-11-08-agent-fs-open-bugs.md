@@ -67,7 +67,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-04 | Medium | mount | Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
 | B-05 | Medium | mount | A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
 | B-06 | Medium | mount | Multi-GiB file I/O and hashing run synchronously on Tokio worker threads | While a big file saves, other file operations on the mount stall. |
-| B-07 | Medium | mount | Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed | Mount memory grows with every path it has seen; a long-running mount leaks memory (backlog item M14). |
+| B-07 | Medium | mount | **Partly fixed** (wave 6). Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed | Mount memory grows with every path it has seen; a long-running mount leaks memory (backlog item M14). |
 | B-08 | Medium | server | **Fixed** (wave 3). No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
 | B-09 | Medium | server | **Fixed** (wave 3). Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
 | B-10 | Medium | server | **Fixed** (wave 3). `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
@@ -85,7 +85,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-22 | Low | CLI | **Fixed** (wave 5). `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
 | B-23 | Low | CLI | **Fixed** (wave 1). Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`) | `agent-fs cat x | head` reports failure; scripts with `pipefail` break. |
 | B-24 | Low | CLI | **Fixed.** In `main` since theme 2 (task 9, f90ae27, `Text::notices` hook in `cli/src/output.rs`). Search/tree "truncated" notices bypass the writer and print enum Debug names | Was: the notice showed a Rust name, not the wire name. The `--json` part was never true: the JSON carries `truncated_reason`. |
-| B-25 | Low | mount | Per-file facts (`FileTable`) are never dropped for files that stay live | Slow memory growth (smaller than B-07). |
+| B-25 | Low | mount | **Documented** (wave 6). Per-file facts (`FileTable`) are never dropped for files that stay live | Slow memory growth (smaller than B-07). |
 | B-26 | Low | mount | **Fixed** (wave 6). `load_into` accepts a short range answer, and `switch_to_whole` can ask for more bytes than the base version has (smaller impact than first written: the range request sends `If-Match`, so a stale ETag gives 412 and `ESTALE`) | A short answer leaves the local copy short. Hard to reach: a stale served ETag already ends in `ESTALE`. |
 | B-27 | Low | mount | **Fixed** (wave 6). `open(O_RDWR)` on a file with an unsettled append fails with `EIO` although it holds the InodeLock | Opening a file read-write after an append with an unknown result gives EIO. |
 | B-28 | Low | mount | **Fixed** (wave 6). An inode number is reused when a path changes kind, with a constant generation | Rare, but worse than first written: when a path changes from file to folder, every open handle on the old file gets `EIO`. |
@@ -368,6 +368,8 @@ _Source: first pass, `mount-rest.md`, [MEDIUM]_
 - confidence: high
 
 ### B-07: Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed
+
+**Status:** partly fixed in wave 6 (this commit): `MetaCache` drops records older than `ANSWER_WINDOW.max(freshness)`; `forget` is not honoured (flagged in the wave 6 plan: the kernel's lookup counting cannot be tested here), so inodes still live for the mount's lifetime; `meta::tests::records_older_than_the_retention_are_pruned`.
 
 **Where now:** Per-path tables only grow; `forget` ignored. `mount/src/inodes.rs:30-31` ("`forget` is ignored"), `:63-88` `ino_for`, `:268-275` `detach`. `meta.rs:17-21` `MetaCache::records`. No `forget` in `adapter.rs`. Theme 3 wrapped the table in `core/tables.rs` `Inodes` (no change in behaviour)
 
@@ -801,6 +803,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - CLI integration tests: harness clears `AGENT_FS_*` env, one `tests/it` binary as required.
 
 ### B-25: Per-file facts (`FileTable`) are never dropped for files that stay live
+
+**Status:** documented in wave 6 (this commit): the growth is listed in the mount spec "Known limitations" and the README; dropping the entries needs B-07's `forget`.
 
 **Where now:** `FileTable` facts never dropped for live files. `mount/src/core/file_table.rs:70-71,85-91,101-103,107-114,133-135,143-145` (`entry(ino).or_default()`). The only removal is `forget_unless_written` at `:196-201`, reached through `forget_orphaned_file` (`core/mod.rs:454-459`). `uninstall_write` (`:180-193`) clears `write` but keeps the entry
 

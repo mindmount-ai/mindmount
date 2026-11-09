@@ -528,6 +528,9 @@ spec:
 
 ## Mount limitations
 
+- The mount keeps an inode and a small per-file entry for every path it has seen until it
+  exits (FUSE `forget` is not honoured), so a long-running mount over a large tree grows
+  slowly.
 - Renaming a folder with more than `limits.max_subtree_nodes` (100000) nodes fails with `EFBIG`.
 - Ctrl-C does not interrupt a hung request: `fuser` 0.18 does not handle `FUSE_INTERRUPT`,
   so the request ends at its timeout. `SIGKILL` works at once.
