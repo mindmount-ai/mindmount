@@ -212,7 +212,9 @@ fn check_rebased_lengths(
 }
 
 /// Points the moved nodes whose carrier lies outside the subtree at the destination's
-/// carrier, then moves every path under the destination.
+/// carrier, then moves every path under the destination. Nodes that already have the
+/// destination's carrier are left alone: a move inside one ACL area would otherwise write
+/// every row, and all its index entries, twice.
 async fn apply_rebase(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -223,7 +225,7 @@ async fn apply_rebase(
     sqlx::query(concat!(
         "UPDATE nodes SET acl_node_id = $5 WHERE tenant_id = $1 AND ",
         in_subtree!("path"),
-        " AND NOT (acl_node_id = ANY($6::uuid[]))"
+        " AND acl_node_id <> $5 AND NOT (acl_node_id = ANY($6::uuid[]))"
     ))
     .bind(tenant)
     .bind(rebase.source.as_str())
