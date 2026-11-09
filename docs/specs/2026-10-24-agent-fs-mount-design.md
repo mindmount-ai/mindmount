@@ -162,8 +162,9 @@ removes its own folder.
   transport errors return an error and are never cached as absence.
 - Every stat, list and subtree-read result fills a per-inode **metadata record**: kind,
   size, mtime, ETag, version, `can_write`, node id, link target. Records are fresh for
-  1 s, counted from when their request was sent. Records unused for 120 s (or the
-  freshness window, if longer) are dropped from memory; the mount root's never is.
+  1 s, counted from when their request was sent. Records whose request was sent more
+  than 120 s ago (or the freshness window, if longer) are dropped from memory, whether
+  used since or not; the mount root's never is.
 - **Newest answer wins.** An answer is dropped when the record already held was asked for
   later, or when this mount changed the path (a save, create, unlink or rename, or a
   rename of a folder above it) after the request was sent. Otherwise a listing generated

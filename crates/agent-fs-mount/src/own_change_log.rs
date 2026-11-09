@@ -6,16 +6,12 @@ use std::time::{Duration, Instant};
 use agent_fs_proto::path::FsPath;
 
 use crate::meta::Scope;
+use crate::prune_schedule::PruneSchedule;
 
 /// How long an own change outdates server answers sent before it: longer than any request
 /// can stay in flight (client timeouts and retries), so an answer sent before the change is
 /// always recognised as older.
 pub(crate) const ANSWER_WINDOW: Duration = Duration::from_secs(120);
-/// Remembered changes are not pruned below this many.
-pub(crate) const PRUNE_AT: usize = 1024;
-/// Above `PRUNE_AT`, the log is pruned when it has doubled since the last prune, or after
-/// this long, so a bulk write never scans it on every upload.
-pub(crate) const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What this mount changed, and when. It answers two questions: is a server answer sent at
 /// `t` older than an own change (`changed_since`), and which paths changed since a subtree
@@ -25,8 +21,7 @@ pub(crate) struct OwnChangeLog {
     /// A subtree read older than this is expired (the metadata freshness window).
     subtree_window: Duration,
     latest_change: Option<Instant>,
-    last_prune: Instant,
-    len_after_last_prune: usize,
+    prune_schedule: PruneSchedule,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -46,8 +41,7 @@ impl OwnChangeLog {
             noted: HashMap::new(),
             subtree_window,
             latest_change: None,
-            last_prune: Instant::now(),
-            len_after_last_prune: 0,
+            prune_schedule: PruneSchedule::new(),
         }
     }
 
@@ -117,20 +111,13 @@ impl OwnChangeLog {
     }
 
     fn prune(&mut self, now: Instant) {
-        let len = self.noted.len();
-        if len <= PRUNE_AT {
-            return;
-        }
-        let doubled = len >= self.len_after_last_prune.max(PRUNE_AT) * 2;
-        let interval_passed = now.duration_since(self.last_prune) >= PRUNE_INTERVAL;
-        if !doubled && !interval_passed {
+        if !self.prune_schedule.is_due(self.noted.len(), now) {
             return;
         }
         let retention = self.retention();
         self.noted
             .retain(|_, noted| now.duration_since(noted.at) < retention);
-        self.last_prune = now;
-        self.len_after_last_prune = self.noted.len();
+        self.prune_schedule.pruned(self.noted.len(), now);
     }
 }
 
@@ -143,6 +130,7 @@ mod tests {
     use agent_fs_testkit::p;
 
     use super::*;
+    use crate::prune_schedule::PRUNE_AT;
 
     const SUBTREE_WINDOW: Duration = Duration::from_secs(1);
 

@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 
-use crate::own_change_log::{ANSWER_WINDOW, OwnChangeLog, PRUNE_AT, PRUNE_INTERVAL};
+use crate::own_change_log::{ANSWER_WINDOW, OwnChangeLog};
+use crate::prune_schedule::PruneSchedule;
 use crate::remote::Fresh;
 
 /// Server metadata per path, stamped with the time its request was *sent*. Keyed by the
@@ -19,8 +20,7 @@ pub struct MetaCache {
     own_changes: OwnChangeLog,
     freshness: Duration,
     root: FsPath,
-    last_prune: Instant,
-    len_after_last_prune: usize,
+    prune_schedule: PruneSchedule,
 }
 
 /// A server record and when its request was *sent*: the time an answer is compared by.
@@ -46,8 +46,7 @@ impl MetaCache {
             own_changes: OwnChangeLog::new(freshness),
             freshness,
             root,
-            last_prune: Instant::now(),
-            len_after_last_prune: 0,
+            prune_schedule: PruneSchedule::new(),
         }
     }
 
@@ -58,17 +57,10 @@ impl MetaCache {
         ANSWER_WINDOW.max(self.freshness)
     }
 
-    /// Drops records older than the retention (never the mount root's), as `own_changes`
-    /// does: only above `PRUNE_AT` records, and when they doubled since the last prune or
-    /// `PRUNE_INTERVAL` passed, so a bulk write never scans them on every store.
+    /// Drops records older than the retention (never the mount root's), when the schedule
+    /// says it is due.
     fn prune(&mut self, now: Instant) {
-        let len = self.records.len();
-        if len <= PRUNE_AT {
-            return;
-        }
-        let doubled = len >= self.len_after_last_prune.max(PRUNE_AT) * 2;
-        let interval_passed = now.saturating_duration_since(self.last_prune) >= PRUNE_INTERVAL;
-        if !doubled && !interval_passed {
+        if !self.prune_schedule.is_due(self.records.len(), now) {
             return;
         }
         if let Some(oldest_kept) = now.checked_sub(self.record_retention()) {
@@ -76,8 +68,7 @@ impl MetaCache {
             self.records
                 .retain(|path, record| path == root || record.asked_at >= oldest_kept);
         }
-        self.last_prune = now;
-        self.len_after_last_prune = self.records.len();
+        self.prune_schedule.pruned(self.records.len(), now);
     }
 
     /// Stores the server's answer to a request sent at `sent_at`, unless this mount knows
@@ -146,11 +137,6 @@ impl MetaCache {
         self.prune(at);
     }
 
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.records.len()
-    }
-
     pub(crate) fn own_changes(&self) -> &OwnChangeLog {
         &self.own_changes
     }
@@ -192,6 +178,7 @@ mod tests {
     use agent_fs_testkit::p;
 
     use super::*;
+    use crate::prune_schedule::PRUNE_AT;
 
     fn record(version: Version) -> Fresh<EntryMeta> {
         let mut meta = EntryMeta::implicit_dir(p("/f"), true);
@@ -275,7 +262,11 @@ mod tests {
         }
         cache.put_at(p("/recent"), record(Version::new(1)), inside);
         cache.put_at(p("/new"), record(Version::new(1)), now);
-        assert_eq!(cache.len(), 3, "the root, the recent one and the new one");
+        assert_eq!(
+            cache.records.len(),
+            3,
+            "the root, the recent one and the new one"
+        );
         assert!(cache.latest(&p("/r")).is_some());
     }
 }

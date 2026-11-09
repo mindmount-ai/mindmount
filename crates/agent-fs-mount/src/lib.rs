@@ -16,6 +16,7 @@ pub mod names;
 pub mod notify;
 pub(crate) mod own_change_log;
 pub(crate) mod prefetch;
+pub(crate) mod prune_schedule;
 pub mod remote;
 #[cfg(target_os = "linux")]
 pub mod runner;
