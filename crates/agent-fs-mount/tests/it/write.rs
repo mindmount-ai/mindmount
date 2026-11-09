@@ -535,6 +535,30 @@ async fn lose_a_save_response(h: &Harness, proxy: &common::proxy::Proxy, path: &
     opened.fh
 }
 
+/// Only a lost append is replayed at an `O_RDWR` open: a lost whole-file save stays pending
+/// and the open joins the state without a request.
+#[tokio::test]
+async fn an_rdwr_open_after_a_lost_whole_file_save_makes_no_request() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let fh = lose_a_save_response(&h, &proxy, "/notes.txt").await;
+    let ino = h.ino("/notes.txt").await;
+    let rdwr = OpenMode {
+        read: true,
+        write: true,
+        ..OpenMode::default()
+    };
+    let before = h.counts();
+    let opened = h
+        .core
+        .open(ino, rdwr)
+        .await
+        .expect("the open joins the state");
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Append]), (0, 0));
+    h.core.release(opened.fh).await;
+    h.core.release(fh).await;
+}
+
 #[tokio::test]
 async fn a_rename_after_a_lost_save_response_settles_it_first() {
     let (h, proxy) = Harness::behind_proxy().await;

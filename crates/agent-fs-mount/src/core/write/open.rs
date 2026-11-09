@@ -165,7 +165,8 @@ impl MountCore {
         } else if mode.read {
             // The InodeLock is held, so an append with an unknown result is settled here the
             // way `truncate_buffer` settles it; `switch_to_whole` would refuse it with `EIO`.
-            if state.pending().is_some() {
+            // A lost whole-file save is not: its buffer already holds everything.
+            if state.is_appending() && state.pending().is_some() {
                 self.commit(inode, state).await?;
             }
             self.switch_to_whole(state).await?;

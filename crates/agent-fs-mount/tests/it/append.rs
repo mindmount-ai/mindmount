@@ -267,6 +267,7 @@ async fn an_rdwr_open_after_a_lost_append_replays_it() {
     proxy.set(Mode::DropResponse);
     assert_eq!(h.core.flush(append.fh).await, Err(Errno::EIO));
     proxy.set(Mode::Pass);
+    let before = h.counts();
     let rdwr = OpenMode {
         read: true,
         write: true,
@@ -277,6 +278,7 @@ async fn an_rdwr_open_after_a_lost_append_replays_it() {
         .open(ino, rdwr)
         .await
         .expect("the pending append is settled first");
+    assert_eq!(h.counts().since(&before)[RequestKind::Append], 1);
     assert_eq!(h.core.read(opened.fh, 0, 64).await.unwrap(), &b"a\nb\n"[..]);
     h.core.release(opened.fh).await;
     h.core.release(append.fh).await;
