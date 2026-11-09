@@ -95,7 +95,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-32 | Low | server | **Fixed** (wave 3). Bearer scheme is case-sensitive and 401s carry no `WWW-Authenticate` | `bearer xyz` is refused; clients cannot tell what kind of auth error happened. |
 | B-33 | Low | server | `/metrics` is unauthenticated on the public listener | Anyone who reaches the server can read its metrics. Already documented in the README (l.259-261). Needs a decision: separate port (recommended), keep as documented, or auth. |
 | B-34 | Low | server | **Closed** (owner decision). Auto-create is the specified design (server spec, l.177-181); the caches are bounded by the tenant count in the database. Only open mode (`auth.mode = none`, documented as fully open) remains | Memory grows with the tenants the database already holds. |
-| B-35 | Low | server | Issuer key loading: any EC PEM (and any EC JWK without `alg`) is labelled ES256. **Half fixed:** the key-file read error now names the issuer and the file (0e55cae) | A key on the wrong curve loads, then every token fails with "invalid or expired token". |
+| B-35 | Low | server | **Fixed** (wave 3). Issuer key loading: any EC PEM (and any EC JWK without `alg`) is labelled ES256. The key-file half was fixed in 0e55cae: the read error names the issuer and the file. | A key on the wrong curve loads, then every token fails with "invalid or expired token". |
 | B-36 | Low | server | Every rejected token with a known `kid` is signature-checked twice | Extra CPU for every bad token: up to 4 verifications (the known-kid retry, plus the middleware and the extractor repeat). |
 | B-37 | Low | server | `put_settings` changes are not audited | No record of who changed tenant settings. A log line needs no migration; an audit row needs a migration and a new `ChangeOp`. |
 | B-38 | Low | server | `delete_file_locked` writes one audit row per incoming link (N+1) | One statement (round trip) per link inside the locked delete transaction. The audit rows themselves are required. |
@@ -1043,6 +1043,8 @@ _Source: first pass, `server-api.md`, [LOW]_
 - confidence: high
 
 ### B-35: Issuer key loading: any EC PEM is labelled ES256; a key-file read error has no path
+
+**Status:** fixed in wave 3 (this commit): a PEM must carry the P-256 OID and a JWK must be EC P-256 to be ES256; `auth::jwt::tests::an_ec_pem_on_another_curve_is_refused`, `auth::jwt::tests::a_jwk_on_another_curve_is_skipped`.
 
 **Where now:** Issuer key loading. PEM: `server/src/auth/jwt.rs:197-221` `pem_key` (`from_ec_pem` gives `Algorithm::ES256` for any curve). JWK: `:231-232`. Key-file context: `:351-352`
 

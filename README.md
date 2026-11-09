@@ -34,7 +34,7 @@ so the server logs that row-level security is bypassed; production does not (see
 
   Tokens carry `tenant`, `sub`, optional `groups`, `scope` (`fs:read fs:write fs:admin`),
   and optional `paths` (prefixes the token is limited to). Allowed algorithms: EdDSA, ES256,
-  RS256. The `Authorization` scheme is matched case-insensitively (`Bearer`, `bearer`), and a 401
+  RS256. ES256 keys must be on P-256: another curve fails at startup (a key file) or is skipped (a JWKS). The `Authorization` scheme is matched case-insensitively (`Bearer`, `bearer`), and a 401
   carries `WWW-Authenticate: Bearer`. A token naming an unknown key id triggers a JWKS refetch, at most once every 30 s
   per issuer.
 
