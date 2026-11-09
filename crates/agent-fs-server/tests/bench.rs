@@ -6,6 +6,9 @@
 
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
+/// Scale scenarios for the benchmark report (folder size, many deletes, large files).
+#[path = "bench/scale.rs"]
+mod scale;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
