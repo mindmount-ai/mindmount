@@ -5,6 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 publish = false
+rust-version = "1.99"
 
 # No debug info in dev builds. On macOS any debug info (even line tables) keeps every object
 # file beside the binary, and each rebuild leaves the old ones behind: target/debug/deps

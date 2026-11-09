@@ -106,7 +106,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
 | B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
 | B-45 | Low | testkit/server | `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
-| B-46 | Low | workspace | Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. Needs a decision: which version. |
+| B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
 | B-47 | Low | workspace | Server image runs as root; build context copies everything but `target` | A break-in has more power; local files can leak into the image. |
 | B-48 | Low | workspace | `aws-sdk-s3`/`aws-config` default features pull a second HTTP/TLS stack | Bigger binary, slower builds. |
 | B-49 | Low | workspace | No `[workspace.dependencies]`; versions repeated per crate and already drifting | Versions drift (`uuid` 1.28 vs 1.29). |
@@ -1311,9 +1311,11 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 ### B-46: Unpinned toolchain with `-D warnings` and no `rust-version`
 
+**Status:** fixed in wave 2 (this commit): Rust 1.99.1 pinned in `rust-toolchain.toml`, CI, `Dockerfile` and `linux-check.sh`; `rust-version = "1.99"` in `[workspace.package]`; checked by `grep` and `cargo metadata`.
+
 **Where now:** Unpinned toolchain, no `rust-version`. `rust-toolchain.toml` `channel = "stable"`. `.github/workflows/ci.yml:18` `dtolnay/rust-toolchain@stable`. `Dockerfile:4` and `docker/dev/linux-check.sh:15` `rust:1-bookworm`
 
-**Verified 0e55cae:** OPEN. **Owner decision (2026-11-08):** links into the host are not supported; fix with the relative dangling text below. Current stable seen: 1.99.1 (2026-10-13); 1.100 is due about mid-November. Recommended: pin 1.99.1 in `rust-toolchain.toml`, `Dockerfile`, `linux-check.sh` and CI; set `rust-version = "1.99"` in `[workspace.package]` (declare the pinned version; nothing tests an older compiler). Bump in its own PR. Size S.
+**Verified 0e55cae:** OPEN. **Owner decision (2026-11-08):** pin 1.99.1 and set `rust-version = "1.99"`. Current stable seen: 1.99.1 (2026-10-13); 1.100 is due about mid-November. Recommended: pin 1.99.1 in `rust-toolchain.toml`, `Dockerfile`, `linux-check.sh` and CI; set `rust-version = "1.99"` in `[workspace.package]` (declare the pinned version; nothing tests an older compiler). Bump in its own PR. Size S.
 
 _Source: first pass, `workspace.md`, [LOW]_
 

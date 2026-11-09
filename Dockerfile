@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 # One release build serves both images: the server image (the default, last stage) and the
 # FUSE mount sidecar (`--target mount`). The mount feature only adds the `mount` subcommand.
-FROM rust:1-bookworm AS build
+FROM rust:1.99.1-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,id=agent-fs-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
