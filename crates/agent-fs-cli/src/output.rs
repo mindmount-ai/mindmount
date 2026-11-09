@@ -3,8 +3,9 @@
 
 use std::io::{self, Write};
 
-use agent_fs_client::ClientError;
+use agent_fs_client::{ClientError, UnrecognizedError};
 use agent_fs_proto::api::TruncatedReason;
+use agent_fs_proto::error::ApiError;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use serde::Serialize;
@@ -102,15 +103,19 @@ impl Printer {
     }
 
     fn render_error(&self, error: &anyhow::Error, out: &mut dyn Write) -> io::Result<()> {
-        let api_error = match error.downcast_ref::<ClientError>() {
+        let server_error = match error.downcast_ref::<ClientError>() {
             Some(ClientError::Api {
                 error: Some(api), ..
-            }) => Some(api),
+            }) => Some(ServerError::Known(api)),
+            Some(ClientError::Api {
+                unrecognized: Some(unrecognized),
+                ..
+            }) => Some(ServerError::Unrecognized(unrecognized)),
             _ => None,
         };
-        match (self.json, api_error) {
-            (true, Some(api)) => {
-                serde_json::to_writer(&mut *out, api)?;
+        match (self.json, server_error) {
+            (true, Some(server_error)) => {
+                serde_json::to_writer(&mut *out, &server_error)?;
                 writeln!(out)
             }
             (true, None) => {
@@ -121,10 +126,24 @@ impl Printer {
                 serde_json::to_writer(&mut *out, &body)?;
                 writeln!(out)
             }
-            (false, Some(api)) => writeln!(out, "{}: {}", api.code, api.message),
+            (false, Some(ServerError::Known(api))) => {
+                writeln!(out, "{}: {}", api.code, api.message)
+            }
+            (false, Some(ServerError::Unrecognized(other))) => {
+                writeln!(out, "{}: {}", other.code, other.message)
+            }
             (false, None) => writeln!(out, "error: {error:#}"),
         }
     }
+}
+
+/// An error body the server sent: one this client's `ApiError` reads, or one with a code it
+/// does not know.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ServerError<'a> {
+    Known(&'a ApiError),
+    Unrecognized(&'a UnrecognizedError),
 }
 
 /// The `code` of an error that did not come from the server (connection, timeout, I/O).
@@ -276,7 +295,32 @@ pub(crate) mod tests {
         anyhow::Error::new(ClientError::Api {
             status: 404,
             error: Some(serde_json::from_value(body).unwrap()),
+            unrecognized: None,
         })
+    }
+
+    #[test]
+    fn an_unrecognized_error_prints_its_code_and_message() {
+        let error = anyhow::Error::new(ClientError::Api {
+            status: 409,
+            error: None,
+            unrecognized: Some(Box::new(UnrecognizedError {
+                code: "brand_new_code".into(),
+                message: "the newer reason".into(),
+                request_id: Some("r1".into()),
+            })),
+        });
+        assert_eq!(
+            rendered_error(false, &error),
+            "brand_new_code: the newer reason\n"
+        );
+        let json: serde_json::Value = serde_json::from_str(&rendered_error(true, &error)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "code": "brand_new_code", "message": "the newer reason", "request_id": "r1"
+            })
+        );
     }
 
     fn rendered_error(json: bool, error: &anyhow::Error) -> String {

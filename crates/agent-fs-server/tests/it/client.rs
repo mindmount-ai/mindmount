@@ -207,6 +207,7 @@ async fn api_errors_carry_the_server_error_body() {
         ClientError::Api {
             status,
             error: Some(body),
+            ..
         } => {
             assert_eq!(status, 404);
             assert_eq!(body.code, ErrorCode::NotFound);
@@ -214,6 +215,59 @@ async fn api_errors_carry_the_server_error_body() {
         }
         other => panic!("unexpected error {other:?}"),
     }
+}
+
+/// A newer server's new error code must not cost an older client the message (B-18).
+#[tokio::test]
+async fn an_error_with_an_unknown_code_keeps_its_message() {
+    let (url, _) = stub(|_, _| {
+        (
+            StatusCode::CONFLICT,
+            r#"{"code":"brand_new_code","message":"the newer reason","request_id":"r1"}"#.into(),
+        )
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(1)).unwrap();
+    let error = fs.stat(&p("/a")).await.unwrap_err();
+    assert_eq!(error.status(), Some(409));
+    assert_eq!(error.code(), None);
+    assert!(error.to_string().contains("the newer reason"), "{error}");
+    match error {
+        ClientError::Api {
+            unrecognized: Some(unrecognized),
+            ..
+        } => {
+            assert_eq!(unrecognized.code, "brand_new_code");
+            assert_eq!(unrecognized.request_id.as_deref(), Some("r1"));
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_code_without_a_request_id_keeps_its_message() {
+    let (url, _) = stub(|_, _| {
+        (
+            StatusCode::CONFLICT,
+            r#"{"code":"brand_new_code","message":"m"}"#.into(),
+        )
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(1)).unwrap();
+    let error = fs.stat(&p("/a")).await.unwrap_err();
+    assert!(error.to_string().ends_with(": m"), "{error}");
+    assert!(matches!(
+        error,
+        ClientError::Api { unrecognized: Some(ref u), .. } if u.request_id.is_none()
+    ));
+}
+
+#[tokio::test]
+async fn an_error_body_that_is_not_json_has_no_message() {
+    let (url, _) = stub(|_, _| (StatusCode::BAD_GATEWAY, "<html>".into())).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(1)).unwrap();
+    let error = fs.stat(&p("/a")).await.unwrap_err();
+    assert!(error.to_string().contains("(no error body)"), "{error}");
 }
 
 type Responder = Arc<dyn Fn(usize, &HeaderMap) -> (StatusCode, String) + Send + Sync>;

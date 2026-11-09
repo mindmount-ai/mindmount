@@ -78,7 +78,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-15 | Medium | server | **Fixed** (wave 4). `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
 | B-16 | Low | workspace | **Partly fixed** (wave 2: steps 1 and the cast lints of step 2). No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
 | B-17 | Low | client | **Fixed** (wave 1). No jitter in retry backoff | After an outage all clients retry at the same moment; a load spike hits the recovering server. |
-| B-18 | Low | client | An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
+| B-18 | Low | client | **Fixed** (wave 5). An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
 | B-19 | Low | proto/CLI | FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
 | B-20 | Low | testkit | **Fixed** (wave 2). Testkit re-starts containers on every later test after a failed start (the Postgres leak is mostly not true: testcontainers removes the container on unwind) | Tests only: after one failed start, every later test in the binary starts a new container pair and can wait up to 180 s. |
 | B-21 | Low | CLI | `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
@@ -651,6 +651,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - confidence: medium
 
 ### B-18: An unknown `ErrorCode` from a newer server drops the whole error body
+
+**Status:** fixed in wave 5 (this commit): when the typed parse fails, the client keeps `code`, `message` and `request_id` as `ClientError::Api::unrecognized`, and the CLI prints them; the `ChangeOp` half is not done (a new op still fails the page with a decode error, loudly); `it::client::an_error_with_an_unknown_code_keeps_its_message`, `agent-fs-cli output::tests::an_unrecognized_error_prints_its_code_and_message`.
 
 **Where now:** Unknown `ErrorCode` drops the whole error body. `proto/src/error.rs:3-21` `ErrorCode` (no `#[serde(other)]`), `:23` `wire_names!` (theme 3, `proto/src/names.rs`). `client/src/error.rs:~38-43` `serde_json::from_slice(body).ok()`
 

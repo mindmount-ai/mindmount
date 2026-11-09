@@ -11,7 +11,7 @@ mod transport;
 pub use auth::{Auth, OpenIdentity, OpenPrincipal};
 pub use config::{ClientConfig, RetryPolicy};
 pub use endpoints::{Download, Fetched, ReadBatchPage, WriteCondition, WriteOptions};
-pub use error::{ClientError, Result};
+pub use error::{ClientError, Result, UnrecognizedError};
 /// Re-exported so callers can build streaming request bodies without their own reqwest dependency.
 pub use reqwest;
 pub use transport::Client;

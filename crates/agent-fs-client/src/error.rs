@@ -1,12 +1,16 @@
 use agent_fs_proto::error::{ApiError, ErrorCode};
 use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("agent-fs returned {status}: {}", error.as_ref().map_or("(no error body)", |e| e.message.as_str()))]
+    #[error("agent-fs returned {status}: {}", server_message(error, unrecognized))]
     Api {
         status: u16,
         error: Option<ApiError>,
+        /// The body of an error whose code this client does not know: a newer server's reason.
+        /// Boxed to keep `ClientError`, returned by every call, small.
+        unrecognized: Option<Box<UnrecognizedError>>,
     },
     #[error("request timed out")]
     Timeout,
@@ -31,6 +35,44 @@ pub enum ClientError {
     MissingHeader(&'static str),
 }
 
+fn server_message<'a>(
+    error: &'a Option<ApiError>,
+    unrecognized: &'a Option<Box<UnrecognizedError>>,
+) -> &'a str {
+    match (error, unrecognized) {
+        (Some(error), _) => &error.message,
+        (None, Some(unrecognized)) => &unrecognized.message,
+        (None, None) => "(no error body)",
+    }
+}
+
+/// The code, message and request id of an error body the typed `ApiError` could not read, for
+/// example because a newer server sent a code this client does not know. Keeping them lets the
+/// caller show the server's reason instead of "(no error body)".
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UnrecognizedError {
+    pub code: String,
+    pub message: String,
+    pub request_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LenientErrorBody {
+    code: String,
+    message: String,
+    request_id: Option<String>,
+}
+
+impl From<LenientErrorBody> for UnrecognizedError {
+    fn from(body: LenientErrorBody) -> Self {
+        Self {
+            code: body.code,
+            message: body.message,
+            request_id: body.request_id,
+        }
+    }
+}
+
 impl From<reqwest::Error> for ClientError {
     fn from(error: reqwest::Error) -> Self {
         if error.is_timeout() {
@@ -44,9 +86,17 @@ impl From<reqwest::Error> for ClientError {
 impl ClientError {
     /// The error of a non-success response: the server's JSON `ApiError` body, when it has one.
     pub(crate) fn from_response(status: StatusCode, body: &[u8]) -> Self {
+        let error: Option<ApiError> = serde_json::from_slice(body).ok();
+        let unrecognized = match error {
+            Some(_) => None,
+            None => serde_json::from_slice::<LenientErrorBody>(body)
+                .ok()
+                .map(|body| Box::new(UnrecognizedError::from(body))),
+        };
         Self::Api {
             status: status.as_u16(),
-            error: serde_json::from_slice(body).ok(),
+            error,
+            unrecognized,
         }
     }
 
