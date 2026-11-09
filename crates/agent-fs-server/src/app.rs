@@ -10,6 +10,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tower_http::timeout::RequestBodyTimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::Span;
 use uuid::Uuid;
@@ -217,6 +218,11 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(operations)
         .merge(api)
+        // The timeout restarts on every body frame: it cuts a client that stopped sending,
+        // never a long upload that keeps sending.
+        .layer(RequestBodyTimeoutLayer::new(
+            state.config.limits.upload.body_idle_timeout,
+        ))
         .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(middleware::from_fn(request_id))
         .with_state(state)

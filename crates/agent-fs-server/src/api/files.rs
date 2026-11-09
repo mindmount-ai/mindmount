@@ -26,7 +26,7 @@ use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
 use crate::ingest::{IngestLimits, Stored, ingest, interrupted};
 use crate::openapi::error_responses::{
-    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,
+    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
 };
 use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
@@ -179,7 +179,7 @@ where
     put, path = "/v1/files/{path}",
     params(FilePath, ContextHeader, ("x-agent-fs-metadata" = Option<String>, Header, description = "JSON object stored as the file's metadata"), ("x-agent-fs-external-key" = Option<String>, Header, description = "Integrator key, unique per tenant"), IdempotencyHeader),
     request_body(content = Vec<u8>, description = "File content", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), Conflict, PreconditionFailed, PayloadTooLarge),
+    responses((status = 200, description = "Replaced", body = agent_fs_proto::types::EntryMeta), (status = 201, description = "Created", body = agent_fs_proto::types::EntryMeta), BadRequest, Conflict, PreconditionFailed, PayloadTooLarge, Unavailable),
     tag = "files"
 )]
 pub async fn put_file(
@@ -686,7 +686,7 @@ async fn append_to(
     post, path = "/v1/files/{path}",
     params(FilePath, ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), IdempotencyHeader, ContextHeader),
     request_body(content = Vec<u8>, description = "Bytes to append", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge),
+    responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PreconditionFailed, PayloadTooLarge, Unavailable),
     tag = "files"
 )]
 pub async fn append_file(

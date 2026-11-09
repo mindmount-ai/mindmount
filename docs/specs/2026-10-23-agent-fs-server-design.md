@@ -760,14 +760,14 @@ access to a folder also hides its history.
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch, a malformed JSON body or query string |
+| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch, a malformed JSON body or query string, a request body idle past `limits.body_idle_timeout_secs` |
 | 401 | `unauthenticated` | Missing, expired, or untrusted token |
 | 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
 | 404 | `not_found` | Missing, or not readable by the caller |
 | 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts on readable paths; a batch item's `external_key` belongs to a node at another path, including when a concurrent batch claimed it first |
 | 412 | `version_conflict` | `If-Match` or `if_version` mismatch |
 | 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit |
-| 503 | `unavailable` | Postgres or S3 unreachable; includes `Retry-After` |
+| 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`; includes `Retry-After` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
 - A failed `write-batch` adds `item_index` to the error body, including for resolution

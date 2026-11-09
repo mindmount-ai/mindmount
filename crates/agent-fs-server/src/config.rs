@@ -249,6 +249,12 @@ fn duration_from_millis<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Du
     u64::deserialize(deserializer).map(Duration::from_millis)
 }
 
+/// Long enough for a client that pauses between writes; a body silent for longer has stalled.
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Long enough to ride out a burst of large uploads; a client queued for longer is better told
+/// to retry than left hanging.
+const UPLOAD_SLOT_WAIT: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct UploadLimits {
@@ -259,6 +265,16 @@ pub struct UploadLimits {
     pub upload_parts_in_flight: usize,
     #[serde(rename = "presign_ttl_secs", deserialize_with = "duration_from_secs")]
     pub presign_ttl: Duration,
+    #[serde(
+        rename = "body_idle_timeout_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub body_idle_timeout: Duration,
+    #[serde(
+        rename = "upload_slot_wait_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub upload_slot_wait: Duration,
 }
 
 impl Default for UploadLimits {
@@ -270,12 +286,14 @@ impl Default for UploadLimits {
             upload_part_bytes: 8 * MIB,
             upload_parts_in_flight: 2,
             presign_ttl: Duration::from_secs(300),
+            body_idle_timeout: BODY_IDLE_TIMEOUT,
+            upload_slot_wait: UPLOAD_SLOT_WAIT,
         }
     }
 }
 
 impl UploadLimits {
-    fn positive_limits(&self) -> [NamedLimit; 5] {
+    fn positive_limits(&self) -> [NamedLimit; 7] {
         [
             ("max_file_bytes", self.max_file_bytes),
             ("upload_part_bytes", widen(self.upload_part_bytes)),
@@ -285,6 +303,8 @@ impl UploadLimits {
                 widen(self.large_upload_concurrency),
             ),
             ("presign_ttl_secs", self.presign_ttl.as_secs()),
+            ("body_idle_timeout_secs", self.body_idle_timeout.as_secs()),
+            ("upload_slot_wait_secs", self.upload_slot_wait.as_secs()),
         ]
     }
 
@@ -724,7 +744,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 34] = [
+        const KEYS: [&str; 36] = [
             "max_file_bytes",
             "inline_text_max_bytes",
             "edit_blob_max_bytes",
@@ -759,6 +779,8 @@ mod tests {
             "tree_per_dir",
             "tree_max_entries",
             "db_max_connections",
+            "body_idle_timeout_secs",
+            "upload_slot_wait_secs",
         ];
         const FIRST_VALUE: usize = 101;
         Jail::expect_with(|jail| {
@@ -802,6 +824,8 @@ mod tests {
             assert_eq!(limits.listing.tree_per_dir, 132);
             assert_eq!(limits.listing.tree_max_entries, 133);
             assert_eq!(limits.database.db_max_connections, 134);
+            assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(135));
+            assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(136));
             Ok(())
         });
     }
@@ -829,12 +853,14 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 21] = [
+        const POSITIVE: [&str; 23] = [
             "max_file_bytes",
             "upload_part_bytes",
             "upload_parts_in_flight",
             "large_upload_concurrency",
             "presign_ttl_secs",
+            "body_idle_timeout_secs",
+            "upload_slot_wait_secs",
             "write_batch_max_items",
             "write_batch_max_bytes",
             "read_batch_max_bytes",

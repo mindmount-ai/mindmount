@@ -265,7 +265,12 @@ readable by it.
    pass ranks all of a tenant's snapshots on every tick, so its cost grows with the snapshot
    count.
 
-5. **Observability.** Prometheus metrics at `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` to
+5. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
+   (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits
+   at most `limits.upload_slot_wait_secs` (30) for one of `limits.large_upload_concurrency`
+   slots, then gets 503 with `Retry-After`.
+
+6. **Observability.** Prometheus metrics at `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` to
    export traces. `/metrics` is unauthenticated and served on the API port: restrict it with
    a network policy, or keep it off the public ingress.
 

@@ -1,4 +1,5 @@
 use std::fmt::Display;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -29,6 +30,8 @@ pub struct IngestLimits {
     /// The blob store bounds its memory only for writes of at most this size.
     pub part_bytes: usize,
     pub key_prefix: String,
+    /// How long a large upload waits for an upload slot before it is told to retry.
+    pub slot_wait: Duration,
 }
 
 impl IngestLimits {
@@ -41,6 +44,7 @@ impl IngestLimits {
             max_file_bytes: config.limits.upload.max_file_bytes,
             part_bytes: config.limits.upload.upload_part_bytes,
             key_prefix: config.blobs.prefix.clone(),
+            slot_wait: config.limits.upload.upload_slot_wait,
         }
     }
 }
@@ -131,9 +135,9 @@ where
         }
     }
 
-    let _permit = upload_slots
-        .acquire()
+    let _permit = tokio::time::timeout(limits.slot_wait, upload_slots.acquire())
         .await
+        .map_err(|_| AppError::unavailable("all upload slots are busy"))?
         .map_err(|_| AppError::unavailable("server shutting down"))?;
     let key = BlobKey::for_new_blob(&limits.key_prefix, tenant);
     let mut upload = blobs.start_upload(&key).await?;

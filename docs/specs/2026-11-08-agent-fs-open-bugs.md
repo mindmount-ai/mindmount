@@ -68,7 +68,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-05 | Medium | mount | A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
 | B-06 | Medium | mount | Multi-GiB file I/O and hashing run synchronously on Tokio worker threads | While a big file saves, other file operations on the mount stall. |
 | B-07 | Medium | mount | Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed | Mount memory grows with every path it has seen; a long-running mount leaks memory (backlog item M14). |
-| B-08 | Medium | server | No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
+| B-08 | Medium | server | **Fixed** (wave 3). No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
 | B-09 | Medium | server | **Fixed** (wave 3). Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
 | B-10 | Medium | server | `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
 | B-11 | Medium | server | Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
@@ -384,6 +384,8 @@ _Source: first pass, `mount-rest.md`, [MEDIUM]_
 - confidence: high (the growth); the backlog already tracks it
 
 ### B-08: No request or body-idle timeout: slow uploaders can hold every large-upload slot
+
+**Status:** fixed in wave 3 (this commit): `RequestBodyTimeoutLayer` (idle, reset per frame; `limits.body_idle_timeout_secs`, 60) and a bounded slot wait (`limits.upload_slot_wait_secs`, 30, then 503); `it::ingest::a_full_upload_queue_answers_unavailable_after_the_slot_wait`, `it::files_write::a_stalled_upload_body_is_cut_after_the_idle_timeout`.
 
 **Where now:** No request/body-idle timeout; slow uploaders hold upload slots. `server/src/ingest.rs:134-137` `upload_slots.acquire().await` (no wait bound), the body is read in `pump` after it. `app.rs:206-226` `router()` has only `TraceLayer` and `request_id`. `api/files.rs:202` (PUT body), `:675` (append)
 
