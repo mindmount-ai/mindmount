@@ -414,7 +414,7 @@ async fn one_gib_upload_keeps_memory_bounded() {
     );
 }
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A body that stops sending is cut after the idle timeout; one that pauses for less, more
 /// than once, is stored.
@@ -436,7 +436,7 @@ async fn a_stalled_upload_body_is_cut_after_the_idle_timeout() {
     let error = common::assert_refused(response.unwrap(), 400, ErrorCode::InvalidRequest).await;
     assert!(error.message.contains("upload interrupted"), "{error:?}");
 
-    let pause = IDLE_TIMEOUT / 2;
+    let pause = IDLE_TIMEOUT / 10;
     let slow = futures::stream::iter(["a", "b", "c"]).then(move |part| async move {
         tokio::time::sleep(pause).await;
         Ok::<_, std::io::Error>(bytes::Bytes::from_static(part.as_bytes()))

@@ -203,10 +203,13 @@ fn on_demand_fetch_due(last_fetch: Option<Instant>, now: Instant) -> bool {
 fn is_p256_spki(pem: &str) -> bool {
     let body: String = pem
         .lines()
-        .filter(|line| !line.starts_with("-----"))
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("-----BEGIN"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("-----END"))
         .collect();
     base64::engine::general_purpose::STANDARD
-        .decode(body.trim())
+        .decode(body)
         .is_ok_and(|der| {
             der.windows(P256_CURVE_OID_DER.len())
                 .any(|window| window == P256_CURVE_OID_DER)
@@ -1059,6 +1062,16 @@ odixQKJMkYci0+TRt1s4CHH0g8Z6h/+34dNYzDKc5Z9YerqJEZBtbMSrWNCg3r51
             .err()
             .expect("a P-384 key is refused");
         assert!(format!("{error:#}").contains("P-256"), "{error:#}");
+    }
+
+    #[test]
+    fn a_p256_pem_with_comments_extra_blocks_or_crlf_loads() {
+        let noisy = format!(
+            "# issuer key, rotated 2026-11\n{P256_PUBLIC_PEM}-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+        );
+        assert_eq!(pem_key(&noisy).unwrap().algorithm, Algorithm::ES256);
+        let crlf = P256_PUBLIC_PEM.replace('\n', "\r\n");
+        assert_eq!(pem_key(&crlf).unwrap().algorithm, Algorithm::ES256);
     }
 
     #[test]

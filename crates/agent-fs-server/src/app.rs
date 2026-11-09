@@ -1,3 +1,4 @@
+use anyhow::Context as _;
 use std::sync::Arc;
 
 use axum::extract::{FromRequestParts, MatchedPath, Request, State};
@@ -268,8 +269,12 @@ pub async fn serve_on(listener: TcpListener, state: AppState) -> anyhow::Result<
 }
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(config.listen_addr).await?;
-    let metrics_listener = TcpListener::bind(config.metrics_listen_addr).await?;
+    let listener = TcpListener::bind(config.listen_addr)
+        .await
+        .with_context(|| format!("binding listen_addr {}", config.listen_addr))?;
+    let metrics_listener = TcpListener::bind(config.metrics_listen_addr)
+        .await
+        .with_context(|| format!("binding metrics_listen_addr {}", config.metrics_listen_addr))?;
     tracing::info!(addr = %config.listen_addr, metrics_addr = %config.metrics_listen_addr, "agent-fs listening");
     let state = build_state(config).await?;
     warn_if_isolation_is_bypassed(&state.db).await;

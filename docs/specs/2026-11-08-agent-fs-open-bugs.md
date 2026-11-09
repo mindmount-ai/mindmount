@@ -387,7 +387,7 @@ _Source: first pass, `mount-rest.md`, [MEDIUM]_
 
 ### B-08: No request or body-idle timeout: slow uploaders can hold every large-upload slot
 
-**Status:** fixed in wave 3 d7ba259: `RequestBodyTimeoutLayer` (idle, reset per frame; `limits.body_idle_timeout_secs`, 60) and a bounded slot wait (`limits.upload_slot_wait_secs`, 30, then 503); `it::ingest::a_full_upload_queue_answers_unavailable_after_the_slot_wait`, `it::files_write::a_stalled_upload_body_is_cut_after_the_idle_timeout`.
+**Status:** fixed in wave 3 d7ba259: `RequestBodyTimeoutLayer` (idle, reset per frame; `limits.body_idle_timeout_secs`, 60) and a bounded slot wait (`limits.upload_slot_wait_secs`, 30, then 503); `it::ingest::a_full_upload_queue_answers_unavailable_after_the_slot_wait`, `it::files_write::a_stalled_upload_body_is_cut_after_the_idle_timeout`. Not fixed: a client that trickles a byte before each idle timeout can still hold a slot (bounded by the slot count).
 
 **Where now:** No request/body-idle timeout; slow uploaders hold upload slots. `server/src/ingest.rs:134-137` `upload_slots.acquire().await` (no wait bound), the body is read in `pump` after it. `app.rs:206-226` `router()` has only `TraceLayer` and `request_id`. `api/files.rs:202` (PUT body), `:675` (append)
 
@@ -462,7 +462,7 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 
 **Where now:** write-batch buffers up to 50 MB with no concurrency cap. `server/src/api/mod.rs:89-93` `DefaultBodyLimit::max(limits.batch.write_batch_max_bytes)`, `:82-85` edit limit. `config.rs:309` `write_batch_max_bytes: 50_000_000`
 
-**Verified 0e55cae:** OPEN. A semaphore inside the handler does not help: `Json<T>` buffers the body before the handler runs, so the cap must be a layer on those routes. `tower` is not a direct dependency, and `ConcurrencyLimitLayer` queues without limit (waits forever, as in B-08). Recommended: a `from_fn_with_state` middleware with `try_acquire_owned` on an `Arc<Semaphore>` in `AppState` (config `limits.batch.buffered_body_concurrency`, default about 8), answering 503 `unavailable` with Retry-After. Size S.
+**Verified 0e55cae:** OPEN. A semaphore inside the handler does not help: `Json<T>` buffers the body before the handler runs, so the cap must be a layer on those routes. `tower` is not a direct dependency, and `ConcurrencyLimitLayer` queues without limit (waits forever, as in B-08). The fix uses a `from_fn_with_state` middleware on an `Arc<Semaphore>` in `AppState` (config `limits.batch.buffered_body_concurrency`, default 8) with a bounded wait (not `try_acquire_owned`), answering 503 `unavailable` with Retry-After.
 
 _Source: first pass, `server-api.md`, [MEDIUM]_
 

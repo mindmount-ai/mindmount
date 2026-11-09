@@ -1567,12 +1567,12 @@ async fn buffered_body_requests_wait_for_a_slot_then_are_unavailable() {
     );
     let small_batch = serde_json::json!({"items": [{"path": "/small.md", "content": "x"}]});
 
-    // The wait runs out: 503 with Retry-After (this also proves the holder has the slot).
+    // The wait runs out (an edit shares the cap with write-batch): 503 with Retry-After (this also proves the holder has the slot).
     let refused = common::wait_until("a second write-batch is refused", async || {
         let response = app
             .root()
-            .request(Method::POST, "/v1/write-batch")
-            .json(&small_batch)
+            .request(Method::POST, "/v1/edit")
+            .json(&serde_json::json!({"path": "/small.md", "old": "a", "new": "b"}))
             .send()
             .await
             .unwrap();
