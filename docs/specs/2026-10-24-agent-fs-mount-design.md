@@ -443,6 +443,9 @@ uploads happen").
 - With `default_permissions`, the kernel returns `EACCES` for writes to read-only entries
   without a request. A server `403` also returns `EACCES`; the server stays the
   authority.
+- `create` and `mkdir` in a folder whose fresh record says it is not writable answer
+  `EACCES` at once, for root too (the kernel skips mode bits for root), with no request.
+  A folder without a fresh record, or one local to the mount, is not refused here.
 - `chmod`, `chown` and timestamp changes succeed and are not stored, so `cp -p` and
   editors work.
 - **Ownership and access across containers.** The mount uses `allow_other` (allowed for

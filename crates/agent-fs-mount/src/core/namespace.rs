@@ -19,6 +19,7 @@ impl MountCore {
         refuse_virtual(parent, name)?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
+        self.check_parent_writable(&parent_path)?;
         let path = parent_path.join(name)?;
         if self.local_entry(&path).is_some()
             || self.fetch_meta(&path).await?.is_some()

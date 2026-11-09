@@ -128,7 +128,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | X-2 | server | **Fixed** (wave 4). Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/agent-fs-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
 | X-3 | docs | **Fixed** (wave 1). README "Development tokens" (line 80) says a new tenant's root has no ACL entries; in fact the root grants `tenant:*` read and write | The playground README is right |
 | X-4 | mount | **Fixed.** The mount panicked with "No CA certificates were loaded" on a box without `ca-certificates` | **Fixed** by plan task T11 and theme 3: `Client::new` returns a `Result`, and the CLI and mount fail with `cannot build the HTTP client` (`ClientError::Build`). Bundling roots is not done. Confirm in docker without `ca-certificates` |
-| X-5 | mount | Creating a file in a read-only folder behaves oddly | Seen in the playground. Cause found by reading the code: as root the kernel skips the mode bits, a plain create is mount-local, and the 403 shows only at release. Not yet reproduced. Fix: refuse with `EACCES` in `create` and `mkdir` when the parent's record says `can_write == false` |
+| X-5 | mount | **Fixed** (wave 6). Creating a file in a read-only folder behaves oddly | Seen in the playground. Cause found by reading the code: as root the kernel skips the mode bits, a plain create is mount-local, and the 403 shows only at release. Not yet reproduced. Fix: refuse with `EACCES` in `create` and `mkdir` when the parent's record says `can_write == false` |
 | X-6 | mount | `ftruncate` ctime is stale for about 1 s | pjdfstest baseline `ftruncate/00.t:15`. Cause not found by reading; reproduce first |
 | X-7 | mount | A folder kept as mount-local switches to the server listing only after a parent listing | Documented limitation (spec l.398-401). Also `rmdir` of such a folder returns 0 although the server has entries |
 | X-8 | mount | A create racing its folder's rename can land at the old path | Related to B-04; the same fix |
@@ -1632,6 +1632,8 @@ _Source: first pass, `mount-rest.md`_
 **Verified 0e55cae:** FIXED. `Client::new` returns a `Result` (theme 3), so there is no panic path from it. The message is "cannot build the HTTP client" with the reqwest source (not "building the HTTP client"). Bundling roots is not done (no webpki-roots feature on reqwest). Residual: reqwest's platform verifier may still panic lazily at connect time instead of at build; confirm in docker with a mount image without `ca-certificates`.
 
 ### X-5: Creating a file in a read-only folder behaves oddly
+
+**Status:** fixed in wave 6 (this commit): `create` and `mkdir` refuse with `EACCES` when the parent's fresh record says `can_write: false`; `it::write::a_create_in_a_read_only_folder_is_refused_at_once`.
 
 **Where now:** `mount/src/attr.rs:96-105`, `core/write/open.rs:95-103`, `core/write/release.rs:73-76,117-124`, `core/namespace.rs:17-35`, `runner.rs:239`
 

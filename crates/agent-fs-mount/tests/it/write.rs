@@ -6,6 +6,7 @@ use agent_fs_mount::attr::{ERRORS_FILE_INO, Fh, Kind, STATUS_FILE_INO, mtime_of}
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
 use agent_fs_mount::{OpenMode, SetAttr};
+use agent_fs_proto::api::PrincipalType;
 use bytes::Bytes;
 use common::proxy::Mode;
 use common::{Harness, PAST_FRESHNESS, append_mode, exclusive_mode, p, truncate_mode, write_mode};
@@ -924,4 +925,37 @@ async fn a_write_handle_on_a_file_replaced_by_a_folder_saves_nothing() {
         "the old file is an orphan"
     );
     assert_eq!(h.server_bytes("/w/inner").await, b"x");
+}
+
+/// X-5: the folder's fresh record says it is not writable, so no request is worth sending.
+#[tokio::test]
+async fn a_create_in_a_read_only_folder_is_refused_at_once() {
+    let h = Harness::as_user("alice").await;
+    h.put("/ro/seed", "x").await;
+    h.server
+        .set_acl("/ro", &[(PrincipalType::User, "alice", true, false)])
+        .await;
+    let ro = h.ino("/ro").await;
+    let before = h.counts();
+    assert_eq!(
+        h.core.create(ro, "x", write_mode()).await.err(),
+        Some(Errno::EACCES)
+    );
+    assert_eq!(h.core.mkdir(ro, "d").await.err(), Some(Errno::EACCES));
+    assert_eq!(h.counts(), before, "no request was sent");
+}
+
+/// A folder whose record came from a subtree prefetch inherits the walk root's `can_write`:
+/// the answer follows the record the mount has.
+#[tokio::test]
+async fn a_create_in_a_prefetched_folder_follows_its_record() {
+    let h = Harness::new().await;
+    h.put("/p/q/r/seed", "x").await;
+    for folder in ["/p", "/p/q", "/p/q/r"] {
+        let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
+        h.core.releasedir(fh);
+    }
+    assert_eq!(h.counts()[RequestKind::ReadBatch], 1);
+    let folder = h.ino("/p/q/r").await;
+    assert!(h.core.create(folder, "x", write_mode()).await.is_ok());
 }

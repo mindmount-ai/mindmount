@@ -355,6 +355,8 @@ agent-fs mount <mountpoint> [--server URL] [--root /path] [--read-only]
 - `--root` (default `/`): the server path shown at the mount point. Several subtrees mean
   several mounts.
 - `--read-only`: every write returns `EROFS` locally, with no request.
+- A `create` or `mkdir` in a folder the server shows as not writable returns `EACCES` at once, for
+  root too, with no request.
 - `--token-file` (`AGENT_FS_TOKEN_FILE`): a JWT file, re-read when it changes and after a
   `401` (the request is then retried once). It conflicts with `--token`, as for every command.
 - `--token` (`AGENT_FS_TOKEN`): a fixed JWT. With neither, the mount uses open mode (no

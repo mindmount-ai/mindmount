@@ -381,6 +381,25 @@ impl MountCore {
         unreachable!("the last attempt returns")
     }
 
+    /// A create or mkdir in a folder whose fresh record says `can_write: false` is `EACCES` at
+    /// once, for root too: the server would refuse the upload, and a later save must not be
+    /// the first to tell. A local folder or one without a fresh record is not refused here.
+    pub(crate) fn check_parent_writable(&self, parent: &FsPath) -> Result<(), Errno> {
+        if self.local_entry(parent).is_some() {
+            return Ok(());
+        }
+        let read_only = self
+            .inner
+            .meta
+            .lock()
+            .fresh(parent)
+            .is_some_and(|meta| !meta.can_write);
+        if read_only {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
+
     /// Entries that exist only in this mount (local folders, pending creates).
     pub(crate) fn local_entry(&self, path: &FsPath) -> Option<Entry> {
         let (ino, kind) = {
