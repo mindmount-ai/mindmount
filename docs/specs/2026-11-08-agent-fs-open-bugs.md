@@ -97,7 +97,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-34 | Low | server | **Closed** (owner decision). Auto-create is the specified design (server spec, l.177-181); the caches are bounded by the tenant count in the database. Only open mode (`auth.mode = none`, documented as fully open) remains | Memory grows with the tenants the database already holds. |
 | B-35 | Low | server | **Fixed** (wave 3). Issuer key loading: any EC PEM (and any EC JWK without `alg`) is labelled ES256. The key-file half was fixed in 0e55cae: the read error names the issuer and the file. | A key on the wrong curve loads, then every token fails with "invalid or expired token". |
 | B-36 | Low | server | **Fixed** (wave 3). Every rejected token with a known `kid` is signature-checked twice | Extra CPU for every bad token: up to 4 verifications (the known-kid retry, plus the middleware and the extractor repeat). |
-| B-37 | Low | server | `put_settings` changes are not audited | No record of who changed tenant settings. A log line needs no migration; an audit row needs a migration and a new `ChangeOp`. |
+| B-37 | Low | server | **Fixed** (wave 4). `put_settings` changes are not audited | No record of who changed tenant settings. A log line needs no migration; an audit row needs a migration and a new `ChangeOp`. |
 | B-38 | Low | server | **Fixed** (wave 4). `delete_file_locked` writes one audit row per incoming link (N+1) | One statement (round trip) per link inside the locked delete transaction. The audit rows themselves are required. |
 | B-39 | Low | server | **Fixed** (wave 1). Readable-carrier membership is a linear scan, repeated for each row or link (now centralised in `Readable::allows`) | Reads get slower as a user's ACL entries grow. |
 | B-40 | Low | server | **Fixed** (wave 4). An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
@@ -1105,6 +1105,8 @@ _Source: first pass, `server-api.md`, [LOW]_
 - confidence: high
 
 ### B-37: `put_settings` changes are not audited
+
+**Status:** fixed in wave 4 (this commit): owner decision level 1, an `info!` line with tenant, actor and the new settings; `it::settings::a_settings_change_is_logged`.
 
 **Where now:** `put_settings` changes not audited. `server/src/api/admin.rs:51-62` (`AdminScope`, no `RequestContext`). `store/settings.rs:55-66` (`UPDATE tenants SET settings`, no audit, no log line)
 

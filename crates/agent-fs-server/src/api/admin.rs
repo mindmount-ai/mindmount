@@ -55,7 +55,7 @@ pub async fn put_settings(
     ApiJson(settings): ApiJson<TenantSettings>,
 ) -> AppResult<Json<TenantSettings>> {
     check_whole_tenant(&caller)?;
-    tenant_settings::put(&state, tenant, &settings).await?;
+    tenant_settings::put(&state, tenant, &caller.principal, &settings).await?;
     Ok(Json(settings))
 }
 
