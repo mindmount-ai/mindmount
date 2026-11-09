@@ -760,7 +760,7 @@ access to a folder also hides its history.
 
 | HTTP | `code` | When |
 |---|---|---|
-| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch, a malformed JSON body or query string, a request body idle past `limits.body_idle_timeout_secs` |
+| 400 | `invalid_path`, `invalid_request` | Bad path, bad regex or glob, `edit` text not found or ambiguous, digest mismatch, a malformed JSON body or query string, an unknown field in a request body, a request body idle past `limits.body_idle_timeout_secs` |
 | 401 | `unauthenticated` | Missing, expired, or untrusted token |
 | 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
 | 404 | `not_found` | Missing, or not readable by the caller |

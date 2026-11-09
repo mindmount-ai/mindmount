@@ -22,8 +22,11 @@ pub struct TenantSettings {
     pub snapshot_keep_last: Option<u32>,
 }
 
+/// Request bodies are strict so that a misspelled optional field (a concurrency guard) is
+/// refused instead of dropped; responses stay lenient so that an older client reads a newer server.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PutAnchorRequest {
     pub path: FsPath,
     /// `Some(true|false)` sets the subtree policy; `None` inherits.
@@ -32,6 +35,7 @@ pub struct PutAnchorRequest {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateLinkRequest {
     pub path: FsPath,
     pub target: FsPath,
@@ -64,6 +68,7 @@ pub struct AclEntry {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetAclRequest {
     pub path: FsPath,
     pub entries: Vec<AclEntry>,
@@ -96,6 +101,7 @@ pub struct ReadableIdsResponse {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetMetadataRequest {
     pub path: FsPath,
     pub metadata: serde_json::Value,
@@ -105,6 +111,7 @@ pub struct SetMetadataRequest {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditRequest {
     pub path: FsPath,
     pub old: String,
@@ -117,6 +124,7 @@ pub struct EditRequest {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MoveRequest {
     pub from: FsPath,
     pub to: FsPath,
@@ -139,6 +147,7 @@ pub struct MoveResponse {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteFolderRequest {
     pub path: FsPath,
 }
@@ -153,6 +162,7 @@ pub struct DeleteFolderResponse {
 /// One file of a `write-batch`: inline UTF-8 text, written like a `PUT`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WriteBatchItem {
     pub path: FsPath,
     pub content: String,
@@ -165,6 +175,7 @@ pub struct WriteBatchItem {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WriteBatchRequest {
     pub items: Vec<WriteBatchItem>,
 }
@@ -179,6 +190,7 @@ pub struct WriteBatchResponse {
 /// Exactly one of `paths` and `prefix`.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReadBatchRequest {
     pub paths: Option<Vec<FsPath>>,
     pub prefix: Option<FsPath>,
@@ -275,6 +287,7 @@ pub enum ReadBatchLine {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LookupRequest {
     #[cfg_attr(feature = "openapi", schema(value_type = Option<Vec<uuid::Uuid>>))]
     pub node_ids: Option<Vec<NodeId>>,
@@ -305,6 +318,7 @@ crate::names::wire_names!(TruncatedReason, "truncation reason", {
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GlobRequest {
     pub path: FsPath,
     pub pattern: String,
@@ -395,6 +409,7 @@ impl TreeResponse {
 /// folder, then each followed link), and in path order within a scope.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrepRequest {
     pub path: FsPath,
     /// Rust `regex` syntax, or a literal string when `fixed` is set.
@@ -517,6 +532,7 @@ pub struct VersionsResponse {
 /// must exist at exactly that version.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RestoreRequest {
     #[cfg_attr(feature = "openapi", schema(value_type = i64))]
     pub change_id: ChangeId,
@@ -527,6 +543,88 @@ pub struct RestoreRequest {
 
 #[cfg(test)]
 mod tests {
+
+    /// The parse error of `body` (a minimal valid body of `T`) plus a misspelled field.
+    fn misspelled_field_error<T: serde::de::DeserializeOwned>(
+        mut body: serde_json::Value,
+    ) -> String {
+        body["ifVersion"] = json!(3);
+        match serde_json::from_value::<T>(body) {
+            Ok(_) => "parsed".to_owned(),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    /// A misspelled optional field (here the concurrency guard) must not be dropped silently.
+    #[test]
+    fn request_bodies_reject_unknown_fields() {
+        let errors = [
+            (
+                "PutAnchorRequest",
+                misspelled_field_error::<PutAnchorRequest>(json!({"path": "/a"})),
+            ),
+            (
+                "CreateLinkRequest",
+                misspelled_field_error::<CreateLinkRequest>(json!({"path": "/a", "target": "/b"})),
+            ),
+            (
+                "SetAclRequest",
+                misspelled_field_error::<SetAclRequest>(json!({"path": "/a", "entries": []})),
+            ),
+            (
+                "SetMetadataRequest",
+                misspelled_field_error::<SetMetadataRequest>(json!({"path": "/a", "metadata": {}})),
+            ),
+            (
+                "EditRequest",
+                misspelled_field_error::<EditRequest>(
+                    json!({"path": "/a", "old": "x", "new": "y"}),
+                ),
+            ),
+            (
+                "MoveRequest",
+                misspelled_field_error::<MoveRequest>(json!({"from": "/a", "to": "/b"})),
+            ),
+            (
+                "DeleteFolderRequest",
+                misspelled_field_error::<DeleteFolderRequest>(json!({"path": "/a"})),
+            ),
+            (
+                "WriteBatchItem",
+                misspelled_field_error::<WriteBatchItem>(json!({"path": "/a", "content": "x"})),
+            ),
+            (
+                "WriteBatchRequest",
+                misspelled_field_error::<WriteBatchRequest>(json!({"items": []})),
+            ),
+            (
+                "ReadBatchRequest",
+                misspelled_field_error::<ReadBatchRequest>(json!({})),
+            ),
+            (
+                "LookupRequest",
+                misspelled_field_error::<LookupRequest>(json!({})),
+            ),
+            (
+                "GlobRequest",
+                misspelled_field_error::<GlobRequest>(json!({"path": "/a", "pattern": "*"})),
+            ),
+            (
+                "GrepRequest",
+                misspelled_field_error::<GrepRequest>(json!({"path": "/a", "pattern": "x"})),
+            ),
+            (
+                "RestoreRequest",
+                misspelled_field_error::<RestoreRequest>(json!({"change_id": 1})),
+            ),
+        ];
+        for (name, error) in errors {
+            assert!(
+                error.contains("unknown field `ifVersion`"),
+                "{name}: {error}"
+            );
+        }
+    }
     use serde_json::json;
 
     use super::*;

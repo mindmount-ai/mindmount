@@ -63,7 +63,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 |---|---|---|---|---|
 | B-01 | Medium | CLI | `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `agent-fs cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
 | B-02 | Medium | CLI | CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
-| B-03 | Medium | proto/server | Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
+| B-03 | Medium | proto/server | **Fixed** (wave 3). Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
 | B-04 | Medium | mount | Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
 | B-05 | Medium | mount | A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
 | B-06 | Medium | mount | Multi-GiB file I/O and hashing run synchronously on Tokio worker threads | While a big file saves, other file operations on the mount stall. |
@@ -210,6 +210,8 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 - confidence: high
 
 ### B-03: Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard
+
+**Status:** fixed in wave 3 (this commit): `deny_unknown_fields` on the 14 request bodies (`AclEntry` and responses stay lenient); `api::tests::request_bodies_reject_unknown_fields`, `it::errors::unknown_fields_in_request_bodies_are_rejected`, `openapi::request_body_schemas_forbid_unknown_fields`.
 
 **Where now:** Request types accept unknown fields. `proto/src/api.rs`: `deny_unknown_fields` only at `:18` (`TenantSettings`). Missing on `SetMetadataRequest` :99, `EditRequest` :108, `MoveRequest` :120, `DeleteFolderRequest` :142, `WriteBatchItem` :156, `WriteBatchRequest` :168, `ReadBatchRequest` :182, `PutAnchorRequest` :27, `CreateLinkRequest` :35, `SetAclRequest` :67, `LookupRequest` :278, `GlobRequest` :308, `GrepRequest` :398, `RestoreRequest` :520
 

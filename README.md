@@ -198,6 +198,8 @@ Conditional and retried requests:
 Errors: every error an operation returns is a JSON `ApiError` (`code`, `message`,
 `request_id`, ...), including a malformed body or query string (`400 invalid_request`) and
 a body over a route's limit (`413 too_large`).
+A request body with a field the API does not know is refused with 400 naming it, so that a
+misspelled option (such as `if_version`) never runs unconditionally.
 
 Outside `/v1`: `/health` and `/metrics`.
 

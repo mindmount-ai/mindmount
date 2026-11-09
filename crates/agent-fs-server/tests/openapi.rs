@@ -474,3 +474,16 @@ async fn every_operation_with_a_body_or_query_documents_400() {
     }
     assert!(missing.is_empty(), "no 400 documented: {missing:?}");
 }
+
+/// Request bodies are strict (`deny_unknown_fields`), and the document must say so.
+#[tokio::test]
+async fn request_body_schemas_forbid_unknown_fields() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    for name in ["EditRequest", "WriteBatchItem", "MoveRequest"] {
+        assert_eq!(
+            document["components"]["schemas"][name]["additionalProperties"], false,
+            "{name}"
+        );
+    }
+}
