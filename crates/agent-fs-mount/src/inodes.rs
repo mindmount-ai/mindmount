@@ -70,17 +70,37 @@ impl InodeTable {
     /// and gets a new number; the root keeps its number whatever it reports. A local entry
     /// (a local folder, a pending create) keeps its inode and kind whatever the server
     /// reports: local entries win, and a conflict surfaces at its save instead of silently
-    /// orphaning unsaved data.
+    /// orphaning unsaved data. For the same reason a server folder with local entries below
+    /// it that the server now reports as another kind is kept, as a local folder.
     pub fn ino_for(&mut self, path: &FsPath, kind: Kind) -> Ino {
         if let Some(&ino) = self.by_path.get(path)
-            && self
-                .by_ino
-                .get(&ino)
-                .is_some_and(|inode| inode.origin != Origin::Server)
+            && let Some(inode) = self.by_ino.get(&ino)
         {
-            return ino;
+            if inode.origin != Origin::Server {
+                return ino;
+            }
+            let folder_turned_other =
+                ino != ROOT_INO && inode.kind == Kind::Dir && kind != Kind::Dir;
+            if folder_turned_other && self.has_local_entries_below(path) {
+                self.keep_as_local_folder(path, ino);
+                return ino;
+            }
         }
         self.ino_of_kind(path, kind)
+    }
+
+    /// Local entries (local folders, pending creates) below `folder`.
+    fn has_local_entries_below(&self, folder: &FsPath) -> bool {
+        self.local
+            .iter()
+            .any(|path| path != folder && path.is_same_or_descendant_of(folder))
+    }
+
+    fn keep_as_local_folder(&mut self, folder: &FsPath, ino: Ino) {
+        if let Some(inode) = self.by_ino.get_mut(&ino) {
+            inode.origin = Origin::LocalFolder;
+        }
+        self.local.insert(folder.clone());
     }
 
     /// The inode of `path` with `kind`: an inode of another kind is detached with everything
@@ -369,6 +389,18 @@ mod tests {
         assert_eq!(table.get(folder).unwrap().kind, Kind::Dir);
         assert!(!table.get(below).unwrap().orphaned);
         assert_eq!(table.find(&p("/d/f")), Some(below));
+    }
+
+    #[test]
+    fn a_server_folder_with_local_entries_below_is_kept_as_a_local_folder() {
+        let mut table = InodeTable::new(FsPath::root());
+        let folder = table.ino_for(&p("/d"), Kind::Dir);
+        let below = table.add_local(&p("/d/f"), Kind::File, Origin::PendingCreate);
+        assert_eq!(table.ino_for(&p("/d"), Kind::File), folder);
+        let kept = table.get(folder).unwrap();
+        assert_eq!((kept.kind, kept.origin), (Kind::Dir, Origin::LocalFolder));
+        assert_eq!(table.find(&p("/d/f")), Some(below));
+        assert_eq!(table.local_children(&FsPath::root()), [folder]);
     }
 
     #[test]

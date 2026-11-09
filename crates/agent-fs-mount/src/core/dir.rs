@@ -15,6 +15,9 @@ use super::{MountCore, RecordOnFailure, VirtualNode};
 struct Listed {
     name: String,
     attr: Attr,
+    /// The kind the server listed at this name, `None` for an entry only this mount has.
+    /// It differs from `attr.kind` where a local entry of another kind wins.
+    server_kind: Option<Kind>,
 }
 
 impl MountCore {
@@ -27,6 +30,7 @@ impl MountCore {
                 .map(|node| Listed {
                     name: node.name().to_owned(),
                     attr: self.virtual_entry(node).attr,
+                    server_kind: None,
                 })
                 .collect()
         } else {
@@ -43,17 +47,19 @@ impl MountCore {
             Listed {
                 name: ".".to_owned(),
                 attr: dot,
+                server_kind: None,
             },
             Listed {
                 name: "..".to_owned(),
                 attr: dotdot,
+                server_kind: None,
             },
         ];
         let items = dots
             .into_iter()
             .chain(entries)
             .enumerate()
-            .map(|(index, Listed { name, attr })| DirItem {
+            .map(|(index, Listed { name, attr, .. })| DirItem {
                 offset: index as u64 + 1,
                 name,
                 attr,
@@ -186,17 +192,23 @@ impl MountCore {
         }
         let child = folder.join(&meta.name)?;
         let name = meta.name.clone();
+        let server_kind = Some(Kind::of(&meta));
         if let Some(local) = self.local_entry(&child)
-            && local.attr.kind != Kind::of(&meta)
+            && Some(local.attr.kind) != server_kind
         {
             entries.push(Listed {
                 name,
                 attr: local.attr,
+                server_kind,
             });
             return Ok(());
         }
         let attr = self.record_meta(&child, meta, sent_at);
-        entries.push(Listed { name, attr });
+        entries.push(Listed {
+            name,
+            attr,
+            server_kind,
+        });
         Ok(())
     }
 
@@ -235,8 +247,10 @@ impl MountCore {
         })
     }
 
-    /// A local folder the listing shows as a server folder (another client wrote inside it)
-    /// is listed from the server from now on, so their files show up.
+    /// A local folder the server lists as a folder (another client wrote inside it) is listed
+    /// from the server from now on, so their files show up. The server's own kind decides,
+    /// not the merged one: where the server has a file, the local folder wins the listing and
+    /// stays local, so the unsaved files below it fail loudly at their save.
     fn adopt_local_folders_on_server(&self, folder: &FsPath, entries: &[Listed]) {
         let locals = self.inner.inodes.lock().local_children(folder);
         for ino in locals {
@@ -245,7 +259,7 @@ impl MountCore {
             };
             let listed_as_folder = entries
                 .iter()
-                .any(|listed| listed.name == child.name() && listed.attr.kind == Kind::Dir);
+                .any(|listed| listed.name == child.name() && listed.server_kind == Some(Kind::Dir));
             if listed_as_folder && self.has_record(&child) {
                 self.inner.inodes.lock().mark_folder_on_server(&child);
             }
@@ -265,6 +279,7 @@ impl MountCore {
                 entries.push(Listed {
                     name: child.name().to_owned(),
                     attr: entry.attr,
+                    server_kind: None,
                 });
             }
         }

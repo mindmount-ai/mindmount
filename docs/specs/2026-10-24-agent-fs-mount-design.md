@@ -183,7 +183,9 @@ removes its own folder.
   that comes back with another type as corruption and fails every handle on it with `EIO`.
   The mount root keeps its number. A local folder or a file not uploaded yet keeps its
   number and kind whatever a listing reports at its path (local entries win, as in
-  `lookup`): its unsaved data stays, and the conflict surfaces when it is saved.
+  `lookup`): its unsaved data stays, and the conflict surfaces when it is saved. A server
+  folder with such entries below it that the server now reports as a file is kept the
+  same way, as a local folder.
 - A listing never answers "not found" for a name that was not looked up.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
@@ -432,10 +434,11 @@ uploads happen").
   client or mount vanishes, unless this mount removed something from it earlier and has
   not seen the folder on the server since; then it is kept too. A restart forgets the
   kept folders.
-- A local folder (kept, or made by `mkdir`) that a listing of its parent shows as a
-  server folder, because another client wrote inside it, is listed from the server from
-  then on; so is a local folder (and every local folder above it) once a lookup finds an
-  entry below it. Until then the folder's own listing shows only this mount's entries.
+- A local folder (kept, or made by `mkdir`) that the server lists as a folder in a
+  listing of its parent, because another client wrote inside it, is listed from the
+  server from then on; so is a local folder (and every local folder above it) once a
+  lookup finds an entry below it. Until then the folder's own listing shows only this
+  mount's entries.
 - `rmdir`: a local empty folder is forgotten; a server folder with files returns
   `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API). A folder that holds
   a kept empty folder is not empty. `rmdir` of a kept folder costs one `stat` while the

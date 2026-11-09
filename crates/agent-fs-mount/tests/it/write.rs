@@ -969,6 +969,40 @@ async fn a_listing_of_a_folder_at_a_pending_create_keeps_its_unsaved_bytes() {
     assert!(flushed.is_err(), "the save meets the folder and says so");
 }
 
+/// B-28 with X-7: a local folder that still has a record from when it was a server folder
+/// (this mount emptied it) is not adopted when the server now lists a file at its name, so
+/// the unsaved file below it still fails loudly instead of being dropped.
+#[tokio::test]
+async fn a_listing_of_a_file_at_an_emptied_folder_keeps_the_unsaved_file_below() {
+    let h = Harness::with_short_freshness().await;
+    h.put("/d/old", "x").await;
+    let folder = h.ino("/d").await;
+    h.ino("/d/old").await;
+    h.core.unlink(folder, "old").await.unwrap(); // `/d` is kept as a local folder
+    let (_, opened) = h.core.create(folder, "f", write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"unsaved"))
+        .await
+        .unwrap();
+    h.put("/d", "another client's file").await;
+    tokio::time::sleep(PAST_FRESHNESS).await;
+    assert!(h.names_in(ROOT_INO).await.contains(&"d".to_owned()));
+    let before = h.counts();
+    assert_eq!(h.names_in(folder).await, [".", "..", "f"]);
+    assert_eq!(
+        h.counts().since(&before).total(),
+        0,
+        "a local folder now (not adopted): listed without asking the server"
+    );
+
+    let flushed = h.core.flush(opened.fh).await;
+    h.core.release(opened.fh).await;
+    assert!(
+        flushed.is_err(),
+        "the save cannot land below a file and says so"
+    );
+}
+
 /// X-5: the folder's fresh record says it is not writable, so no request is worth sending.
 #[tokio::test]
 async fn a_create_in_a_read_only_folder_is_refused_at_once() {

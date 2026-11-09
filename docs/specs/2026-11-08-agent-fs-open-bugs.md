@@ -903,6 +903,8 @@ _Source: first pass, `mount-core.md`, [LOW]_
 
 **Status:** fixed in wave 6 (3149889): `ino_for` orphans the old inode (and a folder's children) and gives the path a new number when its kind changes; `inodes::tests::a_path_that_changes_kind_gets_a_new_inode`, `it::lookup::a_file_replaced_by_a_folder_gets_a_new_inode_and_its_handle_keeps_reading`, `it::write::a_write_handle_on_a_file_replaced_by_a_folder_saves_nothing`, e2e `test_a_file_replaced_by_a_folder_shows_as_a_folder_and_its_handle_keeps_working`.
 
+Follow-up (wave 6): a server folder replaced by a file while a pending create or local folder is below it is kept as a local folder instead of detached (the create was dropped silently), and a local folder is adopted only when the server itself lists a folder at its name; `inodes::tests::a_server_folder_with_local_entries_below_is_kept_as_a_local_folder`, `it::write::a_listing_of_a_file_at_an_emptied_folder_keeps_the_unsaved_file_below`.
+
 **Where now:** Inode number reused when a path changes kind. `mount/src/inodes.rs:63-72` `ino_for` (`inode.kind = kind;`). `adapter.rs:58-59` ("never reused within a mount")
 
 **Verified 0e55cae:** OPEN, worse than written. The entry TTL equals the attr TTL, so the usual path is dentry revalidation: `fuse_dentry_revalidate` sees the wrong type and drops the dentry, the new lookup finds the same nodeid and marks the old inode bad, and every open fd on the old file then gets `EIO` (also `fstat` within the TTL). That breaks the spec rule that a replaced file's handles keep working. Still Low (it needs a remote file-to-folder replace). Fix: in `ino_for`, orphan the old inode and assign a fresh number; watch `add_local` (`inodes.rs:91`). Size S. Fix with B-07.

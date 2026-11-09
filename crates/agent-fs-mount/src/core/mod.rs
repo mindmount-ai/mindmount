@@ -310,9 +310,16 @@ impl MountCore {
         Attr::new(ino, kind, size, SystemTime::now(), true, self.owner())
     }
 
-    /// The attributes of a record (assigning the inode), without storing it.
+    /// The attributes of a record (assigning the inode), without storing it. A local entry
+    /// of another kind at `path` wins (`InodeTable::ino_for`): its own attributes are returned,
+    /// so the kernel never sees its number with another type.
     pub(crate) fn attr_of(&self, path: &FsPath, meta: &EntryMeta) -> Attr {
         let ino = self.inner.inodes.lock().ino_for(path, Kind::of(meta));
+        if let Some(local) = self.local_entry(path)
+            && local.attr.kind != Kind::of(meta)
+        {
+            return local.attr;
+        }
         let text = meta
             .link_target
             .as_ref()
