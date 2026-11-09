@@ -1,3 +1,5 @@
+use crate::common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -43,12 +45,14 @@ fn real_store() -> Arc<dyn BlobStore> {
     build_blob_store(&agent_fs_testkit::test_config().blobs, &Default::default()).unwrap()
 }
 
-/// Counts how uploads end, and records the largest single write.
+/// Counts how uploads end, and records the largest single write. With `fail_abort`, every
+/// abort reports a failure (after aborting the real upload, so the test leaves nothing behind).
 struct RecordingStore {
     inner: Arc<dyn BlobStore>,
     finished: Arc<AtomicUsize>,
     aborted: Arc<AtomicUsize>,
     largest_write: Arc<AtomicUsize>,
+    fail_abort: bool,
 }
 
 struct RecordingUpload {
@@ -56,6 +60,7 @@ struct RecordingUpload {
     finished: Arc<AtomicUsize>,
     aborted: Arc<AtomicUsize>,
     largest_write: Arc<AtomicUsize>,
+    fail_abort: bool,
 }
 
 impl RecordingStore {
@@ -65,6 +70,14 @@ impl RecordingStore {
             finished: Default::default(),
             aborted: Default::default(),
             largest_write: Default::default(),
+            fail_abort: false,
+        }
+    }
+
+    fn failing_abort() -> Self {
+        Self {
+            fail_abort: true,
+            ..Self::new()
         }
     }
 }
@@ -81,7 +94,11 @@ impl BlobUpload for RecordingUpload {
     }
     async fn abort(self: Box<Self>) -> Result<(), BlobError> {
         self.aborted.fetch_add(1, Ordering::SeqCst);
-        self.inner.abort().await
+        self.inner.abort().await?;
+        if self.fail_abort {
+            return Err(BlobError::NotFound);
+        }
+        Ok(())
     }
 }
 
@@ -93,6 +110,7 @@ impl BlobStore for RecordingStore {
             finished: self.finished.clone(),
             aborted: self.aborted.clone(),
             largest_write: self.largest_write.clone(),
+            fail_abort: self.fail_abort,
         }))
     }
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
@@ -296,6 +314,32 @@ async fn digest_mismatch_on_a_blob_completes_no_object() {
     .unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_upload_aborted(&store);
+}
+
+/// A digest mismatch aborts the upload; when the abort itself fails, the failure is
+/// logged (the bucket's lifecycle rule reaps the upload later).
+#[tokio::test]
+async fn a_failed_abort_is_logged() {
+    let store = RecordingStore::failing_abort();
+    let slots = Semaphore::new(1);
+    let (_guard, logs) = common::logs::capture();
+    let error = ingest(
+        chunks(&[b'x'; 2_000], 700),
+        &store,
+        TenantId::new_v4(),
+        &limits(100, 1 << 20),
+        Some(Sha256::from_bytes([0; 32])),
+        &slots,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_upload_aborted(&store);
+    assert!(
+        logs.text().contains("multipart abort failed"),
+        "{}",
+        logs.text()
+    );
 }
 
 #[tokio::test]

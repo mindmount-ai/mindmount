@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 
 use crate::blobs::{BlobKey, BlobStore, BlobUpload};
 use crate::config::Config;
-use crate::error::{AppError, AppResult};
+use crate::error::{AppError, AppResult, error_chain};
 use crate::store::ids::{Sha256, TenantId};
 
 #[derive(Debug)]
@@ -89,8 +89,9 @@ fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
 
 /// Buffers at most `inline_max` bytes. If the body ends within that and is UTF-8 without a
 /// NUL byte, it is stored inline. Otherwise the buffered prefix and the rest of the stream go to object
-/// storage, hashed chunk by chunk. The multipart upload is aborted on every error path, so
-/// a failed ingest leaves no object behind.
+/// storage, hashed chunk by chunk. On an error while uploading, the multipart upload is
+/// aborted. A failed `finish`, a failed abort, or a cancelled request leaves it to the bucket's
+/// abort-incomplete-uploads lifecycle rule (`migrate --s3-lifecycle`).
 pub async fn ingest<S>(
     mut body: S,
     blobs: &dyn BlobStore,
@@ -152,7 +153,9 @@ where
     .await;
     let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
     if let Err(error) = pumped.and_then(|()| verify_digest(&sha256, expected_sha256)) {
-        let _ = upload.abort().await;
+        if let Err(abort) = upload.abort().await {
+            tracing::warn!(error = %error_chain(&abort), "multipart abort failed; the bucket's abort-incomplete-uploads rule will reap it");
+        }
         return Err(error);
     }
     upload.finish().await?;

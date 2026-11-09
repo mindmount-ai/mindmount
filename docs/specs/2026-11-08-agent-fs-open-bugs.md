@@ -103,7 +103,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-40 | Low | server | **Fixed** (wave 4). An anchor created by `set_acl` has no `policy` creation row, but its removal gets one | The audit trail shows the removal of an anchor but not its creation. |
 | B-41 | Low | server | **Fixed** (wave 4). Read-batch prefix walk has no time or row bound when rows are skipped | One request can scan many rows and be slow. |
 | B-42 | Low | server | **Fixed** (wave 1). An idempotency key past retention but not yet pruned turns a new operation into a 412 | A client reusing an old key gets 412 instead of a new run. |
-| B-43 | Low | server | Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
+| B-43 | Low | server | **Fixed** (wave 4). Ingest swallows abort errors, and `finish` failures are never aborted | Partial uploads stay in S3: storage cost, no log line. |
 | B-44 | Low | server | Uploads from writes that roll back stay in S3 for 24 h, including idempotent retries of large PUTs | Wasted storage for 24 h after every failed write. |
 | B-45 | Low | testkit/server | **Fixed** (wave 2). `set_var` SAFETY comments state the wrong invariant (test code) | Documentation only. |
 | B-46 | Low | workspace | **Fixed** (wave 2). Unpinned toolchain with `-D warnings` and no `rust-version` | A new Rust release can break CI with no code change. |
@@ -1285,6 +1285,8 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 - confidence: high
 
 ### B-43: Ingest swallows abort errors, and `finish` failures are never aborted
+
+**Status:** fixed in wave 4 (this commit): a failed abort is logged and the doc comment names the lifecycle rule as the backstop (`finish` consumes the writer, so a failed finish cannot be aborted); `it::ingest::a_failed_abort_is_logged`.
 
 **Where now:** Ingest swallows abort errors; `finish` failures not aborted. `server/src/ingest.rs:150-154` (`let _ = upload.abort().await;` at `:151`, `upload.finish().await?` at `:154`), doc comment `:88-89`. `blobs/s3.rs:68-74`
 
