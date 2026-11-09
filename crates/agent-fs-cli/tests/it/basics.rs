@@ -127,3 +127,34 @@ async fn a_closed_stdout_after_a_failed_path_still_exits_1() {
     assert_eq!(ran.code, 1);
     assert!(ran.stderr.starts_with("not_found: "), "{}", ran.stderr);
 }
+
+/// A token in a file stays out of argv and shell history (B-22).
+#[tokio::test]
+async fn a_token_file_authenticates() {
+    use std::io::Write;
+
+    let (fs, issuer) = Fs::jwt().await;
+    let token = issuer.token(&fs.server.tenant, "ann", "fs:read fs:write", None);
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(token.as_bytes()).unwrap();
+    let path = file.path().to_str().unwrap();
+
+    fs.run_stdin(&["--token-file", path, "put", "-", "/t.txt"], b"x")
+        .await
+        .assert_success();
+    let ls = fs
+        .run(&["--token-file", path, "ls", "/"])
+        .await
+        .assert_success();
+    assert!(ls.stdout.contains("t.txt"), "{}", ls.stdout);
+}
+
+#[tokio::test]
+async fn token_and_token_file_conflict() {
+    let fs = Fs::open().await;
+    let ran = fs
+        .run(&["--token", "x", "--token-file", "/nope", "ls", "/"])
+        .await;
+    assert_eq!(ran.code, 2, "{}", ran.stderr);
+    assert!(ran.stderr.contains("--token-file"), "{}", ran.stderr);
+}

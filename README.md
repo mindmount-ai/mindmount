@@ -85,7 +85,9 @@ or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs` is not in
 ## CLI
 
 The `agent-fs` binary talks to the server at `--server` / `AGENT_FS_SERVER` (default
-`http://localhost:7070`) and authenticates with `--token` / `AGENT_FS_TOKEN`. Against a
+`http://localhost:7070`) and authenticates with `--token-file` / `AGENT_FS_TOKEN_FILE` (a JWT
+file) or `--token` / `AGENT_FS_TOKEN`; the two conflict, and `--token` shows in process
+listings. Against a
 server in open mode (no token), `--tenant` / `AGENT_FS_TENANT` names the tenant. It covers
 the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `keys`,
 `token` and `mount` are separate and ignore the global `--json`.
@@ -344,7 +346,7 @@ agent-fs mount <mountpoint> [--server URL] [--root /path] [--read-only]
   several mounts.
 - `--read-only`: every write returns `EROFS` locally, with no request.
 - `--token-file` (`AGENT_FS_TOKEN_FILE`): a JWT file, re-read when it changes and after a
-  `401` (the request is then retried once). It wins over `--token`.
+  `401` (the request is then retried once). It conflicts with `--token`, as for every command.
 - `--token` (`AGENT_FS_TOKEN`): a fixed JWT. With neither, the mount uses open mode (no
   token) in `--tenant` (`AGENT_FS_TENANT`, default `default`), which works only when the
   server runs with `auth.mode = "none"`.

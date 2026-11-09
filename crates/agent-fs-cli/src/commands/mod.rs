@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use agent_fs_client::{Auth, Client};
 use clap::{Args, Subcommand};
 
@@ -80,8 +82,18 @@ pub struct Connection {
         default_value = "http://localhost:7070"
     )]
     pub server: String,
+    /// Visible in process listings and shell history; prefer --token-file or AGENT_FS_TOKEN.
     #[arg(long, global = true, env = "AGENT_FS_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
+    /// A file holding the JWT, read again when it changes. Conflicts with --token (and
+    /// AGENT_FS_TOKEN).
+    #[arg(
+        long,
+        global = true,
+        env = "AGENT_FS_TOKEN_FILE",
+        conflicts_with = "token"
+    )]
+    pub token_file: Option<PathBuf>,
     /// Open mode only (no token): the tenant to act in.
     #[arg(
         long,
@@ -93,11 +105,12 @@ pub struct Connection {
 }
 
 impl Connection {
-    /// `--token` when given; else open mode in `--tenant`.
+    /// `--token-file` when given, else `--token`, else open mode in `--tenant`.
     pub fn auth(&self) -> Auth {
-        match &self.token {
-            Some(token) => Auth::Bearer(token.clone()),
-            None => Auth::open(self.tenant.clone()),
+        match (&self.token_file, &self.token) {
+            (Some(path), _) => Auth::TokenFile(path.clone()),
+            (None, Some(token)) => Auth::Bearer(token.clone()),
+            (None, None) => Auth::open(self.tenant.clone()),
         }
     }
 

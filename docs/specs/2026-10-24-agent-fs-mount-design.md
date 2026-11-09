@@ -112,7 +112,8 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
   mean several mounts.
 - `--read-only`: every write returns `EROFS` locally, with no request.
 - `--token-file`: re-read when the file changes, and after a `401` (then the request is
-  retried once). `AGENT_FS_TOKEN` is accepted for tests; auth mode `none` works for dev.
+  retried once). It is the CLI's global option and conflicts with `--token` /
+  `AGENT_FS_TOKEN` (accepted for tests); auth mode `none` works for dev.
 - Runs in the foreground. On a signal it first lazily detaches the mount (new opens
   stop; open files still save on close), then uploads every dirty buffer at once within
   a deadline (default 20 s) and logs any it could not save (an unlinked file's buffer is

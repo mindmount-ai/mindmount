@@ -82,7 +82,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-19 | Low | proto/CLI | **Fixed** (wave 5). FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
 | B-20 | Low | testkit | **Fixed** (wave 2). Testkit re-starts containers on every later test after a failed start (the Postgres leak is mostly not true: testcontainers removes the container on unwind) | Tests only: after one failed start, every later test in the binary starts a new container pair and can wait up to 180 s. |
 | B-21 | Low | CLI | `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
-| B-22 | Low | CLI | `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
+| B-22 | Low | CLI | **Fixed** (wave 5). `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
 | B-23 | Low | CLI | **Fixed** (wave 1). Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`) | `agent-fs cat x | head` reports failure; scripts with `pipefail` break. |
 | B-24 | Low | CLI | **Fixed.** In `main` since theme 2 (task 9, f90ae27, `Text::notices` hook in `cli/src/output.rs`). Search/tree "truncated" notices bypass the writer and print enum Debug names | Was: the notice showed a Rust name, not the wire name. The `--json` part was never true: the JSON carries `truncated_reason`. |
 | B-25 | Low | mount | Per-file facts (`FileTable`) are never dropped for files that stay live | Slow memory growth (smaller than B-07). |
@@ -736,6 +736,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - confidence: medium
 
 ### B-22: `--token` on argv; the CLI has no `--token-file`
+
+**Status:** fixed in wave 5 (this commit): global `--token-file` (`AGENT_FS_TOKEN_FILE`) mapped to `Auth::TokenFile`, conflicting with `--token`; `agent-fs mount` uses it instead of its own flag; `agent-fs-cli it::basics::a_token_file_authenticates`, `it::basics::token_and_token_file_conflict`.
 
 **Where now:** `--token` on argv, no `--token-file`. `cli/src/commands/mod.rs:83-84` `token: Option<String>`, `auth()` at `~:96-101`. `Auth::TokenFile` exists in the client, and the mount has `--token-file`
 

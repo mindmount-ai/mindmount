@@ -37,8 +37,8 @@ Out of scope:
 ## Commands
 
 `*` marks a command that exists today. Paths are absolute agent-fs paths (`FsPath`).
-Every command accepts the global connection options (`--server`, `--token`, `--tenant`)
-and `--json`.
+Every command accepts the global connection options (`--server`, `--token`, `--token-file`, `--tenant`)
+and `--json`. `--token-file` (`AGENT_FS_TOKEN_FILE`) conflicts with `--token` / `AGENT_FS_TOKEN`.
 
 ### Files and folders
 
