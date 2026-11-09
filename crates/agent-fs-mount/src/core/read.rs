@@ -83,7 +83,8 @@ impl MountCore {
     pub async fn read(&self, fh: Fh, offset: u64, size: u32) -> Result<Bytes, Errno> {
         match self.handle(fh)? {
             Handle::Virtual(bytes) => {
-                let start = (offset as usize).min(bytes.len());
+                let start =
+                    usize::try_from(offset).map_or(bytes.len(), |start| start.min(bytes.len()));
                 let end = (start + size as usize).min(bytes.len());
                 Ok(bytes.slice(start..end))
             }
@@ -296,7 +297,7 @@ impl MountCore {
         }
         let chunk_bytes = self.inner.config.range_chunk_bytes;
         let (first, last) = (offset / chunk_bytes, (end - 1) / chunk_bytes);
-        let mut pieces = Vec::with_capacity((last - first + 1) as usize);
+        let mut pieces = Vec::with_capacity(usize::try_from(last - first + 1).unwrap_or(0));
         for index in first..=last {
             let chunk_start = index * chunk_bytes;
             let from = offset.max(chunk_start) - chunk_start;
@@ -334,6 +335,11 @@ impl MountCore {
 
     /// Bytes `from..to` of one chunk: only those bytes from a cached chunk, else a slice of
     /// the fetched chunk (no copy).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "`to - from` is at most one chunk, and the config caps `range_chunk_bytes` at \
+                  `MAX_RANGE_CHUNK_BYTES` (64 MiB)"
+    )]
     async fn chunk_piece(
         &self,
         ino: Ino,
@@ -348,7 +354,8 @@ impl MountCore {
         }
         let chunk = self.fetch_chunk(ino, file, index).await?;
         let len = chunk.len();
-        Ok(chunk.slice((from as usize).min(len)..(to as usize).min(len)))
+        let clamp = |at: u64| usize::try_from(at).map_or(len, |at| at.min(len));
+        Ok(chunk.slice(clamp(from)..clamp(to)))
     }
 
     /// Keeps `read_ahead_chunks` chunks from `next` on fetched or being fetched, starting only
@@ -420,6 +427,10 @@ impl MountCore {
         });
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the config caps `range_chunk_bytes` at `MAX_RANGE_CHUNK_BYTES` (64 MiB)"
+    )]
     fn cached_chunk(&self, key: &ContentKey) -> Option<Result<Bytes, ChunkFailure>> {
         let chunk_bytes = self.inner.config.range_chunk_bytes;
         let cached = self.inner.content.get(key)?;

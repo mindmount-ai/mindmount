@@ -478,6 +478,10 @@ fn file_headers(response: &mut Response, content: &FileContent) {
 
 /// `byte_range` clamps to `size`, which for inline content is the text's own length, so
 /// the slice is always in bounds. The text is moved into the body, not copied.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`byte_range` clamps both ends to the inline text's length, a `usize`"
+)]
 fn inline_body(text: String, range: Option<ByteRange>) -> bytes::Bytes {
     let bytes = bytes::Bytes::from(text);
     match range {

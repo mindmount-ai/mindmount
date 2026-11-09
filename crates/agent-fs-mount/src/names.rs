@@ -24,7 +24,8 @@ pub const DEFAULT_REJECTED_NAMES: &[&str] = &[
 /// The name reserved for the status folder at the mount root.
 pub const STATUS_DIR_NAME: &str = ".agent-fs";
 /// Linux `NAME_MAX`.
-pub const MAX_NAME_BYTES: usize = 255;
+pub const MAX_NAME_BYTES_U32: u32 = 255;
+pub const MAX_NAME_BYTES: usize = MAX_NAME_BYTES_U32 as usize;
 
 #[derive(Debug, Clone)]
 pub struct RejectedNames {

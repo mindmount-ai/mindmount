@@ -49,3 +49,7 @@ dbg_macro = "deny"
 todo = "deny"
 # Output goes through each command's writer; the CLI crate allows it.
 print_stdout = "warn"
+# `as` between integer types truncates or wraps silently; use `try_from`.
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"

@@ -98,6 +98,8 @@ impl MountCore {
     /// `EBADF`, logged once.
     pub async fn write(&self, fh: Fh, offset: u64, data: Bytes) -> Result<u32, Errno> {
         check_file_size(offset.saturating_add(data.len() as u64))?;
+        // The kernel never sends more than its `max_write`, far below `u32::MAX`.
+        let written = u32::try_from(data.len()).map_err(|_| Errno::EINVAL)?;
         let (ino, shared) = self.write_handle_state(fh).inspect_err(|_| {
             if let Some(ino) = self.inner.released_writes.take(fh) {
                 let path = self.path_for_log(ino);
@@ -114,7 +116,7 @@ impl MountCore {
         state
             .write_at(offset, &data)
             .map_err(|error| self.buffer_failure_of(ino, &error))?;
-        Ok(data.len() as u32)
+        Ok(written)
     }
 
     /// Only a size change is acted on; mode, owner and times are accepted and not stored. It

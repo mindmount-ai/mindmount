@@ -8,12 +8,15 @@ use agent_fs_mount::{MountConfig, OpenMode};
 use common::{Harness, PAST_FRESHNESS, short_freshness};
 
 const MIB: usize = 1024 * 1024;
-const CHUNK: u64 = 256 * 1024;
+const CHUNK_U32: u32 = 256 * 1024;
+const CHUNK: u64 = CHUNK_U32 as u64;
 /// The two chunks a sequential test reads, then the default read-ahead window of four.
 const READ_AND_WINDOW: u64 = 2 + 4;
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| (i % 251) as u8 ^ seed).collect()
+    (0..len)
+        .map(|i| u8::try_from(i % 251).unwrap() ^ seed)
+        .collect()
 }
 
 fn large_config(c: &mut MountConfig) {
@@ -23,6 +26,10 @@ fn large_config(c: &mut MountConfig) {
 
 async fn large_harness() -> Harness {
     Harness::with_config(large_config).await
+}
+
+fn index(offset: u64) -> usize {
+    usize::try_from(offset).unwrap()
 }
 
 #[tokio::test]
@@ -63,16 +70,12 @@ async fn sequential_reads_fetch_the_next_chunk_ahead() {
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let opened_at = h.counts();
-    h.core.read(opened.fh, 0, CHUNK as u32).await.unwrap();
-    h.core.read(opened.fh, CHUNK, CHUNK as u32).await.unwrap();
+    h.core.read(opened.fh, 0, CHUNK_U32).await.unwrap();
+    h.core.read(opened.fh, CHUNK, CHUNK_U32).await.unwrap();
     h.wait_for_read_ahead(&opened_at, READ_AND_WINDOW).await;
     let before = h.counts();
-    let third = h
-        .core
-        .read(opened.fh, 2 * CHUNK, CHUNK as u32)
-        .await
-        .unwrap();
-    assert_eq!(&third[..], &data[2 * CHUNK as usize..3 * CHUNK as usize]);
+    let third = h.core.read(opened.fh, 2 * CHUNK, CHUNK_U32).await.unwrap();
+    assert_eq!(&third[..], &data[index(2 * CHUNK)..index(3 * CHUNK)]);
     assert_eq!(
         h.counts().since(&before)[RequestKind::Range],
         0,
@@ -89,8 +92,8 @@ async fn sequential_reads_keep_a_window_of_chunks_ahead() {
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let before = h.counts();
-    h.core.read(opened.fh, 0, CHUNK as u32).await.unwrap();
-    h.core.read(opened.fh, CHUNK, CHUNK as u32).await.unwrap();
+    h.core.read(opened.fh, 0, CHUNK_U32).await.unwrap();
+    h.core.read(opened.fh, CHUNK, CHUNK_U32).await.unwrap();
     h.wait_for_read_ahead(&before, READ_AND_WINDOW).await;
     assert_eq!(
         h.counts().since(&before)[RequestKind::Range],
@@ -99,11 +102,8 @@ async fn sequential_reads_keep_a_window_of_chunks_ahead() {
     );
     let mut offset = 2 * CHUNK;
     while offset < data.len() as u64 {
-        let piece = h.core.read(opened.fh, offset, CHUNK as u32).await.unwrap();
-        assert_eq!(
-            &piece[..],
-            &data[offset as usize..(offset + CHUNK) as usize]
-        );
+        let piece = h.core.read(opened.fh, offset, CHUNK_U32).await.unwrap();
+        assert_eq!(&piece[..], &data[index(offset)..index(offset + CHUNK)]);
         offset += CHUNK;
     }
     h.wait_for_read_ahead(&before, data.len() as u64 / CHUNK)
@@ -140,15 +140,12 @@ async fn a_failed_read_ahead_nobody_reads_is_not_an_error() {
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let before = h.counts();
-    h.core.read(opened.fh, 0, CHUNK as u32).await.unwrap();
-    h.core.read(opened.fh, CHUNK, CHUNK as u32).await.unwrap();
+    h.core.read(opened.fh, 0, CHUNK_U32).await.unwrap();
+    h.core.read(opened.fh, CHUNK, CHUNK_U32).await.unwrap();
     h.wait_for_read_ahead(&before, READ_AND_WINDOW).await; // chunks 2..=5 are read ahead
     h.put("/big.bin", pattern(4 * MIB, 11)).await;
     // Served from the read-ahead; its own read-ahead (chunk 6) now fails with a 412.
-    h.core
-        .read(opened.fh, 2 * CHUNK, CHUNK as u32)
-        .await
-        .unwrap();
+    h.core.read(opened.fh, 2 * CHUNK, CHUNK_U32).await.unwrap();
     // On this current-thread runtime the read-ahead task runs to its end in the poll that
     // settles its fetch, so anything it would log is logged by the time the wait returns.
     h.wait_for_read_ahead(&before, READ_AND_WINDOW + 1).await;
@@ -187,7 +184,7 @@ async fn a_read_spanning_chunks_and_past_eof_is_clamped() {
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let span = h.core.read(opened.fh, CHUNK - 10, 20).await.unwrap();
-    assert_eq!(&span[..], &data[CHUNK as usize - 10..CHUNK as usize + 10]);
+    assert_eq!(&span[..], &data[index(CHUNK) - 10..index(CHUNK) + 10]);
     let before = h.counts();
     let end = h
         .core
@@ -246,7 +243,8 @@ async fn a_sequential_read_with_reads_in_flight_fetches_each_chunk_once() {
     let ino = h.ino("/big.bin").await;
     let opened = h.core.open(ino, OpenMode::read_only()).await.unwrap();
     let before = h.counts();
-    let piece = 64 * 1024u64;
+    let piece_size = 64 * 1024u32;
+    let piece = u64::from(piece_size);
     let in_flight = 4u64;
     let mut out = vec![0u8; data.len()];
     let mut offset = 0u64;
@@ -254,11 +252,11 @@ async fn a_sequential_read_with_reads_in_flight_fetches_each_chunk_once() {
         let mut reads = tokio::task::JoinSet::new();
         for n in 0..in_flight {
             let (core, fh, at) = (h.core.clone(), opened.fh, offset + n * piece);
-            reads.spawn(async move { (at, core.read(fh, at, piece as u32).await.unwrap()) });
+            reads.spawn(async move { (at, core.read(fh, at, piece_size).await.unwrap()) });
         }
         while let Some(joined) = reads.join_next().await {
             let (at, bytes) = joined.unwrap();
-            out[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
+            out[index(at)..index(at) + bytes.len()].copy_from_slice(&bytes);
         }
         offset += in_flight * piece;
     }

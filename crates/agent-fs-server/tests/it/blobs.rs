@@ -22,7 +22,7 @@ fn store() -> std::sync::Arc<dyn agent_fs_server::blobs::BlobStore> {
 }
 
 fn pattern(len: usize) -> Vec<u8> {
-    (0..len).map(|i| (i % 251) as u8).collect()
+    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
 }
 
 #[tokio::test]

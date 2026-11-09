@@ -115,7 +115,7 @@ async fn a_blob_being_reclaimed_by_a_writer_is_skipped() {
         tenant,
         &sha,
         &BlobKey::from_stored("unused".into()),
-        BLOB_SIZE as i64,
+        i64::try_from(BLOB_SIZE).unwrap(),
     )
     .await
     .unwrap();
