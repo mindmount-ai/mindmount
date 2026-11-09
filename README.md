@@ -407,6 +407,8 @@ How it behaves:
   `close` or `fsync` while another descriptor keeps the file open, so it is never applied
   twice. A `rename` or `unlink` of the file settles it first. After the last close
   unsaved written data is discarded and listed in `/.agent-fs/errors`.
+- A save or create inside a folder being renamed waits for the rename and lands under the
+  new name.
 - Empty folders exist only in the mount until a file is written inside them.
 - Links appear as symlinks. They cannot be created through the mount. A link whose target
   is outside the mount root (`--root`) reads as `[../…/].agent-fs/outside-root/<target>`,
@@ -545,8 +547,8 @@ spec:
   uploaded: it is discarded when the mapping goes away and listed in `/.agent-fs/errors`.
 - Hard links, symlink creation, special files, owners and modes are not supported.
 - A mount does not tell its processes apart for conflicts: one mount, one actor.
-- A new file created inside a folder while that folder is being renamed can be saved under
-  the old folder path (misplaced, not lost).
+- A create inside an empty folder that a rename is replacing is not held back (only the
+  rename's source is).
 - Server folders are implicit. A folder the mount empties itself (`rm`, `mv` of its last
   entry) stays as an empty folder in that mount only, like one made by `mkdir`: other
   mounts do not see it and a restart forgets it. A folder emptied by another client or

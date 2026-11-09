@@ -7,6 +7,7 @@ mod namespace;
 mod own_changes;
 mod prefetcher;
 mod read;
+mod rename_gate;
 mod rename_plan;
 mod shutdown;
 mod tables;
@@ -18,6 +19,7 @@ pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
+use rename_gate::{PathPass, RenameGate};
 pub use shutdown::ShutdownReport;
 use tables::{HandleTable, Inodes, Metadata};
 pub(crate) use virtual_node::VirtualNode;
@@ -85,6 +87,8 @@ pub(crate) struct Inner {
     /// A background refresh of the root's record is in flight (see `getattr_root`).
     pub refreshing_root: AtomicBool,
     pub released_writes: ReleasedWrites,
+    /// Spec "Lock order": saves and creates below a path being renamed wait for the rename.
+    pub renames: RenameGate,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -153,6 +157,7 @@ impl MountCore {
             ),
             refreshing_root: AtomicBool::new(false),
             released_writes: ReleasedWrites::default(),
+            renames: RenameGate::default(),
             config,
         };
         Ok(Self {
@@ -171,6 +176,24 @@ impl MountCore {
 
     pub(crate) async fn lock_inodes(&self, inos: &[Ino]) -> Vec<InodeGuard> {
         self.inner.locks.lock_all(inos).await
+    }
+
+    /// A pass for a save or create at `ino`'s path, taken before its InodeLock (spec "Lock
+    /// order"): it waits while a rename at or above that path is in flight. A rename may move
+    /// the inode during the wait, so the pass is taken again until it names the inode's
+    /// current path. An orphan or a virtual node is never uploaded and needs none.
+    pub(crate) async fn pass_for(&self, ino: Ino) -> Result<Option<PathPass>, Errno> {
+        loop {
+            let path = match self.binding(ino) {
+                Binding::Live { path, .. } => path,
+                Binding::Orphaned | Binding::Virtual(_) => return Ok(None),
+                Binding::Unknown => return Err(Errno::ENOENT),
+            };
+            let pass = self.inner.renames.pass(&path).await;
+            if self.path_of(ino).is_ok_and(|now| now == path) {
+                return Ok(Some(pass));
+            }
+        }
     }
 
     /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.

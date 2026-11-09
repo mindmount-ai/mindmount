@@ -64,7 +64,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-01 | Medium | CLI | **Fixed** (wave 5). `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `agent-fs cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
 | B-02 | Medium | CLI | **Fixed** (wave 5). CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
 | B-03 | Medium | proto/server | **Fixed** (wave 3). Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
-| B-04 | Medium | mount | Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
+| B-04 | Medium | mount | **Fixed** (wave 6). Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
 | B-05 | Medium | mount | **Fixed** (wave 6). A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB | A file small at `stat` but huge at download is loaded whole into RAM (up to 5 GiB); the mount can run out of memory. |
 | B-06 | Medium | mount | **Fixed** (wave 6). Multi-GiB file I/O and hashing run synchronously on Tokio worker threads | While a big file saves, other file operations on the mount stall. |
 | B-07 | Medium | mount | **Partly fixed** (wave 6). Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed | Mount memory grows with every path it has seen; a long-running mount leaks memory (backlog item M14). |
@@ -131,7 +131,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | X-5 | mount | **Fixed** (wave 6). Creating a file in a read-only folder behaves oddly | Seen in the playground. Cause found by reading the code: as root the kernel skips the mode bits, a plain create is mount-local, and the 403 shows only at release. Not yet reproduced. Fix: refuse with `EACCES` in `create` and `mkdir` when the parent's record says `can_write == false` |
 | X-6 | mount | `ftruncate` ctime is stale for about 1 s | pjdfstest baseline `ftruncate/00.t:15`. Cause not found by reading; reproduce first |
 | X-7 | mount | **Fixed** (wave 6). A folder kept as mount-local switches to the server listing only after a parent listing | Documented limitation (spec l.398-401). Also `rmdir` of such a folder returns 0 although the server has entries |
-| X-8 | mount | A create racing its folder's rename can land at the old path | Related to B-04; the same fix |
+| X-8 | mount | **Fixed** (wave 6). A create racing its folder's rename can land at the old path | Related to B-04; the same fix |
 
 ## Fix groups
 
@@ -239,6 +239,8 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 - confidence: high (behaviour); medium on how often callers misspell
 
 ### B-04: Folder rename races with a save of a file below it that was opened after the lock set was computed
+
+**Status:** fixed in wave 6 (this commit): a rename gate (in-flight rename roots, `core/rename_gate.rs`) makes saves and creates below a path being renamed wait for it; `it::namespace::a_save_opened_during_a_folder_rename_lands_at_the_new_path`, `it::namespace::an_exclusive_create_during_a_folder_rename_lands_at_the_new_path`, deadlock guard `it::namespace::concurrent_renames_and_saves_never_deadlock`.
 
 **Where now:** Folder rename races with a save of a file opened after the lock set. `mount/src/core/namespace.rs:179-184` (lock set `source_ino + target_ino + writers_below(&from)`, computed before `lock_inodes`), `:286-300` `writers_below`, `:198-210` move then `apply_own_change`. Save side `core/write/upload.rs:93-102` (`commit` reads `Binding::Live { path }`, takes only its own InodeLock). Create side `core/write/open.rs:27-65,109-118`
 
@@ -1664,6 +1666,8 @@ _Source: first pass, `mount-rest.md`_
 - Fix (S): on a lookup or `fetch_meta` hit for a path whose parent is a `LocalFolder`, call `inodes.mark_on_server(path)` (no new request). Optional: `rmdir` of a local folder older than `metadata_freshness` costs one `stat`. Update the spec sentence. E2e test in `test_two_mounts.py` as in the example. Severity Low.
 
 ### X-8: A create racing its folder's rename can land at the old path
+
+**Status:** fixed in wave 6 (this commit): a rename gate (in-flight rename roots, `core/rename_gate.rs`) makes saves and creates below a path being renamed wait for it; `it::namespace::a_save_opened_during_a_folder_rename_lands_at_the_new_path`, `it::namespace::an_exclusive_create_during_a_folder_rename_lands_at_the_new_path`, deadlock guard `it::namespace::concurrent_renames_and_saves_never_deadlock`.
 
 **Where now:** `mount/src/core/write/open.rs:35-45` (`path_of(parent)` resolved before `create_local` or `create_exclusive`, with no lock on the parent or the namespace). `core/namespace.rs:149-212`
 

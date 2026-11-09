@@ -63,10 +63,12 @@ impl MountCore {
         report
     }
 
-    /// Takes the InodeLock first, like `flush` (Concurrency model rule 1), so it waits for an
-    /// in-flight flush of the same file instead of racing it. An unlinked or replaced file
+    /// Takes a path pass and then the InodeLock first, like `flush` (spec "Lock order",
+    /// Concurrency model rule 1), so it waits for a rename above the file and for an
+    /// in-flight flush of the same file instead of racing them. An unlinked or replaced file
     /// is never uploaded (spec "Writing"), so its buffer is not a save.
     async fn save_for_shutdown(&self, ino: Ino, write: &InstalledWrite) -> Result<Saved, Errno> {
+        let _pass = self.pass_for(ino).await?;
         let inode = self.lock_inode(ino).await;
         if self.is_orphaned(ino) {
             return Ok(Saved::NothingToSave);

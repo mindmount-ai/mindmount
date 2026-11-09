@@ -33,6 +33,9 @@ impl MountCore {
     ) -> Result<(Entry, Opened), Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
+        // Held until the new file is in the table (spec "Lock order"), so a rename of a
+        // folder above it never runs between resolving the parent's path and the create.
+        let _pass = self.pass_for(parent).await?;
         let parent_path = self.path_of(parent)?;
         self.check_create_name(&parent_path, name)?;
         self.check_parent_writable(&parent_path)?;

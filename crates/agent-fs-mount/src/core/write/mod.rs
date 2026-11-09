@@ -136,6 +136,7 @@ impl MountCore {
             }
             self.check_writable_mount()?;
             check_file_size(size)?;
+            let _pass = self.pass_for(ino).await?;
             let inode = self.lock_inode(ino).await;
             match self.write_state(ino) {
                 Some(state) => {

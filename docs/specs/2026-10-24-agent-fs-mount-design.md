@@ -274,6 +274,13 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   So two concurrent opens share one buffer, an upload never goes to a name that a rename
   is changing, and an `unlink` racing a new file's first upload deletes the uploaded file
   rather than leaving it behind. Reads and writes into the buffer do not take this lock.
+- **Lock order.** A rename registers its source as an in-flight root before it computes
+  its lock set, waits for the saves and creates already running below it, then takes
+  InodeLocks. A save or create takes a path pass (it waits while a root is at or above its
+  path) before its InodeLock. Nothing waits for a root or a pass while holding an
+  InodeLock; a rename's own saves take no pass. `open_for_write` takes no pass: its
+  commits only settle a pending append, which comes only from a gated save or a state
+  already in the rename's lock set.
 - **Append-only handles** (`O_APPEND`, as `>>` uses) do not load the content. They
   buffer only the new bytes and send them with the server's append operation. A handle
   that seeks or reads switches to the whole-file path (loading the content first).
@@ -353,6 +360,8 @@ on the same mount later read version 8, A's save succeeds against version 8.
 - `rename` to a name believed free uses `overwrite: false`; if someone created it in the
   meantime the move fails and the mount returns `ESTALE`.
 - A folder rename is a folder move.
+- A save or create at or below a path being renamed waits for the rename and then uses
+  the new path (see "Lock order").
 - Renaming onto a rejected name returns `EPERM`.
 
 ### Lost saves
@@ -542,8 +551,8 @@ has no fixed capacity, and tools that check free space before writing then go ah
   read is about 400 FUSE round trips of 128 KiB. A larger backing-device `read_ahead_kb`
   or larger FUSE reads (`max_pages`) would be needed; not done in v1.
 
-- A new file created inside a folder while that folder is being renamed can be saved
-  under the old folder path (misplaced, not lost).
+- A create inside an empty folder that a rename is replacing is not held back (only the
+  rename's source is).
 - A large file saved remotely while open: the mount answers the next chunk read with
   `ESTALE`, but ordinary (page-cached) reads surface it as `EIO`, because the kernel
   reports any failed page read as `EIO`. `O_DIRECT` reads surface `ESTALE`. Either way no
