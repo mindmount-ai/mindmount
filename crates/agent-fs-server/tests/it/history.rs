@@ -1171,7 +1171,9 @@ async fn snapshots_across_a_move(
     node_id.unwrap()
 }
 
-/// Rows are filtered after the query: a page of hidden snapshots is empty but not the end.
+/// Rows are filtered after the query, and by node id the scan moves on past hidden
+/// snapshots: the page after the visible one does not stop at a page of hidden rows with a
+/// cursor, but runs to the end and answers one empty last page.
 #[tokio::test]
 async fn a_versions_page_of_hidden_snapshots_still_moves_on() {
     let (app, jwt, full) = jwt_app().await;
@@ -1182,16 +1184,46 @@ async fn a_versions_page_of_hidden_snapshots_still_moves_on() {
 
     let first = versions_page(app.with_token(&fenced), &page(None)).await;
     assert_eq!(change_ids(&first).len(), 1);
-    let mut cursor = first["next_cursor"].as_i64();
+    let cursor = first["next_cursor"].as_i64();
     assert!(cursor.is_some(), "{first}");
-    let mut hidden_pages = 0;
-    while let Some(next) = cursor {
-        let later = versions_page(app.with_token(&fenced), &page(Some(next))).await;
-        assert!(change_ids(&later).is_empty(), "{later}");
-        hidden_pages += 1;
-        cursor = later["next_cursor"].as_i64();
+    let last = versions_page(app.with_token(&fenced), &page(cursor)).await;
+    assert!(change_ids(&last).is_empty(), "{last}");
+    assert!(last["next_cursor"].is_null(), "{last}");
+}
+
+/// A cursor must not reveal a node whose snapshots are all hidden: with one, the hidden
+/// node answers exactly like an unknown node id (an empty last page), and without one,
+/// both answer 404.
+#[tokio::test]
+async fn a_hidden_node_with_a_cursor_answers_like_an_unknown_node() {
+    let (app, jwt, full) = jwt_app().await;
+    let hidden =
+        snapshots_across_a_move(&app, &full, ("/kept/old/p.md", 2), ("/kept/new/p.md", 0)).await;
+    let fenced = jwt.token(&app.tenant, "agent", "fs:read", Some(&["/kept/new"]));
+    let unknown = NodeId::new_v4();
+    let answer = async |node_id: NodeId| {
+        let mut page = versions_page(
+            app.with_token(&fenced),
+            &paged(("node_id", node_id.to_string()), 1, Some(i64::MAX)),
+        )
+        .await;
+        page["node_id"].take();
+        page
+    };
+
+    assert_eq!(answer(hidden).await, answer(unknown).await);
+    assert_eq!(
+        answer(unknown).await,
+        serde_json::json!({"node_id": null, "versions": [], "next_cursor": null})
+    );
+    for node_id in [hidden, unknown] {
+        common::assert_refused(
+            versions_by_node(app.with_token(&fenced), node_id).await,
+            404,
+            ErrorCode::NotFound,
+        )
+        .await;
     }
-    assert_eq!(hidden_pages, 2);
 }
 
 /// The newest snapshots are hidden from a path-fenced token and an older one is visible:

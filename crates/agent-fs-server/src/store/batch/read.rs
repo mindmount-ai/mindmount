@@ -536,8 +536,8 @@ async fn read_prefix(
     Ok(lines)
 }
 
-/// The lines for one page of a prefix walk, in order, while they fit the budget. `route` is
-/// the walked physical path and the prefix it is shown under.
+/// The lines for one page of a prefix walk, in order, while they fit the budget.
+/// `(physical, prefix)` is the walked physical path and the prefix it is shown under.
 async fn prefix_page_lines(
     conn: &mut PgConnection,
     tenant: TenantId,

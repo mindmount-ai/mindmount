@@ -203,7 +203,8 @@ Conditional and retried requests:
 - `GET /v1/versions` pages with `limit` (100, at most 1000) and `cursor`; keep following
   `next_cursor` while it is set, since a page can be empty.
 - An entry whose path through a link would be over 4096 bytes is left out of `list` and
-  read-batch, as in `tree`, `glob` and `grep`.
+  read-batch, as in `tree`, `glob` and `grep`. So a `list` or read-batch page can be empty
+  while `next_cursor` is set: keep following it until it is null.
 
 Errors: every error an operation returns is a JSON `ApiError` (`code`, `message`,
 `request_id`, ...), including a malformed body or query string (`400 invalid_request`) and

@@ -508,7 +508,7 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
 ### B-12: `list_versions` returns every snapshot of a node with no limit or pagination
 
-**Status:** fixed in wave 4 (4fb08bd): `limit` and `cursor` with a keyset on `change_id`, `next_cursor` from the last row scanned; client `versions(path, limit)`, CLI `-n`; `it::history::versions_are_paged`, `it::history::a_versions_page_of_hidden_snapshots_still_moves_on`, `it::history::a_first_versions_page_skips_past_hidden_newest_snapshots`, CLI `files::versions_with_more_print_a_notice`.
+**Status:** fixed in wave 4 (4fb08bd): `limit` and `cursor` with a keyset on `change_id`, `next_cursor` from the last row scanned; client `versions(path, limit)`, CLI `-n`; `it::history::versions_are_paged`, `it::history::a_versions_page_of_hidden_snapshots_still_moves_on`, `it::history::a_first_versions_page_skips_past_hidden_newest_snapshots`; after the final review every `node_id` page scans past hidden snapshots, so a node whose snapshots are all hidden answers like an unknown node id with or without a cursor (`it::history::a_hidden_node_with_a_cursor_answers_like_an_unknown_node`); CLI `files::versions_with_more_print_a_notice`.
 
 **Where now:** `list_versions` has no limit or pagination. `server/src/store/history.rs:294-302` (`VERSIONS_SQL`, no LIMIT), `:406-410` `fetch_all`. Proto `VersionsQuery` (`wire.rs:94-97`), `VersionsResponse` (`api.rs:509-513`). The index `snapshots_node` (`migrations/0001_init.sql:131`) fits the keyset
 

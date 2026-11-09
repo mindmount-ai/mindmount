@@ -319,9 +319,14 @@ async fn a_subtree_over_the_cap_is_too_large_to_delete_or_move() {
         3
     );
 
+    let big_rows = || count(&app, "SELECT count(*) FROM nodes WHERE path LIKE '/big/%'");
+    let too_large_message =
+        "the folder holds more than 3 entries; delete or move it in smaller parts";
+
     let refused = delete_folder(app.root(), "/big").await;
-    common::assert_refused(refused, 413, ErrorCode::TooLarge).await;
-    assert_eq!(app.root().get_file("/big/a").await.status(), 200);
+    let error = common::assert_refused(refused, 413, ErrorCode::TooLarge).await;
+    assert_eq!(error.message, too_large_message);
+    assert_eq!(big_rows().await, 4);
 
     let refused = app
         .root()
@@ -332,8 +337,9 @@ async fn a_subtree_over_the_cap_is_too_large_to_delete_or_move() {
             target_if_match: None,
         })
         .await;
-    common::assert_refused(refused, 413, ErrorCode::TooLarge).await;
-    assert_eq!(app.root().get_file("/big/a").await.status(), 200);
+    let error = common::assert_refused(refused, 413, ErrorCode::TooLarge).await;
+    assert_eq!(error.message, too_large_message);
+    assert_eq!(big_rows().await, 4);
     assert_eq!(app.root().get_file("/moved/a").await.status(), 404);
 
     let moved = app

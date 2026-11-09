@@ -172,15 +172,33 @@ pub async fn sweep_orphan_objects(
         .try_chunks(ORPHAN_CHECK_CHUNK);
     let mut deleted = 0;
     while let Some(chunk) = chunks.next().await {
-        match chunk {
-            Ok(chunk) => deleted += sweep_orphan_chunk(state, tenant, &chunk).await?,
-            Err(TryChunksError(received, error)) => {
-                sweep_orphan_chunk(state, tenant, &received).await?;
-                return Err(error.into());
+        let (keys, listing_error) = match chunk {
+            Ok(keys) => (keys, None),
+            Err(TryChunksError(received, error)) => (received, Some(error)),
+        };
+        match sweep_orphan_chunk(state, tenant, &keys).await {
+            Ok(swept) => deleted += swept,
+            Err(error) => {
+                // Only the check's error is returned, so the listing's (the root cause) is
+                // logged here.
+                if let Some(listing_error) = &listing_error {
+                    tracing::warn!(error = %error_chain(listing_error), %tenant, "the orphan listing failed partway");
+                }
+                warn_orphan_sweep_stopped(tenant, deleted);
+                return Err(error);
             }
+        }
+        if let Some(error) = listing_error {
+            warn_orphan_sweep_stopped(tenant, deleted);
+            return Err(error.into());
         }
     }
     Ok(deleted)
+}
+
+/// A failed sweep returns only its error; the objects it already deleted are logged here.
+fn warn_orphan_sweep_stopped(tenant: TenantId, deleted: usize) {
+    tracing::warn!(%tenant, deleted, "the orphan sweep stopped early");
 }
 
 /// Deletes the keys in `chunk` that no `blobs` row names; returns how many.

@@ -541,8 +541,15 @@ async fn a_replayed_large_put_deletes_its_own_upload() {
             .await
             .unwrap()
     };
-    assert_eq!(put().await.status(), 201);
-    assert_eq!(put().await.status(), 201, "the retry gets the replay");
+    let first = put().await;
+    assert_eq!(first.status(), 201);
+    let replayed = put().await;
+    assert_eq!(replayed.status(), 201, "the retry gets the replay");
+    assert_eq!(
+        replayed.headers()["etag"],
+        first.headers()["etag"],
+        "the replay names the first attempt's version"
+    );
 
     common::wait_until("one object is left", async || {
         (stored_objects(&app).await.len() == 1).then_some(())

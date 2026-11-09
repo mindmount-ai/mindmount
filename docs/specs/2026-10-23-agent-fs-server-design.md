@@ -433,7 +433,7 @@ Every endpoint here follows "History access".
 | Endpoint | Behaviour |
 |---|---|
 | `GET /v1/changes?path=&recursive=&since=&until=&actor=&op=&cursor=&limit=` | Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. |
-| `GET /v1/versions?path=` or `?node_id=` | The snapshots of a file. `node_id` reaches the versions of a deleted file. Snapshots whose recorded path is outside the token's `paths` are never returned. Paged: `limit` (default 100, at most 1000) and `cursor` (versions older than that change id); the answer's `next_cursor` continues. |
+| `GET /v1/versions?path=` or `?node_id=` | The snapshots of a file. `node_id` reaches the versions of a deleted file. Snapshots whose recorded path is outside the token's `paths` are never returned; by `node_id` a page scans past them, so a node with none visible answers like an unknown id (404, or an empty last page when a `cursor` is given). Paged: `limit` (default 100, at most 1000) and `cursor` (versions older than that change id); the answer's `next_cursor` continues. |
 | `POST /v1/restore` | `{change_id, path, if_version}` (`fs:write`): writes a snapshot's content to `path` as a new change (`op = restore`). `path` defaults to the file's current path; it is required when the file was deleted. |
 
 ### Admin (`fs:admin`)

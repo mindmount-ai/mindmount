@@ -153,7 +153,7 @@ async fn a_file_delete_audits_its_links_in_one_statement() {
     assert_eq!(
         count(
             &app,
-            "SELECT count(DISTINCT path) FROM changes WHERE op = 'unlink' AND path IN ('/l1', '/l2', '/l3')"
+            "SELECT count(*) FROM changes WHERE op = 'unlink' AND path IN ('/l1', '/l2', '/l3')"
         )
         .await,
         3

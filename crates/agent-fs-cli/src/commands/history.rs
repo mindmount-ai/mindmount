@@ -63,6 +63,11 @@ impl Respond for HistoryCommand {
     }
 }
 
+// `-n` above the server's page cap of 1000 still gets 1000, so the notice says so.
+const CHANGES_NOTICE: &str =
+    "more changes exist; raise -n (the server returns at most 1000) or narrow the query";
+const VERSIONS_NOTICE: &str = "more versions exist; raise -n (the server returns at most 1000)";
+
 impl Text for ChangesResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for change in &self.changes {
@@ -83,7 +88,7 @@ impl Text for ChangesResponse {
 
     fn notices(&self) -> Vec<String> {
         match self.next_cursor {
-            Some(_) => vec!["more changes exist; raise -n or narrow the query".to_owned()],
+            Some(_) => vec![CHANGES_NOTICE.to_owned()],
             None => Vec::new(),
         }
     }
@@ -107,7 +112,7 @@ impl Text for VersionsResponse {
 
     fn notices(&self) -> Vec<String> {
         match self.next_cursor {
-            Some(_) => vec!["more versions exist; raise -n".to_owned()],
+            Some(_) => vec![VERSIONS_NOTICE.to_owned()],
             None => Vec::new(),
         }
     }
@@ -188,7 +193,7 @@ mod tests {
         };
         assert_eq!(
             noticed(false, &page(Some(ChangeId::new(8)))),
-            "more changes exist; raise -n or narrow the query\n"
+            "more changes exist; raise -n (the server returns at most 1000) or narrow the query\n"
         );
         assert_eq!(noticed(false, &page(None)), "");
     }
@@ -218,7 +223,7 @@ mod tests {
         };
         assert_eq!(
             noticed(false, &page(Some(ChangeId::new(8)))),
-            "more versions exist; raise -n\n"
+            "more versions exist; raise -n (the server returns at most 1000)\n"
         );
         assert_eq!(noticed(false, &page(None)), "");
     }

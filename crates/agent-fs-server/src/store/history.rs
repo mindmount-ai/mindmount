@@ -413,10 +413,12 @@ pub async fn list_versions(
         }
     };
     let readable = access.readable(&mut tx).await?;
-    // By node id, an unreadable node answers 404 like an unknown one. So the first page
-    // looks past snapshots hidden by the token's `paths` until one is visible: an empty
-    // first page would confirm that the node exists.
-    let conceal_node = path.is_none() && page.cursor.is_none();
+    // By node id, a node whose snapshots are all hidden must answer like an unknown one. So
+    // every page looks past snapshots hidden by the token's `paths` until one is visible: an
+    // empty page, or a cursor over hidden rows, would confirm that the node exists. When none
+    // is visible, an unknown node answers 404 without a cursor and an empty last page with
+    // one, and so does this node.
+    let conceal_node = path.is_none();
     let mut cursor = page.cursor;
     let response = loop {
         let mut rows: Vec<VersionRow> = sqlx::query_as(VERSIONS_SQL)
@@ -448,7 +450,10 @@ pub async fn list_versions(
                     cursor = Some(next);
                     continue;
                 }
-                None => break Err(AppError::new(ErrorCode::NotFound, "file not found")),
+                None if page.cursor.is_none() => {
+                    break Err(AppError::new(ErrorCode::NotFound, "file not found"));
+                }
+                None => {}
             }
         }
         break Ok(VersionsResponse {
