@@ -1,6 +1,6 @@
 # agent-fs open bugs
 
-All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, wave 4 fixed B-11, B-12, B-14, B-15, X-2, B-37, B-38, B-40, B-41, B-43 and B-44, wave 5 fixed B-01, B-02, B-18, B-19, B-21 and B-22, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
+All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, wave 4 fixed B-11, B-12, B-14, B-15, X-2, B-37, B-38, B-40, B-41, B-43 and B-44, wave 5 fixed B-01, B-02, B-18, B-19, B-21 and B-22, wave 6 fixed B-04, B-05, B-06, B-26, B-27, B-28, H-2, X-5, X-7 and X-8, partly fixed B-07 (the metadata cache prunes; `forget` is not honoured) and documented B-25, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
 
 **Re-verified:** every bug was checked again against `main` at `0e55cae` (after quality-pass themes 1-3) on 2026-11-08. The "Where now" lines refer to `0e55cae`. Each evidence section has a **Verified 0e55cae:** paragraph with the status and any change to the fix. The quoted evidence below it is the original text from before PR #3.
 
@@ -12,11 +12,11 @@ All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07
 
 | Group | Count | Open | Fixed | Closed (decision) |
 |---|---|---|---|---|
-| B: first-pass bugs, medium | 15 | 4 | 11 (B-13, B-03, B-08, B-09, B-10, B-11, B-12, B-14, B-15, B-01, B-02) | 0 |
-| B: first-pass bugs, low | 36 | 5 | 29 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50, B-31, B-32, B-33, B-35, B-36, B-37, B-38, B-40, B-41, B-43, B-44, B-18, B-19, B-21, B-22) | 2 (B-34, B-51) |
-| H: held fixes | 2 | 2 | 0 | 0 |
-| X: other known bugs | 8 | 4 | 4 (X-4, X-1, X-3, X-2) | 0 |
-| Total | 61 | 15 | 44 | 2 |
+| B: first-pass bugs, medium | 15 | 1 | 14 (B-13, B-03, B-08, B-09, B-10, B-11, B-12, B-14, B-15, B-01, B-02, B-04, B-05, B-06) | 0 |
+| B: first-pass bugs, low | 36 | 2 | 32 (B-24, B-17, B-23, B-29, B-30, B-39, B-42, B-20, B-45, B-46, B-47, B-48, B-49, B-50, B-31, B-32, B-33, B-35, B-36, B-37, B-38, B-40, B-41, B-43, B-44, B-18, B-19, B-21, B-22, B-26, B-27, B-28) | 2 (B-34, B-51) |
+| H: held fixes | 2 | 1 | 1 (H-2) | 0 |
+| X: other known bugs | 8 | 1 | 7 (X-4, X-1, X-3, X-2, X-5, X-7, X-8) | 0 |
+| Total | 61 | 5 | 54 | 2 |
 
 B-16 moved from medium to low in the re-verification (code quality only). H-1 is rated medium.
 
@@ -240,7 +240,7 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 
 ### B-04: Folder rename races with a save of a file below it that was opened after the lock set was computed
 
-**Status:** fixed in wave 6 (this commit): a rename gate (in-flight rename roots, `core/rename_gate.rs`) makes saves and creates below a path being renamed wait for it; `it::namespace::a_save_opened_during_a_folder_rename_lands_at_the_new_path`, `it::namespace::an_exclusive_create_during_a_folder_rename_lands_at_the_new_path`, deadlock guard `it::namespace::concurrent_renames_and_saves_never_deadlock`.
+**Status:** fixed in wave 6 (4962779): a rename gate (in-flight rename roots, `core/rename_gate.rs`) makes saves and creates below a path being renamed wait for it; `it::namespace::a_save_opened_during_a_folder_rename_lands_at_the_new_path`, `it::namespace::an_exclusive_create_during_a_folder_rename_lands_at_the_new_path`, deadlock guard `it::namespace::concurrent_renames_and_saves_never_deadlock`.
 
 **Where now:** Folder rename races with a save of a file opened after the lock set. `mount/src/core/namespace.rs:179-184` (lock set `source_ino + target_ino + writers_below(&from)`, computed before `lock_inodes`), `:286-300` `writers_below`, `:198-210` move then `apply_own_change`. Save side `core/write/upload.rs:93-102` (`commit` reads `Binding::Live { path }`, takes only its own InodeLock). Create side `core/write/open.rs:27-65,109-118`
 
@@ -287,7 +287,7 @@ _Source: first pass, `mount-core.md`, [MEDIUM]_
 
 ### B-05: A small file that grew between `stat` and `GET` is read whole into memory, up to 5 GiB
 
-**Status:** fixed in wave 6 (this commit): the whole `GET` sends `If-Match` with the record's ETag and a `412` drops the record and the kernel's size and re-runs the size decision once; `it::read_small::a_file_that_grew_after_its_record_opens_by_ranges`.
+**Status:** fixed in wave 6 (42c8e9d): the whole `GET` sends `If-Match` with the record's ETag and a `412` drops the record and the kernel's size and re-runs the size decision once; `it::read_small::a_file_that_grew_after_its_record_opens_by_ranges`.
 
 **Where now:** A small file that grew between stat and GET is read whole into memory. `mount/src/core/read.rs:47-80` `open` (size decision `:75-78`), `:136-145` `open_whole`, `:149-190` `fetch_whole`, `:205-233` `store_whole`. `client/src/endpoints/files.rs:177-204` `get_if_changed` (no body cap)
 
@@ -324,7 +324,7 @@ _Source: first pass, `mount-core.md`, [MEDIUM]_
 
 ### B-06: Multi-GiB file I/O and hashing run synchronously on Tokio worker threads
 
-**Status:** fixed in wave 6 (this commit): the upload body (read and hash), the append-to-whole copy and the content-cache copies run in `spawn_blocking`; the saved-file cache copy is detached so a save publishes its new record without an await; `buffer::tests::building_an_upload_body_yields_to_other_tasks`.
+**Status:** fixed in wave 6 (d3d6a59): the upload body (read and hash), the append-to-whole copy and the content-cache copies run in `spawn_blocking`; the saved-file cache copy is detached so a save publishes its new record without an await; `buffer::tests::building_an_upload_body_yields_to_other_tasks`.
 
 **Where now:** Multi-GiB hashing/copying runs synchronously on Tokio workers. `mount/src/buffer.rs:141-164` `upload_body`/`sha256`, `:117-123` `append_from`, `:127-136` `drop_front`, `:83-97` `copy_from`. Callers `core/write/upload.rs:192-195,271-289`, `core/write/mod.rs:213-238`, `core/write/open.rs:231-235`, `core/read.rs:228-230`. The only `spawn_blocking` is `read.rs:414`
 
@@ -375,7 +375,7 @@ _Source: first pass, `mount-rest.md`, [MEDIUM]_
 
 ### B-07: Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed
 
-**Status:** partly fixed in wave 6 (this commit): `MetaCache` drops records older than `ANSWER_WINDOW.max(freshness)`; `forget` is not honoured (flagged in the wave 6 plan: the kernel's lookup counting cannot be tested here), so inodes still live for the mount's lifetime; `meta::tests::records_older_than_the_retention_are_pruned`.
+**Status:** partly fixed in wave 6 (0899f4c, refactor 50041ab): `MetaCache` drops records older than `ANSWER_WINDOW.max(freshness)`; `forget` is not honoured (flagged in the wave 6 plan: the kernel's lookup counting cannot be tested here), so inodes still live for the mount's lifetime; `meta::tests::records_older_than_the_retention_are_pruned`.
 
 **Where now:** Per-path tables only grow; `forget` ignored. `mount/src/inodes.rs:30-31` ("`forget` is ignored"), `:63-88` `ino_for`, `:268-275` `detach`. `meta.rs:17-21` `MetaCache::records`. No `forget` in `adapter.rs`. Theme 3 wrapped the table in `core/tables.rs` `Inodes` (no change in behaviour)
 
@@ -810,7 +810,7 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 ### B-25: Per-file facts (`FileTable`) are never dropped for files that stay live
 
-**Status:** documented in wave 6 (this commit): the growth is listed in the mount spec "Known limitations" and the README; dropping the entries needs B-07's `forget`.
+**Status:** documented in wave 6 (0899f4c): the growth is listed in the mount spec "Known limitations" and the README; dropping the entries needs B-07's `forget`.
 
 **Where now:** `FileTable` facts never dropped for live files. `mount/src/core/file_table.rs:70-71,85-91,101-103,107-114,133-135,143-145` (`entry(ino).or_default()`). The only removal is `forget_unless_written` at `:196-201`, reached through `forget_orphaned_file` (`core/mod.rs:454-459`). `uninstall_write` (`:180-193`) clears `write` but keeps the entry
 
@@ -839,7 +839,7 @@ _Source: first pass, `mount-core.md`, [LOW]_
 
 ### B-26: `load_into` accepts a short range answer, and `switch_to_whole` can ask for more bytes than the base version has
 
-**Status:** fixed in wave 6 (this commit): `load_into` refuses a range answer of another length than asked with `ESTALE`, logged, and drops the record (defence in depth; the real server answers `412` first); `core::write::open::tests::a_range_answer_of_another_length_is_stale`.
+**Status:** fixed in wave 6 (a02b907): `load_into` refuses a range answer of another length than asked with `ESTALE`, logged, and drops the record (defence in depth; the real server answers `412` first); `core::write::open::tests::a_range_answer_of_another_length_is_stale`.
 
 **Where now:** `load_into` accepts a short range; `switch_to_whole` may ask past the base. `mount/src/core/write/open.rs:187` (`base_etag_for`), `:199` (`WriteState::appending(.., file_size(&meta), base_etag)`), `:240-249` `load_into` (no `chunk.len() == end - start` check). The cache path `:231-235` is safe (`copy_from` returns `UnexpectedEof`)
 
@@ -873,7 +873,7 @@ _Source: first pass, `mount-core.md`, [LOW]_
 
 ### B-27: `open(O_RDWR)` on a file with an unsettled append fails with `EIO` although it holds the InodeLock
 
-**Status:** fixed in wave 6 (this commit): `join_write_state` commits a pending append before switching to the whole file; `it::append::an_rdwr_open_after_a_lost_append_replays_it`.
+**Status:** fixed in wave 6 (30db686, fix b6a7ac6): `join_write_state` commits a pending append before switching to the whole file; `it::append::an_rdwr_open_after_a_lost_append_replays_it`.
 
 **Where now:** `open(O_RDWR)` with an unsettled append fails with EIO. `mount/src/core/write/open.rs:155-169` `join_write_state` (the read branch calls `switch_to_whole` at `:164-165`). `core/write/mod.rs:202-208` `check_append_settled` (`APPEND_OUTCOME_UNKNOWN` at `:26`). `truncate_buffer` (`mod.rs:152-174`) already settles correctly
 
@@ -901,7 +901,7 @@ _Source: first pass, `mount-core.md`, [LOW]_
 
 ### B-28: An inode number is reused when a path changes kind, with a constant generation
 
-**Status:** fixed in wave 6 (this commit): `ino_for` orphans the old inode (and a folder's children) and gives the path a new number when its kind changes; `inodes::tests::a_path_that_changes_kind_gets_a_new_inode`, `it::lookup::a_file_replaced_by_a_folder_gets_a_new_inode_and_its_handle_keeps_reading`, `it::write::a_write_handle_on_a_file_replaced_by_a_folder_saves_nothing`, e2e `test_a_file_replaced_by_a_folder_shows_as_a_folder_and_its_handle_keeps_working`.
+**Status:** fixed in wave 6 (3149889): `ino_for` orphans the old inode (and a folder's children) and gives the path a new number when its kind changes; `inodes::tests::a_path_that_changes_kind_gets_a_new_inode`, `it::lookup::a_file_replaced_by_a_folder_gets_a_new_inode_and_its_handle_keeps_reading`, `it::write::a_write_handle_on_a_file_replaced_by_a_folder_saves_nothing`, e2e `test_a_file_replaced_by_a_folder_shows_as_a_folder_and_its_handle_keeps_working`.
 
 **Where now:** Inode number reused when a path changes kind. `mount/src/inodes.rs:63-72` `ino_for` (`inode.kind = kind;`). `adapter.rs:58-59` ("never reused within a mount")
 
@@ -1584,7 +1584,7 @@ _Source: first pass, `server-store-b.md`_
 
 ### H-2: A link whose target is outside the mount root becomes an absolute symlink into the host filesystem
 
-**Status:** fixed in wave 6 (this commit): `readlink` of an out-of-root link answers `[../…/].agent-fs/outside-root/<target>`, which never resolves on the host; `attr::tests::link_text_outside_the_root_dangles_in_the_status_folder`, e2e `test_a_link_outside_the_root_dangles_in_the_status_folder`.
+**Status:** fixed in wave 6 (1dceda1): `readlink` of an out-of-root link answers `[../…/].agent-fs/outside-root/<target>`, which never resolves on the host; `attr::tests::link_text_outside_the_root_dangles_in_the_status_folder`, e2e `test_a_link_outside_the_root_dangles_in_the_status_folder`.
 
 **Where now:** `mount/src/attr.rs:217-223` `link_text` (returns the target as is when it is not under the root). Used at `core/mod.rs:293` (`attr_of`) and `core/lookup.rs:146` (`readlink`). Test `attr.rs:259-265`. Spec `docs/specs/2026-10-24-agent-fs-mount-design.md:409-415`
 
@@ -1637,7 +1637,7 @@ _Source: first pass, `mount-rest.md`_
 
 ### X-5: Creating a file in a read-only folder behaves oddly
 
-**Status:** fixed in wave 6 (this commit): `create` and `mkdir` refuse with `EACCES` when the parent's fresh record says `can_write: false`; `it::write::a_create_in_a_read_only_folder_is_refused_at_once`.
+**Status:** fixed in wave 6 (11574e0): `create` and `mkdir` refuse with `EACCES` when the parent's fresh record says `can_write: false`; `it::write::a_create_in_a_read_only_folder_is_refused_at_once`.
 
 **Where now:** `mount/src/attr.rs:96-105`, `core/write/open.rs:95-103`, `core/write/release.rs:73-76,117-124`, `core/namespace.rs:17-35`, `runner.rs:239`
 
@@ -1658,7 +1658,7 @@ _Source: first pass, `mount-rest.md`_
 
 ### X-7: A folder kept as mount-local switches to the server listing only after a parent listing
 
-**Status:** fixed in wave 6 (this commit): a lookup hit below local folders marks them as on the server; `it::dirs::a_local_folder_lists_another_mounts_files_after_a_lookup_inside`, `it::dirs::nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside`, e2e `test_a_local_folder_shows_another_mounts_files_once_one_is_looked_up`.
+**Status:** fixed in wave 6 (1f5df16): a lookup hit below local folders marks them as on the server; `it::dirs::a_local_folder_lists_another_mounts_files_after_a_lookup_inside`, `it::dirs::nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside`, e2e `test_a_local_folder_shows_another_mounts_files_once_one_is_looked_up`.
 
 **Where now:** `mount/src/core/dir.rs:103-125` `folder_entries`, `:227-241` `adopt_local_folders_on_server`. `core/lookup.rs:20-37`. `core/mod.rs:382-395` `local_entry`. `core/namespace.rs:56-59`
 
@@ -1669,7 +1669,7 @@ _Source: first pass, `mount-rest.md`_
 
 ### X-8: A create racing its folder's rename can land at the old path
 
-**Status:** fixed in wave 6 (this commit): a rename gate (in-flight rename roots, `core/rename_gate.rs`) makes saves and creates below a path being renamed wait for it; `it::namespace::a_save_opened_during_a_folder_rename_lands_at_the_new_path`, `it::namespace::an_exclusive_create_during_a_folder_rename_lands_at_the_new_path`, deadlock guard `it::namespace::concurrent_renames_and_saves_never_deadlock`.
+**Status:** fixed in wave 6 (4962779): a rename gate (in-flight rename roots, `core/rename_gate.rs`) makes saves and creates below a path being renamed wait for it; `it::namespace::a_save_opened_during_a_folder_rename_lands_at_the_new_path`, `it::namespace::an_exclusive_create_during_a_folder_rename_lands_at_the_new_path`, deadlock guard `it::namespace::concurrent_renames_and_saves_never_deadlock`.
 
 **Where now:** `mount/src/core/write/open.rs:35-45` (`path_of(parent)` resolved before `create_local` or `create_exclusive`, with no lock on the parent or the namespace). `core/namespace.rs:149-212`
 
