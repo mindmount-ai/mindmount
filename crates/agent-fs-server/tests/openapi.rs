@@ -195,7 +195,7 @@ async fn metrics_count_requests_by_route() {
     app.root().put_text("/m.md", "x").await;
     let body = app
         .client
-        .get(app.url("/metrics"))
+        .get(app.metrics_url("/metrics"))
         .send()
         .await
         .unwrap()
@@ -232,7 +232,7 @@ async fn metrics_count_the_concealed_status() {
 
     let body = app
         .client
-        .get(app.url("/metrics"))
+        .get(app.metrics_url("/metrics"))
         .send()
         .await
         .unwrap()
@@ -251,10 +251,10 @@ async fn metrics_count_the_concealed_status() {
 #[tokio::test]
 async fn metrics_and_openapi_carry_the_request_id() {
     let app = common::TestApp::spawn().await;
-    for path in ["/metrics", "/v1/openapi.json"] {
-        let response = app.client.get(app.url(path)).send().await.unwrap();
-        assert_eq!(response.status(), 200, "{path}");
-        assert!(response.headers().contains_key("x-request-id"), "{path}");
+    for url in [app.metrics_url("/metrics"), app.url("/v1/openapi.json")] {
+        let response = app.client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), 200, "{url}");
+        assert!(response.headers().contains_key("x-request-id"), "{url}");
     }
 }
 
@@ -274,7 +274,7 @@ async fn metrics_label_unknown_methods_as_other() {
 
     let body = app
         .client
-        .get(app.url("/metrics"))
+        .get(app.metrics_url("/metrics"))
         .send()
         .await
         .unwrap()

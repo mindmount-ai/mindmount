@@ -232,7 +232,6 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn(record_route));
     let operations = Router::new()
         .route("/health", get(health))
-        .route("/metrics", get(crate::telemetry::render_metrics))
         .route_layer(conceal)
         .route_layer(middleware::from_fn(record_route));
     Router::new()
@@ -248,6 +247,19 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// `/metrics` is unauthenticated operational data, so it is a router of its own, served on
+/// `metrics_listen_addr` and never on the API port.
+pub fn metrics_router() -> Router {
+    Router::new()
+        .route("/metrics", get(crate::telemetry::render_metrics))
+        .layer(middleware::from_fn(request_id))
+}
+
+pub async fn serve_metrics_on(listener: TcpListener) -> anyhow::Result<()> {
+    axum::serve(listener, metrics_router()).await?;
+    Ok(())
+}
+
 pub async fn serve_on(listener: TcpListener, state: AppState) -> anyhow::Result<()> {
     axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
@@ -257,11 +269,18 @@ pub async fn serve_on(listener: TcpListener, state: AppState) -> anyhow::Result<
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen_addr).await?;
-    tracing::info!(addr = %config.listen_addr, "agent-fs listening");
+    let metrics_listener = TcpListener::bind(config.metrics_listen_addr).await?;
+    tracing::info!(addr = %config.listen_addr, metrics_addr = %config.metrics_listen_addr, "agent-fs listening");
     let state = build_state(config).await?;
     warn_if_isolation_is_bypassed(&state.db).await;
     let jobs = crate::jobs::spawn(state.clone());
+    let metrics = tokio::spawn(async move {
+        if let Err(error) = serve_metrics_on(metrics_listener).await {
+            tracing::error!(%error, "the metrics listener stopped");
+        }
+    });
     let served = serve_on(listener, state).await;
+    metrics.abort();
     if let Some(jobs) = jobs {
         jobs.stop().await;
     }

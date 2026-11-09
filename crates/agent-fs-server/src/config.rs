@@ -35,6 +35,10 @@ pub enum ConfigError {
 pub struct Config {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: SocketAddr,
+    /// Prometheus `/metrics` has no authentication, so it has its own listener that a
+    /// deployment keeps off the public network.
+    #[serde(default = "default_metrics_listen_addr")]
+    pub metrics_listen_addr: SocketAddr,
     pub database_url: String,
     #[serde(default)]
     pub auth: AuthConfig,
@@ -50,6 +54,7 @@ impl fmt::Debug for Config {
         formatter
             .debug_struct("Config")
             .field("listen_addr", &self.listen_addr)
+            .field("metrics_listen_addr", &self.metrics_listen_addr)
             .field("database_url", &REDACTED)
             .field("auth", &self.auth)
             .field("blobs", &self.blobs)
@@ -622,6 +627,10 @@ fn default_listen_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 7070))
 }
 
+fn default_metrics_listen_addr() -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], 9464))
+}
+
 fn default_region() -> String {
     "us-east-1".to_owned()
 }
@@ -742,6 +751,7 @@ mod tests {
             assert_eq!(config.limits.upload.max_file_bytes, 5 * 1024 * 1024 * 1024);
             assert_eq!(config.blobs.prefix, "agent-fs");
             assert_eq!(config.listen_addr.port(), 7070);
+            assert_eq!(config.metrics_listen_addr.port(), 9464);
             Ok(())
         });
     }
@@ -753,7 +763,9 @@ mod tests {
             jail.set_env("AGENT_FS_AUTH_MODE", "none");
             jail.set_env("AGENT_FS_BLOBS__BUCKET", "other");
             jail.set_env("AGENT_FS_LIMITS__LIST_MAX", "50");
+            jail.set_env("AGENT_FS_METRICS_LISTEN_ADDR", "127.0.0.1:9999");
             let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+            assert_eq!(config.metrics_listen_addr.port(), 9999);
             assert_eq!(config.auth.mode, AuthMode::None);
             assert_eq!(config.blobs.bucket, "other");
             assert_eq!(config.limits.listing.list_max, 50);

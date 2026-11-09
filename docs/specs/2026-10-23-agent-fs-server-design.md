@@ -99,7 +99,7 @@ apps/agent-fs/
 
 - Stateless; scales horizontally. State lives in Postgres and object storage.
 - Configured by `agent-fs.toml`, overridden by `AGENT_FS_*` environment variables.
-- `tracing` with an OpenTelemetry (OTLP) exporter; Prometheus metrics at `/metrics`.
+- `tracing` with an OpenTelemetry (OTLP) exporter; Prometheus metrics at `/metrics`, on its own listener (`metrics_listen_addr`).
 
 ### Request flow
 
@@ -397,8 +397,8 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
     Larger metadata goes through `PATCH /v1/metadata`.
   - `X-Agent-Fs-External-Key`: optional; sets `nodes.external_key`.
 - **Errors:** JSON `{ "code", "message", "path", "request_id" }` (see "Errors").
-- **OpenAPI** is generated with `utoipa` and served at `/v1/openapi.json`. `/health` and
-  `/metrics` sit outside `/v1`.
+- **OpenAPI** is generated with `utoipa` and served at `/v1/openapi.json`. `/health` sits
+  outside `/v1`; `/metrics` is served on its own listener (`metrics_listen_addr`), not on the API port.
 
 ### Files (`fs:read`, `fs:write`)
 

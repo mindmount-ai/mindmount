@@ -205,7 +205,7 @@ a body over a route's limit (`413 too_large`).
 A request body with a field the API does not know is refused with 400 naming it, so that a
 misspelled option (such as `if_version`) never runs unconditionally.
 
-Outside `/v1`: `/health` and `/metrics`.
+Outside `/v1`: `/health` on the API port, and `/metrics` on its own listener (`metrics_listen_addr`).
 
 ## Configuration
 
@@ -217,6 +217,7 @@ with `AGENT_FS_*` env vars, `__` separating nested keys:
 | `AGENT_FS_DATABASE_URL` | `database_url` | The server's (non-owner) login role. |
 | `AGENT_FS_AUTH_MODE` | `auth.mode` | `jwt` (default) or `none`. |
 | `AGENT_FS_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
+| `AGENT_FS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `AGENT_FS_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
 | `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits. |
 | `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
@@ -279,9 +280,9 @@ readable by it.
    server, and the next waits up to `limits.buffered_body_wait_secs` (10) for its turn, then
    gets 503 with `Retry-After`.
 
-6. **Observability.** Prometheus metrics at `/metrics`; set `OTEL_EXPORTER_OTLP_ENDPOINT` to
-   export traces. `/metrics` is unauthenticated and served on the API port: restrict it with
-   a network policy, or keep it off the public ingress.
+6. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
+   `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
+   to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces.
 
 ## Performance
 

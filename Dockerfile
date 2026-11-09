@@ -26,5 +26,6 @@ COPY --from=build /agent-fs /usr/local/bin/agent-fs
 # Numeric, so a runtime (Kubernetes `runAsNonRoot`) can check it is not root.
 USER 10001:10001
 EXPOSE 7070
+EXPOSE 9464
 ENTRYPOINT ["agent-fs"]
 CMD ["serve"]

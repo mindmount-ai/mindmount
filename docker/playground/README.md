@@ -13,6 +13,7 @@ everything from the repo root.
 
 `.data/keys` on the host (git-ignored) holds the issuer key pair, generated once by the `keys`
 service. The server reads the public key; the box reads the private key so it can mint tokens.
+Metrics are at `http://agent-fs:9464/metrics` inside the compose network; no port is published.
 
 ## Start
 
