@@ -86,7 +86,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-23 | Low | CLI | **Fixed** (wave 1). Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`) | `agent-fs cat x | head` reports failure; scripts with `pipefail` break. |
 | B-24 | Low | CLI | **Fixed.** In `main` since theme 2 (task 9, f90ae27, `Text::notices` hook in `cli/src/output.rs`). Search/tree "truncated" notices bypass the writer and print enum Debug names | Was: the notice showed a Rust name, not the wire name. The `--json` part was never true: the JSON carries `truncated_reason`. |
 | B-25 | Low | mount | Per-file facts (`FileTable`) are never dropped for files that stay live | Slow memory growth (smaller than B-07). |
-| B-26 | Low | mount | `load_into` accepts a short range answer, and `switch_to_whole` can ask for more bytes than the base version has (smaller impact than first written: the range request sends `If-Match`, so a stale ETag gives 412 and `ESTALE`) | A short answer leaves the local copy short. Hard to reach: a stale served ETag already ends in `ESTALE`. |
+| B-26 | Low | mount | **Fixed** (wave 6). `load_into` accepts a short range answer, and `switch_to_whole` can ask for more bytes than the base version has (smaller impact than first written: the range request sends `If-Match`, so a stale ETag gives 412 and `ESTALE`) | A short answer leaves the local copy short. Hard to reach: a stale served ETag already ends in `ESTALE`. |
 | B-27 | Low | mount | **Fixed** (wave 6). `open(O_RDWR)` on a file with an unsettled append fails with `EIO` although it holds the InodeLock | Opening a file read-write after an append with an unknown result gives EIO. |
 | B-28 | Low | mount | An inode number is reused when a path changes kind, with a constant generation | Rare, but worse than first written: when a path changes from file to folder, every open handle on the old file gets `EIO`. |
 | B-29 | Low | mount | **Fixed** (wave 1). Content cache: rename outside the index lock can leave an index entry with no file, and a failed open keeps it | Rare race in the local read cache: an entry can be lost or wrong. |
@@ -828,6 +828,8 @@ _Source: first pass, `mount-core.md`, [LOW]_
 - confidence: high
 
 ### B-26: `load_into` accepts a short range answer, and `switch_to_whole` can ask for more bytes than the base version has
+
+**Status:** fixed in wave 6 (this commit): `load_into` refuses a range answer of another length than asked with `ESTALE`, logged, and drops the record (defence in depth; the real server answers `412` first); `core::write::open::tests::a_range_answer_of_another_length_is_stale`.
 
 **Where now:** `load_into` accepts a short range; `switch_to_whole` may ask past the base. `mount/src/core/write/open.rs:187` (`base_etag_for`), `:199` (`WriteState::appending(.., file_size(&meta), base_etag)`), `:240-249` `load_into` (no `chunk.len() == end - start` check). The cache path `:231-235` is safe (`copy_from` returns `UnexpectedEof`)
 
