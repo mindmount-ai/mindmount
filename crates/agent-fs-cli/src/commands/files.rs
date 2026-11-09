@@ -16,7 +16,7 @@ use clap::Subcommand;
 use tokio_util::io::ReaderStream;
 
 use super::{Respond, STDIN_MARKER};
-use crate::output::{Done, Printer, Text, Written, truncated_notice};
+use crate::output::{Done, Escaped, Printer, Text, Written, truncated_notice};
 
 #[derive(Subcommand)]
 pub enum FileCommand {
@@ -238,7 +238,12 @@ impl Text for ListResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
-            writeln!(out, "{}\t{size}\t{}", entry.kind, entry.name)?;
+            writeln!(
+                out,
+                "{}\t{size}\t{}",
+                entry.kind,
+                Escaped(entry.name.as_str())
+            )?;
         }
         Ok(())
     }
@@ -252,7 +257,7 @@ impl Text for MoveResponse {
 
 impl Text for EntryMeta {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
-        writeln!(out, "path\t{}", self.path)?;
+        writeln!(out, "path\t{}", Escaped(self.path.as_str()))?;
         writeln!(out, "kind\t{}", self.kind)?;
         let optional: [(&str, Option<String>); 12] = [
             ("size_bytes", self.size_bytes.map(|v| v.to_string())),
@@ -276,7 +281,7 @@ impl Text for EntryMeta {
         ];
         for (name, value) in optional {
             if let Some(value) = value {
-                writeln!(out, "{name}\t{value}")?;
+                writeln!(out, "{name}\t{}", Escaped(&value))?;
             }
         }
         writeln!(out, "implicit\t{}", self.implicit)?;
@@ -290,9 +295,11 @@ impl Text for TreeResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let indent = TREE_INDENT.repeat(entry.depth.saturating_sub(1) as usize);
-            let name = entry.path.name();
+            let name = Escaped(entry.path.name());
             match (&entry.link_target, entry.kind) {
-                (Some(target), _) => writeln!(out, "{indent}{name} -> {target}")?,
+                (Some(target), _) => {
+                    writeln!(out, "{indent}{name} -> {}", Escaped(target.as_str()))?
+                }
                 (None, NodeKind::Dir) => writeln!(out, "{indent}{name}/")?,
                 (None, _) => writeln!(out, "{indent}{name}")?,
             }
@@ -304,7 +311,7 @@ impl Text for TreeResponse {
         let cut_folders = self
             .more
             .iter()
-            .map(|folder| format!("{folder}: more entries than --per-dir"));
+            .map(|folder| format!("{}: more entries than --per-dir", Escaped(folder.as_str())));
         cut_folders
             .chain(self.truncated_reason.map(truncated_notice))
             .collect()
@@ -321,7 +328,12 @@ impl Text for LookupResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for entry in &self.entries {
             let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
-            writeln!(out, "{}\t{size}\t{}", entry.kind, entry.path)?;
+            writeln!(
+                out,
+                "{}\t{size}\t{}",
+                entry.kind,
+                Escaped(entry.path.as_str())
+            )?;
         }
         Ok(())
     }
@@ -357,6 +369,22 @@ mod tests {
         assert_eq!(
             crate::output::tests::printed(false, &listing),
             "file\t3\ta.md\ndir\t-\tsub\n"
+        );
+    }
+
+    #[test]
+    fn a_listing_escapes_control_characters_in_names() {
+        let mut file = EntryMeta::implicit_dir(FsPath::parse("/d/a").unwrap(), true);
+        file.kind = NodeKind::File;
+        file.size_bytes = Some(1);
+        file.name = "x\n/etc/passwd".into();
+        let listing = ListResponse {
+            entries: vec![file],
+            next_cursor: None,
+        };
+        assert_eq!(
+            crate::output::tests::printed(false, &listing),
+            "file\t1\tx\\n/etc/passwd\n"
         );
     }
 

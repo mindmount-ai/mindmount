@@ -79,7 +79,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-16 | Low | workspace | **Partly fixed** (wave 2: steps 1 and the cast lints of step 2). No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
 | B-17 | Low | client | **Fixed** (wave 1). No jitter in retry backoff | After an outage all clients retry at the same moment; a load spike hits the recovering server. |
 | B-18 | Low | client | **Fixed** (wave 5). An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
-| B-19 | Low | proto/CLI | FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
+| B-19 | Low | proto/CLI | **Fixed** (wave 5). FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
 | B-20 | Low | testkit | **Fixed** (wave 2). Testkit re-starts containers on every later test after a failed start (the Postgres leak is mostly not true: testcontainers removes the container on unwind) | Tests only: after one failed start, every later test in the binary starts a new container pair and can wait up to 180 s. |
 | B-21 | Low | CLI | `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
 | B-22 | Low | CLI | `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
@@ -672,6 +672,8 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - confidence: high
 
 ### B-19: FsPath accepts control characters; CLI text output prints names raw
+
+**Status:** fixed in wave 5 (this commit): CLI text output escapes control characters in names and paths (`output::Escaped`); `FsPath` still accepts them (a wire and mount change, not made); `agent-fs-cli output::tests::control_characters_are_escaped_and_other_text_is_not`, `commands::files::tests::a_listing_escapes_control_characters_in_names`.
 
 **Where now:** FsPath accepts control characters; CLI prints names raw. `proto/src/path.rs:62-82` (`validate` rejects only NUL, `:69`), `:226-237` `validate_segment`. CLI text output in `files.rs`, `search.rs`, `history.rs`
 

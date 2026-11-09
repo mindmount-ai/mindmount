@@ -140,6 +140,9 @@ An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id
 `tenant:*`, the access is `r` or `rw`. For example `user:bob=rw`, `group:eng=r`,
 `tenant:*=rw`. Anything else is a usage error before any request.
 
+Text output prints a control character in a name as its escape (`\n`, `\u{1b}`), so one
+record stays one line; `--json` has the exact names.
+
 `--json` prints the server's response shape (see `/v1/openapi.json`) as one JSON
 document and a newline. `cat --json` prints `{path, etag, media_type, size_bytes,
 content | content_base64}` per file (`content_base64` when the bytes are not UTF-8);

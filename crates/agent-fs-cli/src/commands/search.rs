@@ -7,7 +7,7 @@ use clap::Subcommand;
 use serde::Serialize;
 
 use super::Respond;
-use crate::output::{Printer, Text, truncated_notice};
+use crate::output::{Escaped, Printer, Text, truncated_notice};
 
 #[derive(Subcommand)]
 pub enum SearchCommand {
@@ -90,12 +90,14 @@ impl Text for GrepResults {
                     line_number,
                     line,
                     ..
-                } => writeln!(out, "{path}:{line_number}:{line}")?,
+                } => writeln!(out, "{}:{line_number}:{line}", Escaped(path.as_str()))?,
                 GrepLine::File {
                     path,
                     count: Some(n),
-                } => writeln!(out, "{path}:{n}")?,
-                GrepLine::File { path, count: None } => writeln!(out, "{path}")?,
+                } => writeln!(out, "{}:{n}", Escaped(path.as_str()))?,
+                GrepLine::File { path, count: None } => {
+                    writeln!(out, "{}", Escaped(path.as_str()))?
+                }
                 GrepLine::Summary { .. } => {}
             }
         }
@@ -119,7 +121,7 @@ impl Text for GrepResults {
 impl Text for GlobResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for path in &self.paths {
-            writeln!(out, "{path}")?;
+            writeln!(out, "{}", Escaped(path.as_str()))?;
         }
         Ok(())
     }

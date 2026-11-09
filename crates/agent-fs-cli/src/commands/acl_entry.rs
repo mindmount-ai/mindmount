@@ -4,6 +4,8 @@ use std::str::FromStr;
 
 use agent_fs_proto::api::{AclEntry, PrincipalType};
 
+use crate::output::Escaped;
+
 /// The one principal id `tenant` takes: everyone in the tenant.
 const EVERYONE: &str = "*";
 
@@ -48,7 +50,11 @@ pub fn entry_line(entry: &AclEntry) -> String {
         (false, true) => "w",
         (false, false) => "-",
     };
-    format!("{}:{}\t{access}", entry.principal_type, entry.principal_id)
+    format!(
+        "{}:{}\t{access}",
+        entry.principal_type,
+        Escaped(entry.principal_id.as_str())
+    )
 }
 
 #[cfg(test)]

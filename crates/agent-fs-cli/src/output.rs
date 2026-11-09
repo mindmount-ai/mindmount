@@ -1,6 +1,7 @@
 //! How API commands print. A command builds a value and hands it to the `Printer`; the
 //! printer alone reads `--json`, so a command sends the same requests in both modes.
 
+use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 
 use agent_fs_client::{ClientError, UnrecognizedError};
@@ -19,6 +20,24 @@ pub trait Text {
     /// as fields.
     fn notices(&self) -> Vec<String> {
         Vec::new()
+    }
+}
+
+/// A name or path as text output prints it: a control character becomes its escape (`\n`,
+/// `\u{1b}`), so one record stays one line and a name cannot drive the terminal. `--json` has
+/// the exact name. Other text, a backslash or non-ASCII letters included, is unchanged.
+pub struct Escaped<'a>(pub &'a str);
+
+impl fmt::Display for Escaped<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for character in self.0.chars() {
+            if character.is_control() {
+                write!(formatter, "{}", character.escape_default())?;
+            } else {
+                formatter.write_char(character)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -215,8 +234,8 @@ pub struct Written(pub EntryMeta);
 impl Text for Written {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         match self.0.version {
-            Some(version) => writeln!(out, "{} (version {version})", self.0.path),
-            None => writeln!(out, "{} (version unknown)", self.0.path),
+            Some(version) => writeln!(out, "{} (version {version})", Escaped(self.0.path.as_str())),
+            None => writeln!(out, "{} (version unknown)", Escaped(self.0.path.as_str())),
         }
     }
 }
@@ -327,6 +346,15 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         Printer::new(json).render_error(error, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn control_characters_are_escaped_and_other_text_is_not() {
+        assert_eq!(
+            Escaped("a\nb\tc\u{1b}[31m").to_string(),
+            "a\\nb\\tc\\u{1b}[31m"
+        );
+        assert_eq!(Escaped("caf\u{e9} a\\b").to_string(), "caf\u{e9} a\\b");
     }
 
     #[test]

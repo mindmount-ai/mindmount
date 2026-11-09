@@ -14,7 +14,7 @@ use clap::{Subcommand, ValueEnum};
 use super::Respond;
 use super::acl_entry::{AclEntryArg, entry_line};
 use super::settings::{DEFAULT_VALUE, SettingAssignment, SettingKey};
-use crate::output::{Done, Printer, Text};
+use crate::output::{Done, Escaped, Printer, Text};
 
 #[derive(Subcommand)]
 pub enum AdminCommand {
@@ -209,7 +209,11 @@ impl Text for AclResponse {
         } else {
             "inherited"
         };
-        writeln!(out, "carrier\t{}\t{origin}", self.carrier_path)?;
+        writeln!(
+            out,
+            "carrier\t{}\t{origin}",
+            Escaped(self.carrier_path.as_str())
+        )?;
         for entry in &self.entries {
             writeln!(out, "{}", entry_line(entry))?;
         }
@@ -226,7 +230,7 @@ impl Text for ReadableIdsResponse {
             writeln!(out, "{id}")?;
         }
         for path in self.paths.iter().flatten() {
-            writeln!(out, "path\t{path}")?;
+            writeln!(out, "path\t{}", Escaped(path.as_str()))?;
         }
         Ok(())
     }

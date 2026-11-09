@@ -7,7 +7,7 @@ use agent_fs_proto::path::FsPath;
 use clap::Subcommand;
 
 use super::Respond;
-use crate::output::{Printer, Text, Written};
+use crate::output::{Escaped, Printer, Text, Written};
 
 #[derive(Subcommand)]
 pub enum HistoryCommand {
@@ -71,15 +71,14 @@ const VERSIONS_NOTICE: &str = "more versions exist; raise -n (the server returns
 impl Text for ChangesResponse {
     fn text(&self, out: &mut dyn Write) -> io::Result<()> {
         for change in &self.changes {
-            let shown = change
-                .path
-                .as_ref()
-                .map_or("<redacted>".into(), |path| path.to_string());
+            let shown = change.path.as_ref().map_or("<redacted>".into(), |path| {
+                Escaped(path.as_str()).to_string()
+            });
             writeln!(
                 out,
                 "{}\t{}\t{}\t{shown}",
                 change.created_at.to_rfc3339(),
-                change.actor,
+                Escaped(change.actor.as_str()),
                 change.op
             )?;
         }
@@ -103,7 +102,7 @@ impl Text for VersionsResponse {
                 version.change_id,
                 version.op,
                 version.created_at.to_rfc3339(),
-                version.actor,
+                Escaped(version.actor.as_str()),
                 version.size_bytes
             )?;
         }

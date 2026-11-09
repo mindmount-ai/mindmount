@@ -142,7 +142,9 @@ Rules:
   return a small CLI struct naming what happened, for example `{"deleted": "/a.txt"}`,
   so `--json` always prints a JSON document.
 - **Text form:** one record per line, tab-separated fields, as `ls` and `log` print
-  today. Existing commands keep their current text output.
+  today. Existing commands keep their current text output. Text output prints a control
+  character in a name as its escape (`\n`, `\u{1b}`), so one record stays one line;
+  `--json` has the exact names.
 - **Truncated results** (`grep`, `glob`, `tree`, `log`): the JSON carries the server's
   `truncated_reason` / `complete` / `next_cursor` fields. The text form prints the records
   on stdout and one note on stderr, as `grep` and `log` do today.
