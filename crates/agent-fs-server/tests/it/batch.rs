@@ -13,6 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
 use reqwest::Method;
+use std::time::Duration;
 
 fn item(path: &str, content: &str) -> WriteBatchItem {
     WriteBatchItem {
@@ -1534,4 +1535,63 @@ async fn paging_a_subtree_under_concurrent_writes_stays_ordered_without_duplicat
             "{kept} is never deleted, so paging must return it once: {seen:?}"
         );
     }
+}
+
+/// The wait for a buffered-body slot in this test: long enough for the "waits, then runs"
+/// half, short enough that each refused attempt costs little.
+const BUFFERED_BODY_WAIT: Duration = Duration::from_secs(2);
+/// How long the waiting request waits before the slot frees, well inside the wait.
+const HOLD_BEFORE_RELEASE: Duration = Duration::from_millis(300);
+
+/// With the cap at one, a write-batch whose body is still arriving holds the only slot.
+/// Another buffered-body request waits for it: it runs when the slot frees within the wait,
+/// and is told to retry when the wait runs out.
+#[tokio::test]
+async fn buffered_body_requests_wait_for_a_slot_then_are_unavailable() {
+    let app = TestApp::spawn_with(|config| {
+        config.limits.batch.buffered_body_concurrency = 1;
+        config.limits.batch.buffered_body_wait = BUFFERED_BODY_WAIT;
+    })
+    .await;
+    let (sender, body) =
+        futures::channel::mpsc::unbounded::<Result<bytes::Bytes, std::io::Error>>();
+    sender
+        .unbounded_send(Ok(bytes::Bytes::from_static(br#"{"items":["#)))
+        .unwrap();
+    let holding = tokio::spawn(
+        app.root()
+            .request(Method::POST, "/v1/write-batch")
+            .header("content-type", "application/json")
+            .body(reqwest::Body::wrap_stream(body))
+            .send(),
+    );
+    let small_batch = serde_json::json!({"items": [{"path": "/small.md", "content": "x"}]});
+
+    // The wait runs out: 503 with Retry-After (this also proves the holder has the slot).
+    let refused = common::wait_until("a second write-batch is refused", async || {
+        let response = app
+            .root()
+            .request(Method::POST, "/v1/write-batch")
+            .json(&small_batch)
+            .send()
+            .await
+            .unwrap();
+        (response.status() == 503).then_some(response)
+    })
+    .await;
+    assert!(refused.headers().contains_key("retry-after"));
+    common::assert_refused(refused, 503, ErrorCode::Unavailable).await;
+
+    // The slot frees within the wait: the waiting request runs.
+    let waiting = tokio::spawn(
+        app.root()
+            .request(Method::POST, "/v1/write-batch")
+            .json(&small_batch)
+            .send(),
+    );
+    tokio::time::sleep(HOLD_BEFORE_RELEASE).await;
+    drop(sender);
+    let _ = holding.await;
+    let response = waiting.await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
 }

@@ -313,6 +313,13 @@ impl UploadLimits {
     }
 }
 
+/// A buffered body costs about twice its size in memory (up to 50 MB for a `write-batch`), so
+/// only a few run at once.
+const BUFFERED_BODY_CONCURRENCY: usize = 8;
+/// Long enough to ride out a few large batches; a client queued for longer is better told to
+/// retry than left hanging.
+const BUFFERED_BODY_WAIT: Duration = Duration::from_secs(10);
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct BatchLimits {
@@ -320,6 +327,12 @@ pub struct BatchLimits {
     pub write_batch_max_bytes: usize,
     pub read_batch_max_bytes: usize,
     pub batch_max_paths: usize,
+    pub buffered_body_concurrency: usize,
+    #[serde(
+        rename = "buffered_body_wait_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub buffered_body_wait: Duration,
 }
 
 impl Default for BatchLimits {
@@ -329,17 +342,24 @@ impl Default for BatchLimits {
             write_batch_max_bytes: 50_000_000,
             read_batch_max_bytes: 32 * MIB,
             batch_max_paths: 1_000,
+            buffered_body_concurrency: BUFFERED_BODY_CONCURRENCY,
+            buffered_body_wait: BUFFERED_BODY_WAIT,
         }
     }
 }
 
 impl BatchLimits {
-    fn positive_limits(&self) -> [NamedLimit; 4] {
+    fn positive_limits(&self) -> [NamedLimit; 6] {
         [
             ("write_batch_max_items", widen(self.write_batch_max_items)),
             ("write_batch_max_bytes", widen(self.write_batch_max_bytes)),
             ("read_batch_max_bytes", widen(self.read_batch_max_bytes)),
             ("batch_max_paths", widen(self.batch_max_paths)),
+            (
+                "buffered_body_concurrency",
+                widen(self.buffered_body_concurrency),
+            ),
+            ("buffered_body_wait_secs", self.buffered_body_wait.as_secs()),
         ]
     }
 
@@ -744,7 +764,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 36] = [
+        const KEYS: [&str; 38] = [
             "max_file_bytes",
             "inline_text_max_bytes",
             "edit_blob_max_bytes",
@@ -781,6 +801,8 @@ mod tests {
             "db_max_connections",
             "body_idle_timeout_secs",
             "upload_slot_wait_secs",
+            "buffered_body_concurrency",
+            "buffered_body_wait_secs",
         ];
         const FIRST_VALUE: usize = 101;
         Jail::expect_with(|jail| {
@@ -826,6 +848,8 @@ mod tests {
             assert_eq!(limits.database.db_max_connections, 134);
             assert_eq!(limits.upload.body_idle_timeout, Duration::from_secs(135));
             assert_eq!(limits.upload.upload_slot_wait, Duration::from_secs(136));
+            assert_eq!(limits.batch.buffered_body_concurrency, 137);
+            assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(138));
             Ok(())
         });
     }
@@ -853,7 +877,7 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 23] = [
+        const POSITIVE: [&str; 25] = [
             "max_file_bytes",
             "upload_part_bytes",
             "upload_parts_in_flight",
@@ -865,6 +889,8 @@ mod tests {
             "write_batch_max_bytes",
             "read_batch_max_bytes",
             "batch_max_paths",
+            "buffered_body_concurrency",
+            "buffered_body_wait_secs",
             "list_max",
             "tree_max_depth",
             "tree_max_entries",

@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod batch;
 pub mod browse;
+pub mod buffered;
 pub mod extract;
 pub mod files;
 pub mod headers;
@@ -14,6 +15,7 @@ use agent_fs_proto::path::MAX_PATH_BYTES;
 use agent_fs_proto::wire::routes;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::middleware;
 use axum::routing::{get, patch, post, put};
 
 use crate::app::AppState;
@@ -42,7 +44,10 @@ fn read_batch_body_limit(limits: &Limits) -> usize {
         .saturating_add(JSON_BODY_OVERHEAD_BYTES)
 }
 
-pub fn routes(limits: &Limits) -> Router<AppState> {
+pub fn routes(state: &AppState) -> Router<AppState> {
+    let limits = &state.config.limits;
+    let buffered =
+        || middleware::from_fn_with_state(state.clone(), buffered::limit_buffered_bodies);
     Router::new()
         .route(
             routes::FILES_PATTERN,
@@ -81,7 +86,9 @@ pub fn routes(limits: &Limits) -> Router<AppState> {
         )
         .route(
             routes::EDIT,
-            post(tree_ops::edit_handler).layer(DefaultBodyLimit::max(edit_body_limit(limits))),
+            post(tree_ops::edit_handler)
+                .layer(DefaultBodyLimit::max(edit_body_limit(limits)))
+                .layer(buffered()),
         )
         .route(routes::METADATA, patch(tree_ops::metadata_handler))
         .route(routes::MOVE, post(tree_ops::move_handler))
@@ -89,7 +96,8 @@ pub fn routes(limits: &Limits) -> Router<AppState> {
         .route(
             routes::WRITE_BATCH,
             post(batch::write_batch_handler)
-                .layer(DefaultBodyLimit::max(limits.batch.write_batch_max_bytes)),
+                .layer(DefaultBodyLimit::max(limits.batch.write_batch_max_bytes))
+                .layer(buffered()),
         )
         .route(
             routes::READ_BATCH,

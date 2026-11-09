@@ -70,7 +70,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-07 | Medium | mount | Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed | Mount memory grows with every path it has seen; a long-running mount leaks memory (backlog item M14). |
 | B-08 | Medium | server | **Fixed** (wave 3). No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
 | B-09 | Medium | server | **Fixed** (wave 3). Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
-| B-10 | Medium | server | `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
+| B-10 | Medium | server | **Fixed** (wave 3). `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
 | B-11 | Medium | server | Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
 | B-12 | Medium | server | `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
 | B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
@@ -455,6 +455,8 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 - confidence: high
 
 ### B-10: `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap
+
+**Status:** fixed in wave 3 (this commit): a semaphore middleware on `write-batch` and `edit` (`limits.buffered_body_concurrency`, 8) with a bounded wait (`limits.buffered_body_wait_secs`, 10 s, then 503); `it::batch::buffered_body_requests_wait_for_a_slot_then_are_unavailable`.
 
 **Where now:** write-batch buffers up to 50 MB with no concurrency cap. `server/src/api/mod.rs:89-93` `DefaultBodyLimit::max(limits.batch.write_batch_max_bytes)`, `:82-85` edit limit. `config.rs:309` `write_batch_max_bytes: 50_000_000`
 

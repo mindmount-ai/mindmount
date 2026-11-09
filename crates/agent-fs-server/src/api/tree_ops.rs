@@ -13,7 +13,7 @@ use super::responses::entry_response;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{
-    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed,
+    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
 };
 use crate::openapi::params::{ContextHeader, IdempotencyHeader};
 use crate::store::access::check_requested_path;
@@ -87,7 +87,7 @@ pub async fn delete_folder_handler(
     post, path = "/v1/edit",
     params(ContextHeader),
     request_body = agent_fs_proto::api::EditRequest,
-    responses((status = 200, body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PayloadTooLarge),
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound, Conflict, PayloadTooLarge, Unavailable),
     tag = "tree"
 )]
 pub async fn edit_handler(

@@ -36,6 +36,7 @@ pub struct AppState {
     pub tenants: Arc<TenantRegistry>,
     pub blobs: Arc<dyn BlobStore>,
     pub upload_slots: Arc<Semaphore>,
+    pub buffered_bodies: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -80,6 +81,9 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
     let upload_slots = Arc::new(Semaphore::new(
         config.limits.upload.large_upload_concurrency,
     ));
+    let buffered_bodies = Arc::new(Semaphore::new(
+        config.limits.batch.buffered_body_concurrency,
+    ));
     Ok(AppState {
         config: Arc::new(config),
         db,
@@ -87,6 +91,7 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
         tenants: Arc::new(TenantRegistry::new()),
         blobs,
         upload_slots,
+        buffered_bodies,
     })
 }
 
@@ -205,7 +210,7 @@ async fn record_route(request: Request, next: Next) -> Response {
 /// status the caller saw, never a concealed one.
 pub fn router(state: AppState) -> Router {
     let conceal = middleware::from_fn_with_state(state.clone(), conceal_obstructions);
-    let api = crate::api::routes(&state.config.limits)
+    let api = crate::api::routes(&state)
         .route("/v1/openapi.json", get(crate::openapi::openapi_json))
         .route_layer(conceal.clone())
         .route_layer(middleware::from_fn(crate::telemetry::track_requests))
