@@ -130,7 +130,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | X-4 | mount | **Fixed.** The mount panicked with "No CA certificates were loaded" on a box without `ca-certificates` | **Fixed** by plan task T11 and theme 3: `Client::new` returns a `Result`, and the CLI and mount fail with `cannot build the HTTP client` (`ClientError::Build`). Bundling roots is not done. Confirm in docker without `ca-certificates` |
 | X-5 | mount | **Fixed** (wave 6). Creating a file in a read-only folder behaves oddly | Seen in the playground. Cause found by reading the code: as root the kernel skips the mode bits, a plain create is mount-local, and the 403 shows only at release. Not yet reproduced. Fix: refuse with `EACCES` in `create` and `mkdir` when the parent's record says `can_write == false` |
 | X-6 | mount | `ftruncate` ctime is stale for about 1 s | pjdfstest baseline `ftruncate/00.t:15`. Cause not found by reading; reproduce first |
-| X-7 | mount | A folder kept as mount-local switches to the server listing only after a parent listing | Documented limitation (spec l.398-401). Also `rmdir` of such a folder returns 0 although the server has entries |
+| X-7 | mount | **Fixed** (wave 6). A folder kept as mount-local switches to the server listing only after a parent listing | Documented limitation (spec l.398-401). Also `rmdir` of such a folder returns 0 although the server has entries |
 | X-8 | mount | A create racing its folder's rename can land at the old path | Related to B-04; the same fix |
 
 ## Fix groups
@@ -1651,6 +1651,8 @@ _Source: first pass, `mount-rest.md`_
 **Verified 0e55cae:** OPEN, cause not found by reading. By the code, the `setattr` reply and later `getattr` answers should already carry the new time (`write/mod.rs:147`, `core/mod.rs:414-422`, `adapter.rs:122`). One possible window: in `after_upload` (`core/write/upload.rs:222-244`), `mark_saved` clears `unsaved_change_at` before `remember_saved_change` and `put_own` run, so a `getattr` in between sees the old time, cached for 1 s. It has no await, so it probably does not explain a failure on every run. Next step: run `ftruncate/00.t` alone in mount-e2e with `RUST_LOG=debug` and log the `setattr` reply and every `getattr`. If the window is the cause, publish the saved change before clearing the unsaved time (S). A fix drops the baseline line.
 
 ### X-7: A folder kept as mount-local switches to the server listing only after a parent listing
+
+**Status:** fixed in wave 6 (this commit): a lookup hit below local folders marks them as on the server; `it::dirs::a_local_folder_lists_another_mounts_files_after_a_lookup_inside`, `it::dirs::nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside`, e2e `test_a_local_folder_shows_another_mounts_files_once_one_is_looked_up`.
 
 **Where now:** `mount/src/core/dir.rs:103-125` `folder_entries`, `:227-241` `adopt_local_folders_on_server`. `core/lookup.rs:20-37`. `core/mod.rs:382-395` `local_entry`. `core/namespace.rs:56-59`
 

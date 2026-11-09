@@ -552,8 +552,8 @@ spec:
   removed something from it earlier and has not seen it on the server since (then it is
   kept as well).
 - An empty folder this mount keeps or made with `mkdir` shows only this mount's entries
-  until a listing of its parent shows another client wrote inside it; from then on it
-  is listed from the server.
+  until a listing of its parent shows it, or a lookup finds an entry below it (that folder
+  and every local folder above it); from then on it is listed from the server.
 - Right after `ftruncate`, `stat` can still show the attributes from before it; the new
   times show once the 1 s attribute cache expires.
 

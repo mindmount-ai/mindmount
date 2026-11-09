@@ -1,5 +1,6 @@
 use crate::common;
 
+use agent_fs_mount::Lookup;
 use agent_fs_mount::attr::{Fh, Kind, ROOT_INO, STATUS_DIR_INO};
 use agent_fs_mount::errno::Errno;
 use agent_fs_mount::remote::RequestKind;
@@ -197,4 +198,41 @@ async fn opendir_on_a_file_is_not_a_directory() {
     let before = h.counts();
     assert_eq!(h.core.opendir(file).await.unwrap_err(), Errno::ENOTDIR);
     assert_eq!(h.counts().since(&before).total(), 0);
+}
+
+#[tokio::test]
+async fn a_local_folder_lists_another_mounts_files_after_a_lookup_inside() {
+    let h = Harness::new().await;
+    let other = h.second_mount();
+    let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    other.core.mkdir(ROOT_INO, "d").await.unwrap();
+    other.write_file("/d/f", b"x").await.unwrap();
+
+    assert!(matches!(
+        h.core.lookup(d_on_a, "f").await.unwrap(),
+        Lookup::Found(_)
+    ));
+
+    assert_eq!(h.names_in(d_on_a).await, [".", "..", "f"]);
+    assert_eq!(h.core.rmdir(ROOT_INO, "d").await, Err(Errno::ENOTEMPTY));
+}
+
+#[tokio::test]
+async fn nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside() {
+    let h = Harness::new().await;
+    let other = h.second_mount();
+    let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    let e_on_a = h.core.mkdir(d_on_a, "e").await.unwrap().attr.ino;
+    let d_on_b = other.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
+    other.core.mkdir(d_on_b, "e").await.unwrap();
+    other.write_file("/d/e/f", b"x").await.unwrap();
+
+    assert!(matches!(
+        h.core.lookup(e_on_a, "f").await.unwrap(),
+        Lookup::Found(_)
+    ));
+
+    assert!(h.names_in(d_on_a).await.contains(&"e".to_owned()));
+    assert_eq!(h.names_in(e_on_a).await, [".", "..", "f"]);
+    assert_eq!(h.core.rmdir(ROOT_INO, "d").await, Err(Errno::ENOTEMPTY));
 }

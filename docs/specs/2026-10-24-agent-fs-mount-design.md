@@ -419,8 +419,8 @@ uploads happen").
   kept folders.
 - A local folder (kept, or made by `mkdir`) that a listing of its parent shows as a
   server folder, because another client wrote inside it, is listed from the server from
-  then on. Until the parent is listed, the folder's own listing shows only this mount's
-  entries (`stat` of another client's file inside it works).
+  then on; so is a local folder (and every local folder above it) once a lookup finds an
+  entry below it. Until then the folder's own listing shows only this mount's entries.
 - `rmdir`: a local empty folder is forgotten; a server folder with files returns
   `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API). A folder that holds
   a kept empty folder is not empty. `rmdir` of a kept folder costs one `stat` while the
