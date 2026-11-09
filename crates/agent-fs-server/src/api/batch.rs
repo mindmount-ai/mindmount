@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::response::Response;
 
-use super::extract::{Mutation, ReadScope, Tenant};
+use super::extract::{ApiJson, Mutation, ReadScope, Tenant};
 use super::responses::ndjson;
 use crate::app::AppState;
 use crate::error::AppResult;
@@ -18,13 +18,13 @@ use crate::store::batch::{lookup, read_batch, write_batch};
     post, path = "/v1/write-batch",
     params(ContextHeader),
     request_body = agent_fs_proto::api::WriteBatchRequest,
-    responses((status = 200, body = agent_fs_proto::api::WriteBatchResponse), Conflict, PayloadTooLarge),
+    responses((status = 200, body = agent_fs_proto::api::WriteBatchResponse), BadRequest, Conflict, PayloadTooLarge),
     tag = "batch"
 )]
 pub async fn write_batch_handler(
     State(state): State<AppState>,
     Mutation(op): Mutation,
-    Json(body): Json<WriteBatchRequest>,
+    ApiJson(body): ApiJson<WriteBatchRequest>,
 ) -> AppResult<Json<WriteBatchResponse>> {
     for (index, item) in body.items.iter().enumerate() {
         check_requested_path(&op.caller, &item.path)
@@ -44,7 +44,7 @@ pub async fn write_batch_handler(
 pub async fn read_batch_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Json(body): Json<ReadBatchRequest>,
+    ApiJson(body): ApiJson<ReadBatchRequest>,
 ) -> AppResult<Response> {
     ndjson(&read_batch(&state, tenant, &caller, &body).await?)
 }
@@ -58,7 +58,7 @@ pub async fn read_batch_handler(
 pub async fn lookup_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Json(body): Json<LookupRequest>,
+    ApiJson(body): ApiJson<LookupRequest>,
 ) -> AppResult<Json<LookupResponse>> {
     let entries = lookup(&state, tenant, &caller, &body).await?;
     Ok(Json(LookupResponse { entries }))

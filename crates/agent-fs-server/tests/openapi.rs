@@ -444,3 +444,33 @@ async fn an_oversized_request_id_is_replaced() {
     assert_ne!(id, oversized);
     assert!(uuid::Uuid::parse_str(id).is_ok(), "{id}");
 }
+
+/// Every operation that parses a JSON body or a query string can answer 400 for a
+/// malformed one, so the document must say so.
+#[tokio::test]
+async fn every_operation_with_a_body_or_query_documents_400() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let mut missing = Vec::new();
+    for (path, operations) in document["paths"].as_object().unwrap() {
+        for (method, operation) in operations.as_object().unwrap() {
+            if !OPENAPI_METHODS.contains(&method.as_str()) && method != OPENAPI_PATCH {
+                continue;
+            }
+            let json_body = operation["requestBody"]["content"]
+                .get("application/json")
+                .is_some();
+            let query = operation["parameters"]
+                .as_array()
+                .is_some_and(|parameters| {
+                    parameters
+                        .iter()
+                        .any(|parameter| parameter["in"] == "query")
+                });
+            if (json_body || query) && operation["responses"].get("400").is_none() {
+                missing.push(format!("{method} {path}"));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "no 400 documented: {missing:?}");
+}

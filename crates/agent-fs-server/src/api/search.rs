@@ -1,10 +1,10 @@
 use agent_fs_proto::api::{GlobRequest, GlobResponse, GrepRequest, TreeResponse};
 use agent_fs_proto::wire::TreeQuery;
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::response::Response;
 
-use super::extract::{ReadScope, Tenant, parse_query_path};
+use super::extract::{ApiJson, ApiQuery, ReadScope, Tenant, parse_query_path};
 use super::responses::ndjson;
 use crate::app::AppState;
 use crate::config::bounded;
@@ -17,13 +17,13 @@ use crate::store::tree::tree;
 #[utoipa::path(
     post, path = "/v1/glob",
     request_body = agent_fs_proto::api::GlobRequest,
-    responses((status = 200, body = agent_fs_proto::api::GlobResponse), NotFound),
+    responses((status = 200, body = agent_fs_proto::api::GlobResponse), BadRequest, NotFound),
     tag = "search"
 )]
 pub async fn glob_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Json(body): Json<GlobRequest>,
+    ApiJson(body): ApiJson<GlobRequest>,
 ) -> AppResult<Json<GlobResponse>> {
     Ok(Json(glob(&state, tenant, &caller, &body).await?))
 }
@@ -38,7 +38,7 @@ pub async fn glob_handler(
 pub async fn grep_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Json(body): Json<GrepRequest>,
+    ApiJson(body): ApiJson<GrepRequest>,
 ) -> AppResult<Response> {
     ndjson(&grep(&state, tenant, &caller, &body).await?)
 }
@@ -46,13 +46,13 @@ pub async fn grep_handler(
 #[utoipa::path(
     get, path = "/v1/tree",
     params(QueryPath, ("depth" = Option<u32>, Query), ("per_dir" = Option<usize>, Query), ("limit" = Option<usize>, Query)),
-    responses((status = 200, body = agent_fs_proto::api::TreeResponse), NotFound),
+    responses((status = 200, body = agent_fs_proto::api::TreeResponse), BadRequest, NotFound),
     tag = "search"
 )]
 pub async fn tree_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<TreeQuery<String>>,
+    ApiQuery(query): ApiQuery<TreeQuery<String>>,
 ) -> AppResult<Json<TreeResponse>> {
     let listing = &state.config.limits.listing;
     let path = parse_query_path(&query.path)?;

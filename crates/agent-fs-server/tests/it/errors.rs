@@ -120,3 +120,61 @@ async fn an_invalid_query_path_answers_invalid_path() {
         assert_eq!(error.message, "path must start with '/'", "{route}");
     }
 }
+
+/// axum's own rejections answer in plain text with their own statuses; every one must be
+/// the API's JSON error with the request id, 400 or 413 as the OpenAPI document says.
+#[tokio::test]
+async fn rejected_bodies_and_queries_are_json_errors() {
+    let app = TestApp::spawn_with(|config| {
+        config.limits.batch.write_batch_max_bytes = 1_000;
+        // The edit route's body limit is twice this plus 64 KiB of JSON room (`api::edit_body_limit`).
+        config.limits.upload.edit_blob_max_bytes = 1_000;
+    })
+    .await;
+    let over_the_edit_limit = "x".repeat(70_000);
+    let cases = [
+        // a body missing a required field (axum: 422)
+        (
+            app.root()
+                .request(Method::POST, "/v1/move")
+                .json(&serde_json::json!({"from": "/a"})),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        // no content type (axum: 415)
+        (
+            app.root()
+                .request(Method::POST, "/v1/move")
+                .body(r#"{"from":"/a","to":"/b"}"#),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        // a query value of the wrong type (axum: plain-text 400)
+        (
+            app.root().request(Method::GET, "/v1/list?path=/&limit=abc"),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        // a body over the route's limit (axum: plain-text 413)
+        (
+            app.root().request(Method::POST, "/v1/write-batch").json(
+                &serde_json::json!({"items": [{"path": "/a", "content": "x".repeat(2_000)}]}),
+            ),
+            413,
+            ErrorCode::TooLarge,
+        ),
+        // an edit body over the edit route's limit (axum: plain-text 413)
+        (
+            app.root()
+                .request(Method::POST, "/v1/edit")
+                .json(&serde_json::json!({"path": "/a.md", "old": over_the_edit_limit, "new": ""})),
+            413,
+            ErrorCode::TooLarge,
+        ),
+    ];
+    for (request, status, code) in cases {
+        let response = request.send().await.unwrap();
+        let error = common::assert_refused(response, status, code).await;
+        assert!(!error.request_id.is_empty(), "{error:?}");
+    }
+}

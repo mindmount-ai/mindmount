@@ -2,16 +2,16 @@ use agent_fs_proto::api::{ChangesResponse, RestoreRequest, VersionsResponse};
 use agent_fs_proto::types::ChangeOp;
 use agent_fs_proto::wire::{ChangesQuery, VersionsQuery};
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 
-use super::extract::{Mutation, ReadScope, Tenant, parse_query_path};
+use super::extract::{ApiJson, ApiQuery, Mutation, ReadScope, Tenant, parse_query_path};
 use super::responses::entry_response;
 use crate::app::AppState;
 use crate::config::bounded;
 use crate::error::AppResult;
-use crate::openapi::error_responses::{Conflict, NotFound};
+use crate::openapi::error_responses::{BadRequest, Conflict, NotFound};
 use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::history::{ChangesFilter, list_changes, list_versions, restore};
 
@@ -21,13 +21,13 @@ const MAX_CHANGES_LIMIT: usize = 1_000;
 #[utoipa::path(
     get, path = "/v1/changes",
     params(QueryPath, ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<ChangeOp>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
-    responses((status = 200, body = agent_fs_proto::api::ChangesResponse), NotFound, (status = 503, description = "The query ran out of the search time budget; narrow it and retry", body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, body = agent_fs_proto::api::ChangesResponse), BadRequest, NotFound, (status = 503, description = "The query ran out of the search time budget; narrow it and retry", body = agent_fs_proto::error::ApiError)),
     tag = "history"
 )]
 pub async fn changes_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<ChangesQuery<String>>,
+    ApiQuery(query): ApiQuery<ChangesQuery<String>>,
 ) -> AppResult<Json<ChangesResponse>> {
     let filter = ChangesFilter {
         path: parse_query_path(&query.path)?,
@@ -45,13 +45,13 @@ pub async fn changes_handler(
 #[utoipa::path(
     get, path = "/v1/versions",
     params(("path" = Option<String>, Query, description = "Exactly one of `path` and `node_id`"), ("node_id" = Option<String>, Query, format = Uuid)),
-    responses((status = 200, body = agent_fs_proto::api::VersionsResponse), NotFound),
+    responses((status = 200, body = agent_fs_proto::api::VersionsResponse), BadRequest, NotFound),
     tag = "history"
 )]
 pub async fn versions_handler(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<VersionsQuery<String>>,
+    ApiQuery(query): ApiQuery<VersionsQuery<String>>,
 ) -> AppResult<Json<VersionsResponse>> {
     let path = query.path.as_deref().map(parse_query_path).transpose()?;
     Ok(Json(
@@ -69,7 +69,7 @@ pub async fn versions_handler(
 pub async fn restore_handler(
     State(state): State<AppState>,
     Mutation(op): Mutation,
-    Json(body): Json<RestoreRequest>,
+    ApiJson(body): ApiJson<RestoreRequest>,
 ) -> AppResult<Response> {
     let entry = restore(&state, &op, &body).await?;
     Ok(entry_response(StatusCode::OK, entry))

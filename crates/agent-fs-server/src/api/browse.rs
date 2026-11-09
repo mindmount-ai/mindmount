@@ -1,12 +1,12 @@
 use agent_fs_proto::types::{EntryMeta, ListResponse};
 use agent_fs_proto::wire::{ListQuery, StatQuery};
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::State;
 
-use super::extract::{ReadScope, Tenant, parse_query_path};
+use super::extract::{ApiQuery, ReadScope, Tenant, parse_query_path};
 use crate::app::AppState;
 use crate::error::AppResult;
-use crate::openapi::error_responses::NotFound;
+use crate::openapi::error_responses::{BadRequest, NotFound};
 use crate::openapi::params::QueryPath;
 use crate::store::access::check_requested_path;
 use crate::store::listing::list_page;
@@ -17,13 +17,13 @@ use crate::store::stat::stat as stat_node;
 #[utoipa::path(
     get, path = "/v1/stat",
     params(QueryPath),
-    responses((status = 200, body = agent_fs_proto::types::EntryMeta), NotFound),
+    responses((status = 200, body = agent_fs_proto::types::EntryMeta), BadRequest, NotFound),
     tag = "browse"
 )]
 pub async fn stat(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<StatQuery<String>>,
+    ApiQuery(query): ApiQuery<StatQuery<String>>,
 ) -> AppResult<Json<EntryMeta>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;
@@ -33,13 +33,13 @@ pub async fn stat(
 #[utoipa::path(
     get, path = "/v1/list",
     params(QueryPath, ("cursor" = Option<String>, Query), ("limit" = Option<usize>, Query)),
-    responses((status = 200, body = agent_fs_proto::types::ListResponse), NotFound),
+    responses((status = 200, body = agent_fs_proto::types::ListResponse), BadRequest, NotFound),
     tag = "browse"
 )]
 pub async fn list(
     State(state): State<AppState>,
     ReadScope(Tenant { id: tenant, caller }): ReadScope,
-    Query(query): Query<ListQuery<String>>,
+    ApiQuery(query): ApiQuery<ListQuery<String>>,
 ) -> AppResult<Json<ListResponse>> {
     let path = parse_query_path(&query.path)?;
     check_requested_path(&caller, &path)?;

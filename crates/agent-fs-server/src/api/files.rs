@@ -2,7 +2,7 @@ use agent_fs_proto::ids::{ChangeId, ETag, NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::wire::{EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -11,7 +11,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use sqlx::{PgConnection, Postgres, Transaction};
 
-use super::extract::{FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
+use super::extract::{ApiQuery, FsPathParam, IdempotencyKey, Mutation, ReadScope, Tenant};
 use super::headers::{
     byte_range, check_read_if_match, client_holds, content_digest, content_length,
     json_object_header, media_type_for, precondition,
@@ -523,14 +523,14 @@ fn headers_response(mut content: FileContent) -> Response {
 #[utoipa::path(
     get, path = "/v1/files/{path}",
     params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
-    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), PreconditionFailed, NotFound),
+    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn get_file(
     State(state): State<AppState>,
     FsPathParam(path): FsPathParam,
     ReadScope(tenant): ReadScope,
-    Query(query): Query<ReadQuery>,
+    ApiQuery(query): ApiQuery<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let options = ReadOptions {
@@ -548,14 +548,14 @@ pub async fn get_file(
 #[utoipa::path(
     head, path = "/v1/files/{path}",
     params(FilePath, ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")),
-    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), PreconditionFailed, NotFound),
+    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn head_file(
     State(state): State<AppState>,
     FsPathParam(path): FsPathParam,
     ReadScope(tenant): ReadScope,
-    Query(query): Query<ReadQuery>,
+    ApiQuery(query): ApiQuery<ReadQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let options = ReadOptions {
@@ -694,7 +694,7 @@ pub async fn append_file(
     Mutation(op): Mutation,
     FsPathParam(path): FsPathParam,
     IdempotencyKey(key): IdempotencyKey,
-    Query(query): Query<AppendQuery>,
+    ApiQuery(query): ApiQuery<AppendQuery>,
     headers: HeaderMap,
     body: Body,
 ) -> AppResult<Response> {

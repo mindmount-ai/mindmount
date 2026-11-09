@@ -1,15 +1,17 @@
-//! Request extractors: the caller's tenant, the token scope a route needs, the audit context
-//! of a mutation and the file path a URL names. Whether a token's scopes admit a request at
-//! all is decided here and nowhere else. The storage layer answers per-node permissions (ACLs,
-//! which it caps by the same scopes).
+//! Request extractors: JSON bodies and query strings, the caller's tenant, the token scope a
+//! route needs, the audit context of a mutation and the file path a URL names. Whether a
+//! token's scopes admit a request at all is decided here and nowhere else. The storage layer
+//! answers per-node permissions (ACLs, which it caps by the same scopes).
 //!
 //! Axum runs extractors in signature order, which is the order their errors win in.
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::wire::routes::FILES_PREFIX;
-use axum::extract::{FromRequestParts, OriginalUri};
-use axum::http::Uri;
+use axum::Json;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Query, Request};
 use axum::http::request::Parts;
+use axum::http::{StatusCode, Uri};
 use uuid::Uuid;
 
 use super::headers::request_context;
@@ -20,6 +22,52 @@ use crate::error::{AppError, AppResult};
 use crate::store::access::check_requested_path;
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
+
+/// A JSON request body. axum's `Json` answers a malformed or oversized body in plain text
+/// with its own statuses (415, 422, ...); clients read `code` and `request_id` from every
+/// error, so a rejection becomes the API's JSON error: `too_large` for a body over the
+/// route's limit, `invalid_request` for anything else.
+pub struct ApiJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for ApiJson<T>
+where
+    Json<T>: FromRequest<S, Rejection = JsonRejection>,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request(request: Request, state: &S) -> AppResult<Self> {
+        let Json(value) = Json::<T>::from_request(request, state)
+            .await
+            .map_err(|rejection| rejection_error(rejection.status(), rejection.body_text()))?;
+        Ok(Self(value))
+    }
+}
+
+/// A query string, rejected as the API's JSON error for the same reason as `ApiJson`.
+pub struct ApiQuery<T>(pub T);
+
+impl<T, S> FromRequestParts<S> for ApiQuery<T>
+where
+    Query<T>: FromRequestParts<S, Rejection = QueryRejection>,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> AppResult<Self> {
+        let Query(value) = Query::<T>::from_request_parts(parts, state)
+            .await
+            .map_err(|rejection| rejection_error(rejection.status(), rejection.body_text()))?;
+        Ok(Self(value))
+    }
+}
+
+fn rejection_error(status: StatusCode, message: String) -> AppError {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return AppError::too_large(message);
+    }
+    AppError::invalid_request(message)
+}
 
 /// The authenticated caller and the id of their tenant.
 pub struct Tenant {

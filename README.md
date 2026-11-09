@@ -195,6 +195,10 @@ Conditional and retried requests:
   `next_cursor`), caps inline content with `inline_max_bytes` (`0`: metadata only), and with
   `include_links_and_anchors` also returns links and readable anchors.
 
+Errors: every error an operation returns is a JSON `ApiError` (`code`, `message`,
+`request_id`, ...), including a malformed body or query string (`400 invalid_request`) and
+a body over a route's limit (`413 too_large`).
+
 Outside `/v1`: `/health` and `/metrics`.
 
 ## Configuration

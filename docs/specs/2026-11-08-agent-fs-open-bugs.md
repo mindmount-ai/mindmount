@@ -69,7 +69,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-06 | Medium | mount | Multi-GiB file I/O and hashing run synchronously on Tokio worker threads | While a big file saves, other file operations on the mount stall. |
 | B-07 | Medium | mount | Per-path tables only grow: `forget` is ignored, so the inode, metadata and orphan state is never freed | Mount memory grows with every path it has seen; a long-running mount leaks memory (backlog item M14). |
 | B-08 | Medium | server | No request or body-idle timeout: slow uploaders can hold every large-upload slot | A client that stops sending holds an upload slot forever; a few such clients block all large uploads. |
-| B-09 | Medium | server | Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
+| B-09 | Medium | server | **Fixed** (wave 3). Extractor rejections bypass `ApiError`: wrong status, plain text, no request id | Bad JSON gets axum's plain-text error, not the `{code, message}` body; clients cannot read the reason. |
 | B-10 | Medium | server | `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap | 100 parallel batches buffer about 5 GB; the server can run out of memory. |
 | B-11 | Medium | server | Folder delete loads and audits an unbounded subtree in one transaction | Deleting a folder with 1M files is one huge transaction: long locks, high memory, possible timeout. |
 | B-12 | Medium | server | `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
@@ -417,6 +417,8 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 - confidence: medium (axum::serve/hyper apply no body read timeout by default)
 
 ### B-09: Extractor rejections bypass `ApiError`: wrong status, plain text, no request id
+
+**Status:** fixed in wave 3 (this commit): `ApiJson`/`ApiQuery` map every extractor rejection to `invalid_request` or `too_large`; every operation with a body or query documents 400; `it::errors::rejected_bodies_and_queries_are_json_errors`, `openapi::every_operation_with_a_body_or_query_documents_400`.
 
 **Where now:** Extractor rejections bypass `ApiError`. Plain `Json(..)` at `server/src/api/batch.rs:27,47,61`, `tree_ops.rs:49,78,94,111`, `search.rs:26,41`, `admin.rs:74,107,148`, `history.rs:72`. Plain `Query(..)` at `browse.rs:26,42`, `search.rs:55`, `admin.rs:89,130,165,182`, `history.rs:30,54`, `files.rs:529,554,693`. Only `admin.rs:54-59` (`put_settings`) maps the rejection
 
