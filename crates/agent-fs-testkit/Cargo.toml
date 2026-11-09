@@ -14,3 +14,6 @@ sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
 testcontainers-modules = { version = "0.15.0", features = ["postgres", "watchdog"] }
 tokio = { workspace = true, features = ["full"] }
 uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true

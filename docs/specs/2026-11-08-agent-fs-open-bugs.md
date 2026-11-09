@@ -76,7 +76,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
 | B-14 | Medium | server | The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
 | B-15 | Medium | server | `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
-| B-16 | Low | workspace | No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
+| B-16 | Low | workspace | **Partly fixed** (wave 2, step 1). No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
 | B-17 | Low | client | **Fixed** (wave 1). No jitter in retry backoff | After an outage all clients retry at the same moment; a load spike hits the recovering server. |
 | B-18 | Low | client | An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
 | B-19 | Low | proto/CLI | FsPath accepts control characters; CLI text output prints names raw | A file name with terminal escape codes can change the user's terminal when listed. |
@@ -579,6 +579,8 @@ _Source: first pass, `server-store-b.md`, [MEDIUM]_
 - confidence: high
 
 ### B-16: No `[workspace.lints]`; a curated set would have caught the items below
+
+**Status:** step 1 fixed in wave 2 (this commit): `[workspace.lints]` with `unsafe_op_in_unsafe_fn`, `undocumented_unsafe_blocks`, `unchecked_time_subtraction` (the current name of `unchecked_duration_subtraction`), `dbg_macro`, `todo`, `print_stdout` (allowed in the CLI and the server benchmark); every crate inherits them.
 
 **Where now:** No `[workspace.lints]`. `Cargo.toml` has only `[workspace]`, `[workspace.package]`, `[profile.dev]`. No `[lints]` in any `crates/*/Cargo.toml`
 

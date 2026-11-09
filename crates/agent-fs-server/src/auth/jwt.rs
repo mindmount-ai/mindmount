@@ -796,6 +796,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::unchecked_time_subtraction,
+        reason = "start + interval - 1 ms cannot go below start"
+    )]
     fn an_on_demand_fetch_is_due_once_per_interval() {
         let start = Instant::now();
         assert!(on_demand_fetch_due(None, start));

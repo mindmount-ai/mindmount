@@ -38,3 +38,6 @@ mount = ["dep:agent-fs-mount", "dep:toml"]
 [dev-dependencies]
 agent-fs-testkit = { path = "../agent-fs-testkit" }
 tempfile.workspace = true
+
+[lints]
+workspace = true

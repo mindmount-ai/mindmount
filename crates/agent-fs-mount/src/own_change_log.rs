@@ -135,6 +135,10 @@ impl OwnChangeLog {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unchecked_time_subtraction,
+    reason = "test instants start at or after Instant::now(), far from the clock's origin"
+)]
 mod tests {
     use agent_fs_testkit::p;
 

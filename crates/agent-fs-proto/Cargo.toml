@@ -21,3 +21,6 @@ serde_urlencoded = "0.7.1"
 [features]
 openapi = ["dep:utoipa"]
 sqlx = ["dep:sqlx"]
+
+[lints]
+workspace = true

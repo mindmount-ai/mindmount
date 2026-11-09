@@ -36,3 +36,6 @@ agent-fs-mount = { path = ".", features = ["test-seams"] }
 agent-fs-testkit = { path = "../agent-fs-testkit" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 toml.workspace = true
+
+[lints]
+workspace = true

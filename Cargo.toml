@@ -37,3 +37,15 @@ uuid = "1.29.0"
 # (~18 s per binary). Panic and assertion messages still carry file:line.
 [profile.dev]
 debug = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+# `Instant`/`Duration` subtraction panics on underflow.
+unchecked_time_subtraction = "warn"
+dbg_macro = "deny"
+todo = "deny"
+# Output goes through each command's writer; the CLI crate allows it.
+print_stdout = "warn"

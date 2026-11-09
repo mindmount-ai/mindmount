@@ -50,3 +50,6 @@ agent-fs-testkit = { path = "../agent-fs-testkit" }
 figment = { version = "0.10.19", features = ["toml", "env", "test"] }
 memory-stats = "1.2.0"
 reqwest = { workspace = true, features = ["json", "query", "stream"] }
+
+[lints]
+workspace = true
