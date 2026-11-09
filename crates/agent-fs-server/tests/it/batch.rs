@@ -8,7 +8,7 @@ use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::ids::{NodeId, Version};
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::{EntryMeta, NodeKind};
-use agent_fs_proto::wire::METADATA_HEADER;
+use agent_fs_proto::wire::{METADATA_HEADER, NOT_STARTED_HEADER};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
@@ -1594,6 +1594,59 @@ async fn buffered_body_requests_wait_for_a_slot_then_are_unavailable() {
     let _ = holding.await;
     let response = waiting.await.unwrap().unwrap();
     assert_eq!(response.status(), 200);
+}
+
+/// The cap answers before the handler runs, and says so: a client may send it again.
+#[tokio::test]
+async fn the_buffered_body_cap_says_the_request_did_not_start() {
+    let app = TestApp::spawn_with(|config| {
+        config.limits.batch.buffered_body_concurrency = 1;
+        config.limits.batch.buffered_body_wait = BUFFERED_BODY_WAIT;
+    })
+    .await;
+    let (sender, body) =
+        futures::channel::mpsc::unbounded::<Result<bytes::Bytes, std::io::Error>>();
+    sender
+        .unbounded_send(Ok(bytes::Bytes::from_static(br#"{"items":["#)))
+        .unwrap();
+    let holding = tokio::spawn(
+        app.root()
+            .request(Method::POST, "/v1/write-batch")
+            .header("content-type", "application/json")
+            .body(reqwest::Body::wrap_stream(body))
+            .send(),
+    );
+
+    let refused = common::wait_until("an edit is refused", async || {
+        let response = app
+            .root()
+            .request(Method::POST, "/v1/edit")
+            .json(&serde_json::json!({"path": "/small.md", "old": "a", "new": "b"}))
+            .send()
+            .await
+            .unwrap();
+        (response.status() == 503).then_some(response)
+    })
+    .await;
+    let not_started = refused
+        .headers()
+        .get(NOT_STARTED_HEADER)
+        .and_then(|value| value.to_str().ok());
+    assert_eq!(not_started, Some("true"));
+    common::assert_refused(refused, 503, ErrorCode::Unavailable).await;
+
+    let waiting = tokio::spawn(
+        app.root()
+            .request(Method::POST, "/v1/write-batch")
+            .json(&serde_json::json!({"items": [{"path": "/small.md", "content": "x"}]}))
+            .send(),
+    );
+    tokio::time::sleep(HOLD_BEFORE_RELEASE).await;
+    drop(sender);
+    let _ = holding.await;
+    let response = waiting.await.unwrap().unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(!response.headers().contains_key(NOT_STARTED_HEADER));
 }
 
 /// A prefix read never returns a path a client cannot parse.

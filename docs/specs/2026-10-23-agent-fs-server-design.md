@@ -774,7 +774,7 @@ access to a folder also hides its history.
 | 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts on readable paths; a batch item's `external_key` belongs to a node at another path, including when a concurrent batch claimed it first |
 | 412 | `version_conflict` | `If-Match` or `if_version` mismatch |
 | 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit |
-| 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After` |
+| 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-agent-fs-not-started: true` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
 - A failed `write-batch` adds `item_index` to the error body, including for resolution

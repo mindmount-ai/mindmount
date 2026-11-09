@@ -43,11 +43,13 @@ impl Client {
         Ok(page)
     }
 
-    /// Writes every item or none, in one transaction. Sent once: it carries no idempotency key.
+    /// Writes every item or none, in one transaction. It carries no idempotency key, so it is
+    /// sent again only when the server says it did not start. The server may hold it until a
+    /// slot frees, so it waits up to `queued_timeout`.
     pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse> {
         let builder = self
             .request(Method::POST, routes::WRITE_BATCH)
             .json(&WriteBatchRequest { items });
-        self.json(builder, Call::metadata(Retry::No)).await
+        self.json(builder, Call::queued(Retry::NotStarted)).await
     }
 }

@@ -202,6 +202,10 @@ Conditional and retried requests:
 - `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
+- `POST /v1/edit` and `POST /v1/write-batch` take no key. A `503` with
+  `x-agent-fs-not-started: true` (the buffered-body cap) means the request did nothing, so the
+  client sends it again after its `Retry-After`; any other failure of these two is final.
+  Other retries keep their backoff and do not read `Retry-After`.
 - `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
@@ -296,7 +300,9 @@ readable by it.
    slots, then gets 503 with `Retry-After`. `write-batch` and `edit` read their whole body
    before they run; at most `limits.buffered_body_concurrency` (8) of them run at once per
    server, and the next waits up to `limits.buffered_body_wait_secs` (10) for its turn, then
-   gets 503 with `Retry-After`.
+   gets 503 with `Retry-After` and `x-agent-fs-not-started: true`. The client sends such a
+   request again after at least its `Retry-After` (up to 5 s), and waits up to 60 s for an
+   `edit` or `write-batch` answer.
 
 6. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
    `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only

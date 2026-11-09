@@ -13,6 +13,7 @@ use agent_fs_proto::api::{
 };
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::ids::{ETag, Version};
+use agent_fs_proto::wire::NOT_STARTED_HEADER;
 use axum::Router;
 use axum::body::Body as AxumBody;
 use axum::extract::Request;
@@ -24,6 +25,8 @@ fn client(app: &TestApp) -> Client {
     Client::new(app.base_url.clone(), Auth::open(app.tenant.clone())).unwrap()
 }
 
+/// Every deadline ends a call to a server that never answers; `edit` and `write-batch` use
+/// the queued deadline.
 #[tokio::test]
 async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -38,6 +41,7 @@ async fn metadata_and_stall_calls_time_out_on_a_silent_server() {
         request_timeout: Duration::from_millis(200),
         stall_timeout: Duration::from_millis(200),
         search_timeout: Duration::from_millis(200),
+        queued_timeout: Duration::from_millis(200),
         retry: RetryPolicy {
             attempts: 1,
             delays: vec![],
@@ -409,6 +413,143 @@ async fn a_search_outlives_the_metadata_deadline() {
         })
         .await;
     assert!(glob.is_ok(), "{glob:?}");
+}
+
+fn small_edit() -> EditRequest {
+    EditRequest {
+        path: p("/a.md"),
+        old: "a".into(),
+        new: "b".into(),
+        replace_all: false,
+        if_version: None,
+    }
+}
+
+fn entry_meta_json() -> serde_json::Value {
+    serde_json::to_value(agent_fs_proto::types::EntryMeta::implicit_dir(
+        p("/a"),
+        true,
+    ))
+    .unwrap()
+}
+
+/// A 503 `unavailable` answer, with `headers` on it.
+fn unavailable_with(headers: &[(&'static str, &'static str)]) -> axum::response::Response {
+    let body = axum::Json(serde_json::json!({
+        "code": "unavailable",
+        "message": "too many requests are buffering a body; retry",
+        "request_id": "r",
+    }));
+    let mut response = (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+    for (name, value) in headers {
+        response
+            .headers_mut()
+            .insert(*name, axum::http::HeaderValue::from_static(value));
+    }
+    response
+}
+
+/// Serves `respond(n)` for the n-th request (0-based); returns its URL and the request count.
+async fn counting(
+    respond: impl Fn(usize) -> axum::response::Response + Clone + Send + Sync + 'static,
+) -> (String, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    let app = Router::new().fallback(move || {
+        let index = counter.fetch_add(1, Ordering::SeqCst);
+        let respond = respond.clone();
+        async move { respond(index) }
+    });
+    (serve(app).await, count)
+}
+
+/// A 503 that says the request did not start is sent again, even for an edit (sent once
+/// otherwise); a plain 503 is not.
+#[tokio::test]
+async fn a_not_started_edit_is_sent_again() {
+    let (url, count) = counting(|n| {
+        if n < 2 {
+            unavailable_with(&[(NOT_STARTED_HEADER, "true")])
+        } else {
+            axum::Json(entry_meta_json()).into_response()
+        }
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
+    let edited = fs.edit(&small_edit()).await;
+    assert!(edited.is_ok(), "{edited:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+
+    let (url, count) = counting(|_| unavailable_with(&[])).await;
+    let fs = Client::with_config(url, open_auth(), fast_config(3)).unwrap();
+    let error = fs.edit(&small_edit()).await.unwrap_err();
+    assert_eq!(error.status(), Some(503));
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+/// An edit may wait on the server for a buffered-body slot and an upload slot.
+#[tokio::test]
+async fn edit_may_wait_longer_than_a_metadata_call() {
+    let app = Router::new().fallback(|| async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        axum::Json(entry_meta_json())
+    });
+    let url = serve(app).await;
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(100),
+        queued_timeout: Duration::from_secs(1),
+        // `stat` is retried: with more attempts its timeout would be sent again.
+        ..fast_config(1)
+    };
+    let fs = Client::with_config(url, open_auth(), config).unwrap();
+    let edited = fs.edit(&small_edit()).await;
+    assert!(edited.is_ok(), "{edited:?}");
+    let error = fs.stat(&p("/a.md")).await.unwrap_err();
+    assert!(matches!(error, ClientError::Timeout), "{error:?}");
+}
+
+/// A not-started retry waits at least the server's `Retry-After`.
+#[tokio::test]
+async fn a_not_started_retry_waits_for_retry_after() {
+    let (url, _) = counting(|n| {
+        if n == 0 {
+            unavailable_with(&[(NOT_STARTED_HEADER, "true"), ("retry-after", "1")])
+        } else {
+            axum::Json(entry_meta_json()).into_response()
+        }
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(2)).unwrap();
+    let started = std::time::Instant::now();
+    let edited = fs.edit(&small_edit()).await;
+    assert!(edited.is_ok(), "{edited:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// Every other retry keeps its backoff and ignores `Retry-After`, so the mount's retry timing
+/// stays as documented.
+#[tokio::test]
+async fn a_plain_retry_ignores_retry_after() {
+    let (url, _) = counting(|n| {
+        if n == 0 {
+            unavailable_with(&[("retry-after", "1")])
+        } else {
+            "ok".into_response()
+        }
+    })
+    .await;
+    let fs = Client::with_config(url, open_auth(), fast_config(2)).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(fs.read(&p("/a")).await.unwrap().as_ref(), b"ok");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 /// A token file path in the temp dir. The file is removed on drop, also when the test fails.

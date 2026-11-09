@@ -279,11 +279,13 @@ impl Client {
         Ok(bytes.slice(start..end))
     }
 
-    /// Replaces `request.old` with `request.new` in the file. Sent once: an edit is not
-    /// idempotent. `VersionConflict` when `if_version` no longer matches.
+    /// Replaces `request.old` with `request.new` in the file. An edit is not idempotent, so it
+    /// is sent again only when the server says it did not start. The server may hold it until
+    /// a slot frees, so it waits up to `queued_timeout`. `VersionConflict` when `if_version`
+    /// no longer matches.
     pub async fn edit(&self, request: &EditRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::POST, routes::EDIT).json(request);
-        self.json(builder, Call::metadata(Retry::No)).await
+        self.json(builder, Call::queued(Retry::NotStarted)).await
     }
 }
 

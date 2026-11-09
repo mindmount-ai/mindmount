@@ -3,7 +3,7 @@
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
 
-use agent_fs_proto::wire::TENANT_HEADER;
+use agent_fs_proto::wire::{NOT_STARTED_HEADER, TENANT_HEADER};
 use std::sync::{Mutex, OnceLock};
 
 use reqwest::Method;
@@ -524,4 +524,19 @@ async fn tenant_settings_document_their_etag_and_if_match() {
     });
     assert!(documents_if_match, "{put}");
     assert!(put["responses"].get("412").is_some(), "{put}");
+}
+
+/// The buffered-body cap's 503 says the request did not start, so a client may send an edit
+/// or a write-batch again.
+#[tokio::test]
+async fn the_buffered_body_cap_documents_its_not_started_header() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    for path in ["/v1/edit", "/v1/write-batch"] {
+        let unavailable = &document["paths"][path]["post"]["responses"]["503"];
+        assert!(
+            unavailable["headers"].get(NOT_STARTED_HEADER).is_some(),
+            "{path}: {unavailable}"
+        );
+    }
 }

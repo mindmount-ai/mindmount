@@ -462,7 +462,7 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 
 ### B-10: `write-batch` buffers up to 50 MB of JSON per request with no concurrency cap
 
-**Status:** fixed in wave 3 8220a17: a semaphore middleware on `write-batch` and `edit` (`limits.buffered_body_concurrency`, 8) with a bounded wait (`limits.buffered_body_wait_secs`, 10 s, then 503); `it::batch::buffered_body_requests_wait_for_a_slot_then_are_unavailable`.
+**Status:** fixed in wave 3 8220a17: a semaphore middleware on `write-batch` and `edit` (`limits.buffered_body_concurrency`, 8) with a bounded wait (`limits.buffered_body_wait_secs`, 10 s, then 503); `it::batch::buffered_body_requests_wait_for_a_slot_then_are_unavailable`. Client retry of this 503: wave 5 (this commit).
 
 **Where now:** write-batch buffers up to 50 MB with no concurrency cap. `server/src/api/mod.rs:89-93` `DefaultBodyLimit::max(limits.batch.write_batch_max_bytes)`, `:82-85` edit limit. `config.rs:309` `write_batch_max_bytes: 50_000_000`
 

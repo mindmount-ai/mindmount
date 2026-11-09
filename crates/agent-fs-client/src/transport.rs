@@ -3,10 +3,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_fs_proto::wire::{
-    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, PRINCIPAL_HEADER, TENANT_HEADER,
+    GROUPS_HEADER, IDEMPOTENCY_KEY_HEADER, NOT_STARTED_HEADER, PRINCIPAL_HEADER, TENANT_HEADER,
 };
 use bytes::Bytes;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
@@ -21,6 +21,8 @@ use crate::error::{ClientError, Result};
 const MIN_JITTER_FACTOR: f64 = 0.5;
 /// An `f64` holds this many bits exactly.
 const UNIT_BITS: u32 = 53;
+/// The longest `Retry-After` a not-started retry waits, so a server cannot hold the caller.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 impl RetryPolicy {
     /// The pause before each retry in turn: the `schedule`, each pause jittered.
@@ -54,6 +56,10 @@ fn random_unit() -> f64 {
 pub(crate) enum Retry {
     Yes,
     No,
+    /// Only after a `503` that says the request did not start (`NOT_STARTED_HEADER`), then
+    /// after at least its `Retry-After`: for a write that cannot carry a key, which any other
+    /// failure may have applied.
+    NotStarted,
 }
 
 impl Retry {
@@ -77,6 +83,9 @@ pub(crate) enum Deadline {
     Upload { length: Option<u64> },
     /// The headers, and then each body chunk, within `stall_timeout`.
     Stall,
+    /// The whole attempt within `queued_timeout`: the server may hold the request until a
+    /// slot frees.
+    Queued,
 }
 
 /// How an endpoint's request is sent: whether it is retried, and how long it may take.
@@ -114,6 +123,13 @@ impl Call {
             deadline: Deadline::Stall,
         }
     }
+
+    pub(crate) fn queued(retry: Retry) -> Self {
+        Self {
+            retry,
+            deadline: Deadline::Queued,
+        }
+    }
 }
 
 pub(crate) trait IdempotentExt {
@@ -149,17 +165,35 @@ impl Buffered {
 /// What one attempt produced, as far as retrying is concerned.
 pub(crate) trait Answer {
     fn status(&self) -> StatusCode;
+    fn headers(&self) -> &HeaderMap;
 }
 
 impl Answer for Response {
     fn status(&self) -> StatusCode {
         Response::status(self)
     }
+
+    fn headers(&self) -> &HeaderMap {
+        Response::headers(self)
+    }
 }
 
 impl Answer for Buffered {
     fn status(&self) -> StatusCode {
         self.status
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+}
+
+/// Whether `retry` lets `outcome` be sent again.
+fn may_retry<T: Answer>(retry: Retry, outcome: &Result<T>) -> bool {
+    match retry {
+        Retry::Yes => is_transient(outcome),
+        Retry::NotStarted => is_not_started(outcome),
+        Retry::No => false,
     }
 }
 
@@ -176,12 +210,41 @@ fn is_transient<T: Answer>(outcome: &Result<T>) -> bool {
     }
 }
 
+/// A `503` the server marked as sent before the request started. Any other failure, a
+/// timeout included, may come after the request was applied.
+fn is_not_started<T: Answer>(outcome: &Result<T>) -> bool {
+    outcome.as_ref().is_ok_and(|answer| {
+        answer.status() == StatusCode::SERVICE_UNAVAILABLE
+            && answer
+                .headers()
+                .get(NOT_STARTED_HEADER)
+                .is_some_and(|value| value == "true")
+    })
+}
+
+/// The answer's `Retry-After` in whole seconds, up to `MAX_RETRY_AFTER`. An HTTP date or a
+/// malformed value is ignored.
+fn retry_after<T: Answer>(outcome: &Result<T>) -> Option<Duration> {
+    let seconds: u64 = outcome
+        .as_ref()
+        .ok()?
+        .headers()
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+}
+
 /// The agent-fs HTTP client. Reads and searches are retried on transient failures (a refused or
 /// dropped connection, a timeout, a `5xx`) as `ClientConfig::retry` allows. A write is retried
 /// only when it carries an idempotency key and its body can be sent again: a streamed body is
 /// sent once. A write without a key is sent once: after a lost success, its retry would answer
-/// with a false `404`, `409` or `412`. A non-success status is `ClientError::Api`, with the
-/// server's `ApiError` body when it sent one.
+/// with a false `404`, `409` or `412`. The exception is `edit` and `write_batch`, sent again
+/// when the server says the request did not start. A non-success status is
+/// `ClientError::Api`, with the server's `ApiError` body when it sent one.
 #[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
@@ -251,6 +314,7 @@ impl Client {
                 length
                     .map(|length| self.config.request_timeout + Duration::from_secs(length / rate))
             }
+            Deadline::Queued => Some(self.config.queued_timeout),
             Deadline::Stall => None,
         }
     }
@@ -264,7 +328,9 @@ impl Client {
     fn header_deadline(&self, deadline: Deadline) -> Option<Duration> {
         match deadline {
             Deadline::Stall => Some(self.config.stall_timeout),
-            Deadline::Metadata | Deadline::Search | Deadline::Upload { .. } => None,
+            Deadline::Metadata | Deadline::Search | Deadline::Upload { .. } | Deadline::Queued => {
+                None
+            }
         }
     }
 
@@ -299,8 +365,8 @@ impl Client {
     }
 
     /// The attempt loop: `finish` turns a response into the caller's answer within the
-    /// attempt, so its failures are retried too. Retries transient failures when `call`
-    /// allows and the body can be sent again, and reads the token file again once after a
+    /// attempt, so its failures are retried too. Retries the failures `call.retry` names when
+    /// the body can be sent again, and reads the token file again once after a
     /// `401`.
     pub(crate) async fn attempts<T, F, Fut>(
         &self,
@@ -323,7 +389,7 @@ impl Client {
             .as_ref()
             .is_some_and(|request| request.try_clone().is_some());
         let retries = match (call.retry, replayable) {
-            (Retry::Yes, true) => self.config.retry.attempts.saturating_sub(1),
+            (Retry::Yes | Retry::NotStarted, true) => self.config.retry.attempts.saturating_sub(1),
             _ => 0,
         };
         let mut pauses = self
@@ -350,9 +416,15 @@ impl Client {
                 Ok(response) => finish(response).await,
                 Err(error) => Err(error),
             };
-            if is_transient(&outcome)
-                && let Some(pause) = pauses.next()
+            if may_retry(call.retry, &outcome)
+                && let Some(backoff) = pauses.next()
             {
+                // Only a not-started retry waits for `Retry-After`: every other retry keeps
+                // its backoff, which the mount's retry timing is built on.
+                let pause = match call.retry {
+                    Retry::NotStarted => backoff.max(retry_after(&outcome).unwrap_or_default()),
+                    Retry::Yes | Retry::No => backoff,
+                };
                 tokio::time::sleep(pause).await;
                 continue;
             }
@@ -566,6 +638,25 @@ mod tests {
             "every run paused the same: {:?}",
             runs[0]
         );
+    }
+
+    fn answer_with_retry_after(value: &str) -> Result<Buffered> {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, value.parse().unwrap());
+        Ok(Buffered {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers,
+            body: Bytes::new(),
+        })
+    }
+
+    #[test]
+    fn retry_after_takes_whole_seconds_up_to_the_cap() {
+        let parsed = |value| retry_after(&answer_with_retry_after(value));
+        assert_eq!(parsed("2"), Some(Duration::from_secs(2)));
+        assert_eq!(parsed("3600"), Some(MAX_RETRY_AFTER));
+        assert_eq!(parsed("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        assert_eq!(parsed("soon"), None);
     }
 
     #[test]

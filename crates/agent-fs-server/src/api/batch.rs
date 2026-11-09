@@ -9,7 +9,9 @@ use super::extract::{ApiJson, Mutation, ReadScope, Tenant};
 use super::responses::ndjson;
 use crate::app::AppState;
 use crate::error::AppResult;
-use crate::openapi::error_responses::{BadRequest, Conflict, PayloadTooLarge, Unavailable};
+use crate::openapi::error_responses::{
+    BadRequest, Conflict, PayloadTooLarge, Unavailable, UnavailableNotStarted,
+};
 use crate::openapi::params::ContextHeader;
 use crate::store::access::check_requested_path;
 use crate::store::batch::{lookup, read_batch, write_batch};
@@ -18,7 +20,7 @@ use crate::store::batch::{lookup, read_batch, write_batch};
     post, path = "/v1/write-batch",
     params(ContextHeader),
     request_body = agent_fs_proto::api::WriteBatchRequest,
-    responses((status = 200, body = agent_fs_proto::api::WriteBatchResponse), BadRequest, Conflict, PayloadTooLarge, Unavailable),
+    responses((status = 200, body = agent_fs_proto::api::WriteBatchResponse), BadRequest, Conflict, PayloadTooLarge, UnavailableNotStarted),
     tag = "batch"
 )]
 pub async fn write_batch_handler(

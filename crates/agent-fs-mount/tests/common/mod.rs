@@ -313,6 +313,7 @@ pub fn no_retry_config() -> ClientConfig {
         connect_timeout: Duration::from_millis(500),
         stall_timeout: Duration::from_secs(1),
         search_timeout: Duration::from_secs(1),
+        queued_timeout: Duration::from_secs(1),
         min_upload_bytes_per_sec: 1 << 20,
         retry: RetryPolicy {
             attempts: 1,
