@@ -198,6 +198,8 @@ Conditional and retried requests:
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's
   `next_cursor`), caps inline content with `inline_max_bytes` (`0`: metadata only), and with
   `include_links_and_anchors` also returns links and readable anchors.
+- An entry whose path through a link would be over 4096 bytes is left out of `list` and
+  read-batch, as in `tree`, `glob` and `grep`.
 
 Errors: every error an operation returns is a JSON `ApiError` (`code`, `message`,
 `request_id`, ...), including a malformed body or query string (`400 invalid_request`) and

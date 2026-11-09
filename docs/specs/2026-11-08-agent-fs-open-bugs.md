@@ -75,7 +75,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-12 | Medium | server | `list_versions` returns every snapshot of a node with no limit or pagination | A file with thousands of versions returns them all in one slow, large response. |
 | B-13 | Medium | server | **Fixed** (wave 1). Batch write inserts snapshots one statement per item while holding the batch's locks | A large batch holds its locks longer; other writers wait. |
 | B-14 | Medium | server | The orphan-object sweep lists every tenant's entire blob prefix on every pass and holds all keys in memory | Cost grows with data: 10M objects means about 10k S3 LIST calls and about 1 GB RAM per pass. |
-| B-15 | Medium | server | `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
+| B-15 | Medium | server | **Fixed** (wave 4). `list` of a folder reached through a link fails entirely when one child's shown path is too long; the cursor check also fails for any cursor under a long shown path | One child with a too-long shown path makes the whole folder listing fail. |
 | B-16 | Low | workspace | **Partly fixed** (wave 2: steps 1 and the cast lints of step 2). No `[workspace.lints]`; a curated set would have caught the items below | Crates are checked with different lint rules. Code quality only. |
 | B-17 | Low | client | **Fixed** (wave 1). No jitter in retry backoff | After an outage all clients retry at the same moment; a load spike hits the recovering server. |
 | B-18 | Low | client | An unknown `ErrorCode` from a newer server drops the whole error body | An older client loses the message of a newer server's new error code. |
@@ -125,7 +125,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | ID | Area | Bug | Effect / where |
 |---|---|---|---|
 | X-1 | proto | **Fixed** (wave 1). `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/` (expected `/z`) | `FsPath::rebase` in `crates/agent-fs-proto/src/path.rs`. Fixed by an early return in `FsPath::rebase` when `self == from`; test `path::tests::the_root_rebased_from_itself_is_the_target`. Evidence: P-T04 in `docs/specs/2026-11-07-agent-fs-quality-review.md` |
-| X-2 | server | Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/agent-fs-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
+| X-2 | server | **Fixed** (wave 4). Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/agent-fs-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
 | X-3 | docs | **Fixed** (wave 1). README "Development tokens" (line 80) says a new tenant's root has no ACL entries; in fact the root grants `tenant:*` read and write | The playground README is right |
 | X-4 | mount | **Fixed.** The mount panicked with "No CA certificates were loaded" on a box without `ca-certificates` | **Fixed** by plan task T11 and theme 3: `Client::new` returns a `Result`, and the CLI and mount fail with `cannot build the HTTP client` (`ClientError::Build`). Bundling roots is not done. Confirm in docker without `ca-certificates` |
 | X-5 | mount | Creating a file in a read-only folder behaves oddly | Seen in the playground. Cause found by reading the code: as root the kernel skips the mode bits, a plain create is mount-local, and the 403 shows only at release. Not yet reproduced. Fix: refuse with `EACCES` in `create` and `mkdir` when the parent's record says `can_write == false` |
@@ -569,6 +569,8 @@ _Source: first pass, `server-store-b.md`, [MEDIUM]_
 - confidence: high
 
 ### B-15: `list` of a folder reached through a link fails entirely when one child's shown path is too long
+
+**Status:** fixed in wave 4 (this commit): a child whose shown path is too long is skipped and the cursor is checked as a name; `it::browse::a_folder_through_a_long_link_lists_without_its_too_long_children`, `it::browse::a_cursor_under_a_long_path_is_accepted`.
 
 **Where now:** `list` through a link fails when one child's shown path is too long. `server/src/store/listing.rs:338` `let shown = path.join(&child.name).map_err(AppError::invalid_path)?;`. Cursor check at `:289-292`
 
@@ -1564,6 +1566,8 @@ _Source: first pass, `mount-rest.md`_
 **Verified 0e55cae:** OPEN, description accurate. When `self == from == root`, `rest` is `"/"` (non-empty), so the early `rest.is_empty()` return does not fire and the result is `/z/`. The tests at `path.rs:459-477` cover other cases but not `root.rebase(&root, &p("/z"))`. Fix: `if self == from { return to.clone(); }` at the top; `try_rebase` inherits it. Add that test. Size S. Latent.
 
 ### X-2: Read-batch can build a shown path over 4096 bytes
+
+**Status:** fixed in wave 4 (this commit): `try_rebase` and skip; `it::batch::a_prefix_read_through_a_long_link_leaves_out_too_long_paths`.
 
 **Where now:** `crates/agent-fs-server/src/store/batch/read.rs:427` and `:493`
 

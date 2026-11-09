@@ -488,9 +488,14 @@ async fn read_prefix(
             if !access.can_see_target(&mut tx, &row.node).await? {
                 continue;
             }
+            // A path too long to parse is left out, as in `tree`; the walk advances by the
+            // physical path, so nothing after it is skipped.
+            let Ok(shown) = row.node.path.try_rebase(&resolved.physical, prefix) else {
+                continue;
+            };
             let perm = access.perm(&mut tx, row.node.carrier_id).await?;
             candidates.push(Candidate::Entry {
-                shown: row.node.path.rebase(&resolved.physical, prefix),
+                shown,
                 node: &row.node,
                 perm,
                 content_bytes: row

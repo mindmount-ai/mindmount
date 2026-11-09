@@ -378,3 +378,66 @@ async fn a_hidden_link_outside_the_token_paths_answers_not_found() {
         assert_eq!(visible.status(), 200, "{route}");
     }
 }
+
+/// A link at a 4018-byte path to `/x`, which holds `a.md`, `z.md` and a 200-byte name
+/// between them. Shown through the link, `a.md` and `z.md` fit in 4096 bytes; the long
+/// name does not. Returns the link's path and the long name.
+async fn long_link_folder(app: &TestApp) -> (String, String) {
+    let long = format!("/{}", vec!["s".repeat(250); 16].join("/"));
+    let link = format!("{long}/l");
+    let long_name = "n".repeat(200);
+    app.db_insert_anchor("/x").await;
+    for name in ["a.md", long_name.as_str(), "z.md"] {
+        app.root().seed_text(&format!("/x/{name}"), "x").await;
+    }
+    app.db_insert_link(&link, "/x", true).await;
+    (link, long_name)
+}
+
+fn shown_paths(listing: &ListResponse) -> Vec<String> {
+    listing
+        .entries
+        .iter()
+        .map(|e| e.path.as_str().to_owned())
+        .collect()
+}
+
+/// A child whose shown path would pass the length limit is left out, as `tree` does; the
+/// rest of the folder lists, and paging still reaches the end.
+#[tokio::test]
+async fn a_folder_through_a_long_link_lists_without_its_too_long_children() {
+    let app = TestApp::spawn().await;
+    let (link, long_name) = long_link_folder(&app).await;
+    let (a, z) = (format!("{link}/a.md"), format!("{link}/z.md"));
+
+    let first = list(&app.root(), &link, None, 1).await;
+    assert_eq!(shown_paths(&first), std::slice::from_ref(&a));
+    assert_eq!(first.next_cursor.as_deref(), Some("a.md"));
+    let skipped = list(&app.root(), &link, Some("a.md"), 1).await;
+    assert!(skipped.entries.is_empty(), "the long child is left out");
+    assert_eq!(skipped.next_cursor.as_deref(), Some(long_name.as_str()));
+    let last = list(&app.root(), &link, Some(&long_name), 1).await;
+    assert_eq!(shown_paths(&last), std::slice::from_ref(&z));
+    assert_eq!(last.next_cursor, None);
+
+    let whole = list(&app.root(), &link, None, 100).await;
+    assert_eq!(shown_paths(&whole), [a, z]);
+}
+
+/// The cursor is a name; its validity does not depend on how long the listed path is.
+#[tokio::test]
+async fn a_cursor_under_a_long_path_is_accepted() {
+    let app = TestApp::spawn().await;
+    let (link, long_name) = long_link_folder(&app).await;
+    let page = list(&app.root(), &link, Some(&long_name), 100).await;
+    assert_eq!(shown_paths(&page), [format!("{link}/z.md")]);
+
+    let response = app
+        .root()
+        .request(Method::GET, "/v1/list")
+        .query(&[("path", "/"), ("cursor", "a/b")])
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
+}

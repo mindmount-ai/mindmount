@@ -1595,3 +1595,23 @@ async fn buffered_body_requests_wait_for_a_slot_then_are_unavailable() {
     let response = waiting.await.unwrap().unwrap();
     assert_eq!(response.status(), 200);
 }
+
+/// A prefix read never returns a path a client cannot parse.
+#[tokio::test]
+async fn a_prefix_read_through_a_long_link_leaves_out_too_long_paths() {
+    let app = TestApp::spawn().await;
+    let long = format!("/{}", vec!["s".repeat(250); 16].join("/"));
+    let link = format!("{long}/l");
+    app.db_insert_anchor("/x").await;
+    for name in ["a.md".to_owned(), "n".repeat(200), "z.md".to_owned()] {
+        app.root().seed_text(&format!("/x/{name}"), "x").await;
+    }
+    app.db_insert_link(&link, "/x", true).await;
+
+    let lines = read_batch(app.root(), &prefix_request(&link, None)).await;
+    assert_eq!(
+        shown_paths(&lines),
+        [format!("{link}/a.md"), format!("{link}/z.md")]
+    );
+    assert!(is_complete(&lines));
+}

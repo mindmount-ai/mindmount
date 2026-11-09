@@ -287,7 +287,9 @@ pub async fn list_page(
     limit: Option<usize>,
 ) -> AppResult<ListResponse> {
     if let Some(cursor) = cursor {
-        path.join(cursor)
+        // Checked as a name on its own: the listed path's length does not make a cursor invalid.
+        FsPath::root()
+            .join(cursor)
             .map_err(|_| AppError::invalid_request("cursor must be a single name"))?;
     }
     let limit = bounded(
@@ -335,7 +337,11 @@ pub async fn list_page(
     let visible = visible_children(&mut tx, &mut access, &resolved.physical, &children).await?;
     let mut entries = Vec::with_capacity(visible.len());
     for child in &visible {
-        let shown = path.join(&child.name).map_err(AppError::invalid_path)?;
+        // A child whose shown path would be too long is left out, as in `tree`; paging still
+        // follows the raw children, so the folder lists to its end.
+        let Ok(shown) = path.join(&child.name) else {
+            continue;
+        };
         let (row, effective_carrier) = match &child.node {
             ChildNode::Implicit { unreadable_anchor } => {
                 entries.push(EntryMeta::implicit_dir(
