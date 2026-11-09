@@ -371,6 +371,7 @@ its key, and the next `flush` or `fsync` sends under that same key:
   change), then any bytes written since, with a new key.
 A `rename` or `unlink` of the file first settles such an upload (a commit under the
 locks it already holds), because the server replays a key only for the same paths.
+An `O_RDWR` open of a file with such an unsettled append replays the append first, for the same reason.
 A false `ESTALE` from a lost response is therefore impossible, and later writes are never
 silently dropped by a replay. The retry needs the file to stay open: after the last
 close unsaved written data is discarded and listed in `/.agent-fs/errors` (see "When

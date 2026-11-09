@@ -87,7 +87,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-24 | Low | CLI | **Fixed.** In `main` since theme 2 (task 9, f90ae27, `Text::notices` hook in `cli/src/output.rs`). Search/tree "truncated" notices bypass the writer and print enum Debug names | Was: the notice showed a Rust name, not the wire name. The `--json` part was never true: the JSON carries `truncated_reason`. |
 | B-25 | Low | mount | Per-file facts (`FileTable`) are never dropped for files that stay live | Slow memory growth (smaller than B-07). |
 | B-26 | Low | mount | `load_into` accepts a short range answer, and `switch_to_whole` can ask for more bytes than the base version has (smaller impact than first written: the range request sends `If-Match`, so a stale ETag gives 412 and `ESTALE`) | A short answer leaves the local copy short. Hard to reach: a stale served ETag already ends in `ESTALE`. |
-| B-27 | Low | mount | `open(O_RDWR)` on a file with an unsettled append fails with `EIO` although it holds the InodeLock | Opening a file read-write after an append with an unknown result gives EIO. |
+| B-27 | Low | mount | **Fixed** (wave 6). `open(O_RDWR)` on a file with an unsettled append fails with `EIO` although it holds the InodeLock | Opening a file read-write after an append with an unknown result gives EIO. |
 | B-28 | Low | mount | An inode number is reused when a path changes kind, with a constant generation | Rare, but worse than first written: when a path changes from file to folder, every open handle on the old file gets `EIO`. |
 | B-29 | Low | mount | **Fixed** (wave 1). Content cache: rename outside the index lock can leave an index entry with no file, and a failed open keeps it | Rare race in the local read cache: an entry can be lost or wrong. |
 | B-30 | Low | mount | **Fixed** (wave 1). A second SIGINT/SIGTERM during shutdown is swallowed | Ctrl-C twice does not force the mount to stop; it looks frozen. |
@@ -860,6 +860,8 @@ _Source: first pass, `mount-core.md`, [LOW]_
 - confidence: medium
 
 ### B-27: `open(O_RDWR)` on a file with an unsettled append fails with `EIO` although it holds the InodeLock
+
+**Status:** fixed in wave 6 (this commit): `join_write_state` commits a pending append before switching to the whole file; `it::append::an_rdwr_open_after_a_lost_append_replays_it`.
 
 **Where now:** `open(O_RDWR)` with an unsettled append fails with EIO. `mount/src/core/write/open.rs:155-169` `join_write_state` (the read branch calls `switch_to_whole` at `:164-165`). `core/write/mod.rs:202-208` `check_append_settled` (`APPEND_OUTCOME_UNKNOWN` at `:26`). `truncate_buffer` (`mod.rs:152-174`) already settles correctly
 

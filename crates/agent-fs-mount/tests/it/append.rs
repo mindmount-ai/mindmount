@@ -252,6 +252,37 @@ async fn a_lost_append_response_is_replayed_not_applied_twice() {
     assert!(!h.core.error_log_text().contains("ESTALE"));
 }
 
+/// The InodeLock is held by `open`, so the unknown append is settled (replayed) first,
+/// as `truncate` settles it, instead of failing the open with `EIO`.
+#[tokio::test]
+async fn an_rdwr_open_after_a_lost_append_replays_it() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    h.put("/log", "a\n").await;
+    let ino = h.ino("/log").await;
+    let append = h.core.open(ino, append_mode()).await.unwrap();
+    h.core
+        .write(append.fh, 2, Bytes::from_static(b"b\n"))
+        .await
+        .unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(h.core.flush(append.fh).await, Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    let rdwr = OpenMode {
+        read: true,
+        write: true,
+        ..OpenMode::default()
+    };
+    let opened = h
+        .core
+        .open(ino, rdwr)
+        .await
+        .expect("the pending append is settled first");
+    assert_eq!(h.core.read(opened.fh, 0, 64).await.unwrap(), &b"a\nb\n"[..]);
+    h.core.release(opened.fh).await;
+    h.core.release(append.fh).await;
+    assert_eq!(h.server_bytes("/log").await, b"a\nb\n");
+}
+
 #[tokio::test]
 async fn an_append_handle_that_seeks_saves_the_whole_file() {
     let h = Harness::new().await;
