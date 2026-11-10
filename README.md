@@ -530,8 +530,10 @@ spec:
 ```
 
 - The sandbox has no token and no privileges.
-- Whoever writes the token file is the integration's job. For Ventos sandboxes, see the
-  planned token exchange in [docs/ventos-integration.md](docs/ventos-integration.md).
+- Whoever writes the token file is the platform's job. A common pattern: the platform
+  projects a Kubernetes ServiceAccount token into the sidecar only, its backend verifies it
+  (TokenReview), looks the sandbox up by pod uid, and returns a short-lived JWT that the
+  sidecar writes to the token file. The mount re-reads the file when it changes.
 - After a sidecar restart the mount lazily unmounts the stale mount and mounts again.
 - gVisor and Kata runtimes may not propagate mounts; verify per runtime.
 - A node-level driver could hand the sidecar an open `/dev/fuse` descriptor (`fuser`'s

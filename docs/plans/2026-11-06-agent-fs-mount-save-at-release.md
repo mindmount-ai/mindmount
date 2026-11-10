@@ -108,7 +108,7 @@
 
   ```bash
   git add docker/mount-e2e/tests/test_behaviour.py docs/specs/2026-10-24-agent-fs-mount-design.md
-  # README.md already holds an unrelated uncommitted hunk (a link to docs/ventos-integration.md
+  # README.md already holds an unrelated uncommitted hunk (a link to an integration doc
   # in the Kubernetes section). Stage only this change's hunks: interactive `git add -p` is not
   # available, so write those hunks to a patch file and stage them with `git apply --cached`.
   git commit -m "test(agent-fs): shell redirection records one change end to end"
