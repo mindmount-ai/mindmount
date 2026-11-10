@@ -3,14 +3,14 @@
 **Date:** 2026-10-23
 **Branch:** `worktree-agent-fs` (from `main`)
 **Status:** Draft — awaiting review
-**Related:** spec 3 (FUSE mount, `agent-fs mount`) follows in the same branch. Ventos
-integration is a later, separate project.
+**Related:** spec 3 (FUSE mount, `agent-fs mount`) follows in the same branch. Integrating a
+specific agent platform is a later, separate project.
 
 ## Problem
 
 Agents work on files: they read, edit, write, list, glob, grep, and run scripts over
-them. Ventos keeps agent files in a Postgres-backed VFS inside the Python backend. It
-has grown several limits:
+them. A typical agent platform keeps agent files in a Postgres-backed virtual file
+system inside its own backend. Such a store grows several limits:
 
 - **No folder links.** A conversation folder cannot appear under each member's
   personal folder.
@@ -24,8 +24,7 @@ has grown several limits:
   access layer.
 
 `agent-fs` is a new, standalone, multi-tenant file service. It owns file storage
-and enforces every rule behind one HTTP API. It is built on the side; nothing in Ventos
-moves to it as part of this spec.
+and enforces every rule behind one HTTP API.
 
 ## Goals
 
@@ -40,12 +39,12 @@ moves to it as part of this spec.
   configured for them.
 - Agent-shaped operations: server-side atomic edit, optimistic concurrency with
   version tags, batch read and batch write, glob, grep, tree.
-- Standalone: no knowledge of Ventos, its auth, its backend, or Kubernetes. Usable as an
+- Standalone: no knowledge of any calling platform, its auth, its backend, or Kubernetes. Usable as an
   open-source project.
 
 ## Non-goals
 
-- Migrating anything in the Ventos backend or frontend.
+- Migrating data from an existing platform's file store.
 - The FUSE mount (spec 3).
 - Semantic search, chunking, or embeddings.
 - Webhooks or change subscriptions. The audit log's ordered `id` is the future cursor.
@@ -919,7 +918,7 @@ tests can assert that presigned URLs are produced, not that they expire.
   Not used: it keeps one Postgres table per workspace, needs TimescaleDB for history, has
   no per-user permissions, and has no folder links.
 - **Supabase Storage, PostgREST, Hasura** — external-JWT trust model.
-- **Ventos VFS benchmarks** (this design's predecessor brainstorm) — stored-path model,
+- **Earlier in-app VFS benchmarks** (this design's predecessor brainstorm) — stored-path model,
   index skip-scan listing, ACL filter shape, and query rules under row-level security.
 
 ## Future work

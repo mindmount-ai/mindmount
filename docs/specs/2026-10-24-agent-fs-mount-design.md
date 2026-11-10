@@ -4,7 +4,8 @@
 **Branch:** `worktree-agent-fs` (from `main`)
 **Status:** Draft — awaiting review
 **Builds on:** `docs/specs/2026-10-23-agent-fs-server-design.md` (server v1,
-implemented). Ventos integration (sandbox pod, token issuing) is a later, separate project.
+implemented). Integrating a specific platform (sandbox pod, token issuing) is a later,
+separate project.
 
 ## Problem
 

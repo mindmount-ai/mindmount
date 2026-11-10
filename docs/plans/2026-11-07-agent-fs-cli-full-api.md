@@ -22,10 +22,10 @@
 - Existing commands keep their current text output (`ls`, `put`, `mv`, `rm`, `grep`, `log`, `glob`, `cat` of one file).
 - Integration tests: one `tests/it` binary per crate; add modules there. The CLI crate gets its first one in Task 4.
 - Writes are not retried without an idempotency key (`Retry::No`), as the client does today; reads use `Retry::Yes`.
-- No Ventos names in code. No credentials in code or logs.
+- No calling-platform names in code. No credentials in code or logs.
 - Code style: match the surrounding code. Doc comments state the rule and its why; names reveal intent; named constants, early returns.
 - Stage files by explicit path, never `git add -A` / `git add .`. Commit messages are `type(scope): what changed` and end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
-- Branch: ask the user before Task 1 which branch to work on (the spec is on `import-from-ventos`, which has open PR #1).
+- Branch: ask the user before Task 1 which branch to work on (the spec is on the import branch, which has open PR #1).
 
 ## File map
 

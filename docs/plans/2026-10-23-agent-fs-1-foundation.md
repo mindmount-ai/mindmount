@@ -19,7 +19,7 @@ Each plan ends with working, tested software.
 
 ## Global Constraints
 
-- **Self-contained.** `apps/agent-fs` imports nothing from the rest of the repo. No Ventos names (org, email, conversation) appear in code.
+- **Self-contained.** `apps/agent-fs` imports nothing from the rest of the repo. No names from any calling platform (org, email, conversation) appear in code.
 - **Postgres 16 is the floor; no extensions.** Integration tests run on `postgres:16-alpine`.
 - **Object storage is S3-compatible only, behind the `BlobStore` trait.** Local development and tests use `adobe/s3mock:4.7.0`. There is no local-disk backend.
 - **The server's database role does not own the tables**, so row-level security applies. Tests connect as a non-superuser login role in the `agent_fs_app` group.
