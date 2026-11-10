@@ -2,6 +2,8 @@
 
 A multi-tenant file service for AI agents: an axum HTTP server over Postgres and S3, and a FUSE
 mount (`fuser`) that presents it as a folder. User docs: `README.md`. Designs: `docs/specs/`.
+**Current work plan:** `docs/specs/2026-11-10-v0.1-roadmap.md` (work items, dependency order,
+release gates; each spec there is a draft until brainstormed with the owner).
 Implementation plans (historical record; older ones say "run from `apps/agent-fs`", which is now
 the repo root): `docs/plans/`.
 
