@@ -1,0 +1,65 @@
+name: bench-gate
+
+# On demand and on release-candidate tags only: the gate run takes many minutes and its times
+# depend on the machine, so it does not run on every pull request.
+# N1 adds the macos-15 job to this workflow.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*-rc*']
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Suite unit tests
+        run: node --test 'bench/mount/suite/test/*.test.mjs'
+
+      - name: Driver refusals
+        run: bash bench/mount/linux/test-refusals.sh
+
+      # --smoke also checks that every expected step ran and exits non-zero otherwise.
+      - name: Smoke run
+        env:
+          AGENT_FS_SHARE_DIR: /tmp/agent-fs-share
+        run: bench/mount/linux/run.sh --smoke
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-smoke
+          path: target/bench/
+
+  # MT4 removes this job's `if` and the BENCH_NPM_BIN_LINKS line: until symlinks work on the
+  # mount, plain `npm ci` with bin links cannot run, so the gate is not enforced on tags.
+  linux-gate:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Gate run
+        env:
+          AGENT_FS_SHARE_DIR: /tmp/agent-fs-share
+          BENCH_GATE: "1"
+          BENCH_PG_PROFILE: production
+          BENCH_NPM_BIN_LINKS: "1"
+        run: bench/mount/linux/run.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-gate
+          path: target/bench/
