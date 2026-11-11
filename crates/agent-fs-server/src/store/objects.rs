@@ -199,46 +199,58 @@ pub async fn register_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppRes
     Ok(())
 }
 
-/// Refreshes the pending row of `key`. A fixed stale age cannot cover a large upload from a
-/// slow client, so a running upload proves it is alive instead.
-pub async fn heartbeat_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppResult<()> {
+/// Refreshes the pending row of `key` and answers whether it still exists. A fixed stale age
+/// cannot cover a large upload from a slow client, so a running upload proves it is alive
+/// instead.
+pub async fn heartbeat_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppResult<bool> {
     let mut tx = db.tenant_tx(tenant).await?;
-    sqlx::query(
+    let refreshed = sqlx::query(
         "UPDATE object_uploads SET heartbeat_at = now() WHERE tenant_id = $1 AND object_key = $2",
     )
     .bind(tenant)
     .bind(key)
     .execute(&mut *tx)
     .await
-    .db("heartbeat_upload")?;
+    .db("heartbeat_upload")?
+    .rows_affected();
     tx.commit().await?;
-    Ok(())
+    Ok(refreshed == 1)
 }
 
 /// Runs `work` while refreshing the pending row of `key` every `every`, the first time one
-/// `every` after the start. The heartbeat runs beside `work`, never pausing it. A failed
-/// heartbeat is only a warning: the upload goes on, and if the row goes stale its commit is
-/// refused, which is safe.
+/// `every` after the start. The heartbeat runs beside `work`, never pausing it.
+///
+/// A heartbeat that finds the row gone stops `work` (it is dropped) and answers
+/// `unavailable`: the stale-upload pass took the row and may already have queued the key, so
+/// finishing would create an object no table owns once the queue's delete has run. A
+/// heartbeat that fails is only a warning: the row may still be there, and if it goes stale
+/// the next heartbeat or the commit's claim refuses the upload.
 pub async fn with_heartbeat<T>(
     db: &Db,
     tenant: TenantId,
     key: &BlobKey,
     every: Duration,
-    work: impl Future<Output = T>,
-) -> T {
-    let heartbeats = async {
+    work: impl Future<Output = AppResult<T>>,
+) -> AppResult<T> {
+    let expired = async {
         let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            if let Err(error) = heartbeat_upload(db, tenant, key).await {
-                tracing::warn!(error = %error.report(), "an upload heartbeat failed");
+            match heartbeat_upload(db, tenant, key).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return AppError::unavailable("the upload expired before it finished; retry");
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error.report(), "an upload heartbeat failed");
+                }
             }
         }
     };
     tokio::select! {
         output = work => output,
-        () = heartbeats => unreachable!("the heartbeat loop never ends"),
+        error = expired => Err(error),
     }
 }
 

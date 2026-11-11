@@ -20,6 +20,7 @@ use agent_fs_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
 };
 use agent_fs_server::db::Db;
+use agent_fs_server::error::AppError;
 use agent_fs_server::jobs::{PRUNE_VERSIONS_SQL, prune_versions};
 use agent_fs_server::store::files::READ_CONTENT_SQL;
 use agent_fs_server::store::ids::TenantId;
@@ -492,7 +493,10 @@ async fn the_heartbeat_keeps_a_long_upload_fresh() {
     )
     .await;
 
-    let slow_upload = tokio::time::sleep(Duration::from_millis(200));
+    let slow_upload = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok::<(), AppError>(())
+    };
     with_heartbeat(
         &app.state.db,
         tenant,
@@ -500,7 +504,8 @@ async fn the_heartbeat_keeps_a_long_upload_fresh() {
         Duration::from_millis(50),
         slow_upload,
     )
-    .await;
+    .await
+    .unwrap();
 
     let fresh = app
         .owner_texts(
@@ -509,6 +514,62 @@ async fn the_heartbeat_keeps_a_long_upload_fresh() {
         )
         .await;
     assert_eq!(fresh, ["true"]);
+}
+
+/// Heartbeat interval for the tests below: short, so a few run within a test.
+const TEST_HEARTBEAT: Duration = Duration::from_millis(50);
+
+/// An upload whose pending row was taken by the stale-upload pass has its key queued.
+/// Finishing it would create an object no table owns, so the next heartbeat stops it.
+#[tokio::test]
+async fn an_upload_whose_pending_row_vanished_is_stopped() {
+    const LONG_UPLOAD: Duration = Duration::from_secs(5);
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    let key = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
+    register_upload(&app.state.db, tenant, &key).await.unwrap();
+    app.owner_sql("DELETE FROM object_uploads WHERE tenant_id = $1")
+        .await;
+
+    let started = std::time::Instant::now();
+    let long_upload = async {
+        tokio::time::sleep(LONG_UPLOAD).await;
+        Ok::<(), AppError>(())
+    };
+    let stopped = with_heartbeat(&app.state.db, tenant, &key, TEST_HEARTBEAT, long_upload).await;
+
+    let error = stopped.expect_err("the upload is stopped");
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(
+        started.elapsed() < LONG_UPLOAD,
+        "stopped at a heartbeat, not after the work"
+    );
+}
+
+#[tokio::test]
+async fn the_heartbeat_stops_when_the_work_ends() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    let key = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
+    register_upload(&app.state.db, tenant, &key).await.unwrap();
+
+    let quick_upload = async { Ok::<(), AppError>(()) };
+    with_heartbeat(&app.state.db, tenant, &key, TEST_HEARTBEAT, quick_upload)
+        .await
+        .unwrap();
+    app.owner_sql(
+        "UPDATE object_uploads SET heartbeat_at = now() - interval '1 hour' WHERE tenant_id = $1",
+    )
+    .await;
+    tokio::time::sleep(TEST_HEARTBEAT * 4).await;
+
+    let stale = app
+        .owner_texts(
+            "SELECT (heartbeat_at < now() - interval '59 minutes')::text
+             FROM object_uploads WHERE tenant_id = $1",
+        )
+        .await;
+    assert_eq!(stale, ["true"], "no heartbeat after the work ended");
 }
 
 #[tokio::test]

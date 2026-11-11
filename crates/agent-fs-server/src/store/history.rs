@@ -568,7 +568,8 @@ pub async fn restore(
 /// object: each version owns its own, so deleting one never takes another's content. A
 /// missing source is an internal error, not `not_found`: a version released after it was
 /// read keeps its object for the delete grace, so a missing object breaks that rule. The
-/// copy is a pending upload until the write claims it; a failed copy queues its key at once.
+/// copy is a pending upload until the write claims it; a failed copy queues its key at once,
+/// and a copy whose pending row expired is abandoned (see `with_heartbeat`).
 async fn copy_version_object(
     state: &AppState,
     tenant: TenantId,
@@ -584,17 +585,13 @@ async fn copy_version_object(
     }
     let copy = BlobKey::for_new_blob(&state.config.blobs.prefix, tenant);
     register_upload(&state.db, tenant, &copy).await?;
-    let copied = with_heartbeat(
-        &state.db,
-        tenant,
-        &copy,
-        UPLOAD_HEARTBEAT,
-        state.blobs.copy(kept, &copy),
-    )
+    let copied = with_heartbeat(&state.db, tenant, &copy, UPLOAD_HEARTBEAT, async {
+        state.blobs.copy(kept, &copy).await.map_err(AppError::from)
+    })
     .await;
     if let Err(error) = copied {
         abandon_upload(&state.db, tenant, &copy, grace).await;
-        return Err(error.into());
+        return Err(error);
     }
     Ok(copy)
 }

@@ -97,7 +97,8 @@ fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
 /// storage, hashed chunk by chunk. The object's key gets a pending row (`object_uploads`)
 /// before the first byte and a heartbeat while it uploads; the write that commits the key
 /// claims the row. Any failure after the row exists aborts the multipart upload and queues
-/// the key at once. A failed `finish`, a failed abort, or a cancelled request leaves the parts
+/// the key at once; a heartbeat that finds the row gone is such a failure (see
+/// `with_heartbeat`). A failed `finish`, a failed abort, or a cancelled request leaves the parts
 /// to the bucket's abort-incomplete-uploads lifecycle rule (`migrate --s3-lifecycle`); a
 /// cancelled request's row goes stale.
 pub async fn ingest<S>(
@@ -152,19 +153,16 @@ where
     let key = BlobKey::for_new_blob(&limits.key_prefix, tenant);
     register_upload(db, tenant, &key).await?;
     let upload = BlobUploadRun {
+        db,
         blobs,
+        tenant,
         key: &key,
         part_bytes: limits.part_bytes,
         expected_sha256,
     };
-    let uploaded = with_heartbeat(
-        db,
-        tenant,
-        &key,
-        UPLOAD_HEARTBEAT,
-        upload.run(Bytes::from(head), overflow, &mut body, &mut progress),
-    )
-    .await;
+    let uploaded = upload
+        .run(Bytes::from(head), overflow, &mut body, &mut progress)
+        .await;
     match uploaded {
         Ok(sha256) => Ok(Ingested {
             stored: Stored::Blob(key),
@@ -180,7 +178,9 @@ where
 
 /// One object upload of `ingest`, under its pending row.
 struct BlobUploadRun<'a> {
+    db: &'a Db,
     blobs: &'a dyn BlobStore,
+    tenant: TenantId,
     key: &'a BlobKey,
     part_bytes: usize,
     expected_sha256: Option<Sha256>,
@@ -188,7 +188,8 @@ struct BlobUploadRun<'a> {
 
 impl BlobUploadRun<'_> {
     /// Sends the buffered prefix and the rest of `body` and completes the object, answering
-    /// its hash. On an error before `finish` the multipart upload is aborted.
+    /// its hash, with the pending row's heartbeat running. On an error before `finish`,
+    /// including a heartbeat that found the row gone, the multipart upload is aborted.
     async fn run<S>(
         self,
         head: Bytes,
@@ -200,13 +201,19 @@ impl BlobUploadRun<'_> {
         S: Stream<Item = AppResult<Bytes>> + Unpin,
     {
         let mut upload = self.blobs.start_upload(self.key).await?;
-        let pumped = pump(
-            upload.as_mut(),
-            self.part_bytes,
-            head,
-            overflow,
-            body,
-            progress,
+        let pumped = with_heartbeat(
+            self.db,
+            self.tenant,
+            self.key,
+            UPLOAD_HEARTBEAT,
+            pump(
+                upload.as_mut(),
+                self.part_bytes,
+                head,
+                overflow,
+                body,
+                progress,
+            ),
         )
         .await;
         let sha256 = Sha256::from_bytes(progress.hasher.finalize_reset().into());
@@ -216,7 +223,10 @@ impl BlobUploadRun<'_> {
             }
             return Err(error);
         }
-        upload.finish().await?;
+        with_heartbeat(self.db, self.tenant, self.key, UPLOAD_HEARTBEAT, async {
+            upload.finish().await.map_err(AppError::from)
+        })
+        .await?;
         Ok(sha256)
     }
 }
