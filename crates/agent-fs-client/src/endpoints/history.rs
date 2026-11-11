@@ -9,9 +9,8 @@ use crate::error::Result;
 use crate::transport::{Call, Client, Retry};
 
 impl Client {
-    /// The first page of the file's snapshots, newest first (at most `limit`, or the
-    /// server's default). Empty when no anchor above it keeps snapshots. Retried on transient
-    /// failures.
+    /// The first page of the file's versions, newest first (at most `limit`, or the server's
+    /// default): the current version, then the kept ones. Retried on transient failures.
     pub async fn versions(&self, path: &FsPath, limit: Option<usize>) -> Result<VersionsResponse> {
         let query = VersionsQuery {
             path: Some(path.clone()),
@@ -45,7 +44,7 @@ impl Client {
         self.json(builder, Call::search(Retry::Yes)).await
     }
 
-    /// Writes a snapshot back (`change_id`), to its file's path or `request.path`. Sent once.
+    /// Copies version `change_id` into a new current version, at its file's path or `request.path`. Sent once.
     pub async fn restore(&self, request: &RestoreRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::POST, routes::RESTORE).json(request);
         self.json(builder, Call::metadata(Retry::No)).await

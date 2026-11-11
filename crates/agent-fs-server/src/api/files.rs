@@ -538,7 +538,7 @@ fn headers_response(mut content: FileContent) -> Response {
 
 #[utoipa::path(
     get, path = "/v1/files/{path}",
-    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at_change" = Option<i64>, Query, description = "Read the version this change made of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
     responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
     tag = "files"
 )]
@@ -563,7 +563,7 @@ pub async fn get_file(
 
 #[utoipa::path(
     head, path = "/v1/files/{path}",
-    params(FilePath, ("at_change" = Option<i64>, Query, description = "Read the snapshot this change took of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    params(FilePath, ("at_change" = Option<i64>, Query, description = "Read the version this change made of the file"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
     responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
     tag = "files"
 )]

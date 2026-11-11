@@ -195,7 +195,7 @@ impl Client {
         self.stream_from(&file_url(path)).await
     }
 
-    /// The snapshot change `change_id` took of the file now at `path`, streamed as
+    /// The version change `change_id` made of the file now at `path`, streamed as
     /// `read_response` is: chunk by chunk, each within the stall timeout.
     pub async fn read_at(&self, path: &FsPath, change_id: ChangeId) -> Result<Download> {
         self.stream_from(&format!("{}?at_change={change_id}", file_url(path)))

@@ -491,6 +491,7 @@ pub struct ChangeEntry {
     pub actor: String,
     pub context: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
+    /// Whether a version row exists for this change (its content can be read with `at_change`).
     pub has_snapshot: bool,
 }
 
@@ -505,7 +506,7 @@ pub struct ChangesResponse {
     pub next_cursor: Option<ChangeId>,
 }
 
-/// One snapshot of a file, from `GET /v1/versions`.
+/// One version of a file, from `GET /v1/versions`: its current one or a kept earlier one.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionEntry {
@@ -518,7 +519,7 @@ pub struct VersionEntry {
     pub content_sha256: String,
 }
 
-/// A file's snapshots, newest first. Read one with `GET /v1/files/{path}?at_change={change_id}`.
+/// A file's current version and its kept versions, newest first. Read one with `GET /v1/files/{path}?at_change={change_id}`.
 /// `next_cursor` is passed back as `cursor` for the next page. A page may be empty while
 /// `next_cursor` is set (its rows were all hidden): keep paging while a cursor is returned.
 /// It defaults to `None` so that a client still reads a server that does not page.
@@ -533,9 +534,9 @@ pub struct VersionsResponse {
     pub next_cursor: Option<ChangeId>,
 }
 
-/// `POST /v1/restore`: writes snapshot `change_id` to `path`, which defaults to the file's
-/// current path and is required once the file is deleted. With `if_version`, the destination
-/// must exist at exactly that version.
+/// `POST /v1/restore`: copies version `change_id` (server-side, into a new object) to `path`,
+/// which defaults to the file's current path. With `if_version`, the destination must exist at
+/// exactly that version. A deleted file's versions are gone, so it cannot be restored.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -19,13 +19,13 @@ pub enum HistoryCommand {
         #[arg(short = 'n', default_value_t = 50)]
         limit: usize,
     },
-    /// List a file's snapshots, newest first (needs an anchor with snapshots on).
+    /// List a file's current version and its kept ones, newest first.
     Versions {
         path: FsPath,
         #[arg(short = 'n', default_value_t = 50)]
         limit: usize,
     },
-    /// Write a snapshot back, to its file's path or --to.
+    /// Copy a version back as the new current one, at its file's path or --to.
     Restore {
         change_id: i64,
         #[arg(long)]

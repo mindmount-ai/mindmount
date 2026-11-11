@@ -97,7 +97,7 @@ uuid_id!(
     OperationId
 );
 counter_id!(
-    /// One row of the change log; also names the snapshot that change took.
+    /// One row of the change log; also names the version that change made.
     ChangeId
 );
 counter_id!(
@@ -121,7 +121,7 @@ impl CarrierId {
 }
 
 /// An entity tag as the server sends it (`ETag`) and takes it (`If-Match`): the quoted
-/// `"<node>:<version>"` of a file's current version, or `"<node>:c<change>"` of a snapshot.
+/// `"<node>:<version>"` of a file's current version, or `"<node>:c<change>"` of a kept version.
 /// A client compares tags and never reads them, so any text is a tag; `current_version` is
 /// the one reading, for the server and for the mount's cache keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

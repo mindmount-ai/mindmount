@@ -22,11 +22,11 @@ use crate::output::{Done, Escaped, Printer, Text, Written, truncated_notice};
 pub enum FileCommand {
     /// List a folder.
     Ls { path: FsPath },
-    /// Print files to stdout, one after the other ("--at" reads a snapshot of one file).
+    /// Print files to stdout, one after the other ("--at" reads one kept version of a file).
     Cat {
         #[arg(required = true)]
         paths: Vec<FsPath>,
-        /// A change id from `versions`: print the snapshot that change took.
+        /// A change id from `versions`: print the version that change made.
         #[arg(long)]
         at: Option<i64>,
     },

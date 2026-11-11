@@ -35,7 +35,7 @@ pub enum AdminCommand {
         #[command(subcommand)]
         command: AclCommand,
     },
-    /// Make a folder an anchor (for snapshots), or remove one.
+    /// Make a folder an anchor (to keep versions), or remove one.
     Anchor {
         #[command(subcommand)]
         command: AnchorCommand,
@@ -85,7 +85,7 @@ pub enum SettingsCommand {
     },
 }
 
-/// An anchor's snapshot policy for its subtree.
+/// An anchor's version policy for its subtree: on keeps non-current versions, off keeps none.
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Snapshots {
     On,
@@ -190,7 +190,7 @@ impl Respond for AdminCommand {
                 SettingsCommand::Set { assignments } => {
                     // A PUT replaces every setting, so start from the current ones: sending
                     // only the named keys would reset the rest, and a reset retention can
-                    // let the next pruning delete snapshots. The write is conditional on the
+                    // let the next pruning delete versions. The write is conditional on the
                     // settings read, so another admin's change in between is re-read, not lost.
                     let settings = client
                         .update_tenant_settings(|settings| {

@@ -2,7 +2,7 @@
 
 A multi-tenant file service for AI agents. Files, folders, and links live in Postgres and
 S3-compatible storage behind one HTTP API that enforces per-path permissions, keeps an audit
-log of every change, and snapshots content where you ask it to.
+log of every change, and keeps old versions of files where you ask it to.
 
 ## Quickstart
 
@@ -100,7 +100,7 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `stat <path>` | `GET /v1/stat` | An entry's metadata, including its `metadata` JSON. |
 | `tree <path> [-L <depth>] [--per-dir <n>] [-n <limit>]` | `GET /v1/tree` | Walk a folder breadth-first. |
 | `cat <path>...` | `GET /v1/files/{path}` | Print files to stdout, in order. |
-| `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A snapshot of one file. |
+| `cat --at <change_id> <path>` | `GET /v1/files/{path}?at_change=` | A file as one kept version had it. |
 | `put <local\|-> <path>` | `PUT /v1/files/{path}` | Upload a local file or stdin. `put` of a local file sends its length, so the upload has a deadline (10 s plus 1 s per MiB); a file that grows while it is sent is uploaded up to its length at open, as with `curl -T`. `put -` (stdin), and a file that reports no length (a FIFO, a `/proc` file), must be answered within 60 s of the end of its input. |
 | `edit <path> --old <text> --new <text> [--all] [--if-version <v>]` | `POST /v1/edit` | Replace text once, or everywhere with `--all`. |
 | `mv [--overwrite] <from> <to>` | `POST /v1/move` | Move or rename. |
@@ -116,8 +116,8 @@ the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `key
 | `grep [-i] [-F] [-l] [-c] [--include <glob>] <pattern> <path>` | `POST /v1/grep` | Search file contents. |
 | `glob <pattern> <path>` | `POST /v1/glob` | Find paths by glob. |
 | `log [-r] [-n <limit>] <path>` | `GET /v1/changes` | The change log. |
-| `versions <path> [-n N]` | `GET /v1/versions` | A file's snapshots, newest first, at most N (50). |
-| `restore <change_id> [--to <path>] [--if-version <v>]` | `POST /v1/restore` | Write a snapshot back. |
+| `versions <path> [-n N]` | `GET /v1/versions` | A file's current version and its kept ones, newest first, at most N (50). |
+| `restore <change_id> [--to <path>] [--if-version <v>]` | `POST /v1/restore` | Copy a version into a new current version. |
 
 **Administration** (needs `fs:admin`, except `acl readable`, which needs `fs:read`)
 
@@ -169,13 +169,21 @@ sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 ## Concepts
 
 - **Folders are implicit**: they exist while something is under them.
-- **Anchors** are explicit folder rows that carry an ACL, a snapshot policy, or are link targets.
+- **Anchors** are explicit folder rows that carry an ACL, a version policy, or are link targets.
 - **ACL**: the nearest carrier (anchor or file) decides; entries name a `user`, `group`, or the
   whole `tenant`. A carrier with no entries is admin-only.
 - **Links** (admin-only) point at a file or folder. Access is checked on the target. Search
   follows a link only when it was created with `traverse: true`.
-- **History**: every change is in the audit log (`/v1/changes`); content snapshots are kept
-  under anchors with `snapshots: true` and pruned by tenant retention settings. A
+- **History**: every change is in the audit log (`/v1/changes`); every file has a current
+  version, and under anchors with `snapshots: true` (the policy keeps its name) the previous
+  versions are kept too: up to `snapshot_keep_last` of them (20) for `snapshot_retention_days`
+  (90), then pruned. With the policy off, an overwrite keeps no previous version. Each kept
+  version is a full copy of the content, so under a folder that tools rewrite in place the
+  policy can hold up to `snapshot_keep_last` full copies of a file for the whole retention
+  period. `GET /v1/versions` lists the current version and the kept ones; `restore` and
+  `cat --at` address a version by its change id, and a restore copies it server-side into a
+  new object (refused above 5 GiB for now). Deleting a file, a folder, or overwriting by move
+  deletes all of its versions: a deleted file can no longer be listed or restored. A
   `/v1/changes` query runs under the search time budget (`limits.search_time_budget_ms`,
   10 s): a recursive query over a huge tree that runs out answers 503 with `Retry-After`;
   narrow it with `since`, `until`, `actor`, `op` or a smaller `path`.
@@ -241,7 +249,7 @@ with `AGENT_FS_*` env vars, `__` separating nested keys:
 | `AGENT_FS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `AGENT_FS_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
 | `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. |
-| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400), `ORPHAN_SWEEP_INTERVAL_SECS` (21600). |
+| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), `OBJECT_DELETE_GRACE_SECS` (3600), `UPLOAD_STALE_AFTER_SECS` (900), `IDEMPOTENCY_RETENTION_SECS` (86400). |
 | `AGENT_FS_MIGRATE_DATABASE_URL` | — | Owner role for `agent-fs migrate`. |
 | `AGENT_FS_LOG_FORMAT` | — | `json` for JSON logs. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Exports traces over OTLP when set. |
@@ -308,11 +316,19 @@ readable by it.
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
    `agent-fs migrate --database-url … --s3-lifecycle --config agent-fs.toml`.
 
-5. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at
-   a time holds the Postgres advisory lock that elects the runner. The snapshot retention
-   pass ranks all of a tenant's snapshots on every tick, so its cost grows with the snapshot
-   count. The orphan-object sweep lists the bucket at most every
-   `jobs.orphan_sweep_interval_secs` (6 h) and checks it a page at a time.
+5. **Background jobs** (version retention, stale uploads, the delete queue) run inside
+   `serve`; one instance at a time holds the Postgres advisory lock that elects the runner.
+   The server never lists the bucket and runs no sweeps: each version owns its object, and
+   a statement that releases one queues its key in `object_deletes`. A worker deletes a
+   queued object once `jobs.object_delete_grace_secs` (3600; at least
+   `limits.presign_ttl_secs`) has passed since the release, so a download or presigned URL
+   in flight keeps its object. It sends one `DeleteObjects` per 1,000 keys and holds those
+   rows locked in one transaction while the call runs, so an operator-set
+   `idle_in_transaction_session_timeout` must exceed a `DeleteObjects` call. A failed key
+   backs off from 1 s, doubling to 1 h, and its row is never dropped. An upload in flight
+   holds a row in `object_uploads`, refreshed every 60 s; after
+   `jobs.upload_stale_after_secs` (900) without a refresh its object is queued. Retention
+   reads only the kept (non-current) versions, never a current one.
 
 6. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
    (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits
@@ -326,7 +342,13 @@ readable by it.
 
 7. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
    `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
-   to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces.
+   to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces. Watch the delete
+   queue: `agent_fs_object_deletes_pending` (rows queued),
+   `agent_fs_object_deletes_oldest_due_seconds` (how long the most overdue row has waited;
+   0 when none is due) and `agent_fs_object_deletes_failing` (rows past 10 attempts, each
+   also logged once as a warning). The instance that ran the last jobs pass publishes them,
+   and an instance that loses the leader lock keeps its last values, so aggregate with
+   `max`, not `sum`.
 
 ## Performance
 

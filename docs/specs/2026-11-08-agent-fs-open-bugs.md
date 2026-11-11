@@ -31,7 +31,7 @@ This doc is also the spec for fixing them: the decisions, waves and rules below 
 | B-37 | A settings change is logged (who, tenant, which keys). No audit row, no migration, no new `ChangeOp`. |
 | B-46 | Pin Rust 1.99.1 (`rust-toolchain.toml`, CI, Dockerfiles, `linux-check.sh`) and set `rust-version = "1.99"`. |
 | B-51 | Closed: a poisoned lock means a bug and fails loudly, as `core/tables.rs` states. No `parking_lot`. |
-| H-1 | Deferred. The sweep's clean-up logic needs more thought first; the `unreferenced_since` note in its section is input, not a decision. |
+| H-1 | Closed by `O1` (#28): versions own their objects and a release queues the key with its grace counted from the release; there is no sweep. |
 | H-2 | Fix: a link whose target is outside the mount root must never resolve on the host. Its `readlink` text is relative and points into the status folder (`.agent-fs/outside-root/<server path>`), so it always dangles. |
 
 ## Waves
@@ -47,7 +47,7 @@ One branch, `fix/open-bugs`, and one PR per wave, in this order. Issue #6 comes 
 | 5. Client and CLI | B-01, B-02, B-18, B-19, B-21, B-22 | yes: B-21 settings guard, B-22 `--token-file` |
 | 6. Mount | B-04, X-8, B-05, B-06, B-07, B-25, B-28, B-26, B-27, X-5, X-7, X-6, H-2 | kernel-visible behaviour |
 
-Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
+Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Closed by `O1` (#28): H-1.
 
 ## Rules for every fix
 
@@ -117,7 +117,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 
 | ID | Severity | Area | Bug | Effect |
 |---|---|---|---|---|
-| H-1 | Medium | server | Blob grace is counted from the last claim, not from when the blob lost its last reference, so in-flight downloads and presigned URLs can lose their object | A download or presigned URL in flight can lose its object. No stored data is lost (both sweep statements re-check references). Held in PR #3. Proposed fix: `unreferenced_since` mark-then-sweep, needs a migration. |
+| H-1 | Medium | server | Blob grace is counted from the last claim, not from when the blob lost its last reference, so in-flight downloads and presigned URLs can lose their object | A download or presigned URL in flight can lose its object. No stored data is lost (both sweep statements re-check references). **Closed by `O1` (#28):** the grace counts from the release. |
 | H-2 | Medium | mount | **Fixed** (wave 6). A link whose target is outside the mount root becomes an absolute symlink into the host filesystem | A link to a path outside the mount root shows as an absolute symlink into the host file system. Only mounts with `--root` are affected. Decided: fix in the mount wave; a link to a target outside the root must never resolve on the host. |
 
 ## X: other known bugs
