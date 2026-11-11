@@ -283,18 +283,38 @@ readable by it.
    Size it for your peak of concurrent batches: for example, four concurrent worst-case
    batches need about 20,000 entries, so `max_locks_per_transaction = 256` with 100
    connections. Shallow batches that share folders need far fewer.
+   The other recommended settings are in item 3.
 
-3. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
+3. **Postgres settings.** The defaults suit a laptop. For a small production host (2 vCPU and
+   4 GB RAM for the whole stack, Postgres getting about 2 GB of it) use the values below; scale
+   `shared_buffers` and `effective_cache_size` with the RAM Postgres gets. They are the file
+   `bench/mount/postgres.production.conf`, which the benchmarks use too.
+
+   | Setting | Default | Recommended | Why |
+   |---|---|---|---|
+   | `shared_buffers` | 128 MB | `1GB` | About a quarter of the RAM Postgres gets. Single `DELETE` times grew faster than linearly once a tenant passed 128 MB. |
+   | `effective_cache_size` | 4 GB | `2GB` | A planner hint, not an allocation: what Postgres plus the OS can cache, so the planner prefers index plans. |
+   | `max_connections` | 100 | `100` | Unchanged. The server's pool (`limits.database.db_max_connections`, 32) leaves room for `migrate`, `psql` and the job runner. |
+   | `max_locks_per_transaction` | 64 | `256` | See item 2. Needs a restart. |
+   | `work_mem` | 4 MB | `16MB` | Per sort or hash node, per query: folder moves, deletes, list and grep queries sort pages. Lower this first if memory is tight. |
+   | `maintenance_work_mem` | 64 MB | `256MB` | Index builds and `VACUUM`, such as migration 0005's index build on a large tenant. |
+   | `wal_compression` | off | `on` | An 800k-file move wrote 2.4 GB of WAL; compressing full-page images cuts that at small CPU cost. Shown as `pglz` by `SHOW`. |
+   | `max_wal_size` | 1 GB | `4GB` | A big move writes WAL faster than the default allows and forces checkpoints mid-operation. |
+   | `checkpoint_timeout` | 5 min | `15min` | Fewer checkpoints, with the larger `max_wal_size`. |
+   | `random_page_cost` | 4.0 | `1.1` | SSD or EBS; the default assumes spinning disks and can steer the planner away from the path indexes. |
+   | `synchronous_commit` | on | `on` | Never turn it off: the audit log must be durable when the request returns. |
+
+4. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
    `agent-fs migrate --database-url … --s3-lifecycle --config agent-fs.toml`.
 
-4. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at
+5. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at
    a time holds the Postgres advisory lock that elects the runner. The snapshot retention
    pass ranks all of a tenant's snapshots on every tick, so its cost grows with the snapshot
    count. The orphan-object sweep lists the bucket at most every
    `jobs.orphan_sweep_interval_secs` (6 h) and checks it a page at a time.
 
-5. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
+6. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
    (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits
    at most `limits.upload_slot_wait_secs` (30) for one of `limits.large_upload_concurrency`
    slots, then gets 503 with `Retry-After`. `write-batch` and `edit` read their whole body
@@ -304,7 +324,7 @@ readable by it.
    request again after at least its `Retry-After` (up to 5 s), and waits up to 60 s for an
    `edit` or `write-batch` answer.
 
-6. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
+7. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
    `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
    to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces.
 
@@ -316,7 +336,10 @@ then times requests over loopback HTTP. The targets are steady-state: before sam
 benchmark opens every pooled database connection and sends each kind of request across all
 of them, and every request is built before its timer starts. Results on an Apple-silicon Mac
 with Postgres in Docker Desktop (database round trip ≈ 0.28 ms), release build, two runs
-(the slower one shown):
+(the slower one shown). These numbers used the default Postgres profile; the scale
+measurements are in `docs/benchmarks/2026-11-09-baseline-report.md`.
+`BENCH_PG_PROFILE=production` runs the benchmark with the settings from "Production setup",
+item 3 (the default profile keeps `fsync` off, the production profile has it on).
 
 | Operation | Target | p50 | p99 | Met |
 |---|---|---|---|---|
@@ -633,11 +656,68 @@ estimate from those numbers, not a profile.) Going faster needs the kernel side:
 `read_ahead_kb` for the mount's backing device (a host setting) or larger FUSE reads
 (`max_pages`). Neither is done in v1.
 
+## Agent workload benchmark
+
+`bench/mount/linux/run.sh [--smoke]` runs the workloads of an agent against the mount and
+against local disk on the same machine, and prints the slowdown with the server's request
+counts per step. It builds a throwaway stack (Postgres with the production profile, s3mock,
+the server, one mount, a runner), runs the suite in the runner and tears everything down. The
+run lock is `/tmp/agent-fs-bench.lock`, so a second run on the same machine is refused.
+`--smoke` uses small fixtures and also checks that every expected step ran.
+
+It needs a Linux host with bash, Docker, `flock` and `pkill`. Never run it on a Mac. It drops
+the kernel's caches between steps, which empties the host's page cache.
+
+Scenarios (`BENCH_SCENARIOS`, default all):
+
+- `npm`: `npm ci`, `find node_modules`, `npm install` after a version bump, `npm install` again,
+  `rm -rf`, `cp -r` and a second `rm -rf` of `node_modules` (committed lockfiles).
+- `git`: `git clone` of a pinned public repository, `git status`, `git checkout`, `rm -rf`.
+- `grep`: cold and warm `grep -r`, `find -type f` and `ls -lR` over a knowledge folder.
+
+| Variable | Meaning |
+|---|---|
+| `BENCH_PG_PROFILE` | `production` (default) or `default`. |
+| `BENCH_GATE=1` | Exit non-zero when a gated step is over its limit, failed or was skipped. |
+| `BENCH_SCENARIOS` | Comma list of `npm`, `git`, `grep`. |
+| `BENCH_KNOWLEDGE_FILES` | Files in the knowledge folder (5000; 200 with `--smoke`). |
+| `BENCH_GIT_URL`, `BENCH_GIT_REF`, `BENCH_GIT_REF2` | Another repository and the two refs of its fixture. |
+| `BENCH_NPM_CACHE_DIR` | An absolute host folder for the npm cache, kept between runs. |
+| `BENCH_NPM_BIN_LINKS=1` | Run npm with bin links. The default adds `--no-bin-links` because the mount has no symlinks yet; this variable goes away with symlink support (`MT4`). |
+| `BENCH_S3_BUCKET` | Use this real bucket instead of s3mock. |
+| `BENCH_S3_REGION` | Default `us-east-1`. |
+| `BENCH_S3_ENDPOINT` | Optional, for an S3-compatible service (path-style). |
+| `BENCH_S3_PREFIX` | Default `bench-<random>`, so a run never touches other data. |
+| `BENCH_RUNNER_LOCATION` | Where the machine sits, for the report header. |
+
+Real S3 credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) come
+from the environment only. The run does not delete the objects under the prefix; it prints the
+`aws s3 rm --recursive` command that does. Run it on a machine in the bucket's region, or the
+numbers measure the network.
+
+With `BENCH_GATE=1` the report judges the ratio of mount time to local time:
+
+| Step | Limit |
+|---|---|
+| `npm ci`, `npm install` after the bump, `git clone` | 5x |
+| cold `grep -r` | `max(5x, GREP_GATE_FLOOR)`, `GREP_GATE_FLOOR` = 1 s |
+| `rm -rf node_modules`, `cp -r node_modules` | 10x |
+| every other step | reported, not gated |
+
+The floor exists because local `grep -r` over 5,000 small files takes tens of milliseconds, so
+a pure ratio would gate on timer noise.
+
+Output goes to `target/bench/<UTC timestamp>/`: `steps.jsonl`, `header.json`, `report.md`,
+`server.log` and `mount.log`. The exit code is the report's. The `bench-gate` workflow runs the
+smoke job and the gate job on demand and on release-candidate tags.
+
 ## Development
 
 ```bash
 cargo test                                                     # needs Docker (testcontainers)
 cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # benchmark
+bench/mount/linux/run.sh [--smoke]                             # mount bench, Linux host only
+node --test 'bench/mount/suite/test/*.test.mjs'                # its report and log tests, Node 24
 ```
 
 Without `--release` the benchmark measures a debug server, which is slower and misses the

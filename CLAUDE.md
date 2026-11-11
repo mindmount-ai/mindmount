@@ -27,6 +27,7 @@ cargo test --workspace                       # needs Docker (testcontainers)
 docker/dev/linux-check.sh                    # Linux-only mount code: clippy --features mount + adapter/runner/CLI tests
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~15 min)
 cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # server benchmark
+bench/mount/linux/run.sh [--smoke]   # mount bench: npm, git clone, grep -r vs local disk (Linux host only)
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
 ```
 
