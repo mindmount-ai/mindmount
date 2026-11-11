@@ -1,4 +1,4 @@
-# The real-mount e2e stack: its own Postgres and s3mock, never a shared dev database.
+# The real-mount e2e stack: its own Postgres and RustFS (S3), never a shared dev database.
 # Run through docker/mount-e2e/run.sh, which always ends with `down -v`.
 name: agent-fs-mount-e2e
 
@@ -23,8 +23,14 @@ services:
     environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: agent_fs }
     healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
   s3:
-    image: adobe/s3mock:4.7.0
-    environment: { initialBuckets: agent-fs, JAVA_TOOL_OPTIONS: "-Xmx192m -XX:MaxMetaspaceSize=128m" }
+    image: rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
+    # RustFS serves every folder under /data as a bucket, so the bucket is made before it starts.
+    entrypoint: ["sh", "-c", "mkdir -p /data/agent-fs && exec /entrypoint.sh rustfs"]
+    # Objects live in memory: the stack is thrown away after each run. RustFS runs as its own user.
+    tmpfs: ["/data:mode=1777"]
+    environment:
+      RUSTFS_ACCESS_KEY: agentfsdev
+      RUSTFS_SECRET_KEY: agentfsdevsecret
   migrate:
     image: agent-fs-mount-e2e/server
     build: { context: ../.., dockerfile: Dockerfile, target: server }
@@ -39,10 +45,10 @@ services:
       AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
       AGENT_FS_BLOBS__BACKEND: s3
       AGENT_FS_BLOBS__BUCKET: agent-fs
-      AGENT_FS_BLOBS__ENDPOINT: http://s3:9090
+      AGENT_FS_BLOBS__ENDPOINT: http://s3:9000
       AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
-      AWS_ACCESS_KEY_ID: dev
-      AWS_SECRET_ACCESS_KEY: dev
+      AWS_ACCESS_KEY_ID: agentfsdev
+      AWS_SECRET_ACCESS_KEY: agentfsdevsecret
       AWS_REGION: us-east-1
     depends_on:
       migrate: { condition: service_completed_successfully }

@@ -7,7 +7,7 @@ log of every change, and snapshots content where you ask it to.
 ## Quickstart
 
 ```bash
-docker compose up -d                       # postgres, s3mock, migrations, agent-fs (open mode)
+docker compose up -d                       # postgres, RustFS (S3), migrations, agent-fs (open mode)
 curl -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
 curl localhost:7070/v1/files/docs/cargo.toml
 curl 'localhost:7070/v1/list?path=/docs'
@@ -70,7 +70,7 @@ docker compose exec postgres psql -U postgres -d agent_fs \
   -c "CREATE ROLE agent_fs_server LOGIN PASSWORD 'change-me' IN ROLE agent_fs_app"
 agent-fs keys generate --out ./dev-keys   # refuses to replace an existing pair without --force;
                                           # issuer.key is readable by its owner only
-AWS_ACCESS_KEY_ID=dev AWS_SECRET_ACCESS_KEY=dev agent-fs serve --config agent-fs.example.toml &
+AWS_ACCESS_KEY_ID=agentfsdev AWS_SECRET_ACCESS_KEY=agentfsdevsecret agent-fs serve --config agent-fs.example.toml &
 
 export AGENT_FS_TOKEN=$(agent-fs token mint --key ./dev-keys/issuer.key \
   --tenant demo --sub alice --scope "fs:read fs:write fs:admin")

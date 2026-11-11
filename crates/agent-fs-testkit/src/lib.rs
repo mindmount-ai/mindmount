@@ -1,4 +1,4 @@
-//! Shared test infrastructure: one Postgres + s3mock per test process, and in-process
+//! Shared test infrastructure: one Postgres + RustFS (S3) per test process, and in-process
 //! agent-fs servers on random ports. Used by the server's and the mount's integration tests.
 
 use std::process::Command;
@@ -19,22 +19,35 @@ use agent_fs_server::config::{
 };
 use sqlx::PgPool;
 use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::core::{IntoContainerPort, WaitFor};
+use testcontainers_modules::testcontainers::core::{IntoContainerPort, Mount, WaitFor};
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use testcontainers_modules::testcontainers::{ContainerAsync, GenericImage, ImageExt};
+use testcontainers_modules::testcontainers::{
+    ContainerAsync, GenericImage, ImageExt, TestcontainersError,
+};
 use uuid::Uuid;
 
 pub const BUCKET: &str = "agent-fs-test";
 const APP_ROLE: &str = "agent_fs_test";
 const APP_ROLE_PASSWORD: &str = "test";
-const AWS_TEST_CREDENTIAL: &str = "test";
+/// RustFS checks signatures, so the server's S3 client and the container share these.
+const AWS_TEST_ACCESS_KEY: &str = "agentfstest";
+const AWS_TEST_SECRET_KEY: &str = "agentfstestsecret";
 const AWS_TEST_REGION: &str = "us-east-1";
 const POSTGRES_TAG: &str = "16-alpine";
 const POSTGRES_PORT: u16 = 5432;
 const POSTGRES_ADMIN_CREDENTIAL: &str = "postgres";
-const S3_MOCK_IMAGE: &str = "adobe/s3mock";
-const S3_MOCK_TAG: &str = "4.7.0";
-const S3_MOCK_PORT: u16 = 9090;
+const S3_IMAGE: &str = "rustfs/rustfs";
+/// Pinned by digest, so a re-pushed tag cannot change the tests.
+const S3_TAG: &str =
+    "1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2";
+const S3_PORT: u16 = 9000;
+const S3_DATA_DIR: &str = "/data";
+/// The tmpfs is owned by root and RustFS runs as its own user, so the mount is world-writable.
+const TMPFS_WRITABLE_BY_ALL: i64 = 0o1777;
+/// RustFS answers 503 until its storage is initialised.
+const S3_NOT_READY: reqwest::StatusCode = reqwest::StatusCode::SERVICE_UNAVAILABLE;
+/// Marks this process's containers, so a later run can remove those left by a killed one.
+const OWNER_PID_LABEL: &str = "agent-fs-testkit.pid";
 const S3_READY_ATTEMPTS: u32 = 120;
 const S3_READY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// One readiness probe may not use up the whole start-up budget.
@@ -92,21 +105,29 @@ fn start_env() -> Result<TestEnv, String> {
     // the next one fails.
     // SAFETY: `remove_containers` is a plain `extern "C" fn` with no captured state.
     unsafe { atexit(remove_containers) };
+    remove_orphaned_containers();
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async move {
-            let postgres = start_postgres().await;
-            register_for_removal(postgres.id());
-            let s3 = start_s3_mock().await;
-            register_for_removal(s3.id());
+            let (postgres, s3) = tokio::join!(start_postgres(), start_s3());
+            // Both are registered before either failure is reported, so the exit hook removes
+            // whichever one did start.
+            if let Ok(container) = &postgres {
+                register_for_removal(container.id());
+            }
+            if let Ok(container) = &s3 {
+                register_for_removal(container.id());
+            }
+            let postgres = postgres.expect("postgres");
+            let s3 = s3.expect("s3 (RustFS)");
             let postgres_port = postgres
                 .get_host_port_ipv4(POSTGRES_PORT)
                 .await
                 .expect("pg port");
-            let s3_port = s3.get_host_port_ipv4(S3_MOCK_PORT).await.expect("s3 port");
+            let s3_port = s3.get_host_port_ipv4(S3_PORT).await.expect("s3 port");
             let s3_endpoint = format!("http://127.0.0.1:{s3_port}");
-            wait_for_http(&s3_endpoint).await;
+            wait_for_s3(&s3_endpoint).await;
 
             let admin_db_url = format!(
                 "postgres://{POSTGRES_ADMIN_CREDENTIAL}:{POSTGRES_ADMIN_CREDENTIAL}@127.0.0.1:{postgres_port}/postgres"
@@ -137,6 +158,41 @@ fn start_env() -> Result<TestEnv, String> {
         })
 }
 
+/// Removes containers this testkit started in a process that no longer runs. A normal exit
+/// runs `remove_containers`, and SIGINT, SIGTERM or SIGQUIT reach the testcontainers watchdog;
+/// only a hard kill (`kill -9`, a machine crash) leaves containers behind.
+fn remove_orphaned_containers() {
+    let Ok(output) = Command::new("docker")
+        .args(["ps", "--all", "--filter"])
+        .arg(format!("label={OWNER_PID_LABEL}"))
+        .args(["--format", "{{.ID}} {{.Label \"agent-fs-testkit.pid\"}}"])
+        .output()
+    else {
+        return;
+    };
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let orphans: Vec<&str> = listing
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(_, pid)| !process_is_running(pid))
+        .map(|(id, _)| id)
+        .collect();
+    if orphans.is_empty() {
+        return;
+    }
+    let _ = Command::new("docker")
+        .args(["rm", "--force", "--volumes"])
+        .args(&orphans)
+        .output();
+}
+
+fn process_is_running(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .output()
+        .map_or(true, |output| output.status.success())
+}
+
 fn register_for_removal(id: &str) {
     CONTAINER_IDS.lock().unwrap().push(id.to_owned());
 }
@@ -149,28 +205,39 @@ fn set_aws_credentials() {
     // Passing the credentials explicitly needs a test-only seam in the server's
     // `S3BlobStore`, which reads them through `AmazonS3Builder::from_env`.
     unsafe {
-        std::env::set_var("AWS_ACCESS_KEY_ID", AWS_TEST_CREDENTIAL);
-        std::env::set_var("AWS_SECRET_ACCESS_KEY", AWS_TEST_CREDENTIAL);
+        std::env::set_var("AWS_ACCESS_KEY_ID", AWS_TEST_ACCESS_KEY);
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", AWS_TEST_SECRET_KEY);
         std::env::set_var("AWS_REGION", AWS_TEST_REGION);
     }
 }
 
-async fn start_postgres() -> ContainerAsync<Postgres> {
+async fn start_postgres() -> Result<ContainerAsync<Postgres>, TestcontainersError> {
     Postgres::default()
         .with_tag(POSTGRES_TAG)
+        .with_label(OWNER_PID_LABEL, std::process::id().to_string())
         .start()
         .await
-        .expect("postgres")
 }
 
-async fn start_s3_mock() -> ContainerAsync<GenericImage> {
-    GenericImage::new(S3_MOCK_IMAGE, S3_MOCK_TAG)
-        .with_exposed_port(S3_MOCK_PORT.tcp())
+async fn start_s3() -> Result<ContainerAsync<GenericImage>, TestcontainersError> {
+    GenericImage::new(S3_IMAGE, S3_TAG)
+        .with_exposed_port(S3_PORT.tcp())
         .with_wait_for(WaitFor::Nothing)
-        .with_env_var("initialBuckets", BUCKET)
+        .with_entrypoint("sh")
+        // RustFS serves every folder under its data directory as a bucket, so the bucket is a
+        // folder made before the server starts.
+        .with_cmd([
+            "-c".to_owned(),
+            format!("mkdir -p {S3_DATA_DIR}/{BUCKET} && exec /entrypoint.sh rustfs"),
+        ])
+        // Objects live in memory: tests never need them after the container goes, and disk
+        // writes made RustFS slower per request than an in-memory S3 stand-in.
+        .with_mount(Mount::tmpfs_mount(S3_DATA_DIR).with_mode(TMPFS_WRITABLE_BY_ALL))
+        .with_env_var("RUSTFS_ACCESS_KEY", AWS_TEST_ACCESS_KEY)
+        .with_env_var("RUSTFS_SECRET_KEY", AWS_TEST_SECRET_KEY)
+        .with_label(OWNER_PID_LABEL, std::process::id().to_string())
         .start()
         .await
-        .expect("s3mock")
 }
 
 async fn migrate_and_create_app_role(admin_db_url: &str) {
@@ -188,13 +255,18 @@ async fn migrate_and_create_app_role(admin_db_url: &str) {
     admin.close().await;
 }
 
-async fn wait_for_http(url: &str) {
+async fn wait_for_s3(url: &str) {
     let client = reqwest::Client::builder()
         .timeout(S3_READY_REQUEST_TIMEOUT)
         .build()
         .expect("the readiness client builds");
     for _ in 0..S3_READY_ATTEMPTS {
-        if client.get(url).send().await.is_ok() {
+        if client
+            .get(url)
+            .send()
+            .await
+            .is_ok_and(|response| response.status() != S3_NOT_READY)
+        {
             return;
         }
         tokio::time::sleep(S3_READY_POLL_INTERVAL).await;

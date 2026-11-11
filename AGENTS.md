@@ -14,7 +14,7 @@ the repo root): `docs/plans/`.
 | `agent-fs-client` | HTTP client used by the CLI and the mount |
 | `agent-fs-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
 | `agent-fs-cli` | The `agent-fs` binary (`serve`, `migrate`, `keys`, `token`, `mount` behind the `mount` feature) |
-| `agent-fs-testkit` | Postgres and S3 containers for tests (testcontainers) |
+| `agent-fs-testkit` | Postgres and RustFS (S3) containers for tests (testcontainers) |
 
 ## Commands (from the repo root)
 
@@ -23,12 +23,33 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace                       # needs Docker (testcontainers)
 docker/dev/linux-check.sh                    # Linux-only mount code: clippy --features mount + adapter/runner/CLI tests
-docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~15 min)
+docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min)
 cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
 ```
 
 Local ports: main stack Postgres 5433, playground Postgres 5555, the e2e stack publishes none.
+
+## How to test
+
+Each test binary starts its own Postgres and RustFS (S3) containers on random ports, runs the
+migrations, and removes them when it exits. A new migration is always tested from an empty
+database, and several worktrees can test at the same time.
+
+- **First, no Docker needed:** `cargo test --workspace --lib --bins` runs the unit tests of every
+  crate (about 370, a few seconds).
+- **While building:** run the tests you are changing, with a filter, in the crate you touch:
+  `cargo test -p agent-fs-server --test it files_delete::`. Not the whole binary after every
+  edit.
+- **Once per task:** the whole `it` binary of each crate you changed (`-p <crate> --test it`).
+- **When SQL or a migration changes:** also `cargo test -p agent-fs-server --test query_plans`.
+  It loads a large data set, so skip it when no SQL changed.
+- **Before a PR, once:** `cargo test --workspace`, plus `linux-check.sh` and `mount-e2e/run.sh`
+  when mount code or mount behaviour changed.
+- **Reviewers** read the reported test output. They run a focused test only for a specific doubt,
+  never the whole suite.
+- **Test threads:** keep the default (one per CPU). On a 1-vCPU box, 4 threads cut the server `it`
+  binary by only about 12%: the tests use the CPU, not just wait.
 
 ## Rules
 
@@ -39,11 +60,15 @@ Local ports: main stack Postgres 5433, playground Postgres 5555, the e2e stack p
   Never run a global `docker system prune` / `volume prune`; remove by project (`down -v`) or by id.
 - **Waiting on long commands.** Use a background run and wait for its completion notice, or
   `kill -0 <pid>`. Never `until ! pgrep -f "<cmd>"` (it matches its own command line and never
-  exits). Never run two `cargo test` at once.
+  exits). One `cargo test` at a time per worktree (they share its build lock). Tests in different
+  worktrees can run together, since each binary has its own containers on random ports, but on a
+  small box (1–2 vCPU) run one at a time anyway.
 - **Git.** Never push, merge or open a PR without the user's go-ahead. Follow-up work goes on the
   checked-out branch. Stage files by explicit path, never `git add -A` with unrelated local edits
   around. Commit messages: `type(scope): what changed` in plain words, ending with the
   `Co-Authored-By` line Claude Code provides.
+- **Pull requests** follow `.github/pull_request_template.md`: a conventional-commit title and the
+  What, Why, Approach and Changes sections, filled in, never left as the template's comments.
 - **Check before changing.** If existing code already does what is asked, say so and ask before
   editing.
 
