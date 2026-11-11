@@ -3,7 +3,7 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: agent_fs
+      POSTGRES_DB: mindmount
     ports: ["5433:5432"]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres"]
@@ -13,33 +13,33 @@ services:
   s3:
     image: rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
     # RustFS serves every folder under /data as a bucket, so the bucket is made before it starts.
-    entrypoint: ["sh", "-c", "mkdir -p /data/agent-fs && exec /entrypoint.sh rustfs"]
+    entrypoint: ["sh", "-c", "mkdir -p /data/mindmount && exec /entrypoint.sh rustfs"]
     environment:
-      RUSTFS_ACCESS_KEY: agentfsdev
-      RUSTFS_SECRET_KEY: agentfsdevsecret
+      RUSTFS_ACCESS_KEY: mindmountdev
+      RUSTFS_SECRET_KEY: mindmountdevsecret
     ports: ["9090:9000"]
 
   migrate:
     build: .
     command: ["migrate"]
     environment:
-      AGENT_FS_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+      MINDMOUNT_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
     depends_on:
       postgres: { condition: service_healthy }
 
-  agent-fs:
+  mindmount:
     build: .
     environment:
-      AGENT_FS_AUTH_MODE: none
+      MINDMOUNT_AUTH_MODE: none
       # Dev only: the compose stack connects as the owner. Production uses a non-owner
-      # login role that is a member of agent_fs_app, so row-level security applies.
-      AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
-      AGENT_FS_BLOBS__BACKEND: s3
-      AGENT_FS_BLOBS__BUCKET: agent-fs
-      AGENT_FS_BLOBS__ENDPOINT: http://s3:9000
-      AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
-      AWS_ACCESS_KEY_ID: agentfsdev
-      AWS_SECRET_ACCESS_KEY: agentfsdevsecret
+      # login role that is a member of mindmount_app, so row-level security applies.
+      MINDMOUNT_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
+      MINDMOUNT_BLOBS__BACKEND: s3
+      MINDMOUNT_BLOBS__BUCKET: mindmount
+      MINDMOUNT_BLOBS__ENDPOINT: http://s3:9000
+      MINDMOUNT_BLOBS__FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: mindmountdev
+      AWS_SECRET_ACCESS_KEY: mindmountdevsecret
       AWS_REGION: us-east-1
     ports: ["7070:7070"]
     depends_on:

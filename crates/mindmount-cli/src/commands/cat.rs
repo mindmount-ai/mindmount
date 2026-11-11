@@ -1,0 +1,189 @@
+//! `cat`: one `GET` per path. Text mode streams the bytes, as Unix `cat`; `--json` prints
+//! what each `GET` returned. A failing path is reported and the others are still printed.
+
+use std::io::{self, Write};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use mindmount_client::reqwest::header::{CONTENT_TYPE, ETAG};
+use mindmount_client::{Client, Download};
+use mindmount_proto::ids::ChangeId;
+use mindmount_proto::path::FsPath;
+use serde::Serialize;
+
+use crate::output::{Printer, Reported, StdoutClosed, stdout_error};
+
+/// One file as `cat --json` prints it: only what the `GET` itself returned, so every field
+/// describes exactly the bytes read. The full entry is `stat`'s job.
+#[derive(Debug, Serialize)]
+pub struct CatFile {
+    pub path: FsPath,
+    pub etag: Option<String>,
+    pub media_type: Option<String>,
+    pub size_bytes: u64,
+    #[serde(flatten)]
+    pub content: Content,
+}
+
+/// UTF-8 text as a JSON string; anything else as base64, since JSON cannot hold raw bytes.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Content {
+    Content(String),
+    ContentBase64(String),
+}
+
+impl CatFile {
+    pub fn new(
+        path: FsPath,
+        etag: Option<String>,
+        media_type: Option<String>,
+        bytes: &[u8],
+    ) -> Self {
+        let content = match std::str::from_utf8(bytes) {
+            Ok(text) => Content::Content(text.to_owned()),
+            Err(_) => Content::ContentBase64(BASE64.encode(bytes)),
+        };
+        Self {
+            path,
+            etag,
+            media_type,
+            size_bytes: bytes.len() as u64,
+            content,
+        }
+    }
+
+    async fn read(path: FsPath, download: Download) -> anyhow::Result<Self> {
+        let header = |name| {
+            download
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        let etag = header(ETAG);
+        let media_type = header(CONTENT_TYPE);
+        let bytes = download.bytes().await?;
+        Ok(Self::new(path, etag, media_type, &bytes))
+    }
+}
+
+pub async fn cat(
+    client: &Client,
+    printer: &Printer,
+    paths: Vec<FsPath>,
+    at: Option<i64>,
+) -> anyhow::Result<()> {
+    let requested = paths.len();
+    let mut read = Vec::new();
+    let mut failed = false;
+    for path in paths {
+        let download = match at {
+            Some(change_id) => client.read_at(&path, ChangeId::new(change_id)).await,
+            None => client.read_response(&path).await,
+        };
+        let download = match download {
+            Ok(download) => download,
+            Err(error) => {
+                printer.error(&error.into());
+                failed = true;
+                continue;
+            }
+        };
+        // A body that fails mid-read is a failing path like any other; in text mode the
+        // bytes already streamed stay on stdout, as with Unix `cat`.
+        let body = if printer.is_json() {
+            CatFile::read(path, download)
+                .await
+                .map(|file| read.push(file))
+        } else {
+            stream_to_stdout(download).await
+        };
+        if let Err(error) = body {
+            // Nobody reads the next paths either; an earlier failure must still show in the exit code.
+            if error.is::<StdoutClosed>() {
+                return Err(if failed { Reported.into() } else { error });
+            }
+            printer.error(&error);
+            failed = true;
+        }
+    }
+    if printer.is_json() {
+        if requested == 1 {
+            if let Some(only) = read.pop() {
+                printer.print_json(&only)?;
+            }
+        } else {
+            printer.print_json(&read)?;
+        }
+    }
+    if failed {
+        return Err(Reported.into());
+    }
+    Ok(())
+}
+
+async fn stream_to_stdout(mut download: Download) -> anyhow::Result<()> {
+    let mut out = io::stdout().lock();
+    while let Some(chunk) = download.chunk().await? {
+        out.write_all(&chunk).map_err(stdout_error)?;
+    }
+    out.flush().map_err(stdout_error)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn path() -> FsPath {
+        FsPath::parse("/a.txt").unwrap()
+    }
+
+    #[test]
+    fn text_content_is_a_string() {
+        let file = CatFile::new(
+            path(),
+            Some("\"e1\"".into()),
+            Some("text/plain".into()),
+            b"hi\n",
+        );
+        let json = serde_json::to_value(&file).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "path": "/a.txt", "etag": "\"e1\"", "media_type": "text/plain",
+                "size_bytes": 3, "content": "hi\n"
+            })
+        );
+    }
+
+    #[test]
+    fn non_utf8_content_is_base64() {
+        let file = CatFile::new(path(), None, None, &[0xff, 0x00]);
+        assert_eq!(
+            serde_json::to_value(&file).unwrap(),
+            serde_json::json!({
+                "path": "/a.txt", "etag": null, "media_type": null,
+                "size_bytes": 2, "content_base64": "/wA="
+            })
+        );
+    }
+
+    #[test]
+    fn several_files_are_a_json_array() {
+        let files = vec![
+            CatFile::new(path(), None, None, b"a"),
+            CatFile::new(FsPath::parse("/b.bin").unwrap(), None, None, &[0xff]),
+        ];
+        assert_eq!(
+            serde_json::to_value(&files).unwrap(),
+            serde_json::json!([
+                {"path": "/a.txt", "etag": null, "media_type": null, "size_bytes": 1,
+                 "content": "a"},
+                {"path": "/b.bin", "etag": null, "media_type": null, "size_bytes": 1,
+                 "content_base64": "/w=="}
+            ])
+        );
+    }
+}

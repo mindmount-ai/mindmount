@@ -1,19 +1,19 @@
-# agent-fs playground
+# mindmount playground
 
-The agent-fs server with its own Postgres and S3, and a box running the production mount image
+The mindmount server with its own Postgres and S3, and a box running the production mount image
 (`Dockerfile`, target `mount`) to mount and play in. Nothing is mounted on your machine. Run
 everything from the repo root.
 
 | File | Mounted at | What it does |
 |---|---|---|
 | `docker-compose.yaml` | | The stack. `PLAYGROUND_AUTH=none` on `up` switches the server to open mode. |
-| `server.toml` | `agent-fs:/etc/agent-fs/server.toml` | Trusts JWTs signed with the playground key. |
+| `server.toml` | `mindmount:/etc/mindmount/server.toml` | Trusts JWTs signed with the playground key. |
 | `scripts/*.sh` | `box:/playground/scripts` (on `PATH`) | Tokens, mounts, and the CLI as a given user. |
 | `queries.sql` | `postgres:/playground/queries.sql` | Named queries for watching the tables. |
 
 `.data/keys` on the host (git-ignored) holds the issuer key pair, generated once by the `keys`
 service. The server reads the public key; the box reads the private key so it can mint tokens.
-Metrics are at `http://agent-fs:9464/metrics` inside the compose network; no port is published.
+Metrics are at `http://mindmount:9464/metrics` inside the compose network; no port is published.
 
 ## Start
 
@@ -24,17 +24,17 @@ starts reuse the images and need no internet:
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # first time, and after a code change
 docker compose -f docker/playground/docker-compose.yaml up -d --wait           # later starts, offline
 docker compose -f docker/playground/docker-compose.yaml exec box bash          # terminal 1
-docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d agent_fs   # terminal 2
+docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d mindmount   # terminal 2
 ```
 
 ## In the box (terminal 1)
 
-The box already has `fuse3`, the CA certificates, and `agent-fs` (the mount and the CLI).
+The box already has `fuse3`, the CA certificates, and `mindmount` (the mount and the CLI).
 
 ```bash
 mint-token.sh admin "fs:read fs:write fs:admin"    # /root/tokens/admin.jwt, tenant "demo"
 mint-token.sh bob                                  # fs:read fs:write
-mount.sh admin                                     # /mnt/admin, logs to /var/log/agent-fs-admin.log
+mount.sh admin                                     # /mnt/admin, logs to /var/log/mindmount-admin.log
 mount.sh bob                                       # /mnt/bob
 
 mkdir -p /mnt/admin/secret && echo "admin only" > /mnt/admin/secret/plan.txt
@@ -46,9 +46,9 @@ as.sh admin acl clear /secret               # /secret inherits the root's ACL ag
 unmount.sh bob               # SIGTERM: saves pending writes, then detaches
 ```
 
-- `as.sh <user> <command>` runs the `agent-fs` CLI with that user's token. The CLI works
+- `as.sh <user> <command>` runs the `mindmount` CLI with that user's token. The CLI works
   without a mount too: `as.sh bob ls /`, `as.sh bob cat /secret/plan.txt`,
-  `as.sh bob --json stat /secret`. `agent-fs --help` lists every command.
+  `as.sh bob --json stat /secret`. `mindmount --help` lists every command.
 - A new tenant's root lets every user of the tenant read and write (`tenant:*`).
   `acl set <path>` with no entries takes a folder away from them; with entries
   (`user:<id>=r|rw`, `group:<id>=r|rw`, `tenant:*=r|rw`) it replaces the path's entries.
@@ -56,7 +56,7 @@ unmount.sh bob               # SIGTERM: saves pending writes, then detaches
   `mint-token.sh bob "fs:read fs:write" --paths /notes` then `mount.sh bob --root /notes`.
 - Re-minting a token into the same file takes effect without remounting.
 - Saves happen on `close`, and `bash` ignores close errors: a refused save shows in
-  `/mnt/<user>/.agent-fs/errors` and the mount's log, not on the command line.
+  `/mnt/<user>/.mindmount/errors` and the mount's log, not on the command line.
 
 ## In psql (terminal 2)
 
@@ -73,10 +73,10 @@ First look, from the repo root:
 ```bash
 docker compose -f docker/playground/docker-compose.yaml ps -a            # migrate and keys exit 0; the rest run
 docker compose -f docker/playground/docker-compose.yaml logs migrate | tail        # ends with "migrations applied"
-docker compose -f docker/playground/docker-compose.yaml logs agent-fs | tail -30   # server errors, 401 reasons
-docker compose -f docker/playground/docker-compose.yaml exec box cat /mnt/<user>/.agent-fs/status   # reachable, last_success, token_expires
-docker compose -f docker/playground/docker-compose.yaml exec box cat /mnt/<user>/.agent-fs/errors   # refused saves
-docker compose -f docker/playground/docker-compose.yaml exec box tail -50 /var/log/agent-fs-<user>.log
+docker compose -f docker/playground/docker-compose.yaml logs mindmount | tail -30   # server errors, 401 reasons
+docker compose -f docker/playground/docker-compose.yaml exec box cat /mnt/<user>/.mindmount/status   # reachable, last_success, token_expires
+docker compose -f docker/playground/docker-compose.yaml exec box cat /mnt/<user>/.mindmount/errors   # refused saves
+docker compose -f docker/playground/docker-compose.yaml exec box tail -50 /var/log/mindmount-<user>.log
 ```
 
 | Symptom | Cause | Fix |
@@ -86,17 +86,17 @@ docker compose -f docker/playground/docker-compose.yaml exec box tail -50 /var/l
 | `psql localhost:5555` refused | The playground is not running, or the port is taken | `ps -a`; `lsof -nP -iTCP:5555 -sTCP:LISTEN`. Ports are `HOST:CONTAINER` (`127.0.0.1:5555:5432`); a port change needs `up -d` to recreate the container |
 | psql connects but shows a different database | You reached the main stack (`docker-compose.yaml`, port 5433) | The playground is 5555, the main stack 5433 |
 | `\i /playground/queries.sql` not found | That path exists only inside the container | From the Mac: `\i docker/playground/queries.sql` |
-| The server is unreachable from the Mac | The playground server publishes no port | Use `agent-fs` in the box (`$AGENT_FS_SERVER` is set), or add `ports: ["127.0.0.1:7071:7070"]` |
+| The server is unreachable from the Mac | The playground server publishes no port | Use `mindmount` in the box (`$MINDMOUNT_SERVER` is set), or add `ports: ["127.0.0.1:7071:7070"]` |
 | Mount fails: `/dev/fuse` or "permission denied" at mount | The container lost its FUSE settings | `up -d --force-recreate box` |
-| Every request 401 | Token expired (1 h), or the key changed after the token was minted (`.data/keys` deleted) | `mint-token.sh <user> …` again (the mount picks it up); after a key change also `restart agent-fs` |
+| Every request 401 | Token expired (1 h), or the key changed after the token was minted (`.data/keys` deleted) | `mint-token.sh <user> …` again (the mount picks it up); after a key change also `restart mindmount` |
 | `forbidden` from `acl` | The admin token was minted without `fs:admin` | `mint-token.sh admin "fs:read fs:write fs:admin"` |
 | Bob reads everything | A new tenant's root grants `tenant:*` read and write | `as.sh admin acl set <path>`, then add entries |
 | EACCES everywhere with a `--paths` token | The token cannot read the tenant root | `mount.sh <user> --root <path>` |
-| A write "worked" but is not in `nodes` | The save happens on close and was refused (403, conflict) | `.agent-fs/errors` and the mount log; bash does not show close errors |
+| A write "worked" but is not in `nodes` | The save happens on close and was refused (403, conflict) | `.mindmount/errors` and the mount log; bash does not show close errors |
 | `Transport endpoint is not connected` | The mount process died, leaving a dead mount | `umount -l /mnt/<user>`, then `mount.sh <user>` |
 | `unmount.sh` hangs | Something in the box still uses the folder (a shell `cd`'d into it) | Leave the folder; or `umount -l /mnt/<user>` |
 | Code change not reflected | The images are from the last build | `up -d --build --wait`, then remount |
-| Container names clash with the main stack | Both stacks run | They are separate projects (`agent-fs` and `agent-fs-playground`); only ports can clash |
+| Container names clash with the main stack | Both stacks run | They are separate projects (`mindmount` and `mindmount-playground`); only ports can clash |
 
 The commands in the table's Fix column are `docker compose -f docker/playground/docker-compose.yaml <command>`
 when they are compose commands, and run in the box otherwise.

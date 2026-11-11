@@ -1,1 +1,1 @@
-GRANT UPDATE (settings) ON tenants TO agent_fs_app;
+GRANT UPDATE (settings) ON tenants TO mindmount_app;

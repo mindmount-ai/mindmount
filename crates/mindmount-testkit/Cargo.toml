@@ -1,0 +1,19 @@
+[package]
+name = "mindmount-testkit"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mindmount-client = { version = "0.1.0", path = "../mindmount-client" }
+mindmount-proto = { version = "0.1.0", path = "../mindmount-proto" }
+mindmount-server = { version = "0.1.0", path = "../mindmount-server" }
+reqwest = { workspace = true, features = ["json"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
+testcontainers-modules = { version = "0.15.0", features = ["postgres", "watchdog"] }
+tokio = { workspace = true, features = ["full"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true

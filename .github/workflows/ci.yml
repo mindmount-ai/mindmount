@@ -28,7 +28,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Clippy (mount feature)
-        run: cargo clippy --locked --all-targets --features agent-fs-cli/mount -- -D warnings
+        run: cargo clippy --locked --all-targets --features mindmount-cli/mount -- -D warnings
 
       # Integration tests start Postgres and S3 containers through testcontainers, using the
       # runner's Docker daemon.
@@ -38,7 +38,7 @@ jobs:
       # `cargo test --workspace` builds the CLI without the mount feature, so the mount
       # command's own tests run only here.
       - name: Test (mount feature)
-        run: cargo test --locked -p agent-fs-cli --features mount --bin agent-fs
+        run: cargo test --locked -p mindmount-cli --features mount --bin mindmount
 
   mount-e2e:
     runs-on: ubuntu-24.04
@@ -49,5 +49,5 @@ jobs:
       # The benchmark adds minutes, so it runs only on main.
       - name: Real-mount e2e (Docker)
         env:
-          AGENT_FS_SHARE_DIR: /tmp/agent-fs-share
+          MINDMOUNT_SHARE_DIR: /tmp/mindmount-share
         run: docker/mount-e2e/run.sh ${{ github.ref == 'refs/heads/main' && '--bench' || '' }}

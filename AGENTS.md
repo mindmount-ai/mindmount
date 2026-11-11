@@ -1,20 +1,20 @@
-# agent-fs
+# mindmount
 
 A multi-tenant file service for AI agents: an axum HTTP server over Postgres and S3, and a FUSE
 mount (`fuser`) that presents it as a folder. User docs: `README.md`. Designs: `docs/specs/`.
-Implementation plans (historical record; older ones say "run from `apps/agent-fs`", which is now
+Implementation plans (historical record; older ones say "run from `apps/mindmount`", which is now
 the repo root): `docs/plans/`.
 
 ## Crates
 
 | Crate | Role |
 |---|---|
-| `agent-fs-proto` | Shared wire types and route constants |
-| `agent-fs-server` | The HTTP API: auth, ACLs, RLS, audit, snapshots, grep/glob |
-| `agent-fs-client` | HTTP client used by the CLI and the mount |
-| `agent-fs-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
-| `agent-fs-cli` | The `agent-fs` binary (`serve`, `migrate`, `keys`, `token`, `mount` behind the `mount` feature) |
-| `agent-fs-testkit` | Postgres and RustFS (S3) containers for tests (testcontainers) |
+| `mindmount-proto` | Shared wire types and route constants |
+| `mindmount-server` | The HTTP API: auth, ACLs, RLS, audit, snapshots, grep/glob |
+| `mindmount-client` | HTTP client used by the CLI and the mount |
+| `mindmount-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
+| `mindmount-cli` | The `mindmount` binary (`serve`, `migrate`, `keys`, `token`, `mount` behind the `mount` feature) |
+| `mindmount-testkit` | Postgres and RustFS (S3) containers for tests (testcontainers) |
 
 ## Commands (from the repo root)
 
@@ -24,7 +24,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace                       # needs Docker (testcontainers)
 docker/dev/linux-check.sh                    # Linux-only mount code: clippy --features mount + adapter/runner/CLI tests
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min)
-cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # server benchmark
+cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
 ```
 
@@ -39,10 +39,10 @@ database, and several worktrees can test at the same time.
 - **First, no Docker needed:** `cargo test --workspace --lib --bins` runs the unit tests of every
   crate (about 370, a few seconds).
 - **While building:** run the tests you are changing, with a filter, in the crate you touch:
-  `cargo test -p agent-fs-server --test it files_delete::`. Not the whole binary after every
+  `cargo test -p mindmount-server --test it files_delete::`. Not the whole binary after every
   edit.
 - **Once per task:** the whole `it` binary of each crate you changed (`-p <crate> --test it`).
-- **When SQL or a migration changes:** also `cargo test -p agent-fs-server --test query_plans`.
+- **When SQL or a migration changes:** also `cargo test -p mindmount-server --test query_plans`.
   It loads a large data set, so skip it when no SQL changed.
 - **Before a PR, once:** `cargo test --workspace`, plus `linux-check.sh` and `mount-e2e/run.sh`
   when mount code or mount behaviour changed.
@@ -76,15 +76,15 @@ database, and several worktrees can test at the same time.
 
 - Clean code: names reveal intent, functions do one thing, early returns, named constants instead
   of magic values, KISS and YAGNI. Comments only for a non-obvious why.
-- Doc comments state the rule and its reason (see `crates/agent-fs-mount/src/core/write/`).
+- Doc comments state the rule and its reason (see `crates/mindmount-mount/src/core/write/`).
   Match the surrounding code's style and density.
 - Integration tests are **one `tests/it` binary per crate** (modules under `tests/it/`). Add tests
   as modules there, not as new test binaries: each binary costs link time and container start-up.
   Separate binaries exist only for `mount/write_memory`, `server/openapi`, `server/query_plans`
   and `server/bench`.
-- Mount behaviour changes need: a core test in `crates/agent-fs-mount/tests/it/`, an e2e test in
+- Mount behaviour changes need: a core test in `crates/mindmount-mount/tests/it/`, an e2e test in
   `docker/mount-e2e/tests/` when the kernel path matters, and the spec
-  (`docs/specs/2026-10-24-agent-fs-mount-design.md`) and README "Mount" section updated.
+  (`docs/specs/2026-10-24-mindmount-mount-design.md`) and README "Mount" section updated.
 - `docker/mount-e2e/known-pjdfstest-failures.txt` is the expected-failures baseline. A change that
   fixes or adds a failure updates it, each line with its reason from the header list. Prefer
   fixing the behaviour over adding a baseline line.

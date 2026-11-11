@@ -14,20 +14,20 @@ LATENCY_MS = 300
 
 
 def remove_all_toxics():
-    for toxic in json.loads(toxiproxy("GET", "/proxies/agent-fs/toxics")):
-        toxiproxy("DELETE", f"/proxies/agent-fs/toxics/{toxic['name']}")
+    for toxic in json.loads(toxiproxy("GET", "/proxies/mindmount/toxics")):
+        toxiproxy("DELETE", f"/proxies/mindmount/toxics/{toxic['name']}")
 
 
 @pytest.fixture
 def proxy():
     yield
-    toxiproxy("POST", "/proxies/agent-fs", {"enabled": True})
+    toxiproxy("POST", "/proxies/mindmount", {"enabled": True})
     remove_all_toxics()
 
 
 def test_latency_slows_requests_but_does_not_break_them(folder, proxy):
     put(f"{folder}/f", "x")
-    toxiproxy("POST", "/proxies/agent-fs/toxics",
+    toxiproxy("POST", "/proxies/mindmount/toxics",
               {"name": "slow", "type": "latency", "attributes": {"latency": LATENCY_MS}})
     started = time.monotonic()
     assert open(f"{MOUNT_A}{folder}/f").read() == "x"
@@ -40,23 +40,23 @@ def test_latency_slows_requests_but_does_not_break_them(folder, proxy):
 
 def test_a_stopped_server_fails_fast_and_the_mount_recovers(folder, proxy):
     put(f"{folder}/f", "x")
-    toxiproxy("POST", "/proxies/agent-fs", {"enabled": False})
+    toxiproxy("POST", "/proxies/mindmount", {"enabled": False})
     started = time.monotonic()
     with pytest.raises(OSError) as raised:
         os.stat(f"{MOUNT_A}{folder}/not-cached")
     assert raised.value.errno == errno.EIO
     assert time.monotonic() - started < 5  # three quick connection refusals with backoff
-    assert "reachable: no" in open(f"{MOUNT_A}/.agent-fs/status").read()
-    toxiproxy("POST", "/proxies/agent-fs", {"enabled": True})
+    assert "reachable: no" in open(f"{MOUNT_A}/.mindmount/status").read()
+    toxiproxy("POST", "/proxies/mindmount", {"enabled": True})
     time.sleep(PAST_FRESHNESS_SECONDS)
     assert open(f"{MOUNT_A}{folder}/f").read() == "x"
-    assert "reachable: yes" in open(f"{MOUNT_A}/.agent-fs/status").read()
+    assert "reachable: yes" in open(f"{MOUNT_A}/.mindmount/status").read()
 
 
 def test_the_status_file_stays_readable_while_the_server_is_down(folder, proxy):
-    status = f"{MOUNT_A}/.agent-fs/status"
+    status = f"{MOUNT_A}/.mindmount/status"
     assert "reachable:" in open(status).read()
-    toxiproxy("POST", "/proxies/agent-fs", {"enabled": False})
+    toxiproxy("POST", "/proxies/mindmount", {"enabled": False})
     with pytest.raises(OSError):
         os.stat(f"{MOUNT_A}{folder}/not-cached")
     # Past the kernel's attribute and entry TTL, so the path to the status file is
@@ -67,7 +67,7 @@ def test_the_status_file_stays_readable_while_the_server_is_down(folder, proxy):
 
 def test_a_hung_server_times_out_and_ctrl_c_ends_at_the_timeout(folder, proxy):
     put(f"{folder}/f", "x")
-    toxiproxy("POST", "/proxies/agent-fs/toxics", {"name": "hang", "type": "timeout", "attributes": {"timeout": 0}})
+    toxiproxy("POST", "/proxies/mindmount/toxics", {"name": "hang", "type": "timeout", "attributes": {"timeout": 0}})
     started = time.monotonic()
     with pytest.raises(OSError) as raised:
         os.stat(f"{MOUNT_A}{folder}/hung")
@@ -79,6 +79,6 @@ def test_a_hung_server_times_out_and_ctrl_c_ends_at_the_timeout(folder, proxy):
     time.sleep(0.5)
     reader.send_signal(signal.SIGINT)
     assert reader.wait(timeout=45) != 0
-    toxiproxy("DELETE", "/proxies/agent-fs/toxics/hang")
+    toxiproxy("DELETE", "/proxies/mindmount/toxics/hang")
     time.sleep(PAST_FRESHNESS_SECONDS)
     assert open(f"{MOUNT_A}{folder}/f").read() == "x"

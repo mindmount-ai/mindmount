@@ -1,0 +1,27 @@
+listen_addr = "0.0.0.0:7070"
+metrics_listen_addr = "0.0.0.0:9464"
+database_url = "postgres://mindmount_server:change-me@localhost:5433/mindmount"
+
+[auth]
+mode = "jwt"            # or "none" (open mode; also MINDMOUNT_AUTH_MODE=none)
+
+# The development issuer: `mindmount keys generate` writes ./dev-keys, and
+# `mindmount token mint` signs tokens with this issuer and audience by default.
+[[auth.issuers]]
+issuer = "mindmount-dev"
+audience = "mindmount"
+public_key_file = "./dev-keys/issuer.pub"
+
+# A production issuer publishes its keys:
+# [[auth.issuers]]
+# issuer = "https://app.example.com"
+# audience = "mindmount"
+# jwks_url = "https://app.example.com/.well-known/jwks.json"
+
+[blobs]
+backend = "s3"
+bucket = "mindmount"
+region = "us-east-1"
+endpoint = "http://localhost:9090"
+force_path_style = true
+# Credentials come from the standard AWS chain (AWS_ACCESS_KEY_ID, IAM role, ...), never this file.

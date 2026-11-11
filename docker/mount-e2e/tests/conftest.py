@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-API = os.environ["AGENT_FS_URL"]
+API = os.environ["MINDMOUNT_URL"]
 TOXIPROXY = os.environ["TOXIPROXY_URL"]
 TENANT = "default"
 MOUNT_A = "/share/a/fs"
@@ -24,7 +24,7 @@ PAST_FRESHNESS_SECONDS = FRESHNESS_SECONDS + 0.1
 def api(method, route, body=None, headers=None):
     data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
     request = urllib.request.Request(f"{API}{route}", data=data, method=method)
-    request.add_header("x-agent-fs-tenant", TENANT)
+    request.add_header("x-mindmount-tenant", TENANT)
     if body is not None and not isinstance(body, bytes):
         request.add_header("content-type", "application/json")
     for key, value in (headers or {}).items():
@@ -55,7 +55,7 @@ def request_counts(status_text):
 
 def requests_of(mount):
     """The mount's request counters from its status file."""
-    with open(f"{mount}/.agent-fs/status") as status:
+    with open(f"{mount}/.mindmount/status") as status:
         return request_counts(status.read())
 
 
@@ -73,7 +73,7 @@ def delta(before, after):
 
 
 def errors_of(mount):
-    with open(f"{mount}/.agent-fs/errors") as errors:
+    with open(f"{mount}/.mindmount/errors") as errors:
         return errors.read()
 
 
