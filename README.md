@@ -1,4 +1,9 @@
-# mindmount
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mindmount-dark.svg">
+    <img alt="mindmount" src="docs/assets/mindmount-light.svg" width="360">
+  </picture>
+</p>
 
 A multi-tenant file service for AI agents. Files, folders, and links live in Postgres and
 S3-compatible storage behind one HTTP API that enforces per-path permissions, keeps an audit
