@@ -3,7 +3,7 @@
 A multi-tenant file service for AI agents: an axum HTTP server over Postgres and S3, and a FUSE
 mount (`fuser`) that presents it as a folder. User docs: `README.md`. Designs: `docs/specs/`.
 Implementation plans (historical record; older ones say "run from `apps/mindmount`", which is now
-the repo root): `docs/plans/`.
+the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 
 ## Crates
 
@@ -67,6 +67,8 @@ database, and several worktrees can test at the same time.
   checked-out branch. Stage files by explicit path, never `git add -A` with unrelated local edits
   around. Commit messages: `type(scope): what changed` in plain words, ending with the
   `Co-Authored-By` line Claude Code provides.
+- **Words.** Issues, specs and PRs use the terms in `docs/glossary.md` or plain English. A new
+  term goes into the glossary first. Never name work by item codes (such as `S2` or `MT3`).
 - **Pull requests** follow `.github/pull_request_template.md`: a conventional-commit title and the
   What, Why, Approach and Changes sections, filled in, never left as the template's comments.
 - **Check before changing.** If existing code already does what is asked, say so and ask before
