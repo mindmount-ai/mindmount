@@ -14,6 +14,7 @@
 # Test-only: BENCH_STEP_LIMIT_SECONDS overrides the step watchdog's limit.
 #
 # Exits 0 once every step is logged, failed ones included; non-zero only for a set-up error.
+if ((BASH_VERSINFO[0] < 5)); then echo "run-suite.sh: needs bash 5 (this is bash $BASH_VERSION)" >&2; exit 1; fi
 set -euo pipefail
 suite="$(cd "$(dirname "$0")" && pwd)"
 gen_knowledge="$suite/../fixtures/knowledge/gen.sh"
@@ -97,7 +98,10 @@ node "$suite/metrics.mjs" "$BENCH_METRICS_URL" > /dev/null || fail "the metrics 
 npm_flags=(--offline --no-audit --no-fund --ignore-scripts --loglevel=error --cache "$fixtures/npm-cache")
 [[ $bin_links == 1 ]] || npm_flags+=(--no-bin-links)
 # Checking out a tag detaches HEAD; git's advice about it is noise in the run's output.
-export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=advice.detachedHead GIT_CONFIG_VALUE_0=false
+# Appended to the caller's GIT_CONFIG_* entries, which stay in effect.
+git_config_index=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_$git_config_index=advice.detachedHead" "GIT_CONFIG_VALUE_$git_config_index=false"
+export GIT_CONFIG_COUNT=$((git_config_index + 1))
 
 work=$(mktemp -d)
 step_group=""

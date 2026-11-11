@@ -2,6 +2,7 @@
 # Builds the fixtures folder run-suite.sh reads (BENCH_FIXTURES_DIR): the npm lockfiles, an npm
 # cache warmed for both lockfiles, and the git repository. The only step that uses the network.
 # Usage: prepare.sh DEST     (BENCH_SMOKE=1: the smoke npm pair and the generated git repository)
+if ((BASH_VERSINFO[0] < 5)); then echo "prepare.sh: needs bash 5 (this is bash $BASH_VERSION)" >&2; exit 1; fi
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 

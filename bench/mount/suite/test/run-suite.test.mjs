@@ -19,7 +19,6 @@ const SETTLE_READ_GAP_MS = 450;
 let scratch;
 let fixtures;
 let metrics;
-const logs = {};
 
 function startMetrics() {
   let count = 0;
@@ -129,7 +128,6 @@ test("grep scenario logs every step at both places", async () => {
   const result = await run(suiteEnv(places, { BENCH_SCENARIOS: "grep", BENCH_KNOWLEDGE_FILES: "200" }));
   assert.equal(result.code, 0, result.stderr);
   const steps = readLog(places.log);
-  logs.grep = steps;
   assert.equal(steps.length, 8);
   for (const step of steps) {
     assert.equal(step.scenario, "grep");
@@ -148,7 +146,6 @@ test("git scenario on a smoke repository", async () => {
   const result = await run(suiteEnv(places, { BENCH_SCENARIOS: "git" }));
   assert.equal(result.code, 0, result.stderr);
   const steps = readLog(places.log);
-  logs.git = steps;
   for (const place of ["local", "mount"]) {
     for (const name of ["git clone", "git status", "git checkout", "rm -rf the clone"]) {
       assert.equal(entry(steps, name, place)?.exit_code, 0, `${name} (${place}): ${result.stderr}`);
@@ -160,6 +157,29 @@ test("an empty clone fails the clone step", async () => {
   const places = freshPlaces();
   const result = await run(suiteEnv(places, { BENCH_SCENARIOS: "git", BENCH_GIT_REF: "smoke-empty" }));
   assert.equal(result.code, 0, result.stderr);
+  const steps = readLog(places.log);
+  for (const place of ["local", "mount"]) {
+    assert.equal(entry(steps, "git clone", place).exit_code, 1);
+    assert.equal(entry(steps, "git status", place).skipped, true);
+  }
+});
+
+test("a clone without exactly one pack fails the clone step", async () => {
+  const places = freshPlaces();
+  // A post-checkout hook, which git runs at the end of a clone, adds a second pack file.
+  const hooks = path.join(places.root, "hooks");
+  mkdirSync(hooks);
+  writeScript(path.join(hooks, "post-checkout"), ": > .git/objects/pack/pack-extra.pack");
+  const result = await run(
+    suiteEnv(places, {
+      BENCH_SCENARIOS: "git",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.hooksPath",
+      GIT_CONFIG_VALUE_0: hooks,
+    }),
+  );
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stderr, /2 pack files/);
   const steps = readLog(places.log);
   for (const place of ["local", "mount"]) {
     assert.equal(entry(steps, "git clone", place).exit_code, 1);
@@ -179,7 +199,7 @@ test("a failed step skips the rest of its scenario at that place", async () => {
   }
 });
 
-const TIMED_NPM_FLAGS = ["--offline", "--no-audit", "--no-fund", "--ignore-scripts"];
+const TIMED_NPM_FLAGS = ["--offline", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"];
 
 async function npmCalls(binLinks) {
   const places = freshPlaces();
@@ -250,9 +270,11 @@ test("a hung step is failed by the watchdog", async () => {
   }
 });
 
-test("suite step names match the report", () => {
-  assert.ok(logs.grep && logs.git, "runs after the grep and git scenario tests");
-  const { text } = buildReport({}, [...logs.grep, ...logs.git], { gate: true });
+test("suite step names match the report", async () => {
+  const places = freshPlaces();
+  const result = await run(suiteEnv(places, { BENCH_SCENARIOS: "git,grep" }));
+  assert.equal(result.code, 0, result.stderr);
+  const { text } = buildReport({}, readLog(places.log), { gate: true });
   const gateTable = text.slice(text.indexOf("## Gate"));
   for (const [name, { scenario }] of Object.entries(GATES)) {
     if (scenario !== "git" && scenario !== "grep") continue;
