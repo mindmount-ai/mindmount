@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Lints and unit-tests the Linux-only mount code (adapter, runner, `mindmount mount`) in a
-# Linux container, so macOS hosts never build for Linux natively. The core's own tests need
-# Docker (testcontainers) and run on the host, so only the adapter and runner tests run here.
+# For non-Linux hosts (macOS) only. Lints and unit-tests the Linux-only mount code (adapter,
+# runner, `mindmount mount`) in a Linux container, so macOS hosts never build for Linux
+# natively. A Linux host runs the same clippy and CLI tests natively instead (see AGENTS.md), as
+# CI's check job does. The core's own tests need Docker (testcontainers) and run on the host, so
+# only the adapter and runner tests run here.
 # Build caches live in two named Docker volumes; remove them with:
 #   docker volume rm mindmount-linux-target mindmount-linux-registry
 set -euo pipefail

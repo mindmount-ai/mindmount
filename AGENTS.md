@@ -22,7 +22,9 @@ the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace                       # needs Docker (testcontainers)
-docker/dev/linux-check.sh                    # Linux-only mount code: clippy --features mount + adapter/runner/CLI tests
+cargo clippy --locked --workspace --all-targets --features mindmount-cli/mount -- -D warnings   # Linux host: mount feature lint
+cargo test --locked -p mindmount-cli --features mount                                       # Linux host: CLI with the mount
+docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the two above, in a Linux container
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min)
 cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
@@ -44,8 +46,12 @@ database, and several worktrees can test at the same time.
 - **Once per task:** the whole `it` binary of each crate you changed (`-p <crate> --test it`).
 - **When SQL or a migration changes:** also `cargo test -p mindmount-server --test query_plans`.
   It loads a large data set, so skip it when no SQL changed.
-- **Before a PR, once:** `cargo test --workspace`, plus `linux-check.sh` and `mount-e2e/run.sh`
-  when mount code or mount behaviour changed.
+- **Before a PR, once:** `cargo test --workspace`, plus, when mount code or mount behaviour
+  changed, the Linux-only mount code check and `mount-e2e/run.sh`. On a Linux host that check is
+  the mount-feature `cargo clippy` and `cargo test -p mindmount-cli --features mount` above, run
+  natively (`cargo test --workspace` already runs the adapter and runner tests there). On a
+  non-Linux host (macOS) it is `linux-check.sh`, which compiles and tests that code in a
+  container, as CI's check job does natively.
 - **Reviewers** read the reported test output. They run a focused test only for a specific doubt,
   never the whole suite.
 - **Test threads:** keep the default (one per CPU). On a 1-vCPU box, 4 threads cut the server `it`
@@ -54,7 +60,7 @@ database, and several worktrees can test at the same time.
 ## Rules
 
 - **Never mount the file system on the macOS host.** Mount code runs only in Linux containers:
-  `linux-check.sh` for lint and unit tests, `mount-e2e/run.sh` for real mounts, the playground for
+  `linux-check.sh` for lint and unit tests (on a non-Linux host), `mount-e2e/run.sh` for real mounts, the playground for
   manual tries. Build Linux code in Docker, not natively on the Mac.
 - **Docker hygiene.** Use throwaway compose projects with their own database, never a shared one.
   Never run a global `docker system prune` / `volume prune`; remove by project (`down -v`) or by id.
