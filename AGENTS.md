@@ -74,7 +74,7 @@ database, and several worktrees can test at the same time.
   around. Commit messages: `type(scope): what changed` in plain words, ending with the
   `Co-Authored-By` line Claude Code provides.
 - **Words.** Issues, specs and PRs use the terms in `docs/glossary.md` or plain English. A new
-  term goes into the glossary first. Never name work by item codes (such as `S2` or `MT3`).
+  internal term goes into the glossary first; industry terms (JWT, ACL, FUSE, …) do not. Never name work by item codes (such as `S2` or `MT3`).
 - **Pull requests** follow `.github/pull_request_template.md`: a conventional-commit title and the
   What, Why, Approach and Changes sections, filled in, never left as the template's comments.
 - **Check before changing.** If existing code already does what is asked, say so and ask before
