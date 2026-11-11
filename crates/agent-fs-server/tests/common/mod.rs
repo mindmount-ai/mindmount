@@ -141,6 +141,17 @@ impl TestApp {
             .unwrap();
     }
 
+    /// Runs `sql` as the table owner and returns its first column as text, one entry per row.
+    /// `$1` is this test's tenant UUID.
+    pub async fn owner_texts(&self, sql: &str) -> Vec<String> {
+        let tenant = self.tenant_id().await;
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(tenant)
+            .fetch_all(self.owner_pool().await)
+            .await
+            .unwrap()
+    }
+
     /// Owner SQL without parameters (`ANALYZE`, DDL).
     #[allow(dead_code)] // used by the query_plans and bench binaries
     pub async fn owner_raw(&self, sql: &'static str) {
@@ -287,13 +298,23 @@ impl TestApp {
         .unwrap();
     }
 
-    /// A one-byte file (`x`) that inherits the root's carrier, written directly: no audit row,
-    /// no version history.
+    /// A one-byte file (`x`) that inherits the root's carrier, written directly with its
+    /// current version row: no audit row, so the version is not listed.
     pub async fn db_insert_file(&self, path: &str) {
         let tenant = self.tenant_id().await;
         sqlx::query(
-            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-             SELECT $1, $2, 'file', acl_node_id, 'x', sha256('x'::bytea), 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
+            "WITH file AS (
+                 INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256,
+                                    size_bytes, current_version_id, created_by, modified_by)
+                 SELECT $1, $2, 'file', acl_node_id, 'x', sha256('x'::bytea), 1, gen_random_uuid(),
+                        't', 't'
+                 FROM nodes WHERE tenant_id = $1 AND path = '/'
+                 RETURNING id, acl_node_id, current_version_id)
+             INSERT INTO versions (tenant_id, id, node_id, change_id, acl_node_id, content_sha256,
+                                   size_bytes)
+             SELECT $1, current_version_id, id, nextval('changes_id_seq'), acl_node_id,
+                    sha256('x'::bytea), 1
+             FROM file",
         )
         .bind(tenant)
         .bind(path)
@@ -523,24 +544,6 @@ pub async fn wait_until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>
     }
 }
 
-/// Waits until a statement that starts with `statement_prefix` waits on a lock. The probe
-/// connects as the app role, which sees the query text of the server's sessions.
-pub async fn wait_for_lock_waiter(app: &TestApp, statement_prefix: &str) {
-    let what = format!("a `{statement_prefix}` statement waiting on a lock");
-    wait_until(&what, async || {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock' AND starts_with(ltrim(query), $1)",
-        )
-        .bind(statement_prefix)
-        .fetch_one(app.state.db.pool())
-        .await
-        .unwrap();
-        (waiting > 0).then_some(())
-    })
-    .await;
-}
-
 /// Waits until some backend waits on a lock held by `blocker_pid`, the test's own blocking
 /// transaction. Unlike a statement-text probe, this cannot see a waiter of another test that
 /// runs at the same time (`pg_stat_activity` lists every session of the role).
@@ -570,4 +573,72 @@ pub async fn assert_refused(response: reqwest::Response, status: u16, code: Erro
         .unwrap_or_else(|parse| panic!("not an error body ({parse}): {text}"));
     assert_eq!(error.code, code, "{text}");
     error
+}
+
+/// The table that holds object `key` in this test's tenant, if any: `versions`,
+/// `object_uploads` or `object_deletes`.
+#[allow(dead_code)] // each test binary uses a different part of the helpers
+pub async fn object_owner(app: &TestApp, key: &str) -> Option<&'static str> {
+    let tenant = app.tenant_id().await;
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT 'versions' FROM versions WHERE tenant_id = $1 AND object_key = $2
+         UNION ALL SELECT 'object_uploads' FROM object_uploads WHERE tenant_id = $1 AND object_key = $2
+         UNION ALL SELECT 'object_deletes' FROM object_deletes WHERE tenant_id = $1 AND object_key = $2
+         LIMIT 1",
+    )
+    .bind(tenant)
+    .bind(key)
+    .fetch_optional(app.owner_pool().await)
+    .await
+    .unwrap();
+    ["versions", "object_uploads", "object_deletes"]
+        .into_iter()
+        .find(|table| owner.as_deref() == Some(*table))
+}
+
+/// The ownership rules of versions and objects, checked as the table owner in this test's
+/// tenant. Each query names the rows that break its rule.
+#[allow(dead_code)] // each test binary uses a different part of the helpers
+const REFERENCE_CHECKS: [(&str, &str); 4] = [
+    (
+        "an object key is in two of versions, object_uploads and object_deletes",
+        "SELECT object_key FROM (
+             SELECT object_key FROM versions WHERE tenant_id = $1 AND object_key IS NOT NULL
+             UNION ALL SELECT object_key FROM object_uploads WHERE tenant_id = $1
+             UNION ALL SELECT object_key FROM object_deletes WHERE tenant_id = $1) keys
+         GROUP BY object_key HAVING count(*) > 1",
+    ),
+    (
+        "a file's current_version_id names no version row of that file, or one holding text",
+        "SELECT n.path FROM nodes n
+         LEFT JOIN versions v ON v.tenant_id = n.tenant_id AND v.id = n.current_version_id
+         WHERE n.tenant_id = $1 AND n.kind = 'file'
+           AND (v.id IS NULL OR v.node_id <> n.id OR v.content IS NOT NULL)",
+    ),
+    (
+        "a non-current version holds neither an object nor text",
+        "SELECT v.id::text FROM versions v
+         LEFT JOIN nodes n ON n.tenant_id = v.tenant_id AND n.id = v.node_id
+         WHERE v.tenant_id = $1 AND n.current_version_id IS DISTINCT FROM v.id
+           AND v.object_key IS NULL AND v.content IS NULL",
+    ),
+    (
+        "a file's content is NULL but its current version has no object, or the reverse",
+        "SELECT n.path FROM nodes n
+         JOIN versions v ON v.tenant_id = n.tenant_id AND v.id = n.current_version_id
+         WHERE n.tenant_id = $1 AND n.kind = 'file'
+           AND (n.content IS NULL) <> (v.object_key IS NOT NULL)",
+    ),
+];
+
+/// Asserts the ownership invariant (spec "The invariant and its guard"): each object key in
+/// at most one owner table, every file's current version present and textless, every kept
+/// version holding its content, and a file's inline text present exactly when its current
+/// version has no object.
+#[allow(dead_code)] // each test binary uses a different part of the helpers
+pub async fn assert_references_intact(app: &TestApp) {
+    for (rule, sql) in REFERENCE_CHECKS {
+        let broken = app.owner_texts(sql).await;
+        assert!(broken.is_empty(), "{rule}: {broken:?}");
+    }
 }

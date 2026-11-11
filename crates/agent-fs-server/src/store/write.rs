@@ -7,22 +7,20 @@ use agent_fs_proto::types::{EntryMeta, NodeKind};
 use sqlx::PgConnection;
 
 use super::access::{Readable, readable_carrier_ids};
-use super::audit::{
-    ChangeOp, ChangeRecord, RequestContext, SnapshotRecord, record_change, record_snapshot,
-};
-use super::blob_rows::claim_blob;
+use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::external_key::{ensure_external_key_free, external_key_violation};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, fetch_node, locked_version};
+use super::objects::{NewVersion, insert_versions, retire_current_versions};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
 use crate::auth::Caller;
-use crate::blobs::{BlobKey, BlobStore};
-use crate::error::{AppError, AppResult, DbContext, error_chain};
+use crate::blobs::BlobKey;
+use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::{Sha256, TenantId, VersionId};
 use crate::store::operation::Operation;
 
 /// One file write, as `commit_write` and `write_locked` take it.
@@ -79,8 +77,6 @@ impl WriteKind {
 pub struct WriteOutcome {
     pub node: NodeRow,
     pub created: bool,
-    /// Our uploaded object when an identical blob already existed; delete it after commit.
-    pub orphaned_upload: Option<BlobKey>,
 }
 
 impl WriteOutcome {
@@ -225,7 +221,7 @@ async fn remember_write(
 }
 
 /// Writes `write` in one locked transaction: the route and write checks, the precondition,
-/// the content, its audit row and snapshot, and the answer under the request's idempotency
+/// the content, its audit row and version, and the answer under the request's idempotency
 /// key. The caller must hold `fs:write`.
 pub async fn commit_write(
     state: &AppState,
@@ -233,6 +229,7 @@ pub async fn commit_write(
     write: &WriteRequest<'_>,
 ) -> AppResult<WriteOutcome> {
     let retention = state.config.jobs.idempotency_retention;
+    let grace = state.config.jobs.object_delete_grace;
     let target = LockPath {
         path: write.path,
         follow: FollowFinal::Yes,
@@ -246,7 +243,7 @@ pub async fn commit_write(
             Box::pin(async move {
                 let mut access = op.access();
                 access.check_single_file_write(tx, resolved).await?;
-                let outcome = write_locked(tx, op, write, resolved).await?;
+                let outcome = write_locked(tx, op, write, resolved, grace).await?;
                 remember_write(
                     tx, op.tenant, &op.ctx, &outcome, write.path, write.kind, retention,
                 )
@@ -272,53 +269,46 @@ async fn reject_implicit_folder(
     reject_nodes_below(resolved, below.as_ref(), &readable)
 }
 
-/// The write's content as the node row stores it.
+/// The write's content as the node row and its version store it.
 struct StoredContent<'a> {
-    /// The text, for inline content.
+    /// The new version's id, made here so that the node row can name it before the
+    /// version row is inserted.
+    version_id: VersionId,
+    /// The text, for inline content; it lives on the node while the version is current.
     inline_text: Option<&'a str>,
-    /// The claimed blob's digest, for blob content.
-    blob_sha: Option<Sha256>,
+    /// The uploaded object, for blob content; the new version owns it.
+    object_key: Option<&'a BlobKey>,
     sha: Sha256,
     size: i64,
-    /// Our upload, when an identical blob already existed; deleted after commit.
-    orphaned_upload: Option<BlobKey>,
 }
 
-/// Claims the blob of blob content (an identical existing blob wins); inline content needs
-/// nothing stored yet.
-async fn store_content<'a>(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    content: &'a Ingested,
-) -> AppResult<StoredContent<'a>> {
-    let sha = content.sha256;
-    let size = i64::try_from(content.size)
-        .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
-    let (inline_text, blob_sha, orphaned_upload) = match &content.stored {
-        Stored::Inline(text) => (Some(text.as_str()), None, None),
-        Stored::Blob(uploaded) => {
-            let used = claim_blob(conn, tenant, &sha, uploaded, size).await?;
-            let orphan = (used != *uploaded).then(|| uploaded.clone());
-            (None, Some(sha), orphan)
-        }
-    };
-    Ok(StoredContent {
-        inline_text,
-        blob_sha,
-        sha,
-        size,
-        orphaned_upload,
-    })
+impl<'a> StoredContent<'a> {
+    fn of(content: &'a Ingested) -> AppResult<Self> {
+        let size = i64::try_from(content.size).map_err(|_| {
+            AppError::too_large("file size does not fit in a signed 64-bit integer")
+        })?;
+        let (inline_text, object_key) = match &content.stored {
+            Stored::Inline(text) => (Some(text.as_str()), None),
+            Stored::Blob(uploaded) => (None, Some(uploaded)),
+        };
+        Ok(Self {
+            version_id: VersionId::new_v4(),
+            inline_text,
+            object_key,
+            sha: content.sha256,
+            size,
+        })
+    }
 }
 
 /// The columns a new file's row is inserted with. The single-file and the batch insert both
 /// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
 /// the two agree on the values too.
 pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, external_key, \
-     content, blob_sha256, content_sha256, size_bytes, media_type, metadata, created_by, modified_by";
+     content, current_version_id, content_sha256, size_bytes, media_type, metadata, created_by, modified_by";
 
 /// Updates the file `existing`, or inserts a new one at the physical path, with the write's
-/// content and attributes. Returns the node's id.
+/// content and attributes and the content's version as its current one. Returns the node's id.
 async fn upsert_node(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -331,7 +321,7 @@ async fn upsert_node(
     let written: Result<NodeId, sqlx::Error> = match existing {
         Some(id) => {
             sqlx::query_scalar(
-                "UPDATE nodes SET content = $3, blob_sha256 = $4, content_sha256 = $5, size_bytes = $6,
+                "UPDATE nodes SET content = $3, current_version_id = $4, content_sha256 = $5, size_bytes = $6,
                         media_type = coalesce($7, media_type), metadata = coalesce($8, metadata),
                         external_key = coalesce($9, external_key),
                         version = version + 1, modified_by = $10, modified_at = now()
@@ -340,7 +330,7 @@ async fn upsert_node(
             .bind(tenant)
             .bind(id)
             .bind(content.inline_text)
-            .bind(content.blob_sha)
+            .bind(content.version_id)
             .bind(content.sha)
             .bind(content.size)
             .bind(&write.media_type)
@@ -361,7 +351,7 @@ async fn upsert_node(
             .bind(resolved.carrier_id)
             .bind(&write.external_key)
             .bind(content.inline_text)
-            .bind(content.blob_sha)
+            .bind(content.version_id)
             .bind(content.sha)
             .bind(content.size)
             .bind(&write.media_type)
@@ -376,11 +366,15 @@ async fn upsert_node(
     })
 }
 
+/// The write once its path is locked: the precondition, the node row, its audit row and its
+/// new current version. The file's previous version is kept when its folder keeps versions,
+/// and otherwise deleted with its object queued after `grace`.
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
     op: &Operation,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
+    grace: Duration,
 ) -> AppResult<WriteOutcome> {
     let existing = match &resolved.node {
         Some(node) if node.kind != NodeKind::File => {
@@ -397,7 +391,15 @@ pub(crate) async fn write_locked(
         ensure_external_key_free(conn, op.tenant, key, &resolved.physical).await?;
     }
 
-    let content = store_content(conn, op.tenant, write.content).await?;
+    let content = StoredContent::of(write.content)?;
+    if let Some((id, _)) = existing {
+        let (kept, dropped) = if resolved.keeps_snapshots {
+            (vec![id], Vec::new())
+        } else {
+            (Vec::new(), vec![id])
+        };
+        retire_current_versions(conn, op.tenant, &kept, &dropped, grace).await?;
+    }
     let node_id = upsert_node(
         conn,
         op.tenant,
@@ -424,40 +426,18 @@ pub(crate) async fn write_locked(
         ),
     )
     .await?;
-    if resolved.keeps_snapshots {
-        record_snapshot(
-            conn,
-            op.tenant,
-            &SnapshotRecord {
-                change_id,
-                node_id,
-                carrier_id: node.carrier_id,
-                content: content.inline_text,
-                blob_sha256: content.blob_sha,
-                content_sha256: content.sha,
-                size_bytes: content.size,
-            },
-        )
-        .await?;
-    }
+    let version = NewVersion {
+        id: content.version_id,
+        node_id,
+        change_id,
+        carrier_id: node.carrier_id,
+        object_key: content.object_key,
+        content_sha256: content.sha,
+        size_bytes: content.size,
+    };
+    insert_versions(conn, op.tenant, &[version]).await?;
     Ok(WriteOutcome {
         node,
         created: existing.is_none(),
-        orphaned_upload: content.orphaned_upload,
     })
-}
-
-/// Deletes an upload no committed node references: the commit reused an identical blob, or
-/// the write was refused and rolled back. The key is this request's own (`for_new_blob`), so
-/// no other write can point at it.
-pub(crate) fn delete_orphaned_upload(blobs: std::sync::Arc<dyn BlobStore>, orphan: BlobKey) {
-    tokio::spawn(async move {
-        if let Err(error) = blobs.delete(&orphan).await {
-            tracing::warn!(
-                error = %error_chain(&error),
-                key = orphan.as_str(),
-                "failed to delete an upload no committed node references; the orphan sweep will remove it"
-            );
-        }
-    });
 }

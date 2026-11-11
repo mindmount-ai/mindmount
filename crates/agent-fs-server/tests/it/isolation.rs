@@ -645,11 +645,12 @@ async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
         .await
         .unwrap();
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let key = sqlx::query_scalar("SELECT object_key FROM blobs WHERE sha256 = sha256($1)")
-        .bind(vec![fill; BLOB_SIZE])
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let key =
+        sqlx::query_scalar("SELECT object_key FROM versions WHERE content_sha256 = sha256($1)")
+            .bind(vec![fill; BLOB_SIZE])
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.rollback().await.unwrap();
     key
 }

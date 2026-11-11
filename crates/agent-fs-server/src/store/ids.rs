@@ -1,4 +1,4 @@
-//! Server-side typed values: the resolved tenant and a content digest.
+//! Server-side typed values: the resolved tenant, a version row's id and a content digest.
 
 use std::fmt;
 
@@ -27,6 +27,18 @@ impl TenantId {
 impl fmt::Display for TenantId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
+    }
+}
+
+/// A `versions` row's id. The server makes it (`new_v4`) before the write statement, so the
+/// node's `current_version_id` and the version row it names are written together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
+#[sqlx(transparent)]
+pub struct VersionId(Uuid);
+
+impl VersionId {
+    pub fn new_v4() -> Self {
+        Self(Uuid::new_v4())
     }
 }
 

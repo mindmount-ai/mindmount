@@ -49,13 +49,13 @@ async fn tree_walks_the_folder_breadth_first() {
 }
 
 #[tokio::test]
-async fn versions_names_the_file_even_without_snapshots() {
+async fn versions_names_the_file_and_its_current_version_without_a_policy() {
     let app = TestApp::spawn().await;
     let fs = root(&app);
     let written = fs.put(&p("/v.md"), "one", None).await.unwrap();
     let versions = fs.versions(&p("/v.md"), None).await.unwrap();
     assert_eq!(Some(versions.node_id), written.node_id);
-    assert!(versions.versions.is_empty());
+    assert_eq!(versions.versions.len(), 1, "the current version");
 }
 
 #[tokio::test]

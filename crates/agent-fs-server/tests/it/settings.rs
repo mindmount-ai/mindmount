@@ -47,7 +47,7 @@ async fn admin_sets_inline_limit_and_writes_follow_it() {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let is_blob: bool =
-        sqlx::query_scalar("SELECT blob_sha256 IS NOT NULL FROM nodes WHERE path = '/long.md'")
+        sqlx::query_scalar("SELECT content IS NULL FROM nodes WHERE path = '/long.md'")
             .fetch_one(&mut *tx)
             .await
             .unwrap();

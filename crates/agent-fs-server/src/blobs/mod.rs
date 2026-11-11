@@ -1,7 +1,7 @@
 mod s3;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -13,17 +13,20 @@ use crate::error::AppError;
 use crate::store::ids::TenantId;
 pub use s3::S3BlobStore;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// An object's key, as stored in `versions.object_key` and the upload and delete tables.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, sqlx::Type)]
+#[sqlx(transparent)]
 pub struct BlobKey(String);
 
-/// Where a tenant's blob objects live (no trailing slash): the orphan sweep lists it.
+/// Where a tenant's blob objects live (no trailing slash): every key `for_new_blob` makes for
+/// the tenant starts with it.
 pub fn tenant_blob_prefix(prefix: &str, tenant: TenantId) -> String {
     format!("{prefix}/tenants/{tenant}/blobs")
 }
 
 impl BlobKey {
-    /// A fresh random key, in object storage's canonical form, so the key a listing returns
-    /// is the key stored. Content is addressed by the `blobs` table, not by the key.
+    /// A fresh random key, in object storage's canonical form, so the key stored is the key
+    /// object storage names. Each key belongs to one version; `content_sha256` is not a key.
     pub fn for_new_blob(prefix: &str, tenant: TenantId) -> Self {
         let raw = format!("{}/{}", tenant_blob_prefix(prefix, tenant), Uuid::new_v4());
         Self(object_store::path::Path::from(raw).to_string())
@@ -68,7 +71,6 @@ impl From<BlobError> for AppError {
 }
 
 pub type ByteStream = BoxStream<'static, Result<Bytes, BlobError>>;
-pub type BlobKeyStream = BoxStream<'static, Result<BlobKey, BlobError>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
@@ -88,6 +90,10 @@ pub trait BlobUpload: Send {
     async fn abort(self: Box<Self>) -> Result<(), BlobError>;
 }
 
+/// The largest object one S3 `CopyObject` copies (5 GiB); S3 refuses a larger source, so
+/// restore checks a version's size against it before calling `copy`.
+pub const COPY_OBJECT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
 /// What one `DeleteObjects` request accepts; `delete_many` takes at most this many keys.
 pub const MAX_KEYS_PER_DELETE: usize = 1_000;
 
@@ -106,9 +112,6 @@ pub trait BlobStore: Send + Sync {
     /// `BlobError::NotFound`.
     async fn copy(&self, from: &BlobKey, to: &BlobKey) -> Result<(), BlobError>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError>;
-    /// Keys under `prefix` (no trailing slash) last modified before `older_than`, as a stream:
-    /// a bucket can hold more keys than fit in memory, so the caller consumes them as listed.
-    fn list_older_than(&self, prefix: &str, older_than: SystemTime) -> BlobKeyStream;
 }
 
 pub fn build_blob_store(

@@ -257,9 +257,14 @@ async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
     // it, and the batch's insert then waits on the unique index until the writer commits.
     let mut racer = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256, size_bytes, created_by, modified_by)
-         SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', sha256('x'::bytea), 1, 'racer', 'racer'
-         FROM nodes WHERE path = '/'",
+        "WITH file AS (
+             INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256, size_bytes, current_version_id, created_by, modified_by)
+             SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', sha256('x'::bytea), 1, gen_random_uuid(), 'racer', 'racer'
+             FROM nodes WHERE path = '/'
+             RETURNING tenant_id, id, acl_node_id, current_version_id)
+         INSERT INTO versions (tenant_id, id, node_id, change_id, acl_node_id, content_sha256, size_bytes)
+         SELECT tenant_id, current_version_id, id, nextval('changes_id_seq'), acl_node_id, sha256('x'::bytea), 1
+         FROM file",
     )
     .execute(&mut *racer)
     .await
@@ -306,12 +311,14 @@ async fn external_keys_upsert_only_at_the_same_path() {
 const PARITY_MEDIA_TYPE: &str = "text/markdown";
 const PARITY_METADATA: &str = r#"{"k":1}"#;
 
-/// The node row at `path` without the columns that name the node or the time it was written.
+/// The node row at `path` without the columns that name the node, its current version
+/// (random per write) or the time it was written.
 async fn stored_row(app: &TestApp, path: &str) -> serde_json::Value {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
-        "SELECT to_jsonb(n) - ARRAY['id', 'path', 'name', 'created_at', 'modified_at']
+        "SELECT to_jsonb(n) - ARRAY['id', 'path', 'name', 'current_version_id', 'created_at',
+                                    'modified_at']
          FROM nodes n WHERE n.path = $1",
     )
     .bind(path)
@@ -375,20 +382,21 @@ async fn a_batch_stores_the_same_rows_as_a_put() {
     );
 }
 
-/// The snapshots under `folder`: each file's name below it, its content and sizes, and
-/// whether the row points at the file's node, carrier and audit row.
-async fn snapshotted(app: &TestApp, folder: &str) -> serde_json::Value {
+/// The versions under `folder`, oldest first per file: each file's name below it, its kept
+/// text, whether it has no object, its digest and size, whether it is the file's current
+/// version, and whether the row points at the file's node, carrier and audit row.
+async fn versioned(app: &TestApp, folder: &str) -> serde_json::Value {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
         "SELECT jsonb_agg(jsonb_build_array(
-                    substr(c.path, length($1) + 1), s.content, s.blob_sha256 IS NULL,
-                    encode(s.content_sha256, 'hex'), s.size_bytes,
-                    s.node_id = c.node_id, s.acl_node_id = n.acl_node_id)
-                ORDER BY c.path)
-         FROM snapshots s
-         JOIN changes c ON c.id = s.change_id
-         JOIN nodes n ON n.id = s.node_id
+                    substr(c.path, length($1) + 1), v.content, v.object_key IS NULL,
+                    encode(v.content_sha256, 'hex'), v.size_bytes, n.current_version_id = v.id,
+                    v.node_id = c.node_id, v.acl_node_id = n.acl_node_id)
+                ORDER BY c.path, c.id)
+         FROM versions v
+         JOIN changes c ON c.id = v.change_id
+         JOIN nodes n ON n.id = v.node_id
          WHERE c.path LIKE $1 || '%'",
     )
     .bind(folder)
@@ -397,33 +405,41 @@ async fn snapshotted(app: &TestApp, folder: &str) -> serde_json::Value {
     .unwrap()
 }
 
-/// A batch writes its snapshots in one statement; each row must still be the one a `PUT`
-/// stores, and only for the items whose anchor keeps snapshots.
+/// A batch writes its versions in one statement; each row must still be the one a `PUT`
+/// stores, and an overwrite keeps the old version only for the items whose anchor keeps
+/// versions.
 #[tokio::test]
-async fn a_batch_stores_the_same_snapshots_as_puts() {
+async fn a_batch_stores_the_same_versions_as_puts() {
     let app = TestApp::spawn().await;
     app.anchor("/put", Some(true)).await;
     app.anchor("/batch", Some(true)).await;
-    app.root().seed_text("/put/a.md", "alpha").await;
-    app.root().seed_text("/put/b.md", "beta").await;
-    let response = batch(
-        &app,
-        vec![
-            item("/batch/a.md", "alpha"),
-            item("/plain.md", "no snapshot"),
-            item("/batch/b.md", "beta"),
-        ],
-    )
-    .await;
-    assert_eq!(response.status(), 200);
-    let batched = snapshotted(&app, "/batch/").await;
-    assert_eq!(batched.as_array().map(Vec::len), Some(2), "{batched}");
-    assert_eq!(snapshotted(&app, "/put/").await, batched);
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 4);
+    for round in ["1", "2"] {
+        app.root()
+            .seed_text("/put/a.md", &format!("alpha{round}"))
+            .await;
+        app.root()
+            .seed_text("/put/b.md", &format!("beta{round}"))
+            .await;
+        let response = batch(
+            &app,
+            vec![
+                item("/batch/a.md", &format!("alpha{round}")),
+                item("/plain.md", &format!("unversioned{round}")),
+                item("/batch/b.md", &format!("beta{round}")),
+            ],
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+    }
+    let batched = versioned(&app, "/batch/").await;
+    assert_eq!(batched.as_array().map(Vec::len), Some(4), "{batched}");
+    assert_eq!(versioned(&app, "/put/").await, batched);
+    assert_eq!(count(&app, "SELECT count(*) FROM versions").await, 9);
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
-async fn acl_links_and_snapshots_apply_per_item() {
+async fn acl_and_links_apply_per_item() {
     let app = TestApp::spawn().await;
     app.db_insert_anchor("/projects/p-1").await;
     app.root().seed_text("/projects/p-1/t.md", "x").await;
@@ -464,7 +480,11 @@ async fn acl_links_and_snapshots_apply_per_item() {
         .await,
         1
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 1);
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM versions").await,
+        3,
+        "every file has its current version"
+    );
 }
 
 #[tokio::test]

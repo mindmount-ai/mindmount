@@ -137,7 +137,7 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
         count(&app, "SELECT count(*) FROM changes WHERE op = 'edit'").await,
         1
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 2);
+    assert_eq!(count(&app, "SELECT count(*) FROM versions").await, 2);
 }
 
 #[tokio::test]

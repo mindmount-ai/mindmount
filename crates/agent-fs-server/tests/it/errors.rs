@@ -73,9 +73,14 @@ async fn a_failing_query_names_the_store_function_that_ran_it() {
 async fn a_bad_stored_path_is_an_internal_error_at_load() {
     let app = TestApp::spawn().await;
     app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256, size_bytes, created_by, modified_by)
-         SELECT $1, 'no-leading-slash', 'file', acl_node_id, 'bad:1', 'x', sha256('x'::bytea), 1, 't', 't'
-         FROM nodes WHERE tenant_id = $1 AND path = '/'",
+        "WITH file AS (
+             INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256, size_bytes, current_version_id, created_by, modified_by)
+             SELECT $1, 'no-leading-slash', 'file', acl_node_id, 'bad:1', 'x', sha256('x'::bytea), 1, gen_random_uuid(), 't', 't'
+             FROM nodes WHERE tenant_id = $1 AND path = '/'
+             RETURNING id, acl_node_id, current_version_id)
+         INSERT INTO versions (tenant_id, id, node_id, change_id, acl_node_id, content_sha256, size_bytes)
+         SELECT $1, current_version_id, id, nextval('changes_id_seq'), acl_node_id, sha256('x'::bytea), 1
+         FROM file",
     )
     .await;
     let request = LookupRequest {

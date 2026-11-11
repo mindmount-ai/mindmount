@@ -38,3 +38,4 @@ mod search;
 mod settings;
 mod tenancy;
 mod tree;
+mod versions;

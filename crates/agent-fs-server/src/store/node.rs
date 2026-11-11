@@ -7,12 +7,15 @@ use sqlx::{FromRow, PgConnection, Row};
 
 use crate::error::{AppResult, DbContext};
 use crate::store::access::Perm;
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::{Sha256, TenantId, VersionId};
 
 /// Every node column except `content`, plus the link target's path, carrier and kind.
-/// Content is fetched only when a file body is actually read.
+/// Content is fetched only when a file body is actually read. `blob_version_id` tells a blob
+/// file from an inline one without a join: a file's `content` is NULL exactly when its
+/// current version holds an object, and the NULL test reads the null bitmap, not the text.
 pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
-     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
+     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, \
+     CASE WHEN n.content IS NULL THEN n.current_version_id END AS blob_version_id, n.content_sha256, n.size_bytes, n.media_type, \
      n.version, n.snapshots, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
 
 pub const NODE_FROM: &str =
@@ -72,8 +75,9 @@ pub struct NodeRow {
     pub carrier_id: CarrierId,
     /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
-    /// For a blob file, the digest naming its blob; `None` for inline content.
-    pub blob_sha256: Option<Sha256>,
+    /// For a blob file, its current version, which owns the object; `None` for inline
+    /// content and for other kinds.
+    pub blob_version_id: Option<VersionId>,
     /// For a file, the SHA-256 of its content.
     pub content_sha256: Option<Sha256>,
     /// For a file, the content's length in bytes.
@@ -103,7 +107,7 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             traverse: row.try_get("traverse")?,
             carrier_id: row.try_get("acl_node_id")?,
             external_key: row.try_get("external_key")?,
-            blob_sha256: row.try_get("blob_sha256")?,
+            blob_version_id: row.try_get("blob_version_id")?,
             content_sha256: row.try_get("content_sha256")?,
             size_bytes: row.try_get("size_bytes")?,
             media_type: row.try_get("media_type")?,

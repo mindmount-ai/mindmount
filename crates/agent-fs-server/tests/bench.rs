@@ -42,17 +42,25 @@ const NEIGHBOUR_TENANTS: &str =
     "(SELECT tenant_id AS t FROM nodes WHERE tenant_id <> $1 AND path = '/')";
 
 /// `files` inline files of 1,320 bytes per tenant in `tenants` (a subquery with column `t`),
-/// five per folder under `/kb/companies`; every 500th one contains "pricing tiers".
+/// five per folder under `/kb/companies`; every 500th one contains "pricing tiers". Each
+/// file gets its current version row.
 fn seed_files_sql(tenants: &str, files: i64) -> String {
     format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256,
-                            size_bytes, created_by, modified_by)
+        "WITH file AS (
+         INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256,
+                            size_bytes, current_version_id, created_by, modified_by)
          SELECT st.t, '/kb/companies/c' || (i / 5) || '/doc' || i || '.md', 'file',
                 (SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/'),
                 repeat(md5(i::text) || ' ', 40)
                     || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END,
-                sha256(int8send(i)), 1320, 's', 's'
-         FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
+                sha256(int8send(i)), 1320, gen_random_uuid(), 's', 's'
+         FROM {tenants} st CROSS JOIN generate_series(1, {files}) i
+         RETURNING tenant_id, id, acl_node_id, current_version_id, content_sha256, size_bytes)
+         INSERT INTO versions (tenant_id, id, node_id, change_id, acl_node_id, content_sha256,
+                               size_bytes)
+         SELECT tenant_id, current_version_id, id, nextval('changes_id_seq'), acl_node_id,
+                content_sha256, size_bytes
+         FROM file"
     )
 }
 

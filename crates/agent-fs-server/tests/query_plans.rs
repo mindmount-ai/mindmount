@@ -1,6 +1,6 @@
 //! Guards the index rule under row-level security: as the app role, no hot query may plan a
-//! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `snapshots` or
-//! `idempotency_keys`. Each query is
+//! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `versions`, `object_uploads`,
+//! `object_deletes` or `idempotency_keys`. Each query is
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
 //! a prepared statement settles on after a few executions.
 
@@ -8,12 +8,10 @@
 mod common;
 
 use agent_fs_proto::path::FsPath;
-use agent_fs_server::jobs::{
-    DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL, PRUNE_SNAPSHOTS_SQL,
-};
+use agent_fs_server::jobs::{PRUNE_IDEMPOTENCY_SQL, PRUNE_VERSIONS_SQL};
 use agent_fs_server::store::files::READ_CONTENT_SQL;
 use agent_fs_server::store::folders::LINKS_INTO_SUBTREE_SQL;
-use agent_fs_server::store::history::{CHANGES_SQL, SNAPSHOT_SQL, VERSIONS_SQL};
+use agent_fs_server::store::history::{CHANGES_SQL, VERSION_SQL, VERSIONS_SQL};
 use agent_fs_server::store::idempotency::RECALL_SQL;
 use agent_fs_server::store::ids::TenantId;
 use agent_fs_server::store::listing::{
@@ -21,6 +19,10 @@ use agent_fs_server::store::listing::{
 };
 use agent_fs_server::store::moves::LINKS_IN_SUBTREE_SQL;
 use agent_fs_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
+use agent_fs_server::store::objects::{
+    DELETE_FILE_VERSIONS_SQL, DROP_CURRENT_VERSIONS_SQL, KEEP_CURRENT_VERSIONS_SQL,
+    VERSION_OBJECT_KEY_SQL,
+};
 use agent_fs_server::store::search::SCOPES_SQL;
 use agent_fs_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use agent_fs_server::store::search::grep::GREP_PAGE_SQL;
@@ -40,8 +42,16 @@ const FOLDERS: i64 = 100;
 const NEIGHBOURS: i64 = 20;
 const FILES_PER_NEIGHBOUR: i64 = 5_000;
 const BLOB_FILE_EVERY: i64 = 10;
-const UNREFERENCED_BLOBS: i64 = 50;
-const GUARDED_TABLES: [&str; 4] = ["nodes", "changes", "snapshots", "idempotency_keys"];
+const GUARDED_TABLES: [&str; 6] = [
+    "nodes",
+    "changes",
+    "versions",
+    "object_uploads",
+    "object_deletes",
+    "idempotency_keys",
+];
+/// The delete grace the version statements bind, in seconds.
+const GRACE_SECS: f64 = 3_600.0;
 const PAGE: i64 = 101;
 /// Partition indexes are named after their columns: `changes_pN_tenant_id_old_path_id_idx`.
 const OLD_PATH_INDEX_COLUMN: &str = "old_path";
@@ -55,7 +65,8 @@ const NEIGHBOUR_TENANTS: &str =
 /// For each tenant in `tenants` (a subquery with column `t`): folders `/kb` and
 /// `/kb/f0`..`/kb/f99` (anchors) holding `files` files (every tenth one blob-stored), a
 /// `traverse` link in each folder to the next one, a `create` change per node, a `move`
-/// change per tenth file, a snapshot per fourth `create`, and some unreferenced blobs.
+/// change per tenth file, a current version per file (from its `create`), and a kept
+/// version per `move`.
 fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
     let root = "(SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/')";
     let in_set = format!("IN (SELECT t FROM {tenants} st)");
@@ -68,18 +79,11 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
                          SELECT '/kb/f' || j FROM generate_series(0, {FOLDERS} - 1) j) d"
         ),
         format!(
-            "INSERT INTO blobs (tenant_id, sha256, object_key, size_bytes, last_used_at)
-             SELECT st.t, sha256(int8send(i)), 'k' || i, 1, now() - interval '30 days'
-             FROM {tenants} st CROSS JOIN generate_series(1, {files} + {UNREFERENCED_BLOBS}) i
-             WHERE i % {BLOB_FILE_EVERY} = 0 OR i > {files}"
-        ),
-        format!(
-            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, blob_sha256,
+            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, current_version_id,
                                 content_sha256, size_bytes, created_by, modified_by)
              SELECT st.t, '/kb/f' || (i % {FOLDERS}) || '/doc' || i || '.md', 'file', {root},
                     CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN NULL ELSE 'x' END,
-                    CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN sha256(int8send(i)) END,
-                    sha256('x'::bytea), 1, 's', 's'
+                    gen_random_uuid(), sha256('x'::bytea), 1, 's', 's'
              FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
         ),
         format!(
@@ -105,13 +109,21 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
              WHERE n.tenant_id {in_set} AND n.kind = 'file' AND n.path LIKE '%0.md'"
         ),
         format!(
-            "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
-                                    content_sha256, size_bytes, created_at)
-             SELECT c.tenant_id, c.id, c.node_id, c.acl_node_id, 'x', sha256('x'::bytea), 1,
+            "INSERT INTO versions (tenant_id, id, node_id, change_id, acl_node_id, object_key,
+                                   content_sha256, size_bytes, created_at)
+             SELECT n.tenant_id, n.current_version_id, n.id, c.id, n.acl_node_id,
+                    CASE WHEN n.content IS NULL THEN 'k' || n.id END, sha256('x'::bytea), 1,
                     now() - interval '30 days'
-             FROM changes c JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
-             WHERE c.tenant_id {in_set} AND c.op = 'create' AND n.kind = 'file'
-               AND c.id % 4 = 0"
+             FROM nodes n
+             JOIN changes c ON c.tenant_id = n.tenant_id AND c.node_id = n.id AND c.op = 'create'
+             WHERE n.tenant_id {in_set} AND n.kind = 'file'"
+        ),
+        format!(
+            "INSERT INTO versions (tenant_id, node_id, change_id, acl_node_id, content,
+                                   content_sha256, size_bytes, created_at)
+             SELECT c.tenant_id, c.node_id, c.id, c.acl_node_id, 'x', sha256('x'::bytea), 1,
+                    now() - interval '30 days'
+             FROM changes c WHERE c.tenant_id {in_set} AND c.op = 'move'"
         ),
         format!(
             "INSERT INTO idempotency_keys (tenant_id, key, actor, operation, paths, status,
@@ -128,7 +140,8 @@ struct Seeded {
     tenant: TenantId,
     root: Uuid,
     doc: Uuid,
-    snapshot: i64,
+    /// A kept version's change id.
+    kept_change: i64,
 }
 
 async fn seeded() -> Seeded {
@@ -141,16 +154,16 @@ async fn seeded() -> Seeded {
         app.owner_sql(&sql).await;
     }
     app.owner_raw(
-        "ANALYZE nodes; ANALYZE changes; ANALYZE snapshots; ANALYZE blobs;
-         ANALYZE idempotency_keys;",
+        "ANALYZE nodes; ANALYZE changes; ANALYZE versions; ANALYZE object_uploads;
+         ANALYZE object_deletes; ANALYZE idempotency_keys;",
     )
     .await;
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let (root, doc, snapshot): (Uuid, Uuid, i64) = sqlx::query_as(
+    let (root, doc, kept_change): (Uuid, Uuid, i64) = sqlx::query_as(
         "SELECT (SELECT id FROM nodes WHERE path = '/'),
                 (SELECT id FROM nodes WHERE path = '/kb/f7/doc1507.md'),
-                (SELECT max(change_id) FROM snapshots)",
+                (SELECT max(change_id) FROM versions)",
     )
     .fetch_one(&mut *tx)
     .await
@@ -161,7 +174,7 @@ async fn seeded() -> Seeded {
         tenant,
         root,
         doc,
-        snapshot,
+        kept_change,
     }
 }
 
@@ -365,7 +378,7 @@ impl Planner {
 #[tokio::test]
 async fn hot_queries_use_indexes_as_the_rls_role() {
     let seeded = seeded().await;
-    let (tenant, doc, snapshot) = (seeded.tenant, seeded.doc, seeded.snapshot);
+    let (tenant, doc, kept_change) = (seeded.tenant, seeded.doc, seeded.kept_change);
     let mut planner = Planner::open(&seeded).await;
     let folder = FsPath::parse("/kb/f7").unwrap();
     let (lo, hi) = folder.descendant_bounds();
@@ -476,7 +489,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         }
     }
     planner
-        .check("snapshot", SNAPSHOT_SQL, |q| q.bind(tenant).bind(snapshot))
+        .check("version", VERSION_SQL, |q| q.bind(tenant).bind(kept_change))
         .await;
     planner
         .check("versions", VERSIONS_SQL, |q| {
@@ -546,18 +559,28 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         .await;
 
     planner
-        .check("lock unreferenced blobs", LOCK_UNREFERENCED_SQL, |q| {
-            q.bind(tenant).bind(long_ago).bind(1_000_i64)
+        .check("version object key", VERSION_OBJECT_KEY_SQL, |q| {
+            q.bind(tenant).bind(Uuid::new_v4())
         })
         .await;
     planner
-        .check("delete locked blobs", DELETE_LOCKED_SQL, |q| {
-            q.bind(tenant).bind(vec![vec![0_u8; 32]]).bind(long_ago)
+        .check("keep current versions", KEEP_CURRENT_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(vec![doc])
         })
         .await;
     planner
-        .check_tenant_wide("prune snapshots", PRUNE_SNAPSHOTS_SQL, |q| {
-            q.bind(tenant).bind(long_ago).bind(10_i64)
+        .check("drop current versions", DROP_CURRENT_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(GRACE_SECS).bind(vec![doc])
+        })
+        .await;
+    planner
+        .check("delete file versions", DELETE_FILE_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(GRACE_SECS).bind(vec![doc])
+        })
+        .await;
+    planner
+        .check_tenant_wide("prune versions", PRUNE_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(GRACE_SECS).bind(10_i64).bind(long_ago)
         })
         .await;
     planner

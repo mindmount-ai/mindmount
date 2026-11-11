@@ -9,7 +9,7 @@ use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{fetch_node, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
-use super::write::{WriteKind, WriteRequest, delete_orphaned_upload, write_locked};
+use super::write::{WriteKind, WriteRequest, write_locked};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{IngestLimits, ingest};
@@ -66,6 +66,7 @@ pub async fn edit_file(
     validate_edit(edit)?;
     let limits = &state.config.limits;
     let settings = state.settings(op.tenant).await?;
+    let grace = state.config.jobs.object_delete_grace;
     let target = LockPath {
         path: &edit.path,
         follow: FollowFinal::Yes,
@@ -119,14 +120,11 @@ pub async fn edit_file(
                     },
                     kind: WriteKind::Edit,
                 };
-                write_locked(tx, op, &write, resolved).await
+                write_locked(tx, op, &write, resolved, grace).await
             })
         },
     )
     .await?;
-    if let Some(orphan) = outcome.orphaned_upload {
-        delete_orphaned_upload(state.blobs.clone(), orphan);
-    }
     Ok(outcome.node.to_entry_after_change(&edit.path))
 }
 

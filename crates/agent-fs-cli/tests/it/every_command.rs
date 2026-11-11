@@ -131,15 +131,20 @@ async fn every_command_runs_in_text_and_json() {
         "restore --to wrote the snapshot"
     );
     fs.run(&["anchor", "set", "/w/kept"]).await.assert_success();
-    assert!(
-        snapshot_count(&fs, "/w/kept/f.md").await > 0,
-        "an anchor without --snapshots inherits /w's \"on\""
+    assert_eq!(
+        version_count(&fs, "/w/kept/f.md").await,
+        2,
+        "an anchor without --snapshots inherits /w's \"on\": the old version is kept"
     );
-    assert_eq!(snapshot_count(&fs, "/w/off-text/f.md").await, 0);
+    assert_eq!(
+        version_count(&fs, "/w/off-text/f.md").await,
+        1,
+        "\"off\" keeps only the current version"
+    );
 }
 
-/// Writes `path` twice and counts its snapshots.
-async fn snapshot_count(fs: &Fs, path: &str) -> usize {
+/// Writes `path` twice and counts its versions.
+async fn version_count(fs: &Fs, path: &str) -> usize {
     fs.run_stdin(&["put", "-", path], b"1")
         .await
         .assert_success();

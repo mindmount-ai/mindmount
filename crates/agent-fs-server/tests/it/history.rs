@@ -605,8 +605,10 @@ async fn snapshots_of_a_previous_file_at_the_same_path_are_not_served() {
     common::assert_refused(response, 404, ErrorCode::NotFound).await;
 }
 
+/// Spec decision 7 of the O1 plan: deleting a file deletes all its versions, so neither its
+/// node id nor its changes reach them any more.
 #[tokio::test]
-async fn deleted_files_are_found_by_node_id_and_restored() {
+async fn a_deleted_files_versions_are_gone() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
     let created: EntryMeta = app
@@ -616,27 +618,22 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
         .json()
         .await
         .unwrap();
+    let node_id = created.node_id.unwrap().to_string();
+    let change_id = versions(app.root(), &[("node_id", node_id.clone())])
+        .await
+        .json::<VersionsResponse>()
+        .await
+        .unwrap()
+        .versions[0]
+        .change_id;
     app.root().delete_file("/kept/gone.md").await;
-    let listed: VersionsResponse = versions(
-        app.root(),
-        &[("node_id", created.node_id.unwrap().to_string())],
-    )
-    .await
-    .json()
-    .await
-    .unwrap();
-    let change_id = listed.versions[0].change_id;
 
-    let no_path = restore(
-        app.root(),
-        &RestoreRequest {
-            change_id,
-            path: None,
-            if_version: None,
-        },
+    common::assert_refused(
+        versions(app.root(), &[("node_id", node_id)]).await,
+        404,
+        ErrorCode::NotFound,
     )
     .await;
-    common::assert_refused(no_path, 400, ErrorCode::InvalidRequest).await;
     let restored = restore(
         app.root(),
         &RestoreRequest {
@@ -646,14 +643,8 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
         },
     )
     .await;
-    assert_eq!(restored.status(), 200);
-    let back = app.root().get_file("/kept/back.md").await;
-    assert_eq!(
-        back.headers()["content-type"].to_str().unwrap(),
-        "text/markdown"
-    );
-    assert_eq!(back.text().await.unwrap(), "precious");
-    assert!(ops(&changes(app.root(), "/kept/back.md", false).await).contains(&"restore"));
+    common::assert_refused(restored, 404, ErrorCode::NotFound).await;
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -882,11 +873,11 @@ async fn first_version_by_path(app: &TestApp, token: &str, path: &str) -> Versio
     response.json().await.unwrap()
 }
 
-/// Restoring in place needs the file's current path. A token fenced to `paths` must not
-/// learn whether a file it snapshotted was deleted or moved outside its paths: both get the
-/// deleted-file answer.
+/// Restoring in place needs the file's current path, which a token fenced to `paths` may not
+/// see once the file moved outside them: it must name a destination. A deleted file's
+/// versions are gone, so restoring one is `not_found`.
 #[tokio::test]
-async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
+async fn restore_in_place_of_a_file_moved_outside_the_paths_needs_a_path() {
     let (app, jwt, full) = jwt_app().await;
     let fenced = jwt.token(&app.tenant, "agent", ADMIN_SCOPES, Some(&["/kept/allowed"]));
     kept_anchor_as(&app, &full).await;
@@ -936,11 +927,12 @@ async fn restore_in_place_answers_moved_outside_paths_like_deleted() {
         let error: serde_json::Value = response.json().await.unwrap();
         answers.push((status, error["code"].clone(), error["message"].clone()));
     }
-    assert_eq!(answers[0], answers[1]);
     assert_eq!(answers[0].0, 400);
     assert_eq!(answers[0].1, "invalid_request");
+    assert_eq!(answers[1].0, 404);
+    assert_eq!(answers[1].1, "not_found");
 
-    // The snapshot taken inside the token's paths stays reachable by node id after the
+    // The version written inside the token's paths stays reachable by node id after the
     // file moved outside them.
     let by_node = app
         .bearer(&fenced, Method::GET, "/v1/versions")
@@ -970,9 +962,8 @@ async fn node_id_of(app: &TestApp, path: &str, body: &str) -> NodeId {
 }
 
 /// `versions?node_id=` must not let a reader enumerate node ids: a live file they cannot
-/// read and a deleted file whose recorded carrier they cannot read both answer 404, as an
-/// unknown id does. (Snapshots a deleted file got while the caller could read it stay
-/// visible: history follows the recorded carrier.)
+/// read and a deleted file both answer 404, as an unknown id does. (A deleted file's
+/// versions went with it.)
 #[tokio::test]
 async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
     let app = TestApp::spawn().await;
@@ -1000,23 +991,23 @@ async fn versions_by_node_id_hide_files_the_caller_cannot_read() {
         .await;
     }
     assert_eq!(versions_by_node(app.user("bob"), live).await.status(), 200);
-    assert_eq!(
-        versions_by_node(app.user("bob"), deleted).await.status(),
-        200
-    );
+    common::assert_refused(
+        versions_by_node(app.user("bob"), deleted).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
 }
 
-/// A snapshot whose recorded carrier no longer exists is visible to `fs:admin` only.
+/// A version whose recorded carrier no longer exists is visible to `fs:admin` only. The
+/// file moves out of the carrier first: deleting it would delete its versions.
 #[tokio::test]
 async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
     app.restrict("/kept/team", "alice").await;
     let node = node_id_of(&app, "/kept/team/x.md", "x").await;
-    assert_eq!(
-        app.root().delete_file("/kept/team/x.md").await.status(),
-        204
-    );
+    move_as_root(&app, "/kept/team/x.md", "/kept/x.md").await;
     assert_eq!(
         versions_by_node(app.user("alice"), node).await.status(),
         200
@@ -1093,7 +1084,16 @@ async fn blob_snapshots_are_served_and_restored_from_their_blob() {
             .unwrap(),
         "the first long version"
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM blobs").await, 2);
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM versions WHERE object_key IS NOT NULL"
+        )
+        .await,
+        3,
+        "the restore owns a copy of the first version's object"
+    );
+    common::assert_references_intact(&app).await;
 }
 
 /// `GET /v1/versions` with `query`, as `actor`, read as JSON with its status.

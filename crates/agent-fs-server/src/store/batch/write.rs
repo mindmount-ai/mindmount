@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use agent_fs_proto::api::WriteBatchItem;
 use agent_fs_proto::ids::{CarrierId, ChangeId, NodeId, Version};
@@ -10,15 +11,14 @@ use crate::app::AppState;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::advisory_locks::lock_paths;
-use crate::store::audit::{
-    ChangeRecord, RequestContext, SnapshotRecord, record_changes, record_snapshots,
-};
+use crate::store::audit::{ChangeRecord, RequestContext, record_changes};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::{is_external_key_violation, validate_external_key};
-use crate::store::ids::{Sha256, TenantId};
+use crate::store::ids::{Sha256, TenantId, VersionId};
 use crate::store::locking::{LockTarget, Locked, with_locked_retry};
 use crate::store::media::guess_media_type;
 use crate::store::node::{NodeRow, fetch_nodes};
+use crate::store::objects::{NewVersion, insert_versions, retire_current_versions};
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
@@ -102,6 +102,7 @@ pub async fn write_batch(
     let inline_max = state.settings(op.tenant).await?.inline_text_max_bytes;
     validate_items(items, limits, inline_max)?;
     let paths: Vec<FsPath> = items.iter().map(|item| item.path.clone()).collect();
+    let grace = state.config.jobs.object_delete_grace;
 
     let lock = LockBatch { paths: &paths };
     with_locked_retry(
@@ -109,7 +110,7 @@ pub async fn write_batch(
         op.tenant,
         lock,
         "the batch",
-        |Locked { tx, resolved, .. }| Box::pin(write_locked_batch(tx, op, items, resolved)),
+        |Locked { tx, resolved, .. }| Box::pin(write_locked_batch(tx, op, items, resolved, grace)),
     )
     .await
 }
@@ -162,6 +163,8 @@ struct Prepared<'a> {
     sha: Sha256,
     size: i64,
     existing: Option<NodeId>,
+    /// The item's new current version, named by the node row before the version row exists.
+    version_id: VersionId,
 }
 
 impl Prepared<'_> {
@@ -249,6 +252,7 @@ async fn write_locked_batch(
     op: &Operation,
     items: &[WriteBatchItem],
     resolved: &[Resolved],
+    grace: Duration,
 ) -> AppResult<Vec<EntryMeta>> {
     let mut access = op.access();
     let readable = access.readable(conn).await?;
@@ -305,9 +309,11 @@ async fn write_locked_batch(
                 sha: Sha256::of(item.content.as_bytes()),
                 size,
                 existing: r.node.as_ref().map(|node| node.id),
+                version_id: VersionId::new_v4(),
             })
         })
         .collect::<AppResult<_>>()?;
+    retire_replaced_versions(conn, op.tenant, &prepared, grace).await?;
     let node_ids = write_nodes(conn, op.tenant, &op.ctx, items, resolved, &prepared).await?;
     let nodes: HashMap<NodeId, NodeRow> = fetch_nodes(conn, op.tenant, &node_ids)
         .await?
@@ -320,6 +326,26 @@ async fn write_locked_batch(
         .zip(&node_ids)
         .map(|(p, id)| Ok(batch_row(&nodes, id)?.to_entry_after_change(&p.item.path)))
         .collect()
+}
+
+/// Keeps or deletes the current version of every file the batch overwrites, as its folder's
+/// policy says; before the node rows change (`retire_current_versions`).
+async fn retire_replaced_versions(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    prepared: &[Prepared<'_>],
+    grace: Duration,
+) -> AppResult<()> {
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for p in prepared {
+        let Some(id) = p.existing else { continue };
+        if p.resolved.keeps_snapshots {
+            kept.push(id);
+        } else {
+            dropped.push(id);
+        }
+    }
+    retire_current_versions(conn, tenant, &kept, &dropped, grace).await
 }
 
 /// The row of a node this batch just wrote. A missing one is a database or RLS surprise: a
@@ -393,6 +419,7 @@ async fn apply_updates(
         return Ok(());
     }
     let ids: Vec<NodeId> = updates.iter().filter_map(|p| p.existing).collect();
+    let version_ids: Vec<VersionId> = updates.iter().map(|p| p.version_id).collect();
     let contents: Vec<&str> = updates.iter().map(|p| p.item.content.as_str()).collect();
     let shas: Vec<Sha256> = updates.iter().map(|p| p.sha).collect();
     let sizes: Vec<i64> = updates.iter().map(|p| p.size).collect();
@@ -404,12 +431,12 @@ async fn apply_updates(
         .map(|p| p.item.external_key.as_deref())
         .collect();
     sqlx::query(
-        "UPDATE nodes n SET content = u.content, blob_sha256 = NULL, content_sha256 = u.sha,
+        "UPDATE nodes n SET content = u.content, current_version_id = u.vid, content_sha256 = u.sha,
                 size_bytes = u.size, media_type = coalesce(u.media, n.media_type),
                 metadata = coalesce(u.meta, n.metadata), external_key = coalesce(u.ekey, n.external_key),
                 version = n.version + 1, modified_by = $9, modified_at = now()
          FROM unnest($2::uuid[], $3::text[], $4::bytea[], $5::bigint[], $6::text[], $7::jsonb[],
-                     $8::text[]) AS u(id, content, sha, size, media, meta, ekey)
+                     $8::text[], $10::uuid[]) AS u(id, content, sha, size, media, meta, ekey, vid)
          WHERE n.tenant_id = $1 AND n.id = u.id",
     )
     .bind(tenant)
@@ -421,6 +448,7 @@ async fn apply_updates(
     .bind(&metadata)
     .bind(&keys)
     .bind(&request.actor)
+    .bind(&version_ids)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -441,6 +469,7 @@ async fn apply_inserts(
         .map(|p| p.resolved.physical.as_str())
         .collect();
     let carriers: Vec<CarrierId> = inserts.iter().map(|p| p.resolved.carrier_id).collect();
+    let version_ids: Vec<VersionId> = inserts.iter().map(|p| p.version_id).collect();
     let contents: Vec<&str> = inserts.iter().map(|p| p.item.content.as_str()).collect();
     let shas: Vec<Sha256> = inserts.iter().map(|p| p.sha).collect();
     let sizes: Vec<i64> = inserts.iter().map(|p| p.size).collect();
@@ -453,10 +482,11 @@ async fn apply_inserts(
         .collect();
     let rows: Vec<(String, NodeId)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO nodes ({NEW_FILE_COLUMNS})
-         SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, NULL::bytea, u.sha, u.size, u.media,
+         SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, u.vid, u.sha, u.size, u.media,
                 coalesce(u.meta, '{{}}'::jsonb), $10, $10
          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bigint[], $7::text[],
-                     $8::jsonb[], $9::text[]) AS u(path, acl, content, sha, size, media, meta, ekey)
+                     $8::jsonb[], $9::text[], $11::uuid[])
+              AS u(path, acl, content, sha, size, media, meta, ekey, vid)
          RETURNING path, id"
     )))
     .bind(tenant)
@@ -469,13 +499,13 @@ async fn apply_inserts(
     .bind(&metadata)
     .bind(&keys)
     .bind(&request.actor)
+    .bind(&version_ids)
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().collect())
 }
 
-/// One audit row per item in a single insert, and one insert for the snapshots of the items
-/// under a snapshot policy.
+/// One audit row per item in a single insert, and one insert for the items' new versions.
 async fn record_batch(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -502,25 +532,25 @@ async fn record_batch(
         .await?
         .into_iter()
         .collect();
-    let mut snapshots = Vec::new();
-    for (p, id) in prepared.iter().zip(node_ids) {
-        if !p.resolved.keeps_snapshots {
-            continue;
-        }
-        let change_id = *change_ids
-            .get(id)
-            .ok_or_else(|| AppError::internal("a batch change has no id"))?;
-        snapshots.push(SnapshotRecord {
-            change_id,
-            node_id: *id,
-            carrier_id: batch_row(nodes, id)?.carrier_id,
-            content: Some(&p.item.content),
-            blob_sha256: None,
-            content_sha256: p.sha,
-            size_bytes: p.size,
-        });
-    }
-    record_snapshots(conn, tenant, &snapshots).await
+    let versions: Vec<NewVersion> = prepared
+        .iter()
+        .zip(node_ids)
+        .map(|(p, id)| {
+            let change_id = *change_ids
+                .get(id)
+                .ok_or_else(|| AppError::internal("a batch change has no id"))?;
+            Ok(NewVersion {
+                id: p.version_id,
+                node_id: *id,
+                change_id,
+                carrier_id: batch_row(nodes, id)?.carrier_id,
+                object_key: None,
+                content_sha256: p.sha,
+                size_bytes: p.size,
+            })
+        })
+        .collect::<AppResult<_>>()?;
+    insert_versions(conn, tenant, &versions).await
 }
 
 #[cfg(test)]

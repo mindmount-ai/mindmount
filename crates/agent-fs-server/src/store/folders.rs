@@ -10,6 +10,7 @@ use super::access::{Access, Need, Target};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::LinkRow;
+use super::objects::delete_file_versions;
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
@@ -120,14 +121,15 @@ async fn record_folder_delete(
 }
 
 /// Deletes the folder at `path` and everything under it in one transaction, all or nothing:
-/// the caller needs write access on every carrier in the subtree. Links elsewhere that point
-/// into it go with it. The caller must hold `fs:write` and have passed
-/// `check_requested_path`.
+/// the caller needs write access on every carrier in the subtree. Every version of its files
+/// goes too, their objects queued for deletion. Links elsewhere that point into it go with
+/// it. The caller must hold `fs:write` and have passed `check_requested_path`.
 pub async fn delete_folder(
     state: &AppState,
     op: &Operation,
     path: &FsPath,
 ) -> AppResult<DeleteFolderResponse> {
+    let grace = state.config.jobs.object_delete_grace;
     let target = LockPath {
         path,
         follow: FollowFinal::No,
@@ -147,11 +149,16 @@ pub async fn delete_folder(
 
                 let outside_links =
                     links_into_from_outside(tx, op.tenant, &resolved.physical, &rows).await?;
+                let files: Vec<NodeId> = rows
+                    .iter()
+                    .filter(|row| row.kind == NodeKind::File)
+                    .map(|row| row.id)
+                    .collect();
+                delete_file_versions(tx, op.tenant, &files, grace).await?;
                 delete_subtree(tx, op.tenant, &resolved.physical).await?;
                 record_folder_delete(tx, op.tenant, &op.ctx, &rows, &outside_links).await?;
-                let deleted = rows.iter().filter(|row| row.kind == NodeKind::File).count();
                 Ok(DeleteFolderResponse {
-                    deleted: deleted as u64,
+                    deleted: files.len() as u64,
                 })
             })
         },

@@ -84,7 +84,11 @@ async fn appending_past_the_inline_limit_or_a_nul_byte_makes_a_blob() {
         200
     );
     assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE path IN ('/big.md', '/nul.md') AND blob_sha256 IS NOT NULL").await,
+        count(
+            &app,
+            "SELECT count(*) FROM nodes WHERE path IN ('/big.md', '/nul.md') AND content IS NULL"
+        )
+        .await,
         2
     );
 }
@@ -121,10 +125,11 @@ async fn a_blob_that_cannot_be_read_back_is_a_server_error_not_a_bad_request() {
     let etag = put_blob(&app, "/b.bin").await;
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let key: String = sqlx::query_scalar("SELECT object_key FROM blobs")
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let key: String =
+        sqlx::query_scalar("SELECT object_key FROM versions WHERE object_key IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
     tx.rollback().await.unwrap();
     app.state
         .blobs

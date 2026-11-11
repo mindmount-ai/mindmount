@@ -32,8 +32,14 @@ async fn delete_anchor(app: &TestApp, path: &str) -> reqwest::Response {
         .unwrap()
 }
 
-async fn snapshot_count(app: &TestApp) -> i64 {
-    count(app, "SELECT count(*) FROM snapshots").await
+/// Versions an overwrite kept: those that are not their file's current one.
+async fn kept_version_count(app: &TestApp) -> i64 {
+    count(
+        app,
+        "SELECT count(*) FROM versions v JOIN nodes n ON n.id = v.node_id
+         WHERE n.current_version_id <> v.id",
+    )
+    .await
 }
 
 #[tokio::test]
@@ -44,10 +50,12 @@ async fn snapshot_policy_is_inherited_and_overridable() {
     assert!(!created.json::<EntryMeta>().await.unwrap().implicit);
     put_anchor(&app, "/notes/raw", Some(false)).await;
 
-    app.root().seed_text("/notes/a.md", "x").await;
-    app.root().seed_text("/notes/raw/b.md", "x").await;
-    app.root().seed_text("/elsewhere.md", "x").await;
-    assert_eq!(snapshot_count(&app).await, 1);
+    for body in ["x", "y"] {
+        app.root().seed_text("/notes/a.md", body).await;
+        app.root().seed_text("/notes/raw/b.md", body).await;
+        app.root().seed_text("/elsewhere.md", body).await;
+    }
+    assert_eq!(kept_version_count(&app).await, 1);
     assert_carrier_invariant(&app).await;
 }
 
@@ -230,7 +238,8 @@ async fn anchor_changes_through_a_link_apply_to_the_target() {
         1
     );
     app.root().seed_text("/team/y.md", "y").await;
-    assert_eq!(snapshot_count(&app).await, 1);
+    app.root().seed_text("/team/y.md", "z").await;
+    assert_eq!(kept_version_count(&app).await, 1);
     assert_carrier_invariant(&app).await;
 }
 

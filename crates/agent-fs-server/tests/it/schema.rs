@@ -98,8 +98,8 @@ async fn read_transactions_see_one_snapshot_and_cannot_write() {
 
     let mut write = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/late.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, current_version_id, created_by, modified_by)
+         VALUES ($1, '/late.md', 'file', $2, 'x', sha256('x'::bytea), 1, gen_random_uuid(), 't', 't')",
     )
     .bind(tenant)
     .bind(root)
@@ -137,8 +137,8 @@ async fn generated_name_is_the_last_segment() {
     let root = insert_root(&db, tenant).await;
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/a/b.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, current_version_id, created_by, modified_by)
+         VALUES ($1, '/a/b.md', 'file', $2, 'x', sha256('x'::bytea), 1, gen_random_uuid(), 't', 't')",
     )
     .bind(tenant)
     .bind(root)
@@ -150,4 +150,54 @@ async fn generated_name_is_the_last_segment() {
         .await
         .unwrap();
     assert_eq!(name, "b.md");
+}
+
+/// Hash partitions of every tenant table (`0001_init.sql`).
+const TENANT_PARTITIONS: i64 = 32;
+
+/// Spec "ACL, RLS, audit": the tables that own objects are tenant tables like the others.
+#[tokio::test]
+async fn the_object_tables_are_partitioned_tenant_tables() {
+    let pool = common::app_pool().await;
+    for table in ["versions", "object_uploads", "object_deletes"] {
+        let (partitioned, row_security, policies, partitions): (bool, bool, i64, i64) =
+            sqlx::query_as(
+                "SELECT c.relkind = 'p', c.relrowsecurity,
+                        (SELECT count(*) FROM pg_policies
+                         WHERE tablename = c.relname AND policyname = 'tenant_isolation'),
+                        (SELECT count(*) FROM pg_inherits WHERE inhparent = c.oid)
+                 FROM pg_class c
+                 WHERE c.relname = $1 AND c.relnamespace = 'public'::regnamespace",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or_else(|error| panic!("{table}: {error}"));
+        assert!(partitioned, "{table} is partitioned");
+        assert!(row_security, "{table} has row-level security");
+        assert_eq!(policies, 1, "{table} has the tenant_isolation policy");
+        assert_eq!(partitions, TENANT_PARTITIONS, "{table} partitions");
+    }
+}
+
+/// Versions replaced the shared blobs and the snapshots (spec "Removed").
+#[tokio::test]
+async fn the_blobs_and_snapshots_tables_are_gone() {
+    let pool = common::app_pool().await;
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT relname::text FROM pg_class
+         WHERE relname IN ('blobs', 'snapshots') AND relnamespace = 'public'::regnamespace",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    let column: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM information_schema.columns
+         WHERE table_name = 'nodes' AND column_name = 'blob_sha256'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(column, 0, "nodes.blob_sha256 is gone");
 }

@@ -24,15 +24,22 @@ const LARGE_FILE_BYTES: usize = 100 * 1024 * 1024;
 const RANGE_BYTES: usize = 4096;
 
 /// `files` inline files of 256 bytes under `root`, laid out like a dependency folder:
-/// 1,000 files per top folder, 20 per leaf folder.
+/// 1,000 files per top folder, 20 per leaf folder. Each file gets its current version row.
 fn seed_tree_sql(root: &str, files: i64) -> String {
     format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256,
-                            size_bytes, created_by, modified_by)
+        "WITH file AS (
+         INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256,
+                            size_bytes, current_version_id, created_by, modified_by)
          SELECT $1, '{root}/p' || (i / 1000) || '/m' || (i / 20) || '/f' || i || '.js', 'file',
                 (SELECT r.id FROM nodes r WHERE r.tenant_id = $1 AND r.path = '/'),
-                repeat(md5(i::text), 8), sha256(int8send(i)), 256, 's', 's'
-         FROM generate_series(1, {files}) i"
+                repeat(md5(i::text), 8), sha256(int8send(i)), 256, gen_random_uuid(), 's', 's'
+         FROM generate_series(1, {files}) i
+         RETURNING tenant_id, id, acl_node_id, current_version_id, content_sha256, size_bytes)
+         INSERT INTO versions (tenant_id, id, node_id, change_id, acl_node_id, content_sha256,
+                               size_bytes)
+         SELECT tenant_id, current_version_id, id, nextval('changes_id_seq'), acl_node_id,
+                content_sha256, size_bytes
+         FROM file"
     )
 }
 
@@ -46,14 +53,17 @@ async fn wal_lsn() -> String {
     lsn
 }
 
-/// Blob rows and their total size: every stored version of a large file is a whole object.
+/// Versions with an object and their total size: every stored version of a large file is a
+/// whole object.
 async fn blob_totals() -> (i64, i64) {
     let pool = sqlx::PgPool::connect(&env().admin_db_url).await.unwrap();
-    let totals: (i64, i64) =
-        sqlx::query_as("SELECT count(*), coalesce(sum(size_bytes), 0)::bigint FROM blobs")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let totals: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), coalesce(sum(size_bytes), 0)::bigint FROM versions
+             WHERE object_key IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     pool.close().await;
     totals
 }

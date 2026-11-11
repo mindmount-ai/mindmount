@@ -324,6 +324,17 @@ pub struct MoveOptions {
     pub target_precondition: Precondition,
 }
 
+/// The configuration a move reads, taken once before its locked retries.
+#[derive(Clone, Copy)]
+struct MoveSettings {
+    max_hops: u8,
+    max_nodes: usize,
+    /// How long the keyed answer is kept.
+    retention: Duration,
+    /// How long a replaced file's objects wait in the delete queue.
+    grace: Duration,
+}
+
 /// Moves the file, link or folder at `from` to `to` in one transaction. The caller must hold
 /// `fs:write` and have passed `check_requested_path` on both paths.
 pub async fn move_path(
@@ -338,20 +349,19 @@ pub async fn move_path(
             "the root cannot be moved or replaced",
         ));
     }
-    let max_hops = state.config.limits.links.max_link_hops;
-    let max_nodes = state.config.limits.listing.max_subtree_nodes;
-    let retention = state.config.jobs.idempotency_retention;
+    let settings = MoveSettings {
+        max_hops: state.config.limits.links.max_link_hops,
+        max_nodes: state.config.limits.listing.max_subtree_nodes,
+        retention: state.config.jobs.idempotency_retention,
+        grace: state.config.jobs.object_delete_grace,
+    };
     let lock = LockMove { from, to };
     with_locked_retry(
         state,
         op.tenant,
         lock,
         "the move",
-        |Locked { tx, resolved, .. }| {
-            Box::pin(move_locked(
-                tx, op, options, max_hops, max_nodes, retention, resolved,
-            ))
-        },
+        |Locked { tx, resolved, .. }| Box::pin(move_locked(tx, op, options, settings, resolved)),
     )
     .await
 }
@@ -362,11 +372,15 @@ async fn move_locked(
     conn: &mut PgConnection,
     op: &Operation,
     options: MoveOptions,
-    max_hops: u8,
-    max_nodes: usize,
-    retention: Duration,
+    settings: MoveSettings,
     locked: &LockedMove,
 ) -> AppResult<MoveResponse> {
+    let MoveSettings {
+        max_hops,
+        max_nodes,
+        retention,
+        grace,
+    } = settings;
     let LockedMove {
         source,
         destination,
@@ -404,7 +418,7 @@ async fn move_locked(
         .map_err(|error| error.at(to))?;
 
     if let Some(file) = replaced {
-        delete_file_locked(conn, op.tenant, &op.ctx, file, &destination.physical).await?;
+        delete_file_locked(conn, op.tenant, &op.ctx, file, &destination.physical, grace).await?;
     }
     apply_rebase(conn, op.tenant, &rebase, &op.ctx.actor).await?;
     reject_link_inside_its_target(conn, op.tenant, destination).await?;
