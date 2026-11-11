@@ -67,6 +67,8 @@ database, and several worktrees can test at the same time.
   checked-out branch. Stage files by explicit path, never `git add -A` with unrelated local edits
   around. Commit messages: `type(scope): what changed` in plain words, ending with the
   `Co-Authored-By` line Claude Code provides.
+- **Pull requests** follow `.github/pull_request_template.md`: a conventional-commit title and the
+  What, Why, Approach and Changes sections, filled in, never left as the template's comments.
 - **Check before changing.** If existing code already does what is asked, say so and ask before
   editing.
 
