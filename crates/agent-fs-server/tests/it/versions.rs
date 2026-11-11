@@ -397,7 +397,9 @@ fn the_browse_statements_never_read_versions() {
 /// queueing it.
 #[test]
 fn only_delete_versions_deletes_version_rows() {
-    let pattern = regex::Regex::new(r"(?i)delete\s+from\s+versions\b").unwrap();
+    let pattern =
+        regex::Regex::new(r"(?i)(delete\s+from|truncate)\s+(only\s+)?(\w+\.)?versions(_p\d+)?\b")
+            .unwrap();
     let src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
     let mut found = Vec::new();
     let mut pending = vec![src.to_path_buf()];

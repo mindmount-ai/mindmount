@@ -25,16 +25,15 @@ const SECS_PER_DAY: u64 = 86_400;
 /// A pass in progress gets this long to finish when the server shuts down.
 const JOBS_STOP_GRACE: Duration = Duration::from_secs(20);
 
-/// Keeps the newest `$3` non-current versions of every file; older ones go once created
-/// before `$4`, their objects queued after the grace `$2`. A node's current version is never
-/// a candidate. The change log is the audit trail and is never pruned.
+/// Keeps the newest `$3` superseded versions of every file; older ones go once created
+/// before `$4`, their objects queued after the grace `$2`. Only superseded rows are ranked
+/// (`versions_kept`), so a current version is never a candidate and the pass reads the kept
+/// rows only, not one row per file. The change log is the audit trail and is never pruned.
 pub const PRUNE_VERSIONS_SQL: &str = delete_versions!(
     "id IN (SELECT ranked.id FROM (
-        SELECT v.id, v.created_at,
-               row_number() OVER (PARTITION BY v.node_id ORDER BY v.change_id DESC) AS newest_first
-        FROM versions v
-        LEFT JOIN nodes n ON n.tenant_id = v.tenant_id AND n.id = v.node_id
-        WHERE v.tenant_id = $1 AND n.current_version_id IS DISTINCT FROM v.id) ranked
+        SELECT id, created_at,
+               row_number() OVER (PARTITION BY node_id ORDER BY change_id DESC) AS newest_first
+        FROM versions WHERE tenant_id = $1 AND superseded_at IS NOT NULL) ranked
      WHERE ranked.newest_first > $3 AND ranked.created_at < $4)"
 );
 

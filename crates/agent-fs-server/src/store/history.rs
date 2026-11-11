@@ -310,6 +310,8 @@ WHERE v.tenant_id = $1 AND v.node_id = $2
 ORDER BY v.change_id DESC
 LIMIT $5";
 
+const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+
 /// Names no path: a change id says nothing about where the caller looked.
 fn change_not_found() -> AppError {
     AppError::new(ErrorCode::NotFound, "change not found")
@@ -498,7 +500,7 @@ pub async fn restore(
     if let Some(path) = &body.path {
         check_requested_path(&op.caller, path)?;
     }
-    let mut tx = state.db.tenant_tx(op.tenant).await?;
+    let mut tx = state.db.tenant_read_tx(op.tenant).await?;
     let version = load_version(&mut tx, &mut op.access(), body.change_id).await?;
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
@@ -514,7 +516,7 @@ pub async fn restore(
             (path, precondition)
         }
     };
-    tx.commit().await?;
+    tx.rollback().await?;
 
     let stored = match (&version.content, &version.object_key) {
         (Some(text), _) => Stored::Inline(text.clone()),
@@ -556,9 +558,10 @@ async fn copy_version_object(
     kept: &BlobKey,
 ) -> AppResult<BlobKey> {
     if version.size() > COPY_OBJECT_MAX_BYTES {
-        return Err(AppError::too_large(
-            "restoring a version above 5 GiB needs multipart copy, not available yet",
-        ));
+        return Err(AppError::too_large(format!(
+            "restoring a version above {} GiB needs multipart copy, not available yet",
+            COPY_OBJECT_MAX_BYTES / BYTES_PER_GIB
+        )));
     }
     let copy = BlobKey::for_new_blob(&state.config.blobs.prefix, tenant);
     state.blobs.copy(kept, &copy).await?;

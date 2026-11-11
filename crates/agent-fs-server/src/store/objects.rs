@@ -34,10 +34,11 @@ macro_rules! delete_versions {
 }
 pub(crate) use delete_versions;
 
-/// Moves each kept node's inline text (`$2`) into its current version row before the node
-/// is overwritten: the text has one home at a time. A blob version's `content` stays NULL,
-/// because a blob node's `content` is NULL.
-pub const KEEP_CURRENT_VERSIONS_SQL: &str = "UPDATE versions v SET content = n.content
+/// Keeps the current version of each node in `$2` before the node is overwritten: marks it
+/// superseded (retention then sees it) and moves the node's inline text into it, so the text
+/// has one home at a time. A blob version's `content` stays NULL, because a blob node's
+/// `content` is NULL.
+pub const KEEP_CURRENT_VERSIONS_SQL: &str = "UPDATE versions v SET content = n.content, superseded_at = now()
      FROM nodes n
      WHERE n.tenant_id = $1 AND n.id = ANY($2) AND v.tenant_id = $1 AND v.id = n.current_version_id";
 
@@ -49,6 +50,8 @@ pub const DROP_CURRENT_VERSIONS_SQL: &str = delete_versions!(
 /// Deletes every version of the files in `$3`, current included.
 pub const DELETE_FILE_VERSIONS_SQL: &str = delete_versions!("node_id = ANY($3)");
 
+/// The object of version `$2`, by primary key: the one lookup a blob read adds to the read
+/// path (spec decision 3).
 pub const VERSION_OBJECT_KEY_SQL: &str =
     "SELECT object_key FROM versions WHERE tenant_id = $1 AND id = $2";
 
@@ -111,7 +114,7 @@ pub async fn insert_versions(
 
 /// Retires the current versions of files about to be overwritten. Must run **before** their
 /// node rows change: it reads each node's current version and inline text. A `kept` node's
-/// version stays as a non-current version (its inline text moves in); a `dropped` node's is
+/// version stays as a superseded version (its inline text moves in); a `dropped` node's is
 /// deleted and its object queued after `grace`. An empty list costs no round trip.
 pub async fn retire_current_versions(
     conn: &mut PgConnection,

@@ -599,7 +599,7 @@ pub async fn object_owner(app: &TestApp, key: &str) -> Option<&'static str> {
 /// The ownership rules of versions and objects, checked as the table owner in this test's
 /// tenant. Each query names the rows that break its rule.
 #[allow(dead_code)] // each test binary uses a different part of the helpers
-const REFERENCE_CHECKS: [(&str, &str); 4] = [
+const REFERENCE_CHECKS: [(&str, &str); 6] = [
     (
         "an object key is in two of versions, object_uploads and object_deletes",
         "SELECT object_key FROM (
@@ -614,6 +614,19 @@ const REFERENCE_CHECKS: [(&str, &str); 4] = [
          LEFT JOIN versions v ON v.tenant_id = n.tenant_id AND v.id = n.current_version_id
          WHERE n.tenant_id = $1 AND n.kind = 'file'
            AND (v.id IS NULL OR v.node_id <> n.id OR v.content IS NOT NULL)",
+    ),
+    (
+        "a version's node does not exist or is not a file (no foreign key guards it)",
+        "SELECT v.id::text FROM versions v
+         LEFT JOIN nodes n ON n.tenant_id = v.tenant_id AND n.id = v.node_id
+         WHERE v.tenant_id = $1 AND (n.id IS NULL OR n.kind <> 'file')",
+    ),
+    (
+        "a version's superseded_at is not NULL exactly when it is its file's current version",
+        "SELECT v.id::text FROM versions v
+         LEFT JOIN nodes n ON n.tenant_id = v.tenant_id AND n.id = v.node_id
+         WHERE v.tenant_id = $1
+           AND (v.superseded_at IS NULL) <> (n.current_version_id IS NOT DISTINCT FROM v.id)",
     ),
     (
         "a non-current version holds neither an object nor text",
@@ -632,9 +645,10 @@ const REFERENCE_CHECKS: [(&str, &str); 4] = [
 ];
 
 /// Asserts the ownership invariant (spec "The invariant and its guard"): each object key in
-/// at most one owner table, every file's current version present and textless, every kept
-/// version holding its content, and a file's inline text present exactly when its current
-/// version has no object.
+/// at most one owner table, every version belonging to an existing file, every file's current
+/// version present, textless and not superseded, every kept version superseded and holding
+/// its content, and a file's inline text present exactly when its current version has no
+/// object.
 #[allow(dead_code)] // each test binary uses a different part of the helpers
 pub async fn assert_references_intact(app: &TestApp) {
     for (rule, sql) in REFERENCE_CHECKS {

@@ -27,7 +27,9 @@ DROP TABLE snapshots, blobs;
 
 -- One row per kept file version. `object_key` is a blob version's object; `content` is the
 -- inline text of a non-current version (the current version's text stays on its node, so the
--- read path needs no join).
+-- read path needs no join). `superseded_at` is NULL while the row is its file's current
+-- version and set when an overwrite keeps it: every file has a current row, so retention
+-- reads only the superseded ones (`versions_kept`) instead of one row per file.
 CREATE TABLE versions (
     tenant_id       UUID NOT NULL,
     id              UUID NOT NULL DEFAULT gen_random_uuid(),
@@ -39,6 +41,7 @@ CREATE TABLE versions (
     content_sha256  BYTEA NOT NULL,
     size_bytes      BIGINT NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    superseded_at   TIMESTAMPTZ,
     PRIMARY KEY (tenant_id, id),
     CHECK (object_key IS NULL OR content IS NULL)
 ) PARTITION BY HASH (tenant_id);
@@ -47,6 +50,8 @@ CREATE UNIQUE INDEX versions_object_key ON versions (tenant_id, object_key)
     WHERE object_key IS NOT NULL;
 CREATE INDEX versions_node ON versions (tenant_id, node_id, change_id DESC);
 CREATE UNIQUE INDEX versions_change ON versions (tenant_id, change_id);
+CREATE INDEX versions_kept ON versions (tenant_id, node_id, change_id DESC)
+    WHERE superseded_at IS NOT NULL;
 
 -- The key of an upload in flight, inserted before its first byte and refreshed by a
 -- heartbeat while it runs.

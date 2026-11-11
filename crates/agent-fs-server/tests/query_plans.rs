@@ -120,9 +120,9 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         ),
         format!(
             "INSERT INTO versions (tenant_id, node_id, change_id, acl_node_id, content,
-                                   content_sha256, size_bytes, created_at)
+                                   content_sha256, size_bytes, created_at, superseded_at)
              SELECT c.tenant_id, c.node_id, c.id, c.acl_node_id, 'x', sha256('x'::bytea), 1,
-                    now() - interval '30 days'
+                    now() - interval '30 days', now() - interval '30 days'
              FROM changes c WHERE c.tenant_id {in_set} AND c.op = 'move'"
         ),
         format!(
@@ -326,8 +326,8 @@ impl Planner {
         label: &str,
         sql: &str,
         bind: impl for<'q> FnOnce(Explain<'q>) -> Explain<'q>,
-    ) {
-        self.plan_both(label, sql, bind, true).await;
+    ) -> [Value; 2] {
+        self.plan_both(label, sql, bind, true).await
     }
 
     /// Plans `sql` with its values bound, then as a generic plan: sqlx prepares statements,
@@ -354,6 +354,21 @@ impl Planner {
         let generic: Value = row.try_get(0).unwrap();
         self.record(&format!("{label} (generic plan)"), &generic, tenant_wide);
         [custom, generic]
+    }
+
+    /// The tenant's partition of the partitioned index `index`: partition indexes are named
+    /// after their columns, not after their parent.
+    async fn partition_index_of(&mut self, index: &str) -> String {
+        sqlx::query_scalar(
+            "SELECT i.inhrelid::regclass::text FROM pg_inherits i
+             JOIN pg_index x ON x.indexrelid = i.inhrelid
+             WHERE i.inhparent = $1::regclass AND x.indrelid::regclass::text = ANY($2)",
+        )
+        .bind(index)
+        .bind(&self.guard.partitions)
+        .fetch_one(&mut *self.tx)
+        .await
+        .unwrap_or_else(|error| panic!("{index}: {error}"))
     }
 
     fn record(&mut self, label: &str, plan: &Value, tenant_wide: bool) {
@@ -578,11 +593,19 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             q.bind(tenant).bind(GRACE_SECS).bind(vec![doc])
         })
         .await;
-    planner
+    let kept_index = planner.partition_index_of("versions_kept").await;
+    let plans = planner
         .check_tenant_wide("prune versions", PRUNE_VERSIONS_SQL, |q| {
             q.bind(tenant).bind(GRACE_SECS).bind(10_i64).bind(long_ago)
         })
         .await;
+    // Retention reads the superseded rows only, never one row per file.
+    for plan in &plans {
+        assert!(
+            uses_index(plan, &kept_index),
+            "prune versions does not use {kept_index}:\n{plan:#}"
+        );
+    }
     planner
         .check("recall idempotency key", RECALL_SQL, |q| {
             q.bind(tenant)
