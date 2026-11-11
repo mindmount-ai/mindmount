@@ -9,6 +9,7 @@ use agent_fs_proto::ids::{CarrierId, ChangeId, NodeId};
 use sqlx::PgConnection;
 
 use crate::blobs::BlobKey;
+use crate::db::Db;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId, VersionId};
 
@@ -181,4 +182,121 @@ pub async fn version_object_key(
     key.flatten()
         .map(BlobKey::from_stored)
         .ok_or_else(|| AppError::internal("a blob version has no object"))
+}
+
+/// Records `key` as an upload in flight, in its own short transaction, before the first
+/// byte is sent: an upload that never commits is then still owned, and is released or goes
+/// stale instead of leaking (spec "Uploads: pending rows, no listing").
+pub async fn register_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppResult<()> {
+    let mut tx = db.tenant_tx(tenant).await?;
+    sqlx::query("INSERT INTO object_uploads (tenant_id, object_key) VALUES ($1, $2)")
+        .bind(tenant)
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .db("register_upload")?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Refreshes the pending row of `key`. A fixed stale age cannot cover a large upload from a
+/// slow client, so a running upload proves it is alive instead.
+pub async fn heartbeat_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppResult<()> {
+    let mut tx = db.tenant_tx(tenant).await?;
+    sqlx::query(
+        "UPDATE object_uploads SET heartbeat_at = now() WHERE tenant_id = $1 AND object_key = $2",
+    )
+    .bind(tenant)
+    .bind(key)
+    .execute(&mut *tx)
+    .await
+    .db("heartbeat_upload")?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Runs `work` while refreshing the pending row of `key` every `every`, the first time one
+/// `every` after the start. The heartbeat runs beside `work`, never pausing it. A failed
+/// heartbeat is only a warning: the upload goes on, and if the row goes stale its commit is
+/// refused, which is safe.
+pub async fn with_heartbeat<T>(
+    db: &Db,
+    tenant: TenantId,
+    key: &BlobKey,
+    every: Duration,
+    work: impl Future<Output = T>,
+) -> T {
+    let heartbeats = async {
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = heartbeat_upload(db, tenant, key).await {
+                tracing::warn!(error = %error.report(), "an upload heartbeat failed");
+            }
+        }
+    };
+    tokio::select! {
+        output = work => output,
+        () = heartbeats => unreachable!("the heartbeat loop never ends"),
+    }
+}
+
+/// Moves the pending row of `key` to the delete queue, due after `grace`, in one statement.
+/// It queues the key only if the row was still pending: a key the stale-upload pass already
+/// queued, or a commit claimed, is left to its owner.
+pub async fn release_upload(
+    db: &Db,
+    tenant: TenantId,
+    key: &BlobKey,
+    grace: Duration,
+) -> AppResult<()> {
+    let mut tx = db.tenant_tx(tenant).await?;
+    sqlx::query(
+        "WITH released AS (DELETE FROM object_uploads WHERE tenant_id = $1 AND object_key = $2
+                           RETURNING object_key)
+         INSERT INTO object_deletes (tenant_id, object_key, delete_after, next_attempt_at)
+         SELECT $1, object_key, now() + make_interval(secs => $3), now() + make_interval(secs => $3)
+         FROM released",
+    )
+    .bind(tenant)
+    .bind(key)
+    .bind(grace.as_secs_f64())
+    .execute(&mut *tx)
+    .await
+    .db("release_upload")?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// `release_upload` for a request that ends without committing. A failed release is a
+/// warning, not the request's error: the row goes stale and the stale-upload pass queues it.
+pub async fn abandon_upload(db: &Db, tenant: TenantId, key: &BlobKey, grace: Duration) {
+    if let Err(error) = release_upload(db, tenant, key, grace).await {
+        tracing::warn!(error = %error.report(), "releasing an abandoned upload failed; it goes stale instead");
+    }
+}
+
+/// Deletes the pending row of `key` inside the write transaction that makes a version own
+/// the key. No row means the upload went stale and its key is already queued (plan
+/// decision 6): committing it would give the key two owners, so the write is refused.
+pub async fn claim_upload(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    key: &BlobKey,
+) -> AppResult<()> {
+    let claimed =
+        sqlx::query("DELETE FROM object_uploads WHERE tenant_id = $1 AND object_key = $2")
+            .bind(tenant)
+            .bind(key)
+            .execute(&mut *conn)
+            .await
+            .db("claim_upload")?
+            .rows_affected();
+    if claimed == 0 {
+        return Err(AppError::unavailable(
+            "the upload expired before it was committed; retry",
+        ));
+    }
+    Ok(())
 }

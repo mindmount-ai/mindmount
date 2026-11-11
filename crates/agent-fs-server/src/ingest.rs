@@ -7,9 +7,11 @@ use sha2::Digest;
 use tokio::sync::Semaphore;
 
 use crate::blobs::{BlobKey, BlobStore, BlobUpload};
-use crate::config::Config;
+use crate::config::{Config, UPLOAD_HEARTBEAT};
+use crate::db::Db;
 use crate::error::{AppError, AppResult, error_chain};
 use crate::store::ids::{Sha256, TenantId};
+use crate::store::objects::{abandon_upload, register_upload, with_heartbeat};
 
 #[derive(Debug)]
 pub enum Stored {
@@ -32,6 +34,8 @@ pub struct IngestLimits {
     pub key_prefix: String,
     /// How long a large upload waits for an upload slot before it is told to retry.
     pub slot_wait: Duration,
+    /// How long a released upload's object waits in the delete queue.
+    pub delete_grace: Duration,
 }
 
 impl IngestLimits {
@@ -45,6 +49,7 @@ impl IngestLimits {
             part_bytes: config.limits.upload.upload_part_bytes,
             key_prefix: config.blobs.prefix.clone(),
             slot_wait: config.limits.upload.upload_slot_wait,
+            delete_grace: config.jobs.object_delete_grace,
         }
     }
 }
@@ -89,11 +94,15 @@ fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
 
 /// Buffers at most `inline_max` bytes. If the body ends within that and is UTF-8 without a
 /// NUL byte, it is stored inline. Otherwise the buffered prefix and the rest of the stream go to object
-/// storage, hashed chunk by chunk. On an error while uploading, the multipart upload is
-/// aborted. A failed `finish`, a failed abort, or a cancelled request leaves it to the bucket's
-/// abort-incomplete-uploads lifecycle rule (`migrate --s3-lifecycle`).
+/// storage, hashed chunk by chunk. The object's key gets a pending row (`object_uploads`)
+/// before the first byte and a heartbeat while it uploads; the write that commits the key
+/// claims the row. Any failure after the row exists aborts the multipart upload and queues
+/// the key at once. A failed `finish`, a failed abort, or a cancelled request leaves the parts
+/// to the bucket's abort-incomplete-uploads lifecycle rule (`migrate --s3-lifecycle`); a
+/// cancelled request's row goes stale.
 pub async fn ingest<S>(
     mut body: S,
+    db: &Db,
     blobs: &dyn BlobStore,
     tenant: TenantId,
     limits: &IngestLimits,
@@ -141,29 +150,75 @@ where
         .map_err(|_| AppError::unavailable("all upload slots are busy"))?
         .map_err(|_| AppError::unavailable("server shutting down"))?;
     let key = BlobKey::for_new_blob(&limits.key_prefix, tenant);
-    let mut upload = blobs.start_upload(&key).await?;
-    let pumped = pump(
-        upload.as_mut(),
-        limits.part_bytes,
-        Bytes::from(head),
-        overflow,
-        &mut body,
-        &mut progress,
+    register_upload(db, tenant, &key).await?;
+    let upload = BlobUploadRun {
+        blobs,
+        key: &key,
+        part_bytes: limits.part_bytes,
+        expected_sha256,
+    };
+    let uploaded = with_heartbeat(
+        db,
+        tenant,
+        &key,
+        UPLOAD_HEARTBEAT,
+        upload.run(Bytes::from(head), overflow, &mut body, &mut progress),
     )
     .await;
-    let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
-    if let Err(error) = pumped.and_then(|()| verify_digest(&sha256, expected_sha256)) {
-        if let Err(abort) = upload.abort().await {
-            tracing::warn!(error = %error_chain(&abort), "multipart abort failed; the bucket's abort-incomplete-uploads rule will reap it");
+    match uploaded {
+        Ok(sha256) => Ok(Ingested {
+            stored: Stored::Blob(key),
+            sha256,
+            size: progress.size,
+        }),
+        Err(error) => {
+            abandon_upload(db, tenant, &key, limits.delete_grace).await;
+            Err(error)
         }
-        return Err(error);
     }
-    upload.finish().await?;
-    Ok(Ingested {
-        stored: Stored::Blob(key),
-        sha256,
-        size: progress.size,
-    })
+}
+
+/// One object upload of `ingest`, under its pending row.
+struct BlobUploadRun<'a> {
+    blobs: &'a dyn BlobStore,
+    key: &'a BlobKey,
+    part_bytes: usize,
+    expected_sha256: Option<Sha256>,
+}
+
+impl BlobUploadRun<'_> {
+    /// Sends the buffered prefix and the rest of `body` and completes the object, answering
+    /// its hash. On an error before `finish` the multipart upload is aborted.
+    async fn run<S>(
+        self,
+        head: Bytes,
+        overflow: Option<Bytes>,
+        body: &mut S,
+        progress: &mut Progress,
+    ) -> AppResult<Sha256>
+    where
+        S: Stream<Item = AppResult<Bytes>> + Unpin,
+    {
+        let mut upload = self.blobs.start_upload(self.key).await?;
+        let pumped = pump(
+            upload.as_mut(),
+            self.part_bytes,
+            head,
+            overflow,
+            body,
+            progress,
+        )
+        .await;
+        let sha256 = Sha256::from_bytes(progress.hasher.finalize_reset().into());
+        if let Err(error) = pumped.and_then(|()| verify_digest(&sha256, self.expected_sha256)) {
+            if let Err(abort) = upload.abort().await {
+                tracing::warn!(error = %error_chain(&abort), "multipart abort failed; the bucket's abort-incomplete-uploads rule will reap it");
+            }
+            return Err(error);
+        }
+        upload.finish().await?;
+        Ok(sha256)
+    }
 }
 
 async fn write_in_parts(

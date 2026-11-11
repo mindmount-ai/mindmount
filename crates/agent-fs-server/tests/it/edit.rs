@@ -43,6 +43,7 @@ async fn replaces_exactly_one_occurrence() {
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "alpha BETA gamma"
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -83,6 +84,7 @@ async fn ambiguity_absence_and_stale_versions_fail() {
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "z y z"
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -138,6 +140,7 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
         1
     );
     assert_eq!(count(&app, "SELECT count(*) FROM versions").await, 2);
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]

@@ -1,3 +1,5 @@
+use std::sync::{Mutex, PoisonError};
+
 use agent_fs_proto::api::{EditRequest, SetMetadataRequest};
 use agent_fs_proto::types::EntryMeta;
 use bytes::Bytes;
@@ -11,8 +13,10 @@ use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use super::write::{WriteKind, WriteRequest, write_locked};
 use crate::app::AppState;
+use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::{IngestLimits, ingest};
+use crate::ingest::{IngestLimits, Stored, ingest};
+use crate::store::objects::abandon_upload;
 use crate::store::operation::Operation;
 
 const SET_METADATA_SQL: &str =
@@ -57,7 +61,9 @@ fn validate_edit(edit: &EditRequest) -> AppResult<()> {
 }
 
 /// Edits the file at the requested path (following links like a write). The blob I/O stays
-/// inside the write transaction, which is acceptable at the 5 MB edit cap.
+/// inside the write transaction, which is acceptable at the 5 MB edit cap. A refused edit's
+/// upload is released only after its transaction rolled back: the transaction may hold the
+/// pending row's lock (`claim_upload`), and a release waiting on it would wait forever.
 pub async fn edit_file(
     state: &AppState,
     op: &Operation,
@@ -67,11 +73,13 @@ pub async fn edit_file(
     let limits = &state.config.limits;
     let settings = state.settings(op.tenant).await?;
     let grace = state.config.jobs.object_delete_grace;
+    let uploaded: Mutex<Option<BlobKey>> = Mutex::new(None);
     let target = LockPath {
         path: &edit.path,
         follow: FollowFinal::Yes,
     };
-    let outcome = with_locked_retry(
+    let uploaded_slot = &uploaded;
+    let edited = with_locked_retry(
         state,
         op.tenant,
         target,
@@ -100,6 +108,7 @@ pub async fn edit_file(
                     futures::stream::once(async move { Ok::<_, AppError>(Bytes::from(edited)) });
                 let ingested = ingest(
                     Box::pin(body),
+                    &state.db,
                     state.blobs.as_ref(),
                     op.tenant,
                     &ingest_limits,
@@ -107,6 +116,10 @@ pub async fn edit_file(
                     &state.upload_slots,
                 )
                 .await?;
+                if let Stored::Blob(key) = &ingested.stored {
+                    *uploaded_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(key.clone());
+                }
 
                 let write = WriteRequest {
                     path: &edit.path,
@@ -124,7 +137,21 @@ pub async fn edit_file(
             })
         },
     )
-    .await?;
+    .await;
+    let outcome = match edited {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let upload = uploaded
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !error.is_system_failure()
+                && let Some(key) = upload
+            {
+                abandon_upload(&state.db, op.tenant, &key, grace).await;
+            }
+            return Err(error);
+        }
+    };
     Ok(outcome.node.to_entry_after_change(&edit.path))
 }
 

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use agent_fs_proto::api::{
     ChangeEntry, ChangesResponse, RestoreRequest, VersionEntry, VersionsResponse,
 };
@@ -21,9 +23,11 @@ use super::write::{WriteKind, WriteRequest, commit_write};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, COPY_OBJECT_MAX_BYTES};
+use crate::config::UPLOAD_HEARTBEAT;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{Ingested, Stored};
 use crate::store::ids::{Sha256, TenantId};
+use crate::store::objects::{abandon_upload, register_upload, with_heartbeat};
 use crate::store::operation::Operation;
 
 /// `$11` is the caller's readable carriers (`NULL` = admin). The new side of a row is
@@ -518,10 +522,11 @@ pub async fn restore(
     };
     tx.rollback().await?;
 
+    let grace = state.config.jobs.object_delete_grace;
     let stored = match (&version.content, &version.object_key) {
         (Some(text), _) => Stored::Inline(text.clone()),
         (None, Some(kept)) => {
-            Stored::Blob(copy_version_object(state, op.tenant, &version, kept).await?)
+            Stored::Blob(copy_version_object(state, op.tenant, &version, kept, grace).await?)
         }
         (None, None) => return Err(AppError::internal("version has no content")),
     };
@@ -543,19 +548,33 @@ pub async fn restore(
         precondition,
         kind: WriteKind::Restore,
     };
-    let outcome = commit_write(state, op, &write).await?;
+    let outcome = match commit_write(state, op, &write).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // As for an upload: a refusal rolled back, so the copy is still pending; after a
+            // 5xx the commit may have happened.
+            if !error.is_system_failure()
+                && let Stored::Blob(copy) = &content.stored
+            {
+                abandon_upload(&state.db, op.tenant, copy, grace).await;
+            }
+            return Err(error);
+        }
+    };
     Ok(outcome.node.to_entry_after_change(&destination))
 }
 
 /// Copies a kept version's object into a new one, server-side. Restore never shares an
 /// object: each version owns its own, so deleting one never takes another's content. A
 /// missing source is an internal error, not `not_found`: a version released after it was
-/// read keeps its object for the delete grace, so a missing object breaks that rule.
+/// read keeps its object for the delete grace, so a missing object breaks that rule. The
+/// copy is a pending upload until the write claims it; a failed copy queues its key at once.
 async fn copy_version_object(
     state: &AppState,
     tenant: TenantId,
     version: &KeptVersion,
     kept: &BlobKey,
+    grace: Duration,
 ) -> AppResult<BlobKey> {
     if version.size() > COPY_OBJECT_MAX_BYTES {
         return Err(AppError::too_large(format!(
@@ -564,7 +583,19 @@ async fn copy_version_object(
         )));
     }
     let copy = BlobKey::for_new_blob(&state.config.blobs.prefix, tenant);
-    state.blobs.copy(kept, &copy).await?;
+    register_upload(&state.db, tenant, &copy).await?;
+    let copied = with_heartbeat(
+        &state.db,
+        tenant,
+        &copy,
+        UPLOAD_HEARTBEAT,
+        state.blobs.copy(kept, &copy),
+    )
+    .await;
+    if let Err(error) = copied {
+        abandon_upload(&state.db, tenant, &copy, grace).await;
+        return Err(error.into());
+    }
     Ok(copy)
 }
 

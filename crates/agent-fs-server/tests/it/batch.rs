@@ -84,6 +84,7 @@ async fn creates_and_updates_in_one_transaction() {
         1,
         "the batch's audit rows share one operation"
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -99,6 +100,7 @@ async fn any_failing_item_rolls_back_everything() {
         count(&app, "SELECT count(*) FROM nodes WHERE path = '/new.md'").await,
         0
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]

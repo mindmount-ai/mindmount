@@ -57,6 +57,7 @@ async fn appending_extends_inline_text() {
         .await,
         1
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -91,6 +92,7 @@ async fn appending_past_the_inline_limit_or_a_nul_byte_makes_a_blob() {
         .await,
         2
     );
+    common::assert_references_intact(&app).await;
 }
 
 async fn put_blob(app: &TestApp, path: &str) -> ETag {
@@ -117,6 +119,7 @@ async fn appending_to_a_blob_file() {
     let bytes = app.root().get_file("/b.bin").await.bytes().await.unwrap();
     assert_eq!(bytes.len(), 300_010);
     assert_eq!(&bytes[299_999..300_001], &[1, 2]);
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -218,6 +221,7 @@ async fn append_beyond_the_file_size_limit_is_413() {
     let etag = etag_of(&app.root().put_text("/f.md", &"a".repeat(90)).await);
     let response = append(&app.root(), "/f.md", Some(etag.as_str()), "b".repeat(20)).await;
     common::assert_refused(response, 413, ErrorCode::TooLarge).await;
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -242,6 +246,7 @@ async fn a_retried_append_replays_and_appends_once() {
         app.root().get_file("/log.md").await.text().await.unwrap(),
         "ab"
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]

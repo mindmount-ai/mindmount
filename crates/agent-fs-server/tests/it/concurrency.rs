@@ -598,6 +598,7 @@ async fn restore_in_place_never_overwrites_a_file_that_took_the_path() {
         .await
         .unwrap();
     assert_eq!(body, "another file");
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

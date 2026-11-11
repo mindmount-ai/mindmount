@@ -586,6 +586,7 @@ async fn lists_versions_and_reads_a_snapshot() {
         format!("\"{node_id}:c{first}\"")
     );
     assert_eq!(head.headers()["content-length"].to_str().unwrap(), "2");
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -682,6 +683,7 @@ async fn restore_checks_versions_and_snapshot_visibility() {
             .unwrap(),
         "v1"
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]

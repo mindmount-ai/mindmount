@@ -8,6 +8,7 @@ use agent_fs_proto::error::ErrorCode;
 use agent_fs_server::blobs::{
     BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream, build_blob_store,
 };
+use agent_fs_server::db::Db;
 use agent_fs_server::error::AppError;
 use agent_fs_server::ingest::{IngestLimits, Stored, ingest};
 use agent_fs_server::store::ids::{Sha256, TenantId};
@@ -18,6 +19,9 @@ use tokio::sync::Semaphore;
 
 const PART_BYTES: usize = 8 * 1024 * 1024;
 const SLOT_WAIT: Duration = Duration::from_millis(50);
+const DELETE_GRACE: Duration = Duration::from_secs(3_600);
+/// The upload's own connections: its pending row, a heartbeat, its release.
+const TEST_DB_CONNECTIONS: u32 = 2;
 
 fn limits(inline_max: usize, max_file_bytes: u64) -> IngestLimits {
     IngestLimits {
@@ -26,7 +30,14 @@ fn limits(inline_max: usize, max_file_bytes: u64) -> IngestLimits {
         part_bytes: PART_BYTES,
         key_prefix: "ingest-test".into(),
         slot_wait: SLOT_WAIT,
+        delete_grace: DELETE_GRACE,
     }
+}
+
+async fn test_db() -> Db {
+    Db::connect(&common::env().app_db_url, TEST_DB_CONNECTIONS)
+        .await
+        .unwrap()
 }
 
 fn chunks(
@@ -148,10 +159,12 @@ fn assert_upload_aborted(store: &RecordingStore) {
 #[tokio::test]
 async fn small_text_is_inline_and_hashed() {
     let blobs = real_store();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let data = "hello ünïcode".as_bytes();
     let result = ingest(
         chunks(data, 3),
+        &db,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -168,11 +181,13 @@ async fn small_text_is_inline_and_hashed() {
 #[tokio::test]
 async fn binary_and_large_text_become_blobs() {
     let blobs = real_store();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
 
     let binary = [0xff_u8, 0xfe, 0x00, 0x01];
     let result = ingest(
         chunks(&binary, 2),
+        &db,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -186,6 +201,7 @@ async fn binary_and_large_text_become_blobs() {
     let large = "a".repeat(5000);
     let result = ingest(
         chunks(large.as_bytes(), 700),
+        &db,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -212,10 +228,12 @@ async fn binary_and_large_text_become_blobs() {
 #[tokio::test]
 async fn utf8_with_nul_becomes_a_blob() {
     let blobs = real_store();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let data = b"a\0b";
     let result = ingest(
         chunks(data, 3),
+        &db,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -241,6 +259,7 @@ async fn utf8_with_nul_becomes_a_blob() {
 #[tokio::test]
 async fn writes_to_the_blob_store_never_exceed_the_part_size() {
     let store = RecordingStore::new();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let data = vec![b'x'; 3 * 1024];
     let small_parts = IngestLimits {
@@ -250,6 +269,7 @@ async fn writes_to_the_blob_store_never_exceed_the_part_size() {
     let one_big_chunk = futures::stream::iter(vec![Ok::<_, AppError>(Bytes::from(data.clone()))]);
     let result = ingest(
         one_big_chunk,
+        &db,
         &store,
         TenantId::new_v4(),
         &small_parts,
@@ -266,10 +286,12 @@ async fn writes_to_the_blob_store_never_exceed_the_part_size() {
 #[tokio::test]
 async fn oversized_upload_is_rejected_while_streaming() {
     let store = RecordingStore::new();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let data = vec![b'x'; 10_000];
     let error = ingest(
         chunks(&data, 1000),
+        &db,
         &store,
         TenantId::new_v4(),
         &limits(100, 5_000),
@@ -285,9 +307,11 @@ async fn oversized_upload_is_rejected_while_streaming() {
 #[tokio::test]
 async fn digest_mismatch_is_rejected() {
     let blobs = real_store();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let error = ingest(
         chunks(b"abc", 3),
+        &db,
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -302,10 +326,12 @@ async fn digest_mismatch_is_rejected() {
 #[tokio::test]
 async fn digest_mismatch_on_a_blob_completes_no_object() {
     let store = RecordingStore::new();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let data = vec![b'x'; 5000];
     let error = ingest(
         chunks(&data, 700),
+        &db,
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
@@ -323,10 +349,12 @@ async fn digest_mismatch_on_a_blob_completes_no_object() {
 #[tokio::test]
 async fn a_failed_abort_is_logged() {
     let store = RecordingStore::failing_abort();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let (_guard, logs) = common::logs::capture();
     let error = ingest(
         chunks(&[b'x'; 2_000], 700),
+        &db,
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
@@ -347,6 +375,7 @@ async fn a_failed_abort_is_logged() {
 #[tokio::test]
 async fn interrupted_stream_fails_and_aborts() {
     let store = RecordingStore::new();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let body = futures::stream::iter(vec![
         Ok(Bytes::from(vec![b'x'; 2000])),
@@ -356,6 +385,7 @@ async fn interrupted_stream_fails_and_aborts() {
     ]);
     let error = ingest(
         body,
+        &db,
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
@@ -373,6 +403,7 @@ async fn interrupted_stream_fails_and_aborts() {
 #[tokio::test]
 async fn a_storage_error_in_the_stream_passes_through_unchanged() {
     let store = RecordingStore::new();
+    let db = test_db().await;
     let slots = Semaphore::new(1);
     let body = futures::stream::iter(vec![
         Ok(Bytes::from(vec![b'x'; 2000])),
@@ -380,6 +411,7 @@ async fn a_storage_error_in_the_stream_passes_through_unchanged() {
     ]);
     let error = ingest(
         body,
+        &db,
         &store,
         TenantId::new_v4(),
         &limits(100, 1 << 20),
@@ -396,11 +428,13 @@ async fn a_storage_error_in_the_stream_passes_through_unchanged() {
 #[tokio::test]
 async fn a_full_upload_queue_answers_unavailable_after_the_slot_wait() {
     let store = RecordingStore::new();
+    let db = test_db().await;
     let no_slots = Semaphore::new(0);
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
         ingest(
             chunks(&[b'x'; 2_000], 500),
+            &db,
             &store,
             TenantId::new_v4(),
             &limits(100, 1 << 20),
@@ -413,4 +447,66 @@ async fn a_full_upload_queue_answers_unavailable_after_the_slot_wait() {
     let error = outcome.unwrap_err();
     assert_eq!(error.code, ErrorCode::Unavailable);
     assert!(error.retry_after_secs.is_some());
+}
+
+/// The keys `tenant` has in `table` (`object_uploads` or `object_deletes`).
+async fn keys_in(db: &Db, tenant: TenantId, table: &str) -> Vec<String> {
+    let mut tx = db.tenant_tx(tenant).await.unwrap();
+    let keys = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT object_key FROM {table}"
+    )))
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    keys
+}
+
+/// A finished upload stays pending until a write commits it: the commit claims the row.
+#[tokio::test]
+async fn a_blob_ingest_leaves_its_key_pending() {
+    let db = test_db().await;
+    let blobs = real_store();
+    let slots = Semaphore::new(1);
+    let tenant = TenantId::new_v4();
+    let result = ingest(
+        chunks(&[b'x'; 2_000], 700),
+        &db,
+        blobs.as_ref(),
+        tenant,
+        &limits(100, 1 << 20),
+        None,
+        &slots,
+    )
+    .await
+    .unwrap();
+    let Stored::Blob(key) = result.stored else {
+        panic!("expected blob")
+    };
+    assert_eq!(keys_in(&db, tenant, "object_uploads").await, [key.as_str()]);
+    assert!(keys_in(&db, tenant, "object_deletes").await.is_empty());
+}
+
+/// A failed upload releases its key to the delete queue at once, not after the stale age.
+#[tokio::test]
+async fn a_failed_blob_ingest_queues_its_key() {
+    let db = test_db().await;
+    let store = RecordingStore::new();
+    let slots = Semaphore::new(1);
+    let tenant = TenantId::new_v4();
+    let error = ingest(
+        chunks(&[b'x'; 2_000], 700),
+        &db,
+        &store,
+        tenant,
+        &limits(100, 1 << 20),
+        Some(Sha256::from_bytes([0; 32])),
+        &slots,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_upload_aborted(&store);
+    assert!(keys_in(&db, tenant, "object_uploads").await.is_empty());
+    assert_eq!(keys_in(&db, tenant, "object_deletes").await.len(), 1);
 }

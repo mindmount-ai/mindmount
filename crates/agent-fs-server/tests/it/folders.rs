@@ -54,6 +54,7 @@ async fn deletes_everything_under_the_folder() {
         1
     );
     assert_carrier_invariant(&app).await;
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]

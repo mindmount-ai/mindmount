@@ -19,6 +19,7 @@ async fn deletes_a_file_and_audits_it() {
         .await,
         1
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -69,6 +70,7 @@ async fn deleting_folders_links_and_link_targets() {
         .await,
         1
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]

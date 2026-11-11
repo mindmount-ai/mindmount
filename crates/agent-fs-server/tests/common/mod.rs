@@ -11,6 +11,7 @@ use agent_fs_proto::ids::ETag;
 use agent_fs_proto::path::FsPath;
 use agent_fs_proto::types::EntryMeta;
 use agent_fs_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
+use agent_fs_server::blobs::tenant_blob_prefix;
 use agent_fs_server::config::Config;
 use agent_fs_server::store::ids::TenantId;
 use reqwest::Method;
@@ -655,4 +656,66 @@ pub async fn assert_references_intact(app: &TestApp) {
         let broken = app.owner_texts(sql).await;
         assert!(broken.is_empty(), "{rule}: {broken:?}");
     }
+    assert_bucket_matches_owners(app).await;
+}
+
+/// Every object in the bucket under this tenant's prefix has an owner row, and every key a
+/// version or a pending upload owns has its object. Keys in `object_deletes` may be gone
+/// already. Only tests list the bucket: the server never does (spec "Uploads: pending rows,
+/// no listing").
+#[allow(dead_code)] // each test binary uses a different part of the helpers
+async fn assert_bucket_matches_owners(app: &TestApp) {
+    let stored = bucket_keys(app).await;
+    let queued: BTreeSet<String> = app
+        .owner_texts("SELECT object_key FROM object_deletes WHERE tenant_id = $1")
+        .await
+        .into_iter()
+        .collect();
+    let held: BTreeSet<String> = app
+        .owner_texts(
+            "SELECT object_key FROM versions WHERE tenant_id = $1 AND object_key IS NOT NULL
+             UNION ALL SELECT object_key FROM object_uploads WHERE tenant_id = $1",
+        )
+        .await
+        .into_iter()
+        .collect();
+    let unowned: Vec<&String> = stored
+        .iter()
+        .filter(|key| !held.contains(*key) && !queued.contains(*key))
+        .collect();
+    assert!(
+        unowned.is_empty(),
+        "objects without an owner row: {unowned:?}"
+    );
+    let missing: Vec<&String> = held.difference(&stored).collect();
+    assert!(
+        missing.is_empty(),
+        "owned keys without an object: {missing:?}"
+    );
+}
+
+/// The keys stored under this test's tenant prefix, listed through a client of its own: the
+/// server's `BlobStore` has no listing.
+#[allow(dead_code)] // each test binary uses a different part of the helpers
+async fn bucket_keys(app: &TestApp) -> BTreeSet<String> {
+    use futures::TryStreamExt;
+    use object_store::ObjectStore;
+
+    let blobs = &app.state.config.blobs;
+    let mut builder = object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(&blobs.bucket)
+        .with_region(&blobs.region)
+        .with_virtual_hosted_style_request(!blobs.force_path_style)
+        .with_allow_http(true);
+    if let Some(endpoint) = blobs.endpoint_str() {
+        builder = builder.with_endpoint(endpoint);
+    }
+    let bucket = builder.build().expect("a listing client");
+    let prefix = tenant_blob_prefix(&blobs.prefix, app.tenant_id().await);
+    bucket
+        .list(Some(&object_store::path::Path::from(prefix)))
+        .map_ok(|object| object.location.to_string())
+        .try_collect()
+        .await
+        .expect("listing the tenant's objects")
 }

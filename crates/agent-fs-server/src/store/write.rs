@@ -12,7 +12,7 @@ use super::external_key::{ensure_external_key_free, external_key_violation};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, fetch_node, locked_version};
-use super::objects::{NewVersion, insert_versions, retire_current_versions};
+use super::objects::{NewVersion, claim_upload, insert_versions, retire_current_versions};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use crate::app::AppState;
@@ -368,7 +368,8 @@ async fn upsert_node(
 
 /// The write once its path is locked: the precondition, the node row, its audit row and its
 /// new current version. The file's previous version is kept when its folder keeps versions,
-/// and otherwise deleted with its object queued after `grace`.
+/// and otherwise deleted with its object queued after `grace`. An uploaded object's pending
+/// row is claimed by the new version; one already gone refuses the write (`claim_upload`).
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
     op: &Operation,
@@ -435,6 +436,9 @@ pub(crate) async fn write_locked(
         content_sha256: content.sha,
         size_bytes: content.size,
     };
+    if let Some(key) = content.object_key {
+        claim_upload(conn, op.tenant, key).await?;
+    }
     insert_versions(conn, op.tenant, &[version]).await?;
     Ok(WriteOutcome {
         node,

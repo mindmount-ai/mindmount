@@ -51,6 +51,7 @@ async fn renames_a_file_with_audit() {
         1
     );
     assert_carrier_invariant(&app).await;
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -182,6 +183,7 @@ async fn an_overwriting_move_replaces_the_file() {
     assert_eq!(text(&app.root(), "/c.md").await, "x");
     common::assert_refused(app.root().get_file("/b.md").await, 404, ErrorCode::NotFound).await;
     assert_carrier_invariant(&app).await;
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]

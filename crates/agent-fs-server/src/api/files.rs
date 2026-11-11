@@ -36,7 +36,7 @@ use crate::store::history::{KeptVersion, visible_version};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::ids::{Sha256, TenantId, VersionId};
 use crate::store::node::NodeRow;
-use crate::store::objects::version_object_key;
+use crate::store::objects::{abandon_upload, version_object_key};
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
@@ -149,11 +149,13 @@ async fn ingest_and_commit<S>(
 where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
 {
+    let limits = ingest_limits(state, op.tenant).await?;
     let ingested = ingest(
         content,
+        &state.db,
         state.blobs.as_ref(),
         op.tenant,
-        &ingest_limits(state, op.tenant).await?,
+        &limits,
         fields.expected_digest,
         &state.upload_slots,
     )
@@ -167,7 +169,20 @@ where
         precondition: fields.precondition,
         kind: fields.kind,
     };
-    let outcome = commit_write(state, op, &write).await?;
+    let outcome = match commit_write(state, op, &write).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // A refusal rolled the write back, so the upload is still pending: queue it now.
+            // After a 5xx the commit may have happened; the row is left to the commit or to
+            // the stale-upload pass.
+            if !error.is_system_failure()
+                && let Stored::Blob(key) = &ingested.stored
+            {
+                abandon_upload(&state.db, op.tenant, key, limits.delete_grace).await;
+            }
+            return Err(error);
+        }
+    };
     Ok(entry_response(
         success_status(outcome.keyed_outcome()),
         outcome.entry(path),

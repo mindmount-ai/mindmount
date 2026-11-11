@@ -5,25 +5,38 @@
 use crate::common;
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 
 use agent_fs_proto::api::{
     DeleteFolderRequest, MoveRequest, RestoreRequest, TenantSettings, VersionsResponse,
 };
+use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::ids::NodeId;
 use agent_fs_proto::types::EntryMeta;
-use agent_fs_server::blobs::BlobKey;
-use agent_fs_server::jobs::prune_versions;
+use agent_fs_server::app::{AppState, serve_on};
+use agent_fs_server::blobs::{
+    BlobError, BlobKey, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
+};
+use agent_fs_server::db::Db;
+use agent_fs_server::jobs::{PRUNE_VERSIONS_SQL, prune_versions};
 use agent_fs_server::store::files::READ_CONTENT_SQL;
+use agent_fs_server::store::ids::TenantId;
 use agent_fs_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
 };
 use agent_fs_server::store::node::{
     HAS_DESCENDANTS_SQL, NODE_COLUMNS, NODE_FROM, nodes_at_paths_sql,
 };
+use agent_fs_server::store::objects::{claim_upload, register_upload, with_heartbeat};
 use agent_fs_server::store::search::SCOPES_SQL;
 use agent_fs_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use agent_fs_server::store::search::grep::GREP_PAGE_SQL;
-use common::{Actor, TestApp, assert_references_intact, count, object_owner, p};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use common::{Actor, TestApp, TestServer, assert_references_intact, count, object_owner, p};
+use futures::StreamExt;
 use reqwest::Method;
 
 /// Above the default inline limit (256 KiB), so the content is stored as an object.
@@ -82,6 +95,23 @@ async fn in_bucket(app: &TestApp, key: &str) -> bool {
         .await
         .unwrap()
         .is_some()
+}
+
+/// Retention keeps one non-current version per file, for no time.
+async fn keep_one_version_for_no_time(app: &TestApp) {
+    let settings = TenantSettings {
+        inline_text_max_bytes: None,
+        snapshot_retention_days: Some(0),
+        snapshot_keep_last: Some(1),
+    };
+    let saved = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert!(saved.status().is_success());
 }
 
 async fn versions_at(app: &TestApp, path: &str) -> VersionsResponse {
@@ -197,19 +227,7 @@ async fn an_overwrite_in_a_versioned_folder_keeps_the_old_object() {
 async fn retention_deletes_old_versions_never_the_current_and_queues_them() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
-    let settings = TenantSettings {
-        inline_text_max_bytes: None,
-        snapshot_retention_days: Some(0),
-        snapshot_keep_last: Some(1),
-    };
-    let saved = app
-        .root()
-        .request(Method::PUT, "/v1/tenant/settings")
-        .json(&settings)
-        .send()
-        .await
-        .unwrap();
-    assert!(saved.status().is_success());
+    keep_one_version_for_no_time(&app).await;
     let mut written = Vec::new();
     for fill in b'1'..=b'5' {
         written.push(put_blob(&app, "/kept/a.bin", fill).await);
@@ -366,6 +384,282 @@ async fn versions_lists_the_current_version_outside_any_policy() {
 
     assert_eq!(versions_at(&app, "/a.md").await.versions.len(), 1);
     assert_references_intact(&app).await;
+}
+
+/// The keys pending in this tenant's `object_uploads`.
+async fn pending_keys(app: &TestApp) -> Vec<String> {
+    app.owner_texts("SELECT object_key FROM object_uploads WHERE tenant_id = $1")
+        .await
+}
+
+#[tokio::test]
+async fn a_committed_upload_leaves_no_pending_row() {
+    let app = TestApp::spawn().await;
+    let written = put_blob(&app, "/a.bin", b'x').await;
+
+    let key = version_keys(&app, node_of(&written)).await.remove(0);
+    assert_eq!(object_owner(&app, &key).await, Some("versions"));
+    assert_eq!(pending_keys(&app).await, Vec::<String>::new());
+    assert_references_intact(&app).await;
+}
+
+#[tokio::test]
+async fn a_refused_write_queues_its_upload_at_once() {
+    let app = TestApp::spawn().await;
+    let stale = common::etag_of(&app.root().put_text("/a.bin", "one").await);
+    assert_eq!(app.root().put_text("/a.bin", "two").await.status(), 200);
+
+    let refused = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/a.bin"))
+        .header("if-match", stale.as_str())
+        .body(vec![b'x'; BLOB_BYTES])
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(refused, 412, ErrorCode::VersionConflict).await;
+
+    assert_eq!(pending_keys(&app).await, Vec::<String>::new());
+    let queued = queued_keys(&app).await;
+    assert_eq!(queued.len(), 1, "the refused write's upload is queued");
+    assert!(in_bucket(&app, &queued[0]).await, "it waits out the grace");
+    assert_references_intact(&app).await;
+}
+
+/// A body that breaks off after the inline limit has started an upload. The upload is
+/// aborted and its key queued at once, not left pending.
+#[tokio::test]
+async fn a_broken_upload_body_queues_its_key() {
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+    let app =
+        TestApp::spawn_with(|config| config.limits.upload.body_idle_timeout = IDLE_TIMEOUT).await;
+    let start = futures::stream::once(async {
+        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; BLOB_BYTES]))
+    });
+    let broken = start.chain(futures::stream::pending());
+
+    let response = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/a.bin"))
+        .body(reqwest::Body::wrap_stream(broken))
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
+
+    assert_eq!(pending_keys(&app).await, Vec::<String>::new());
+    assert_eq!(queued_keys(&app).await.len(), 1);
+    assert_references_intact(&app).await;
+}
+
+/// Review focus 2: an upload that outlived the stale age had its key queued by the
+/// stale-upload pass. Committing it would give the key two owners, so the commit is refused.
+#[tokio::test]
+async fn a_commit_after_its_pending_row_went_stale_is_refused() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    let key = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
+    register_upload(&app.state.db, tenant, &key).await.unwrap();
+    app.owner_sql(&format!(
+        "WITH stale AS (DELETE FROM object_uploads WHERE tenant_id = $1 AND object_key = '{key}'
+                        RETURNING object_key)
+         INSERT INTO object_deletes (tenant_id, object_key, delete_after, next_attempt_at)
+         SELECT $1, object_key, now(), now() FROM stale",
+        key = key.as_str()
+    ))
+    .await;
+
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let refused = claim_upload(&mut tx, tenant, &key).await.unwrap_err();
+    tx.rollback().await.unwrap();
+
+    assert_eq!(refused.code, ErrorCode::Unavailable);
+    assert_eq!(
+        object_owner(&app, key.as_str()).await,
+        Some("object_deletes")
+    );
+    assert_references_intact(&app).await;
+}
+
+#[tokio::test]
+async fn the_heartbeat_keeps_a_long_upload_fresh() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    let key = BlobKey::for_new_blob(&app.state.config.blobs.prefix, tenant);
+    register_upload(&app.state.db, tenant, &key).await.unwrap();
+    app.owner_sql(
+        "UPDATE object_uploads SET heartbeat_at = now() - interval '1 hour' WHERE tenant_id = $1",
+    )
+    .await;
+
+    let slow_upload = tokio::time::sleep(Duration::from_millis(200));
+    with_heartbeat(
+        &app.state.db,
+        tenant,
+        &key,
+        Duration::from_millis(50),
+        slow_upload,
+    )
+    .await;
+
+    let fresh = app
+        .owner_texts(
+            "SELECT (heartbeat_at > now() - interval '1 second')::text
+             FROM object_uploads WHERE tenant_id = $1",
+        )
+        .await;
+    assert_eq!(fresh, ["true"]);
+}
+
+#[tokio::test]
+async fn restoring_a_pruned_version_is_not_found() {
+    let app = TestApp::spawn().await;
+    app.anchor("/kept", Some(true)).await;
+    keep_one_version_for_no_time(&app).await;
+    for text in ["one", "two", "three"] {
+        app.root().seed_text("/kept/a.md", text).await;
+    }
+    let oldest = versions_at(&app, "/kept/a.md")
+        .await
+        .versions
+        .last()
+        .unwrap()
+        .change_id;
+    prune_versions(&app.state, app.tenant_id().await)
+        .await
+        .unwrap();
+
+    let restored = app
+        .root()
+        .request(Method::POST, "/v1/restore")
+        .json(&RestoreRequest {
+            change_id: oldest,
+            path: None,
+            if_version: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(restored, 404, ErrorCode::NotFound).await;
+    assert_references_intact(&app).await;
+}
+
+/// Prunes every kept version of its tenant (retention with nothing kept, as
+/// `prune_versions` would) just before it copies, then copies.
+struct PruningBeforeCopy {
+    inner: Arc<dyn BlobStore>,
+    db: Db,
+    tenant: TenantId,
+    grace: Duration,
+    pruned: AtomicI64,
+}
+
+#[async_trait]
+impl BlobStore for PruningBeforeCopy {
+    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError> {
+        self.inner.start_upload(key).await
+    }
+    async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError> {
+        self.inner.get(key, range).await
+    }
+    async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
+        self.inner.head(key).await
+    }
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+        self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<Vec<Result<(), BlobError>>, BlobError> {
+        self.inner.delete_many(keys).await
+    }
+    async fn copy(&self, from: &BlobKey, to: &BlobKey) -> Result<(), BlobError> {
+        let mut retention = self.db.tenant_tx(self.tenant).await.unwrap();
+        let everything_old: DateTime<Utc> = sqlx::query_scalar("SELECT now() + interval '1 hour'")
+            .fetch_one(&mut *retention)
+            .await
+            .unwrap();
+        let pruned: i64 = sqlx::query_scalar(PRUNE_VERSIONS_SQL)
+            .bind(self.tenant)
+            .bind(self.grace.as_secs_f64())
+            .bind(0_i64)
+            .bind(everything_old)
+            .fetch_one(&mut *retention)
+            .await
+            .unwrap();
+        retention.commit().await.unwrap();
+        self.pruned.fetch_add(pruned, Ordering::SeqCst);
+        self.inner.copy(from, to).await
+    }
+    async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
+        self.inner.presign_get(key, ttl).await
+    }
+}
+
+/// Review focus 3: retention prunes the version between restore's read and its copy. The
+/// pruned object waits out its grace, so the copy still finds it and the restore commits.
+#[tokio::test]
+async fn restore_copies_even_when_the_version_is_pruned_mid_copy() {
+    let app = TestApp::spawn().await;
+    app.anchor("/kept", Some(true)).await;
+    let first = put_blob(&app, "/kept/a.bin", b'1').await;
+    put_blob(&app, "/kept/a.bin", b'2').await;
+    let kept_key = version_keys(&app, node_of(&first)).await.remove(0);
+    let first_change = versions_at(&app, "/kept/a.bin")
+        .await
+        .versions
+        .last()
+        .unwrap()
+        .change_id;
+    let tenant = app.tenant_id().await;
+    let pruning = Arc::new(PruningBeforeCopy {
+        inner: app.state.blobs.clone(),
+        db: app.state.db.clone(),
+        tenant,
+        grace: app.state.config.jobs.object_delete_grace,
+        pruned: AtomicI64::new(0),
+    });
+    let pruning_app = serve_with_blobs(&app, pruning.clone()).await;
+
+    let restored = pruning_app
+        .root()
+        .request(Method::POST, "/v1/restore")
+        .json(&RestoreRequest {
+            change_id: first_change,
+            path: None,
+            if_version: None,
+        })
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(restored.status(), 200);
+    assert_eq!(pruning.pruned.load(Ordering::SeqCst), 1);
+    let body = app
+        .root()
+        .get_file("/kept/a.bin")
+        .await
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.as_ref(), vec![b'1'; BLOB_BYTES].as_slice());
+    assert_eq!(object_owner(&app, &kept_key).await, Some("object_deletes"));
+    assert_references_intact(&app).await;
+}
+
+/// A second server for `app`'s tenant whose state uses `blobs`.
+async fn serve_with_blobs(app: &TestApp, blobs: Arc<dyn BlobStore>) -> TestApp {
+    let state = AppState {
+        blobs,
+        ..app.state.clone()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(serve_on(listener, state.clone()));
+    TestApp::from_server(TestServer {
+        base_url,
+        metrics_base_url: app.metrics_base_url.clone(),
+        tenant: app.tenant.clone(),
+        state,
+    })
 }
 
 /// Spec decision 3: `stat`, `list`, `glob`, `grep` and an inline read gain no join.

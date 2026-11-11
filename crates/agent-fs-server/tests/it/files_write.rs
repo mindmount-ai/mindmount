@@ -2,7 +2,9 @@ use crate::common;
 
 use agent_fs_proto::error::ErrorCode;
 use agent_fs_proto::ids::Version;
-use agent_fs_proto::wire::{CONTEXT_HEADER, EXTERNAL_KEY_HEADER, METADATA_HEADER};
+use agent_fs_proto::wire::{
+    CONTEXT_HEADER, EXTERNAL_KEY_HEADER, IDEMPOTENCY_KEY_HEADER, METADATA_HEADER,
+};
 
 use agent_fs_proto::types::EntryMeta;
 use base64::Engine;
@@ -49,6 +51,7 @@ async fn creates_then_updates_with_versions_and_audit() {
         count(&app, "SELECT count(*) FROM changes WHERE op = 'create'").await,
         1
     );
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -73,6 +76,7 @@ async fn preconditions_are_enforced() {
         .await
         .unwrap();
     common::assert_refused(stale, 412, ErrorCode::VersionConflict).await;
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -428,6 +432,7 @@ async fn a_stalled_upload_body_is_cut_after_the_idle_timeout() {
         .await
         .unwrap();
     assert_eq!(response.status(), 201);
+    common::assert_references_intact(&app).await;
 }
 
 #[tokio::test]
@@ -457,4 +462,41 @@ async fn a_write_with_an_if_none_match_tag_or_both_conditions_is_refused() {
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "x"
     );
+}
+
+/// A retried large PUT whose first attempt committed gets the replay. The retry uploaded
+/// its body again before it learnt that; that upload is released to the delete queue at
+/// once, and the committed object stays.
+#[tokio::test]
+async fn a_replayed_large_put_releases_its_own_upload() {
+    const BLOB_BYTES: usize = 300_000;
+    let app = TestApp::spawn().await;
+    let key = uuid::Uuid::new_v4().to_string();
+    let put = async || {
+        app.root()
+            .request(Method::PUT, &Actor::file_url("/x.bin"))
+            .header(IDEMPOTENCY_KEY_HEADER, key.as_str())
+            .body(vec![b'x'; BLOB_BYTES])
+            .send()
+            .await
+            .unwrap()
+    };
+    let first = put().await;
+    assert_eq!(first.status(), 201);
+    let replayed = put().await;
+    assert_eq!(replayed.status(), 201, "the retry gets the replay");
+    assert_eq!(replayed.headers()["etag"], first.headers()["etag"]);
+
+    let owners = app
+        .owner_texts(
+            "SELECT 'versions' FROM versions WHERE tenant_id = $1 AND object_key IS NOT NULL
+             UNION ALL SELECT 'object_uploads' FROM object_uploads WHERE tenant_id = $1
+             UNION ALL SELECT 'object_deletes' FROM object_deletes WHERE tenant_id = $1
+             ORDER BY 1",
+        )
+        .await;
+    assert_eq!(owners, ["object_deletes", "versions"]);
+    let read = app.root().get_file("/x.bin").await;
+    assert_eq!(read.bytes().await.unwrap().as_ref(), vec![b'x'; BLOB_BYTES]);
+    common::assert_references_intact(&app).await;
 }
