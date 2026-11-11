@@ -12,6 +12,7 @@ use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, WriteMulti
 
 use super::{
     BlobError, BlobKey, BlobKeyStream, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
+    MAX_KEYS_PER_DELETE,
 };
 use crate::config::{BlobConfig, UploadLimits};
 
@@ -26,6 +27,13 @@ fn map_error(error: object_store::Error) -> BlobError {
         object_store::Error::NotFound { .. } => BlobError::NotFound,
         other => BlobError::Storage(other),
     }
+}
+
+fn unmatched_delete_results() -> BlobError {
+    BlobError::Storage(object_store::Error::Generic {
+        store: "S3",
+        source: "delete returned a different number of results than keys".into(),
+    })
 }
 
 impl S3BlobStore {
@@ -116,6 +124,41 @@ impl BlobStore for S3BlobStore {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(other) => Err(map_error(other)),
         }
+    }
+
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<Vec<Result<(), BlobError>>, BlobError> {
+        debug_assert!(keys.len() <= MAX_KEYS_PER_DELETE, "{} keys", keys.len());
+        let paths: Vec<_> = keys
+            .iter()
+            .map(|key| Ok(Path::from(key.as_str())))
+            .collect();
+        let items: Vec<_> = self
+            .store
+            .delete_stream(futures::stream::iter(paths).boxed())
+            .collect()
+            .await;
+        // A whole failed call yields one error, and a per-key error does not name its key, only
+        // its position does: a count that differs from the input cannot be matched to keys.
+        if items.len() != keys.len() {
+            return Err(items
+                .into_iter()
+                .find_map(Result::err)
+                .map_or_else(unmatched_delete_results, map_error));
+        }
+        Ok(items
+            .into_iter()
+            .map(|item| match item {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                Err(other) => Err(map_error(other)),
+            })
+            .collect())
+    }
+
+    async fn copy(&self, from: &BlobKey, to: &BlobKey) -> Result<(), BlobError> {
+        self.store
+            .copy(&Path::from(from.as_str()), &Path::from(to.as_str()))
+            .await
+            .map_err(map_error)
     }
 
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {

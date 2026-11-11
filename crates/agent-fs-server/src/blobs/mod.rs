@@ -88,12 +88,23 @@ pub trait BlobUpload: Send {
     async fn abort(self: Box<Self>) -> Result<(), BlobError>;
 }
 
+/// What one `DeleteObjects` request accepts; `delete_many` takes at most this many keys.
+pub const MAX_KEYS_PER_DELETE: usize = 1_000;
+
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError>;
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError>;
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError>;
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
+    /// Deletes up to `MAX_KEYS_PER_DELETE` keys in one `DeleteObjects` call; more is a caller
+    /// bug. The outer `Err` means the whole call failed; otherwise there is one result per key,
+    /// in input order, so the caller retries only the keys that failed. A key already gone is
+    /// `Ok(())`: deleting is idempotent.
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<Vec<Result<(), BlobError>>, BlobError>;
+    /// Server-side copy: the bytes never pass through this process. A missing source is
+    /// `BlobError::NotFound`.
+    async fn copy(&self, from: &BlobKey, to: &BlobKey) -> Result<(), BlobError>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError>;
     /// Keys under `prefix` (no trailing slash) last modified before `older_than`, as a stream:
     /// a bucket can hold more keys than fit in memory, so the caller consumes them as listed.

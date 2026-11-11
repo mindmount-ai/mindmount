@@ -334,6 +334,12 @@ impl BlobStore for FailingDelete {
         }
         self.inner.delete(key).await
     }
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<Vec<Result<(), BlobError>>, BlobError> {
+        self.inner.delete_many(keys).await
+    }
+    async fn copy(&self, from: &BlobKey, to: &BlobKey) -> Result<(), BlobError> {
+        self.inner.copy(from, to).await
+    }
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
         self.inner.presign_get(key, ttl).await
     }
@@ -361,6 +367,12 @@ impl BlobStore for ListingFailsAfter {
     }
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
         self.inner.delete(key).await
+    }
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<Vec<Result<(), BlobError>>, BlobError> {
+        self.inner.delete_many(keys).await
+    }
+    async fn copy(&self, from: &BlobKey, to: &BlobKey) -> Result<(), BlobError> {
+        self.inner.copy(from, to).await
     }
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError> {
         self.inner.presign_get(key, ttl).await
