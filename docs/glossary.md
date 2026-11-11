@@ -1,0 +1,80 @@
+# Glossary
+
+Terms that are specific to mindmount, or that mean something narrower here than in
+general use. Industry terms (ACL, JWT, FUSE, RLS, S3, ETag, tenant, principal, scope, …) keep
+their usual meaning and are not defined here. Issues, specs and PRs use these terms or plain
+English. A new internal term is added here first.
+
+- **ACL carrier (carrier)**: a file or anchor that has its own ACL. Every other file and
+  folder uses the ACL of its nearest carrier above it; a carrier with no entries is open to
+  admins only. The root `/` is always a carrier.
+- **Actor**: who made a change, as recorded in the audit log. It is the principal of the
+  request that made it.
+- **Admin**: a caller whose token has the `fs:admin` scope. Admins manage links, anchors,
+  ACLs, snapshot settings and tenant settings, and are not limited by ACLs, but are still
+  limited by the token's paths.
+- **Anchor**: a stored folder row. Folders are normally implicit; an anchor exists only
+  where a folder needs to carry an ACL or a snapshot setting, or to be a link target.
+- **Blob**: file content stored in S3 storage instead of in Postgres. A blob is named by the
+  SHA-256 of its bytes, so files with the same content in one tenant share one blob. A blob
+  no file or snapshot uses is removed by a sweep.
+- **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
+  It comes from the JWT, or from headers in open mode.
+- **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`. Its
+  number (the change id) also names the snapshot taken with it.
+- **Content cache**: the mount's copy of file content on local disk, kept under
+  `--cache-dir` and checked against the file's ETag before use, so a file read twice is
+  downloaded once.
+- **Dirty file**: a file open in the mount whose written data is not saved to the server
+  yet. Example: after `write()` and before `close()`.
+- **External key**: an optional stable key a client gives a file, unique in the tenant, so
+  it can find the file again whatever its path.
+- **Implicit folder**: a folder that exists only because something is stored under it. It
+  has no row of its own and disappears when its last entry goes.
+- **Inline content**: a small text file stored directly in Postgres instead of as a blob.
+  Valid UTF-8 up to the tenant's inline limit (256 KB by default) is stored inline.
+- **Leader lock**: the advisory lock that picks which server instance runs the background
+  jobs. Only the instance holding it runs sweeps and snapshot retention.
+- **Link**: an entry that points at a file or anchor elsewhere in the tenant. Access is
+  checked on the target, and search follows it only if it was made with `traverse: true`.
+  The mount shows links as symlinks.
+- **Lock**: mindmount has three kinds, all short-lived; it has no leases and no locks a
+  client holds across requests.
+  - **Path lock**: each write takes a Postgres advisory lock on its path (exclusive) and on
+    every folder above it (shared) for the length of its transaction, so writes, moves and
+    ACL changes on the same paths happen one after another.
+  - **Leader lock**: see above.
+  - **Mount file lock**: inside the mount, one in-process lock per file while its write
+    state, upload or name changes.
+  File locks a program takes on the mount (`flock`, `fcntl`) are not sent to the server, so
+  they do not reach other mounts or API clients.
+- **Mount**: the `mindmount mount` command, and the folder it serves. It shows a tenant's
+  files (or one subtree) as an ordinary Linux folder, so any program can read and write
+  them. It runs only on Linux, through FUSE.
+- **Node**: one stored entry: a file, a link or an anchor. Implicit folders are not nodes.
+- **Open mode**: the server setting `auth.mode = "none"`, for local development only. The
+  caller comes from `x-mindmount-*` headers instead of a JWT; with no headers the request
+  runs as root (an admin that ACLs do not limit).
+- **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
+  reach nothing outside them, not even through a link, and admins are limited too.
+- **Restore**: making an old snapshot of a file its current content again, as a new
+  version. It needs read access to the snapshot and write access at the destination.
+- **Retention**: how long snapshots are kept, a tenant setting: keep snapshots for N days,
+  and always keep the last M of each file. A background job removes the rest.
+- **Save**: the mount sending a file's written data to the server. It happens on `close`
+  and `fsync`; a file only created or truncated is saved when its last descriptor is
+  released. A save succeeds only if the file is still the version the mount last saw.
+- **Snapshot**: a stored copy of a file's content at one change. Snapshots are taken only
+  under anchors whose snapshot setting is on, and they are what `/v1/versions` lists and
+  `restore` uses.
+- **Status folder**: the read-only virtual folder `/.mindmount/` at the mount root. Its
+  `status` file reports the mount's health and its `errors` file lists recent problems,
+  such as saves that failed.
+- **Sweep**: a background job that removes stored data nothing uses any more. The
+  unreferenced-blob sweep removes blobs no file or snapshot uses; the orphan-object sweep
+  removes S3 objects left by uploads that never finished saving.
+- **Tenant settings**: per-tenant options set by an admin through `/v1/tenant/settings`,
+  such as the inline limit and snapshot retention.
+- **Version**: a file's state after one change. The version number goes up on every write,
+  edit or metadata change of the file, and the ETag names it. Example: a conditional save
+  with `If-Match` on version 3 fails if someone already wrote version 4.

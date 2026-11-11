@@ -243,7 +243,7 @@ def test_a_link_outside_the_root_dangles_in_the_status_folder(folder):
     put(f"/rooted{folder}/.keep", "")
     api("POST", "/v1/links", {"path": f"/rooted{folder}/out", "target": f"{folder}/target.txt"})
     link = f"{MOUNT_ROOTED}{folder}/out"
-    expected = f"../.agent-fs/outside-root{folder}/target.txt"
+    expected = f"../.mindmount/outside-root{folder}/target.txt"
 
     def readlink_answers_the_status_folder_text():
         try:

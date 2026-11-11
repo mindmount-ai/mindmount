@@ -1,0 +1,261 @@
+//! Token scopes: every route answers a token that lacks the scope it needs with `403
+//! forbidden`, in JWT mode and in open mode with identity headers. The suite fails when a
+//! route registered in `api::routes` has no row.
+
+use crate::common;
+
+use std::collections::BTreeSet;
+
+use common::{Actor, READ_WRITE_SCOPES, TestApp, routed_operations};
+use mindmount_proto::error::ErrorCode;
+use mindmount_proto::ids::{ETag, NodeId, Version};
+use mindmount_proto::wire::{PRINCIPAL_HEADER, SCOPE_HEADER, TENANT_HEADER};
+use reqwest::{Method, RequestBuilder, StatusCode};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const SUBJECT: &str = "agent";
+const READ_ONLY: &str = "fs:read";
+const WRITE_ONLY: &str = "fs:write";
+const FILES_ROUTE: &str = "/v1/files/{*path}";
+const FILE_PATH: &str = "/a/f.md";
+/// `%2F` inside a segment is not a valid path.
+const INVALID_FILE_URL: &str = "/v1/files/x%2Fy";
+
+/// One operation, and the scopes of a token that lacks what it needs.
+struct ScopeCase {
+    method: Method,
+    route: &'static str,
+    url: String,
+    query: &'static [(&'static str, &'static str)],
+    headers: Vec<(&'static str, String)>,
+    body: Option<Value>,
+    lacking_token_scope: &'static str,
+}
+
+impl ScopeCase {
+    fn new(method: Method, route: &'static str, lacking_token_scope: &'static str) -> Self {
+        Self {
+            method,
+            route,
+            url: route.to_owned(),
+            query: &[],
+            headers: Vec::new(),
+            body: None,
+            lacking_token_scope,
+        }
+    }
+
+    fn file(method: Method, lacking_token_scope: &'static str) -> Self {
+        Self {
+            url: Actor::file_url(FILE_PATH),
+            ..Self::new(method, FILES_ROUTE, lacking_token_scope)
+        }
+    }
+
+    fn url(mut self, url: String) -> Self {
+        self.url = url;
+        self
+    }
+
+    fn query(mut self, query: &'static [(&'static str, &'static str)]) -> Self {
+        self.query = query;
+        self
+    }
+
+    fn header(mut self, name: &'static str, value: String) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    fn json(mut self, body: Value) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    fn operation(&self) -> String {
+        format!("{} {}", self.method, self.route)
+    }
+
+    fn apply(&self, mut request: RequestBuilder) -> RequestBuilder {
+        request = request.query(self.query);
+        for (name, value) in &self.headers {
+            request = request.header(*name, value);
+        }
+        match &self.body {
+            Some(body) => request.json(body),
+            None => request,
+        }
+    }
+}
+
+const PATH_QUERY: &[(&str, &str)] = &[("path", "/a")];
+const FILE_QUERY: &[(&str, &str)] = &[("path", FILE_PATH)];
+
+fn write_cases() -> Vec<ScopeCase> {
+    let if_match = ETag::current(NodeId::new(Uuid::nil()), Version::new(1)).to_string();
+    vec![
+        ScopeCase::file(Method::PUT, READ_ONLY),
+        ScopeCase::file(Method::DELETE, READ_ONLY),
+        ScopeCase::file(Method::POST, READ_ONLY)
+            .url(format!("{}?append", Actor::file_url(FILE_PATH)))
+            .header("if-match", if_match),
+        ScopeCase::new(Method::POST, "/v1/restore", READ_ONLY).json(json!({"change_id": 1})),
+        ScopeCase::new(Method::POST, "/v1/edit", READ_ONLY)
+            .json(json!({"path": FILE_PATH, "old": "a", "new": "b"})),
+        ScopeCase::new(Method::PATCH, "/v1/metadata", READ_ONLY)
+            .json(json!({"path": FILE_PATH, "metadata": {}})),
+        ScopeCase::new(Method::POST, "/v1/move", READ_ONLY)
+            .json(json!({"from": FILE_PATH, "to": "/a/g.md"})),
+        ScopeCase::new(Method::POST, "/v1/delete-folder", READ_ONLY).json(json!({"path": "/a"})),
+        ScopeCase::new(Method::POST, "/v1/write-batch", READ_ONLY)
+            .json(json!({"items": [{"path": FILE_PATH, "content": "x"}]})),
+    ]
+}
+
+fn read_cases() -> Vec<ScopeCase> {
+    vec![
+        ScopeCase::file(Method::GET, WRITE_ONLY),
+        ScopeCase::file(Method::HEAD, WRITE_ONLY),
+        ScopeCase::new(Method::GET, "/v1/stat", WRITE_ONLY).query(FILE_QUERY),
+        ScopeCase::new(Method::GET, "/v1/list", WRITE_ONLY).query(PATH_QUERY),
+        ScopeCase::new(Method::GET, "/v1/tree", WRITE_ONLY).query(PATH_QUERY),
+        ScopeCase::new(Method::GET, "/v1/changes", WRITE_ONLY).query(PATH_QUERY),
+        ScopeCase::new(Method::GET, "/v1/versions", WRITE_ONLY).query(FILE_QUERY),
+        ScopeCase::new(Method::POST, "/v1/glob", WRITE_ONLY)
+            .json(json!({"path": "/a", "pattern": "*"})),
+        ScopeCase::new(Method::POST, "/v1/grep", WRITE_ONLY)
+            .json(json!({"path": "/a", "pattern": "x"})),
+        ScopeCase::new(Method::POST, "/v1/read-batch", WRITE_ONLY)
+            .json(json!({"paths": [FILE_PATH]})),
+        ScopeCase::new(Method::POST, "/v1/lookup", WRITE_ONLY)
+            .json(json!({"node_ids": [Uuid::nil()]})),
+        ScopeCase::new(Method::GET, "/v1/acl/readable-ids", WRITE_ONLY),
+    ]
+}
+
+fn admin_cases() -> Vec<ScopeCase> {
+    vec![
+        ScopeCase::new(Method::GET, "/v1/tenant/settings", READ_WRITE_SCOPES),
+        ScopeCase::new(Method::PUT, "/v1/tenant/settings", READ_WRITE_SCOPES).json(json!({})),
+        ScopeCase::new(Method::GET, "/v1/acl", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::PUT, "/v1/acl", READ_WRITE_SCOPES)
+            .json(json!({"path": "/a", "entries": []})),
+        ScopeCase::new(Method::DELETE, "/v1/acl", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::PUT, "/v1/anchors", READ_WRITE_SCOPES).json(json!({"path": "/a"})),
+        ScopeCase::new(Method::DELETE, "/v1/anchors", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(Method::POST, "/v1/links", READ_WRITE_SCOPES)
+            .json(json!({"path": "/l", "target": "/a"})),
+        ScopeCase::new(Method::DELETE, "/v1/links", READ_WRITE_SCOPES).query(&[("path", "/l")]),
+    ]
+}
+
+fn all_cases() -> Vec<ScopeCase> {
+    let mut cases = write_cases();
+    cases.extend(read_cases());
+    cases.extend(admin_cases());
+    cases
+}
+
+/// A `403` with the `forbidden` code; `HEAD` has no body to carry the code.
+async fn assert_forbidden(case: &ScopeCase, request: RequestBuilder) {
+    let response = request.send().await.unwrap();
+    let operation = case.operation();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{operation}");
+    if case.method != Method::HEAD {
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "forbidden", "{operation}: {body}");
+    }
+}
+
+#[test]
+fn every_routed_operation_has_a_scope_case() {
+    let covered: BTreeSet<String> = all_cases().iter().map(ScopeCase::operation).collect();
+    let missing: Vec<_> = routed_operations().difference(&covered).cloned().collect();
+    assert!(
+        missing.is_empty(),
+        "routes without a scope case: {missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn jwt_tokens_lacking_the_scope_are_forbidden() {
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    for case in all_cases() {
+        let token = issuer.token(&app.tenant, SUBJECT, case.lacking_token_scope, None);
+        let request = case.apply(app.bearer(&token, case.method.clone(), &case.url));
+        assert_forbidden(&case, request).await;
+    }
+}
+
+#[tokio::test]
+async fn open_mode_identities_lacking_the_scope_are_forbidden() {
+    let app = TestApp::spawn().await;
+    for case in all_cases() {
+        let request = app
+            .client
+            .request(case.method.clone(), app.url(&case.url))
+            .header(TENANT_HEADER, &app.tenant)
+            .header(PRINCIPAL_HEADER, SUBJECT)
+            .header(SCOPE_HEADER, case.lacking_token_scope);
+        assert_forbidden(&case, case.apply(request)).await;
+    }
+}
+
+async fn error_of(request: RequestBuilder) -> (StatusCode, Value) {
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    (status, response.json().await.unwrap())
+}
+
+/// A file write checks the scope before the path; a file read parses the path first.
+#[tokio::test]
+async fn a_bad_file_path_and_a_missing_scope_answer_as_before() {
+    let (app, issuer) = TestApp::spawn_jwt().await;
+    let reader = issuer.token(&app.tenant, SUBJECT, READ_ONLY, None);
+    let writer = issuer.token(&app.tenant, SUBJECT, WRITE_ONLY, None);
+
+    let (status, body) =
+        error_of(app.bearer(&reader, Method::PUT, INVALID_FILE_URL).body("x")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "forbidden");
+
+    let (status, body) = error_of(app.bearer(&writer, Method::GET, INVALID_FILE_URL)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_path");
+}
+
+/// The concealment middleware authenticates every request; the route's extractor must use
+/// that outcome, a failure included, instead of verifying the token again.
+#[tokio::test]
+async fn a_rejected_token_is_verified_once_per_request() {
+    let (_guard, logs) = common::logs::capture();
+    let (app, issuer) = common::TestApp::spawn_jwt().await;
+    let expired = issuer.expired_token(&app.tenant, "alice", common::ADMIN_SCOPES);
+    let response = app
+        .bearer(&expired, Method::GET, "/v1/tenant/settings")
+        .send()
+        .await
+        .unwrap();
+    common::assert_refused(response, 401, ErrorCode::Unauthenticated).await;
+    assert_eq!(
+        logs.text().matches("token rejected").count(),
+        1,
+        "{}",
+        logs.text()
+    );
+}
+
+/// Open mode without identity headers is root and holds every scope.
+#[tokio::test]
+async fn open_mode_without_identity_is_root() {
+    let app = TestApp::spawn().await;
+    let response = app
+        .root()
+        .request(Method::GET, "/v1/tenant/settings")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(app.root().put_text(FILE_PATH, "x").await.status(), 201);
+}

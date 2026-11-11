@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Lazily unmounts a dead agent-fs mount left in a share directory and removes the directory.
-# Usage: docker/mount/cleanup-share.sh /var/lib/docker/agent-fs-share/example
+# Lazily unmounts a dead mindmount mount left in a share directory and removes the directory.
+# Usage: docker/mount/cleanup-share.sh /var/lib/docker/mindmount-share/example
 set -euo pipefail
 share="$1"
 docker run --rm --privileged -v "$share:/share:rshared" debian:bookworm-slim \

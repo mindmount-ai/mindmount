@@ -30,6 +30,6 @@ END $$;
 
 ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON idempotency_keys
-    USING (tenant_id = agent_fs_current_tenant())
-    WITH CHECK (tenant_id = agent_fs_current_tenant());
-GRANT SELECT, INSERT, UPDATE, DELETE ON idempotency_keys TO agent_fs_app;
+    USING (tenant_id = mindmount_current_tenant())
+    WITH CHECK (tenant_id = mindmount_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON idempotency_keys TO mindmount_app;

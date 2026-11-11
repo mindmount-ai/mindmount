@@ -6,7 +6,7 @@
 # fail the run only with BENCH_ASSERT_TIME=1; otherwise a time miss is reported as `slow`.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-export AGENT_FS_SHARE_DIR="${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}"
+export MINDMOUNT_SHARE_DIR="${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}"
 compose=(docker compose -f "$here/docker-compose.yaml")
 # A signalled mount saves within its flush deadline (20 s), then waits at most 5 s for
 # processes still using it; the late save pass shares that 5 s, so the whole shutdown takes
@@ -15,7 +15,7 @@ SHUTDOWN_LIMIT_SECONDS=27
 
 cleanup() {
   "${compose[@]}" down -v --remove-orphans || true
-  "$here/../mount/cleanup-share.sh" "$AGENT_FS_SHARE_DIR/e2e" || true
+  "$here/../mount/cleanup-share.sh" "$MINDMOUNT_SHARE_DIR/e2e" || true
 }
 trap cleanup EXIT
 
@@ -70,14 +70,14 @@ runner sh -c 'pkill -f "[h]old_open.py"; pkill -f "[s]leep 600"; true'
 
 echo "== sidecar death is visible to the workload"
 "${compose[@]}" kill -s SIGKILL mount-a
-if runner cat /share/a/fs/.agent-fs/status >/dev/null 2>&1; then
+if runner cat /share/a/fs/.mindmount/status >/dev/null 2>&1; then
   fail "status still readable after the sidecar was killed"
 fi
 echo "== a restarted sidecar clears the stale mount"
 "${compose[@]}" up -d --wait mount-a
 # `unknown` until the first request; the health check's path walk may already have made one.
-runner grep -qE "reachable: (unknown|yes)" /share/a/fs/.agent-fs/status \
+runner grep -qE "reachable: (unknown|yes)" /share/a/fs/.mindmount/status \
   || fail "a fresh mount must not report the server unreachable before trying it"
 runner ls /share/a/fs >/dev/null
-runner grep -q "reachable: yes" /share/a/fs/.agent-fs/status || fail "the restarted mount is not reachable"
+runner grep -q "reachable: yes" /share/a/fs/.mindmount/status || fail "the restarted mount is not reachable"
 echo "e2e: all green"

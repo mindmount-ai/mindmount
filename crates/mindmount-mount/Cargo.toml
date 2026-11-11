@@ -1,0 +1,41 @@
+[package]
+name = "mindmount-mount"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mindmount-client = { version = "0.1.0", path = "../mindmount-client" }
+mindmount-proto = { version = "0.1.0", path = "../mindmount-proto" }
+base64.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+futures.workspace = true
+globset.workspace = true
+hex.workspace = true
+libc = "0.2.191"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "fs", "macros", "signal", "io-util"] }
+tracing.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = "=0.18.0"
+
+[features]
+# Hooks the integration tests drive (request holds, internal counters). The integration
+# tests enable it through the dev-dependency on this crate; production builds never do.
+test-seams = []
+
+[dev-dependencies]
+mindmount-mount = { path = ".", features = ["test-seams"] }
+mindmount-testkit = { path = "../mindmount-testkit" }
+tokio = { workspace = true, features = ["full", "test-util"] }
+toml.workspace = true
+
+[lints]
+workspace = true

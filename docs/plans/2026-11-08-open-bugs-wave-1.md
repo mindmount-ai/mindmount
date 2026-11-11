@@ -9,17 +9,17 @@
 - No two items touch the same code, so no tasks are combined.
 - Each fix task starts with a test that fails before the fix, then the fix, then the checks, then one commit that also marks the bug fixed in the spec's tables.
 
-**Tech Stack:** Rust 2024; axum, sqlx (Postgres with RLS); reqwest client; clap CLI; fuser mount (Linux only); testcontainers through `agent-fs-testkit`; Python e2e tests in `docker/mount-e2e/tests/`.
+**Tech Stack:** Rust 2024; axum, sqlx (Postgres with RLS); reqwest client; clap CLI; fuser mount (Linux only); testcontainers through `mindmount-testkit`; Python e2e tests in `docker/mount-e2e/tests/`.
 
-**Spec:** `docs/specs/2026-11-08-agent-fs-open-bugs.md` (sections "Owner decisions", "Waves", "Rules for every fix", and each bug's evidence section)
+**Spec:** `docs/specs/2026-11-08-mindmount-open-bugs.md` (sections "Owner decisions", "Waves", "Rules for every fix", and each bug's evidence section)
 
 ## Global Constraints
 
 - **No wire or API change.** Status codes, JSON shapes, header names and the OpenAPI document stay as they are.
-  - No task touches a wire type (`crates/agent-fs-proto/src/api.rs`, `types.rs`, `error.rs`) or a server handler signature. X-1 changes `FsPath::rebase` behaviour only (not its schema). So no OpenAPI dump is needed.
-  - If a task finds it must touch one of those, it dumps the document before and after with the method of the theme 2 plan, Task C1 Step 1 (`docs/plans/2026-11-08-quality-pass-theme-2-refactors.md`, temporary `crates/agent-fs-server/tests/openapi_dump.rs`, absolute `$PWD/target/...` output path, deleted before the commit), and `diff` shows nothing.
+  - No task touches a wire type (`crates/mindmount-proto/src/api.rs`, `types.rs`, `error.rs`) or a server handler signature. X-1 changes `FsPath::rebase` behaviour only (not its schema). So no OpenAPI dump is needed.
+  - If a task finds it must touch one of those, it dumps the document before and after with the method of the theme 2 plan, Task C1 Step 1 (`docs/plans/2026-11-08-quality-pass-theme-2-refactors.md`, temporary `crates/mindmount-server/tests/openapi_dump.rs`, absolute `$PWD/target/...` output path, deleted before the commit), and `diff` shows nothing.
   - B-39 changes only the order of the `ids` list of `GET /v1/acl/readable-ids` (sorted instead of the database's unspecified `DISTINCT` order). The schema and the set of ids stay the same.
-- **Config keys, `AGENT_FS_*` env vars and CLI output stay the same**, except the intended B-23 change: a closed stdout is not an error (exit 0, no message). B-30 adds a forced exit on a second signal (exit 1, see Task 10).
+- **Config keys, `MINDMOUNT_*` env vars and CLI output stay the same**, except the intended B-23 change: a closed stdout is not an error (exit 0, no message). B-30 adds a forced exit on a second signal (exit 1, see Task 10).
 - **Every fix starts with a test that fails before the fix** (spec, "Rules for every fix"). Exceptions, each stated in its task:
   - issue #6 (test code only) and X-3 (docs only): the task says how it is checked;
   - B-13 (fewer SQL statements, the same rows): no test can fail before it without statement instrumentation, so the task adds a parity test that guards the rows (see Task 8);
@@ -32,8 +32,8 @@
 - **Never run two `cargo test` at once.** Run long commands in the background and wait for the completion notice (or `kill -0 <pid>`); never `until ! pgrep -f ...`.
 - **Never mount on the macOS host.** Mount code runs only in `linux-check.sh`, `docker/mount-e2e/run.sh` and the playground.
 - **No new dependencies.** A crate uses only what its own `Cargo.toml` lists. B-17 takes its randomness from `uuid` (`features = ["v4"]`), which the client already depends on; see Task 4.
-- **Docs move with behaviour:** a task that changes documented behaviour updates the README and the spec that describe it in the same commit (named in the task). Mount tasks follow `CLAUDE.md` (core or unit test, the mount spec `docs/specs/2026-10-24-agent-fs-mount-design.md` and the README "Mount" section when behaviour there changes).
-- **Spec tables:** each fix task marks its bug fixed in the table row of `docs/specs/2026-11-08-agent-fs-open-bugs.md` in the same commit: the "Bug" cell starts with `**Fixed** (wave 1). ` (like B-24's `**Fixed.**`). Task 11 updates the Summary counts once, at the end.
+- **Docs move with behaviour:** a task that changes documented behaviour updates the README and the spec that describe it in the same commit (named in the task). Mount tasks follow `CLAUDE.md` (core or unit test, the mount spec `docs/specs/2026-10-24-mindmount-mount-design.md` and the README "Mount" section when behaviour there changes).
+- **Spec tables:** each fix task marks its bug fixed in the table row of `docs/specs/2026-11-08-mindmount-open-bugs.md` in the same commit: the "Bug" cell starts with `**Fixed** (wave 1). ` (like B-24's `**Fixed.**`). Task 11 updates the Summary counts once, at the end.
 - **House style:** match the surrounding code; comments only for a non-obvious why; named constants; early returns; doc comments state the rule and its reason.
 - **Commits:**
   - message `fix(<crate>): <what changed>` (or `test(...)` / `docs(...)` when that is all the task does), ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`;
@@ -50,14 +50,14 @@
 |---|---|---|---|
 | 1 | issue #6 | `docker/mount-e2e` (test code) | none; checked by a simulated slow run and Task 11 |
 | 2 | X-3 | README (docs) | none; checked by `grep` |
-| 3 | X-1 | `agent-fs-proto` | `path::tests::the_root_rebased_from_itself_is_the_target` |
-| 4 | B-17 | `agent-fs-client` | `transport::tests::backoff_varies_between_runs` |
-| 5 | B-23 | `agent-fs-cli` | `it::basics::a_closed_stdout_ends_the_command_quietly` |
-| 6 | B-39 | `agent-fs-server` | `store::access::tests::allows_finds_every_carrier_of_an_unsorted_list` |
-| 7 | B-42 | `agent-fs-server` | `it::idempotency::an_expired_key_can_name_a_new_operation` |
-| 8 | B-13 | `agent-fs-server` | `it::batch::a_batch_stores_the_same_snapshots_as_puts` (parity guard) |
-| 9 | B-29 | `agent-fs-mount` | `content::tests::an_entry_whose_file_is_gone_is_dropped` |
-| 10 | B-30 | `agent-fs-mount` (Linux only) | `runner::tests::a_second_signal_cuts_a_hanging_shutdown_short` |
+| 3 | X-1 | `mindmount-proto` | `path::tests::the_root_rebased_from_itself_is_the_target` |
+| 4 | B-17 | `mindmount-client` | `transport::tests::backoff_varies_between_runs` |
+| 5 | B-23 | `mindmount-cli` | `it::basics::a_closed_stdout_ends_the_command_quietly` |
+| 6 | B-39 | `mindmount-server` | `store::access::tests::allows_finds_every_carrier_of_an_unsorted_list` |
+| 7 | B-42 | `mindmount-server` | `it::idempotency::an_expired_key_can_name_a_new_operation` |
+| 8 | B-13 | `mindmount-server` | `it::batch::a_batch_stores_the_same_snapshots_as_puts` (parity guard) |
+| 9 | B-29 | `mindmount-mount` | `content::tests::an_entry_whose_file_is_gone_is_dropped` |
+| 10 | B-30 | `mindmount-mount` (Linux only) | `runner::tests::a_second_signal_cuts_a_hanging_shutdown_short` |
 | 11 | all | checks, e2e bench, spec summary | none |
 
 ## Decisions for the controller
@@ -142,26 +142,26 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task 2: X-3, README says a new tenant's root has no ACL entries
 
-`tenancy::create` (`crates/agent-fs-server/src/tenancy.rs:102-103`) inserts the root anchor and `tenant:* read+write`. The playground README (`docker/playground/README.md:51`) already says so; the main README is wrong.
+`tenancy::create` (`crates/mindmount-server/src/tenancy.rs:102-103`) inserts the root anchor and `tenant:* read+write`. The playground README (`docker/playground/README.md:51`) already says so; the main README is wrong.
 
 **Files:**
 - Modify: `README.md` (lines 80-82)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (X table, row X-3)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (X table, row X-3)
 
 - [ ] **Step 1: Fix the sentence.** Replace README lines 80-82:
 
 ```markdown
 A new tenant's root carries no ACL entries, so only `fs:admin` tokens can use it until an
-admin grants access (`agent-fs acl set`, or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --`
-where `agent-fs` is not installed.
+admin grants access (`mindmount acl set`, or `PUT /v1/acl`). Run `cargo run -p mindmount-cli --`
+where `mindmount` is not installed.
 ```
 
 with:
 
 ```markdown
 A new tenant's root grants `tenant:*` read and write, so every token of the tenant with
-`fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`agent-fs acl set`,
-or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs` is not installed.
+`fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`mindmount acl set`,
+or `PUT /v1/acl`). Run `cargo run -p mindmount-cli --` where `mindmount` is not installed.
 ```
 
 - [ ] **Step 2: Check for the same claim elsewhere.**
@@ -170,14 +170,14 @@ or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs` is not in
 grep -rn -i "carries no ACL\|no ACL entries" README.md docs/ docker/
 ```
 
-Expected: only `docs/specs/2026-11-06-agent-fs-cli-design.md:33` (a historical out-of-scope list that names the wrong sentence; leave it), the open-bugs spec's own X-3 lines, and plans under `docs/plans/` that quote it (this one included).
+Expected: only `docs/specs/2026-11-06-mindmount-cli-design.md:33` (a historical out-of-scope list that names the wrong sentence; leave it), the open-bugs spec's own X-3 lines, and plans under `docs/plans/` that quote it (this one included).
 
-- [ ] **Step 3: Mark X-3 fixed.** In `docs/specs/2026-11-08-agent-fs-open-bugs.md`, X table, replace `| X-3 | docs | README "Development tokens"` with `| X-3 | docs | **Fixed** (wave 1). README "Development tokens"`.
+- [ ] **Step 3: Mark X-3 fixed.** In `docs/specs/2026-11-08-mindmount-open-bugs.md`, X table, replace `| X-3 | docs | README "Development tokens"` with `| X-3 | docs | **Fixed** (wave 1). README "Development tokens"`.
 
 - [ ] **Step 4: Commit.**
 
 ```bash
-git add README.md docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add README.md docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "docs(readme): a new tenant's root grants tenant:* read and write
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -190,8 +190,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/`: with `from` the root, `rest` is `"/"`, so the `rest.is_empty()` return does not fire. `try_rebase` calls `rebase`, so it inherits the fix.
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/path.rs` (`rebase`, lines 193-205; tests after `rebases_onto_and_from_the_root`, lines 468-477)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (X table, row X-1)
+- Modify: `crates/mindmount-proto/src/path.rs` (`rebase`, lines 193-205; tests after `rebases_onto_and_from_the_root`, lines 468-477)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (X table, row X-1)
 
 - [ ] **Step 1: Failing test.** Add after `rebases_onto_and_from_the_root` in `path.rs`'s `mod tests`:
 
@@ -211,7 +211,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - [ ] **Step 2: Run it.**
 
 ```bash
-cargo test -p agent-fs-proto --lib path::tests::the_root_rebased_from_itself_is_the_target
+cargo test -p mindmount-proto --lib path::tests::the_root_rebased_from_itself_is_the_target
 ```
 
 Expected: FAIL at the first `assert_eq!`: `left: FsPath("/z/")`, `right: FsPath("/z")`.
@@ -237,13 +237,13 @@ Expected: FAIL at the first `assert_eq!`: `left: FsPath("/z/")`, `right: FsPath(
 
 (The old `rest.is_empty()` return is gone: within `from`, `rest` is empty only when `self == from`.)
 
-- [ ] **Step 4: Run again.** `cargo test -p agent-fs-proto --lib path::tests` passes (the existing rebase tests included).
+- [ ] **Step 4: Run again.** `cargo test -p mindmount-proto --lib path::tests` passes (the existing rebase tests included).
 - [ ] **Step 5: Mark X-1 fixed.** In the spec's X table, replace `| X-1 | proto | ` with `| X-1 | proto | **Fixed** (wave 1). `.
 - [ ] **Step 6: Checks.** `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`.
 - [ ] **Step 7: Commit.**
 
 ```bash
-git add crates/agent-fs-proto/src/path.rs docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add crates/mindmount-proto/src/path.rs docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "fix(proto): rebasing a path from itself returns the target
 
 FsPath::root().rebase(&root, &/z) returned the invalid path /z/.
@@ -260,9 +260,9 @@ Many clients that lose the server at the same moment retry in lockstep (+100/+50
 **Randomness:** the client has no RNG crate. It already depends on `uuid` with `v4`, whose random bits come from the OS generator. A v4 UUID's low 64 bits hold 62 random bits (the 2 variant bits are the top ones), so the low 53 bits give an evenly spread `f64` in [0, 1).
 
 **Files:**
-- Modify: `crates/agent-fs-client/src/transport.rs` (`impl RetryPolicy`, lines 18-24; tests `backoff_repeats_the_last_delay` and `backoff_without_delays_does_not_pause`, lines 475-493)
-- Modify: `docs/specs/2026-10-24-agent-fs-mount-design.md` (table row "Retries", line 140)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (B table, row B-17)
+- Modify: `crates/mindmount-client/src/transport.rs` (`impl RetryPolicy`, lines 18-24; tests `backoff_repeats_the_last_delay` and `backoff_without_delays_does_not_pause`, lines 475-493)
+- Modify: `docs/specs/2026-10-24-mindmount-mount-design.md` (table row "Retries", line 140)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (B table, row B-17)
 
 **Interfaces:** private only. `RetryPolicy::schedule()` (the old `backoff`), `RetryPolicy::backoff()` (now jittered), `fn jittered(pause, unit)`, `fn random_unit()`. `RetryPolicy`'s public fields do not change.
 
@@ -300,7 +300,7 @@ Many clients that lose the server at the same moment retry in lockstep (+100/+50
 - [ ] **Step 2: Run it.**
 
 ```bash
-cargo test -p agent-fs-client --lib transport::tests::backoff
+cargo test -p mindmount-client --lib transport::tests::backoff
 ```
 
 Expected: `backoff_varies_between_runs` FAILS with `every run paused the same: [100ms, 400ms, 400ms]`.
@@ -362,13 +362,13 @@ fn random_unit() -> f64 {
     }
 ```
 
-- [ ] **Step 4: Run again.** `cargo test -p agent-fs-client --lib transport::tests` passes. The server's client tests (`crates/agent-fs-server/tests/it/client.rs`, `fast_config` with 1 ms delays) and the mount's (`delays: vec![]`) only get shorter pauses.
-- [ ] **Step 5: Docs.** In `docs/specs/2026-10-24-agent-fs-mount-design.md` line 140 replace `| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s |` with `| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s, each cut to a random 50-100 % (jitter) |`. In the open-bugs spec's B table replace `| B-17 | Low | client | ` with `| B-17 | Low | client | **Fixed** (wave 1). `.
+- [ ] **Step 4: Run again.** `cargo test -p mindmount-client --lib transport::tests` passes. The server's client tests (`crates/mindmount-server/tests/it/client.rs`, `fast_config` with 1 ms delays) and the mount's (`delays: vec![]`) only get shorter pauses.
+- [ ] **Step 5: Docs.** In `docs/specs/2026-10-24-mindmount-mount-design.md` line 140 replace `| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s |` with `| Retries | 3 attempts, 100 ms / 400 ms / 1.6 s, each cut to a random 50-100 % (jitter) |`. In the open-bugs spec's B table replace `| B-17 | Low | client | ` with `| B-17 | Low | client | **Fixed** (wave 1). `.
 - [ ] **Step 6: Checks.** `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`.
 - [ ] **Step 7: Commit.**
 
 ```bash
-git add crates/agent-fs-client/src/transport.rs docs/specs/2026-10-24-agent-fs-mount-design.md docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add crates/mindmount-client/src/transport.rs docs/specs/2026-10-24-mindmount-mount-design.md docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "fix(client): jitter retry pauses
 
 Each pause is a random 50-100 % of its delay, so clients that lost the
@@ -382,21 +382,21 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task 5: B-23, a closed stdout is not an error
 
-Rust ignores SIGPIPE, so `agent-fs ls / | head -1` gets `EPIPE`, prints `error: Broken pipe (os error 32)` and exits 1. `main` alone cannot fix `cat`: `cat` prints each failing path's error itself and goes on to the next path. So a stdout write turns `BrokenPipe` into a marker error `StdoutClosed`; `cat` stops on it, and `main` exits 0 on it without a message. A failed **stderr** write is not mapped and stays an error.
+Rust ignores SIGPIPE, so `mindmount ls / | head -1` gets `EPIPE`, prints `error: Broken pipe (os error 32)` and exits 1. `main` alone cannot fix `cat`: `cat` prints each failing path's error itself and goes on to the next path. So a stdout write turns `BrokenPipe` into a marker error `StdoutClosed`; `cat` stops on it, and `main` exits 0 on it without a message. A failed **stderr** write is not mapped and stays an error.
 
 **Files:**
-- Modify: `crates/agent-fs-cli/src/output.rs` (`Printer::print` and `print_json`, lines 65-76; new type after `Reported`, line 149)
-- Modify: `crates/agent-fs-cli/src/commands/cat.rs` (import line 16; the body error branch, lines 115-118; `stream_to_stdout`, lines 124-132)
-- Modify: `crates/agent-fs-cli/src/main.rs` (import line 7; `respond`'s match, lines 106-114)
-- Modify: `crates/agent-fs-cli/tests/it/harness.rs` (run helpers)
-- Modify: `crates/agent-fs-cli/tests/it/basics.rs` (new test)
+- Modify: `crates/mindmount-cli/src/output.rs` (`Printer::print` and `print_json`, lines 65-76; new type after `Reported`, line 149)
+- Modify: `crates/mindmount-cli/src/commands/cat.rs` (import line 16; the body error branch, lines 115-118; `stream_to_stdout`, lines 124-132)
+- Modify: `crates/mindmount-cli/src/main.rs` (import line 7; `respond`'s match, lines 106-114)
+- Modify: `crates/mindmount-cli/tests/it/harness.rs` (run helpers)
+- Modify: `crates/mindmount-cli/tests/it/basics.rs` (new test)
 - Modify: `README.md` ("Exit status" paragraph, lines 152-156)
-- Modify: `docs/specs/2026-11-06-agent-fs-cli-design.md` ("Errors and exit codes", line 183)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (B table, row B-23)
+- Modify: `docs/specs/2026-11-06-mindmount-cli-design.md` ("Errors and exit codes", line 183)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (B table, row B-23)
 
 **Interfaces:** `crate::output::StdoutClosed` (error type), `crate::output::stdout_error(io::Error) -> anyhow::Error`. Test harness: `Fs::run_with_stdout_closed(&self, args) -> Ran`.
 
-- [ ] **Step 1: Harness helper.** Replace `run_stdin` in `crates/agent-fs-cli/tests/it/harness.rs` (and change the import `use tokio::process::Command;` to `use tokio::process::{Child, Command};`) with:
+- [ ] **Step 1: Harness helper.** Replace `run_stdin` in `crates/mindmount-cli/tests/it/harness.rs` (and change the import `use tokio::process::Command;` to `use tokio::process::{Child, Command};`) with:
 
 ```rust
     pub async fn run_stdin(&self, args: &[&str], stdin: &[u8]) -> Ran {
@@ -407,7 +407,7 @@ Rust ignores SIGPIPE, so `agent-fs ls / | head -1` gets `EPIPE`, prints `error: 
         Ran::from(child.wait_with_output().await.unwrap())
     }
 
-    /// Runs with stdout already closed by its reader, as in `agent-fs ls / | head -0`. The read
+    /// Runs with stdout already closed by its reader, as in `mindmount ls / | head -0`. The read
     /// end is dropped right after the spawn, long before the binary has its server answer, so
     /// its first stdout write fails with `EPIPE`.
     pub async fn run_with_stdout_closed(&self, args: &[&str]) -> Ran {
@@ -418,11 +418,11 @@ Rust ignores SIGPIPE, so `agent-fs ls / | head -1` gets `EPIPE`, prints `error: 
     }
 
     fn spawn(&self, args: &[&str]) -> Child {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-fs"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mindmount"));
         command
-            .env_remove("AGENT_FS_TOKEN")
-            .env_remove("AGENT_FS_SERVER")
-            .env_remove("AGENT_FS_TENANT")
+            .env_remove("MINDMOUNT_TOKEN")
+            .env_remove("MINDMOUNT_SERVER")
+            .env_remove("MINDMOUNT_TENANT")
             .args([
                 "--server",
                 &self.server.base_url,
@@ -435,7 +435,7 @@ Rust ignores SIGPIPE, so `agent-fs ls / | head -1` gets `EPIPE`, prints `error: 
         if let Some(token) = &self.token {
             command.args(["--token", token]);
         }
-        command.args(args).spawn().expect("spawn agent-fs")
+        command.args(args).spawn().expect("spawn mindmount")
     }
 ```
 
@@ -454,10 +454,10 @@ impl From<std::process::Output> for Ran {
 }
 ```
 
-- [ ] **Step 2: Failing test.** Add to `crates/agent-fs-cli/tests/it/basics.rs`:
+- [ ] **Step 2: Failing test.** Add to `crates/mindmount-cli/tests/it/basics.rs`:
 
 ```rust
-/// `agent-fs ls / | head -1`: the reader closing stdout early is not a failure, as with Unix
+/// `mindmount ls / | head -1`: the reader closing stdout early is not a failure, as with Unix
 /// tools. `cat` of two paths stops at the first write instead of reporting each path.
 #[tokio::test]
 async fn a_closed_stdout_ends_the_command_quietly() {
@@ -480,7 +480,7 @@ async fn a_closed_stdout_ends_the_command_quietly() {
 - [ ] **Step 3: Run it.**
 
 ```bash
-cargo test -p agent-fs-cli --test it basics::a_closed_stdout_ends_the_command_quietly
+cargo test -p mindmount-cli --test it basics::a_closed_stdout_ends_the_command_quietly
 ```
 
 Expected: FAIL for `["ls", "/d"]` with `left: (1, "error: Broken pipe (os error 32)\n")`, `right: (0, "")`.
@@ -505,7 +505,7 @@ Expected: FAIL for `["ls", "/d"]` with `left: (1, "error: Broken pipe (os error 
 and add after `impl std::error::Error for Reported {}` (line 149):
 
 ```rust
-/// Stdout was closed by its reader (`agent-fs ls / | head -1`). Like Unix tools, the command
+/// Stdout was closed by its reader (`mindmount ls / | head -1`). Like Unix tools, the command
 /// stops there and exits 0 without a message. Only stdout counts: a failed stderr write stays
 /// an error.
 #[derive(Debug)]
@@ -584,19 +584,19 @@ async fn stream_to_stdout(response: Response) -> anyhow::Result<()> {
 
 (`anyhow::Error::is` also sees through `.context(..)`.)
 
-- [ ] **Step 7: Run again.** `cargo test -p agent-fs-cli --test it` passes (the new test and every existing CLI test, which use the refactored `run_stdin`). `cargo test -p agent-fs-cli --bins` passes.
+- [ ] **Step 7: Run again.** `cargo test -p mindmount-cli --test it` passes (the new test and every existing CLI test, which use the refactored `run_stdin`). `cargo test -p mindmount-cli --bins` passes.
 - [ ] **Step 8: Docs.**
-  - `README.md`, after the sentence `` `cat` of several paths prints the ones it can read and exits 1 if any failed. `` (line 156) add: `` A closed stdout (`agent-fs ls / | head -1`) is not an error: the command stops and exits 0. ``
-  - `docs/specs/2026-11-06-agent-fs-cli-design.md`, "Errors and exit codes", after the bullet `- An error goes to stderr and the process exits with status 1.` (and its sub-bullets) add the bullet `` - A closed stdout (`| head`) is not an error: the command stops quietly and exits 0. ``
+  - `README.md`, after the sentence `` `cat` of several paths prints the ones it can read and exits 1 if any failed. `` (line 156) add: `` A closed stdout (`mindmount ls / | head -1`) is not an error: the command stops and exits 0. ``
+  - `docs/specs/2026-11-06-mindmount-cli-design.md`, "Errors and exit codes", after the bullet `- An error goes to stderr and the process exits with status 1.` (and its sub-bullets) add the bullet `` - A closed stdout (`| head`) is not an error: the command stops quietly and exits 0. ``
   - Open-bugs spec, B table: replace `| B-23 | Low | CLI | ` with `| B-23 | Low | CLI | **Fixed** (wave 1). `.
 - [ ] **Step 9: Checks.** `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`, then `docker/dev/linux-check.sh` (it builds and tests the CLI binary with the `mount` feature).
 - [ ] **Step 10: Commit.**
 
 ```bash
-git add crates/agent-fs-cli/src/output.rs crates/agent-fs-cli/src/commands/cat.rs crates/agent-fs-cli/src/main.rs crates/agent-fs-cli/tests/it/harness.rs crates/agent-fs-cli/tests/it/basics.rs README.md docs/specs/2026-11-06-agent-fs-cli-design.md docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add crates/mindmount-cli/src/output.rs crates/mindmount-cli/src/commands/cat.rs crates/mindmount-cli/src/main.rs crates/mindmount-cli/tests/it/harness.rs crates/mindmount-cli/tests/it/basics.rs README.md docs/specs/2026-11-06-mindmount-cli-design.md docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "fix(cli): a closed stdout ends a command quietly with status 0
 
-agent-fs ls / | head -1 printed 'Broken pipe' and exited 1, which breaks
+mindmount ls / | head -1 printed 'Broken pipe' and exited 1, which breaks
 scripts with pipefail. A stdout write's BrokenPipe becomes StdoutClosed:
 cat stops at it, and main exits 0 without a message. A failed stderr
 write is still an error.
@@ -608,16 +608,16 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task 6: B-39, readable-carrier membership by binary search
 
-`Readable::allows` scans `Arc<[CarrierId]>` linearly; a caller can read 100k carriers and `list_changes` checks up to three per row. Sort the ids once when they are built and binary-search them. `CarrierId` already derives `Ord` (`crates/agent-fs-proto/src/ids.rs:15-17`). A newtype with a private field makes "sorted" impossible to skip: every `Readable::Only` goes through `CarrierIds::from`, so `allows` gives the same answers for any input order.
+`Readable::allows` scans `Arc<[CarrierId]>` linearly; a caller can read 100k carriers and `list_changes` checks up to three per row. Sort the ids once when they are built and binary-search them. `CarrierId` already derives `Ord` (`crates/mindmount-proto/src/ids.rs:15-17`). A newtype with a private field makes "sorted" impossible to skip: every `Readable::Only` goes through `CarrierIds::from`, so `allows` gives the same answers for any input order.
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/access.rs` (`Readable`, lines 30-56; `readable_carrier_ids`, lines 528-541; new `#[cfg(test)] mod tests` at the end of the file)
-- Modify: `crates/agent-fs-server/src/store/listing.rs` (`has_readable_descendant`, line 273)
-- Modify: `crates/agent-fs-server/src/store/write.rs` (`preferred`, line 134)
-- Modify: `crates/agent-fs-server/src/store/acl.rs` (`get_readable_ids`, line 478)
-- Modify: `crates/agent-fs-server/src/store/history.rs` (tests: import at line 551, constructions at lines 618 and 640)
-- Modify: `crates/agent-fs-server/tests/it/access.rs` (line 204)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (B table, row B-39)
+- Modify: `crates/mindmount-server/src/store/access.rs` (`Readable`, lines 30-56; `readable_carrier_ids`, lines 528-541; new `#[cfg(test)] mod tests` at the end of the file)
+- Modify: `crates/mindmount-server/src/store/listing.rs` (`has_readable_descendant`, line 273)
+- Modify: `crates/mindmount-server/src/store/write.rs` (`preferred`, line 134)
+- Modify: `crates/mindmount-server/src/store/acl.rs` (`get_readable_ids`, line 478)
+- Modify: `crates/mindmount-server/src/store/history.rs` (tests: import at line 551, constructions at lines 618 and 640)
+- Modify: `crates/mindmount-server/tests/it/access.rs` (line 204)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (B table, row B-39)
 
 **Interfaces:** `store::access::CarrierIds` with `From<Vec<CarrierId>>` and `as_slice(&self) -> &[CarrierId]`; `Readable::Only(CarrierIds)`. `Readable::allows` and `Readable::sql_filter` keep their signatures and answers.
 
@@ -652,7 +652,7 @@ mod tests {
 - [ ] **Step 2: Run it.**
 
 ```bash
-cargo test -p agent-fs-server --lib store::access::tests
+cargo test -p mindmount-server --lib store::access::tests
 ```
 
 Expected: FAIL to compile: `cannot find type CarrierIds in this scope` (and `Readable::Only` expects `Arc<[CarrierId]>`).
@@ -724,8 +724,8 @@ In `readable_carrier_ids`, replace `return Ok(Readable::Only(Arc::from([])));` (
 - [ ] **Step 5: Run again.**
 
 ```bash
-cargo test -p agent-fs-server --lib store::
-cargo test -p agent-fs-server --test it access:: history:: acl:: browse::
+cargo test -p mindmount-server --lib store::
+cargo test -p mindmount-server --test it access:: history:: acl:: browse::
 ```
 
 Expected: pass.
@@ -734,7 +734,7 @@ Expected: pass.
 - [ ] **Step 8: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/store/access.rs crates/agent-fs-server/src/store/listing.rs crates/agent-fs-server/src/store/write.rs crates/agent-fs-server/src/store/acl.rs crates/agent-fs-server/src/store/history.rs crates/agent-fs-server/tests/it/access.rs docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add crates/mindmount-server/src/store/access.rs crates/mindmount-server/src/store/listing.rs crates/mindmount-server/src/store/write.rs crates/mindmount-server/src/store/acl.rs crates/mindmount-server/src/store/history.rs crates/mindmount-server/tests/it/access.rs docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "fix(server): readable carriers are sorted once, membership is a binary search
 
 Readable::allows scanned every readable carrier for each row or link.
@@ -748,22 +748,22 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task 7: B-42, an expired but unpruned idempotency key can name a new operation
 
-`REMEMBER_SQL` ends `ON CONFLICT (tenant_id, key) DO NOTHING`, so a key past retention but not yet pruned refuses a new operation, while `recall` (which reads only `created_at > cutoff`) has nothing to replay. The client gets 412 `version_conflict` ("idempotency key already used"). Replace an expired row instead. `agent_fs_app` has `UPDATE` on the table (`migrations/0004_idempotency_keys.sql`), so no migration.
+`REMEMBER_SQL` ends `ON CONFLICT (tenant_id, key) DO NOTHING`, so a key past retention but not yet pruned refuses a new operation, while `recall` (which reads only `created_at > cutoff`) has nothing to replay. The client gets 412 `version_conflict` ("idempotency key already used"). Replace an expired row instead. `mindmount_app` has `UPDATE` on the table (`migrations/0004_idempotency_keys.sql`), so no migration.
 
 Consistency with `recall`: `recall` replays when `created_at > cutoff`, `remember` replaces when `created_at <= cutoff`; `remember`'s cutoff is computed later than `recall`'s, so a key `recall` found expired is also expired for `remember`.
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/idempotency.rs` (`REMEMBER_SQL`, lines 17-19; `remember`, lines 123-153)
-- Modify: `crates/agent-fs-server/src/store/write.rs` (`remember_write`, lines 198-221; `commit_write`, lines 226-250)
-- Modify: `crates/agent-fs-server/src/store/moves.rs` (`move_path`, lines 325-347; `move_locked`, lines 351-406; `remember_move`, lines 465-489)
-- Modify: `crates/agent-fs-server/src/store/files.rs` (`delete_file`, lines 64-104)
-- Modify: `crates/agent-fs-server/tests/it/idempotency.rs` (new test)
+- Modify: `crates/mindmount-server/src/store/idempotency.rs` (`REMEMBER_SQL`, lines 17-19; `remember`, lines 123-153)
+- Modify: `crates/mindmount-server/src/store/write.rs` (`remember_write`, lines 198-221; `commit_write`, lines 226-250)
+- Modify: `crates/mindmount-server/src/store/moves.rs` (`move_path`, lines 325-347; `move_locked`, lines 351-406; `remember_move`, lines 465-489)
+- Modify: `crates/mindmount-server/src/store/files.rs` (`delete_file`, lines 64-104)
+- Modify: `crates/mindmount-server/tests/it/idempotency.rs` (new test)
 - Modify: `README.md` (idempotency bullet, lines 185-187)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (B table, row B-42)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (B table, row B-42)
 
 **Interfaces:** `idempotency::remember` gains a last parameter `retention: Duration` (7 parameters, within clippy's limit). `remember_write` and `remember_move` gain the same last parameter; `move_locked` gains `retention: Duration` after `max_hops`.
 
-- [ ] **Step 1: Failing test.** Add to `crates/agent-fs-server/tests/it/idempotency.rs`, after `an_expired_key_is_not_replayed`:
+- [ ] **Step 1: Failing test.** Add to `crates/mindmount-server/tests/it/idempotency.rs`, after `an_expired_key_is_not_replayed`:
 
 ```rust
 /// A key past retention but not pruned yet names nothing any more: reusing it runs the new
@@ -792,7 +792,7 @@ async fn an_expired_key_can_name_a_new_operation() {
 - [ ] **Step 2: Run it.**
 
 ```bash
-cargo test -p agent-fs-server --test it idempotency::an_expired_key_can_name_a_new_operation
+cargo test -p mindmount-server --test it idempotency::an_expired_key_can_name_a_new_operation
 ```
 
 Expected: FAIL at `assert_eq!(reused.status(), 201)` with `left: 412` (the spec text says 409; `version_conflict` answers 412).
@@ -860,7 +860,7 @@ pub async fn remember(
 - [ ] **Step 5: Run again.**
 
 ```bash
-cargo test -p agent-fs-server --test it idempotency:: append:: moves:: files_delete:: concurrency::
+cargo test -p mindmount-server --test it idempotency:: append:: moves:: files_delete:: concurrency::
 ```
 
 Expected: pass. `an_expired_key_is_not_replayed` still answers 412: its retry carries a stale `If-Match`, which fails before `remember`.
@@ -869,7 +869,7 @@ Expected: pass. `an_expired_key_is_not_replayed` still answers 412: its retry ca
 - [ ] **Step 8: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/store/idempotency.rs crates/agent-fs-server/src/store/write.rs crates/agent-fs-server/src/store/moves.rs crates/agent-fs-server/src/store/files.rs crates/agent-fs-server/tests/it/idempotency.rs README.md docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add crates/mindmount-server/src/store/idempotency.rs crates/mindmount-server/src/store/write.rs crates/mindmount-server/src/store/moves.rs crates/mindmount-server/src/store/files.rs crates/mindmount-server/tests/it/idempotency.rs README.md docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "fix(server): an expired idempotency key can name a new operation
 
 Between retention and the next prune, reusing a key refused the new
@@ -888,14 +888,14 @@ Under a snapshot policy, `record_batch` inserts one snapshot per item: up to 1,0
 **Test policy:** the change keeps the same rows, so no behaviour test fails before it. The existing parity test `a_batch_stores_the_same_rows_as_a_put` (`tests/it/batch.rs:339-375`) compares node rows and audit rows, not snapshots; `acl_links_and_snapshots_apply_per_item` only counts one snapshot. This task adds the missing parity test for a multi-item batch with snapshots, runs it before the change (pass), and after (pass).
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/audit.rs` (new `record_snapshots` after `record_snapshot`, line 301)
-- Modify: `crates/agent-fs-server/src/store/batch/write.rs` (import, lines 13-15; `record_batch`, lines 478-531)
-- Modify: `crates/agent-fs-server/tests/it/batch.rs` (new helper and test after `a_batch_stores_the_same_rows_as_a_put`)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (B table, row B-13)
+- Modify: `crates/mindmount-server/src/store/audit.rs` (new `record_snapshots` after `record_snapshot`, line 301)
+- Modify: `crates/mindmount-server/src/store/batch/write.rs` (import, lines 13-15; `record_batch`, lines 478-531)
+- Modify: `crates/mindmount-server/tests/it/batch.rs` (new helper and test after `a_batch_stores_the_same_rows_as_a_put`)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (B table, row B-13)
 
 **Interfaces:** `store::audit::record_snapshots(conn: &mut PgConnection, tenant: TenantId, records: &[SnapshotRecord<'_>]) -> AppResult<()>`; no statement when `records` is empty. `record_snapshot` stays for the single-file write.
 
-- [ ] **Step 1: Parity test.** Add to `crates/agent-fs-server/tests/it/batch.rs` after `a_batch_stores_the_same_rows_as_a_put`:
+- [ ] **Step 1: Parity test.** Add to `crates/mindmount-server/tests/it/batch.rs` after `a_batch_stores_the_same_rows_as_a_put`:
 
 ```rust
 /// The snapshots under `folder`: each file's name below it, its content and sizes, and
@@ -949,7 +949,7 @@ async fn a_batch_stores_the_same_snapshots_as_puts() {
 - [ ] **Step 2: Run it before the change.**
 
 ```bash
-cargo test -p agent-fs-server --test it batch::a_batch_stores_the_same_snapshots_as_puts
+cargo test -p mindmount-server --test it batch::a_batch_stores_the_same_snapshots_as_puts
 ```
 
 Expected: PASS (it pins today's rows).
@@ -1044,7 +1044,7 @@ and the code from `for (p, id) in prepared.iter().zip(node_ids) {` to the end of
 - [ ] **Step 5: Run again.**
 
 ```bash
-cargo test -p agent-fs-server --test it batch::
+cargo test -p mindmount-server --test it batch::
 ```
 
 Expected: pass, the new parity test included.
@@ -1053,7 +1053,7 @@ Expected: pass, the new parity test included.
 - [ ] **Step 8: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/store/audit.rs crates/agent-fs-server/src/store/batch/write.rs crates/agent-fs-server/tests/it/batch.rs docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add crates/mindmount-server/src/store/audit.rs crates/mindmount-server/src/store/batch/write.rs crates/mindmount-server/tests/it/batch.rs docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "fix(server): a batch inserts its snapshots in one statement
 
 record_batch made one round trip per snapshot while it held the batch's
@@ -1074,8 +1074,8 @@ Minimal change: (1) rename while holding the index lock, so a rename-and-insert 
 **Test policy:** the race itself cannot be forced from a test without a seam. The test reproduces its outcome (an index entry with no file) by removing the file behind the cache's back, and checks that `get` heals it. `ContentCache` is `pub(crate)` (`lib.rs:9`), so the test is a unit test in `content.rs`, not a `tests/it` core test. No spec or README text describes this behaviour; neither changes.
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/content.rs` (`get`, lines 169-172; `store`, lines 189-208; `mod tests`)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (B table, row B-29)
+- Modify: `crates/mindmount-mount/src/content.rs` (`get`, lines 169-172; `store`, lines 189-208; `mod tests`)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (B table, row B-29)
 
 - [ ] **Step 1: Failing test.** Add to `content.rs`'s `mod tests`:
 
@@ -1099,7 +1099,7 @@ Minimal change: (1) rename while holding the index lock, so a rename-and-insert 
 - [ ] **Step 2: Run it.**
 
 ```bash
-cargo test -p agent-fs-mount --lib content::tests::an_entry_whose_file_is_gone_is_dropped
+cargo test -p mindmount-mount --lib content::tests::an_entry_whose_file_is_gone_is_dropped
 ```
 
 Expected: FAIL at `assert!(!cache.contains(&key), "a later read fetches it again")`.
@@ -1144,13 +1144,13 @@ with:
         std::fs::rename(&temp, self.dir.join(key.file_name()))?;
 ```
 
-- [ ] **Step 5: Run again.** `cargo test -p agent-fs-mount --lib content::` passes. Then the mount's core tests: `cargo test -p agent-fs-mount --test it read_small:: read_large:: prefetch::`.
+- [ ] **Step 5: Run again.** `cargo test -p mindmount-mount --lib content::` passes. Then the mount's core tests: `cargo test -p mindmount-mount --test it read_small:: read_large:: prefetch::`.
 - [ ] **Step 6: Mark B-29 fixed.** B table: replace `| B-29 | Low | mount | ` with `| B-29 | Low | mount | **Fixed** (wave 1). `.
 - [ ] **Step 7: Checks.** `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`, `docker/dev/linux-check.sh`.
 - [ ] **Step 8: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/content.rs docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add crates/mindmount-mount/src/content.rs docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "fix(mount): content cache renames under its index lock and drops entries with no file
 
 A rename outside the lock could race an eviction of the same key and
@@ -1168,14 +1168,14 @@ After the first signal, `run` blocks on `shut_down(..)` with no signal listener;
 
 A new `termination()` call subscribes after the first signal was delivered and does not see it (tokio's per-signal `watch` channel marks the current value seen on subscribe). `run.sh`'s single-SIGTERM check (exit 0 within 27 s) would catch it if it did.
 
-**Test placement:** `runner.rs` is Linux-only (`lib.rs:20-21`). The new function takes the second signal as a plain future, so the test module's fakes (`FakeSession`, `Events`) and a tokio timer stand in for the kernel and the signal; no pure function needs extracting. The test runs in `docker/dev/linux-check.sh` (`cargo test -p agent-fs-mount --lib -- adapter:: runner::`).
+**Test placement:** `runner.rs` is Linux-only (`lib.rs:20-21`). The new function takes the second signal as a plain future, so the test module's fakes (`FakeSession`, `Events`) and a tokio timer stand in for the kernel and the signal; no pure function needs extracting. The test runs in `docker/dev/linux-check.sh` (`cargo test -p mindmount-mount --lib -- adapter:: runner::`).
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/runner.rs` (`run`, lines 79-93; new `Shutdown` enum after `FuseLoop`, line 111; new `shut_down_unless_forced` after `shut_down`, line 200; const after line 32; `mod tests`)
-- Modify: `crates/agent-fs-mount/src/core/lookup.rs` (`dirty_buffer_count`, line 227: private → `pub(crate)`)
+- Modify: `crates/mindmount-mount/src/runner.rs` (`run`, lines 79-93; new `Shutdown` enum after `FuseLoop`, line 111; new `shut_down_unless_forced` after `shut_down`, line 200; const after line 32; `mod tests`)
+- Modify: `crates/mindmount-mount/src/core/lookup.rs` (`dirty_buffer_count`, line 227: private → `pub(crate)`)
 - Modify: `README.md` ("Shutdown", lines 382-390)
-- Modify: `docs/specs/2026-10-24-agent-fs-mount-design.md` (shutdown bullet, lines 116-125)
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (B table, row B-30)
+- Modify: `docs/specs/2026-10-24-mindmount-mount-design.md` (shutdown bullet, lines 116-125)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (B table, row B-30)
 
 **Interfaces:** private to `runner.rs`: `enum Shutdown { Completed(FuseLoop), Forced }`, `async fn shut_down_unless_forced(core, session, ending, deadlines, second_signal: impl Future<Output = ()>) -> Shutdown`. `MountCore::dirty_buffer_count(&self) -> usize` becomes `pub(crate)`.
 
@@ -1348,7 +1348,7 @@ with:
 - [ ] **Step 8: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/runner.rs crates/agent-fs-mount/src/core/lookup.rs README.md docs/specs/2026-10-24-agent-fs-mount-design.md docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add crates/mindmount-mount/src/runner.rs crates/mindmount-mount/src/core/lookup.rs README.md docs/specs/2026-10-24-mindmount-mount-design.md docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "fix(mount): a second signal during shutdown forces exit
 
 After the first SIGINT/SIGTERM nothing listened, so Ctrl-C again did
@@ -1363,7 +1363,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 11: full checks, the e2e benchmark, and the spec summary
 
 **Files:**
-- Modify: `docs/specs/2026-11-08-agent-fs-open-bugs.md` (intro line 3, Summary table lines 13-19)
+- Modify: `docs/specs/2026-11-08-mindmount-open-bugs.md` (intro line 3, Summary table lines 13-19)
 
 - [ ] **Step 1: Host checks.** `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` (background; wait for the notice).
 - [ ] **Step 2: Linux checks.** `docker/dev/linux-check.sh`.
@@ -1394,7 +1394,7 @@ Expected:
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add docs/specs/2026-11-08-agent-fs-open-bugs.md
+git add docs/specs/2026-11-08-mindmount-open-bugs.md
 git commit -m "docs(specs): open bugs summary after wave 1
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"

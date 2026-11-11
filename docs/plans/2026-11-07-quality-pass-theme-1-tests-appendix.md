@@ -20,11 +20,11 @@ Ground rules used below (checked in the server code):
 - A `HEAD` response has no body (hyper drops it), so a `HEAD` 404 has no `ApiError` to parse.
 - `OUTSIDE_PATHS` (`"path is outside the token's allowed paths"`) is
   `pub const` in `src/store/access.rs:27` and reachable from tests as
-  `agent_fs_server::store::access::OUTSIDE_PATHS`. The scope checks answer
+  `mindmount_server::store::access::OUTSIDE_PATHS`. The scope checks answer
   `"token lacks fs:read|write|admin"` (`src/auth/mod.rs:81,89,97`). Asserting `message` therefore
   tells a paths refusal from a scope refusal.
 
-Each module that gains `assert_refused` calls needs `use agent_fs_proto::error::ErrorCode;`.
+Each module that gains `assert_refused` calls needs `use mindmount_proto::error::ErrorCode;`.
 Where a status assertion carried a context string (`"GET {path}"`, `"{invalid:?}"`), the
 replacement keeps it as a trailing `//` comment; `assert_refused` prints the body, whose `path` or
 `message` identifies the case.
@@ -57,7 +57,7 @@ Skipped per brief: 699-704 (`reader` 403), 798-808 (anchor setup; no 4xx there).
 | 1033 | `assert_eq!(versions_status_by_node(app.user("alice"), node).await, 404);` | NotFound: `src/store/history.rs:411-412` | see helper rewrite |
 | 1060 | `assert_eq!(versions_status_by_node(app.user("alice"), node).await, 404);` | NotFound: `src/store/history.rs:411-412` (recorded carrier gone, non-admin) | see helper rewrite |
 
-The three `OUTSIDE_PATHS` checks need `use agent_fs_server::store::access::OUTSIDE_PATHS;`. If the
+The three `OUTSIDE_PATHS` checks need `use mindmount_server::store::access::OUTSIDE_PATHS;`. If the
 plan prefers a plain conversion, drop the `message` lines; the code stays `Forbidden`.
 
 ### Helper rewrite: `versions_status_by_node` (998-1003)
@@ -97,7 +97,7 @@ assert_eq!(versions_by_node(app.root(), node).await.status(), 200);
 
 - 112 `assert_eq!(response.status(), 400);` stays status-only: axum rejection. `changes_handler`
   takes `Query(query): Query<ChangesQuery>` (`src/api/history.rs:28`), and `op: Option<ChangeOp>`
-  (`agent-fs-proto` wire `ChangesQuery`) fails to deserialize `"teleport"`; axum answers 400
+  (`mindmount-proto` wire `ChangesQuery`) fails to deserialize `"teleport"`; axum answers 400
   plain text, nothing maps it.
 - 527 is a 503 (`Unavailable`), not a 4xx; it already checks `message`. Out of scope.
 
@@ -363,8 +363,8 @@ Skipped per brief: 55-69 (`forbidden`, `forbidden_read`), 154-162 (`reader` 403)
 ### Test rewrite: `tenant_settings_need_a_token_whose_paths_cover_the_root` (PR #3 item 1), lines 128-152
 
 Written with `app.with_token(..)` per the addendum. Lines 154-163 are left to the other task.
-Needs `use agent_fs_proto::error::ErrorCode;` and
-`use agent_fs_server::store::access::OUTSIDE_PATHS;`.
+Needs `use mindmount_proto::error::ErrorCode;` and
+`use mindmount_server::store::access::OUTSIDE_PATHS;`.
 
 ```rust
 #[tokio::test]
@@ -437,7 +437,7 @@ R-tests-01: none in any of the six modules.
 
 (Line numbers at `ec1aacb`. Used by Task S16, with the overrides listed in S16 for the acl, anchors and links token tests and links 380-389.)
 
-All paths below are relative to `crates/agent-fs-server/`. Test lines are current line numbers in
+All paths below are relative to `crates/mindmount-server/`. Test lines are current line numbers in
 `tests/it/<module>.rs`. "R:" is the replacement. Every replacement uses
 `common::assert_refused(response, status, ErrorCode::X).await;` (each module already has
 `use crate::common;`).
@@ -464,14 +464,14 @@ General findings for these modules:
   method loops the panic line plus the body's `message` (e.g. "token lacks fs:admin" vs
   "outside the token's paths") still tells PUT/DELETE apart only partly. If the plan wants
   exact labels, add an optional `context: &str` to the helper (the plan's call, not done here).
-- Imports to add: `use agent_fs_proto::error::ErrorCode;` in moves.rs, acl.rs, anchors.rs,
+- Imports to add: `use mindmount_proto::error::ErrorCode;` in moves.rs, acl.rs, anchors.rs,
   folders.rs, files_delete.rs, append.rs. links.rs already imports `ApiError, ErrorCode`.
 
 ---
 
 ## moves.rs
 
-Add `use agent_fs_proto::error::ErrorCode;`.
+Add `use mindmount_proto::error::ErrorCode;`.
 
 | # | Line | Current | Expected code + evidence | Replacement |
 |---|---|---|---|---|
@@ -615,7 +615,7 @@ that must succeed; and 367-375 discards a bearer-token PUT whose success the tes
 
 ## acl.rs
 
-Skipped per brief: 240-256 (241, 246, 252), 316-323 (323). Add `use agent_fs_proto::error::ErrorCode;`.
+Skipped per brief: 240-256 (241, 246, 252), 316-323 (323). Add `use mindmount_proto::error::ErrorCode;`.
 
 | # | Line | Current | Expected code + evidence | Replacement |
 |---|---|---|---|---|
@@ -682,7 +682,7 @@ that must succeed.
 
 ## anchors.rs
 
-Skipped per brief: 149-156 (156). Add `use agent_fs_proto::error::ErrorCode;`.
+Skipped per brief: 149-156 (156). Add `use mindmount_proto::error::ErrorCode;`.
 
 | # | Line | Current | Expected code + evidence | Replacement |
 |---|---|---|---|---|
@@ -736,7 +736,7 @@ snapshot count at 211). Outside scope: 46 discards a `put_anchor` and 68-73 disc
 
 ## folders.rs
 
-Add `use agent_fs_proto::error::ErrorCode;`.
+Add `use mindmount_proto::error::ErrorCode;`.
 
 | # | Line | Current | Expected code + evidence | Replacement |
 |---|---|---|---|---|
@@ -782,7 +782,7 @@ must succeed). Outside scope: `app.link(..)` at 89, 153-155, 182 is a helper, no
 
 ## files_delete.rs
 
-Skipped per brief: 47-54. Add `use agent_fs_proto::error::ErrorCode;`.
+Skipped per brief: 47-54. Add `use mindmount_proto::error::ErrorCode;`.
 
 | # | Line | Current | Expected code + evidence | Replacement |
 |---|---|---|---|---|
@@ -803,7 +803,7 @@ R-tests-01: none (9, 25, 43, 73, 93, 103 are setup writes that must succeed).
 
 ## append.rs
 
-Add `use agent_fs_proto::error::ErrorCode;`.
+Add `use mindmount_proto::error::ErrorCode;`.
 
 | # | Line | Current | Expected code + evidence | Replacement |
 |---|---|---|---|---|
@@ -847,7 +847,7 @@ A "site" counts one assertion line, a loop counts once.
 
 (Line numbers at `ec1aacb`. Used by Task S17 with the adjustments listed there.)
 
-All paths are relative to `crates/agent-fs-server/`. Line numbers are those of the current tree
+All paths are relative to `crates/mindmount-server/`. Line numbers are those of the current tree
 (branch `docs/quality-pass-spec`). The addendum helpers (`app.with_token`, `Actor::{stat, list,
 edit, move_path, seed_text}`) are used where a rewritten line touches them anyway.
 
@@ -887,7 +887,7 @@ parses the body) cannot be used. Evidence: `concealment.rs:145` already skips th
 `Route::Head`. Only `src/api/admin.rs:55-59` maps a `JsonRejection`; no handler in these
 modules does, but no site here sends a malformed body either.
 
-**Imports.** Each module that gains `ErrorCode` needs `use agent_fs_proto::error::ErrorCode;`
+**Imports.** Each module that gains `ErrorCode` needs `use mindmount_proto::error::ErrorCode;`
 (files_read.rs and batch.rs have it already; concealment.rs also needs `ApiError`).
 
 **Lost loop labels.** `assert_refused` takes no label, so loop sites lose their `"{route}"` /
@@ -962,7 +962,7 @@ R-tests-01: none (51, 75, 83, 94, 113, 184, 241, 242, 365 all expect success).
 
 ## edit.rs
 
-Imports: add `use agent_fs_proto::error::ErrorCode;`.
+Imports: add `use mindmount_proto::error::ErrorCode;`.
 
 | Line | Current | Expected code + evidence | Replacement |
 |---|---|---|---|
@@ -1276,7 +1276,7 @@ R-tests-01: the discarded `put_text` calls all expect success. One needs care:
 
 ## browse.rs
 
-Imports: add `use agent_fs_proto::error::ErrorCode;`.
+Imports: add `use mindmount_proto::error::ErrorCode;`.
 
 | Line | Current | Expected code + evidence | Replacement |
 |---|---|---|---|
@@ -1301,7 +1301,7 @@ success; `/s/a%`, `/s/a#` succeed, the test lists them; 296-297 are in the skipp
 ## concealment.rs
 
 Every route loop here includes `Route::Head` somewhere, and PUT creates a missing path, so the
-rewrite adds three helpers. Imports: `use agent_fs_proto::error::{ApiError, ErrorCode};`.
+rewrite adds three helpers. Imports: `use mindmount_proto::error::{ApiError, ErrorCode};`.
 
 ```rust
 /// Nothing is stored at or above it, so every route except PUT refuses it as missing.
@@ -1438,7 +1438,7 @@ R-tests-01: none (127, 128, 167, 243, 300 expect success).
 
 ## search.rs
 
-Imports: add `use agent_fs_proto::error::ErrorCode;`.
+Imports: add `use mindmount_proto::error::ErrorCode;`.
 
 Helper rewrites (`glob_status` 11-24, `grep_status` 392-400 return `u16`):
 
@@ -1543,7 +1543,7 @@ R-tests-01: none (56, 79-81, 94, 95, 106, 108, 122, 123, 143-145, 160-162, 177, 
 
 ## tree.rs
 
-Imports: add `use agent_fs_proto::error::ErrorCode;`.
+Imports: add `use mindmount_proto::error::ErrorCode;`.
 
 Helper rewrite (`tree_status` 17-26 returns `u16`):
 

@@ -73,7 +73,7 @@ class BenchResult:
 results: list[BenchResult] = []
 # The status file is opened relative to its own folder: a path walk from the mount root
 # would revalidate the root (one `stat` each second) and count the probe as the operation's.
-STATUS_FOLDER = os.open(f"{MOUNT_B}/.agent-fs", os.O_RDONLY | os.O_DIRECTORY)
+STATUS_FOLDER = os.open(f"{MOUNT_B}/.mindmount", os.O_RDONLY | os.O_DIRECTORY)
 
 
 def current_request_counts():

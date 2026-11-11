@@ -1,20 +1,20 @@
-# agent-fs
+# mindmount
 
 A multi-tenant file service for AI agents: an axum HTTP server over Postgres and S3, and a FUSE
 mount (`fuser`) that presents it as a folder. User docs: `README.md`. Designs: `docs/specs/`.
-Implementation plans (historical record; older ones say "run from `apps/agent-fs`", which is now
-the repo root): `docs/plans/`.
+Implementation plans (historical record; older ones say "run from `apps/mindmount`", which is now
+the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 
 ## Crates
 
 | Crate | Role |
 |---|---|
-| `agent-fs-proto` | Shared wire types and route constants |
-| `agent-fs-server` | The HTTP API: auth, ACLs, RLS, audit, snapshots, grep/glob |
-| `agent-fs-client` | HTTP client used by the CLI and the mount |
-| `agent-fs-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
-| `agent-fs-cli` | The `agent-fs` binary (`serve`, `migrate`, `keys`, `token`, `mount` behind the `mount` feature) |
-| `agent-fs-testkit` | Postgres and RustFS (S3) containers for tests (testcontainers) |
+| `mindmount-proto` | Shared wire types and route constants |
+| `mindmount-server` | The HTTP API: auth, ACLs, RLS, audit, snapshots, grep/glob |
+| `mindmount-client` | HTTP client used by the CLI and the mount |
+| `mindmount-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
+| `mindmount-cli` | The `mindmount` binary (`serve`, `migrate`, `keys`, `token`, `mount` behind the `mount` feature) |
+| `mindmount-testkit` | Postgres and RustFS (S3) containers for tests (testcontainers) |
 
 ## Commands (from the repo root)
 
@@ -22,9 +22,11 @@ the repo root): `docs/plans/`.
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace                       # needs Docker (testcontainers)
-docker/dev/linux-check.sh                    # Linux-only mount code: clippy --features mount + adapter/runner/CLI tests
+cargo clippy --locked --workspace --all-targets --features mindmount-cli/mount -- -D warnings   # Linux host: mount feature lint
+cargo test --locked -p mindmount-cli --features mount                                       # Linux host: CLI with the mount
+docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the two above, in a Linux container
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min)
-cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # server benchmark
+cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
 ```
 
@@ -39,13 +41,17 @@ database, and several worktrees can test at the same time.
 - **First, no Docker needed:** `cargo test --workspace --lib --bins` runs the unit tests of every
   crate (about 370, a few seconds).
 - **While building:** run the tests you are changing, with a filter, in the crate you touch:
-  `cargo test -p agent-fs-server --test it files_delete::`. Not the whole binary after every
+  `cargo test -p mindmount-server --test it files_delete::`. Not the whole binary after every
   edit.
 - **Once per task:** the whole `it` binary of each crate you changed (`-p <crate> --test it`).
-- **When SQL or a migration changes:** also `cargo test -p agent-fs-server --test query_plans`.
+- **When SQL or a migration changes:** also `cargo test -p mindmount-server --test query_plans`.
   It loads a large data set, so skip it when no SQL changed.
-- **Before a PR, once:** `cargo test --workspace`, plus `linux-check.sh` and `mount-e2e/run.sh`
-  when mount code or mount behaviour changed.
+- **Before a PR, once:** `cargo test --workspace`, plus, when mount code or mount behaviour
+  changed, the Linux-only mount code check and `mount-e2e/run.sh`. On a Linux host that check is
+  the mount-feature `cargo clippy` and `cargo test -p mindmount-cli --features mount` above, run
+  natively (`cargo test --workspace` already runs the adapter and runner tests there). On a
+  non-Linux host (macOS) it is `linux-check.sh`, which compiles and tests that code in a
+  container, as CI's check job does natively.
 - **Reviewers** read the reported test output. They run a focused test only for a specific doubt,
   never the whole suite.
 - **Test threads:** keep the default (one per CPU). On a 1-vCPU box, 4 threads cut the server `it`
@@ -54,7 +60,7 @@ database, and several worktrees can test at the same time.
 ## Rules
 
 - **Never mount the file system on the macOS host.** Mount code runs only in Linux containers:
-  `linux-check.sh` for lint and unit tests, `mount-e2e/run.sh` for real mounts, the playground for
+  `linux-check.sh` for lint and unit tests (on a non-Linux host), `mount-e2e/run.sh` for real mounts, the playground for
   manual tries. Build Linux code in Docker, not natively on the Mac.
 - **Docker hygiene.** Use throwaway compose projects with their own database, never a shared one.
   Never run a global `docker system prune` / `volume prune`; remove by project (`down -v`) or by id.
@@ -67,6 +73,8 @@ database, and several worktrees can test at the same time.
   checked-out branch. Stage files by explicit path, never `git add -A` with unrelated local edits
   around. Commit messages: `type(scope): what changed` in plain words, ending with the
   `Co-Authored-By` line Claude Code provides.
+- **Words.** Issues, specs and PRs use the terms in `docs/glossary.md` or plain English. A new
+  internal term goes into the glossary first; industry terms (JWT, ACL, FUSE, …) do not. Never name work by item codes (such as `S2` or `MT3`).
 - **Pull requests** follow `.github/pull_request_template.md`: a conventional-commit title and the
   What, Why, Approach and Changes sections, filled in, never left as the template's comments.
 - **Check before changing.** If existing code already does what is asked, say so and ask before
@@ -76,15 +84,15 @@ database, and several worktrees can test at the same time.
 
 - Clean code: names reveal intent, functions do one thing, early returns, named constants instead
   of magic values, KISS and YAGNI. Comments only for a non-obvious why.
-- Doc comments state the rule and its reason (see `crates/agent-fs-mount/src/core/write/`).
+- Doc comments state the rule and its reason (see `crates/mindmount-mount/src/core/write/`).
   Match the surrounding code's style and density.
 - Integration tests are **one `tests/it` binary per crate** (modules under `tests/it/`). Add tests
   as modules there, not as new test binaries: each binary costs link time and container start-up.
   Separate binaries exist only for `mount/write_memory`, `server/openapi`, `server/query_plans`
   and `server/bench`.
-- Mount behaviour changes need: a core test in `crates/agent-fs-mount/tests/it/`, an e2e test in
+- Mount behaviour changes need: a core test in `crates/mindmount-mount/tests/it/`, an e2e test in
   `docker/mount-e2e/tests/` when the kernel path matters, and the spec
-  (`docs/specs/2026-10-24-agent-fs-mount-design.md`) and README "Mount" section updated.
+  (`docs/specs/2026-10-24-mindmount-mount-design.md`) and README "Mount" section updated.
 - `docker/mount-e2e/known-pjdfstest-failures.txt` is the expected-failures baseline. A change that
   fixes or adds a failure updates it, each line with its reason from the header list. Prefer
   fixing the behaviour over adding a baseline line.

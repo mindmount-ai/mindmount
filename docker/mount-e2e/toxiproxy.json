@@ -1,1 +1,1 @@
-[{ "name": "agent-fs", "listen": "0.0.0.0:17070", "upstream": "agent-fs:7070", "enabled": true }]
+[{ "name": "mindmount", "listen": "0.0.0.0:17070", "upstream": "mindmount:7070", "enabled": true }]

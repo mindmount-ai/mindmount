@@ -1,4 +1,9 @@
-# agent-fs
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mindmount-dark.svg">
+    <img alt="mindmount" src="docs/assets/mindmount-light.svg" width="360">
+  </picture>
+</p>
 
 A multi-tenant file service for AI agents. Files, folders, and links live in Postgres and
 S3-compatible storage behind one HTTP API that enforces per-path permissions, keeps an audit
@@ -7,28 +12,28 @@ log of every change, and snapshots content where you ask it to.
 ## Quickstart
 
 ```bash
-docker compose up -d                       # postgres, RustFS (S3), migrations, agent-fs (open mode)
+docker compose up -d                       # postgres, RustFS (S3), migrations, mindmount (open mode)
 curl -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
 curl localhost:7070/v1/files/docs/cargo.toml
 curl 'localhost:7070/v1/list?path=/docs'
 ```
 
-Open mode (`AGENT_FS_AUTH_MODE=none`) is for local use only: requests without identity
+Open mode (`MINDMOUNT_AUTH_MODE=none`) is for local use only: requests without identity
 headers run as root in the `default` tenant. The compose stack connects as the table owner,
 so the server logs that row-level security is bypassed; production does not (see
 [Production setup](#production-setup)).
 
 ## Authentication
 
-`auth.mode` (or `AGENT_FS_AUTH_MODE`) selects one of two modes:
+`auth.mode` (or `MINDMOUNT_AUTH_MODE`) selects one of two modes:
 
-- **`jwt`** (the default). agent-fs stores no users. It trusts JWTs from the issuers you
+- **`jwt`** (the default). mindmount stores no users. It trusts JWTs from the issuers you
   configure:
 
   ```toml
   [[auth.issuers]]
   issuer = "https://app.example.com"
-  audience = "agent-fs"
+  audience = "mindmount"
   jwks_url = "https://app.example.com/.well-known/jwks.json"   # or public_key_file = "issuer.pub"
   ```
 
@@ -48,48 +53,48 @@ so the server logs that row-level security is bypassed; production does not (see
 
   [[auth.issuers]]
   issuer = "https://app.example.com"
-  audience = "agent-fs"
-  hs256_secret_env = "AGENT_FS_ISSUER_SECRET"
+  audience = "mindmount"
+  hs256_secret_env = "MINDMOUNT_ISSUER_SECRET"
   ```
 
 - **`none`** (open mode, development only). The caller is taken from headers:
-  `x-agent-fs-tenant` (default `default`), `x-agent-fs-principal`, `x-agent-fs-groups`
-  (comma-separated) and `x-agent-fs-scope`. Without a principal the request runs as root.
+  `x-mindmount-tenant` (default `default`), `x-mindmount-principal`, `x-mindmount-groups`
+  (comma-separated) and `x-mindmount-scope`. Without a principal the request runs as root.
 
 ### Development tokens
 
-`agent-fs.example.toml` trusts the development issuer `agent-fs-dev` with the key in
-`./dev-keys`, which is what `agent-fs token mint` signs for by default (issuer
-`agent-fs-dev`, audience `agent-fs`; override with `--issuer` and `--audience`). From
+`mindmount.example.toml` trusts the development issuer `mindmount-dev` with the key in
+`./dev-keys`, which is what `mindmount token mint` signs for by default (issuer
+`mindmount-dev`, audience `mindmount`; override with `--issuer` and `--audience`). From
 the repo root:
 
 ```bash
 docker compose up -d postgres s3
-agent-fs migrate --database-url postgres://postgres:postgres@localhost:5433/agent_fs
-docker compose exec postgres psql -U postgres -d agent_fs \
-  -c "CREATE ROLE agent_fs_server LOGIN PASSWORD 'change-me' IN ROLE agent_fs_app"
-agent-fs keys generate --out ./dev-keys   # refuses to replace an existing pair without --force;
+mindmount migrate --database-url postgres://postgres:postgres@localhost:5433/mindmount
+docker compose exec postgres psql -U postgres -d mindmount \
+  -c "CREATE ROLE mindmount_server LOGIN PASSWORD 'change-me' IN ROLE mindmount_app"
+mindmount keys generate --out ./dev-keys   # refuses to replace an existing pair without --force;
                                           # issuer.key is readable by its owner only
-AWS_ACCESS_KEY_ID=agentfsdev AWS_SECRET_ACCESS_KEY=agentfsdevsecret agent-fs serve --config agent-fs.example.toml &
+AWS_ACCESS_KEY_ID=mindmountdev AWS_SECRET_ACCESS_KEY=mindmountdevsecret mindmount serve --config mindmount.example.toml &
 
-export AGENT_FS_TOKEN=$(agent-fs token mint --key ./dev-keys/issuer.key \
+export MINDMOUNT_TOKEN=$(mindmount token mint --key ./dev-keys/issuer.key \
   --tenant demo --sub alice --scope "fs:read fs:write fs:admin")
-curl -H "Authorization: Bearer $AGENT_FS_TOKEN" -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
-agent-fs ls /docs                      # the CLI reads AGENT_FS_TOKEN
+curl -H "Authorization: Bearer $MINDMOUNT_TOKEN" -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
+mindmount ls /docs                      # the CLI reads MINDMOUNT_TOKEN
 ```
 
 A new tenant's root grants `tenant:*` read and write, so every token of the tenant with
-`fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`agent-fs acl set`,
-or `PUT /v1/acl`). Run `cargo run -p agent-fs-cli --` where `agent-fs` is not installed.
+`fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`mindmount acl set`,
+or `PUT /v1/acl`). Run `cargo run -p mindmount-cli --` where `mindmount` is not installed.
 
 ## CLI
 
-The `agent-fs` binary talks to the server at `--server` / `AGENT_FS_SERVER` (default
-`http://localhost:7070`) and authenticates with `--token-file` / `AGENT_FS_TOKEN_FILE` (a JWT
-file) or `--token` / `AGENT_FS_TOKEN`; the two conflict, and `--token` shows in process
+The `mindmount` binary talks to the server at `--server` / `MINDMOUNT_SERVER` (default
+`http://localhost:7070`) and authenticates with `--token-file` / `MINDMOUNT_TOKEN_FILE` (a JWT
+file) or `--token` / `MINDMOUNT_TOKEN`; the two conflict, and `--token` shows in process
 listings. Against a
-server in open mode (no token), `--tenant` / `AGENT_FS_TENANT` names the tenant. It covers
-the whole `/v1` API; paths are absolute agent-fs paths. `serve`, `migrate`, `keys`,
+server in open mode (no token), `--tenant` / `MINDMOUNT_TENANT` names the tenant. It covers
+the whole `/v1` API; paths are absolute mindmount paths. `serve`, `migrate`, `keys`,
 `token` and `mount` are separate and ignore the global `--json`.
 
 **Files and folders**
@@ -162,7 +167,7 @@ also with `--json`). Errors go to stderr: `<code>: <message>` for a server error
 example `not_found: /docs/a.txt`), `error: <message>` for a client error. With `--json`,
 a request error is the server's error body, or `{"code": "client_error", "message": ...}`.
 `cat` of several paths prints the ones it can read and exits 1 if any failed. A closed stdout
-(`agent-fs ls / | head -1`) is not an error: the command stops and exits 0, unless an earlier
+(`mindmount ls / | head -1`) is not an error: the command stops and exits 0, unless an earlier
 path of the same `cat` already failed (then it exits 1). `cat` gives up on a file whose body
 sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 
@@ -203,7 +208,7 @@ Conditional and retried requests:
   with the same key after a lost response gets the first attempt's result (kept 24 h,
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
 - `POST /v1/edit` and `POST /v1/write-batch` take no key. A `503` with
-  `x-agent-fs-not-started: true` (the buffered-body cap) means the request did nothing, so the
+  `x-mindmount-not-started: true` (the buffered-body cap) means the request did nothing, so the
   client sends it again after its `Retry-After` (at most 5 s); any other failure of these two
   is final. Other retries keep their backoff and do not read `Retry-After`.
 - `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
@@ -230,23 +235,23 @@ Outside `/v1`: `/health` on the API port, and `/metrics` on its own listener (`m
 
 ## Configuration
 
-`agent-fs serve --config agent-fs.toml` (or `AGENT_FS_CONFIG`). Every key can be overridden
-with `AGENT_FS_*` env vars, `__` separating nested keys:
+`mindmount serve --config mindmount.toml` (or `MINDMOUNT_CONFIG`). Every key can be overridden
+with `MINDMOUNT_*` env vars, `__` separating nested keys:
 
 | Variable | Key | Notes |
 |---|---|---|
-| `AGENT_FS_DATABASE_URL` | `database_url` | The server's (non-owner) login role. |
-| `AGENT_FS_AUTH_MODE` | `auth.mode` | `jwt` (default) or `none`. |
-| `AGENT_FS_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
-| `AGENT_FS_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
-| `AGENT_FS_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
-| `AGENT_FS_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. |
-| `AGENT_FS_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400), `ORPHAN_SWEEP_INTERVAL_SECS` (21600). |
-| `AGENT_FS_MIGRATE_DATABASE_URL` | — | Owner role for `agent-fs migrate`. |
-| `AGENT_FS_LOG_FORMAT` | — | `json` for JSON logs. |
+| `MINDMOUNT_DATABASE_URL` | `database_url` | The server's (non-owner) login role. |
+| `MINDMOUNT_AUTH_MODE` | `auth.mode` | `jwt` (default) or `none`. |
+| `MINDMOUNT_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
+| `MINDMOUNT_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
+| `MINDMOUNT_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
+| `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. |
+| `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400), `ORPHAN_SWEEP_INTERVAL_SECS` (21600). |
+| `MINDMOUNT_MIGRATE_DATABASE_URL` | — | Owner role for `mindmount migrate`. |
+| `MINDMOUNT_LOG_FORMAT` | — | `json` for JSON logs. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Exports traces over OTLP when set. |
 
-See `agent-fs.example.toml` for a full file.
+See `mindmount.example.toml` for a full file.
 
 The server image runs as the non-root uid/gid 10001, so bind-mounted config and key files must be
 readable by it.
@@ -254,15 +259,15 @@ readable by it.
 ## Production setup
 
 1. **Database roles.** Run migrations as an owner role:
-   `agent-fs migrate --database-url postgres://owner@…`. The migration creates the
-   `agent_fs_app` group role. The server connects as a separate login role that is a member
+   `mindmount migrate --database-url postgres://owner@…`. The migration creates the
+   `mindmount_app` group role. The server connects as a separate login role that is a member
    of it and does *not* own the tables. Row-level security is enabled but not forced, so a
    table owner (or a `BYPASSRLS` role, or a superuser) bypasses it, and tenant isolation then
    rests on the application alone. The server logs a warning at startup when its role
    bypasses row-level security.
 
    ```sql
-   CREATE ROLE agent_fs_server LOGIN PASSWORD '…' IN ROLE agent_fs_app;
+   CREATE ROLE mindmount_server LOGIN PASSWORD '…' IN ROLE mindmount_app;
    ```
 
 2. **Lock table.** Writes take one transaction-scoped advisory lock per path: the written
@@ -286,7 +291,7 @@ readable by it.
 
 3. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
-   `agent-fs migrate --database-url … --s3-lifecycle --config agent-fs.toml`.
+   `mindmount migrate --database-url … --s3-lifecycle --config mindmount.toml`.
 
 4. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at
    a time holds the Postgres advisory lock that elects the runner. The snapshot retention
@@ -300,7 +305,7 @@ readable by it.
    slots, then gets 503 with `Retry-After`. `write-batch` and `edit` read their whole body
    before they run; at most `limits.buffered_body_concurrency` (8) of them run at once per
    server, and the next waits up to `limits.buffered_body_wait_secs` (10) for its turn, then
-   gets 503 with `Retry-After` and `x-agent-fs-not-started: true`. The client sends such a
+   gets 503 with `Retry-After` and `x-mindmount-not-started: true`. The client sends such a
    request again after at least its `Retry-After` (up to 5 s), and waits up to 60 s for an
    `edit` or `write-batch` answer.
 
@@ -310,7 +315,7 @@ readable by it.
 
 ## Performance
 
-`cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture` seeds one
+`cargo test --release -p mindmount-server --test bench -- --ignored --nocapture` seeds one
 tenant with 110,000 files (22,000 folders) and 20 neighbour tenants in the same partition,
 then times requests over loopback HTTP. The targets are steady-state: before sampling, the
 benchmark opens every pooled database connection and sends each kind of request across all
@@ -336,37 +341,37 @@ flip between runs from about 3 ms to about 12.5 ms.
 
 ## Mount
 
-`agent-fs mount` shows a tenant's files (or one subtree of them) as a folder, so programs
-that only know how to read and write files can work on agent-fs. It is Linux only (FUSE)
+`mindmount mount` shows a tenant's files (or one subtree of them) as a folder, so programs
+that only know how to read and write files can work on mindmount. It is Linux only (FUSE)
 and is built with `--features mount` (the `Dockerfile`'s `mount` target does this). It
 needs `/dev/fuse` and `fusermount3` (the `fuse3` package: `fuser` always mounts through
 `fusermount3`, even as root). Never run it on a macOS or Windows host; use a Linux
 container.
 
 ```
-agent-fs mount <mountpoint> [--server URL] [--root /path] [--read-only]
+mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only]
                [--token-file F | --token JWT] [--tenant T]
                [--uid N --gid N] [--cache-dir D] [--config F]
 ```
 
 - `<mountpoint>`: where to mount; created if missing. A stale mount left there by a dead
   process is lazily unmounted on start.
-- `--server` (`AGENT_FS_SERVER`, default `http://localhost:7070`): the agent-fs server.
+- `--server` (`MINDMOUNT_SERVER`, default `http://localhost:7070`): the mindmount server.
 - `--root` (default `/`): the server path shown at the mount point. Several subtrees mean
   several mounts.
 - `--read-only`: every write returns `EROFS` locally, with no request.
 - A `create` or `mkdir` in a folder the server shows as not writable returns `EACCES` at once, for
   root too, with no request.
-- `--token-file` (`AGENT_FS_TOKEN_FILE`): a JWT file, re-read when it changes and after a
+- `--token-file` (`MINDMOUNT_TOKEN_FILE`): a JWT file, re-read when it changes and after a
   `401` (the request is then retried once). It conflicts with `--token`, as for every command.
-- `--token` (`AGENT_FS_TOKEN`): a fixed JWT. With neither, the mount uses open mode (no
-  token) in `--tenant` (`AGENT_FS_TENANT`, default `default`), which works only when the
+- `--token` (`MINDMOUNT_TOKEN`): a fixed JWT. With neither, the mount uses open mode (no
+  token) in `--tenant` (`MINDMOUNT_TENANT`, default `default`), which works only when the
   server runs with `auth.mode = "none"`.
 - `--uid` / `--gid`: the owner shown for every entry; give both or neither. Set them to
   the workload's user. They default to the mount process's own user and group. The mount
   is opened to other users (`allow_other`); the kernel checks the shown modes and the
   server checks the token.
-- `--cache-dir` (default `/var/cache/agent-fs`): a parent folder for the mount's content
+- `--cache-dir` (default `/var/cache/mindmount`): a parent folder for the mount's content
   cache and write buffers. Several mounts may share it: each works only inside its own
   locked `mount-<random>/` folder and removes only the marked folders that crashed mounts
   left behind, never anything else.
@@ -384,13 +389,13 @@ How it behaves:
   read by ranges, never downloaded whole. If another writer saves a new version of a
   large file while it is open, reads fail rather than mix versions: `EIO` for ordinary
   (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
-  reads. The conflict is listed in `/.agent-fs/errors`; opening the file again reads the
+  reads. The conflict is listed in `/.mindmount/errors`; opening the file again reads the
   new version.
 - Written data is saved on `close` and `fsync`. A file only created or truncated is saved
   at its last release (see below). Saves are conditional on the version this mount
   last read or saved for the file (else the version current when it was opened for
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
-  problem is listed in `/.agent-fs/errors`. There are no conflict copies.
+  problem is listed in `/.mindmount/errors`. There are no conflict copies.
 - Within one mount, a reader sees writes that are not saved yet.
 - A file replaced by a folder (or the reverse) on another client shows as the new kind;
   descriptors already open on the old file keep reading it and save nothing. A folder made
@@ -405,17 +410,17 @@ How it behaves:
 - `cat a > b` and `echo two > f` upload once. A file changed only by `O_TRUNC`, a plain
   create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
   released, just after `close()` returns. A failed save there shows only in
-  `/.agent-fs/errors`, and other mounts and API clients do not see the file until then
+  `/.mindmount/errors`, and other mounts and API clients do not see the file until then
   (not while another descriptor keeps it open). `>>` sends only the new bytes.
 - A save whose response was lost is retried with the same idempotency key on the next
   `close` or `fsync` while another descriptor keeps the file open, so it is never applied
   twice. A `rename` or `unlink` of the file settles it first. After the last close
-  unsaved written data is discarded and listed in `/.agent-fs/errors`.
+  unsaved written data is discarded and listed in `/.mindmount/errors`.
 - A save or create inside a folder being renamed waits for the rename and lands under the
   new name.
 - Empty folders exist only in the mount until a file is written inside them.
 - Links appear as symlinks. They cannot be created through the mount. A link whose target
-  is outside the mount root (`--root`) reads as `[../…/].agent-fs/outside-root/<target>`,
+  is outside the mount root (`--root`) reads as `[../…/].mindmount/outside-root/<target>`,
   which never resolves, so it can never reach a file on the host.
 - There are no executable bits: run scripts with their interpreter.
 - Some names are rejected when creating a path below the mount root and return `EPERM`:
@@ -425,7 +430,7 @@ How it behaves:
 
 ### The status folder
 
-`/.agent-fs/` at the mount root is virtual and read-only. It is not shown in listings or
+`/.mindmount/` at the mount root is virtual and read-only. It is not shown in listings or
 `grep -r`, and a server entry with that name at the mount root is hidden.
 
 - `status`: `key: value` lines: server, root, read-only, `reachable`, last success, last
@@ -449,7 +454,7 @@ not saved) the writes they made since, within at most 2 s, and exits regardless.
 saved and exits with status 1. The whole shutdown takes at most
 `shutdown_flush_deadline_secs` plus 5 s. If someone unmounts it instead, every file was
 already closed: written data its own close did not save was discarded and listed in
-`/.agent-fs/errors`, so there is nothing left to save and the mount exits.
+`/.mindmount/errors`, so there is nothing left to save and the mount exits.
 
 ## Mount settings
 
@@ -488,11 +493,11 @@ docker compose -f docker/mount/docker-compose.example.yaml down -v
   whose source is on a shared mount: `rshared` on the sidecar and `rslave` on the
   workload. On Docker Desktop the source must be inside the Linux VM under
   `/var/lib/docker/...` (other VM paths are not shared); on Linux any path works.
-  `AGENT_FS_SHARE_DIR` sets the parent folder and defaults to
-  `/var/lib/docker/agent-fs-share`.
+  `MINDMOUNT_SHARE_DIR` sets the parent folder and defaults to
+  `/var/lib/docker/mindmount-share`.
 - Set `--uid` and `--gid` to the workload's user (the example uses `1000:1000`). The image
   enables `user_allow_other` so the workload can reach the mount.
-- Health checks read `/.agent-fs/status`. If the sidecar is gone, the mounted folder is
+- Health checks read `/.mindmount/status`. If the sidecar is gone, the mounted folder is
   empty, so check the status file rather than the folder.
 - Give the container a `stop_grace_period` longer than the flush deadline plus 5 s
   (the example uses 30 s with the default 20 s deadline) so a stop saves dirty buffers.
@@ -505,18 +510,18 @@ docker compose -f docker/mount/docker-compose.example.yaml down -v
 ```yaml
 spec:
   initContainers:
-    - name: agent-fs-mount            # native sidecar (Kubernetes 1.29+)
-      image: agent-fs-mount:latest
+    - name: mindmount-mount            # native sidecar (Kubernetes 1.29+)
+      image: mindmount-mount:latest
       restartPolicy: Always
       args: ["mount", "/shared/fs", "--uid", "1000", "--gid", "1000",
-             "--token-file", "/var/run/agent-fs/token"]
-      env: [{ name: AGENT_FS_SERVER, value: "http://agent-fs:7070" }]
+             "--token-file", "/var/run/mindmount/token"]
+      env: [{ name: MINDMOUNT_SERVER, value: "http://mindmount:7070" }]
       securityContext: { privileged: true }   # required by Bidirectional propagation
       volumeMounts:
         - { name: fs, mountPath: /shared, mountPropagation: Bidirectional }
-        - { name: token, mountPath: /var/run/agent-fs, readOnly: true }
+        - { name: token, mountPath: /var/run/mindmount, readOnly: true }
       startupProbe:
-        exec: { command: ["cat", "/shared/fs/.agent-fs/status"] }
+        exec: { command: ["cat", "/shared/fs/.mindmount/status"] }
         periodSeconds: 1
         failureThreshold: 30
   containers:
@@ -526,7 +531,7 @@ spec:
         - { name: fs, mountPath: /workspace, mountPropagation: HostToContainer }
   volumes:
     - { name: fs, emptyDir: {} }
-    - { name: token, secret: { secretName: agent-fs-token } }
+    - { name: token, secret: { secretName: mindmount-token } }
 ```
 
 - The sandbox has no token and no privileges.
@@ -550,7 +555,7 @@ spec:
 - Shared writable `mmap` works when the program writes through the mapping and then
   closes the file or calls `msync` (`fsx` with mmap operations passes). A write through
   a mapping after the file's last descriptor was closed, with no `msync`, is not
-  uploaded: it is discarded when the mapping goes away and listed in `/.agent-fs/errors`.
+  uploaded: it is discarded when the mapping goes away and listed in `/.mindmount/errors`.
 - Hard links, symlink creation, special files, owners and modes are not supported.
 - A mount does not tell its processes apart for conflicts: one mount, one actor.
 - A create inside an empty folder that a rename is replacing is not held back (only the
@@ -571,8 +576,8 @@ spec:
 
 `docker/mount-e2e/run.sh --bench` runs the smoothness benchmark (`tests/bench.py`) on
 mount B (direct to the server, no proxy) before the e2e suite and prints the table below.
-Requests are the mount's own counters from `/.agent-fs/status`, read through a descriptor
-held on `/.agent-fs` so that reading them never walks (and revalidates) the mount root.
+Requests are the mount's own counters from `/.mindmount/status`, read through a descriptor
+held on `/.mindmount` so that reading them never walks (and revalidates) the mount root.
 
 Two assert modes:
 
@@ -637,7 +642,7 @@ estimate from those numbers, not a profile.) Going faster needs the kernel side:
 
 ```bash
 cargo test                                                     # needs Docker (testcontainers)
-cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # benchmark
+cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # benchmark
 ```
 
 Without `--release` the benchmark measures a debug server, which is slower and misses the

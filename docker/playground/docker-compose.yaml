@@ -1,17 +1,17 @@
-# A hands-on playground: the agent-fs server with its own Postgres and S3, plus a box running
+# A hands-on playground: the mindmount server with its own Postgres and S3, plus a box running
 # the production mount image to mount and play in (walkthrough: README.md). From the repo root:
 #   docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # first time
 #   docker compose -f docker/playground/docker-compose.yaml up -d --wait           # later, offline
 #   docker compose -f docker/playground/docker-compose.yaml exec box bash
-#   docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d agent_fs
+#   docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d mindmount
 #   docker compose -f docker/playground/docker-compose.yaml down -v
 # The key pair lives in docker/playground/.data on the host; delete it for a new key.
 # The server checks JWTs; PLAYGROUND_AUTH=none (on `up`) switches it to open mode.
-name: agent-fs-playground
+name: mindmount-playground
 
 # The images are tagged so a start after the first build needs no build and no download.
 x-server-build: &server-build
-  image: agent-fs-playground/server
+  image: mindmount-playground/server
   build: { context: ../.., dockerfile: Dockerfile, target: server }
 
 services:
@@ -19,23 +19,23 @@ services:
     image: postgres:16-alpine
     ports:
       - "127.0.0.1:5555:5432"
-    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: agent_fs }
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: mindmount }
     healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
     volumes: ["./queries.sql:/playground/queries.sql:ro"]
 
   s3:
     image: rustfs/rustfs:1.0.4@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
     # RustFS serves every folder under /data as a bucket, so the bucket is made before it starts.
-    entrypoint: ["sh", "-c", "mkdir -p /data/agent-fs && exec /entrypoint.sh rustfs"]
+    entrypoint: ["sh", "-c", "mkdir -p /data/mindmount && exec /entrypoint.sh rustfs"]
     environment:
-      RUSTFS_ACCESS_KEY: agentfsdev
-      RUSTFS_SECRET_KEY: agentfsdevsecret
+      RUSTFS_ACCESS_KEY: mindmountdev
+      RUSTFS_SECRET_KEY: mindmountdevsecret
 
   migrate:
     <<: *server-build
     command: ["migrate"]
     environment:
-      AGENT_FS_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+      MINDMOUNT_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
     depends_on: { postgres: { condition: service_healthy } }
 
   # The token issuer's key pair, generated once into .data/keys on the host. The server image
@@ -44,25 +44,25 @@ services:
   keys:
     <<: *server-build
     user: "0:0"
-    entrypoint: ["sh", "-c", "[ -f /keys/issuer.pub ] || agent-fs keys generate --out /keys"]
+    entrypoint: ["sh", "-c", "[ -f /keys/issuer.pub ] || mindmount keys generate --out /keys"]
     command: []
     volumes: ["./.data/keys:/keys"]
 
-  agent-fs:
+  mindmount:
     <<: *server-build
-    command: ["serve", "--config", "/etc/agent-fs/server.toml"]
+    command: ["serve", "--config", "/etc/mindmount/server.toml"]
     environment:
-      AGENT_FS_AUTH_MODE: ${PLAYGROUND_AUTH:-jwt}
-      AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
-      AGENT_FS_BLOBS__BACKEND: s3
-      AGENT_FS_BLOBS__BUCKET: agent-fs
-      AGENT_FS_BLOBS__ENDPOINT: http://s3:9000
-      AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
-      AWS_ACCESS_KEY_ID: agentfsdev
-      AWS_SECRET_ACCESS_KEY: agentfsdevsecret
+      MINDMOUNT_AUTH_MODE: ${PLAYGROUND_AUTH:-jwt}
+      MINDMOUNT_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
+      MINDMOUNT_BLOBS__BACKEND: s3
+      MINDMOUNT_BLOBS__BUCKET: mindmount
+      MINDMOUNT_BLOBS__ENDPOINT: http://s3:9000
+      MINDMOUNT_BLOBS__FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: mindmountdev
+      AWS_SECRET_ACCESS_KEY: mindmountdevsecret
       AWS_REGION: us-east-1
     volumes:
-      - ./server.toml:/etc/agent-fs/server.toml:ro
+      - ./server.toml:/etc/mindmount/server.toml:ro
       - ./.data/keys:/keys:ro
     depends_on:
       migrate: { condition: service_completed_successfully }
@@ -71,13 +71,13 @@ services:
 
   # The production mount image, kept running so you can exec in and mount as any user.
   box:
-    image: agent-fs-playground/mount
+    image: mindmount-playground/mount
     build: { context: ../.., dockerfile: Dockerfile, target: mount }
     entrypoint: ["sleep", "infinity"]
     command: []
     init: true
     environment:
-      AGENT_FS_SERVER: http://agent-fs:7070
+      MINDMOUNT_SERVER: http://mindmount:7070
       PATH: /playground/scripts:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     # What FUSE needs inside a container.
     devices: ["/dev/fuse"]
@@ -88,4 +88,4 @@ services:
       # The private key, so this box can mint tokens. Only the issuer would hold it in real use.
       - ./.data/keys:/keys:ro
     depends_on:
-      agent-fs: { condition: service_started }
+      mindmount: { condition: service_started }

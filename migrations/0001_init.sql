@@ -1,16 +1,16 @@
--- agent-fs schema. The server connects as a login role that is a member of agent_fs_app
+-- mindmount schema. The server connects as a login role that is a member of mindmount_app
 -- and does not own these tables, so row-level security applies to it.
 
 DO $$
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'agent_fs_app') THEN
-        CREATE ROLE agent_fs_app NOLOGIN;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mindmount_app') THEN
+        CREATE ROLE mindmount_app NOLOGIN;
     END IF;
 END $$;
 
-CREATE FUNCTION agent_fs_current_tenant() RETURNS uuid
+CREATE FUNCTION mindmount_current_tenant() RETURNS uuid
 LANGUAGE sql STABLE
-AS $$ SELECT nullif(current_setting('agent_fs.tenant', true), '')::uuid $$;
+AS $$ SELECT nullif(current_setting('mindmount.tenant', true), '')::uuid $$;
 
 CREATE TABLE tenants (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -144,13 +144,13 @@ BEGIN
         EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', tenant_table);
         EXECUTE format(
             'CREATE POLICY tenant_isolation ON %I
-                 USING (tenant_id = agent_fs_current_tenant())
-                 WITH CHECK (tenant_id = agent_fs_current_tenant())',
+                 USING (tenant_id = mindmount_current_tenant())
+                 WITH CHECK (tenant_id = mindmount_current_tenant())',
             tenant_table);
-        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I TO agent_fs_app', tenant_table);
+        EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I TO mindmount_app', tenant_table);
     END LOOP;
 END $$;
 
-GRANT SELECT, INSERT ON tenants TO agent_fs_app;
-GRANT USAGE ON SEQUENCE changes_id_seq TO agent_fs_app;
-GRANT EXECUTE ON FUNCTION agent_fs_current_tenant() TO agent_fs_app;
+GRANT SELECT, INSERT ON tenants TO mindmount_app;
+GRANT USAGE ON SEQUENCE changes_id_seq TO mindmount_app;
+GRANT EXECUTE ON FUNCTION mindmount_current_tenant() TO mindmount_app;

@@ -9,16 +9,16 @@
 - E comes first because every later section builds errors with its constructors; N comes next because every later section uses its types. O comes last because it logs and records what the earlier sections typed.
 - Tests change only where a signature changes, or where a task adds a test that pins the new type's rule.
 
-**Tech Stack:** Rust 2024; axum, sqlx (Postgres with RLS), utoipa, figment; reqwest client; clap CLI; fuser mount; testcontainers through `agent-fs-testkit`.
+**Tech Stack:** Rust 2024; axum, sqlx (Postgres with RLS), utoipa, figment; reqwest client; clap CLI; fuser mount; testcontainers through `mindmount-testkit`.
 
-**Spec:** `docs/specs/2026-11-07-agent-fs-quality-pass-design.md` (sections "Binding rules" and "Theme 3: Rust rules"). The evidence for every ID is in `docs/specs/2026-11-07-agent-fs-quality-review.md`. Theme 2's plan (`docs/plans/2026-11-08-quality-pass-theme-2-refactors.md`) recorded the items it left for this theme; each section's Notes say where they went.
+**Spec:** `docs/specs/2026-11-07-mindmount-quality-pass-design.md` (sections "Binding rules" and "Theme 3: Rust rules"). The evidence for every ID is in `docs/specs/2026-11-07-mindmount-quality-review.md`. Theme 2's plan (`docs/plans/2026-11-08-quality-pass-theme-2-refactors.md`) recorded the items it left for this theme; each section's Notes say where they went.
 
 ## Global Constraints
 
 - No wire or API behaviour change. Status codes, JSON shapes and header names stay as they are. The OpenAPI document does not change; every task that touches a wire type proves it with a before/after dump (method: theme 2 plan Task 1, with an absolute `$PWD/target/...` output path).
   - Exception: an error message whose text is wrong today may change (`P-D02`). The error code and status stay the same.
   - The client crate's public Rust API may change (no users). The CLI's commands, flags and output do not change.
-- External config keys and `AGENT_FS_*` env vars do not change.
+- External config keys and `MINDMOUNT_*` env vars do not change.
 - Mount performance does not change: the e2e benchmark's request-count asserts must still pass.
 - Mount lock order does not change: InodeLock → WriteState tokio mutex → std mutexes. A std mutex is never held across an await.
 - Every task leaves the workspace green:
@@ -76,14 +76,14 @@ Line numbers in each section are those of `0ccdf13`. A later task that edits a f
 | P6 | client `Auth::Open(OpenIdentity { tenant, principal: Option<OpenPrincipal { name, groups }> })` | — |
 | P7 | CLI `Command` holds a flattened `ApiCommand`; one exhaustive match | T11 (the one `connection.client()` call) |
 | M1 | mount `From<PathError> for Errno` lists every variant | if a task adds a `PathError` variant, it adds the arm |
-| M5, M12 | edit `crates/agent-fs-cli/src/mount.rs` | T must not rewrite those lines |
-| T11, T12 | edit the `errno_for` arm in `crates/agent-fs-mount/src/errno.rs` (`Build(_)`, `Decode { .. }`) | after M1 |
-| T1 | `wire_names!` gives `as_str`/`Display`/`FromStr` to `NodeKind`, `ChangeOp`, `PrincipalType`, `ErrorCode`, `TruncatedReason`; `agent_fs_proto::names::UnknownName` | — |
+| M5, M12 | edit `crates/mindmount-cli/src/mount.rs` | T must not rewrite those lines |
+| T11, T12 | edit the `errno_for` arm in `crates/mindmount-mount/src/errno.rs` (`Build(_)`, `Decode { .. }`) | after M1 |
+| T1 | `wire_names!` gives `as_str`/`Display`/`FromStr` to `NodeKind`, `ChangeOp`, `PrincipalType`, `ErrorCode`, `TruncatedReason`; `mindmount_proto::names::UnknownName` | — |
 
 ## Decisions for the owner
 
 - **R-client-cli-01 is done (T1), R-client-cli-03 is dropped.** The spec left both to this plan. Uniform `as_str`/`Display`/`FromStr` on the wire enums removes the serde round trip the CLI uses for wire names. One calling convention for the client's endpoints changes its public API without fixing a rule violation; the gap it names (`changes` cannot page) is a feature.
-- **M10 changes two errno answers, only with a server that breaks the protocol.** agent-fs always sends an ETag for a file. If a file record has no ETag, an `O_APPEND` open now fails with a logged `EIO` (today the open succeeds and the first save fails with `EIO`). If an append save's answer has no ETag, the state is marked lost and later calls get `ESTALE` (today the next save fails with `EIO`).
+- **M10 changes two errno answers, only with a server that breaks the protocol.** mindmount always sends an ETag for a file. If a file record has no ETag, an `O_APPEND` open now fails with a logged `EIO` (today the open succeeds and the first save fails with `EIO`). If an append save's answer has no ETag, the state is marked lost and later calls get `ESTALE` (today the next save fails with `EIO`).
 
 - **Invalid input is refused earlier in three places.** Each refuses only input that is already broken today; valid input behaves the same.
   - T15: a malformed `token mint --paths` value (relative, trailing `/`, `.` segment) is a usage error (exit 2). Today the CLI mints a token whose path the server can never match.
@@ -110,7 +110,7 @@ Rulings:
 - Ruling: `BlobError::Storage` holds `object_store::Error` (`#[error("object storage error")]`, `#[source]`), as the evidence asks. `object_store` is already a server dependency. The `Display` of the variant does not repeat the cause.
 - Ruling: the capture helper for log tests is a `#[cfg(test)]` module `src/log_capture.rs` (`tracing_subscriber::fmt` into an in-memory buffer, `with_default` for the closure). `tracing-subscriber` is already a server dependency (default features include `fmt`). The server has a tracing test setup only in `tests/openapi.rs` (a global span-field recorder, spans only, no events), so it cannot be reused for events. Integration tests cannot see `cfg(test)` items; Section O adds the same ~25 lines to `tests/common` only where it needs them.
 
-Interface changes (reported to the controller): `interfaces.md` lists `source`, `internal_from`, `From<sqlx::Error>` and `ErrorCode::as_str`. E adds, all in `crates/agent-fs-server/src/error.rs`: `AppError::with_source(self, source: impl Error + Send + Sync + 'static) -> Self`, `AppError::report(&self) -> String`, `AppError::is_statement_timeout(&self) -> bool`, `pub fn error_chain(error: &(dyn Error + 'static)) -> String`, `pub trait DbContext<T> { fn db(self, operation: &'static str) -> AppResult<T>; }` (implemented for `Result<T, sqlx::Error>`), `pub(crate) fn is_statement_timeout(error: &sqlx::Error) -> bool`. In proto: `impl Display for ErrorCode` next to `as_str`. `internal_from` and the `From<sqlx::Error>` impl are exactly as in `interfaces.md`.
+Interface changes (reported to the controller): `interfaces.md` lists `source`, `internal_from`, `From<sqlx::Error>` and `ErrorCode::as_str`. E adds, all in `crates/mindmount-server/src/error.rs`: `AppError::with_source(self, source: impl Error + Send + Sync + 'static) -> Self`, `AppError::report(&self) -> String`, `AppError::is_statement_timeout(&self) -> bool`, `pub fn error_chain(error: &(dyn Error + 'static)) -> String`, `pub trait DbContext<T> { fn db(self, operation: &'static str) -> AppResult<T>; }` (implemented for `Result<T, sqlx::Error>`), `pub(crate) fn is_statement_timeout(error: &sqlx::Error) -> bool`. In proto: `impl Display for ErrorCode` next to `as_str`. `internal_from` and the `From<sqlx::Error>` impl are exactly as in `interfaces.md`.
 
 Ordering: E1 → E2 → E3, E4 (independent of each other, both need E2) → E5 → E6 (E5 and E6 both need E2 only; E6 after E5 only to keep each diff small).
 
@@ -125,7 +125,7 @@ Other sections must know:
 ### Task E1: `ErrorCode::as_str` and `Display` (R-server-api-14)
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/error.rs` (the `ErrorCode` enum, lines 4-20; tests at the end of the file)
+- Modify: `crates/mindmount-proto/src/error.rs` (the `ErrorCode` enum, lines 4-20; tests at the end of the file)
 
 **Interfaces:**
 - Consumes: nothing.
@@ -196,11 +196,11 @@ impl std::fmt::Display for ErrorCode {
 The `match` has no wildcard, so a new variant fails to compile here; `ALL_CODES` is the list the test walks (a new variant also needs a line there; the array length `14` makes a forgotten line a compile error only if the variant count is also bumped, so the test comment is the guard).
 
 - [ ] **Step 3: OpenAPI proof.** `Display` and `as_str` do not touch the schema, but proto's `ErrorCode` has `ToSchema`. Dump before and after as the theme 2 plan's Task 1 does (`curl /v1/openapi.json` from a `TestApp`, or its dump helper) and `diff` the two files: no output.
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-proto --lib`. Expected: pass. Then `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`.
+- [ ] **Step 4: Run.** `cargo test -p mindmount-proto --lib`. Expected: pass. Then `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`.
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add crates/agent-fs-proto/src/error.rs
+git add crates/mindmount-proto/src/error.rs
 git commit -m "refactor(proto): ErrorCode has a wire name and Display
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -211,11 +211,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task E2: `AppError` keeps a cause; `Display` prints the wire name (R-server-api-01, R-server-api-14, R-server-store-03)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/error.rs` (struct at 19-32, `impl AppError` 73-184, `IntoResponse` 186-215, `From<sqlx::Error>` 217-241, tests 243-325)
-- Create: `crates/agent-fs-server/src/log_capture.rs` (`#[cfg(test)]`)
-- Modify: `crates/agent-fs-server/src/lib.rs` (add `#[cfg(test)] mod log_capture;`)
-- Modify: `crates/agent-fs-server/src/jobs.rs` (the `%error` sites on an `AppError`: in `run_once`, `tracing::warn!(%error, %tenant, "background jobs failed for a tenant")`; in `lead_pass`, `"could not try the job leader lock"` and `"background jobs failed"`; in `sweep_unreferenced_blobs`/`sweep_orphan_objects` the `%error` on a `BlobError` stay: they print a `BlobError`, not an `AppError`)
-- Modify: `crates/agent-fs-server/src/app.rs` (`warn_if_isolation_is_bypassed`, `"could not check whether the database role bypasses row-level security"`: `role_isolation()` returns an `AppResult`)
+- Modify: `crates/mindmount-server/src/error.rs` (struct at 19-32, `impl AppError` 73-184, `IntoResponse` 186-215, `From<sqlx::Error>` 217-241, tests 243-325)
+- Create: `crates/mindmount-server/src/log_capture.rs` (`#[cfg(test)]`)
+- Modify: `crates/mindmount-server/src/lib.rs` (add `#[cfg(test)] mod log_capture;`)
+- Modify: `crates/mindmount-server/src/jobs.rs` (the `%error` sites on an `AppError`: in `run_once`, `tracing::warn!(%error, %tenant, "background jobs failed for a tenant")`; in `lead_pass`, `"could not try the job leader lock"` and `"background jobs failed"`; in `sweep_unreferenced_blobs`/`sweep_orphan_objects` the `%error` on a `BlobError` stay: they print a `BlobError`, not an `AppError`)
+- Modify: `crates/mindmount-server/src/app.rs` (`warn_if_isolation_is_bypassed`, `"could not check whether the database role bypasses row-level security"`: `role_isolation()` returns an `AppResult`)
 
 **Interfaces:**
 - Consumes: `ErrorCode: Display` (E1).
@@ -349,7 +349,7 @@ fn an_unavailable_database_keeps_its_cause_and_its_public_message() {
 }
 ```
 
-(`use std::error::Error;` in the test module.) Run `cargo test -p agent-fs-server --lib -- error::` and see the compile failure: that is red.
+(`use std::error::Error;` in the test module.) Run `cargo test -p mindmount-server --lib -- error::` and see the compile failure: that is red.
 
 - [ ] **Step 2: The struct and `Display`.** Replace the `#[derive(Debug, Clone, thiserror::Error)] #[error(..)]` header (drop `use uuid::Uuid` only if nothing else in the file uses it: `Obstruction` still does, keep):
 
@@ -551,17 +551,17 @@ tracing::warn!(%error, %tenant, "background jobs failed for a tenant");
 tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
 ```
 
-Do the same for the `lead_pass` sites `"could not try the job leader lock"` and `"background jobs failed"`, and the `app.rs` isolation-check site. Leave `%error` where the value is a `BlobError`, `anyhow::Error` or `JoinError`. Check with `grep -n "%error" crates/agent-fs-server/src/jobs.rs crates/agent-fs-server/src/app.rs` and read each type.
+Do the same for the `lead_pass` sites `"could not try the job leader lock"` and `"background jobs failed"`, and the `app.rs` isolation-check site. Leave `%error` where the value is a `BlobError`, `anyhow::Error` or `JoinError`. Check with `grep -n "%error" crates/mindmount-server/src/jobs.rs crates/mindmount-server/src/app.rs` and read each type.
 
 - [ ] **Step 6: Run.**
-  - `cargo test -p agent-fs-server --lib -- error::` (the new tests pass, the obstruction tests still pass).
-  - `cargo test -p agent-fs-server --test it -- errors:: jobs::`.
+  - `cargo test -p mindmount-server --lib -- error::` (the new tests pass, the obstruction tests still pass).
+  - `cargo test -p mindmount-server --test it -- errors:: jobs::`.
   - `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`.
   - OpenAPI: the error body type is `ApiError`, unchanged; add no dump (no wire type is touched). The test `obstruction_travels_as_a_response_extension_and_is_not_serialized` pins the body's field list.
 - [ ] **Step 7: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/error.rs crates/agent-fs-server/src/log_capture.rs crates/agent-fs-server/src/lib.rs crates/agent-fs-server/src/jobs.rs crates/agent-fs-server/src/app.rs
+git add crates/mindmount-server/src/error.rs crates/mindmount-server/src/log_capture.rs crates/mindmount-server/src/lib.rs crates/mindmount-server/src/jobs.rs crates/mindmount-server/src/app.rs
 git commit -m "refactor(server): AppError keeps its cause and shows the wire name of its code
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -572,15 +572,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task E3: the `to_string()` sites keep their cause (R-server-api-01)
 
 **Files (current lines):**
-- `crates/agent-fs-server/src/api/idempotency.rs:88`
-- `crates/agent-fs-server/src/api/responses.rs:32`
-- `crates/agent-fs-server/src/store/idempotency.rs:113` (`to_json`)
-- `crates/agent-fs-server/src/store/settings.rs:50` (`get`)
-- `crates/agent-fs-server/src/store/ndjson.rs:27` (`line_bytes`)
-- `crates/agent-fs-server/src/store/tree.rs:83` (`join` in the folder walk)
-- `crates/agent-fs-server/src/store/node.rs:169-171` (`stored_path`)
-- `crates/agent-fs-server/src/store/history.rs:456, :458` (`try_into` and `u64::try_from`)
-- `crates/agent-fs-server/src/blobs/mod.rs:49-67` (`BlobError`, `From<BlobError>`, test at ~141), `crates/agent-fs-server/src/blobs/s3.rs:22-27` (`map_error`)
+- `crates/mindmount-server/src/api/idempotency.rs:88`
+- `crates/mindmount-server/src/api/responses.rs:32`
+- `crates/mindmount-server/src/store/idempotency.rs:113` (`to_json`)
+- `crates/mindmount-server/src/store/settings.rs:50` (`get`)
+- `crates/mindmount-server/src/store/ndjson.rs:27` (`line_bytes`)
+- `crates/mindmount-server/src/store/tree.rs:83` (`join` in the folder walk)
+- `crates/mindmount-server/src/store/node.rs:169-171` (`stored_path`)
+- `crates/mindmount-server/src/store/history.rs:456, :458` (`try_into` and `u64::try_from`)
+- `crates/mindmount-server/src/blobs/mod.rs:49-67` (`BlobError`, `From<BlobError>`, test at ~141), `crates/mindmount-server/src/blobs/s3.rs:22-27` (`map_error`)
 
 **Interfaces:**
 - Consumes: `AppError::internal_from`, `AppError::with_source`, `error_chain` (E2).
@@ -592,7 +592,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 #[test]
 fn storage_errors_do_not_reach_the_client() {
-    let detail = "dispatch failure: http://s3.internal:9000/bucket/agent-fs/tenants/t1/blobs/k";
+    let detail = "dispatch failure: http://s3.internal:9000/bucket/mindmount/tenants/t1/blobs/k";
     let cause = object_store::Error::Generic {
         store: "S3",
         source: detail.into(),
@@ -677,15 +677,15 @@ The `PathError` in `tree.rs:83` comes from `FsPath::join`, so it is the same `Pa
 - [ ] **Step 5: grep that must return nothing.**
 
 ```bash
-grep -rnE "AppError::internal\((error|e)\.to_string\(\)\)|AppError::internal\(format!" crates/agent-fs-server/src
-grep -rn "BlobError::Storage(.*to_string\|BlobError::Storage(String" crates/agent-fs-server
+grep -rnE "AppError::internal\((error|e)\.to_string\(\)\)|AppError::internal\(format!" crates/mindmount-server/src
+grep -rn "BlobError::Storage(.*to_string\|BlobError::Storage(String" crates/mindmount-server
 ```
 
-- [ ] **Step 6: Run.** `cargo test -p agent-fs-server --lib -- blobs:: error::`, `cargo test -p agent-fs-server --test it -- idempotency:: settings:: history:: jobs:: blobs::`, then fmt, clippy, `cargo test --workspace`. `tests/it/ingest.rs` implements `BlobStore` with `BlobError` returns: it only uses `BlobError::NotFound` or stores; if it builds `Storage(..)`, adapt (grep showed none).
+- [ ] **Step 6: Run.** `cargo test -p mindmount-server --lib -- blobs:: error::`, `cargo test -p mindmount-server --test it -- idempotency:: settings:: history:: jobs:: blobs::`, then fmt, clippy, `cargo test --workspace`. `tests/it/ingest.rs` implements `BlobStore` with `BlobError` returns: it only uses `BlobError::NotFound` or stores; if it builds `Storage(..)`, adapt (grep showed none).
 - [ ] **Step 7: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/api/idempotency.rs crates/agent-fs-server/src/api/responses.rs crates/agent-fs-server/src/store/idempotency.rs crates/agent-fs-server/src/store/settings.rs crates/agent-fs-server/src/store/ndjson.rs crates/agent-fs-server/src/store/tree.rs crates/agent-fs-server/src/store/node.rs crates/agent-fs-server/src/store/history.rs crates/agent-fs-server/src/blobs/mod.rs crates/agent-fs-server/src/blobs/s3.rs crates/agent-fs-server/src/jobs.rs
+git add crates/mindmount-server/src/api/idempotency.rs crates/mindmount-server/src/api/responses.rs crates/mindmount-server/src/store/idempotency.rs crates/mindmount-server/src/store/settings.rs crates/mindmount-server/src/store/ndjson.rs crates/mindmount-server/src/store/tree.rs crates/mindmount-server/src/store/node.rs crates/mindmount-server/src/store/history.rs crates/mindmount-server/src/blobs/mod.rs crates/mindmount-server/src/blobs/s3.rs crates/mindmount-server/src/jobs.rs
 git commit -m "refactor(server): internal and storage errors keep their cause
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -696,10 +696,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task E4: one test for "ran out of the search budget" (R-server-store-09)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/budget.rs` (lines 1-61)
-- Modify: `crates/agent-fs-server/src/store/tree.rs` (import at 11, `list_folder` at ~133-149)
-- Modify: `crates/agent-fs-server/src/store/search/mod.rs` (import at 20, `scope_verdict` match at ~197-205)
-- Modify: `crates/agent-fs-server/tests/it/errors.rs`
+- Modify: `crates/mindmount-server/src/store/budget.rs` (lines 1-61)
+- Modify: `crates/mindmount-server/src/store/tree.rs` (import at 11, `list_folder` at ~133-149)
+- Modify: `crates/mindmount-server/src/store/search/mod.rs` (import at 20, `scope_verdict` match at ~197-205)
+- Modify: `crates/mindmount-server/tests/it/errors.rs`
 
 **Interfaces:**
 - Consumes: `AppError::is_statement_timeout`, `error::is_statement_timeout(&sqlx::Error)` (E2).
@@ -761,11 +761,11 @@ Err(error) if ran_out_of_time(&error) => Ok(ScopeVerdict::OutOfTime),
 ```
 
 `deadline` stays a parameter of both functions (still used by `limit_statement_time`).
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-server --test it -- errors:: tree:: search:: history:: browse::`. The `search_time_budget = Duration::ZERO` tests (`tree.rs:168`, `search.rs:280`, `:626`) and the 1 ms history test (`history.rs:503`) cover the `Exceeded` and `within_budget` paths. The mid-query `ran_out_of_time` arm is covered by the marker test above plus `AppError::from` being the only producer; a real mid-query cancel needs a controllable slow statement, which no existing test builds, and none is added (Ruling: the marker test is the pin; cost if wrong: a regression in the two `Err(..) if ran_out_of_time` arms is caught only by review). Then fmt, clippy, `cargo test --workspace`.
+- [ ] **Step 4: Run.** `cargo test -p mindmount-server --test it -- errors:: tree:: search:: history:: browse::`. The `search_time_budget = Duration::ZERO` tests (`tree.rs:168`, `search.rs:280`, `:626`) and the 1 ms history test (`history.rs:503`) cover the `Exceeded` and `within_budget` paths. The mid-query `ran_out_of_time` arm is covered by the marker test above plus `AppError::from` being the only producer; a real mid-query cancel needs a controllable slow statement, which no existing test builds, and none is added (Ruling: the marker test is the pin; cost if wrong: a regression in the two `Err(..) if ran_out_of_time` arms is caught only by review). Then fmt, clippy, `cargo test --workspace`.
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/store/budget.rs crates/agent-fs-server/src/store/tree.rs crates/agent-fs-server/src/store/search/mod.rs crates/agent-fs-server/tests/it/errors.rs
+git add crates/mindmount-server/src/store/budget.rs crates/mindmount-server/src/store/tree.rs crates/mindmount-server/src/store/search/mod.rs crates/mindmount-server/tests/it/errors.rs
 git commit -m "refactor(server): the search budget is spent only on a cancelled statement
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -791,7 +791,7 @@ async fn a_failing_query_names_the_store_function_that_ran_it() {
     let tenant = app.tenant_uuid().await;
     let mut conn = app.state.db.pool().acquire().await.unwrap();
     let missing = uuid::Uuid::new_v4();
-    let error = agent_fs_server::store::node::fetch_node(&mut conn, tenant, missing)
+    let error = mindmount_server::store::node::fetch_node(&mut conn, tenant, missing)
         .await
         .unwrap_err();
     assert!(error.report().contains("fetch_node"), "{}", error.report());
@@ -818,12 +818,12 @@ Where a function holds two queries, both use the function's name. `use crate::er
 - [ ] **Step 3: grep that must return nothing** (files of this task):
 
 ```bash
-cd crates/agent-fs-server
+cd crates/mindmount-server
 rg -U '(fetch_one|fetch_all|fetch_optional|execute)\(.*\)\s*\.await\?' src/store/node.rs src/store/acl.rs src/store/access.rs src/store/audit.rs src/store/blob_rows.rs src/store/advisory_locks.rs src/store/subtree.rs src/store/external_key.rs src/store/anchors.rs src/store/links.rs src/store/settings.rs src/store/idempotency.rs
 ```
 
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-server --test it` (the whole binary; it is one binary), `cargo test -p agent-fs-server --lib`, fmt, clippy, `cargo test --workspace`.
-- [ ] **Step 5: Commit** (`git add` the files listed above, by path, and `crates/agent-fs-server/tests/it/errors.rs` unless Step 1's test moved into `store/node.rs`).
+- [ ] **Step 4: Run.** `cargo test -p mindmount-server --test it` (the whole binary; it is one binary), `cargo test -p mindmount-server --lib`, fmt, clippy, `cargo test --workspace`.
+- [ ] **Step 5: Commit** (`git add` the files listed above, by path, and `crates/mindmount-server/tests/it/errors.rs` unless Step 1's test moved into `store/node.rs`).
 
 ```bash
 git commit -m "refactor(server): store helpers name the database operation that failed
@@ -844,12 +844,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - [ ] **Step 3: grep that must return nothing** (the whole crate; E5's files already clean):
 
 ```bash
-cd crates/agent-fs-server
+cd crates/mindmount-server
 rg -U '(fetch_one|fetch_all|fetch_optional|execute)\(.*\)\s*\.await\?' src
 ```
 
 Any hit left must be a deliberate exception: list it in the PR with the reason (for example a query whose caller already maps the error).
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-server --test it`, `--lib`, then fmt, clippy, `cargo test --workspace`. Also `cargo test -p agent-fs-server --test query_plans` is untouched (SQL text is unchanged) but compiles the same crate: run it once.
+- [ ] **Step 4: Run.** `cargo test -p mindmount-server --test it`, `--lib`, then fmt, clippy, `cargo test --workspace`. Also `cargo test -p mindmount-server --test query_plans` is untouched (SQL text is unchanged) but compiles the same crate: run it once.
 - [ ] **Step 5: Commit** (`git add` each file by path).
 
 ```bash
@@ -863,7 +863,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Section N: newtype ids and the `Operation` bundle (tasks N1–N9)
 
 Line numbers are those of `0ccdf13` (theme 2 merged). Section E runs first and changes only
-`AppError` (`crates/agent-fs-server/src/error.rs` and the call sites of its constructors); a
+`AppError` (`crates/mindmount-server/src/error.rs` and the call sites of its constructors); a
 step below that edits a file E also edited names the code by its text, not by line.
 
 **Notes**
@@ -948,7 +948,7 @@ Rulings:
   field would need a constructor used only by tests.
 - Ruling: the uuid ids' `Display` and the counters' `Display` print exactly the inner value
   (`Uuid`'s hyphenated form, `i64`'s decimal). `TenantId`'s `Display` likewise. — These strings
-  are stored or compared: the RLS setting `agent_fs.tenant`, blob keys
+  are stored or compared: the RLS setting `mindmount.tenant`, blob keys
   (`{prefix}/tenants/{tenant}/blobs`), advisory lock keys, ETags, the mount's cache file names
   (`{node}-{version}-whole`). Each type has a unit test that pins it.
 - Ruling: `Sha256` decoding checks the length (sqlx's `[u8; 32]` decoder does), so the test
@@ -977,12 +977,12 @@ For other sections:
 ### Task N1: proto: typed ids and `ETag` (R-server-store-01, R-client-cli-10, R-client-cli-11)
 
 **Files:**
-- Create: `crates/agent-fs-proto/src/ids.rs`.
-- Modify: `crates/agent-fs-proto/src/lib.rs` (5 lines).
+- Create: `crates/mindmount-proto/src/ids.rs`.
+- Modify: `crates/mindmount-proto/src/lib.rs` (5 lines).
 
 **Interfaces:**
 - Consumes: nothing.
-- Produces (re-exported from the crate root, `agent_fs_proto::{..}`):
+- Produces (re-exported from the crate root, `mindmount_proto::{..}`):
   - `NodeId`, `CarrierId`, `OperationId`: `new(Uuid) -> Self` (const), `new_v4() -> Self`,
     `From<Self> for Uuid`, `Display`, `FromStr<Err = uuid::Error>`; `serde(transparent)`;
     `sqlx(transparent)` behind `sqlx`. `NodeId::as_carrier(self) -> CarrierId`,
@@ -999,7 +999,7 @@ the serialized form and `Display`, which the wire and the stored strings depend 
 
 - [ ] **Step 1: Write the module with its tests**
 
-`crates/agent-fs-proto/src/ids.rs`:
+`crates/mindmount-proto/src/ids.rs`:
 
 ```rust
 //! Typed ids. Each wraps the value the wire and the database carry (a UUID or a 64-bit
@@ -1236,7 +1236,7 @@ mod tests {
 }
 ```
 
-`crates/agent-fs-proto/src/lib.rs` becomes:
+`crates/mindmount-proto/src/lib.rs` becomes:
 
 ```rust
 pub mod api;
@@ -1249,8 +1249,8 @@ pub mod wire;
 pub use ids::{CarrierId, ChangeId, ETag, NodeId, OperationId, Version};
 ```
 
-- [ ] **Step 2: Run.** `cargo test -p agent-fs-proto --lib ids::` — expected: 5 passed. Then
-  `cargo test -p agent-fs-proto` and `cargo check -p agent-fs-server` (it builds proto with the
+- [ ] **Step 2: Run.** `cargo test -p mindmount-proto --lib ids::` — expected: 5 passed. Then
+  `cargo test -p mindmount-proto` and `cargo check -p mindmount-server` (it builds proto with the
   `sqlx` and `openapi` features, which compiles the `sqlx(transparent)` derives). Then the full
   checks: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test --workspace`.
@@ -1258,7 +1258,7 @@ pub use ids::{CarrierId, ChangeId, ETag, NodeId, OperationId, Version};
 - [ ] **Step 3: Commit.**
 
 ```bash
-git add crates/agent-fs-proto/src/ids.rs crates/agent-fs-proto/src/lib.rs
+git add crates/mindmount-proto/src/ids.rs crates/mindmount-proto/src/lib.rs
 git commit -m "refactor(proto): typed ids and an ETag type
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -1269,20 +1269,20 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task N2: server: authentication returns an `Identity`; `Caller` loses `tenant` (SS-D06, part 1)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/auth/mod.rs` (`Caller` `:49-57`, `Caller::root`
+- Modify: `crates/mindmount-server/src/auth/mod.rs` (`Caller` `:49-57`, `Caller::root`
   `:59-70`, `Authenticate` `:102-106`).
-- Modify: `crates/agent-fs-server/src/auth/open.rs` (`authenticate` `:15-55`, tests `:57-140`).
-- Modify: `crates/agent-fs-server/src/auth/jwt.rs` (`authenticate` `:389-416`; in `mod tests`
+- Modify: `crates/mindmount-server/src/auth/open.rs` (`authenticate` `:15-55`, tests `:57-140`).
+- Modify: `crates/mindmount-server/src/auth/jwt.rs` (`authenticate` `:389-416`; in `mod tests`
   from `:425`, the tests that read the result of `authenticate`, e.g. `:481-497`, `:749-751`,
   `:771`).
-- Modify: `crates/agent-fs-server/src/app.rs` (`AppState::tenant_id` `:40-42`,
+- Modify: `crates/mindmount-server/src/app.rs` (`AppState::tenant_id` `:40-42`,
   `impl FromRequestParts for Caller` `:51-67`, `conceal_obstructions` `:133-155`,
   `answer_for_caller` `:155-166`).
-- Modify: `crates/agent-fs-server/src/api/extract.rs` (`Tenant::with_scope` `:31-41`,
+- Modify: `crates/mindmount-server/src/api/extract.rs` (`Tenant::with_scope` `:31-41`,
   `FsPathParam` `:130-143`).
-- Modify: `crates/agent-fs-server/src/store/history.rs` tests (`alice()` `:538-546`,
+- Modify: `crates/mindmount-server/src/store/history.rs` tests (`alice()` `:538-546`,
   `Caller::root("t".into())` `:618`).
-- Modify tests: `crates/agent-fs-server/tests/it/concealment.rs` (`CountingAuthenticator`
+- Modify tests: `crates/mindmount-server/tests/it/concealment.rs` (`CountingAuthenticator`
   `:322-338`), `tests/it/access.rs` (`caller()` `:10-18`, `:144`), `tests/it/search.rs`
   (`:223-229`), `tests/it/audit.rs` (`:18-21`).
 
@@ -1459,22 +1459,22 @@ The doc comment of `conceal_obstructions` says "the `Caller` extractor"; it beco
 Afterwards both must return nothing:
 
 ```bash
-grep -rn "caller\.tenant\|tenant: app\.tenant\|Caller::root([^)]" crates/agent-fs-server
-grep -rn "AppResult<Caller>" crates/agent-fs-server
+grep -rn "caller\.tenant\|tenant: app\.tenant\|Caller::root([^)]" crates/mindmount-server
+grep -rn "AppResult<Caller>" crates/mindmount-server
 ```
 
-- [ ] **Step 5: Run.** `cargo test -p agent-fs-server --lib auth::`, then
-  `cargo test -p agent-fs-server --test it -- concealment:: access:: search:: audit:: isolation:: tenancy:: scopes::`.
+- [ ] **Step 5: Run.** `cargo test -p mindmount-server --lib auth::`, then
+  `cargo test -p mindmount-server --test it -- concealment:: access:: search:: audit:: isolation:: tenancy:: scopes::`.
   Expected: all pass. Then the full checks (fmt, clippy, `cargo test --workspace`).
 
 - [ ] **Step 6: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/auth/mod.rs crates/agent-fs-server/src/auth/open.rs \
-  crates/agent-fs-server/src/auth/jwt.rs crates/agent-fs-server/src/app.rs \
-  crates/agent-fs-server/src/api/extract.rs crates/agent-fs-server/src/store/history.rs \
-  crates/agent-fs-server/tests/it/concealment.rs crates/agent-fs-server/tests/it/access.rs \
-  crates/agent-fs-server/tests/it/search.rs crates/agent-fs-server/tests/it/audit.rs
+git add crates/mindmount-server/src/auth/mod.rs crates/mindmount-server/src/auth/open.rs \
+  crates/mindmount-server/src/auth/jwt.rs crates/mindmount-server/src/app.rs \
+  crates/mindmount-server/src/api/extract.rs crates/mindmount-server/src/store/history.rs \
+  crates/mindmount-server/tests/it/concealment.rs crates/mindmount-server/tests/it/access.rs \
+  crates/mindmount-server/tests/it/search.rs crates/mindmount-server/tests/it/audit.rs
 git commit -m "refactor(server): authentication returns an Identity, Caller no longer holds the tenant
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -1485,7 +1485,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task N3: server: `TenantId` (R-server-store-01, SS-D06)
 
 **Files:**
-- Create: `crates/agent-fs-server/src/store/ids.rs`; `store/mod.rs` gets `pub mod ids;`.
+- Create: `crates/mindmount-server/src/store/ids.rs`; `store/mod.rs` gets `pub mod ids;`.
 - Modify (every `tenant: Uuid`, 137 sites; counts per file from
   `grep -rn "tenant: Uuid\|tenant_id: Uuid"`): `src/db.rs` (3: `tenant_tx`, `tenant_read_tx`,
   `scope_to_tenant`), `src/app.rs` (1), `src/tenancy.rs` (2, plus the two caches),
@@ -1549,7 +1549,7 @@ impl TenantId {
     }
 }
 
-/// The hyphenated UUID. Row-level security compares `agent_fs.tenant` with this text, and
+/// The hyphenated UUID. Row-level security compares `mindmount.tenant` with this text, and
 /// blob keys and advisory lock keys embed it, so it must stay exactly `Uuid`'s form.
 impl fmt::Display for TenantId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1602,19 +1602,19 @@ Every `app.tenant_uuid()` → `app.tenant_id()`. A tenant id minted in a test
 Afterwards these return nothing:
 
 ```bash
-grep -rn "tenant: Uuid\|tenant_id: Uuid\|tenant_uuid" crates/agent-fs-server
-grep -rn "HashMap<Uuid, (EffectiveSettings" crates/agent-fs-server/src
+grep -rn "tenant: Uuid\|tenant_id: Uuid\|tenant_uuid" crates/mindmount-server
+grep -rn "HashMap<Uuid, (EffectiveSettings" crates/mindmount-server/src
 ```
 
-- [ ] **Step 3: Run.** `cargo test -p agent-fs-server --lib store::ids::` (1 passed), then
-  `cargo test -p agent-fs-server --test it -- schema:: tenancy:: locks:: blobs:: jobs:: concurrency:: isolation::`,
+- [ ] **Step 3: Run.** `cargo test -p mindmount-server --lib store::ids::` (1 passed), then
+  `cargo test -p mindmount-server --test it -- schema:: tenancy:: locks:: blobs:: jobs:: concurrency:: isolation::`,
   then the full checks (fmt, clippy, `cargo test --workspace`; it builds
   `tests/query_plans.rs` and `tests/bench.rs` too).
 
 - [ ] **Step 4: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src crates/agent-fs-server/tests
+git add crates/mindmount-server/src crates/mindmount-server/tests
 git commit -m "refactor(server): a TenantId type for the resolved tenant
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -1629,9 +1629,9 @@ under them is modified.)
 ### Task N4: server: the `Operation` bundle (SS-D06)
 
 **Files:**
-- Create: `crates/agent-fs-server/src/store/operation.rs`; `store/mod.rs` gets
+- Create: `crates/mindmount-server/src/store/operation.rs`; `store/mod.rs` gets
   `pub mod operation;`.
-- Modify `crates/agent-fs-server/src/api/extract.rs`: `Mutation` (`:70-104`),
+- Modify `crates/mindmount-server/src/api/extract.rs`: `Mutation` (`:70-104`),
   `AdminMutation` (`:106-117`).
 - Modify the 20 functions that take `(tenant, caller, request)` today:
 
@@ -1661,7 +1661,7 @@ under them is modified.)
   `:664`, `append_file` `:706`).
 - Also: `store/idempotency.rs` `still_writable` (`:196`): parameter `operation` → `keyed`.
 - Tests: no integration test calls these functions (they are reached over HTTP); the store's
-  own `#[cfg(test)]` modules do not call them either (`grep -rn "commit_write\|move_path(" crates/agent-fs-server/src/store/*/tests` is empty today).
+  own `#[cfg(test)]` modules do not call them either (`grep -rn "commit_write\|move_path(" crates/mindmount-server/src/store/*/tests` is empty today).
 
 **Interfaces:**
 - Consumes: `TenantId` (N3), `Caller` without `tenant` (N2).
@@ -1865,19 +1865,19 @@ with the extractor `Mutation(op): Mutation` in place of `mutation: Mutation`.
 Afterwards:
 
 ```bash
-grep -rn "Mutation {" crates/agent-fs-server/src/api                    # nothing
-grep -rn -A1 "caller: &Caller,$" crates/agent-fs-server/src | grep "request: &RequestContext"   # nothing
-grep -rn "Tenant { id: tenant, caller }" crates/agent-fs-server/src/api | wc -l   # 13 (the read handlers)
+grep -rn "Mutation {" crates/mindmount-server/src/api                    # nothing
+grep -rn -A1 "caller: &Caller,$" crates/mindmount-server/src | grep "request: &RequestContext"   # nothing
+grep -rn "Tenant { id: tenant, caller }" crates/mindmount-server/src/api | wc -l   # 13 (the read handlers)
 ```
 
-- [ ] **Step 5: Run.** `cargo test -p agent-fs-server --test it -- idempotency:: acl:: anchors:: links:: moves:: edit:: batch:: files_write:: files_delete:: append:: history:: audit:: scopes::`,
+- [ ] **Step 5: Run.** `cargo test -p mindmount-server --test it -- idempotency:: acl:: anchors:: links:: moves:: edit:: batch:: files_write:: files_delete:: append:: history:: audit:: scopes::`,
   then the full checks.
 
 - [ ] **Step 6: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/store/operation.rs crates/agent-fs-server/src/store/mod.rs \
-  crates/agent-fs-server/src/api crates/agent-fs-server/src/store
+git add crates/mindmount-server/src/store/operation.rs crates/mindmount-server/src/store/mod.rs \
+  crates/mindmount-server/src/api crates/mindmount-server/src/store
 git commit -m "refactor(server): store mutations take one Operation (tenant, caller, audit context)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -1888,7 +1888,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task N5: server: `Sha256` digest type (R-server-store-01)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/ids.rs` (add `Sha256`).
+- Modify: `crates/mindmount-server/src/store/ids.rs` (add `Sha256`).
 - Modify (every digest held as `[u8; 32]`, `Vec<u8>` or `&[u8]`):
   - `src/ingest.rs`: `use sha2::{Digest, Sha256}` (`:5`) → `use sha2::Digest;` and
     `sha2::Sha256::new()`; `Ingested.sha256` (`:22`), `verify_digest` (`:75`), `ingest`'s
@@ -2026,19 +2026,19 @@ sha256(int8send(i)), 1320, 's', 's'
 Afterwards this returns only `src/store/ids.rs`:
 
 ```bash
-grep -rnE "sha.*(\[u8; 32\]|Vec<u8>|&\[u8\])|(\[u8; 32\]|Vec<u8>|&\[u8\]).*sha" crates/agent-fs-server/src
+grep -rnE "sha.*(\[u8; 32\]|Vec<u8>|&\[u8\])|(\[u8; 32\]|Vec<u8>|&\[u8\]).*sha" crates/mindmount-server/src
 ```
 
-and this returns nothing: `grep -rn "x00', 1\|x00'::bytea\|decode(md5" crates/agent-fs-server/tests`.
+and this returns nothing: `grep -rn "x00', 1\|x00'::bytea\|decode(md5" crates/mindmount-server/tests`.
 
-- [ ] **Step 3: Run.** `cargo test -p agent-fs-server --lib store::ids::`, then
-  `cargo test -p agent-fs-server --test it -- ingest:: files_write:: history:: jobs:: concurrency:: audit:: batch:: schema:: browse::`,
-  `cargo test -p agent-fs-server --test query_plans`, then the full checks.
+- [ ] **Step 3: Run.** `cargo test -p mindmount-server --lib store::ids::`, then
+  `cargo test -p mindmount-server --test it -- ingest:: files_write:: history:: jobs:: concurrency:: audit:: batch:: schema:: browse::`,
+  `cargo test -p mindmount-server --test query_plans`, then the full checks.
 
 - [ ] **Step 4: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src crates/agent-fs-server/tests
+git add crates/mindmount-server/src crates/mindmount-server/tests
 git commit -m "refactor(server): a Sha256 type for content digests, length checked at load
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -2205,22 +2205,22 @@ Each site where a wire value enters or leaves, with the conversion this task wri
 Afterwards these return nothing:
 
 ```bash
-grep -rnE "\b(id|node_id|target_id|acl_node_id|old_acl_node_id|carrier|carrier_id|link_carrier|node_carrier|operation_id): (Option<)?(Vec<)?Uuid" crates/agent-fs-server/src
-grep -rnE "\b(version|change_id|cursor|if_version): (Option<)?i64" crates/agent-fs-server/src
-grep -rn "parse_etag\|snapshot_etag\|types::etag\|types::{etag" crates/agent-fs-server
-grep -rn "Option<&\[Uuid\]>\|Arc<\[Uuid\]>\|HashMap<Uuid, Perm>" crates/agent-fs-server/src
+grep -rnE "\b(id|node_id|target_id|acl_node_id|old_acl_node_id|carrier|carrier_id|link_carrier|node_carrier|operation_id): (Option<)?(Vec<)?Uuid" crates/mindmount-server/src
+grep -rnE "\b(version|change_id|cursor|if_version): (Option<)?i64" crates/mindmount-server/src
+grep -rn "parse_etag\|snapshot_etag\|types::etag\|types::{etag" crates/mindmount-server
+grep -rn "Option<&\[Uuid\]>\|Arc<\[Uuid\]>\|HashMap<Uuid, Perm>" crates/mindmount-server/src
 ```
 
 (`Uuid` remains for idempotency keys, blob object names and the boundary conversions above.)
 
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-server --lib`, then
-  `cargo test -p agent-fs-server --test it` (the whole binary: ids pass through every route),
+- [ ] **Step 4: Run.** `cargo test -p mindmount-server --lib`, then
+  `cargo test -p mindmount-server --test it` (the whole binary: ids pass through every route),
   then the full checks.
 
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src crates/agent-fs-server/tests
+git add crates/mindmount-server/src crates/mindmount-server/tests
 git commit -m "refactor(server): typed node, carrier, version, change and operation ids
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -2330,18 +2330,18 @@ the old carrier to `from`, the new to `to`.)
 Afterwards these return nothing:
 
 ```bash
-grep -rnE "\.(old_)?acl_node_id\b|\b(old_)?acl_node_id: " crates/agent-fs-server/src crates/agent-fs-server/tests
-grep -rnE "\bcarrier: CarrierId|let carrier =|\.carrier\b" crates/agent-fs-server/src
+grep -rnE "\.(old_)?acl_node_id\b|\b(old_)?acl_node_id: " crates/mindmount-server/src crates/mindmount-server/tests
+grep -rnE "\bcarrier: CarrierId|let carrier =|\.carrier\b" crates/mindmount-server/src
 ```
 
-- [ ] **Step 3: Run.** `cargo test -p agent-fs-server --lib store::`, then
-  `cargo test -p agent-fs-server --test it -- acl:: anchors:: links:: moves:: history:: audit:: concealment:: resolver::`,
-  `cargo test -p agent-fs-server --test query_plans`, then the full checks.
+- [ ] **Step 3: Run.** `cargo test -p mindmount-server --lib store::`, then
+  `cargo test -p mindmount-server --test it -- acl:: anchors:: links:: moves:: history:: audit:: concealment:: resolver::`,
+  `cargo test -p mindmount-server --test query_plans`, then the full checks.
 
 - [ ] **Step 4: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src crates/agent-fs-server/tests
+git add crates/mindmount-server/src crates/mindmount-server/tests
 git commit -m "refactor(server): carrier fields are named carrier_id; audit rows name old and new carriers
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -2352,10 +2352,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task N8: typed ids and `ETag` on the wire, in the client, the CLI and the mount (R-client-cli-10, R-client-cli-11, R-server-store-01)
 
 **Files:**
-- Modify `crates/agent-fs-proto/src/types.rs`: `EntryMeta` (`:73-96`), delete `etag`,
+- Modify `crates/mindmount-proto/src/types.rs`: `EntryMeta` (`:73-96`), delete `etag`,
   `snapshot_etag`, `parse_etag` (`:133-147`) and the test `etag_round_trips` (`:152-161`;
   covered by `ids::tests::etag_round_trips` from N1, rule 7).
-- Modify `crates/agent-fs-proto/src/api.rs`: `AclResponse.carrier_id` (`:88`),
+- Modify `crates/mindmount-proto/src/api.rs`: `AclResponse.carrier_id` (`:88`),
   `ReadableIdsResponse.ids` (`:100`), `SetMetadataRequest.if_version` (`:111`),
   `EditRequest.if_version` (`:122`), `MoveRequest.target_if_match` (`:136`),
   `WriteBatchItem.if_version` (`:168`), `LookupRequest.node_ids` (`:291`),
@@ -2363,7 +2363,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   (`:493`), `VersionEntry.change_id` (`:500`), `VersionsResponse.node_id` (`:512`),
   `RestoreRequest.{change_id, if_version}` (`:522-524`); the `tests` module where it builds
   these.
-- Modify `crates/agent-fs-proto/src/wire.rs`: `ChangesQuery.cursor` (`:67`),
+- Modify `crates/mindmount-proto/src/wire.rs`: `ChangesQuery.cursor` (`:67`),
   `VersionsQuery.node_id` (`:90`), test `:165`.
 - Modify the server's N6 boundary conversions (N6 Step 3 lists them) and `api/tree_ops.rs`
   `target_condition`, `api/files.rs` `entry_response`; tests in `tests/it/` that build or read
@@ -2371,15 +2371,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   (`:92`), `history.rs` (`:554`, `:670`), `client.rs`, `client_routes.rs`, `idempotency.rs`,
   `links.rs`, `browse.rs`, `moves.rs`, `acl.rs`, `anchors.rs`, `append.rs`, `files_write.rs`,
   `batch.rs`, `scopes.rs`, `tests/common/mod.rs` (`etag_of -> ETag`).
-- Modify the client `crates/agent-fs-client/src/endpoints/files.rs`: `Fetched::Content.etag`
+- Modify the client `crates/mindmount-client/src/endpoints/files.rs`: `Fetched::Content.etag`
   (`:23`), `WriteCondition::IfMatch` (`:33`), `WriteOptions::apply` (`:58`), `append`
   (`:121`, `:127`), `read_at` (`:154`), `get_if_changed` (`:180-203`), `read_range`
   (`:208-221`).
-- Modify the CLI `crates/agent-fs-cli/src/commands/`: `files.rs` (`Lookup.ids: Vec<NodeId>`
+- Modify the CLI `crates/mindmount-cli/src/commands/`: `files.rs` (`Lookup.ids: Vec<NodeId>`
   `:83`; `if_version` fields `:66`, `:99` stay `Option<i64>` and convert at `:161`, `:187`),
   `history.rs` (`Restore` `:25-30` stay `i64`, convert at `:49-51`; tests `:104-215`),
   `cat.rs` (`:83`), `admin.rs` tests (`:214`, `:257`, `:295`), `src/output.rs` tests
-  (`:242-250`, `:302-310`); integration tests `crates/agent-fs-cli/tests/it/{every_command,cat,files}.rs`
+  (`:242-250`, `:302-310`); integration tests `crates/mindmount-cli/tests/it/{every_command,cat,files}.rs`
   where they read typed fields.
 - Modify the mount: `src/content.rs` (`ContentKey` `:12-48` and tests `:273-307`),
   `src/meta.rs` (`:149-156`), `src/core/read.rs` (`:7`, `:32-34`, `:131-177`, `:195-275`,
@@ -2388,7 +2388,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   `src/core/write/{mod,open,upload,release}.rs` (etag fields and `parse_etag` at
   `open.rs:6,230`), `src/core/rename_plan.rs` and `src/core/namespace.rs` (`target_if_match`),
   `src/remote.rs` (`:387-475`); tests `tests/common/mod.rs`, `tests/it/{dirs,prefetch}.rs`.
-- Temporary, never committed: `crates/agent-fs-server/tests/openapi_dump.rs`.
+- Temporary, never committed: `crates/mindmount-server/tests/openapi_dump.rs`.
 
 **Interfaces:**
 - Wire fields (JSON unchanged, `schema(value_type)` keeps the OpenAPI document):
@@ -2408,7 +2408,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Mount: `ContentKey { node_id: NodeId, version: Version, chunk: Option<u64> }`,
   `ContentKey::whole(NodeId, Version)`, `ContentKey::chunk(NodeId, Version, u64)`; every etag
   field and parameter is `ETag` / `&ETag` / `Option<ETag>`.
-- Removed: `agent_fs_proto::types::{etag, snapshot_etag, parse_etag}`.
+- Removed: `mindmount_proto::types::{etag, snapshot_etag, parse_etag}`.
 
 Behaviour pinned: proto `api::tests::*` and `wire::tests::*` (serialization and query
 encoding of these structs), CLI `commands::*::tests::*_keep_their_json_contract` and the CLI
@@ -2418,7 +2418,7 @@ encoding of these structs), CLI `commands::*::tests::*_keep_their_json_contract`
 
 - [ ] **Step 1: Dump the OpenAPI document before the change**
 
-Create `crates/agent-fs-server/tests/openapi_dump.rs`:
+Create `crates/mindmount-server/tests/openapi_dump.rs`:
 
 ```rust
 use utoipa::OpenApi;
@@ -2426,12 +2426,12 @@ use utoipa::OpenApi;
 #[test]
 fn dump_openapi() {
     let out = std::env::var("OPENAPI_OUT").expect("OPENAPI_OUT names the output file");
-    let document = agent_fs_server::openapi::ApiDoc::openapi();
+    let document = mindmount_server::openapi::ApiDoc::openapi();
     std::fs::write(out, document.to_pretty_json().unwrap()).unwrap();
 }
 ```
 
-Run from the repo root: `OPENAPI_OUT=$PWD/target/openapi-before.json cargo test -p agent-fs-server --test openapi_dump`.
+Run from the repo root: `OPENAPI_OUT=$PWD/target/openapi-before.json cargo test -p mindmount-server --test openapi_dump`.
 Expected: `1 passed`; `target/openapi-before.json` exists and contains `"EntryMeta"`.
 
 - [ ] **Step 2: Proto fields**
@@ -2503,7 +2503,7 @@ Remove each conversion N6 Step 3 wrote; the compiler names each one (a mismatche
 `if_version: Option<i64>` / `change_id: i64` fields that are serialized into requests keep
 their JSON form and, where they build a proto struct, use `Version::new` / `ChangeId::new`.
 
-Afterwards: `grep -rn "Uuid::from(" crates/agent-fs-server/src` returns nothing.
+Afterwards: `grep -rn "Uuid::from(" crates/mindmount-server/src` returns nothing.
 
 - [ ] **Step 4: Client**
 
@@ -2546,7 +2546,7 @@ Afterwards: `grep -rn "Uuid::from(" crates/agent-fs-server/src` returns nothing.
 - `files.rs`: `ids: Vec<Uuid>` → `ids: Vec<NodeId>` (clap parses through
   `NodeId::from_str`, which returns `uuid::Error` as `Uuid`'s did); `if_version` fields stay
   `Option<i64>` and the request takes `if_version: if_version.map(Version::new)`; drop
-  `Uuid` from `use agent_fs_client::{Client, Uuid}` if unused.
+  `Uuid` from `use mindmount_client::{Client, Uuid}` if unused.
 - `history.rs`: `RestoreRequest { change_id: ChangeId::new(change_id), path: to, if_version:
   if_version.map(Version::new) }`; tests build `ChangeEntry`/`VersionEntry`/`VersionsResponse`
   with `ChangeId::new(..)`, `NodeId::new(Uuid::nil())`, `OperationId::new(Uuid::nil())`.
@@ -2589,31 +2589,31 @@ Afterwards these return nothing:
 
 ```bash
 grep -rn "parse_etag\|snapshot_etag\|types::etag" crates
-grep -rnE "etag: (Option<)?String|etag: &str|if_match: &str|if_match: Option<String>" crates/agent-fs-client/src crates/agent-fs-mount/src
-grep -rnE "(node_id|version): (Option<)?(Uuid|i64)" crates/agent-fs-mount/src crates/agent-fs-client/src
+grep -rnE "etag: (Option<)?String|etag: &str|if_match: &str|if_match: Option<String>" crates/mindmount-client/src crates/mindmount-mount/src
+grep -rnE "(node_id|version): (Option<)?(Uuid|i64)" crates/mindmount-mount/src crates/mindmount-client/src
 ```
 
 - [ ] **Step 7: Dump after and compare**
 
-Run: `OPENAPI_OUT=$PWD/target/openapi-after.json cargo test -p agent-fs-server --test openapi_dump`,
+Run: `OPENAPI_OUT=$PWD/target/openapi-after.json cargo test -p mindmount-server --test openapi_dump`,
 then `diff target/openapi-before.json target/openapi-after.json`. Expected: no output. If a
 field differs, its `value_type` does not match the old type exactly (for example
 `Vec<uuid::Uuid>` written where the old type was `Option<Vec<Uuid>>`); fix the attribute, never
 the document. Then delete the temporary files:
-`rm crates/agent-fs-server/tests/openapi_dump.rs target/openapi-before.json target/openapi-after.json`.
+`rm crates/mindmount-server/tests/openapi_dump.rs target/openapi-before.json target/openapi-after.json`.
 
-- [ ] **Step 8: Run.** `cargo test -p agent-fs-proto`, `cargo test -p agent-fs-cli`,
-  `cargo test -p agent-fs-server --test openapi`, `cargo test -p agent-fs-server --test it`,
-  `cargo test -p agent-fs-mount --lib`, `cargo test -p agent-fs-mount --test it`, then the full
+- [ ] **Step 8: Run.** `cargo test -p mindmount-proto`, `cargo test -p mindmount-cli`,
+  `cargo test -p mindmount-server --test openapi`, `cargo test -p mindmount-server --test it`,
+  `cargo test -p mindmount-mount --lib`, `cargo test -p mindmount-mount --test it`, then the full
   checks, then `docker/dev/linux-check.sh` (mount and CLI changed).
 
 - [ ] **Step 9: Commit.**
 
 ```bash
 git status   # only the files listed above; openapi_dump.rs is gone
-git add crates/agent-fs-proto/src crates/agent-fs-server/src crates/agent-fs-server/tests \
-  crates/agent-fs-client/src crates/agent-fs-cli/src crates/agent-fs-cli/tests \
-  crates/agent-fs-mount/src crates/agent-fs-mount/tests
+git add crates/mindmount-proto/src crates/mindmount-server/src crates/mindmount-server/tests \
+  crates/mindmount-client/src crates/mindmount-cli/src crates/mindmount-cli/tests \
+  crates/mindmount-mount/src crates/mindmount-mount/tests
 git commit -m "refactor(proto): typed ids and ETag on the wire, in the client, the CLI and the mount
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -2624,9 +2624,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task N9: mount: `Ino` and `Fh` types (R-mount-rest-01)
 
 **Files:**
-- Modify `crates/agent-fs-mount/src/attr.rs`: `pub type Ino = u64;` and the inode constants
+- Modify `crates/mindmount-mount/src/attr.rs`: `pub type Ino = u64;` and the inode constants
   (`:6-11`), `Opened.fh` and its constructors (`:185-205`).
-- Modify the adapter `crates/agent-fs-mount/src/adapter.rs` (Linux-only): conversions to and
+- Modify the adapter `crates/mindmount-mount/src/adapter.rs` (Linux-only): conversions to and
   from fuser's `INodeNo`/`FileHandle` (57 sites: `parent.0`, `ino.0`, `fh.0`,
   `fh.map(|f| f.0)`, `INodeNo(attr.ino)` `:92`, `INodeNo(ino)` `:71`, `FileHandle(opened.fh)`
   `:203`, `:225`), tests `:115` (`ino: 0`), `:591` (`ino: 42`).
@@ -2741,15 +2741,15 @@ Call sites, before → after:
 Afterwards these return nothing:
 
 ```bash
-grep -rn "pub type Ino\|fh: u64\|Result<u64, Errno>" crates/agent-fs-mount/src
-grep -rnE "\b(ino|parent|newparent|fh)\.0\b" crates/agent-fs-mount/src/adapter.rs
+grep -rn "pub type Ino\|fh: u64\|Result<u64, Errno>" crates/mindmount-mount/src
+grep -rnE "\b(ino|parent|newparent|fh)\.0\b" crates/mindmount-mount/src/adapter.rs
 ```
 
 (`.0` remains only inside the four `From` impls, which use `ino.0` / `fh.0` on the source
 value; the second grep is run on the call sites, so check its hits are those four impls.)
 
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-mount --lib`, `cargo test -p agent-fs-mount --test it`,
-  `cargo test -p agent-fs-mount --test write_memory`, then the full checks, then
+- [ ] **Step 4: Run.** `cargo test -p mindmount-mount --lib`, `cargo test -p mindmount-mount --test it`,
+  `cargo test -p mindmount-mount --test write_memory`, then the full checks, then
   `docker/dev/linux-check.sh` (adapter and runner are Linux-only). The e2e benchmark
   (`docker/mount-e2e/run.sh --bench`) runs at the end of section M, which follows; N8 and N9
   change no request.
@@ -2757,7 +2757,7 @@ value; the second grep is run on the call sites, so check its hits are those fou
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src
+git add crates/mindmount-mount/src
 git commit -m "refactor(mount): Ino and Fh types for inode numbers and file handles
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -2872,32 +2872,32 @@ For other sections:
 ### Task P1: stored paths decode into `FsPath` when a row loads (R-server-store-07)
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/path.rs` (new `#[cfg(feature = "sqlx")]` module before
+- Modify: `crates/mindmount-proto/src/path.rs` (new `#[cfg(feature = "sqlx")]` module before
   `#[cfg(test)]` at `:258`).
-- Modify: `crates/agent-fs-server/src/store/node.rs`: `NodeRow.path` (`:61`), `link_target`
+- Modify: `crates/mindmount-server/src/store/node.rs`: `NodeRow.path` (`:61`), `link_target`
   (`:119-136`), `stored_path` (`:169-171`), `LinkRow.path` (`:239`), imports (`:8`).
-- Modify: `crates/agent-fs-server/src/store/subtree.rs`: `SubtreeRow.path` (`:31`).
-- Modify: `crates/agent-fs-server/src/store/history.rs`: import (`:17`), `ChangeRow` (`:75-76`),
+- Modify: `crates/mindmount-server/src/store/subtree.rs`: `SubtreeRow.path` (`:31`).
+- Modify: `crates/mindmount-server/src/store/history.rs`: import (`:17`), `ChangeRow` (`:75-76`),
   `visible_entry` (`:195-196`), `conceal_link_target` (`:244`), `SnapshotRow.recorded_path`
   (`:260`), `recorded_path_allowed` (`:296-298`) and its two callers (`:317`, `:400`),
   `VersionRow.recorded_path` (`:346`), `current_location` (`:492-500`), test `move_row`
   (`:549-566`).
-- Modify: `crates/agent-fs-server/src/store/moves.rs`: import (`:14`), `any_descendant`
+- Modify: `crates/mindmount-server/src/store/moves.rs`: import (`:14`), `any_descendant`
   (`:118-134`), `check_destination` (`:156`), `check_rebased_lengths` (`:186`),
   `reject_link_inside_its_target` (`:244-262`), `record_moves` (`:265-293`), tests (`:487-514`).
-- Modify: `crates/agent-fs-server/src/store/files.rs` (`:12`, `:138-146`),
-  `crates/agent-fs-server/src/store/folders.rs` (`:12`, `:101-125`),
-  `crates/agent-fs-server/src/store/acl.rs` (`:14`, `:137-143`, `:484`),
-  `crates/agent-fs-server/src/store/write.rs` (`:16`, `:122-147`),
-  `crates/agent-fs-server/src/store/search/mod.rs` (`:21`, `:93`, `:224-228`),
-  `crates/agent-fs-server/src/store/batch/lookup.rs` (`:10`, `:48-55`),
-  `crates/agent-fs-server/src/store/batch/read.rs` (`:18`, `:474`, `:485`),
-  `crates/agent-fs-server/src/store/listing.rs` (`:221`),
-  `crates/agent-fs-server/src/store/resolver.rs` (`:80-103`, `:123`, `:129`, `:166`, `:171`,
+- Modify: `crates/mindmount-server/src/store/files.rs` (`:12`, `:138-146`),
+  `crates/mindmount-server/src/store/folders.rs` (`:12`, `:101-125`),
+  `crates/mindmount-server/src/store/acl.rs` (`:14`, `:137-143`, `:484`),
+  `crates/mindmount-server/src/store/write.rs` (`:16`, `:122-147`),
+  `crates/mindmount-server/src/store/search/mod.rs` (`:21`, `:93`, `:224-228`),
+  `crates/mindmount-server/src/store/batch/lookup.rs` (`:10`, `:48-55`),
+  `crates/mindmount-server/src/store/batch/read.rs` (`:18`, `:474`, `:485`),
+  `crates/mindmount-server/src/store/listing.rs` (`:221`),
+  `crates/mindmount-server/src/store/resolver.rs` (`:80-103`, `:123`, `:129`, `:166`, `:171`,
   `:206`, `:273`, tests `:303-331`),
-  `crates/agent-fs-server/src/store/tree.rs` (`:80-83`).
-- Test: `crates/agent-fs-server/tests/it/errors.rs` (new test).
-- Temporary (never committed): a `mod dump` at the end of `crates/agent-fs-server/src/openapi.rs`.
+  `crates/mindmount-server/src/store/tree.rs` (`:80-83`).
+- Test: `crates/mindmount-server/tests/it/errors.rs` (new test).
+- Temporary (never committed): a `mod dump` at the end of `crates/mindmount-server/src/openapi.rs`.
 
 **Interfaces:**
 - Consumes: `AppError::internal_from` (E); `NodeId`, `CarrierId`, `TenantId`, `Version` (N).
@@ -2916,7 +2916,7 @@ bad stored path today; Step 2 adds one.
 - [ ] **Step 1: Dump the OpenAPI document before the change**
 
 `FsPath` is a wire type. Add this temporary module at the end of
-`crates/agent-fs-server/src/openapi.rs` (do not commit it):
+`crates/mindmount-server/src/openapi.rs` (do not commit it):
 
 ```rust
 #[cfg(test)]
@@ -2933,15 +2933,15 @@ mod dump {
 ```
 
 ```bash
-OPENAPI_DUMP=$PWD/target/openapi-before.json cargo test -p agent-fs-server --lib dump_openapi_for_diff
+OPENAPI_DUMP=$PWD/target/openapi-before.json cargo test -p mindmount-server --lib dump_openapi_for_diff
 ```
 
 Expected: `1 passed`; `target/openapi-before.json` exists.
 
 - [ ] **Step 2: Pin a bad stored path as an internal error**
 
-Append to `crates/agent-fs-server/tests/it/errors.rs` (add `use reqwest::Method;`,
-`use agent_fs_proto::api::LookupRequest;` and `use crate::common::TestApp;` to its imports):
+Append to `crates/mindmount-server/tests/it/errors.rs` (add `use reqwest::Method;`,
+`use mindmount_proto::api::LookupRequest;` and `use crate::common::TestApp;` to its imports):
 
 ```rust
 /// A stored path that breaks the path rules is a broken invariant: loading its row fails as an
@@ -2970,13 +2970,13 @@ async fn a_bad_stored_path_is_an_internal_error_at_load() {
 }
 ```
 
-Run: `cargo test -p agent-fs-server --test it -- errors::a_bad_stored_path_is_an_internal_error_at_load`
+Run: `cargo test -p mindmount-server --test it -- errors::a_bad_stored_path_is_an_internal_error_at_load`
 Expected: PASS (today `batch/lookup.rs` fails in `stored_path`; after this task the row fails to
 decode).
 
 - [ ] **Step 3: `FsPath` decodes from a text column**
 
-In `crates/agent-fs-proto/src/path.rs`, insert before `#[cfg(test)]`:
+In `crates/mindmount-proto/src/path.rs`, insert before `#[cfg(test)]`:
 
 ```rust
 /// A stored path decodes straight into `FsPath`, so a row holds a parsed path. A stored path
@@ -3018,7 +3018,7 @@ The impls are generic over `Database`, so proto's `sqlx` dependency stays
 
 - [ ] **Step 4: Type the row fields**
 
-`crates/agent-fs-server/src/store/node.rs`:
+`crates/mindmount-server/src/store/node.rs`:
 - `NodeRow`: `pub path: String,` → `pub path: FsPath,` (doc "The physical path, as stored." stays).
   `from_row` keeps `path: row.try_get("path")?,`.
 - `link_target`: replace the body's first part
@@ -3052,10 +3052,10 @@ The impls are generic over `Database`, so proto's `sqlx` dependency stays
   (nothing else in the file uses it).
 - `LinkRow`: `pub path: String,` → `pub path: FsPath,`.
 
-`crates/agent-fs-server/src/store/subtree.rs`: `SubtreeRow`: `pub path: String,` →
+`crates/mindmount-server/src/store/subtree.rs`: `SubtreeRow`: `pub path: String,` →
 `pub path: FsPath,`.
 
-`crates/agent-fs-server/src/store/history.rs`:
+`crates/mindmount-server/src/store/history.rs`:
 - `ChangeRow`: `path: String,` → `path: FsPath,`; `old_path: Option<String>,` →
   `old_path: Option<FsPath>,`.
 - `SnapshotRow`: `pub recorded_path: String,` → `pub recorded_path: FsPath,`.
@@ -3211,7 +3211,7 @@ from several segments. Replace `fn row(path: String) -> SubtreeRow` and the two 
 `a_rebase_may_reach_the_path_limit_but_not_pass_it`:
 
 ```rust
-    use agent_fs_proto::path::MAX_SEGMENT_BYTES;
+    use mindmount_proto::path::MAX_SEGMENT_BYTES;
 
 
     /// A path under `/s` of exactly `len` bytes, in segments short enough to parse.
@@ -3239,7 +3239,7 @@ Both lengths are the old ones (`"/s/" + 4092` = 4095 bytes, `"/s/" + 4093` = 409
 - [ ] **Step 7: Check that nothing re-parses a stored path**
 
 ```bash
-grep -rn "stored_path\|invalid stored path" crates/agent-fs-server/src
+grep -rn "stored_path\|invalid stored path" crates/mindmount-server/src
 ```
 
 Expected: no output.
@@ -3247,10 +3247,10 @@ Expected: no output.
 - [ ] **Step 8: Run**
 
 ```bash
-cargo test -p agent-fs-proto
-cargo test -p agent-fs-server --lib store::
-cargo test -p agent-fs-server --test it -- errors:: history:: moves:: folders:: files_delete:: acl:: links:: search:: tree:: batch:: browse:: resolver:: concealment::
-cargo test -p agent-fs-server --test query_plans
+cargo test -p mindmount-proto
+cargo test -p mindmount-server --lib store::
+cargo test -p mindmount-server --test it -- errors:: history:: moves:: folders:: files_delete:: acl:: links:: search:: tree:: batch:: browse:: resolver:: concealment::
+cargo test -p mindmount-server --test query_plans
 ```
 
 Expected: all pass.
@@ -3258,7 +3258,7 @@ Expected: all pass.
 - [ ] **Step 9: Diff the OpenAPI document**
 
 ```bash
-OPENAPI_DUMP=$PWD/target/openapi-after.json cargo test -p agent-fs-server --lib dump_openapi_for_diff
+OPENAPI_DUMP=$PWD/target/openapi-after.json cargo test -p mindmount-server --lib dump_openapi_for_diff
 diff target/openapi-before.json target/openapi-after.json
 ```
 
@@ -3272,15 +3272,15 @@ Expected: no output. Then delete the temporary `mod dump` and both JSON files.
 - [ ] **Step 11: Commit**
 
 ```bash
-git add crates/agent-fs-proto/src/path.rs \
-  crates/agent-fs-server/src/store/node.rs crates/agent-fs-server/src/store/subtree.rs \
-  crates/agent-fs-server/src/store/history.rs crates/agent-fs-server/src/store/moves.rs \
-  crates/agent-fs-server/src/store/files.rs crates/agent-fs-server/src/store/folders.rs \
-  crates/agent-fs-server/src/store/acl.rs crates/agent-fs-server/src/store/write.rs \
-  crates/agent-fs-server/src/store/search/mod.rs crates/agent-fs-server/src/store/batch/lookup.rs \
-  crates/agent-fs-server/src/store/batch/read.rs crates/agent-fs-server/src/store/listing.rs \
-  crates/agent-fs-server/src/store/resolver.rs crates/agent-fs-server/src/store/tree.rs \
-  crates/agent-fs-server/tests/it/errors.rs
+git add crates/mindmount-proto/src/path.rs \
+  crates/mindmount-server/src/store/node.rs crates/mindmount-server/src/store/subtree.rs \
+  crates/mindmount-server/src/store/history.rs crates/mindmount-server/src/store/moves.rs \
+  crates/mindmount-server/src/store/files.rs crates/mindmount-server/src/store/folders.rs \
+  crates/mindmount-server/src/store/acl.rs crates/mindmount-server/src/store/write.rs \
+  crates/mindmount-server/src/store/search/mod.rs crates/mindmount-server/src/store/batch/lookup.rs \
+  crates/mindmount-server/src/store/batch/read.rs crates/mindmount-server/src/store/listing.rs \
+  crates/mindmount-server/src/store/resolver.rs crates/mindmount-server/src/store/tree.rs \
+  crates/mindmount-server/tests/it/errors.rs
 git commit -m "$(cat <<'EOF'
 refactor(server): stored paths decode into FsPath when a row loads
 
@@ -3298,18 +3298,18 @@ EOF
 ### Task P2: the checked file and the move's destination borrow their row (R-server-store-13, R-server-store-14)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/access.rs`: `check_existing_file` (`:320-336`).
-- Modify: `crates/agent-fs-server/src/api/files.rs` callers: `read_file` (`:348-367`),
+- Modify: `crates/mindmount-server/src/store/access.rs`: `check_existing_file` (`:320-336`).
+- Modify: `crates/mindmount-server/src/api/files.rs` callers: `read_file` (`:348-367`),
   `load_for_append` (`:612-631`).
-- Modify: `crates/agent-fs-server/src/store/files.rs` (`:93-98`),
-  `crates/agent-fs-server/src/store/edit.rs` (`:85-92`, `:164-182`),
-  `crates/agent-fs-server/src/store/batch/read.rs` `readable_file` (`:184-191`).
-- Modify: `crates/agent-fs-server/src/store/moves.rs`: `Destination` (`:38-45`),
+- Modify: `crates/mindmount-server/src/store/files.rs` (`:93-98`),
+  `crates/mindmount-server/src/store/edit.rs` (`:85-92`, `:164-182`),
+  `crates/mindmount-server/src/store/batch/read.rs` `readable_file` (`:184-191`).
+- Modify: `crates/mindmount-server/src/store/moves.rs`: `Destination` (`:38-45`),
   `check_destination` (`:138-160`), `move_locked` (`:338-345`), `replaced_destination`
   (`:337-368`), `destination_carrier` call.
-- Modify: `crates/agent-fs-server/src/store/links.rs` `delete_link` (`:208-212`),
-  `crates/agent-fs-server/src/store/anchors.rs` `delete_anchor` (`:198-219`),
-  `crates/agent-fs-server/src/store/acl.rs` `remove_acl` (`:320-345`).
+- Modify: `crates/mindmount-server/src/store/links.rs` `delete_link` (`:208-212`),
+  `crates/mindmount-server/src/store/anchors.rs` `delete_anchor` (`:198-219`),
+  `crates/mindmount-server/src/store/acl.rs` `remove_acl` (`:320-345`).
 
 **Interfaces:**
 - Consumes: P1 (rows), N (`Operation`, ids).
@@ -3322,7 +3322,7 @@ Behaviour pinned by existing tests: `files_read::`, `append::`, `files_delete::`
 (read-batch), `history::` (versions by path).
 
 - [ ] **Step 1: Name the tests.** Run them once on the tree before the change:
-  `cargo test -p agent-fs-server --test it -- files_read:: append:: files_delete:: edit:: moves:: anchors:: acl:: links:: batch:: history::`.
+  `cargo test -p mindmount-server --test it -- files_read:: append:: files_delete:: edit:: moves:: anchors:: acl:: links:: batch:: history::`.
   Expected: all pass.
 
 - [ ] **Step 2: `check_existing_file` returns a borrow**
@@ -3471,21 +3471,21 @@ and `unmake_carrier_locked(tx, .., &anchor, parent)` → `(tx, .., anchor, paren
 and `&node` → `node` in the `unmake_carrier_locked`, `audit_carrier_removed` and
 `remove_anchor_if_unused` calls.
 
-Check: `grep -n "node.clone()\|\.node\.clone()\|file.clone()" crates/agent-fs-server/src/store/{access,moves,links,anchors,acl}.rs`
+Check: `grep -n "node.clone()\|\.node\.clone()\|file.clone()" crates/mindmount-server/src/store/{access,moves,links,anchors,acl}.rs`
 prints nothing.
 
-- [ ] **Step 5: Run.** The Step 1 filters, then `cargo test -p agent-fs-server --lib`. Expected: all
+- [ ] **Step 5: Run.** The Step 1 filters, then `cargo test -p mindmount-server --lib`. Expected: all
   pass. Then `cargo fmt --all --check`; `cargo clippy --all-targets -- -D warnings`;
   `cargo test --workspace`.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/store/access.rs crates/agent-fs-server/src/api/files.rs \
-  crates/agent-fs-server/src/store/files.rs crates/agent-fs-server/src/store/edit.rs \
-  crates/agent-fs-server/src/store/batch/read.rs crates/agent-fs-server/src/store/moves.rs \
-  crates/agent-fs-server/src/store/links.rs crates/agent-fs-server/src/store/anchors.rs \
-  crates/agent-fs-server/src/store/acl.rs
+git add crates/mindmount-server/src/store/access.rs crates/mindmount-server/src/api/files.rs \
+  crates/mindmount-server/src/store/files.rs crates/mindmount-server/src/store/edit.rs \
+  crates/mindmount-server/src/store/batch/read.rs crates/mindmount-server/src/store/moves.rs \
+  crates/mindmount-server/src/store/links.rs crates/mindmount-server/src/store/anchors.rs \
+  crates/mindmount-server/src/store/acl.rs
 git commit -m "$(cat <<'EOF'
 refactor(server): the checked file and the move destination borrow their row
 
@@ -3503,26 +3503,26 @@ EOF
 ### Task P3: `Readable` in place of `Option<&[CarrierId]>` (R-server-store-02)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/access.rs`: new `Readable` (after `Perm`, `:24-27`),
+- Modify: `crates/mindmount-server/src/store/access.rs`: new `Readable` (after `Perm`, `:24-27`),
   `PermCache` (`:107-145`), `Access::readable` (`:182-185`), `folder_visibility` (`:258-261`),
   `target_visible` (`:368-378`), `node_below_free_path` (`:401-402`), `check_file_write`
   (`:426-427`), `readable_carrier_ids` (`:486-508`), `is_readable` (`:510-513`, deleted).
-- Modify: `crates/agent-fs-server/src/store/write.rs` (`:8`, `nodes_below` `:108-147`,
+- Modify: `crates/mindmount-server/src/store/write.rs` (`:8`, `nodes_below` `:108-147`,
   `node_below` `:151-160`, `reject_nodes_below` `:165-179`, `reject_implicit_folder` `:242-251`).
-- Modify: `crates/agent-fs-server/src/store/listing.rs` (`list_children` `:70-110`,
+- Modify: `crates/mindmount-server/src/store/listing.rs` (`list_children` `:70-110`,
   `existing_folders` `:153-184`, `has_readable_descendant` `:256-275`, `list_page` `:309-323`).
-- Modify: `crates/agent-fs-server/src/store/tree.rs` (`visible_listing` `:158-166`),
-  `crates/agent-fs-server/src/store/history.rs` (`:112`, `:129`, `:153`, `visible_entry`
+- Modify: `crates/mindmount-server/src/store/tree.rs` (`visible_listing` `:158-166`),
+  `crates/mindmount-server/src/store/history.rs` (`:112`, `:129`, `:153`, `visible_entry`
   `:188-199`, `:389-393`, tests `:568-629`),
-  `crates/agent-fs-server/src/store/search/mod.rs` (`:10`, `SearchRoot` `:38-44`, `:145`),
-  `crates/agent-fs-server/src/store/search/glob.rs` (`:111`),
-  `crates/agent-fs-server/src/store/search/grep.rs` (`:330`),
-  `crates/agent-fs-server/src/store/acl.rs` (`:10`, `readable_carriers_within_paths` `:398-428`,
+  `crates/mindmount-server/src/store/search/mod.rs` (`:10`, `SearchRoot` `:38-44`, `:145`),
+  `crates/mindmount-server/src/store/search/glob.rs` (`:111`),
+  `crates/mindmount-server/src/store/search/grep.rs` (`:330`),
+  `crates/mindmount-server/src/store/acl.rs` (`:10`, `readable_carriers_within_paths` `:398-428`,
   `get_readable_ids` `:430-458`),
-  `crates/agent-fs-server/src/store/batch/write.rs` (`:256-269`),
-  `crates/agent-fs-server/src/store/batch/lookup.rs` (`:43`),
-  `crates/agent-fs-server/src/store/batch/read.rs` (`:467`).
-- Test: `crates/agent-fs-server/tests/it/access.rs` (`:6`, `:202-211`).
+  `crates/mindmount-server/src/store/batch/write.rs` (`:256-269`),
+  `crates/mindmount-server/src/store/batch/lookup.rs` (`:43`),
+  `crates/mindmount-server/src/store/batch/read.rs` (`:467`).
+- Test: `crates/mindmount-server/tests/it/access.rs` (`:6`, `:202-211`).
 
 **Interfaces:**
 - Consumes: `CarrierId`, `TenantId` (N).
@@ -3539,7 +3539,7 @@ Behaviour pinned by existing tests: `access::` (`readable_carrier_ids` directly)
 `store::history::tests::*`; `query_plans` (binds its own arrays, unchanged).
 
 - [ ] **Step 1: Name the tests.** Run
-  `cargo test -p agent-fs-server --test it -- access:: acl:: browse:: search:: tree:: history:: batch:: files_write:: concealment:: isolation::`
+  `cargo test -p mindmount-server --test it -- access:: acl:: browse:: search:: tree:: history:: batch:: files_write:: concealment:: isolation::`
   on the tree before the change. Expected: all pass.
 
 - [ ] **Step 2: Add the type** (`store/access.rs`, after `Perm`)
@@ -3740,26 +3740,26 @@ Imports: `write.rs` `use super::access::{Access, Readable, readable_carrier_ids}
 - [ ] **Step 6: Check the old forms are gone**
 
 ```bash
-grep -rn "is_readable\|Option<&\[CarrierId\]>\|Option<Arc<\[\|readable.as_deref\|readable.unwrap_or\|is_none_or(|ids" crates/agent-fs-server/src
+grep -rn "is_readable\|Option<&\[CarrierId\]>\|Option<Arc<\[\|readable.as_deref\|readable.unwrap_or\|is_none_or(|ids" crates/mindmount-server/src
 ```
 
 Expected: only `Readable::sql_filter`'s own `-> Option<&[CarrierId]>` line.
 
-- [ ] **Step 7: Run.** The Step 1 filters, `cargo test -p agent-fs-server --lib store::`,
-  `cargo test -p agent-fs-server --test query_plans`. Expected: all pass. Then
+- [ ] **Step 7: Run.** The Step 1 filters, `cargo test -p mindmount-server --lib store::`,
+  `cargo test -p mindmount-server --test query_plans`. Expected: all pass. Then
   `cargo fmt --all --check`; `cargo clippy --all-targets -- -D warnings`;
   `cargo test --workspace`.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/store/access.rs crates/agent-fs-server/src/store/write.rs \
-  crates/agent-fs-server/src/store/listing.rs crates/agent-fs-server/src/store/tree.rs \
-  crates/agent-fs-server/src/store/history.rs crates/agent-fs-server/src/store/search/mod.rs \
-  crates/agent-fs-server/src/store/search/glob.rs crates/agent-fs-server/src/store/search/grep.rs \
-  crates/agent-fs-server/src/store/acl.rs crates/agent-fs-server/src/store/batch/write.rs \
-  crates/agent-fs-server/src/store/batch/lookup.rs crates/agent-fs-server/src/store/batch/read.rs \
-  crates/agent-fs-server/tests/it/access.rs
+git add crates/mindmount-server/src/store/access.rs crates/mindmount-server/src/store/write.rs \
+  crates/mindmount-server/src/store/listing.rs crates/mindmount-server/src/store/tree.rs \
+  crates/mindmount-server/src/store/history.rs crates/mindmount-server/src/store/search/mod.rs \
+  crates/mindmount-server/src/store/search/glob.rs crates/mindmount-server/src/store/search/grep.rs \
+  crates/mindmount-server/src/store/acl.rs crates/mindmount-server/src/store/batch/write.rs \
+  crates/mindmount-server/src/store/batch/lookup.rs crates/mindmount-server/src/store/batch/read.rs \
+  crates/mindmount-server/tests/it/access.rs
 git commit -m "$(cat <<'EOF'
 refactor(server): readable carriers are a Readable enum, not Option<&[Uuid]>
 
@@ -3777,18 +3777,18 @@ EOF
 ### Task P4: `to_entry` takes `Perm`; the tree builds its entries by name (R-server-store-18, narrowed)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/node.rs` `NodeRow::to_entry` (`:142-166`), imports.
-- Modify (callers): `crates/agent-fs-server/src/store/stat.rs` (`:32`, `:34`, `:38`),
-  `crates/agent-fs-server/src/store/listing.rs` (`:346-347`),
-  `crates/agent-fs-server/src/store/batch/lookup.rs` (`:53-54`),
-  `crates/agent-fs-server/src/store/batch/read.rs` (`Candidate` `:231-240`, `:268-276`, `:382`,
-  `:483-487`), `crates/agent-fs-server/src/store/links.rs` (`:146`),
-  `crates/agent-fs-server/src/store/edit.rs` (`:128`, `:184`),
-  `crates/agent-fs-server/src/store/write.rs` (`:95`),
-  `crates/agent-fs-server/src/store/history.rs` (`:479`),
-  `crates/agent-fs-server/src/store/anchors.rs` (`:162`),
-  `crates/agent-fs-server/src/store/batch/write.rs` (`:315`).
-- Modify: `crates/agent-fs-server/src/store/tree.rs` `visit_child` (`:91-128`).
+- Modify: `crates/mindmount-server/src/store/node.rs` `NodeRow::to_entry` (`:142-166`), imports.
+- Modify (callers): `crates/mindmount-server/src/store/stat.rs` (`:32`, `:34`, `:38`),
+  `crates/mindmount-server/src/store/listing.rs` (`:346-347`),
+  `crates/mindmount-server/src/store/batch/lookup.rs` (`:53-54`),
+  `crates/mindmount-server/src/store/batch/read.rs` (`Candidate` `:231-240`, `:268-276`, `:382`,
+  `:483-487`), `crates/mindmount-server/src/store/links.rs` (`:146`),
+  `crates/mindmount-server/src/store/edit.rs` (`:128`, `:184`),
+  `crates/mindmount-server/src/store/write.rs` (`:95`),
+  `crates/mindmount-server/src/store/history.rs` (`:479`),
+  `crates/mindmount-server/src/store/anchors.rs` (`:162`),
+  `crates/mindmount-server/src/store/batch/write.rs` (`:315`).
+- Modify: `crates/mindmount-server/src/store/tree.rs` `visit_child` (`:91-128`).
 
 **Interfaces:**
 - Consumes: `store::access::Perm` (existing).
@@ -3801,7 +3801,7 @@ Behaviour pinned by existing tests (`can_write` and tree entries are in their JS
 `edit::`, `files_write::`, `history::` (restore), `client_routes::tree_walks_the_folder_breadth_first`.
 
 - [ ] **Step 1: Name the tests.** Run
-  `cargo test -p agent-fs-server --test it -- browse:: tree:: batch:: links:: anchors:: edit:: files_write:: history:: client_routes::`
+  `cargo test -p mindmount-server --test it -- browse:: tree:: batch:: links:: anchors:: edit:: files_write:: history:: client_routes::`
   before the change. Expected: all pass.
 
 - [ ] **Step 2: Split `to_entry`** (`store/node.rs`; add `use super::access::Perm;`)
@@ -3849,7 +3849,7 @@ Behaviour pinned by existing tests (`can_write` and tree entries are in their JS
 `let can_write = access.perm(&mut tx, row.node.carrier_id).await?.write;` →
 `let perm = access.perm(&mut tx, row.node.carrier_id).await?;` and `can_write,` → `perm,`.
 
-Check: `grep -rn "to_entry(.*true)\|can_write" crates/agent-fs-server/src/store` prints only the
+Check: `grep -rn "to_entry(.*true)\|can_write" crates/mindmount-server/src/store` prints only the
 `can_write` parameter of `NodeRow::entry` and the `EntryMeta` field it fills.
 
 - [ ] **Step 4: Name the tree entry** (`store/tree.rs`; add `use super::listing::ChildNode;` if
@@ -3909,19 +3909,19 @@ fn tree_entry(path: FsPath, depth: u32, node: &ChildNode) -> TreeEntry {
 (`ChildNode::Node(row)` with `row.kind == NodeKind::Dir` — today the `entry` closure gave a file or
 anchor its own `kind`, which `tree_entry` keeps.)
 
-- [ ] **Step 5: Run.** The Step 1 filters and `cargo test -p agent-fs-server --lib`. Expected: all
+- [ ] **Step 5: Run.** The Step 1 filters and `cargo test -p mindmount-server --lib`. Expected: all
   pass. Then `cargo fmt --all --check`; `cargo clippy --all-targets -- -D warnings`;
   `cargo test --workspace`.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/store/node.rs crates/agent-fs-server/src/store/stat.rs \
-  crates/agent-fs-server/src/store/listing.rs crates/agent-fs-server/src/store/batch/lookup.rs \
-  crates/agent-fs-server/src/store/batch/read.rs crates/agent-fs-server/src/store/links.rs \
-  crates/agent-fs-server/src/store/edit.rs crates/agent-fs-server/src/store/write.rs \
-  crates/agent-fs-server/src/store/history.rs crates/agent-fs-server/src/store/anchors.rs \
-  crates/agent-fs-server/src/store/batch/write.rs crates/agent-fs-server/src/store/tree.rs
+git add crates/mindmount-server/src/store/node.rs crates/mindmount-server/src/store/stat.rs \
+  crates/mindmount-server/src/store/listing.rs crates/mindmount-server/src/store/batch/lookup.rs \
+  crates/mindmount-server/src/store/batch/read.rs crates/mindmount-server/src/store/links.rs \
+  crates/mindmount-server/src/store/edit.rs crates/mindmount-server/src/store/write.rs \
+  crates/mindmount-server/src/store/history.rs crates/mindmount-server/src/store/anchors.rs \
+  crates/mindmount-server/src/store/batch/write.rs crates/mindmount-server/src/store/tree.rs
 git commit -m "$(cat <<'EOF'
 refactor(server): to_entry takes Perm and the tree names its entries
 
@@ -3939,27 +3939,27 @@ EOF
 ### Task P5: the `?path=` query structs carry a typed path on the client (R-client-cli-02, narrowed)
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/wire.rs`: module doc (`:1-2`), `StatQuery`, `ListQuery`,
+- Modify: `crates/mindmount-proto/src/wire.rs`: module doc (`:1-2`), `StatQuery`, `ListQuery`,
   `ChangesQuery`, `PathQuery`, `TreeQuery`, `VersionsQuery` (`:46-91`), tests (`:93-207`).
-- Modify (server, reads `String`): `crates/agent-fs-server/src/api/browse.rs` (`:2`, `:26`, `:42`),
-  `crates/agent-fs-server/src/api/history.rs` (`:3`, `:30`, `:54`),
-  `crates/agent-fs-server/src/api/search.rs` (`:2`, `:55`),
-  `crates/agent-fs-server/src/api/admin.rs` (`:12-14`, `:98`, `:147`, `:197`, `:214`),
-  `crates/agent-fs-server/src/api/extract.rs` (`PathQuery` `:154-158` deleted; `use serde::Deserialize;` `:13`).
-- Modify (client, builds `FsPath`): `crates/agent-fs-client/src/endpoints/tree.rs` (`:17-20`,
-  `:32-36`), `crates/agent-fs-client/src/endpoints/history.rs` (`:15-18`, `:31-40`),
-  `crates/agent-fs-client/src/endpoints/admin.rs` (`:13-17`).
-- Modify: `crates/agent-fs-cli/src/commands/files.rs` (`:141-146`),
-  `crates/agent-fs-server/tests/it/client_routes.rs` (`:34-39`).
-- Test: `crates/agent-fs-server/tests/it/errors.rs` (new test).
-- Temporary (never committed): `mod dump` in `crates/agent-fs-server/src/openapi.rs` (as in P1).
+- Modify (server, reads `String`): `crates/mindmount-server/src/api/browse.rs` (`:2`, `:26`, `:42`),
+  `crates/mindmount-server/src/api/history.rs` (`:3`, `:30`, `:54`),
+  `crates/mindmount-server/src/api/search.rs` (`:2`, `:55`),
+  `crates/mindmount-server/src/api/admin.rs` (`:12-14`, `:98`, `:147`, `:197`, `:214`),
+  `crates/mindmount-server/src/api/extract.rs` (`PathQuery` `:154-158` deleted; `use serde::Deserialize;` `:13`).
+- Modify (client, builds `FsPath`): `crates/mindmount-client/src/endpoints/tree.rs` (`:17-20`,
+  `:32-36`), `crates/mindmount-client/src/endpoints/history.rs` (`:15-18`, `:31-40`),
+  `crates/mindmount-client/src/endpoints/admin.rs` (`:13-17`).
+- Modify: `crates/mindmount-cli/src/commands/files.rs` (`:141-146`),
+  `crates/mindmount-server/tests/it/client_routes.rs` (`:34-39`).
+- Test: `crates/mindmount-server/tests/it/errors.rs` (new test).
+- Temporary (never committed): `mod dump` in `crates/mindmount-server/src/openapi.rs` (as in P1).
 
 **Interfaces:**
 - Consumes: `NodeId` (N) in `VersionsQuery.node_id`.
 - Produces: `StatQuery<P = FsPath>`, `ListQuery<P = FsPath>`, `ChangesQuery<P = FsPath>`,
   `PathQuery<P = FsPath>`, `TreeQuery<P = FsPath>`, `VersionsQuery<P = FsPath>` (`path: P`, or
   `Option<P>` for `VersionsQuery`). The client's public API: `Client::tree(&TreeQuery)` now takes a
-  typed path. Removed: `agent_fs_server::api::extract::PathQuery`.
+  typed path. Removed: `mindmount_server::api::extract::PathQuery`.
 
 Behaviour pinned by existing tests: proto `wire::tests::every_query_field_has_its_wire_name`,
 `wire::tests::changes_query_encodes_its_time_range_and_op` (exact query strings); server
@@ -3972,7 +3972,7 @@ Behaviour pinned by existing tests: proto `wire::tests::every_query_field_has_it
 
 - [ ] **Step 2: Pin the `invalid_path` answer on every `?path=` route**
 
-Append to `crates/agent-fs-server/tests/it/errors.rs`:
+Append to `crates/mindmount-server/tests/it/errors.rs`:
 
 ```rust
 /// A `?path=` that is not a valid path answers `invalid_path` as JSON on every route that takes
@@ -4005,10 +4005,10 @@ async fn an_invalid_query_path_answers_invalid_path() {
 }
 ```
 
-Run: `cargo test -p agent-fs-server --test it -- errors::an_invalid_query_path_answers_invalid_path`
+Run: `cargo test -p mindmount-server --test it -- errors::an_invalid_query_path_answers_invalid_path`
 Expected: PASS.
 
-- [ ] **Step 3: Make the structs generic** (`crates/agent-fs-proto/src/wire.rs`)
+- [ ] **Step 3: Make the structs generic** (`crates/mindmount-proto/src/wire.rs`)
 
 Module doc, after the first paragraph:
 
@@ -4096,12 +4096,12 @@ The expected query strings do not change.
 | `api/admin.rs` (4) | `Query(query): Query<PathQuery>,` | `Query(query): Query<PathQuery<String>>,` |
 
 `api/admin.rs`: drop `PathQuery` from the `use super::extract::{..}` list and add `PathQuery` to
-its `agent_fs_proto::wire` import (or add `use agent_fs_proto::wire::PathQuery;`).
+its `mindmount_proto::wire` import (or add `use mindmount_proto::wire::PathQuery;`).
 `api/extract.rs`: delete the `PathQuery` struct and its doc line, and `use serde::Deserialize;`
 (nothing else in the file uses it). The handler bodies (`parse_query_path(&query.path)?`,
 `check_requested_path`) do not change.
 
-Check: `grep -rn "Query<\(Stat\|List\|Changes\|Path\|Tree\|Versions\)Query>" crates/agent-fs-server/src`
+Check: `grep -rn "Query<\(Stat\|List\|Changes\|Path\|Tree\|Versions\)Query>" crates/mindmount-server/src`
 prints nothing.
 
 - [ ] **Step 5: The client builds `FsPath`**
@@ -4121,10 +4121,10 @@ Check: `grep -rn "path: path.as_str().to_owned()" crates/` prints nothing.
 - [ ] **Step 6: Run**
 
 ```bash
-cargo test -p agent-fs-proto wire::
-cargo test -p agent-fs-client
-cargo test -p agent-fs-cli
-cargo test -p agent-fs-server --test it -- errors:: browse:: history:: tree:: acl:: anchors:: links:: client_routes::
+cargo test -p mindmount-proto wire::
+cargo test -p mindmount-client
+cargo test -p mindmount-cli
+cargo test -p mindmount-server --test it -- errors:: browse:: history:: tree:: acl:: anchors:: links:: client_routes::
 ```
 
 Expected: all pass.
@@ -4139,13 +4139,13 @@ Expected: all pass.
 - [ ] **Step 9: Commit**
 
 ```bash
-git add crates/agent-fs-proto/src/wire.rs \
-  crates/agent-fs-server/src/api/browse.rs crates/agent-fs-server/src/api/history.rs \
-  crates/agent-fs-server/src/api/search.rs crates/agent-fs-server/src/api/admin.rs \
-  crates/agent-fs-server/src/api/extract.rs \
-  crates/agent-fs-client/src/endpoints/tree.rs crates/agent-fs-client/src/endpoints/history.rs \
-  crates/agent-fs-client/src/endpoints/admin.rs crates/agent-fs-cli/src/commands/files.rs \
-  crates/agent-fs-server/tests/it/client_routes.rs crates/agent-fs-server/tests/it/errors.rs
+git add crates/mindmount-proto/src/wire.rs \
+  crates/mindmount-server/src/api/browse.rs crates/mindmount-server/src/api/history.rs \
+  crates/mindmount-server/src/api/search.rs crates/mindmount-server/src/api/admin.rs \
+  crates/mindmount-server/src/api/extract.rs \
+  crates/mindmount-client/src/endpoints/tree.rs crates/mindmount-client/src/endpoints/history.rs \
+  crates/mindmount-client/src/endpoints/admin.rs crates/mindmount-cli/src/commands/files.rs \
+  crates/mindmount-server/tests/it/client_routes.rs crates/mindmount-server/tests/it/errors.rs
 git commit -m "$(cat <<'EOF'
 refactor(proto): query structs take the path type, FsPath on the client
 
@@ -4165,11 +4165,11 @@ EOF
 ### Task P6: `Auth::Open(OpenIdentity)` cannot hold groups without a principal (CC-D05 Part A)
 
 **Files:**
-- Modify: `crates/agent-fs-client/src/auth.rs` (`Auth` `:9-20`, `open` / `open_as` `:22-45`,
+- Modify: `crates/mindmount-client/src/auth.rs` (`Auth` `:9-20`, `open` / `open_as` `:22-45`,
   `Debug` `:47-64`).
-- Modify: `crates/agent-fs-client/src/transport.rs` `Client::request` (`:200-212`).
-- Modify: `crates/agent-fs-client/src/lib.rs` (`:10`).
-- Modify: `crates/agent-fs-cli/src/mount.rs` test `a_token_file_wins_over_a_token` (`:166`).
+- Modify: `crates/mindmount-client/src/transport.rs` `Client::request` (`:200-212`).
+- Modify: `crates/mindmount-client/src/lib.rs` (`:10`).
+- Modify: `crates/mindmount-cli/src/mount.rs` test `a_token_file_wins_over_a_token` (`:166`).
 
 **Interfaces:**
 - Produces (client public API): `pub struct OpenIdentity { pub tenant: String, pub principal:
@@ -4181,7 +4181,7 @@ Behaviour pinned by existing tests: `transport::tests::each_auth_mode_sends_its_
 principal with groups, bearer, token file); the server's `client::` and `client_routes::`, the
 testkit and the mount tests use `Auth::open` / `open_as`.
 
-- [ ] **Step 1: Name the test.** `cargo test -p agent-fs-client --lib transport::tests::each_auth_mode_sends_its_headers`.
+- [ ] **Step 1: Name the test.** `cargo test -p mindmount-client --lib transport::tests::each_auth_mode_sends_its_headers`.
   Expected: PASS.
 
 - [ ] **Step 2: Split the identity** (`auth.rs`)
@@ -4192,7 +4192,7 @@ pub enum Auth {
     Bearer(String),
     /// A JWT read from this file: again when the file changes, and after a `401`.
     TokenFile(PathBuf),
-    /// Open mode (`AGENT_FS_AUTH_MODE=none`).
+    /// Open mode (`MINDMOUNT_AUTH_MODE=none`).
     Open(OpenIdentity),
 }
 
@@ -4258,21 +4258,21 @@ redacted; an open identity holds no secret).
             }
 ```
 
-- [ ] **Step 4: The CLI test matches the new variant** (`crates/agent-fs-cli/src/mount.rs`):
+- [ ] **Step 4: The CLI test matches the new variant** (`crates/mindmount-cli/src/mount.rs`):
   `Auth::Open { .. }` → `Auth::Open(_)`.
 
 Check: `grep -rn "Auth::Open {" crates/` prints nothing.
 
-- [ ] **Step 5: Run.** `cargo test -p agent-fs-client`; `cargo test -p agent-fs-server --test it -- client:: client_routes::`;
-  `cargo test -p agent-fs-mount --test it -- remote::`. Expected: all pass. Then
+- [ ] **Step 5: Run.** `cargo test -p mindmount-client`; `cargo test -p mindmount-server --test it -- client:: client_routes::`;
+  `cargo test -p mindmount-mount --test it -- remote::`. Expected: all pass. Then
   `cargo fmt --all --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test --workspace`;
   `docker/dev/linux-check.sh` (it compiles and tests `mount.rs`).
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/agent-fs-client/src/auth.rs crates/agent-fs-client/src/transport.rs \
-  crates/agent-fs-client/src/lib.rs crates/agent-fs-cli/src/mount.rs
+git add crates/mindmount-client/src/auth.rs crates/mindmount-client/src/transport.rs \
+  crates/mindmount-client/src/lib.rs crates/mindmount-cli/src/mount.rs
 git commit -m "$(cat <<'EOF'
 refactor(client): Auth::Open holds an OpenIdentity
 
@@ -4290,9 +4290,9 @@ EOF
 ### Task P7: the CLI dispatches API and local commands without `unreachable!` (R-client-cli-06)
 
 **Files:**
-- Modify: `crates/agent-fs-cli/src/commands/mod.rs` (new `ApiCommand` after `Respond`, `:33-36`;
+- Modify: `crates/mindmount-cli/src/commands/mod.rs` (new `ApiCommand` after `Respond`, `:33-36`;
   imports `:1`).
-- Modify: `crates/agent-fs-cli/src/main.rs`: `Command` (`:27-57`), `impl Command` (`:59-67`,
+- Modify: `crates/mindmount-cli/src/main.rs`: `Command` (`:27-57`), `impl Command` (`:59-67`,
   deleted), `main` (`:78-83`), `run` (`:93-112`), `run_local` (`:114-142`, replaced).
 
 **Interfaces:**
@@ -4304,12 +4304,12 @@ EOF
 Behaviour pinned by existing tests: `tests::cli_definition_is_valid`,
 `tests::connection_options_follow_the_subcommand`, the Linux-only mount parse tests in
 `main.rs`, `commands::*::tests` (JSON contracts), and the CLI integration tests in
-`crates/agent-fs-cli/tests/it/`. The help text has no test; Steps 1 and 5 diff it.
+`crates/mindmount-cli/tests/it/`. The help text has no test; Steps 1 and 5 diff it.
 
 - [ ] **Step 1: Save the help text**
 
 ```bash
-cargo run -q -p agent-fs-cli -- --help > $PWD/target/cli-help-before.txt
+cargo run -q -p mindmount-cli -- --help > $PWD/target/cli-help-before.txt
 ```
 
 - [ ] **Step 2: `ApiCommand`** (`commands/mod.rs`; `use clap::{Args, Subcommand};`)
@@ -4385,7 +4385,7 @@ async fn run(cli: Cli) -> ExitCode {
     match cli.command {
         Command::Api(command) => respond(command, connection, cli.json).await,
         Command::Serve { config } => local_outcome(
-            async { agent_fs_server::app::serve(Config::load(config.as_deref())?).await }.await,
+            async { mindmount_server::app::serve(Config::load(config.as_deref())?).await }.await,
         ),
         Command::Migrate(args) => local_outcome(args.run().await),
         Command::Keys { command } => local_outcome(command.run().await),
@@ -4425,26 +4425,26 @@ fn local_outcome(result: anyhow::Result<()>) -> ExitCode {
 
 The `#[cfg_attr(.., allow(unused_variables))]` on `connection` goes: the `Api` arm always uses it.
 
-Check: `grep -n "unreachable!\|unused_variables" crates/agent-fs-cli/src/main.rs` prints nothing.
+Check: `grep -n "unreachable!\|unused_variables" crates/mindmount-cli/src/main.rs` prints nothing.
 
 - [ ] **Step 5: Diff the help text**
 
 ```bash
-cargo run -q -p agent-fs-cli -- --help > $PWD/target/cli-help-after.txt
+cargo run -q -p mindmount-cli -- --help > $PWD/target/cli-help-after.txt
 diff target/cli-help-before.txt target/cli-help-after.txt
 ```
 
 Expected: no output. If clap orders the nested subcommands differently, add
 `#[command(display_order = ..)]` only to restore the old order, and diff again. Delete both files.
 
-- [ ] **Step 6: Run.** `cargo test -p agent-fs-cli`. Expected: all pass. Then
+- [ ] **Step 6: Run.** `cargo test -p mindmount-cli`. Expected: all pass. Then
   `cargo fmt --all --check`; `cargo clippy --all-targets -- -D warnings`; `cargo test --workspace`;
   `docker/dev/linux-check.sh` (the `Mount` arm and its parse tests are Linux-only).
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/agent-fs-cli/src/commands/mod.rs crates/agent-fs-cli/src/main.rs
+git add crates/mindmount-cli/src/commands/mod.rs crates/mindmount-cli/src/main.rs
 git commit -m "$(cat <<'EOF'
 refactor(cli): API commands are one nested enum, dispatched without unreachable!
 
@@ -4461,8 +4461,8 @@ EOF
 
 ### Section M: mount types and errors (tasks M1–M12)
 
-All paths are relative to the repo root `/Users/orlevi/work_dev/agent-fs`. Mount paths are under
-`crates/agent-fs-mount/`. Line numbers are those of `0ccdf13` (theme 2 merged). Sections E, N
+All paths are relative to the repo root `/Users/orlevi/work_dev/mindmount`. Mount paths are under
+`crates/mindmount-mount/`. Line numbers are those of `0ccdf13` (theme 2 merged). Sections E, N
 and P run before this section and move lines (N turns `Ino` into a newtype and adds `Fh`), and
 earlier tasks of this section move lines again: locate every edit by its quoted text, not by the
 number alone.
@@ -4470,10 +4470,10 @@ number alone.
 Commands used in this section:
 
 - core integration tests (need Docker; containers start automatically):
-  `cargo test -p agent-fs-mount --test it -- <module>::` (several modules after one `--`)
-- lib unit tests: `cargo test -p agent-fs-mount --lib -- <module>::`
+  `cargo test -p mindmount-mount --test it -- <module>::` (several modules after one `--`)
+- lib unit tests: `cargo test -p mindmount-mount --lib -- <module>::`
 - Linux-only `src/adapter.rs` / `src/runner.rs` and the CLI's `mount` feature:
-  `docker/dev/linux-check.sh` (clippy with `--features agent-fs-cli/mount`, the adapter and runner
+  `docker/dev/linux-check.sh` (clippy with `--features mindmount-cli/mount`, the adapter and runner
   unit tests, the CLI's `mount` tests, in a Linux container). Never build or mount natively on
   the Mac.
 - Every task ends with `cargo fmt --all`, then `cargo fmt --all --check`,
@@ -4484,7 +4484,7 @@ Commands used in this section:
 **Types from earlier sections.** The code below uses section N's `Ino(u64)` and `Fh(u64)`
 (`src/attr.rs`) wherever an inode or a handle number appears; N9 derives
 `Debug, Clone, Copy, PartialEq, Eq, Hash` on `Fh` (a `HashMap` key in M8). After N8 every mount
-ETag is `agent_fs_proto::ETag` (`EntryMeta.etag`, the write state's base,
+ETag is `mindmount_proto::ETag` (`EntryMeta.etag`, the write state's base,
 `base_etag_for(ino, Option<&ETag>) -> Option<ETag>`, `load_into(.., etag: &ETag, ..)`,
 `Client::append(.., if_match: &ETag, ..)`, `WriteCondition::IfMatch(ETag)`), and the files that
 hold one already import it; the snippets below are written with `ETag`. `ETag` has no `Default`.
@@ -4567,16 +4567,16 @@ ETag reads `.as_ref()`, `.cloned()` or `ETag` in the tree N8 left.
   the first save fails with `EIO` (`append buffer has no base version`). A save of an append
   buffer answered without an ETag marks the state lost (later calls `ESTALE`, one `EIO` line),
   as an append buffer whose saved bytes cannot leave the buffer already is; today the next
-  append's save fails with `EIO`. Both need a server that breaks the protocol: agent-fs always
+  append's save fails with `EIO`. Both need a server that breaks the protocol: mindmount always
   sends an ETag for a file. This is what makes "an append buffer always has a base" a type rule.
   Cost if wrong: a protocol-violating server sees a different errno, earlier.
-- Ruling (M4): new or longer lines in `/.agent-fs/errors` and the mount log (a cached copy that
+- Ruling (M4): new or longer lines in `/.mindmount/errors` and the mount log (a cached copy that
   cannot be read, a record without node/version/ETag, the shutdown cause, the cached-chunk
   cause) are observability, not behaviour: no errno, request or kernel answer changes. The
   errors file keeps its columns; only the free-text detail grows.
-- Ruling: no change to `docs/specs/2026-10-24-agent-fs-mount-design.md`, the README or
+- Ruling: no change to `docs/specs/2026-10-24-mindmount-mount-design.md`, the README or
   `docker/mount-e2e/known-pjdfstest-failures.txt`. No task changes what the kernel sees on the
-  agent-fs server (the M10 cases need a server that breaks the protocol), and the documents do
+  mindmount server (the M10 cases need a server that breaks the protocol), and the documents do
   not quote the log details M4 extends. Each task restates this.
 - Ruling: no new e2e test. No kernel path changes.
 
@@ -4604,7 +4604,7 @@ says how it keeps both.
   `Result<(), ConfigError>` and `ConfigError` is exported from the crate root (M5);
   `MountConfig::new(root, cache_dir, owner: EntryOwner)`, `MountConfig.owner` replaces
   `uid`/`gid`, `runner::process_owner() -> EntryOwner`, `EntryOwner` exported (M12).
-- `crates/agent-fs-cli/src/mount.rs` is edited in M5 (line 73, `config.apply(settings)?`) and
+- `crates/mindmount-cli/src/mount.rs` is edited in M5 (line 73, `config.apply(settings)?`) and
   M12 (lines 58–64 and the test at 115–116). Section T (CLI errors) must not also rewrite those
   lines; if T runs after M, it sees the new text.
 - If section P adds a `PathError` variant, M1's `From<PathError> for Errno` must list it (the
@@ -4617,16 +4617,16 @@ says how it keeps both.
 ### Task M1: errno conversions are `From` impls (R-mount-rest-07)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/errno.rs:1-2` (imports), after `:128` (new impls), tests
+- Modify: `crates/mindmount-mount/src/errno.rs:1-2` (imports), after `:128` (new impls), tests
   `:130-279`
-- Modify: `crates/agent-fs-mount/src/names.rs:102-110` (remove `join_errno`), `:170-176` (remove
+- Modify: `crates/mindmount-mount/src/names.rs:102-110` (remove `join_errno`), `:170-176` (remove
   its test)
-- Modify: `crates/agent-fs-mount/src/core/mod.rs:42`, `:233-235`
-- Modify: `crates/agent-fs-mount/src/core/dir.rs:9`, `:188`
-- Modify: `crates/agent-fs-mount/src/core/namespace.rs:8`, `:22`, `:165`
-- Modify: `crates/agent-fs-mount/src/core/write/open.rs:19`, `:35`
-- Modify: `crates/agent-fs-mount/src/core/write/mod.rs:67-75` (`buffer_failure`)
-- Modify: `crates/agent-fs-mount/src/adapter.rs:78-80` (`fuse_errno`) and its 9 calls `:163-248`
+- Modify: `crates/mindmount-mount/src/core/mod.rs:42`, `:233-235`
+- Modify: `crates/mindmount-mount/src/core/dir.rs:9`, `:188`
+- Modify: `crates/mindmount-mount/src/core/namespace.rs:8`, `:22`, `:165`
+- Modify: `crates/mindmount-mount/src/core/write/open.rs:19`, `:35`
+- Modify: `crates/mindmount-mount/src/core/write/mod.rs:67-75` (`buffer_failure`)
+- Modify: `crates/mindmount-mount/src/adapter.rs:78-80` (`fuse_errno`) and its 9 calls `:163-248`
 
 **Interfaces:**
 - Produces: `impl From<PathError> for Errno`, `impl From<&std::io::Error> for Errno`
@@ -4643,14 +4643,14 @@ change, no behaviour changes (same errno for every input).
     failures map through `buffer_failure`).
   - `adapter::tests` (run by `linux-check.sh`).
 
-  Run: `cargo test -p agent-fs-mount --lib -- names:: errno::`, then
-  `cargo test -p agent-fs-mount --test it -- namespace:: write::`. Expected: all pass.
+  Run: `cargo test -p mindmount-mount --lib -- names:: errno::`, then
+  `cargo test -p mindmount-mount --test it -- namespace:: write::`. Expected: all pass.
 
 - [ ] **Step 2: Add the impls in `src/errno.rs`.** Imports, before:
 
 ```rust
-use agent_fs_client::ClientError;
-use agent_fs_proto::error::{ApiError, ErrorCode};
+use mindmount_client::ClientError;
+use mindmount_proto::error::{ApiError, ErrorCode};
 ```
 
   after:
@@ -4658,9 +4658,9 @@ use agent_fs_proto::error::{ApiError, ErrorCode};
 ```rust
 use std::io;
 
-use agent_fs_client::ClientError;
-use agent_fs_proto::error::{ApiError, ErrorCode};
-use agent_fs_proto::path::PathError;
+use mindmount_client::ClientError;
+use mindmount_proto::error::{ApiError, ErrorCode};
+use mindmount_proto::path::PathError;
 ```
 
   After `is_not_found` (before `#[cfg(test)]`):
@@ -4698,7 +4698,7 @@ impl From<&io::Error> for Errno {
 ```rust
     #[test]
     fn long_and_invalid_joins_map_to_errnos() {
-        use agent_fs_proto::path::FsPath;
+        use mindmount_proto::path::FsPath;
         let error = FsPath::root().join(&"x".repeat(256)).unwrap_err();
         assert_eq!(Errno::from(error), Errno::ENAMETOOLONG);
         let error = FsPath::root().join("..").unwrap_err();
@@ -4778,19 +4778,19 @@ impl From<Errno> for FuseErrno {
         self.error(errno.into());
 ```
 
-  After: `grep -n "fuse_errno" crates/agent-fs-mount/src/adapter.rs` returns nothing.
+  After: `grep -n "fuse_errno" crates/mindmount-mount/src/adapter.rs` returns nothing.
 
-- [ ] **Step 7: Run.** `cargo test -p agent-fs-mount --lib -- names:: errno::`, then
-  `cargo test -p agent-fs-mount --test it -- namespace:: write:: dirs::`. Then the full checks
+- [ ] **Step 7: Run.** `cargo test -p mindmount-mount --lib -- names:: errno::`, then
+  `cargo test -p mindmount-mount --test it -- namespace:: write:: dirs::`. Then the full checks
   (fmt, clippy, `cargo test --workspace`, `docker/dev/linux-check.sh`). Expected: all pass.
 
 - [ ] **Step 8: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/errno.rs crates/agent-fs-mount/src/names.rs \
-  crates/agent-fs-mount/src/core/mod.rs crates/agent-fs-mount/src/core/dir.rs \
-  crates/agent-fs-mount/src/core/namespace.rs crates/agent-fs-mount/src/core/write/open.rs \
-  crates/agent-fs-mount/src/core/write/mod.rs crates/agent-fs-mount/src/adapter.rs
+git add crates/mindmount-mount/src/errno.rs crates/mindmount-mount/src/names.rs \
+  crates/mindmount-mount/src/core/mod.rs crates/mindmount-mount/src/core/dir.rs \
+  crates/mindmount-mount/src/core/namespace.rs crates/mindmount-mount/src/core/write/open.rs \
+  crates/mindmount-mount/src/core/write/mod.rs crates/mindmount-mount/src/adapter.rs
 git commit -m "refactor(mount): errno conversions are From impls
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -4801,7 +4801,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M2: `Respond` names its value as an associated type (R-mount-rest-08)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/adapter.rs:49-61` (`respond`), `:137-151` (trait),
+- Modify: `crates/mindmount-mount/src/adapter.rs:49-61` (`respond`), `:137-151` (trait),
   `:153-246` (9 impls)
 
 **Interfaces:**
@@ -4888,7 +4888,7 @@ impl Respond for ReplyAttr {
 - [ ] **Step 6: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/adapter.rs
+git add crates/mindmount-mount/src/adapter.rs
 git commit -m "refactor(mount): Respond names its value as an associated type
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -4899,13 +4899,13 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M3: error-log operation names are one enum (R-mount-core-08, R-mount-rest-03)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/errno.rs:42-83` (new `LoggedOp` after `impl Op`), label
+- Modify: `crates/mindmount-mount/src/errno.rs:42-83` (new `LoggedOp` after `impl Op`), label
   test `:246-265`
-- Modify: `crates/agent-fs-mount/src/status.rs:10`, `:38-49` (`record`), tests `:99-155`
-- Modify: `crates/agent-fs-mount/src/core/mod.rs:501-507` (`log_failure`)
-- Modify: `crates/agent-fs-mount/src/core/write/mod.rs:69-75` (`"buffer"`), `:92-97` (`"write"`)
-- Modify: `crates/agent-fs-mount/src/core/write/release.rs:102-104`, `:133-135` (`"release"`)
-- Modify: `crates/agent-fs-mount/src/core/shutdown.rs:78-84` (`"shutdown"`)
+- Modify: `crates/mindmount-mount/src/status.rs:10`, `:38-49` (`record`), tests `:99-155`
+- Modify: `crates/mindmount-mount/src/core/mod.rs:501-507` (`log_failure`)
+- Modify: `crates/mindmount-mount/src/core/write/mod.rs:69-75` (`"buffer"`), `:92-97` (`"write"`)
+- Modify: `crates/mindmount-mount/src/core/write/release.rs:102-104`, `:133-135` (`"release"`)
+- Modify: `crates/mindmount-mount/src/core/shutdown.rs:78-84` (`"shutdown"`)
 
 **Interfaces:**
 - Produces: `pub enum LoggedOp { Request(Op), Buffer, Write, Release, Shutdown }` with
@@ -4919,8 +4919,8 @@ change; every label string stays the same (pinned by the extended test).
   `errno::tests::labels_are_the_logged_operation_names` (11 request labels);
   `write::a_write_to_a_released_handle_is_discarded_and_logged_once` (`write`),
   `failures::shutdown_reports_what_it_could_not_save_and_keeps_the_buffer` (`shutdown /stuck.txt`),
-  the `status::tests` module. Run: `cargo test -p agent-fs-mount --lib -- errno:: status::`,
-  `cargo test -p agent-fs-mount --test it -- write:: failures::`. Expected: all pass.
+  the `status::tests` module. Run: `cargo test -p mindmount-mount --lib -- errno:: status::`,
+  `cargo test -p mindmount-mount --test it -- write:: failures::`. Expected: all pass.
 
 - [ ] **Step 2: Add `LoggedOp`** in `src/errno.rs`, after `impl Op { .. }`:
 
@@ -5009,19 +5009,19 @@ impl From<Op> for LoggedOp {
   Add `LoggedOp` to the `crate::errno` imports of `write/mod.rs`, `write/release.rs`
   (`use crate::errno::{Errno, LoggedOp};`) and `shutdown.rs`.
 
-  After: `grep -rnE 'errors\s*\.record\("' crates/agent-fs-mount/src` and
-  `grep -rn '\.record("' crates/agent-fs-mount/src` return nothing.
+  After: `grep -rnE 'errors\s*\.record\("' crates/mindmount-mount/src` and
+  `grep -rn '\.record("' crates/mindmount-mount/src` return nothing.
 
-- [ ] **Step 5: Run.** `cargo test -p agent-fs-mount --lib -- errno:: status::`, then
-  `cargo test -p agent-fs-mount --test it -- write:: failures:: append::`, then the full checks.
+- [ ] **Step 5: Run.** `cargo test -p mindmount-mount --lib -- errno:: status::`, then
+  `cargo test -p mindmount-mount --test it -- write:: failures:: append::`, then the full checks.
   Expected: all pass.
 
 - [ ] **Step 6: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/errno.rs crates/agent-fs-mount/src/status.rs \
-  crates/agent-fs-mount/src/core/mod.rs crates/agent-fs-mount/src/core/write/mod.rs \
-  crates/agent-fs-mount/src/core/write/release.rs crates/agent-fs-mount/src/core/shutdown.rs
+git add crates/mindmount-mount/src/errno.rs crates/mindmount-mount/src/status.rs \
+  crates/mindmount-mount/src/core/mod.rs crates/mindmount-mount/src/core/write/mod.rs \
+  crates/mindmount-mount/src/core/write/release.rs crates/mindmount-mount/src/core/shutdown.rs
 git commit -m "refactor(mount): error-log operation names are one enum
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -5032,16 +5032,16 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M4: mount failures keep their cause in the log (R-mount-core-05)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/core/read.rs:80-101` (`read`, whole branch), `:263-284`
+- Modify: `crates/mindmount-mount/src/core/read.rs:80-101` (`read`, whole branch), `:263-284`
   (`open_ranged`), `:332-343` (`chunk_piece`), `:404-413` (`cache_chunk_in_background`),
   `:415-419` (`cached_chunk`), `:485-506` (`unreadable_cached_chunk`, `read_at`); new test module
-- Modify: `crates/agent-fs-mount/src/core/write/mod.rs` (new `etag_of` and constant), `:179`
+- Modify: `crates/mindmount-mount/src/core/write/mod.rs` (new `etag_of` and constant), `:179`
   (`truncate_closed_file`)
-- Modify: `crates/agent-fs-mount/src/core/write/open.rs:202` (`new_write_state`)
-- Modify: `crates/agent-fs-mount/src/core/write/upload.rs:255-275` (`cache_saved`)
-- Modify: `crates/agent-fs-mount/src/core/prefetcher.rs:286-296` (`cache_inline_content`)
-- Modify: `crates/agent-fs-mount/src/core/shutdown.rs:12`, `:44-58`, `:78-84`
-- Modify: `crates/agent-fs-mount/tests/it/failures.rs:128-154` (two asserts)
+- Modify: `crates/mindmount-mount/src/core/write/open.rs:202` (`new_write_state`)
+- Modify: `crates/mindmount-mount/src/core/write/upload.rs:255-275` (`cache_saved`)
+- Modify: `crates/mindmount-mount/src/core/prefetcher.rs:286-296` (`cache_inline_content`)
+- Modify: `crates/mindmount-mount/src/core/shutdown.rs:12`, `:44-58`, `:78-84`
+- Modify: `crates/mindmount-mount/tests/it/failures.rs:128-154` (two asserts)
 
 **Interfaces:**
 - Changes: `pub(crate) fn read_at(file: &std::fs::File, offset: u64, size: u32) -> io::Result<Bytes>`
@@ -5068,7 +5068,7 @@ log details grow (Ruling M4 in the Notes).
   - Shutdown: `failures::shutdown_reports_what_it_could_not_save_and_keeps_the_buffer`,
     `failures::shutdown_gives_up_at_the_deadline_while_a_flush_hangs`.
 
-  Run: `cargo test -p agent-fs-mount --test it -- read_small:: read_large:: write:: append:: prefetch:: failures::`.
+  Run: `cargo test -p mindmount-mount --test it -- read_small:: read_large:: write:: append:: prefetch:: failures::`.
   Expected: all pass.
 
 - [ ] **Step 2: Pin the new rules first** (they fail before Steps 3–8).
@@ -5240,7 +5240,7 @@ const RECORD_WITHOUT_ETAG: &str = "record has no ETag";
     }
 ```
 
-  (add `use agent_fs_proto::types::EntryMeta;`). The two sites, before → after
+  (add `use mindmount_proto::types::EntryMeta;`). The two sites, before → after
   (`write/mod.rs:179` in `truncate_closed_file`, `write/open.rs:202` in `new_write_state`):
 
 ```rust
@@ -5376,17 +5376,17 @@ const SAVE_PANICKED: &str = "the save panicked";
     }
 ```
 
-- [ ] **Step 8: Run.** `cargo test -p agent-fs-mount --lib -- core::`, then
-  `cargo test -p agent-fs-mount --test it -- read_small:: read_large:: write:: append:: prefetch:: failures::`,
+- [ ] **Step 8: Run.** `cargo test -p mindmount-mount --lib -- core::`, then
+  `cargo test -p mindmount-mount --test it -- read_small:: read_large:: write:: append:: prefetch:: failures::`,
   then the full checks. Expected: all pass, including the three new assertions.
 
 - [ ] **Step 9: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/core/read.rs crates/agent-fs-mount/src/core/write/mod.rs \
-  crates/agent-fs-mount/src/core/write/open.rs crates/agent-fs-mount/src/core/write/upload.rs \
-  crates/agent-fs-mount/src/core/prefetcher.rs crates/agent-fs-mount/src/core/shutdown.rs \
-  crates/agent-fs-mount/tests/it/failures.rs
+git add crates/mindmount-mount/src/core/read.rs crates/mindmount-mount/src/core/write/mod.rs \
+  crates/mindmount-mount/src/core/write/open.rs crates/mindmount-mount/src/core/write/upload.rs \
+  crates/mindmount-mount/src/core/prefetcher.rs crates/mindmount-mount/src/core/shutdown.rs \
+  crates/mindmount-mount/tests/it/failures.rs
 git commit -m "refactor(mount): mount failures keep their cause in the log
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -5397,15 +5397,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M5: `MountConfig::apply` returns a typed error (R-mount-rest-05, R-mount-rest-06 narrowed, PR #3 item 3)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/config.rs:1-7` (imports), `:95-144` (`apply`,
+- Modify: `crates/mindmount-mount/src/config.rs:1-7` (imports), `:95-144` (`apply`,
   `greater_than_zero`), `:146-160` (`MountSettings` field docs), tests `:170-221`
-- Modify: `crates/agent-fs-mount/src/lib.rs:27` (export)
-- Modify: `crates/agent-fs-cli/src/mount.rs:73`
+- Modify: `crates/mindmount-mount/src/lib.rs:27` (export)
+- Modify: `crates/mindmount-cli/src/mount.rs:73`
 
 **Interfaces:**
 - Produces: `pub enum ConfigError { Zero(&'static str), RangeChunkTooLarge, RejectedNames(globset::Error) }`
   with `Display`, `std::error::Error`, `From<globset::Error>`; exported as
-  `agent_fs_mount::ConfigError`.
+  `mindmount_mount::ConfigError`.
 - Changes: `MountConfig::apply(&mut self, settings: MountSettings) -> Result<(), ConfigError>`.
 
 Lock order and requests: not involved (config load). Spec/README: no change. The accepted values
@@ -5417,7 +5417,7 @@ as `e.to_string()` gave before), so the CLI prints the same `Error: ...` line.
   `config::tests::settings_override_and_reject_zero_ttl` (both compare message text today),
   `config::tests::defaults_match_the_spec`; the CLI's
   `mount::tests::a_settings_file_tunes_the_config_and_rejects_unknown_keys` (linux-check).
-  Run: `cargo test -p agent-fs-mount --lib -- config::`. Expected: pass.
+  Run: `cargo test -p mindmount-mount --lib -- config::`. Expected: pass.
 
 - [ ] **Step 2: Add `ConfigError`** in `src/config.rs` (imports: add `use std::fmt;`), after the
   constants:
@@ -5639,7 +5639,7 @@ pub struct MountSettings {
 - [ ] **Step 6: Export and use it.** `src/lib.rs:27`:
   `pub use config::{MountConfig, MountSettings};` →
   `pub use config::{ConfigError, MountConfig, MountSettings};`.
-  `crates/agent-fs-cli/src/mount.rs:73`, before → after:
+  `crates/mindmount-cli/src/mount.rs:73`, before → after:
 
 ```rust
         config.apply(settings).map_err(anyhow::Error::msg)?;
@@ -5649,15 +5649,15 @@ pub struct MountSettings {
         config.apply(settings)?;
 ```
 
-- [ ] **Step 7: Run.** `cargo test -p agent-fs-mount --lib -- config::`, then
+- [ ] **Step 7: Run.** `cargo test -p mindmount-mount --lib -- config::`, then
   `docker/dev/linux-check.sh` (builds and tests the CLI's `mount` feature), then fmt, clippy,
   `cargo test --workspace`. Expected: all pass.
 
 - [ ] **Step 8: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/config.rs crates/agent-fs-mount/src/lib.rs \
-  crates/agent-fs-cli/src/mount.rs
+git add crates/mindmount-mount/src/config.rs crates/mindmount-mount/src/lib.rs \
+  crates/mindmount-cli/src/mount.rs
 git commit -m "refactor(mount): MountConfig::apply returns a typed ConfigError
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -5668,7 +5668,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M6: the token expiry is read through a typed claim (R-mount-rest-14)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/status.rs:1-10` (imports), `:84-93` (`token_expiry`)
+- Modify: `crates/mindmount-mount/src/status.rs:1-10` (imports), `:84-93` (`token_expiry`)
 
 **Interfaces:**
 - Produces (private): `struct ExpiryClaim { exp: i64 }` (`#[derive(Deserialize)]`).
@@ -5678,7 +5678,7 @@ Lock order and requests: not involved. Spec/README: no change. Behaviour: the sa
 
 - [ ] **Step 1: Name the tests that pin the behaviour.** `status::tests::reads_the_token_expiry`,
   `failures::the_status_file_shows_the_token_expiry`. Run:
-  `cargo test -p agent-fs-mount --lib -- status::`. Expected: pass.
+  `cargo test -p mindmount-mount --lib -- status::`. Expected: pass.
 
 - [ ] **Step 2: Change `token_expiry`.** Add `use serde::Deserialize;` to the imports and, above
   `token_expiry`:
@@ -5705,14 +5705,14 @@ struct ExpiryClaim {
     DateTime::from_timestamp(claim.exp, 0)
 ```
 
-- [ ] **Step 3: Run.** `cargo test -p agent-fs-mount --lib -- status::`, then
-  `cargo test -p agent-fs-mount --test it -- failures::`, then the full checks. Expected: all
+- [ ] **Step 3: Run.** `cargo test -p mindmount-mount --lib -- status::`, then
+  `cargo test -p mindmount-mount --test it -- failures::`, then the full checks. Expected: all
   pass.
 
 - [ ] **Step 4: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/status.rs
+git add crates/mindmount-mount/src/status.rs
 git commit -m "refactor(mount): read the token expiry through a typed claim
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -5723,7 +5723,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M7: the root-refresh flag is cleared by a guard (R-mount-core-10)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/core/lookup.rs:1` (imports), `:113-123`
+- Modify: `crates/mindmount-mount/src/core/lookup.rs:1` (imports), `:113-123`
   (`refresh_root_in_background`), new guard type, new test module
 
 **Interfaces:**
@@ -5741,7 +5741,7 @@ pair is still a correct "at most one" claim).
   `failures::the_root_answers_at_once_while_the_server_is_known_to_be_down`,
   `failures::the_root_keeps_answering_at_once_long_after_the_failure`,
   `failures::the_root_and_the_status_file_stay_reachable_while_the_server_is_down`. Run:
-  `cargo test -p agent-fs-mount --test it -- failures::`. Expected: pass.
+  `cargo test -p mindmount-mount --test it -- failures::`. Expected: pass.
 
 - [ ] **Step 2: Pin the new rule.** Add to the end of `src/core/lookup.rs`:
 
@@ -5819,14 +5819,14 @@ impl Drop for RefreshingRoot {
     }
 ```
 
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-mount --lib -- core::lookup::`, then
-  `cargo test -p agent-fs-mount --test it -- failures:: lookup::`, then the full checks.
+- [ ] **Step 4: Run.** `cargo test -p mindmount-mount --lib -- core::lookup::`, then
+  `cargo test -p mindmount-mount --test it -- failures:: lookup::`, then the full checks.
   Expected: all pass.
 
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/core/lookup.rs
+git add crates/mindmount-mount/src/core/lookup.rs
 git commit -m "refactor(mount): clear the root-refresh flag with a guard
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -5837,15 +5837,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M8: the shared tables own their mutexes (R-mount-core-01, theme 2 `Handles` deferral)
 
 **Files:**
-- Create: `crates/agent-fs-mount/src/core/tables.rs`
-- Modify: `crates/agent-fs-mount/src/core/mod.rs:1-49` (module, imports), `:65-89` (`Inner`),
+- Create: `crates/mindmount-mount/src/core/tables.rs`
+- Modify: `crates/mindmount-mount/src/core/mod.rs:1-49` (module, imports), `:65-89` (`Inner`),
   `:134-155` (`MountCore::new`), `:249-264` (`new_fh`, `insert_handle`, `handle`), and every
   `inodes`/`meta` lock below
-- Modify: `crates/agent-fs-mount/src/core/prefetcher.rs:7`, `:15`, `:168-178` (`install`)
-- Modify: `crates/agent-fs-mount/src/core/dir.rs:62-99` (`opendir` tail, `readdir_each`,
+- Modify: `crates/mindmount-mount/src/core/prefetcher.rs:7`, `:15`, `:168-178` (`install`)
+- Modify: `crates/mindmount-mount/src/core/dir.rs:62-99` (`opendir` tail, `readdir_each`,
   `releasedir`)
-- Modify: `crates/agent-fs-mount/src/core/read.rs:106` (`release`)
-- Modify: `crates/agent-fs-mount/src/core/write/release.rs:79`
+- Modify: `crates/mindmount-mount/src/core/read.rs:106` (`release`)
+- Modify: `crates/mindmount-mount/src/core/write/release.rs:79`
 - Sweep (`.lock().unwrap()` → `.lock()` on `inodes`/`meta`): `core/mod.rs` (13 sites, tests
   included), `core/dir.rs` (6), `core/namespace.rs` (9), `core/own_changes.rs` (5),
   `core/lookup.rs` (3), `core/read.rs` (2), `core/prefetcher.rs` (1 + `install`),
@@ -5869,8 +5869,8 @@ lock is still taken before the metadata lock in `install`, now stated on `Metada
 none. Spec/README: no change, no behaviour change.
 
 - [ ] **Step 1: Name the tests that pin the behaviour.** The whole mount suite: every core path
-  takes these locks. Run before: `cargo test -p agent-fs-mount --lib`, then
-  `cargo test -p agent-fs-mount --test it`. Expected: all pass.
+  takes these locks. Run before: `cargo test -p mindmount-mount --lib`, then
+  `cargo test -p mindmount-mount --test it`. Expected: all pass.
 
 - [ ] **Step 2: Create `src/core/tables.rs`:**
 
@@ -6131,26 +6131,26 @@ self.inner.inodes.lock().find(&path)
 
 ```bash
 perl -0pi -e 's/\.(inodes|meta)(\s*)\.lock\(\)\s*\.unwrap\(\)/.$1$2.lock()/g' \
-  crates/agent-fs-mount/src/core/*.rs crates/agent-fs-mount/src/core/write/*.rs
+  crates/mindmount-mount/src/core/*.rs crates/mindmount-mount/src/core/write/*.rs
 cargo fmt --all
 ```
 
   (`src/notify.rs` has its own `inodes: Mutex<Vec<Ino>>` and is not in the list; it stays.)
-  After: `grep -rnPzo '\.(inodes|meta|handles|dirs)\s*\.lock\(\)\s*\.unwrap\(\)' crates/agent-fs-mount/src/core`
+  After: `grep -rnPzo '\.(inodes|meta|handles|dirs)\s*\.lock\(\)\s*\.unwrap\(\)' crates/mindmount-mount/src/core`
   returns nothing, and the crate compiles (a leftover `.unwrap()` on a `MutexGuard` does not).
 
-- [ ] **Step 7: Run.** `cargo test -p agent-fs-mount --lib`, then
-  `cargo test -p agent-fs-mount --test it`, then the full checks (including
+- [ ] **Step 7: Run.** `cargo test -p mindmount-mount --lib`, then
+  `cargo test -p mindmount-mount --test it`, then the full checks (including
   `docker/dev/linux-check.sh`). Expected: all pass.
 
 - [ ] **Step 8: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/core/tables.rs crates/agent-fs-mount/src/core/mod.rs \
-  crates/agent-fs-mount/src/core/prefetcher.rs crates/agent-fs-mount/src/core/dir.rs \
-  crates/agent-fs-mount/src/core/read.rs crates/agent-fs-mount/src/core/namespace.rs \
-  crates/agent-fs-mount/src/core/own_changes.rs crates/agent-fs-mount/src/core/lookup.rs \
-  crates/agent-fs-mount/src/core/write/open.rs crates/agent-fs-mount/src/core/write/release.rs
+git add crates/mindmount-mount/src/core/tables.rs crates/mindmount-mount/src/core/mod.rs \
+  crates/mindmount-mount/src/core/prefetcher.rs crates/mindmount-mount/src/core/dir.rs \
+  crates/mindmount-mount/src/core/read.rs crates/mindmount-mount/src/core/namespace.rs \
+  crates/mindmount-mount/src/core/own_changes.rs crates/mindmount-mount/src/core/lookup.rs \
+  crates/mindmount-mount/src/core/write/open.rs crates/mindmount-mount/src/core/write/release.rs
 git commit -m "refactor(mount): the shared tables own their mutexes
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -6161,17 +6161,17 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M9: `WriteState` has named starting points and private fields (R-mount-core-03, part 1; theme 2 deferral)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/buffer.rs:241-310` (`WriteState` fields, `new`,
+- Modify: `crates/mindmount-mount/src/buffer.rs:241-310` (`WriteState` fields, `new`,
   `start_append`), tests `:709-858`
-- Modify: `crates/agent-fs-mount/src/core/write/open.rs:44-50`, `:86-105`, `:163-169`,
+- Modify: `crates/mindmount-mount/src/core/write/open.rs:44-50`, `:86-105`, `:163-169`,
   `:189-211`
-- Modify: `crates/agent-fs-mount/src/core/write/mod.rs:148`, `:160`, `:177-182`, `:196`,
+- Modify: `crates/mindmount-mount/src/core/write/mod.rs:148`, `:160`, `:177-182`, `:196`,
   `:208-209`, `:243`
-- Modify: `crates/agent-fs-mount/src/core/write/upload.rs:86`, `:92`, `:136`, `:158`,
+- Modify: `crates/mindmount-mount/src/core/write/upload.rs:86`, `:92`, `:136`, `:158`,
   `:188-192`, `:241`, `:245`, `:250`, `:273`
-- Modify: `crates/agent-fs-mount/src/core/write/release.rs:91-94`
-- Modify: `crates/agent-fs-mount/src/core/mod.rs:446-447` (`install_write`)
-- Modify: `crates/agent-fs-mount/src/core/file_table.rs:223` (test fixture)
+- Modify: `crates/mindmount-mount/src/core/write/release.rs:91-94`
+- Modify: `crates/mindmount-mount/src/core/mod.rs:446-447` (`install_write`)
+- Modify: `crates/mindmount-mount/src/core/file_table.rs:223` (test fixture)
 
 **Interfaces:**
 - Produces (`impl WriteState`, `pub`, in the `pub(crate)` module `buffer`):
@@ -6201,8 +6201,8 @@ old `new` plus its patch-ups produced).
   - Handle counting: `namespace::an_unlinked_files_state_is_dropped_once_nothing_uses_it`,
     `write::a_write_to_a_released_handle_is_discarded_and_logged_once`.
 
-  Run: `cargo test -p agent-fs-mount --lib -- buffer:: core::file_table::`, then
-  `cargo test -p agent-fs-mount --test it -- write:: append:: namespace::`. Expected: pass.
+  Run: `cargo test -p mindmount-mount --lib -- buffer:: core::file_table::`, then
+  `cargo test -p mindmount-mount --test it -- write:: append:: namespace::`. Expected: pass.
 
 - [ ] **Step 2: Fields private, named constructors.** `src/buffer.rs`, before:
 
@@ -6321,7 +6321,7 @@ pub struct WriteState {
     }
 ```
 
-  Delete `pub fn start_append(..)` (`:305-310`). Add `use agent_fs_client::WriteCondition;` to
+  Delete `pub fn start_append(..)` (`:305-310`). Add `use mindmount_client::WriteCondition;` to
   `buffer.rs`. `mark_saved` keeps setting `self.on_server = true; self.base_etag = etag;` (the
   fields are private now, the method is the only writer).
 
@@ -6405,7 +6405,7 @@ pub struct WriteState {
         let condition = state.save_condition();
 ```
 
-    (drop `WriteCondition` from the `agent_fs_client` import if now unused).
+    (drop `WriteCondition` from the `mindmount_client` import if now unused).
   - `core/write/release.rs` `release_write` (`:91-94`), before:
 
 ```rust
@@ -6441,7 +6441,7 @@ pub struct WriteState {
     with `let mut state = appending(&dir, N);` (`:810-812`, `:825-827`, `:836-838`).
     `file_table.rs:223`: `WriteState::new(INO, ..)` → `WriteState::on_server(INO, ..)`.
 
-  After: `grep -rnE "WriteState::new|start_append|\.handles \+=|state\.ino\b[^(]|\.on_server\b|\.base_etag\b[^(]" crates/agent-fs-mount/src`
+  After: `grep -rnE "WriteState::new|start_append|\.handles \+=|state\.ino\b[^(]|\.on_server\b|\.base_etag\b[^(]" crates/mindmount-mount/src`
   returns only the private uses inside `src/buffer.rs`.
 
 - [ ] **Step 4: Pin the handle count.** Add to `buffer.rs` tests:
@@ -6457,17 +6457,17 @@ pub struct WriteState {
     }
 ```
 
-- [ ] **Step 5: Run.** `cargo test -p agent-fs-mount --lib -- buffer:: core::`, then
-  `cargo test -p agent-fs-mount --test it -- write:: append:: namespace:: failures::`, then the
+- [ ] **Step 5: Run.** `cargo test -p mindmount-mount --lib -- buffer:: core::`, then
+  `cargo test -p mindmount-mount --test it -- write:: append:: namespace:: failures::`, then the
   full checks. Expected: all pass.
 
 - [ ] **Step 6: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/buffer.rs crates/agent-fs-mount/src/core/write/open.rs \
-  crates/agent-fs-mount/src/core/write/mod.rs crates/agent-fs-mount/src/core/write/upload.rs \
-  crates/agent-fs-mount/src/core/write/release.rs crates/agent-fs-mount/src/core/mod.rs \
-  crates/agent-fs-mount/src/core/file_table.rs
+git add crates/mindmount-mount/src/buffer.rs crates/mindmount-mount/src/core/write/open.rs \
+  crates/mindmount-mount/src/core/write/mod.rs crates/mindmount-mount/src/core/write/upload.rs \
+  crates/mindmount-mount/src/core/write/release.rs crates/mindmount-mount/src/core/mod.rs \
+  crates/mindmount-mount/src/core/file_table.rs
 git commit -m "refactor(mount): WriteState has named starting points and private fields
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -6478,14 +6478,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M10: the save base lives in the buffer mode (R-mount-core-02, R-mount-core-03 part 2)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/buffer.rs:174-180` (`BufferMode`), `WriteState` (fields,
+- Modify: `crates/mindmount-mount/src/buffer.rs:174-180` (`BufferMode`), `WriteState` (fields,
   constructors from M9, `size`, `mode`, `replace_with_whole`, `rebase_append`, `mark_saved`,
   `base_etag`, `save_condition`, `write_at`, `truncate`), tests
-- Modify: `crates/agent-fs-mount/src/core/write/mod.rs:25` (`APPEND_WITHOUT_BASE`), `:89-108`
+- Modify: `crates/mindmount-mount/src/core/write/mod.rs:25` (`APPEND_WITHOUT_BASE`), `:89-108`
   (`write`), `:142-164` (`truncate_buffer`), `:200-224` (`switch_to_whole`)
-- Modify: `crates/agent-fs-mount/src/core/write/open.rs:196-200` (append branch of
+- Modify: `crates/mindmount-mount/src/core/write/open.rs:196-200` (append branch of
   `new_write_state`)
-- Modify: `crates/agent-fs-mount/src/core/write/upload.rs:15`, `:106-147` (`upload_once`),
+- Modify: `crates/mindmount-mount/src/core/write/upload.rs:15`, `:106-147` (`upload_once`),
   `:149-177` (`send_append`), `:179-209` (`send_whole`), `:211-253` (`after_upload`)
 
 **Interfaces:**
@@ -6523,8 +6523,8 @@ that sends a file record or save answer without an ETag).
     first upload).
   - `buffer::tests` (mode transitions).
 
-  Run: `cargo test -p agent-fs-mount --lib -- buffer::`, then
-  `cargo test -p agent-fs-mount --test it -- append:: write:: namespace::`. Expected: pass.
+  Run: `cargo test -p mindmount-mount --lib -- buffer::`, then
+  `cargo test -p mindmount-mount --test it -- append:: write:: namespace::`. Expected: pass.
 
 - [ ] **Step 2: The mode carries the base.** `src/buffer.rs`, replace `BufferMode` with:
 
@@ -6936,7 +6936,7 @@ impl SaveBase {
     ) -> Result<Attempt, Errno> {
 ```
 
-  (keep its doc comment; `WriteCondition` is imported again from `agent_fs_client`).
+  (keep its doc comment; `WriteCondition` is imported again from `mindmount_client`).
   `after_upload` (`:223-237`), before:
 
 ```rust
@@ -7000,7 +7000,7 @@ impl SaveBase {
   `upload.rs`. (`buffer_failure` is private to `write/mod.rs`; it is already called from
   `upload.rs` today, so it is visible to the child module.)
 
-  After: `grep -rn "APPEND_WITHOUT_BASE\|save_condition\|on_server =" crates/agent-fs-mount/src`
+  After: `grep -rn "APPEND_WITHOUT_BASE\|save_condition\|on_server =" crates/mindmount-mount/src`
   returns nothing.
 
 - [ ] **Step 5: Tests.** `buffer.rs` tests, M9's `appending` fixture: `Some(ETag::from(BASE_ETAG))`
@@ -7057,15 +7057,15 @@ impl SaveBase {
     }
 ```
 
-- [ ] **Step 6: Run.** `cargo test -p agent-fs-mount --lib -- buffer:: core::`, then
-  `cargo test -p agent-fs-mount --test it -- append:: write:: namespace:: failures::`, and
-  `cargo test -p agent-fs-mount --test write_memory`, then the full checks. Expected: all pass.
+- [ ] **Step 6: Run.** `cargo test -p mindmount-mount --lib -- buffer:: core::`, then
+  `cargo test -p mindmount-mount --test it -- append:: write:: namespace:: failures::`, and
+  `cargo test -p mindmount-mount --test write_memory`, then the full checks. Expected: all pass.
 
 - [ ] **Step 7: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/buffer.rs crates/agent-fs-mount/src/core/write/mod.rs \
-  crates/agent-fs-mount/src/core/write/open.rs crates/agent-fs-mount/src/core/write/upload.rs
+git add crates/mindmount-mount/src/buffer.rs crates/mindmount-mount/src/core/write/mod.rs \
+  crates/mindmount-mount/src/core/write/open.rs crates/mindmount-mount/src/core/write/upload.rs
 git commit -m "refactor(mount): the save base lives in the buffer mode
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -7076,10 +7076,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M11: rename and unlink resolve their source once (R-mount-core-04, R-mount-core-09 narrowed, R-mount-rest-12 `move_path`)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/core/rename_plan.rs:1-52` (new `RenameSource`), tests
-- Modify: `crates/agent-fs-mount/src/core/namespace.rs:97-147` (`unlink`), `:149-227`
+- Modify: `crates/mindmount-mount/src/core/rename_plan.rs:1-52` (new `RenameSource`), tests
+- Modify: `crates/mindmount-mount/src/core/namespace.rs:97-147` (`unlink`), `:149-227`
   (`rename`), `:229-248` (`resolve_rename_source`), `:270-291` (`move_on_server`)
-- Modify: `crates/agent-fs-mount/src/remote.rs:461-481` (`move_path`)
+- Modify: `crates/mindmount-mount/src/remote.rs:461-481` (`move_path`)
 
 **Interfaces:**
 - Produces (`rename_plan.rs`, `pub(crate)`):
@@ -7117,8 +7117,8 @@ upload, so `base_etag_for` reads the same state. Spec/README: no change, no beha
     `emptied_folders::unlinking_a_folder_this_mount_emptied_is_eisdir`.
   - `rename_plan::tests`.
 
-  Run: `cargo test -p agent-fs-mount --lib -- core::rename_plan::`, then
-  `cargo test -p agent-fs-mount --test it -- namespace:: emptied_folders:: write::`. Expected:
+  Run: `cargo test -p mindmount-mount --lib -- core::rename_plan::`, then
+  `cargo test -p mindmount-mount --test it -- namespace:: emptied_folders:: write::`. Expected:
   pass.
 
 - [ ] **Step 2: Add `RenameSource`** in `rename_plan.rs`, after `ReplacePlan`:
@@ -7192,7 +7192,7 @@ impl RenameSource {
 ```
 
 - [ ] **Step 4: `rename` resolves its source once.** `namespace.rs` imports: add
-  `use agent_fs_proto::api::MoveRequest;` and `RenameSource` to
+  `use mindmount_proto::api::MoveRequest;` and `RenameSource` to
   `use super::rename_plan::{RenameSource, RenameTarget, ReplacePlan, replace_plan};`.
   In `rename`, before (`:187-190`):
 
@@ -7441,19 +7441,19 @@ impl RenameSource {
         };
 ```
 
-  After: `grep -n "expect(\"an origin" crates/agent-fs-mount/src/core/namespace.rs` returns
-  nothing, and `grep -rn "move_path(" crates/agent-fs-mount/src` shows only the new signature
+  After: `grep -n "expect(\"an origin" crates/mindmount-mount/src/core/namespace.rs` returns
+  nothing, and `grep -rn "move_path(" crates/mindmount-mount/src` shows only the new signature
   and its one caller.
 
-- [ ] **Step 6: Run.** `cargo test -p agent-fs-mount --lib -- core::rename_plan::`, then
-  `cargo test -p agent-fs-mount --test it -- namespace:: emptied_folders:: write:: prefetch::`,
+- [ ] **Step 6: Run.** `cargo test -p mindmount-mount --lib -- core::rename_plan::`, then
+  `cargo test -p mindmount-mount --test it -- namespace:: emptied_folders:: write:: prefetch::`,
   then the full checks. Expected: all pass.
 
 - [ ] **Step 7: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/core/rename_plan.rs crates/agent-fs-mount/src/core/namespace.rs \
-  crates/agent-fs-mount/src/remote.rs
+git add crates/mindmount-mount/src/core/rename_plan.rs crates/mindmount-mount/src/core/namespace.rs \
+  crates/mindmount-mount/src/remote.rs
 git commit -m "refactor(mount): rename and unlink resolve their source once
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -7464,19 +7464,19 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task M12: the entry owner is one type; full e2e run (R-mount-rest-12 owner part)
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/config.rs:33-93` (`MountConfig` fields, `new`), test
+- Modify: `crates/mindmount-mount/src/config.rs:33-93` (`MountConfig` fields, `new`), test
   fixture `:166-168`
-- Modify: `crates/agent-fs-mount/src/lib.rs:27` (export)
-- Modify: `crates/agent-fs-mount/src/core/mod.rs:207-214` (`MountCore::owner`)
-- Modify: `crates/agent-fs-mount/src/runner.rs:34-38` (`process_owner`)
-- Modify: `crates/agent-fs-mount/src/test_support.rs:22`
-- Modify: `crates/agent-fs-mount/tests/common/mod.rs:141`, `:329`
-- Modify: `crates/agent-fs-cli/src/mount.rs:4`, `:58-64`, tests `:115-116`
+- Modify: `crates/mindmount-mount/src/lib.rs:27` (export)
+- Modify: `crates/mindmount-mount/src/core/mod.rs:207-214` (`MountCore::owner`)
+- Modify: `crates/mindmount-mount/src/runner.rs:34-38` (`process_owner`)
+- Modify: `crates/mindmount-mount/src/test_support.rs:22`
+- Modify: `crates/mindmount-mount/tests/common/mod.rs:141`, `:329`
+- Modify: `crates/mindmount-cli/src/mount.rs:4`, `:58-64`, tests `:115-116`
 
 **Interfaces:**
 - Produces: `pub struct EntryOwner { pub uid: u32, pub gid: u32 }`
   (`#[derive(Debug, Clone, Copy, PartialEq, Eq)]`, `src/config.rs`), exported as
-  `agent_fs_mount::EntryOwner`.
+  `mindmount_mount::EntryOwner`.
 - Changes: `MountConfig::new(root: FsPath, cache_dir: PathBuf, owner: EntryOwner)`;
   `MountConfig.owner: EntryOwner` replaces `uid`/`gid`; `runner::process_owner() -> EntryOwner`.
 
@@ -7486,7 +7486,7 @@ same ids reach `Attr`). The CLI's flags and output do not change.
 - [ ] **Step 1: Name the tests that pin the behaviour.**
   `mount::tests::flags_build_the_mount_config` (CLI, linux-check),
   `lookup::unwritable_entries_show_read_only_modes`, `config::tests::defaults_match_the_spec`.
-  Run: `cargo test -p agent-fs-mount --test it -- lookup::`. Expected: pass.
+  Run: `cargo test -p mindmount-mount --test it -- lookup::`. Expected: pass.
 
 - [ ] **Step 2: Add `EntryOwner` and use it in `MountConfig`.** `src/config.rs`, before
   `MountConfig`:
@@ -7583,13 +7583,13 @@ MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER)
 ```
 
   with, in each of the three files, `const TEST_OWNER: EntryOwner = EntryOwner { uid: 1000, gid: 1000 };`
-  (`tests/common/mod.rs` imports `agent_fs_mount::EntryOwner`; `config.rs` tests use
+  (`tests/common/mod.rs` imports `mindmount_mount::EntryOwner`; `config.rs` tests use
   `PathBuf::from("/tmp/x")` as today).
-  `crates/agent-fs-cli/src/mount.rs`: import `use agent_fs_mount::{EntryOwner, MountConfig, MountSettings};`;
+  `crates/mindmount-cli/src/mount.rs`: import `use mindmount_mount::{EntryOwner, MountConfig, MountSettings};`;
   `mount_config` (`:58-64`), before:
 
 ```rust
-    let (process_uid, process_gid) = agent_fs_mount::runner::process_owner();
+    let (process_uid, process_gid) = mindmount_mount::runner::process_owner();
     let mut config = MountConfig::new(
         args.root.clone(),
         args.cache_dir.clone(),
@@ -7601,7 +7601,7 @@ MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER)
   after:
 
 ```rust
-    let process = agent_fs_mount::runner::process_owner();
+    let process = mindmount_mount::runner::process_owner();
     let owner = EntryOwner {
         uid: args.uid.unwrap_or(process.uid),
         gid: args.gid.unwrap_or(process.gid),
@@ -7629,8 +7629,8 @@ MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER)
   After: `grep -rnE "config\.(uid|gid)\b|process_uid|process_gid|, 1000, 1000\)" crates/`
   returns nothing.
 
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-mount --lib`, then
-  `cargo test -p agent-fs-mount --test it`, then the full checks including
+- [ ] **Step 4: Run.** `cargo test -p mindmount-mount --lib`, then
+  `cargo test -p mindmount-mount --test it`, then the full checks including
   `docker/dev/linux-check.sh`. Expected: all pass.
 
 - [ ] **Step 5: Full mount e2e with the benchmark (end of section M, binding rules 3 and 6).**
@@ -7643,10 +7643,10 @@ MountConfig::new(FsPath::root(), cache.path().join("mount"), TEST_OWNER)
 - [ ] **Step 6: Commit.**
 
 ```bash
-git add crates/agent-fs-mount/src/config.rs crates/agent-fs-mount/src/lib.rs \
-  crates/agent-fs-mount/src/core/mod.rs crates/agent-fs-mount/src/runner.rs \
-  crates/agent-fs-mount/src/test_support.rs crates/agent-fs-mount/tests/common/mod.rs \
-  crates/agent-fs-cli/src/mount.rs
+git add crates/mindmount-mount/src/config.rs crates/mindmount-mount/src/lib.rs \
+  crates/mindmount-mount/src/core/mod.rs crates/mindmount-mount/src/runner.rs \
+  crates/mindmount-mount/src/test_support.rs crates/mindmount-mount/tests/common/mod.rs \
+  crates/mindmount-cli/src/mount.rs
 git commit -m "refactor(mount): the entry owner is one type
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -7673,43 +7673,43 @@ Ordering:
 - T5 after N (ids) and P (`FsPath` in rows). T6 after N (`Operation` keeps `ctx: RequestContext`; `with_audit_fields` stays a method of `RequestContext`).
 - T8 before T9 (both edit `ContentSource::from_node` and `from_snapshot` in `api/files.rs`).
 - T7 after N (`tenant: TenantId` in `ingest`) and E (`AppError::from(BlobError)` keeps the storage source, so the storage error that `ingest` now passes through unchanged still has its cause).
-- T11 before T12 (both edit the `errno_for` match in `crates/agent-fs-mount/src/errno.rs`; T11 adds `Build(_)`, T12 changes `Decode(_)` to `Decode { .. }`). Section M must not rewrite that arm in between; if M already did, apply the same one-token changes to M's text.
+- T11 before T12 (both edit the `errno_for` match in `crates/mindmount-mount/src/errno.rs`; T11 adds `Build(_)`, T12 changes `Decode(_)` to `Decode { .. }`). Section M must not rewrite that arm in between; if M already did, apply the same one-token changes to M's text.
 - T3 and T4 both extend the config test `todays_config_keys_still_load` (T3 creates it).
 - T11, T13 and T15 change CLI code: each runs `docker/dev/linux-check.sh`. T11 also changes `mount.rs` (Linux only).
 - Line numbers in this section are those of `0ccdf13`. E, N, P and M edit most files T touches first, so find every site by its quoted text or function name; where a "before" quote predates an earlier task, apply the change to that task's text. M1 does not touch the `errno_for` arm, so T11's and T12's one-token changes apply as written.
 
 Rulings:
 - Ruling 1: R-server-api-08 (`NonZero*` limits) is dropped. Why: `Limits` groups are `#[serde(flatten)]`. serde buffers flattened values as `Content`, and figment attaches the key path (`limits.max_file_bytes`) only when it deserializes a map value itself (`figment-0.10.19/src/value/de.rs:207,223`). A `NonZeroU64` field would fail outside figment and the error would not name the key; the test `limits_that_must_be_positive_are_validated` (which asserts the key is in the message) would have to go, and the user-facing message gets worse. It would also add `.get()` at about 120 use sites (36 are `snapshot_keep_last` in tests). The review itself allows "if the churn is too high, keep the current approach". Cost if wrong: the eight `positive_limits()` stay; the literal-list test already guards a limit left out.
-- Ruling 2: "mode = jwt with no issuers" stays a check in `JwtAuthenticator::from_config`, not in `Config::validate`. Why: `config::tests::loads_file_with_defaults`, the testkit and `agent-fs migrate` all load a default (`jwt`) config with no issuers and must keep working; only `serve` needs an issuer. The "issuer has no key source" and "hs256 needs `allow_hs256`" checks move to config load (they belong to one issuer's own block). `from_config` calls `AuthConfig::validate` first so a config built in code is checked too. Cost if wrong: one more message moves.
+- Ruling 2: "mode = jwt with no issuers" stays a check in `JwtAuthenticator::from_config`, not in `Config::validate`. Why: `config::tests::loads_file_with_defaults`, the testkit and `mindmount migrate` all load a default (`jwt`) config with no issuers and must keep working; only `serve` needs an issuer. The "issuer has no key source" and "hs256 needs `allow_hs256`" checks move to config load (they belong to one issuer's own block). `from_config` calls `AuthConfig::validate` first so a config built in code is checked too. Cost if wrong: one more message moves.
 - Ruling 3: an issuer that names `public_key_file` or `jwks_url` and also `hs256_secret_env` keeps today's behaviour (the HS256 name is ignored: it was "used only when `allow_hs256`" and only reached when no asymmetric source was set). `IssuerKeys` therefore has three variants and the parse picks the first of file, JWKS, HS256.
 - Ruling 4: `ClientError::Decode` becomes `Decode { what: &'static str, source }` where `what` is `std::any::type_name::<T>()`. Both `json()` and `parse_ndjson` pass it. Message: `cannot decode the response as {what}: {source}`. A non-JSON proxy page on `stat` then prints that instead of "malformed NDJSON line" (the text was wrong, the code and status are unchanged).
 - Ruling 5 (path fields in T5): the `FromRow` structs below type stored-path columns as `FsPath`. P1 made `FsPath` a sqlx `Type`/`Decode` and deleted `stored_path`, so a row holds a parsed path and no site re-parses it. The cursors and keys P1 left as `String` (`ScopeRow`'s virtual path and bounds, `KeyHolder.path`, `GrepRow.path`) stay `String`.
 - Ruling 6: `sql_count(usize) -> i64` saturates (to `i64::MAX`). For a `LIMIT`, bound or page-size comparison that is the right answer (no limit), and the value can never be reached by a `Vec` length.
 
-Binding rule 1 reminders for this section: the only CLI behaviour change is T15's refusal of a malformed `token mint --paths` value at parse time (the token minted before was one the server read as a path it could not match). Config keys and `AGENT_FS_*` names do not change: T3 and T4 pin them with a test that uses today's key names. T3 makes `blobs.endpoint` and `jwks_url` fail at load when they are not URLs, and `auth.issuers` with no key source fail at load instead of at `serve`.
+Binding rule 1 reminders for this section: the only CLI behaviour change is T15's refusal of a malformed `token mint --paths` value at parse time (the token minted before was one the server read as a path it could not match). Config keys and `MINDMOUNT_*` names do not change: T3 and T4 pin them with a test that uses today's key names. T3 makes `blobs.endpoint` and `jwks_url` fail at load when they are not URLs, and `auth.issuers` with no key source fail at load instead of at `serve`.
 
 ---
 
 ### Task T1: one name API on the wire enums (R-client-cli-01)
 
 **Files:**
-- Create: `crates/agent-fs-proto/src/names.rs`
-- Modify: `crates/agent-fs-proto/src/lib.rs`, `src/types.rs` (`NodeKind` `:22-30`, `ChangeOp` `:55-71`, tests `:163-201`), `src/api.rs` (`PrincipalType` `:48-63`, `TruncatedReason` `:306`), `src/error.rs` (`ErrorCode`, E1's `as_str` and `Display`)
-- Modify (consumers): `crates/agent-fs-server/src/store/acl.rs` (`:60`, `:188`, `:231`), `crates/agent-fs-cli/src/output.rs` (`:99-104`, `:130-144`, test `:350`), `crates/agent-fs-cli/src/commands/files.rs` (`:218`, `:233`, `:298`), `commands/acl_entry.rs` (`:53`), `commands/history.rs` (`:71`, `:92`)
-- Temporary, never committed: `crates/agent-fs-server/tests/openapi_dump.rs` (as in theme 2 Task 1 (C1) Step 1)
+- Create: `crates/mindmount-proto/src/names.rs`
+- Modify: `crates/mindmount-proto/src/lib.rs`, `src/types.rs` (`NodeKind` `:22-30`, `ChangeOp` `:55-71`, tests `:163-201`), `src/api.rs` (`PrincipalType` `:48-63`, `TruncatedReason` `:306`), `src/error.rs` (`ErrorCode`, E1's `as_str` and `Display`)
+- Modify (consumers): `crates/mindmount-server/src/store/acl.rs` (`:60`, `:188`, `:231`), `crates/mindmount-cli/src/output.rs` (`:99-104`, `:130-144`, test `:350`), `crates/mindmount-cli/src/commands/files.rs` (`:218`, `:233`, `:298`), `commands/acl_entry.rs` (`:53`), `commands/history.rs` (`:71`, `:92`)
+- Temporary, never committed: `crates/mindmount-server/tests/openapi_dump.rs` (as in theme 2 Task 1 (C1) Step 1)
 
 **Interfaces:**
 - Consumes: `ErrorCode::as_str(self) -> &'static str` (E; replaced here by the macro, same strings).
-- Produces, for each of `NodeKind`, `ChangeOp`, `PrincipalType`, `ErrorCode`, `TruncatedReason`: `pub fn as_str(self) -> &'static str`, `impl Display` (uses `Formatter::pad`, so `{:<8}` works), `impl FromStr { type Err = UnknownName }`. `pub struct UnknownName { pub kind: &'static str, pub value: String }` (`thiserror`, `Display`: `unknown {kind} {value:?}`) exported as `agent_fs_proto::names::UnknownName`. Removed: `PrincipalType::from_stored`, the CLI's `wire_name`.
+- Produces, for each of `NodeKind`, `ChangeOp`, `PrincipalType`, `ErrorCode`, `TruncatedReason`: `pub fn as_str(self) -> &'static str`, `impl Display` (uses `Formatter::pad`, so `{:<8}` works), `impl FromStr { type Err = UnknownName }`. `pub struct UnknownName { pub kind: &'static str, pub value: String }` (`thiserror`, `Display`: `unknown {kind} {value:?}`) exported as `mindmount_proto::names::UnknownName`. Removed: `PrincipalType::from_stored`, the CLI's `wire_name`.
 
 Behaviour pinned by existing tests (they pass unchanged in meaning): `types::tests::node_kind_wire_strings_are_stable`, `types::tests::change_op_wire_strings_are_stable`, `output::tests::a_truncation_notice_names_the_reason_as_the_wire_does`, `error::tests::serializes_wire_format`, server `acl::` and `history::` (through HTTP), CLI `files::` / `history::` text tests.
 
 - [ ] **Step 1: Dump the OpenAPI document before the change**
 
 Create the temporary `openapi_dump.rs` exactly as theme 2 Task 1 (C1) Step 1 shows, then run
-`OPENAPI_OUT=$PWD/target/openapi-before.json cargo test -p agent-fs-server --test openapi_dump`.
+`OPENAPI_OUT=$PWD/target/openapi-before.json cargo test -p mindmount-server --test openapi_dump`.
 
-- [ ] **Step 2: Write the failing tests** (`crates/agent-fs-proto/src/names.rs`, bottom)
+- [ ] **Step 2: Write the failing tests** (`crates/mindmount-proto/src/names.rs`, bottom)
 
 Each enum's name table is checked against serde, so a variant added to serde but not to the table (or the reverse) fails here:
 
@@ -7783,9 +7783,9 @@ mod tests {
 }
 ```
 
-Run: `cargo test -p agent-fs-proto --lib -- names::` Expected: compile error (no `FromStr`, no `names` module).
+Run: `cargo test -p mindmount-proto --lib -- names::` Expected: compile error (no `FromStr`, no `names` module).
 
-- [ ] **Step 3: Add the table macro** (`crates/agent-fs-proto/src/names.rs`, top; `lib.rs` gets `pub mod names;` between N1's `pub mod ids;` and `pub mod path;`, so the error is `agent_fs_proto::names::UnknownName`; the macro is reached by path, `crate::names::wire_names!`, so no `#[macro_use]`)
+- [ ] **Step 3: Add the table macro** (`crates/mindmount-proto/src/names.rs`, top; `lib.rs` gets `pub mod names;` between N1's `pub mod ids;` and `pub mod path;`, so the error is `mindmount_proto::names::UnknownName`; the macro is reached by path, `crate::names::wire_names!`, so no `#[macro_use]`)
 
 ```rust
 //! One name API for the wire enums: `as_str`, `Display` and `FromStr` come from one table, so
@@ -7888,15 +7888,15 @@ pub fn truncated_notice(reason: TruncatedReason) -> String {
 
 - [ ] **Step 6: Run**
 
-`cargo test -p agent-fs-proto --lib`, `cargo test -p agent-fs-cli`, `cargo test -p agent-fs-server --lib`, `cargo test -p agent-fs-server --test it -- acl:: history::`. Expected: pass.
-Then `OPENAPI_OUT=$PWD/target/openapi-after.json cargo test -p agent-fs-server --test openapi_dump` and `diff target/openapi-before.json target/openapi-after.json` must print nothing. Delete the three temporary files (`git status --short` must not list `openapi_dump.rs`).
+`cargo test -p mindmount-proto --lib`, `cargo test -p mindmount-cli`, `cargo test -p mindmount-server --lib`, `cargo test -p mindmount-server --test it -- acl:: history::`. Expected: pass.
+Then `OPENAPI_OUT=$PWD/target/openapi-after.json cargo test -p mindmount-server --test openapi_dump` and `diff target/openapi-before.json target/openapi-after.json` must print nothing. Delete the three temporary files (`git status --short` must not list `openapi_dump.rs`).
 Greps that must return nothing: `grep -rn "from_stored" crates --include=*.rs | grep -i principal`; `grep -rn "fn wire_name" crates`.
 `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test --workspace`; `docker/dev/linux-check.sh`.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/agent-fs-proto/src/names.rs crates/agent-fs-proto/src/lib.rs crates/agent-fs-proto/src/types.rs crates/agent-fs-proto/src/api.rs crates/agent-fs-proto/src/error.rs crates/agent-fs-server/src/store/acl.rs crates/agent-fs-cli/src/output.rs crates/agent-fs-cli/src/commands/files.rs crates/agent-fs-cli/src/commands/acl_entry.rs crates/agent-fs-cli/src/commands/history.rs
+git add crates/mindmount-proto/src/names.rs crates/mindmount-proto/src/lib.rs crates/mindmount-proto/src/types.rs crates/mindmount-proto/src/api.rs crates/mindmount-proto/src/error.rs crates/mindmount-server/src/store/acl.rs crates/mindmount-cli/src/output.rs crates/mindmount-cli/src/commands/files.rs crates/mindmount-cli/src/commands/acl_entry.rs crates/mindmount-cli/src/commands/history.rs
 git commit -m "refactor(proto): one as_str/Display/FromStr table for the wire enums
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -7907,14 +7907,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T2: small gaps on the shared types (R-client-cli-16, -17, -18)
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (`AmbiguousReadBatchTarget` `:209-220`, `ReadBatchRequest.max_bytes` `:187-190`, module doc at top, derives), `src/path.rs` (`TryFrom<String>` `:229-240`, new `AsRef<str>`), `src/error.rs` (`ApiError` derives), `src/wire.rs` (query structs' derives)
-- Modify: `crates/agent-fs-client/src/endpoints/files.rs` (`Fetched`), `endpoints/batch.rs` (`ReadBatchPage`)
-- Temporary, never committed: `crates/agent-fs-server/tests/openapi_dump.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (`AmbiguousReadBatchTarget` `:209-220`, `ReadBatchRequest.max_bytes` `:187-190`, module doc at top, derives), `src/path.rs` (`TryFrom<String>` `:229-240`, new `AsRef<str>`), `src/error.rs` (`ApiError` derives), `src/wire.rs` (query structs' derives)
+- Modify: `crates/mindmount-client/src/endpoints/files.rs` (`Fetched`), `endpoints/batch.rs` (`ReadBatchPage`)
+- Temporary, never committed: `crates/mindmount-server/tests/openapi_dump.rs`
 
 **Interfaces:**
 - Produces: `FsPath::validate(raw: &str) -> Result<(), PathError>` (private to the crate: `pub(crate)`), `impl AsRef<str> for FsPath`; `PartialEq` on `ApiError`, `ReadBatchItem`, `ReadBatchPage`, `Fetched` and the wire query types; `AmbiguousReadBatchTarget` with the same `Display` text via `thiserror`.
 
-Behaviour pinned: `path::tests` (parse and rejection tables, `a_deserialized_path_is_validated` or the nearest serde test: run `cargo test -p agent-fs-proto --lib -- path::` first and note the names), `api::tests` wire-shape tests, server `files::`, `batch::`.
+Behaviour pinned: `path::tests` (parse and rejection tables, `a_deserialized_path_is_validated` or the nearest serde test: run `cargo test -p mindmount-proto --lib -- path::` first and note the names), `api::tests` wire-shape tests, server `files::`, `batch::`.
 
 - [ ] **Step 1: Dump OpenAPI before** (as T1 Step 1; `target/openapi-before.json`).
 
@@ -7937,7 +7937,7 @@ fn an_unset_max_bytes_is_left_out_of_a_read_batch_request() {
     assert!(json.get("max_bytes").is_none(), "{json}");
 }
 ```
-Run `cargo test -p agent-fs-proto --lib -- a_path_built an_unset_max_bytes`. Expected: both fail.
+Run `cargo test -p mindmount-proto --lib -- a_path_built an_unset_max_bytes`. Expected: both fail.
 
 - [ ] **Step 3: R-client-cli-18, `path.rs`**
 
@@ -8019,12 +8019,12 @@ Ruling: `max_bytes` is the only request field changed. The request body the clie
 
 - [ ] **Step 6: Run and compare**
 
-`cargo test -p agent-fs-proto --lib`, `cargo test -p agent-fs-client`, `cargo test -p agent-fs-server --test it -- batch:: client_routes::`; OpenAPI dump after + `diff` empty; delete temporaries. Workspace gates (`fmt`, `clippy`, `cargo test --workspace`); `docker/dev/linux-check.sh` is not needed (no CLI/mount source changed).
+`cargo test -p mindmount-proto --lib`, `cargo test -p mindmount-client`, `cargo test -p mindmount-server --test it -- batch:: client_routes::`; OpenAPI dump after + `diff` empty; delete temporaries. Workspace gates (`fmt`, `clippy`, `cargo test --workspace`); `docker/dev/linux-check.sh` is not needed (no CLI/mount source changed).
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/agent-fs-proto/src/api.rs crates/agent-fs-proto/src/path.rs crates/agent-fs-proto/src/error.rs crates/agent-fs-proto/src/wire.rs crates/agent-fs-client/src/endpoints/files.rs crates/agent-fs-client/src/endpoints/batch.rs
+git add crates/mindmount-proto/src/api.rs crates/mindmount-proto/src/path.rs crates/mindmount-proto/src/error.rs crates/mindmount-proto/src/wire.rs crates/mindmount-client/src/endpoints/files.rs crates/mindmount-client/src/endpoints/batch.rs
 git commit -m "refactor(proto): thiserror for the read-batch target error, no copy in FsPath::try_from, one skip rule
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -8035,10 +8035,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T3: typed issuer key source and blob endpoint (R-server-api-05)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/config.rs` (`ConfigError` `:13-26`, `AuthConfig::validate` `:86-93`, `IssuerConfig`/`IssuerKeys` `:95-128`, `BlobConfig.endpoint` `:142`, tests `:858-880`)
-- Modify: `crates/agent-fs-server/src/auth/jwt.rs` (`from_config` `:236-249`, `load_issuer` `:299-321`, `load_hs256_issuer` `:323-345`, tests `:604-611`, `:721-728`)
-- Modify: `crates/agent-fs-server/src/blobs/s3.rs:39`, `crates/agent-fs-cli/src/lifecycle.rs:26-28`
-- Modify: `crates/agent-fs-testkit/src/lib.rs` (`:188` endpoint, `:388-394` issuer literal), `crates/agent-fs-server/tests/it/blobs.rs:17`
+- Modify: `crates/mindmount-server/src/config.rs` (`ConfigError` `:13-26`, `AuthConfig::validate` `:86-93`, `IssuerConfig`/`IssuerKeys` `:95-128`, `BlobConfig.endpoint` `:142`, tests `:858-880`)
+- Modify: `crates/mindmount-server/src/auth/jwt.rs` (`from_config` `:236-249`, `load_issuer` `:299-321`, `load_hs256_issuer` `:323-345`, tests `:604-611`, `:721-728`)
+- Modify: `crates/mindmount-server/src/blobs/s3.rs:39`, `crates/mindmount-cli/src/lifecycle.rs:26-28`
+- Modify: `crates/mindmount-testkit/src/lib.rs` (`:188` endpoint, `:388-394` issuer literal), `crates/mindmount-server/tests/it/blobs.rs:17`
 
 **Interfaces:**
 - Produces: `IssuerConfig { pub issuer: String, pub audience: String, pub keys: IssuerKeys }` (`#[serde(try_from = "RawIssuerConfig")]`); `enum IssuerKeys { PublicKeyFile(PathBuf), Jwks(Url), Hs256Env(String) }`; `BlobConfig.endpoint: Option<Url>`; `BlobConfig::endpoint_str(&self) -> Option<&str>` (without a trailing `/`); `ConfigError::{NoIssuerKeys(String), Hs256NotAllowed(String)}`; `load_issuer(client: &reqwest::Client, config: &IssuerConfig) -> anyhow::Result<Arc<TrustedIssuer>>` (no `allow_hs256` parameter). Removed: `IssuerConfig::keys()`.
@@ -8054,7 +8054,7 @@ Behaviour pinned by existing tests: `config::tests::an_issuer_with_both_a_public
 fn todays_config_keys_still_load() {
     Jail::expect_with(|jail| {
         jail.create_file(
-            "agent-fs.toml",
+            "mindmount.toml",
             &format!(
                 r#"{MINIMAL}
                 endpoint = "http://localhost:9000"
@@ -8062,15 +8062,15 @@ fn todays_config_keys_still_load() {
                 allow_hs256 = true
                 [[auth.issuers]]
                 issuer = "https://a.test"
-                audience = "agent-fs"
+                audience = "mindmount"
                 public_key_file = "a.pub"
                 [[auth.issuers]]
                 issuer = "https://b.test"
-                audience = "agent-fs"
+                audience = "mindmount"
                 jwks_url = "https://b.test/jwks.json"
                 [[auth.issuers]]
                 issuer = "https://c.test"
-                audience = "agent-fs"
+                audience = "mindmount"
                 hs256_secret_env = "C_SECRET"
                 [jobs]
                 enabled = false
@@ -8081,13 +8081,13 @@ fn todays_config_keys_still_load() {
                 "#
             ),
         )?;
-        let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+        let config = Config::load(Some(Path::new("mindmount.toml")))?;
         assert_eq!(config.auth.issuers.len(), 3);
         Ok(())
     });
 }
 ```
-Note `endpoint` sits under `[blobs]` in `MINIMAL` (the last table before it), so the key lands in `blobs.endpoint`. Run: `cargo test -p agent-fs-server --lib -- config::tests::todays_config_keys_still_load` Expected: pass on today's code.
+Note `endpoint` sits under `[blobs]` in `MINIMAL` (the last table before it), so the key lands in `blobs.endpoint`. Run: `cargo test -p mindmount-server --lib -- config::tests::todays_config_keys_still_load` Expected: pass on today's code.
 
 - [ ] **Step 2: Failing tests for the new load-time checks** (`config.rs` tests)
 
@@ -8096,10 +8096,10 @@ fn load_issuers(issuers: &str, allow_hs256: bool) -> figment::Error {
     let mut error = None;
     Jail::expect_with(|jail| {
         jail.create_file(
-            "agent-fs.toml",
+            "mindmount.toml",
             &format!("{MINIMAL}\n[auth]\nallow_hs256 = {allow_hs256}\n{issuers}"),
         )?;
-        error = Config::load(Some(Path::new("agent-fs.toml"))).err();
+        error = Config::load(Some(Path::new("mindmount.toml"))).err();
         Ok(())
     });
     error.expect("the config is rejected")
@@ -8108,7 +8108,7 @@ fn load_issuers(issuers: &str, allow_hs256: bool) -> figment::Error {
 #[test]
 fn an_issuer_without_a_key_source_is_rejected_at_load() {
     let error = load_issuers(
-        "[[auth.issuers]]\nissuer = \"https://x.test\"\naudience = \"agent-fs\"\n",
+        "[[auth.issuers]]\nissuer = \"https://x.test\"\naudience = \"mindmount\"\n",
         false,
     );
     assert!(error.to_string().contains("https://x.test"), "{error}");
@@ -8118,7 +8118,7 @@ fn an_issuer_without_a_key_source_is_rejected_at_load() {
 #[test]
 fn an_hs256_issuer_needs_allow_hs256_at_load() {
     let error = load_issuers(
-        "[[auth.issuers]]\nissuer = \"https://x.test\"\naudience = \"agent-fs\"\nhs256_secret_env = \"S\"\n",
+        "[[auth.issuers]]\nissuer = \"https://x.test\"\naudience = \"mindmount\"\nhs256_secret_env = \"S\"\n",
         false,
     );
     assert!(error.to_string().contains("allow_hs256"), "{error}");
@@ -8127,9 +8127,9 @@ fn an_hs256_issuer_needs_allow_hs256_at_load() {
 #[test]
 fn a_blob_endpoint_that_is_not_a_url_is_rejected_at_load() {
     Jail::expect_with(|jail| {
-        jail.create_file("agent-fs.toml", MINIMAL)?;
-        jail.set_env("AGENT_FS_BLOBS__ENDPOINT", "not a url");
-        assert!(Config::load(Some(Path::new("agent-fs.toml"))).is_err());
+        jail.create_file("mindmount.toml", MINIMAL)?;
+        jail.set_env("MINDMOUNT_BLOBS__ENDPOINT", "not a url");
+        assert!(Config::load(Some(Path::new("mindmount.toml"))).is_err());
         Ok(())
     });
 }
@@ -8307,13 +8307,13 @@ assert_eq!(config.blobs.endpoint_str(), Some("http://localhost:9000"));
 
 - [ ] **Step 6: Run**
 
-`cargo test -p agent-fs-server --lib -- config:: auth::jwt::`, `cargo test -p agent-fs-server --test it -- blobs:: client::`, `cargo test -p agent-fs-cli`. Greps that must return nothing: `grep -rn "\.keys()?" crates/agent-fs-server/src`; `grep -rn "starts_with(\"http://\")" crates`. Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh` (lifecycle.rs is CLI code).
-The e2e stack sets `AGENT_FS_BLOBS__ENDPOINT: http://s3:9090` (docker/mount-e2e, docker/playground): it must still parse; no change needed.
+`cargo test -p mindmount-server --lib -- config:: auth::jwt::`, `cargo test -p mindmount-server --test it -- blobs:: client::`, `cargo test -p mindmount-cli`. Greps that must return nothing: `grep -rn "\.keys()?" crates/mindmount-server/src`; `grep -rn "starts_with(\"http://\")" crates`. Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh` (lifecycle.rs is CLI code).
+The e2e stack sets `MINDMOUNT_BLOBS__ENDPOINT: http://s3:9090` (docker/mount-e2e, docker/playground): it must still parse; no change needed.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/config.rs crates/agent-fs-server/src/auth/jwt.rs crates/agent-fs-server/src/blobs/s3.rs crates/agent-fs-cli/src/lifecycle.rs crates/agent-fs-testkit/src/lib.rs crates/agent-fs-server/tests/it/blobs.rs
+git add crates/mindmount-server/src/config.rs crates/mindmount-server/src/auth/jwt.rs crates/mindmount-server/src/blobs/s3.rs crates/mindmount-cli/src/lifecycle.rs crates/mindmount-testkit/src/lib.rs crates/mindmount-server/tests/it/blobs.rs
 git commit -m "refactor(server): parse issuer key sources and the blob endpoint at config load
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -8324,9 +8324,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T4: `jobs.*_secs` are `Duration`s (R-server-api-09)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/config.rs` (`JobsConfig` `:516-548`, test `a_zero_job_interval_is_rejected`)
-- Modify: `crates/agent-fs-server/src/jobs.rs` (`:237-241`, `:255`), `crates/agent-fs-server/src/store/idempotency.rs:167`
-- Modify (tests): `crates/agent-fs-server/tests/it/concurrency.rs:534,573`, `tests/it/jobs.rs:85,232`
+- Modify: `crates/mindmount-server/src/config.rs` (`JobsConfig` `:516-548`, test `a_zero_job_interval_is_rejected`)
+- Modify: `crates/mindmount-server/src/jobs.rs` (`:237-241`, `:255`), `crates/mindmount-server/src/store/idempotency.rs:167`
+- Modify (tests): `crates/mindmount-server/tests/it/concurrency.rs:534,573`, `tests/it/jobs.rs:85,232`
 
 **Interfaces:**
 - Produces: `JobsConfig { pub enabled: bool, pub interval: Duration, pub unreferenced_grace: Duration, pub orphan_grace: Duration, pub idempotency_retention: Duration }`. Config keys stay `jobs.interval_secs`, `jobs.unreferenced_grace_secs`, `jobs.orphan_grace_secs`, `jobs.idempotency_retention_secs`.
@@ -8342,7 +8342,7 @@ assert_eq!(config.jobs.unreferenced_grace, Duration::from_secs(8));
 assert_eq!(config.jobs.orphan_grace, Duration::from_secs(9));
 assert_eq!(config.jobs.idempotency_retention, Duration::from_secs(10));
 ```
-Run `cargo test -p agent-fs-server --lib -- config::` Expected: compile error (no field `interval`).
+Run `cargo test -p mindmount-server --lib -- config::` Expected: compile error (no field `interval`).
 
 - [ ] **Step 2: The fields** (`config.rs`)
 
@@ -8399,12 +8399,12 @@ impl JobsConfig {
 
 - [ ] **Step 3: Run**
 
-`cargo test -p agent-fs-server --lib -- config::`, `cargo test -p agent-fs-server --test it -- jobs:: concurrency::`. Grep that must return nothing: `grep -rn "_grace_secs\|idempotency_retention_secs\|interval_secs" crates --include=*.rs | grep -v "rename\|config.rs\|\"jobs\.\|AGENT_FS_JOBS"`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
+`cargo test -p mindmount-server --lib -- config::`, `cargo test -p mindmount-server --test it -- jobs:: concurrency::`. Grep that must return nothing: `grep -rn "_grace_secs\|idempotency_retention_secs\|interval_secs" crates --include=*.rs | grep -v "rename\|config.rs\|\"jobs\.\|MINDMOUNT_JOBS"`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/config.rs crates/agent-fs-server/src/jobs.rs crates/agent-fs-server/src/store/idempotency.rs crates/agent-fs-server/tests/it/concurrency.rs crates/agent-fs-server/tests/it/jobs.rs
+git add crates/mindmount-server/src/config.rs crates/mindmount-server/src/jobs.rs crates/mindmount-server/src/store/idempotency.rs crates/mindmount-server/tests/it/concurrency.rs crates/mindmount-server/tests/it/jobs.rs
 git commit -m "refactor(server): jobs durations are Duration, keys unchanged
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -8415,14 +8415,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T5: named rows instead of positional tuples (R-server-store-06)
 
 **Files (current locations; the review's are stale):**
-- `crates/agent-fs-server/src/store/search/mod.rs` `ScopeRow` `:93`, `SCOPES_SQL` final select `:79`, loop `:215-231`
-- `crates/agent-fs-server/src/store/moves.rs` `LINKS_IN_SUBTREE_SQL` `:25-30`, `reject_link_inside_its_target` `:244-262`, `any_descendant` `:119-135`, its caller `:150-156`
-- `crates/agent-fs-server/src/store/write.rs` `nodes_below` `:122-152`
-- `crates/agent-fs-server/src/store/acl.rs` `load_entries` `:220-241`
-- `crates/agent-fs-server/src/store/idempotency.rs` `recall` `:174-190`
-- `crates/agent-fs-server/src/store/history.rs` `current_location` `:496-513`
-- `crates/agent-fs-server/src/store/batch/write.rs` `key_holders` `:219-229` (same-typed `(String, String)`, so it is in scope)
-- `crates/agent-fs-server/src/store/search/grep.rs` page rows `:325`, `:336-345` (`(String, Option<String>)`)
+- `crates/mindmount-server/src/store/search/mod.rs` `ScopeRow` `:93`, `SCOPES_SQL` final select `:79`, loop `:215-231`
+- `crates/mindmount-server/src/store/moves.rs` `LINKS_IN_SUBTREE_SQL` `:25-30`, `reject_link_inside_its_target` `:244-262`, `any_descendant` `:119-135`, its caller `:150-156`
+- `crates/mindmount-server/src/store/write.rs` `nodes_below` `:122-152`
+- `crates/mindmount-server/src/store/acl.rs` `load_entries` `:220-241`
+- `crates/mindmount-server/src/store/idempotency.rs` `recall` `:174-190`
+- `crates/mindmount-server/src/store/history.rs` `current_location` `:496-513`
+- `crates/mindmount-server/src/store/batch/write.rs` `key_holders` `:219-229` (same-typed `(String, String)`, so it is in scope)
+- `crates/mindmount-server/src/store/search/grep.rs` page rows `:325`, `:336-345` (`(String, Option<String>)`)
 
 **Interfaces:**
 - Consumes: N's `CarrierId`, `NodeId`, `Version`; P's `FsPath` (Ruling 5).
@@ -8433,7 +8433,7 @@ Behaviour pinned by existing tests: server `moves::` (a link moved into its own 
 
 - [ ] **Step 1: Run the pins before touching anything**
 
-`cargo test -p agent-fs-server --test it -- moves:: search:: acl:: idempotency:: history:: batch::` and `cargo test -p agent-fs-server --test query_plans`. Expected: pass. No new test is needed: a swapped column in any of these rows is caught by those tests (the link-inside-target check, the scope virtual path, the ACL principal order).
+`cargo test -p mindmount-server --test it -- moves:: search:: acl:: idempotency:: history:: batch::` and `cargo test -p mindmount-server --test query_plans`. Expected: pass. No new test is needed: a swapped column in any of these rows is caught by those tests (the link-inside-target check, the scope virtual path, the ACL principal order).
 
 - [ ] **Step 2: Each site, before to after**
 
@@ -8592,12 +8592,12 @@ for GrepRow { path: physical, content } in page { let relative = to_relative(&ph
 
 - [ ] **Step 3: Run**
 
-`cargo test -p agent-fs-server --test it -- moves:: search:: acl:: idempotency:: history:: batch::`, `cargo test -p agent-fs-server --test query_plans`, `cargo test -p agent-fs-server --lib`. Grep that must return nothing: `grep -rnE "query_as::<_, \(|Vec<\((String|Uuid|CarrierId|FsPath), (String|Uuid|bool|FsPath)" crates/agent-fs-server/src/store/{search,moves.rs,write.rs,acl.rs,idempotency.rs,history.rs}`; `grep -n "type ScopeRow" -r crates`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
+`cargo test -p mindmount-server --test it -- moves:: search:: acl:: idempotency:: history:: batch::`, `cargo test -p mindmount-server --test query_plans`, `cargo test -p mindmount-server --lib`. Grep that must return nothing: `grep -rnE "query_as::<_, \(|Vec<\((String|Uuid|CarrierId|FsPath), (String|Uuid|bool|FsPath)" crates/mindmount-server/src/store/{search,moves.rs,write.rs,acl.rs,idempotency.rs,history.rs}`; `grep -n "type ScopeRow" -r crates`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/store/search/mod.rs crates/agent-fs-server/src/store/search/grep.rs crates/agent-fs-server/src/store/moves.rs crates/agent-fs-server/src/store/write.rs crates/agent-fs-server/src/store/acl.rs crates/agent-fs-server/src/store/idempotency.rs crates/agent-fs-server/src/store/history.rs crates/agent-fs-server/src/store/batch/write.rs
+git add crates/mindmount-server/src/store/search/mod.rs crates/mindmount-server/src/store/search/grep.rs crates/mindmount-server/src/store/moves.rs crates/mindmount-server/src/store/write.rs crates/mindmount-server/src/store/acl.rs crates/mindmount-server/src/store/idempotency.rs crates/mindmount-server/src/store/history.rs crates/mindmount-server/src/store/batch/write.rs
 git commit -m "refactor(server): named FromRow structs in place of tuple rows
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -8608,9 +8608,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T6: typed audit context (R-server-store-12, and theme 2's `with_audit_fields` minor)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/audit.rs` (`CALLER_CONTEXT_FIELD` `:10`, `RequestContext::with_audit_fields` `:37-45`, test `:279-305`)
-- Modify: `crates/agent-fs-server/src/store/links.rs` (`:134-138`), `store/anchors.rs` (`AnchorChange::fields` `:51-58`, `audit_policy` `:79`), `store/acl.rs` (`acl_audit_context` `:242-244` and its caller)
-- Modify: `crates/agent-fs-server/src/store/history.rs` (`LINK_TARGET_FIELD` `:55-56`, `conceal_link_target` `:234-251`)
+- Modify: `crates/mindmount-server/src/store/audit.rs` (`CALLER_CONTEXT_FIELD` `:10`, `RequestContext::with_audit_fields` `:37-45`, test `:279-305`)
+- Modify: `crates/mindmount-server/src/store/links.rs` (`:134-138`), `store/anchors.rs` (`AnchorChange::fields` `:51-58`, `audit_policy` `:79`), `store/acl.rs` (`acl_audit_context` `:242-244` and its caller)
+- Modify: `crates/mindmount-server/src/store/history.rs` (`LINK_TARGET_FIELD` `:55-56`, `conceal_link_target` `:234-251`)
 
 **Interfaces:**
 - Produces in `store/audit.rs`: `pub(crate) trait AuditFields: Serialize {}`; `pub(crate) struct AuditContext<F> { #[serde(flatten)] pub fields: F, pub caller_context: Option<serde_json::Value> }` (`Serialize + Deserialize`); `RequestContext::with_audit_fields(&self, fields: &impl AuditFields) -> AppResult<Self>`. In `links.rs`: `pub(crate) struct LinkAuditFields { pub target: Option<FsPath>, pub traverse: bool }`. In `anchors.rs`: `AnchorAuditFields`. In `acl.rs`: `AclAuditFields<'a> { acl_entries: &'a [AclEntry] }`. Removed: `LINK_TARGET_FIELD`, `CALLER_CONTEXT_FIELD`.
@@ -8620,7 +8620,7 @@ Behaviour pinned: `audit::tests::audit_fields_keep_the_callers_context_beside_th
 
 - [ ] **Step 1: Find the pinning history tests**
 
-Run `grep -n "target\|created_for_link\|acl_entries" crates/agent-fs-server/tests/it/history.rs crates/agent-fs-server/tests/it/links.rs crates/agent-fs-server/tests/it/anchors.rs` and note the tests that assert a context's `target`, `traverse`, `created_for_link`, `deleted` or `acl_entries`. They must pass unchanged. If none asserts `snapshots`/`deleted` for an anchor, add to the anchors test file one `assert_eq!(change.context, Some(json!({"snapshots": null, "deleted": true, "caller_context": null})))` for a deleted anchor (use the existing helper that reads the log) before editing.
+Run `grep -n "target\|created_for_link\|acl_entries" crates/mindmount-server/tests/it/history.rs crates/mindmount-server/tests/it/links.rs crates/mindmount-server/tests/it/anchors.rs` and note the tests that assert a context's `target`, `traverse`, `created_for_link`, `deleted` or `acl_entries`. They must pass unchanged. If none asserts `snapshots`/`deleted` for an anchor, add to the anchors test file one `assert_eq!(change.context, Some(json!({"snapshots": null, "deleted": true, "caller_context": null})))` for a deleted anchor (use the existing helper that reads the log) before editing.
 
 - [ ] **Step 2: Failing test** (`history.rs` unit tests)
 
@@ -8637,7 +8637,7 @@ fn a_link_rows_context_round_trips_through_its_type() {
     assert_eq!(read.fields.target, Some(FsPath::parse("/t").unwrap()));
 }
 ```
-Run: `cargo test -p agent-fs-server --lib -- history::tests::a_link_rows_context`. Expected: compile error.
+Run: `cargo test -p mindmount-server --lib -- history::tests::a_link_rows_context`. Expected: compile error.
 
 - [ ] **Step 3: The types** (`audit.rs`)
 
@@ -8729,7 +8729,7 @@ fn acl_audit_context(request: &RequestContext, entries: &[AclEntry]) -> AppResul
     request.with_audit_fields(&AclAuditFields { acl_entries: entries })
 }
 ```
-and add `?` at its caller(s) (`grep -n acl_audit_context crates/agent-fs-server/src`).
+and add `?` at its caller(s) (`grep -n acl_audit_context crates/mindmount-server/src`).
 
 Reader (`history.rs`), same behaviour, key spelled once (the "before" is `0ccdf13`'s; P1 replaced its `stored_path` line with a `FsPath::parse` that has its own cause, and the "after" replaces the whole function either way):
 
@@ -8774,12 +8774,12 @@ The expected JSON values stay identical.
 
 - [ ] **Step 4: Run**
 
-`cargo test -p agent-fs-server --lib -- audit:: history::`, `cargo test -p agent-fs-server --test it -- history:: links:: anchors:: acl::`. Greps that must return nothing: `grep -rn "LINK_TARGET_FIELD\|CALLER_CONTEXT_FIELD" crates`; `grep -rn "with_audit_fields(json" crates`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
+`cargo test -p mindmount-server --lib -- audit:: history::`, `cargo test -p mindmount-server --test it -- history:: links:: anchors:: acl::`. Greps that must return nothing: `grep -rn "LINK_TARGET_FIELD\|CALLER_CONTEXT_FIELD" crates`; `grep -rn "with_audit_fields(json" crates`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
 
-- [ ] **Step 5: Commit** (add `crates/agent-fs-server/tests/it/anchors.rs` too if Step 1 added its assertion)
+- [ ] **Step 5: Commit** (add `crates/mindmount-server/tests/it/anchors.rs` too if Step 1 added its assertion)
 
 ```bash
-git add crates/agent-fs-server/src/store/audit.rs crates/agent-fs-server/src/store/links.rs crates/agent-fs-server/src/store/anchors.rs crates/agent-fs-server/src/store/acl.rs crates/agent-fs-server/src/store/history.rs
+git add crates/mindmount-server/src/store/audit.rs crates/mindmount-server/src/store/links.rs crates/mindmount-server/src/store/anchors.rs crates/mindmount-server/src/store/acl.rs crates/mindmount-server/src/store/history.rs
 git commit -m "refactor(server): typed audit context fields, read and written through one type
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -8790,10 +8790,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T7: `ingest` takes a stream of `AppError` (R-server-api-03)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/ingest.rs` (`interrupted` `:56-58`, `ingest` `:73-130`, `pump` `:158-175`, `use std::fmt::Display`)
-- Modify: `crates/agent-fs-server/src/api/files.rs` (`ingest_and_commit` `:137-173`, `put_file` `:198-200`, `current_content_stream` `:622-649`, `append_to` `:652-690`, imports)
-- Modify: `crates/agent-fs-server/src/store/edit.rs` (`:96-106`)
-- Modify (tests): `crates/agent-fs-server/tests/it/ingest.rs` (`chunks` `:26-35`, `interrupted_stream_fails_and_aborts` `:308-325`)
+- Modify: `crates/mindmount-server/src/ingest.rs` (`interrupted` `:56-58`, `ingest` `:73-130`, `pump` `:158-175`, `use std::fmt::Display`)
+- Modify: `crates/mindmount-server/src/api/files.rs` (`ingest_and_commit` `:137-173`, `put_file` `:198-200`, `current_content_stream` `:622-649`, `append_to` `:652-690`, imports)
+- Modify: `crates/mindmount-server/src/store/edit.rs` (`:96-106`)
+- Modify (tests): `crates/mindmount-server/tests/it/ingest.rs` (`chunks` `:26-35`, `interrupted_stream_fails_and_aborts` `:308-325`)
 
 **Interfaces:**
 - Consumes: N's `TenantId` (the `tenant` parameter of `ingest`), N5's `Sha256`, N4's `op: &Operation` (`ingest_and_commit`, `append_to`); E's `AppError::from(BlobError)` (keeps the cause).
@@ -8803,7 +8803,7 @@ Behaviour pinned: `ingest::interrupted_stream_fails_and_aborts` (code `InvalidRe
 
 - [ ] **Step 1: Find the append test that proves a storage fault stays a storage error**
 
-Run `grep -n "append" crates/agent-fs-server/tests/it/*.rs | grep -i "fn \|blob\|fault\|unavailable"`. If a test already fails the blob read of a current file during append and asserts `Unavailable`, note it as the pin. If none does, add to `tests/it/ingest.rs` (the new test below pins the same rule at the `ingest` level, which is where the rule now lives).
+Run `grep -n "append" crates/mindmount-server/tests/it/*.rs | grep -i "fn \|blob\|fault\|unavailable"`. If a test already fails the blob read of a current file during append and asserts `Unavailable`, note it as the pin. If none does, add to `tests/it/ingest.rs` (the new test below pins the same rule at the `ingest` level, which is where the rule now lives).
 
 - [ ] **Step 2: Tests** (`tests/it/ingest.rs`)
 
@@ -8839,7 +8839,7 @@ async fn a_storage_error_in_the_stream_passes_through_unchanged() {
     assert_upload_aborted(&store);
 }
 ```
-(`tenant()` stands for `TenantId::new_v4()`, as N3 left the file; import `agent_fs_server::error::AppError`.) Run `cargo test -p agent-fs-server --test it -- ingest::`. Expected: fails to compile (the stream item type).
+(`tenant()` stands for `TenantId::new_v4()`, as N3 left the file; import `mindmount_server::error::AppError`.) Run `cargo test -p mindmount-server --test it -- ingest::`. Expected: fails to compile (the stream item type).
 
 - [ ] **Step 3: `ingest.rs`**
 
@@ -8925,12 +8925,12 @@ Remove now-unused imports (`Arc`, `Mutex`, `PoisonError` if nothing else uses th
 
 - [ ] **Step 5: Run**
 
-`cargo test -p agent-fs-server --test it -- ingest:: files::`. Grep that must return nothing: `grep -n "current_failure\|PoisonError\|E: Display" crates/agent-fs-server/src/api/files.rs crates/agent-fs-server/src/ingest.rs`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
+`cargo test -p mindmount-server --test it -- ingest:: files::`. Grep that must return nothing: `grep -n "current_failure\|PoisonError\|E: Display" crates/mindmount-server/src/api/files.rs crates/mindmount-server/src/ingest.rs`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/ingest.rs crates/agent-fs-server/src/api/files.rs crates/agent-fs-server/src/store/edit.rs crates/agent-fs-server/tests/it/ingest.rs
+git add crates/mindmount-server/src/ingest.rs crates/mindmount-server/src/api/files.rs crates/mindmount-server/src/store/edit.rs crates/mindmount-server/tests/it/ingest.rs
 git commit -m "refactor(server): ingest streams AppError, so append needs no side channel for storage faults
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -8941,17 +8941,17 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T8: one checked conversion for stored sizes and counts (R-server-api-13, R-server-store-17)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/node.rs` (new `NodeRow::size`), `store/history.rs` (`SnapshotRow::size`), `store/mod.rs` (`sql_count`)
-- Modify: `crates/agent-fs-server/src/api/files.rs` (`:308`, `:324`, `:676`), `store/files.rs:44`
+- Modify: `crates/mindmount-server/src/store/node.rs` (new `NodeRow::size`), `store/history.rs` (`SnapshotRow::size`), `store/mod.rs` (`sql_count`)
+- Modify: `crates/mindmount-server/src/api/files.rs` (`:308`, `:324`, `:676`), `store/files.rs:44`
 - Modify: `store/listing.rs:84,93`, `store/search/mod.rs:147`, `store/search/glob.rs:20,112,122`, `store/search/grep.rs:27,333,343`, `store/batch/read.rs:22,468,475`, `store/batch/write.rs:176`, `jobs.rs:126`, `store/locking.rs:109`
 
 **Interfaces:**
 - Produces: `NodeRow::size(&self) -> u64`; `SnapshotRow::size(&self) -> u64`; `pub(crate) fn sql_count(count: usize) -> i64` in `store/mod.rs` (Ruling 6). Page constants `SCAN_PAGE`, `GREP_PAGE`, `PREFIX_PAGE` become `usize`.
 - Left alone on purpose: `history.rs:457` (`u64::try_from(snapshot.size_bytes).map_err(..internal)`: already checked and stricter), and `usize`-to-`u64` widenings (`rows.len() as u64`, `content.len() as u64`): they cannot lose a value.
 
-Behaviour pinned: server `files::` (range reads, size headers, append oversize), `search::`, `listing::`/`list` pagination, `batch::`, `jobs::`, `moves::`, `history::` restore. No new test: the conversions are identity for every value the database holds; the edit test `files::edit_of_a_blob_above_the_limit_is_rejected` (find the exact name with `grep -n "cannot be edited\|edit_blob_max" crates/agent-fs-server/tests/it/*.rs`) covers `store/files.rs:44`.
+Behaviour pinned: server `files::` (range reads, size headers, append oversize), `search::`, `listing::`/`list` pagination, `batch::`, `jobs::`, `moves::`, `history::` restore. No new test: the conversions are identity for every value the database holds; the edit test `files::edit_of_a_blob_above_the_limit_is_rejected` (find the exact name with `grep -n "cannot be edited\|edit_blob_max" crates/mindmount-server/tests/it/*.rs`) covers `store/files.rs:44`.
 
-- [ ] **Step 1: Run the pins** `cargo test -p agent-fs-server --test it -- files:: search:: list:: batch:: jobs::`. Expected: pass.
+- [ ] **Step 1: Run the pins** `cargo test -p mindmount-server --test it -- files:: search:: list:: batch:: jobs::`. Expected: pass.
 
 - [ ] **Step 2: The helpers**
 
@@ -9016,12 +9016,12 @@ RESOLVE_RETRY_BASE_DELAY * 2u32.saturating_pow(u32::try_from(retry).unwrap_or(u3
 
 - [ ] **Step 4: Run**
 
-Same filter as Step 1 plus `cargo test -p agent-fs-server --lib`. Grep that must return nothing: `grep -rnE "size_bytes(\.unwrap_or\(0\))? as u64|\) as i64|len\(\) as i64|\bas i64\b" crates/agent-fs-server/src`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
+Same filter as Step 1 plus `cargo test -p mindmount-server --lib`. Grep that must return nothing: `grep -rnE "size_bytes(\.unwrap_or\(0\))? as u64|\) as i64|len\(\) as i64|\bas i64\b" crates/mindmount-server/src`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/store/node.rs crates/agent-fs-server/src/store/history.rs crates/agent-fs-server/src/store/mod.rs crates/agent-fs-server/src/api/files.rs crates/agent-fs-server/src/store/files.rs crates/agent-fs-server/src/store/listing.rs crates/agent-fs-server/src/store/search/mod.rs crates/agent-fs-server/src/store/search/glob.rs crates/agent-fs-server/src/store/search/grep.rs crates/agent-fs-server/src/store/batch/read.rs crates/agent-fs-server/src/store/batch/write.rs crates/agent-fs-server/src/jobs.rs crates/agent-fs-server/src/store/locking.rs
+git add crates/mindmount-server/src/store/node.rs crates/mindmount-server/src/store/history.rs crates/mindmount-server/src/store/mod.rs crates/mindmount-server/src/api/files.rs crates/mindmount-server/src/store/files.rs crates/mindmount-server/src/store/listing.rs crates/mindmount-server/src/store/search/mod.rs crates/mindmount-server/src/store/search/glob.rs crates/mindmount-server/src/store/search/grep.rs crates/mindmount-server/src/store/batch/read.rs crates/mindmount-server/src/store/batch/write.rs crates/mindmount-server/src/jobs.rs crates/mindmount-server/src/store/locking.rs
 git commit -m "refactor(server): checked conversions for sizes, limits and page sizes
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9032,14 +9032,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T9: inline reads move their text instead of copying it (R-server-api-12)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/api/files.rs` (`file_headers` `:439-470`, `inline_body` `:476-483`, `body_response` `:486-505`)
+- Modify: `crates/mindmount-server/src/api/files.rs` (`file_headers` `:439-470`, `inline_body` `:476-483`, `body_response` `:486-505`)
 
 **Interfaces:**
 - Produces: `fn inline_body(text: String, range: Option<ByteRange>) -> bytes::Bytes`; `body_response(state, mut content: FileContent)`; `file_headers` borrows its strings. No signature change outside the file.
 
 Behaviour pinned: server `files::` (inline GET, range GET, HEAD, conditional GET, snapshot reads), `client_routes::`.
 
-- [ ] **Step 1: Run the pins** `cargo test -p agent-fs-server --test it -- files:: client_routes::`. Expected: pass.
+- [ ] **Step 1: Run the pins** `cargo test -p mindmount-server --test it -- files:: client_routes::`. Expected: pass.
 
 - [ ] **Step 2: `inline_body` and `body_response`**
 
@@ -9099,12 +9099,12 @@ set(headers, header::CONTENT_LENGTH, &(range.end_exclusive - range.start).to_str
 ```
 (the `CONTENT_RANGE` and `None => size.to_string()` arms get `&format!(..)` / `&size.to_string()` the same way; `content.etag` is an `ETag` since N6.) Hot path claim is checked by reading, not benchmarked: the removed copy is the `Bytes::copy_from_slice` of up to `max_inline_text_setting` bytes per inline GET. If section O added a request-level test of response headers, it covers the header values.
 
-- [ ] **Step 4: Run** `cargo test -p agent-fs-server --test it -- files:: client_routes::`; `cargo test -p agent-fs-server --test bench`: not needed (no change to request counts). Gates: `fmt`, `clippy`, `cargo test --workspace`.
+- [ ] **Step 4: Run** `cargo test -p mindmount-server --test it -- files:: client_routes::`; `cargo test -p mindmount-server --test bench`: not needed (no change to request counts). Gates: `fmt`, `clippy`, `cargo test --workspace`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/api/files.rs
+git add crates/mindmount-server/src/api/files.rs
 git commit -m "refactor(server): inline reads move their text into the body
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9115,9 +9115,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T10: no panicking lookups, no wildcard arms (R-server-store-16, R-server-store-08)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/batch/write.rs` (`:309-316`, `:344-353`, `:455-505`)
-- Modify: `crates/agent-fs-server/src/store/search/mod.rs` (`to_relative` `:286-298`, tests `:340-350`), `search/glob.rs:124`, `search/grep.rs:345`, `search/grep.rs:287-300`
-- Modify: `crates/agent-fs-server/src/store/batch/read.rs` (`:101-115`)
+- Modify: `crates/mindmount-server/src/store/batch/write.rs` (`:309-316`, `:344-353`, `:455-505`)
+- Modify: `crates/mindmount-server/src/store/search/mod.rs` (`to_relative` `:286-298`, tests `:340-350`), `search/glob.rs:124`, `search/grep.rs:345`, `search/grep.rs:287-300`
+- Modify: `crates/mindmount-server/src/store/batch/read.rs` (`:101-115`)
 
 **Interfaces:**
 - Consumes: N's `NodeId`, `ChangeId` (the map keys in `batch/write.rs`).
@@ -9125,7 +9125,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 Behaviour pinned: `search::tests::to_relative_prefixes_the_scope_base` (unit; adapt to `.unwrap()`), server `search::` (glob and grep: files, count, lines, limit), `batch::` (write-batch, read-batch prefix paging).
 
-- [ ] **Step 1: Run the pins** `cargo test -p agent-fs-server --lib -- search::` and `cargo test -p agent-fs-server --test it -- search:: batch::`. Expected: pass.
+- [ ] **Step 1: Run the pins** `cargo test -p mindmount-server --lib -- search::` and `cargo test -p mindmount-server --test it -- search:: batch::`. Expected: pass.
 
 - [ ] **Step 2: Failing test** (`search/mod.rs` tests)
 
@@ -9232,12 +9232,12 @@ fn record_file_hit(&mut self, query: &GrepQuery, path: &FsPath, count: Option<u6
         (ReadBatchTarget::Prefix(_), true) | (ReadBatchTarget::Paths(_), _) => None,
 ```
 
-- [ ] **Step 6: Run** the Step 1 commands. Greps that must return nothing: `grep -nE "nodes\[|inserted\[|change_ids\[" crates/agent-fs-server/src/store/batch/write.rs`; `grep -nE "^\s*_ =>" crates/agent-fs-server/src/store/search/grep.rs crates/agent-fs-server/src/store/batch/read.rs`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
+- [ ] **Step 6: Run** the Step 1 commands. Greps that must return nothing: `grep -nE "nodes\[|inserted\[|change_ids\[" crates/mindmount-server/src/store/batch/write.rs`; `grep -nE "^\s*_ =>" crates/mindmount-server/src/store/search/grep.rs crates/mindmount-server/src/store/batch/read.rs`. Gates: `fmt`, `clippy`, `cargo test --workspace`.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add crates/agent-fs-server/src/store/batch/write.rs crates/agent-fs-server/src/store/batch/read.rs crates/agent-fs-server/src/store/search/mod.rs crates/agent-fs-server/src/store/search/glob.rs crates/agent-fs-server/src/store/search/grep.rs
+git add crates/mindmount-server/src/store/batch/write.rs crates/mindmount-server/src/store/batch/read.rs crates/mindmount-server/src/store/search/mod.rs crates/mindmount-server/src/store/search/glob.rs crates/mindmount-server/src/store/search/grep.rs
 git commit -m "refactor(server): a missing batch row is a 500, not a panic; no wildcard arms over owned enums
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9248,10 +9248,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T11: `Client::new` and `with_config` return an error (R-client-cli-04)
 
 **Files:**
-- Modify: `crates/agent-fs-client/src/error.rs`, `src/transport.rs` (`:168-195`, test `:440`)
-- Modify: `crates/agent-fs-cli/src/commands/mod.rs` (`Connection::client` `:68-70`), `crates/agent-fs-cli/src/main.rs` (P7's `respond`), `crates/agent-fs-cli/src/mount.rs` (`run_blocking`, the `Client::new` line)
-- Modify: `crates/agent-fs-mount/src/errno.rs` (`errno_for`)
-- Modify (callers): `crates/agent-fs-testkit/src/lib.rs:239-247`, `crates/agent-fs-server/tests/it/client_routes.rs:17,22`, `tests/it/client.rs` (about 15 calls), `crates/agent-fs-mount/tests/it/remote.rs:43`, `crates/agent-fs-mount/src/test_support.rs:23`, `crates/agent-fs-mount/tests/common/mod.rs` (`:131`, `:326`)
+- Modify: `crates/mindmount-client/src/error.rs`, `src/transport.rs` (`:168-195`, test `:440`)
+- Modify: `crates/mindmount-cli/src/commands/mod.rs` (`Connection::client` `:68-70`), `crates/mindmount-cli/src/main.rs` (P7's `respond`), `crates/mindmount-cli/src/mount.rs` (`run_blocking`, the `Client::new` line)
+- Modify: `crates/mindmount-mount/src/errno.rs` (`errno_for`)
+- Modify (callers): `crates/mindmount-testkit/src/lib.rs:239-247`, `crates/mindmount-server/tests/it/client_routes.rs:17,22`, `tests/it/client.rs` (about 15 calls), `crates/mindmount-mount/tests/it/remote.rs:43`, `crates/mindmount-mount/src/test_support.rs:23`, `crates/mindmount-mount/tests/common/mod.rs` (`:131`, `:326`)
 
 **Interfaces:**
 - Produces: `Client::new(base_url: impl Into<String>, auth: Auth) -> Result<Self>`; `Client::with_config(base_url, auth, config) -> Result<Self>`; `ClientError::Build(#[source] reqwest::Error)` (`#[error("cannot build the HTTP client: {0}")]`); `Connection::client(&self) -> anyhow::Result<Client>`; P7's `respond` in `main.rs` prints a client that fails to build like any API error.
@@ -9267,7 +9267,7 @@ fn building_a_client_returns_a_result() {
     assert!(built.is_ok());
 }
 ```
-Run `cargo test -p agent-fs-client -- building_a_client` Expected: compile error (`Client` is not a `Result`).
+Run `cargo test -p mindmount-client -- building_a_client` Expected: compile error (`Client` is not a `Result`).
 
 - [ ] **Step 2: Client**
 
@@ -9327,16 +9327,16 @@ Test and testkit callers: append `.expect("the HTTP client builds")` in the test
 
 - [ ] **Step 4: Check whether this is the "No CA certificates were loaded" panic**
 
-On a Linux container without `ca-certificates` (throwaway compose project, rule: no shared DB), run the built `agent-fs file ls /` and read the output. If it prints `error: building the HTTP client: ...` the known mount panic (CLAUDE.md Gotchas, open-bugs X-4) is fixed for the CLI and mount: update the CLAUDE.md gotcha to "now an error: ..." and the X-4 row in `docs/specs/2026-11-08-agent-fs-open-bugs.md` (untracked; do not `git add` it). If it still panics, the panic is inside reqwest's TLS init at request time: leave both documents alone and say so in the PR text.
+On a Linux container without `ca-certificates` (throwaway compose project, rule: no shared DB), run the built `mindmount file ls /` and read the output. If it prints `error: building the HTTP client: ...` the known mount panic (CLAUDE.md Gotchas, open-bugs X-4) is fixed for the CLI and mount: update the CLAUDE.md gotcha to "now an error: ..." and the X-4 row in `docs/specs/2026-11-08-mindmount-open-bugs.md` (untracked; do not `git add` it). If it still panics, the panic is inside reqwest's TLS init at request time: leave both documents alone and say so in the PR text.
 
 - [ ] **Step 5: Run**
 
-`cargo test -p agent-fs-client`, `cargo test -p agent-fs-server --test it -- client:: client_routes::`, `cargo test -p agent-fs-mount`, `cargo test -p agent-fs-cli`. Grep that must return nothing: `grep -rn "builds with default TLS" crates`. Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh`.
+`cargo test -p mindmount-client`, `cargo test -p mindmount-server --test it -- client:: client_routes::`, `cargo test -p mindmount-mount`, `cargo test -p mindmount-cli`. Grep that must return nothing: `grep -rn "builds with default TLS" crates`. Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh`.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/agent-fs-client/src/error.rs crates/agent-fs-client/src/transport.rs crates/agent-fs-cli/src/commands/mod.rs crates/agent-fs-cli/src/main.rs crates/agent-fs-cli/src/mount.rs crates/agent-fs-mount/src/errno.rs crates/agent-fs-mount/src/test_support.rs crates/agent-fs-mount/tests/common/mod.rs crates/agent-fs-mount/tests/it/remote.rs crates/agent-fs-testkit/src/lib.rs crates/agent-fs-server/tests/it/client_routes.rs crates/agent-fs-server/tests/it/client.rs
+git add crates/mindmount-client/src/error.rs crates/mindmount-client/src/transport.rs crates/mindmount-cli/src/commands/mod.rs crates/mindmount-cli/src/main.rs crates/mindmount-cli/src/mount.rs crates/mindmount-mount/src/errno.rs crates/mindmount-mount/src/test_support.rs crates/mindmount-mount/tests/common/mod.rs crates/mindmount-mount/tests/it/remote.rs crates/mindmount-testkit/src/lib.rs crates/mindmount-server/tests/it/client_routes.rs crates/mindmount-server/tests/it/client.rs
 # and CLAUDE.md if Step 4 updated the gotcha
 git commit -m "refactor(client): Client::new and with_config return an error instead of panicking
 
@@ -9348,8 +9348,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T12: `ClientError::Decode` names what failed to decode (R-client-cli-08)
 
 **Files:**
-- Modify: `crates/agent-fs-client/src/error.rs:15-17`, `src/transport.rs` (`json` `:363`, `parse_ndjson` `:388-395`, test `:405-415`)
-- Modify: `crates/agent-fs-mount/src/errno.rs` (`errno_for`)
+- Modify: `crates/mindmount-client/src/error.rs:15-17`, `src/transport.rs` (`json` `:363`, `parse_ndjson` `:388-395`, test `:405-415`)
+- Modify: `crates/mindmount-mount/src/errno.rs` (`errno_for`)
 
 **Interfaces:**
 - Produces: `ClientError::Decode { what: &'static str, source: serde_json::Error }` (Ruling 4), `#[error("cannot decode the response as {what}: {source}")]`.
@@ -9375,7 +9375,7 @@ fn a_body_that_is_not_json_is_not_called_ndjson() {
     assert!(!decoded.unwrap_err().to_string().contains("NDJSON"));
 }
 ```
-Run `cargo test -p agent-fs-client -- decode` Expected: fails to compile.
+Run `cargo test -p mindmount-client -- decode` Expected: fails to compile.
 
 - [ ] **Step 2: Change**
 
@@ -9402,12 +9402,12 @@ serde_json::from_slice(&answer.body).map_err(decode_error::<T>)
 ```
 `errno.rs` `errno_for`: `ClientError::Decode(_)` (next to T11's `Build(_)`) becomes `ClientError::Decode { .. }`.
 
-- [ ] **Step 3: Run** `cargo test -p agent-fs-client`, `cargo test -p agent-fs-mount --lib -- errno`, `cargo test -p agent-fs-cli`. Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh` (CLI prints `{error:#}`).
+- [ ] **Step 3: Run** `cargo test -p mindmount-client`, `cargo test -p mindmount-mount --lib -- errno`, `cargo test -p mindmount-cli`. Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh` (CLI prints `{error:#}`).
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/agent-fs-client/src/error.rs crates/agent-fs-client/src/transport.rs crates/agent-fs-mount/src/errno.rs
+git add crates/mindmount-client/src/error.rs crates/mindmount-client/src/transport.rs crates/mindmount-mount/src/errno.rs
 git commit -m "refactor(client): a decode error says what it tried to decode
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9418,7 +9418,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T13: CLI local commands name what failed (R-client-cli-05, PR #3 item 4)
 
 **Files:**
-- Modify: `crates/agent-fs-cli/src/commands/token.rs:51-56`, `commands/migrate.rs:22-25`, `src/lifecycle.rs` (`:51-67` the two `.build()?`, `:69-76` `send().await?`), `commands/keys.rs:56-65` (`write_key`)
+- Modify: `crates/mindmount-cli/src/commands/token.rs:51-56`, `commands/migrate.rs:22-25`, `src/lifecycle.rs` (`:51-67` the two `.build()?`, `:69-76` `send().await?`), `commands/keys.rs:56-65` (`write_key`)
 
 **Interfaces:** none new. Errors print through `run_local`'s `Error: {error:?}` chain (`caused by`), as they do for the contexts PR #3 added.
 
@@ -9436,7 +9436,7 @@ async fn a_missing_key_file_is_named_in_the_error() {
     assert!(format!("{error:#}").contains("/no/such/issuer.key"), "{error:#}");
 }
 ```
-(`MintArgs::for_test`: construct through `Cli::try_parse_from(["agent-fs","token","mint","--key", path, "--tenant","t","--sub","s"])` as the existing tests do, and take `args` from the parsed command; no new constructor in production code.)
+(`MintArgs::for_test`: construct through `Cli::try_parse_from(["mindmount","token","mint","--key", path, "--tenant","t","--sub","s"])` as the existing tests do, and take `args` from the parsed command; no new constructor in production code.)
 
 `keys.rs` (unit):
 
@@ -9448,7 +9448,7 @@ fn a_failed_write_names_the_key_file() {
 }
 ```
 (`/dev/full` opens for writing and fails every write with `ENOSPC`; on macOS the host test is skipped by `#[cfg(target_os = "linux")]`, and it runs in `linux-check.sh`.) The permission call on `/dev/full` fails before the write for a non-owner; the assertion holds for either, because both get the path in their context.
-Run: `cargo test -p agent-fs-cli -- a_missing_key_file a_failed_write`. Expected: both fail (no path in the message).
+Run: `cargo test -p mindmount-cli -- a_missing_key_file a_failed_write`. Expected: both fail (no path in the message).
 
 - [ ] **Step 2: Contexts**
 
@@ -9461,12 +9461,12 @@ let key = std::fs::read_to_string(&args.key)
 println!("{}", mint_token(&key, &request)?);
 // migrate.rs before
 let pool = sqlx::PgPool::connect(&self.database_url).await?;
-agent_fs_server::db::MIGRATOR.run(&pool).await?;
+mindmount_server::db::MIGRATOR.run(&pool).await?;
 // after (never put `database_url` in a context: it holds the password)
 let pool = sqlx::PgPool::connect(&self.database_url)
     .await
     .context("connecting to the migration database")?;
-agent_fs_server::db::MIGRATOR.run(&pool).await.context("applying migrations")?;
+mindmount_server::db::MIGRATOR.run(&pool).await.context("applying migrations")?;
 // lifecycle.rs
 .build()?                                    // the rule: .context("building the lifecycle rule")?
 .build()?                                    // the configuration: .context("building the lifecycle configuration")?
@@ -9482,12 +9482,12 @@ file.write_all(pem.as_bytes())
 ```
 (`use anyhow::Context;` in `token.rs`, `migrate.rs`, `lifecycle.rs`.)
 
-- [ ] **Step 3: Run** `cargo test -p agent-fs-cli`; gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh`. Check by hand that no context interpolates `database_url`: `grep -n "database_url" crates/agent-fs-cli/src/commands/migrate.rs` shows only the `connect(&self.database_url)` argument.
+- [ ] **Step 3: Run** `cargo test -p mindmount-cli`; gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh`. Check by hand that no context interpolates `database_url`: `grep -n "database_url" crates/mindmount-cli/src/commands/migrate.rs` shows only the `connect(&self.database_url)` argument.
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/agent-fs-cli/src/commands/token.rs crates/agent-fs-cli/src/commands/migrate.rs crates/agent-fs-cli/src/lifecycle.rs crates/agent-fs-cli/src/commands/keys.rs
+git add crates/mindmount-cli/src/commands/token.rs crates/mindmount-cli/src/commands/migrate.rs crates/mindmount-cli/src/lifecycle.rs crates/mindmount-cli/src/commands/keys.rs
 git commit -m "refactor(cli): local commands say which file or step failed
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9498,12 +9498,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T14: the tenant setting keys are named once (R-client-cli-19)
 
 **Files:**
-- Modify: `crates/agent-fs-cli/src/commands/settings.rs` (parser `:45-60`, tests `:98-117`), `commands/admin.rs` (`Text for TenantSettings` `:224-243`)
+- Modify: `crates/mindmount-cli/src/commands/settings.rs` (parser `:45-60`, tests `:98-117`), `commands/admin.rs` (`Text for TenantSettings` `:224-243`)
 
 **Interfaces:**
 - Produces in `settings.rs`: `pub enum SettingKey { InlineTextMaxBytes, SnapshotRetentionDays, SnapshotKeepLast }` with `pub const ALL: [Self; 3]`, `pub fn as_str(self) -> &'static str`, `pub fn from_name(name: &str) -> Option<Self>`, `pub fn read(self, settings: &TenantSettings) -> Option<String>` (the override's value, `None` when unset). `SettingAssignment` and `DEFAULT_VALUE` keep their shape.
 
-Behaviour pinned: `settings::tests::unknown_keys_and_bad_values_are_rejected` (exact messages, unchanged), `a_set_changes_only_its_key`, `default_clears_an_override`, `admin::tests::admin_commands_keep_their_json_contract`, and a text test of `settings get` if one exists (`grep -n "snapshot_keep_last" crates/agent-fs-cli/src/commands/*.rs`); if none prints the text form, add:
+Behaviour pinned: `settings::tests::unknown_keys_and_bad_values_are_rejected` (exact messages, unchanged), `a_set_changes_only_its_key`, `default_clears_an_override`, `admin::tests::admin_commands_keep_their_json_contract`, and a text test of `settings get` if one exists (`grep -n "snapshot_keep_last" crates/mindmount-cli/src/commands/*.rs`); if none prints the text form, add:
 
 - [ ] **Step 1: Pin the text form** (`admin.rs` tests)
 
@@ -9517,7 +9517,7 @@ fn settings_get_lists_the_three_keys_in_order() {
     );
 }
 ```
-Run `cargo test -p agent-fs-cli -- settings_get_lists`. Expected: pass on today's code.
+Run `cargo test -p mindmount-cli -- settings_get_lists`. Expected: pass on today's code.
 
 - [ ] **Step 2: The key type** (`settings.rs`)
 
@@ -9591,12 +9591,12 @@ fn text(&self, out: &mut dyn Write) -> io::Result<()> {
 ```
 (import `SettingKey` next to `DEFAULT_VALUE, SettingAssignment`.)
 
-- [ ] **Step 3: Run** `cargo test -p agent-fs-cli`. Grep that must return one file: `grep -rln "snapshot_retention_days" crates/agent-fs-cli/src` lists `settings.rs` and `admin.rs` (tests only in `admin.rs`: the JSON fixture). Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh`.
+- [ ] **Step 3: Run** `cargo test -p mindmount-cli`. Grep that must return one file: `grep -rln "snapshot_retention_days" crates/mindmount-cli/src` lists `settings.rs` and `admin.rs` (tests only in `admin.rs`: the JSON fixture). Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh`.
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add crates/agent-fs-cli/src/commands/settings.rs crates/agent-fs-cli/src/commands/admin.rs
+git add crates/mindmount-cli/src/commands/settings.rs crates/mindmount-cli/src/commands/admin.rs
 git commit -m "refactor(cli): one SettingKey type for the tenant setting names
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9607,12 +9607,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task T15: CLI arguments are parsed into their types (R-client-cli-13)
 
 **Files:**
-- Modify: `crates/agent-fs-cli/src/commands/files.rs` (`Put` `:31-32`, its arm `:118-128`), `commands/mod.rs` (`STDIN_MARKER`), `commands/token.rs` (`MintArgs.paths` `:33-34`, `run` `:41-56`), `commands/admin.rs` (`Ln` `:22-31`, `check_usage` `:108-123`, `respond` `:127-147`)
+- Modify: `crates/mindmount-cli/src/commands/files.rs` (`Put` `:31-32`, its arm `:118-128`), `commands/mod.rs` (`STDIN_MARKER`), `commands/token.rs` (`MintArgs.paths` `:33-34`, `run` `:41-56`), `commands/admin.rs` (`Ln` `:22-31`, `check_usage` `:108-123`, `respond` `:127-147`)
 
 **Interfaces:**
 - Produces: `FileCommand::Put { local: PathBuf, remote: FsPath }`; `MintArgs.paths: Option<Vec<FsPath>>`; in `admin.rs`: `enum LinkAction<'a> { Create { target: &'a FsPath, link: &'a FsPath }, Delete { link: &'a FsPath } }` and `fn link_action(delete: bool, paths: &[FsPath]) -> Result<LinkAction<'_>, &'static str>`. Flags and arguments of `ln` do not change (Notes, R-client-cli-13).
 
-Behaviour pinned: existing `token::tests`, CLI `check_usage` tests (find with `grep -rn "ln takes\|ln -d" crates/agent-fs-cli`; they must pass with the same messages), server `files::` (put from a file and from stdin through the CLI if any test does; else the `put` e2e in `docker/mount-e2e` is not touched). Add:
+Behaviour pinned: existing `token::tests`, CLI `check_usage` tests (find with `grep -rn "ln takes\|ln -d" crates/mindmount-cli`; they must pass with the same messages), server `files::` (put from a file and from stdin through the CLI if any test does; else the `put` e2e in `docker/mount-e2e` is not touched). Add:
 
 - [ ] **Step 1: Failing tests**
 
@@ -9621,7 +9621,7 @@ Behaviour pinned: existing `token::tests`, CLI `check_usage` tests (find with `g
 #[test]
 fn mint_refuses_a_relative_path_at_parse_time() {
     let refused = Cli::try_parse_from([
-        "agent-fs", "token", "mint", "--key", "k", "--tenant", "t", "--sub", "s", "--paths", "relative/dir",
+        "mindmount", "token", "mint", "--key", "k", "--tenant", "t", "--sub", "s", "--paths", "relative/dir",
     ]).err().expect("a relative path is refused");
     assert_eq!(refused.kind(), clap::error::ErrorKind::ValueValidation);
 }
@@ -9636,7 +9636,7 @@ fn link_action_states_the_ln_rule_once() {
     assert_eq!(link_action(true, &[a, b]).err(), Some("ln -d takes the one link to delete"));
 }
 ```
-Run `cargo test -p agent-fs-cli -- mint_refuses link_action_states`. Expected: fail.
+Run `cargo test -p mindmount-cli -- mint_refuses link_action_states`. Expected: fail.
 
 - [ ] **Step 2: `put`**
 
@@ -9662,7 +9662,7 @@ paths: args.paths,
 paths: Option<Vec<FsPath>>,
 paths: args.paths.map(|paths| paths.iter().map(|path| path.as_str().to_owned()).collect()),
 ```
-(`use agent_fs_proto::path::FsPath;`; `FsPath` is a clap value through its `FromStr`, as in `admin.rs`'s `paths: Vec<FsPath>`.) This is the one visible change in the section: a malformed `--paths` value (relative, trailing `/`, `.` segment) is now a usage error (exit 2, the same code clap gives any bad value). `FsPath::as_str` returns the argument verbatim, so a valid token is byte-for-byte what it was.
+(`use mindmount_proto::path::FsPath;`; `FsPath` is a clap value through its `FromStr`, as in `admin.rs`'s `paths: Vec<FsPath>`.) This is the one visible change in the section: a malformed `--paths` value (relative, trailing `/`, `.` segment) is now a usage error (exit 2, the same code clap gives any bad value). `FsPath::as_str` returns the argument verbatim, so a valid token is byte-for-byte what it was.
 
 - [ ] **Step 4: `ln`**
 
@@ -9709,12 +9709,12 @@ Self::Ln { traverse, delete, paths } => match link_action(delete, &paths).map_er
 ```
 `check_usage` still runs before `respond` (so the `respond` error is unreachable in practice); the rule has one home, no `unreachable!`, no `remove(0)`, no `try_from`.
 
-- [ ] **Step 5: Run** `cargo test -p agent-fs-cli`. Grep that must return nothing: `grep -n "try_from(paths)\|paths.remove(0)\|local == STDIN_MARKER" crates/agent-fs-cli/src -r`. Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh`.
+- [ ] **Step 5: Run** `cargo test -p mindmount-cli`. Grep that must return nothing: `grep -n "try_from(paths)\|paths.remove(0)\|local == STDIN_MARKER" crates/mindmount-cli/src -r`. Gates: `fmt`, `clippy`, `cargo test --workspace`; `docker/dev/linux-check.sh`.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/agent-fs-cli/src/commands/files.rs crates/agent-fs-cli/src/commands/token.rs crates/agent-fs-cli/src/commands/admin.rs crates/agent-fs-cli/src/commands/mod.rs
+git add crates/mindmount-cli/src/commands/files.rs crates/mindmount-cli/src/commands/token.rs crates/mindmount-cli/src/commands/admin.rs crates/mindmount-cli/src/commands/mod.rs
 git commit -m "refactor(cli): put, token mint and ln parse their arguments into types
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9748,10 +9748,10 @@ Other sections must know: nothing; O is last.
 ### Task O1: one place logs a request error (R-server-api-02)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/error.rs` (`IntoResponse for AppError`; `AppError::from_db`)
-- Modify: `crates/agent-fs-server/src/blobs/mod.rs` (`From<BlobError> for AppError`)
-- Modify: `crates/agent-fs-server/src/auth/jwt.rs` (`refetch`: the `%error` on an `anyhow::Error`)
-- Check: `crates/agent-fs-server/src/jobs.rs` (the policy for background code, below)
+- Modify: `crates/mindmount-server/src/error.rs` (`IntoResponse for AppError`; `AppError::from_db`)
+- Modify: `crates/mindmount-server/src/blobs/mod.rs` (`From<BlobError> for AppError`)
+- Modify: `crates/mindmount-server/src/auth/jwt.rs` (`refetch`: the `%error` on an `anyhow::Error`)
+- Check: `crates/mindmount-server/src/jobs.rs` (the policy for background code, below)
 
 **Interfaces:** Consumes `AppError::report`, `is_system_failure` (E2, existing). Produces: policy text in the `IntoResponse` doc comment.
 
@@ -9822,12 +9822,12 @@ BlobError::Storage(source) => {
 ```
 
 In `jwt.rs::refetch` change `tracing::warn!(%url, %error, ..)` to `tracing::warn!(%url, error = %format!("{error:#}"), ..)`.
-- Step 3: the background policy. In `jobs.rs`, the sites already log with `error.report()` (E2). Removing the `From` logs removes the double log for `sweep_orphan_objects` → `list_older_than` (once at the conversion, once in `run_once`). Check with `grep -n "tracing::" crates/agent-fs-server/src/jobs.rs`: each failure is logged at `run_once` (tenant) or `lead_pass` (pass), never in a helper that returns the error.
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-server --lib -- error:: blobs::`, `cargo test -p agent-fs-server --test it -- errors:: jobs::`, fmt, clippy, `cargo test --workspace`.
+- Step 3: the background policy. In `jobs.rs`, the sites already log with `error.report()` (E2). Removing the `From` logs removes the double log for `sweep_orphan_objects` → `list_older_than` (once at the conversion, once in `run_once`). Check with `grep -n "tracing::" crates/mindmount-server/src/jobs.rs`: each failure is logged at `run_once` (tenant) or `lead_pass` (pass), never in a helper that returns the error.
+- [ ] **Step 4: Run.** `cargo test -p mindmount-server --lib -- error:: blobs::`, `cargo test -p mindmount-server --test it -- errors:: jobs::`, fmt, clippy, `cargo test --workspace`.
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/error.rs crates/agent-fs-server/src/blobs/mod.rs crates/agent-fs-server/src/auth/jwt.rs
+git add crates/mindmount-server/src/error.rs crates/mindmount-server/src/blobs/mod.rs crates/mindmount-server/src/auth/jwt.rs
 git commit -m "refactor(server): a request error is logged once, where it is rendered
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9838,11 +9838,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task O2: the request span has the tenant; job passes have spans (R-server-api-04)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/app.rs` (`request_span`)
-- Modify: `crates/agent-fs-server/src/api/extract.rs` (`Tenant::with_scope`, the line that calls `state.tenant_id(&tenant_external_id)` since N2)
-- Modify: `crates/agent-fs-server/src/jobs.rs` (`run_for_tenant`, the periodic loop in `spawn`)
-- Modify: `crates/agent-fs-server/tests/openapi.rs` (span tests), `crates/agent-fs-server/tests/it/jobs.rs` (job span test)
-- Create: `crates/agent-fs-server/tests/common/logs.rs` and `mod logs;` in `tests/common/mod.rs` (same body as `log_capture.rs`, public, because integration tests cannot see `cfg(test)` items of the lib)
+- Modify: `crates/mindmount-server/src/app.rs` (`request_span`)
+- Modify: `crates/mindmount-server/src/api/extract.rs` (`Tenant::with_scope`, the line that calls `state.tenant_id(&tenant_external_id)` since N2)
+- Modify: `crates/mindmount-server/src/jobs.rs` (`run_for_tenant`, the periodic loop in `spawn`)
+- Modify: `crates/mindmount-server/tests/openapi.rs` (span tests), `crates/mindmount-server/tests/it/jobs.rs` (job span test)
+- Create: `crates/mindmount-server/tests/common/logs.rs` and `mod logs;` in `tests/common/mod.rs` (same body as `log_capture.rs`, public, because integration tests cannot see `cfg(test)` items of the lib)
 
 **Interfaces:** Consumes `TenantId: Display` (N). Produces: span field `tenant`, spans `jobs_pass` and `run_for_tenant`.
 
@@ -9864,7 +9864,7 @@ async fn request_spans_record_the_tenant_id() {
 }
 ```
 
-  - `tests/it/jobs.rs`: arrange as `old_idempotency_keys_are_pruned` does (an old idempotency key), then run `agent_fs_server::jobs::run_once(&app.state)` while capturing. The capture is the async-safe form: `tracing::subscriber::set_default(subscriber)` returns a guard held across the awaits (`#[tokio::test]` is single-threaded, so the guard covers every task). Put in `tests/common/logs.rs`:
+  - `tests/it/jobs.rs`: arrange as `old_idempotency_keys_are_pruned` does (an old idempotency key), then run `mindmount_server::jobs::run_once(&app.state)` while capturing. The capture is the async-safe form: `tracing::subscriber::set_default(subscriber)` returns a guard held across the awaits (`#[tokio::test]` is single-threaded, so the guard covers every task). Put in `tests/common/logs.rs`:
 
 ```rust
 pub fn capture() -> (tracing::subscriber::DefaultGuard, Logs) { /* same Buffer + fmt subscriber as log_capture.rs; Logs::text() -> String */ }
@@ -9906,11 +9906,11 @@ lead_pass(&state.db, pass).await;
 ```
 
 (`use tracing::Instrument;`.) `lead_pass` spawns the future as a task: the future carries its span, so the span follows it.
-- [ ] **Step 3: Run.** `cargo test -p agent-fs-server --test openapi -- request_spans`, `cargo test -p agent-fs-server --test it -- jobs::`, fmt, clippy, `cargo test --workspace`. The existing `request_spans_record_the_route_template_not_the_path` asserts no recorded value contains the file path: the tenant is a UUID, so it stays green.
+- [ ] **Step 3: Run.** `cargo test -p mindmount-server --test openapi -- request_spans`, `cargo test -p mindmount-server --test it -- jobs::`, fmt, clippy, `cargo test --workspace`. The existing `request_spans_record_the_route_template_not_the_path` asserts no recorded value contains the file path: the tenant is a UUID, so it stays green.
 - [ ] **Step 4: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/app.rs crates/agent-fs-server/src/api/extract.rs crates/agent-fs-server/src/jobs.rs crates/agent-fs-server/tests/openapi.rs crates/agent-fs-server/tests/it/jobs.rs crates/agent-fs-server/tests/common/logs.rs crates/agent-fs-server/tests/common/mod.rs
+git add crates/mindmount-server/src/app.rs crates/mindmount-server/src/api/extract.rs crates/mindmount-server/src/jobs.rs crates/mindmount-server/tests/openapi.rs crates/mindmount-server/tests/it/jobs.rs crates/mindmount-server/tests/common/logs.rs crates/mindmount-server/tests/common/mod.rs
 git commit -m "refactor(server): request spans carry the tenant and job passes have spans
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9921,7 +9921,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task O3: concealment logs the failure it hides (R-server-api-07)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/app.rs` (`conceal_obstructions`, the `Err(_) => obstruction.concealed().into_response()` arm)
+- Modify: `crates/mindmount-server/src/app.rs` (`conceal_obstructions`, the `Err(_) => obstruction.concealed().into_response()` arm)
 
 **Interfaces:** Consumes `AppError::report`. Produces: private `fn concealed_after_failure(obstruction: &Obstruction, error: &AppError) -> Response`.
 
@@ -9956,11 +9956,11 @@ fn concealed_after_failure(obstruction: &Obstruction, error: &AppError) -> Respo
 ```
 
 (The evidence's snippet logs `error.message` and `?error.code`: `report()` carries both and the cause.)
-- [ ] **Step 3: Run.** `cargo test -p agent-fs-server --lib -- app::`, `cargo test -p agent-fs-server --test it -- concealment::`, fmt, clippy, `cargo test --workspace`.
+- [ ] **Step 3: Run.** `cargo test -p mindmount-server --lib -- app::`, `cargo test -p mindmount-server --test it -- concealment::`, fmt, clippy, `cargo test --workspace`.
 - [ ] **Step 4: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/app.rs
+git add crates/mindmount-server/src/app.rs
 git commit -m "refactor(server): concealment logs the failure it hides
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -9971,7 +9971,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task O4: a rejected token says why, in the log (R-server-api-16)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/auth/jwt.rs` (`JwtAuthenticator::verify` and `verify_with_refresh`, `impl Authenticate for JwtAuthenticator::authenticate`; unit tests)
+- Modify: `crates/mindmount-server/src/auth/jwt.rs` (`JwtAuthenticator::verify` and `verify_with_refresh`, `impl Authenticate for JwtAuthenticator::authenticate`; unit tests)
 
 **Interfaces:**
 - Consumes: `crate::log_capture::capture_logs` (E2).
@@ -10098,11 +10098,11 @@ let claims = self.verify_with_refresh(token).await.map_err(|rejection| {
 ```
 
 `Rejection` holds only an `ErrorKind` and an `Algorithm`; `ErrorKind` carries no token text for the variants these paths produce (a JSON-decode kind carries a `serde_json::Error` about the claims; if clippy or review shows one that echoes claim text, map it to `Invalid(ErrorKind::InvalidToken)`: the test above would catch a token echo). 
-- [ ] **Step 3: Run.** `cargo test -p agent-fs-server --lib -- auth::`, `cargo test -p agent-fs-server --test it -- scopes::` (JWT-mode routes), fmt, clippy, `cargo test --workspace`.
+- [ ] **Step 3: Run.** `cargo test -p mindmount-server --lib -- auth::`, `cargo test -p mindmount-server --test it -- scopes::` (JWT-mode routes), fmt, clippy, `cargo test --workspace`.
 - [ ] **Step 4: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/auth/jwt.rs crates/agent-fs-server/src/log_capture.rs
+git add crates/mindmount-server/src/auth/jwt.rs crates/mindmount-server/src/log_capture.rs
 git commit -m "refactor(server): a rejected token logs its reason at debug
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -10113,10 +10113,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task O5: background tasks can be stopped (R-server-api-15)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/jobs.rs` (`spawn`, new `JobsHandle`)
-- Modify: `crates/agent-fs-server/src/app.rs` (`serve`, line ~223-229)
-- Modify: `crates/agent-fs-server/src/auth/jwt.rs` (`spawn_jwks_refresh`, its caller in `load_issuer`)
-- Modify: `crates/agent-fs-server/tests/it/jobs.rs`
+- Modify: `crates/mindmount-server/src/jobs.rs` (`spawn`, new `JobsHandle`)
+- Modify: `crates/mindmount-server/src/app.rs` (`serve`, line ~223-229)
+- Modify: `crates/mindmount-server/src/auth/jwt.rs` (`spawn_jwks_refresh`, its caller in `load_issuer`)
+- Modify: `crates/mindmount-server/tests/it/jobs.rs`
 
 **Interfaces:**
 - Consumes: nothing from other tasks.
@@ -10141,7 +10141,7 @@ async fn stopping_the_jobs_loop_ends_it() {
         config.jobs.interval = Duration::from_secs(3600);
     })
     .await;
-    let jobs = agent_fs_server::jobs::spawn(app.state.clone()).expect("jobs are enabled");
+    let jobs = mindmount_server::jobs::spawn(app.state.clone()).expect("jobs are enabled");
 
     tokio::time::timeout(Duration::from_secs(10), jobs.stop())
         .await
@@ -10206,7 +10206,7 @@ pub fn spawn(state: AppState) -> Option<JobsHandle> {
 ```rust
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen_addr).await?;
-    tracing::info!(addr = %config.listen_addr, "agent-fs listening");
+    tracing::info!(addr = %config.listen_addr, "mindmount listening");
     let state = build_state(config).await?;
     warn_if_isolation_is_bypassed(&state.db).await;
     let jobs = crate::jobs::spawn(state.clone());
@@ -10242,11 +10242,11 @@ fn spawn_jwks_refresh(issuer: &Arc<TrustedIssuer>) {
 ```
 
 and in `load_issuer`: `spawn_jwks_refresh(&issuer);`. Before: the task held an `Arc<TrustedIssuer>` forever, so dropping the authenticator never freed it. The issuer is dropped when the last `JwtAuthenticator` clone goes (the process, or a test's `AppState`); the loop then ends at its next tick (up to `JWKS_REFRESH` later; nothing waits for it). Pin by a unit test in `jwt.rs`: construct an issuer with a JWKS source via the test helper if one exists (`TrustedIssuer::from_jwks` needs a server; `jwt.rs` tests have a JWKS fixture if they test refresh: grep `from_jwks` in the tests). If no fixture exists, do not add a server for this: say in the PR that the `Weak` upgrade is covered by review (Ruling: cost if wrong: a leaked refresher, as today).
-- [ ] **Step 4: Run.** `cargo test -p agent-fs-server --test it -- jobs::`, `cargo test -p agent-fs-server --lib -- auth::`, fmt, clippy, `cargo test --workspace`. Manual check once, from the repo root, on the dev stack: `cargo run -p agent-fs-cli -- serve` with `jobs.enabled`, then Ctrl-C: the process exits after the in-flight pass, no hang. (Server code only; no mount, so no Docker check.)
+- [ ] **Step 4: Run.** `cargo test -p mindmount-server --test it -- jobs::`, `cargo test -p mindmount-server --lib -- auth::`, fmt, clippy, `cargo test --workspace`. Manual check once, from the repo root, on the dev stack: `cargo run -p mindmount-cli -- serve` with `jobs.enabled`, then Ctrl-C: the process exits after the in-flight pass, no hang. (Server code only; no mount, so no Docker check.)
 - [ ] **Step 5: Commit.**
 
 ```bash
-git add crates/agent-fs-server/src/jobs.rs crates/agent-fs-server/src/app.rs crates/agent-fs-server/src/auth/jwt.rs crates/agent-fs-server/tests/it/jobs.rs
+git add crates/mindmount-server/src/jobs.rs crates/mindmount-server/src/app.rs crates/mindmount-server/src/auth/jwt.rs crates/mindmount-server/tests/it/jobs.rs
 git commit -m "refactor(server): shutdown stops the jobs loop; a dropped issuer ends its refresher
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
