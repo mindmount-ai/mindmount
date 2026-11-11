@@ -71,6 +71,8 @@ CREATE TABLE object_deletes (
     tenant_id        UUID NOT NULL,
     object_key       TEXT NOT NULL,
     enqueued_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- When the release's grace ends: the first due time, kept for operators reading the
+    -- queue. `next_attempt_at` drives the worker and moves with backoff.
     delete_after     TIMESTAMPTZ NOT NULL,
     attempts         INTEGER NOT NULL DEFAULT 0,
     next_attempt_at  TIMESTAMPTZ NOT NULL,

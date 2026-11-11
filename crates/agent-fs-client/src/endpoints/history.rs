@@ -44,7 +44,8 @@ impl Client {
         self.json(builder, Call::search(Retry::Yes)).await
     }
 
-    /// Copies version `change_id` into a new current version, at its file's path or `request.path`. Sent once.
+    /// Copies version `change_id` into a new current version, at its file's path or
+    /// `request.path`. Sent once.
     pub async fn restore(&self, request: &RestoreRequest) -> Result<EntryMeta> {
         let builder = self.request(Method::POST, routes::RESTORE).json(request);
         self.json(builder, Call::metadata(Retry::No)).await

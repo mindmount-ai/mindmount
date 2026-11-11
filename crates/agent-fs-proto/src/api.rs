@@ -519,7 +519,8 @@ pub struct VersionEntry {
     pub content_sha256: String,
 }
 
-/// A file's current version and its kept versions, newest first. Read one with `GET /v1/files/{path}?at_change={change_id}`.
+/// A file's current version and its kept versions, newest first. Read one with
+/// `GET /v1/files/{path}?at_change={change_id}`.
 /// `next_cursor` is passed back as `cursor` for the next page. A page may be empty while
 /// `next_cursor` is set (its rows were all hidden): keep paging while a cursor is returned.
 /// It defaults to `None` so that a client still reads a server that does not page.

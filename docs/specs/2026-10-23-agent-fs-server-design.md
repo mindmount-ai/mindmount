@@ -389,7 +389,9 @@ off by default.
 - **Off:** an overwrite deletes the previous version (its object is queued).
 - **On:** an overwrite keeps the previous version, up to `snapshot_keep_last` (default 20)
   non-current versions per file, for `snapshot_retention_days` (default 90), both tenant
-  settings. Retention (below) deletes the older ones. The current version is never pruned.
+  settings. Retention (below) deletes the older ones. The retention age counts from when a
+  version was written (`created_at`), not from when it stopped being current. The current
+  version is never pruned.
 
 Each kept version is a full copy. Under a folder that tools rewrite in place, a file can hold
 up to `snapshot_keep_last` full copies for the retention period; that is the real cost of
@@ -571,13 +573,16 @@ Every file version owns one object, and the object has exactly one record at any
    retention, file or folder delete, overwrite by move) inserts its key in `object_deletes`
    with `delete_after = now() + jobs.object_delete_grace_secs`. The grace counts from the
    release, so a read or presigned URL in flight keeps its object (`jobs.object_delete_grace_secs`
-   is at least `limits.presign_ttl_secs`, checked at startup).
+   is at least `limits.presign_ttl_secs`, checked at startup). The grace is also the only
+   guard for a long blob `GET` stream or append read that runs past it after its version was
+   released: such a read fails once the worker deletes the object.
 4. **Deleted.** The worker deletes the object once due and removes the row.
 
 An upload refused with a 4xx, or that fails or is aborted, queues its key at once. After a
 5xx the row is left alone: the commit may have succeeded and removed it, otherwise the
-heartbeat stops and the row goes stale. Nothing lists the bucket and nothing infers what is
-still in use.
+heartbeat stops and the row goes stale. An upload whose heartbeat finds its pending row gone
+(the stale-upload pass took it) is stopped and aborted with a 503, since its key may already
+be queued. Nothing lists the bucket and nothing infers what is still in use.
 
 **Worker** (background, per tenant, in tenant transactions so row-level security applies).
 It locks due rows (`next_attempt_at <= now()`) with `FOR UPDATE SKIP LOCKED`, sends one

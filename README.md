@@ -177,8 +177,9 @@ sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 - **History**: every change is in the audit log (`/v1/changes`); every file has a current
   version, and under anchors with `snapshots: true` (the policy keeps its name) the previous
   versions are kept too: up to `snapshot_keep_last` of them (20) for `snapshot_retention_days`
-  (90), then pruned. With the policy off, an overwrite keeps no previous version. Each kept
-  version is a full copy of the content, so under a folder that tools rewrite in place the
+  (90), then pruned. The retention age counts from when a version was written, not from when
+  it stopped being current. With the policy off, an overwrite keeps no previous version. Each
+  kept version is a full copy of the content, so under a folder that tools rewrite in place the
   policy can hold up to `snapshot_keep_last` full copies of a file for the whole retention
   period. `GET /v1/versions` lists the current version and the kept ones; `restore` and
   `cat --at` address a version by its change id, and a restore copies it server-side into a
