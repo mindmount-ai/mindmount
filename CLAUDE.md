@@ -14,7 +14,7 @@ the repo root): `docs/plans/`.
 | `agent-fs-client` | HTTP client used by the CLI and the mount |
 | `agent-fs-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
 | `agent-fs-cli` | The `agent-fs` binary (`serve`, `migrate`, `keys`, `token`, `mount` behind the `mount` feature) |
-| `agent-fs-testkit` | Postgres and S3 containers for tests (testcontainers) |
+| `agent-fs-testkit` | Postgres and RustFS (S3) containers for tests (testcontainers) |
 
 ## Commands (from the repo root)
 
@@ -29,6 +29,25 @@ docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   #
 ```
 
 Local ports: main stack Postgres 5433, playground Postgres 5555, the e2e stack publishes none.
+
+## How to test
+
+Each test binary starts its own Postgres and RustFS (S3) containers on random ports, runs the
+migrations, and removes them when it exits. A new migration is always tested from an empty
+database, and several worktrees can test at the same time.
+
+- **While building:** run the tests you are changing, with a filter, in the crate you touch:
+  `cargo test -p agent-fs-server --test it files_delete::`. Not the whole binary after every
+  edit.
+- **Once per task:** the whole `it` binary of each crate you changed (`-p <crate> --test it`).
+- **When SQL or a migration changes:** also `cargo test -p agent-fs-server --test query_plans`.
+  It loads a large data set, so skip it when no SQL changed.
+- **Before a PR, once:** `cargo test --workspace`, plus `linux-check.sh` and `mount-e2e/run.sh`
+  when mount code or mount behaviour changed.
+- **Reviewers** read the reported test output. They run a focused test only for a specific doubt,
+  never the whole suite.
+- **Test threads:** keep the default (one per CPU). On a 1-vCPU box, 4 threads cut the server `it`
+  binary by only about 12%: the tests use the CPU, not just wait.
 
 ## Rules
 
