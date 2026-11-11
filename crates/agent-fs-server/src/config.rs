@@ -20,6 +20,10 @@ pub enum ConfigError {
     ZeroJobInterval,
     #[error("jobs.orphan_sweep_interval_secs must be at least 1")]
     ZeroOrphanSweepInterval,
+    #[error("jobs.object_delete_grace_secs must be at least limits.presign_ttl_secs")]
+    DeleteGraceBelowPresignTtl,
+    #[error("jobs.upload_stale_after_secs must be at least 180 (three upload heartbeats)")]
+    UploadStaleTooShort,
     #[error("blobs.prefix {0:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]")]
     NonCanonicalBlobPrefix(String),
     #[error("issuer {0}: set public_key_file or jwks_url, not both")]
@@ -612,7 +616,29 @@ pub struct JobsConfig {
         deserialize_with = "duration_from_secs"
     )]
     pub idempotency_retention: Duration,
+    /// How long an object stays in the delete queue before it is removed from storage: a
+    /// presigned download URL issued just before its version was deleted must expire first.
+    #[serde(
+        rename = "object_delete_grace_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub object_delete_grace: Duration,
+    /// How long an upload may go without a heartbeat before it is stale and its object is
+    /// queued for deletion.
+    #[serde(
+        rename = "upload_stale_after_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub upload_stale_after: Duration,
 }
+
+/// How often a live upload records that it is still running.
+pub const UPLOAD_HEARTBEAT: Duration = Duration::from_secs(60);
+/// Missed heartbeats an upload survives before it counts as stale: one late heartbeat must
+/// never make a live upload stale.
+const HEARTBEATS_BEFORE_STALE: u32 = 3;
+const OBJECT_DELETE_GRACE: Duration = Duration::from_secs(3_600);
+const UPLOAD_STALE_AFTER: Duration = Duration::from_secs(900);
 
 const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(86_400);
 const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(21_600);
@@ -626,6 +652,8 @@ impl Default for JobsConfig {
             orphan_grace: Duration::from_secs(86_400),
             orphan_sweep_interval: ORPHAN_SWEEP_INTERVAL,
             idempotency_retention: IDEMPOTENCY_RETENTION,
+            object_delete_grace: OBJECT_DELETE_GRACE,
+            upload_stale_after: UPLOAD_STALE_AFTER,
         }
     }
 }
@@ -638,6 +666,9 @@ impl JobsConfig {
         }
         if self.orphan_sweep_interval.is_zero() {
             return Err(ConfigError::ZeroOrphanSweepInterval);
+        }
+        if self.upload_stale_after < UPLOAD_HEARTBEAT * HEARTBEATS_BEFORE_STALE {
+            return Err(ConfigError::UploadStaleTooShort);
         }
         Ok(())
     }
@@ -686,7 +717,11 @@ impl Config {
         self.auth.validate()?;
         self.blobs.validate()?;
         self.limits.validate()?;
-        self.jobs.validate()
+        self.jobs.validate()?;
+        if self.jobs.object_delete_grace < self.limits.upload.presign_ttl {
+            return Err(ConfigError::DeleteGraceBelowPresignTtl);
+        }
+        Ok(())
     }
 }
 
@@ -999,6 +1034,64 @@ mod tests {
             Ok(())
         });
         assert!(JobsConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn the_object_delete_grace_and_upload_stale_age_have_defaults() {
+        let jobs = JobsConfig::default();
+        assert_eq!(jobs.object_delete_grace, Duration::from_secs(3_600));
+        assert_eq!(jobs.upload_stale_after, Duration::from_secs(900));
+    }
+
+    #[test]
+    fn the_object_delete_grace_and_upload_stale_age_are_read_from_toml() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "agent-fs.toml",
+                &format!(
+                    "{MINIMAL}\n[jobs]\nobject_delete_grace_secs = 7200\nupload_stale_after_secs = 600\n"
+                ),
+            )?;
+            let config = Config::load(Some(Path::new("agent-fs.toml")))?;
+            assert_eq!(config.jobs.object_delete_grace, Duration::from_secs(7_200));
+            assert_eq!(config.jobs.upload_stale_after, Duration::from_secs(600));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_delete_grace_below_the_presign_ttl_is_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            jail.set_env("AGENT_FS_JOBS__OBJECT_DELETE_GRACE_SECS", "60");
+            jail.set_env("AGENT_FS_LIMITS__PRESIGN_TTL_SECS", "300");
+            let error = Config::load(Some(Path::new("agent-fs.toml")))
+                .expect_err("a grace shorter than the presign ttl is rejected");
+            assert!(
+                error.to_string().contains(
+                    "jobs.object_delete_grace_secs must be at least limits.presign_ttl_secs"
+                ),
+                "{error}"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn a_stale_age_under_three_heartbeats_is_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file("agent-fs.toml", MINIMAL)?;
+            jail.set_env("AGENT_FS_JOBS__UPLOAD_STALE_AFTER_SECS", "179");
+            let error = Config::load(Some(Path::new("agent-fs.toml")))
+                .expect_err("a stale age under three heartbeats is rejected");
+            assert!(
+                error.to_string().contains("jobs.upload_stale_after_secs"),
+                "{error}"
+            );
+            jail.set_env("AGENT_FS_JOBS__UPLOAD_STALE_AFTER_SECS", "180");
+            Config::load(Some(Path::new("agent-fs.toml")))?;
+            Ok(())
+        });
     }
 
     #[test]
