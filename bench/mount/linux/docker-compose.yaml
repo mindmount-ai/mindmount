@@ -1,0 +1,102 @@
+# The mount bench stack: its own Postgres and s3mock, never a shared database, no published ports.
+# Run through bench/mount/linux/run.sh, which sets the BENCH_* variables below and always ends
+# with `down -v`.
+name: agent-fs-bench
+
+x-share: &share ${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/bench
+x-mount: &mount
+  image: agent-fs-bench/mount
+  build: { context: ../../.., dockerfile: Dockerfile, target: mount }
+  environment: { AGENT_FS_TENANT: default }
+  devices: ["/dev/fuse"]
+  cap_add: ["SYS_ADMIN"]
+  security_opt: ["apparmor:unconfined"]
+  stop_grace_period: 30s
+  volumes:
+    - type: bind
+      source: *share
+      target: /share
+      bind: { propagation: rshared, create_host_path: true }
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: agent_fs }
+    # work_mem's parallel hashes use /dev/shm, which Docker sizes at 64 MB by default.
+    shm_size: 256mb
+    command: ["postgres", "-c", "config_file=/etc/postgresql/bench.conf"]
+    volumes:
+      - ./postgresql.conf:/etc/postgresql/bench.conf:ro
+      - ${BENCH_PG_PROFILE_FILE:?run through run.sh}:/etc/postgresql/profile.conf:ro
+    # Over TCP: the init scripts' temporary server listens on the socket only.
+    healthcheck: { test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], interval: 2s, retries: 60 }
+  s3:
+    image: adobe/s3mock:4.7.0
+    profiles: [s3mock]
+    environment: { initialBuckets: agent-fs, JAVA_TOOL_OPTIONS: "-Xmx192m -XX:MaxMetaspaceSize=128m" }
+  migrate:
+    image: agent-fs-bench/server
+    build: { context: ../../.., dockerfile: Dockerfile, target: server }
+    command: ["migrate"]
+    environment: { AGENT_FS_MIGRATE_DATABASE_URL: "postgres://postgres:postgres@postgres:5432/agent_fs" }
+    depends_on: { postgres: { condition: service_healthy } }
+  agent-fs:
+    image: agent-fs-bench/server
+    build: { context: ../../.., dockerfile: Dockerfile, target: server }
+    # Blob settings only (bucket, region, prefix, endpoint); written by run.sh, never credentials.
+    env_file: ${BENCH_SERVER_ENV_FILE:?run through run.sh}
+    environment:
+      - AGENT_FS_AUTH_MODE=none
+      - AGENT_FS_DATABASE_URL=postgres://postgres:postgres@postgres:5432/agent_fs
+      # Limits lifted for the measurement, as the baseline report did; F3 removes it.
+      - AGENT_FS_LIMITS__MAX_SUBTREE_NODES=1000000
+      # Credentials by name only: their values come from run.sh's environment.
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - AWS_REGION
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      s3: { condition: service_started, required: false }
+  mount:
+    <<: *mount
+    command: ["--server", "http://agent-fs:7070", "mount", "/share/fs", "--uid", "1000", "--gid", "1000", "--config", "/bench/mount.toml"]
+    volumes:
+      - type: bind
+        source: *share
+        target: /share
+        bind: { propagation: rshared, create_host_path: true }
+      - ./mount.toml:/bench/mount.toml:ro
+    # The bench counts this mount's requests. Once healthy, the check runs rarely: each check
+    # walks the mount root, which revalidates it with a `stat` when its 1 s TTL has passed.
+    healthcheck:
+      test: ["CMD", "cat", "/share/fs/.agent-fs/status"]
+      start_period: 120s
+      start_interval: 2s
+      interval: 3600s
+    depends_on: [agent-fs]
+  runner:
+    image: agent-fs-bench/runner
+    build: { context: ., dockerfile: runner.Dockerfile }
+    command: ["sleep", "infinity"]
+    init: true
+    # To empty the page cache before the local cold grep (drop-caches).
+    privileged: true
+    volumes:
+      - ../:/bench:ro
+      - fixtures:/fixtures
+      - ${BENCH_NPM_CACHE_DIR:-npm-cache}:/fixtures/npm-cache
+      - local:/local
+      - ${BENCH_RUN_DIR:?run through run.sh}:/out
+      - type: bind
+        source: *share
+        target: /share
+        bind: { propagation: rslave, create_host_path: true }
+    depends_on:
+      agent-fs: { condition: service_started }
+      mount: { condition: service_healthy }
+
+volumes:
+  fixtures:
+  npm-cache:
+  local:

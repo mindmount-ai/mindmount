@@ -1,0 +1,4 @@
+# Mount settings for the bench (the mount's --config).
+# Limits lifted for the measurement: only the editor-scratch patterns stay rejected, so npm can
+# write node_modules and git can write .git. MT5 deletes this override for what it allows by default.
+rejected_names = ["*.swp", "*.swo", "*~", ".#*", "4913"]
