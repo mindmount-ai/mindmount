@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 
 use crate::app::AppState;
 use crate::blobs::{BlobError, BlobKey, MAX_KEYS_PER_DELETE};
@@ -138,15 +138,18 @@ pub async fn release_stale_uploads(state: &AppState, tenant: TenantId) -> AppRes
 
 /// Deletes the tenant's due objects, `DELETE_BATCH` keys per call, until a batch is not full
 /// or the whole call fails (storage is down: the next pass retries). Due means due when the
-/// run starts, so a key backed off by this run waits for the next one.
+/// run starts (read in its first transaction), so a key backed off by this run waits for the
+/// next one.
 pub async fn delete_due_objects(state: &AppState, tenant: TenantId) -> AppResult<DeletePass> {
-    let cutoff = {
-        let mut conn = state.db.pool().acquire().await?;
-        database_cutoff(&mut conn, Duration::ZERO).await?
-    };
+    let mut run_started = None;
     let mut pass = DeletePass::default();
     loop {
-        let batch = delete_due_batch(state, tenant, cutoff).await?;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let cutoff = match run_started {
+            Some(cutoff) => cutoff,
+            None => *run_started.insert(database_cutoff(&mut tx, Duration::ZERO).await?),
+        };
+        let batch = delete_due_batch(state, tx, tenant, cutoff).await?;
         pass.deleted += batch.deleted;
         pass.failed += batch.failed;
         if !batch.full || batch.call_failed {
@@ -166,10 +169,10 @@ struct Batch {
 /// transaction forgets the deleted keys and backs off the failed ones.
 async fn delete_due_batch(
     state: &AppState,
+    mut tx: Transaction<'static, Postgres>,
     tenant: TenantId,
     cutoff: DateTime<Utc>,
 ) -> AppResult<Batch> {
-    let mut tx = state.db.tenant_tx(tenant).await?;
     let keys: Vec<BlobKey> = sqlx::query_scalar(LOCK_DUE_DELETES_SQL)
         .bind(tenant)
         .bind(cutoff)

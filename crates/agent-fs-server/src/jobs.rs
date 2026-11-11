@@ -16,7 +16,7 @@ use tracing::Instrument;
 
 use crate::app::AppState;
 use crate::db::Db;
-use crate::error::{AppResult, DbContext};
+use crate::error::{AppError, AppResult, DbContext};
 use crate::object_deletes::{QueueStats, delete_due_objects, queue_stats, release_stale_uploads};
 use crate::store::ids::TenantId;
 use crate::store::objects::delete_versions;
@@ -141,14 +141,33 @@ pub async fn run_once(state: &AppState) -> AppResult<()> {
 }
 
 /// Retention runs before the worker so the objects it releases are queued first; the queue's
-/// stats are read last, after the worker emptied what it could.
+/// stats are read last, after the worker emptied what it could. The jobs are independent: one
+/// failing is logged and the others still run, and the tenant's pass then fails.
 #[tracing::instrument(skip_all, fields(%tenant))]
 async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<QueueStats> {
     let jobs = &state.config.jobs;
-    let pruned = prune_versions(state, tenant).await?;
-    let stale_uploads = release_stale_uploads(state, tenant).await?;
-    let deletes = delete_due_objects(state, tenant).await?;
-    let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
+    let mut outcome = TenantJobs::new(tenant);
+    let pruned = outcome
+        .check("prune_versions", prune_versions(state, tenant).await)
+        .unwrap_or_default();
+    let stale_uploads = outcome
+        .check(
+            "release_stale_uploads",
+            release_stale_uploads(state, tenant).await,
+        )
+        .unwrap_or_default();
+    let deletes = outcome
+        .check(
+            "delete_due_objects",
+            delete_due_objects(state, tenant).await,
+        )
+        .unwrap_or_default();
+    let keys = outcome
+        .check(
+            "prune_idempotency_keys",
+            prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await,
+        )
+        .unwrap_or_default();
     if pruned > 0 || stale_uploads > 0 || deletes.deleted > 0 || deletes.failed > 0 || keys > 0 {
         tracing::info!(
             pruned,
@@ -159,7 +178,46 @@ async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<QueueSt
             "background jobs"
         );
     }
-    queue_stats(state, tenant).await
+    let stats = outcome.check("queue_stats", queue_stats(state, tenant).await);
+    outcome.finish(stats)
+}
+
+/// The jobs of one tenant's pass that failed, each logged when it fails.
+struct TenantJobs {
+    tenant: TenantId,
+    failed: Vec<&'static str>,
+}
+
+impl TenantJobs {
+    fn new(tenant: TenantId) -> Self {
+        Self {
+            tenant,
+            failed: Vec::new(),
+        }
+    }
+
+    fn check<T>(&mut self, job: &'static str, result: AppResult<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::warn!(error = %error.report(), tenant = %self.tenant, job, "a background job failed");
+                self.failed.push(job);
+                None
+            }
+        }
+    }
+
+    /// `value` when every job succeeded; otherwise an error naming the failed jobs (each
+    /// already logged with its cause).
+    fn finish<T>(self, value: Option<T>) -> AppResult<T> {
+        match value {
+            Some(value) if self.failed.is_empty() => Ok(value),
+            _ => Err(AppError::internal(format!(
+                "background jobs failed: {}",
+                self.failed.join(", ")
+            ))),
+        }
+    }
 }
 
 /// The running periodic loop, so shutdown can end it between passes.

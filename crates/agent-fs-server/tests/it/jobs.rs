@@ -223,6 +223,8 @@ async fn old_idempotency_keys_are_pruned() {
 #[tokio::test]
 async fn stopping_the_jobs_loop_ends_it() {
     let _serial = LEADER_LOCK_TESTS.lock().await;
+    // The loop's first tick runs a real pass over every tenant.
+    let _whole_pass = WHOLE_PASS.write().await;
     let app = TestApp::spawn_with(|config| {
         config.jobs.enabled = true;
         config.jobs.interval = Duration::from_secs(3600);
@@ -249,8 +251,11 @@ static WHOLE_PASS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 /// Above the default inline limit (256 KiB), so the content is stored as an object.
 const BLOB_BYTES: usize = 300_000;
 const BLOB_FILL: u8 = 0x5a;
-/// Margin for the time between the pass and the query that reads its backoff.
-const BACKOFF_TOLERANCE_SECS: f64 = 0.5;
+/// How much earlier than its backoff a row may read as due: time passes between the pass and
+/// the query that reads it, more on a slow box. The time left only shrinks.
+const BACKOFF_EARLY_TOLERANCE_SECS: f64 = 2.0;
+/// Clock rounding only: a row is never due later than its backoff.
+const BACKOFF_LATE_TOLERANCE_SECS: f64 = 0.25;
 const MAX_BACKOFF_SECS: f64 = 3_600.0;
 
 const MAKE_QUEUE_DUE: &str =
@@ -309,7 +314,8 @@ async fn attempts_of(app: &TestApp, key: &str) -> i32 {
 
 fn assert_due_in(left: f64, expected: f64) {
     assert!(
-        (left - expected).abs() <= BACKOFF_TOLERANCE_SECS,
+        (expected - BACKOFF_EARLY_TOLERANCE_SECS..=expected + BACKOFF_LATE_TOLERANCE_SECS)
+            .contains(&left),
         "due in {left} s, expected {expected} s"
     );
 }
