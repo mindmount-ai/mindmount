@@ -35,6 +35,8 @@ export function buildHeader(env, osInfo) {
     kernel: osInfo.release(),
     mount_backend: env.HEADER_MOUNT_BACKEND ?? null,
     postgres: { profile: env.HEADER_PG_PROFILE ?? null, settings: parseJson(env.HEADER_PG_SETTINGS, {}) },
+    database_role: env.HEADER_DATABASE_ROLE ?? null,
+    auth_mode: env.HEADER_AUTH_MODE ?? null,
     s3: parseJson(env.HEADER_S3, null),
     server_overrides: parseJson(env.HEADER_SERVER_OVERRIDES, {}),
     mount_overrides: parseJson(env.HEADER_MOUNT_OVERRIDES, {}),

@@ -31,3 +31,16 @@ test("machine and kernel come from the os module; effective defaults are recorde
 test("smoke defaults the knowledge folder to 200 files", () => {
   assert.equal(buildHeader({ BENCH_SMOKE: "1" }, os).bench_env.BENCH_KNOWLEDGE_FILES, "200");
 });
+
+test("the database role and auth mode come from HEADER_DATABASE_ROLE and HEADER_AUTH_MODE", () => {
+  const header = buildHeader({ HEADER_DATABASE_ROLE: "postgres (table owner)", HEADER_AUTH_MODE: "none" }, os);
+  assert.equal(header.database_role, "postgres (table owner)");
+  assert.equal(header.auth_mode, "none");
+});
+
+test("git fixture overrides are recorded in bench_env", () => {
+  const header = buildHeader({ BENCH_GIT_URL: "https://example.com/r.git", BENCH_GIT_REF: "a", BENCH_GIT_REF2: "b" }, os);
+  assert.equal(header.bench_env.BENCH_GIT_URL, "https://example.com/r.git");
+  assert.equal(header.bench_env.BENCH_GIT_REF, "a");
+  assert.equal(header.bench_env.BENCH_GIT_REF2, "b");
+});

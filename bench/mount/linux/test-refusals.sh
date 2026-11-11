@@ -29,7 +29,7 @@ expect_refusal() {
   local name=$1 expected=$2 status=0
   shift 2
   rm -f "$work/docker-calls"
-  env -u BENCH_S3_BUCKET -u BENCH_S3_PREFIX -u BENCH_S3_REGION -u BENCH_S3_ENDPOINT -u BENCH_PG_PROFILE \
+  env -u BENCH_S3_BUCKET -u BENCH_S3_PREFIX -u BENCH_S3_REGION -u BENCH_S3_ENDPOINT -u BENCH_PG_PROFILE -u BENCH_GATE \
     -u AWS_ACCESS_KEY_ID \
     -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN PATH="$work/bin:$PATH" "$@" \
     "$here/run.sh" --smoke > "$work/out" 2>&1 || status=$?
@@ -59,6 +59,8 @@ expect_refusal "dot S3 prefix segment" "'..' segment" BENCH_S3_BUCKET=x BENCH_S3
   AWS_ACCESS_KEY_ID=id AWS_SECRET_ACCESS_KEY=secret
 expect_refusal "S3 prefix without a bucket" "without BENCH_S3_BUCKET" BENCH_S3_PREFIX=bench-test
 expect_refusal "unknown Postgres profile" "BENCH_PG_PROFILE" BENCH_PG_PROFILE=other
+expect_refusal "BENCH_GATE other than 0 or 1" "BENCH_GATE must be 0 or 1" BENCH_GATE=true
+expect_refusal "empty BENCH_GATE" "BENCH_GATE must be 0 or 1" BENCH_GATE=
 expect_refusal "real S3 without keys" "AWS_ACCESS_KEY_ID" BENCH_S3_BUCKET=x BENCH_S3_PREFIX=bench-test
 
 # One process holds the lock (the subshell becomes sleep), so killing it releases the lock.

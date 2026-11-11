@@ -166,6 +166,8 @@ pub enum PostgresProfile {
 }
 
 const PROFILE_VARIABLE: &str = "BENCH_PG_PROFILE";
+// Outside this crate, and `.dockerignore` leaves `bench` out of the build context: an image that
+// builds the testkit must add this file.
 const PRODUCTION_PROFILE: &str = include_str!("../../../bench/mount/postgres.production.conf");
 /// work_mem 16 MB parallel hashes use `/dev/shm`, which Docker limits to 64 MB by default.
 const PRODUCTION_SHM_BYTES: u64 = 256 * 1024 * 1024;

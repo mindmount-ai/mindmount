@@ -120,10 +120,13 @@ micros_now() { local now=${EPOCHREALTIME/[.,]/}; echo "$((10#$now))"; }
 format_seconds() { printf '%d.%06d' "$(($1 / MICROS_PER_SECOND))" "$(($1 % MICROS_PER_SECOND))"; }
 snapshot() { node "$suite/metrics.mjs" "$BENCH_METRICS_URL" > "$1"; }
 
-# settled_snapshot OUT: the first read that matches the read SETTLE_INTERVAL_MS before it.
+# settled_snapshot OUT: the first read that matches the read SETTLE_INTERVAL_MS before it, or the
+# last read after SETTLE_MAX_MS. Sets counts_settled, so the step log can say the counts moved on
+# (a status would run the function under `||`, where set -e no longer stops a failed read).
 settled_snapshot() {
   local waited=0 interval
   interval=$(printf '%d.%03d' "$((SETTLE_INTERVAL_MS / 1000))" "$((SETTLE_INTERVAL_MS % 1000))")
+  counts_settled=true
   snapshot "$1"
   while ((waited < SETTLE_MAX_MS)); do
     sleep "$interval"
@@ -132,6 +135,7 @@ settled_snapshot() {
     if [[ $(node "$suite/delta.mjs" "$1" "$work/settle.json") == "{}" ]]; then return; fi
     mv "$work/settle.json" "$1"
   done
+  counts_settled=false
 }
 
 log_line() { printf '{"scenario":"%s","step":"%s","place":"%s",%s}\n' "$scenario" "$1" "$place" "$2" >> "$log"; }
@@ -191,6 +195,7 @@ step() {
   if [[ $place == mount ]]; then
     settled_snapshot "$work/after.json"
     requests=$(node "$suite/delta.mjs" "$work/before.json" "$work/after.json")
+    $counts_settled || step_extra+=',"settled":false'
   fi
   log_line "$name" "\"seconds\":$(format_seconds $((end - start))),\"exit_code\":$exit_code,\"requests\":$requests$step_extra"
   echo "$scenario / $name ($place): $(format_seconds $((end - start))) s, exit $exit_code"

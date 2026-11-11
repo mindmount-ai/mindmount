@@ -20,12 +20,13 @@ let scratch;
 let fixtures;
 let metrics;
 
-function startMetrics() {
+// settles: false makes the counter grow on every read, so the counts never settle.
+function startMetrics({ settles = true } = {}) {
   let count = 0;
   let last = 0;
   const server = http.createServer((request, response) => {
     const now = Date.now();
-    if (now - last < SETTLE_READ_GAP_MS) count += 1;
+    if (!settles || now - last < SETTLE_READ_GAP_MS) count += 1;
     last = now;
     response.end(`# TYPE agent_fs_http_requests_total counter\nagent_fs_http_requests_total{method="GET",route="/v1/stat",status="200"} ${count}\n`);
   });
@@ -135,6 +136,7 @@ test("grep scenario logs every step at both places", async () => {
     assert.equal(typeof step.seconds, "number");
     if (step.place === "mount") assert.notDeepEqual(step.requests, {}, JSON.stringify(step));
     else assert.deepEqual(step.requests, {});
+    assert.equal(step.settled, undefined, JSON.stringify(step));
   }
   // Root may drop caches; this box's user cannot, so the value is false here.
   assert.equal(typeof entry(steps, "cold grep -r", "local").caches_dropped, "boolean");
@@ -161,6 +163,21 @@ test("an empty clone fails the clone step", async () => {
   for (const place of ["local", "mount"]) {
     assert.equal(entry(steps, "git clone", place).exit_code, 1);
     assert.equal(entry(steps, "git status", place).skipped, true);
+  }
+});
+
+test("a mount step whose counts never settle is logged settled false", async () => {
+  const places = freshPlaces();
+  const growing = await startMetrics({ settles: false });
+  try {
+    // The empty clone fails at once, so only one mount step waits out the settle limit.
+    const result = await run(suiteEnv(places, { BENCH_SCENARIOS: "git", BENCH_GIT_REF: "smoke-empty", BENCH_METRICS_URL: growing.url }));
+    assert.equal(result.code, 0, result.stderr);
+    const steps = readLog(places.log);
+    assert.equal(entry(steps, "git clone", "mount").settled, false);
+    assert.equal(entry(steps, "git clone", "local").settled, undefined);
+  } finally {
+    growing.server.close();
   }
 });
 

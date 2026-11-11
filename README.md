@@ -679,7 +679,7 @@ Scenarios (`BENCH_SCENARIOS`, default all):
 | Variable | Meaning |
 |---|---|
 | `BENCH_PG_PROFILE` | `production` (default) or `default`. |
-| `BENCH_GATE=1` | Exit non-zero when a gated step is over its limit, failed, skipped or missing. |
+| `BENCH_GATE=1` | Exit non-zero unless the run passes the gate (below). `0` or unset reports only; other values are refused. |
 | `BENCH_SCENARIOS` | Comma list of `npm`, `git`, `grep`. |
 | `BENCH_KNOWLEDGE_FILES` | Files in the knowledge folder (5000; 200 with `--smoke`). |
 | `BENCH_GIT_URL`, `BENCH_GIT_REF`, `BENCH_GIT_REF2` | Another repository and the two refs of its fixture. |
@@ -708,9 +708,21 @@ With `BENCH_GATE=1` the report judges the ratio of mount time to local time:
 The floor exists because local `grep -r` is short enough that
 a pure ratio would gate on timer noise.
 
+A gated step fails the gate when it is over its limit, failed, skipped or missing. Any other step
+of the scenarios run that failed or was skipped fails it too, and the report lists those steps
+under the gate table. A gate run must also be a `G1` configuration: the `production` Postgres
+profile, no `--smoke`, plain npm (`BENCH_NPM_BIN_LINKS=1`), the pinned git fixture (no
+`BENCH_GIT_URL`, `BENCH_GIT_REF` or `BENCH_GIT_REF2`) and 5000 knowledge files; otherwise the
+verdict names what differs and the run fails.
+
+The header records how the server runs: it connects to Postgres as `postgres`, the tables' owner,
+so row-level security is bypassed, and runs with `AGENT_FS_AUTH_MODE=none`. Production uses a
+non-owner role and authentication, so their cost is not in these numbers.
+
 Output goes to `target/bench/<UTC timestamp>/`: `steps.jsonl`, `header.json`, `report.md`,
 `server.log` and `mount.log`. The exit code is the report's. The `bench-gate` workflow runs the
-smoke job and the gate job on demand and on release-candidate tags.
+smoke job on demand and on release-candidate tags, and the gate job on demand only until symlink
+support (`MT4`).
 
 ## Development
 

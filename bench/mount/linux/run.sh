@@ -6,7 +6,8 @@
 #
 # --smoke                 the small fixtures; also checks that every expected step ran.
 # BENCH_PG_PROFILE        production (default) or default.
-# BENCH_GATE=1            exit non-zero when a gated step misses its limit (report.mjs).
+# BENCH_GATE              1: exit non-zero unless this is a G1 run that passes every gate and
+#                         fails or skips no step (report.mjs); 0 or unset: report only.
 # BENCH_SCENARIOS, BENCH_NPM_BIN_LINKS, BENCH_KNOWLEDGE_FILES, BENCH_GIT_URL, BENCH_GIT_REF,
 #   BENCH_GIT_REF2        passed to the suite and fixtures (see suite/run-suite.sh).
 # BENCH_NPM_CACHE_DIR     an absolute host folder for the npm cache, kept between runs.
@@ -32,6 +33,9 @@ DEFAULT_REGION=us-east-1
 PREFIX_PATTERN='^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$'
 RANDOM_PREFIX_BYTES=4
 SERVER_SUBTREE_LIMIT=1000000
+# As docker-compose.yaml runs the server; recorded in the header (the owner keeps these for now).
+DATABASE_ROLE="postgres (table owner; row-level security bypassed)"
+AUTH_MODE=none
 REMOUNT_POLL_SECONDS=1
 # Inside the runner.
 METRICS_URL=http://agent-fs:9464/metrics
@@ -63,6 +67,10 @@ case $BENCH_PG_PROFILE in
   default) pg_profile_file="$here/postgres.default.conf" ;;
   *) fail "BENCH_PG_PROFILE must be production or default, not '$BENCH_PG_PROFILE'" ;;
 esac
+
+if [[ -n ${BENCH_GATE+set} && $BENCH_GATE != 0 && $BENCH_GATE != 1 ]]; then
+  fail "BENCH_GATE must be 0 or 1 (or unset), not '$BENCH_GATE'"
+fi
 
 if [[ -n ${BENCH_NPM_CACHE_DIR:-} && $BENCH_NPM_CACHE_DIR != /* ]]; then
   fail "BENCH_NPM_CACHE_DIR must be an absolute path: $BENCH_NPM_CACHE_DIR"
@@ -99,7 +107,9 @@ fi
 
 # --- one run per machine ---------------------------------------------------------------------
 
-exec {lock_fd}> "$LOCK_FILE"
+# In the sticky /tmp, another user's lock file cannot be opened for writing (fs.protected_regular).
+{ exec {lock_fd}> "$LOCK_FILE"; } 2> /dev/null \
+  || fail "cannot open the lock file $LOCK_FILE (another user's file?); remove it when no bench run is using it"
 flock -n "$lock_fd" || fail "another bench run holds $LOCK_FILE"
 
 run_dir="$repo/target/bench/$(date -u +%Y%m%dT%H%M%SZ)"
@@ -284,6 +294,8 @@ runner_root env \
   HEADER_MOUNT_BACKEND=fuse \
   HEADER_PG_PROFILE="$BENCH_PG_PROFILE" \
   HEADER_PG_SETTINGS="$pg_settings_json" \
+  HEADER_DATABASE_ROLE="$DATABASE_ROLE" \
+  HEADER_AUTH_MODE="$AUTH_MODE" \
   HEADER_S3="$s3_json" \
   HEADER_SERVER_OVERRIDES="{\"AGENT_FS_LIMITS__MAX_SUBTREE_NODES\":\"$SERVER_SUBTREE_LIMIT\"}" \
   HEADER_MOUNT_OVERRIDES="$mount_overrides_json" \
