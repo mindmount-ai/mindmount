@@ -23,7 +23,7 @@ cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace                       # needs Docker (testcontainers)
 docker/dev/linux-check.sh                    # Linux-only mount code: clippy --features mount + adapter/runner/CLI tests
-docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~15 min)
+docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min)
 cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
 ```
@@ -36,6 +36,8 @@ Each test binary starts its own Postgres and RustFS (S3) containers on random po
 migrations, and removes them when it exits. A new migration is always tested from an empty
 database, and several worktrees can test at the same time.
 
+- **First, no Docker needed:** `cargo test --workspace --lib --bins` runs the unit tests of every
+  crate (about 370, a few seconds).
 - **While building:** run the tests you are changing, with a filter, in the crate you touch:
   `cargo test -p agent-fs-server --test it files_delete::`. Not the whole binary after every
   edit.
@@ -58,7 +60,9 @@ database, and several worktrees can test at the same time.
   Never run a global `docker system prune` / `volume prune`; remove by project (`down -v`) or by id.
 - **Waiting on long commands.** Use a background run and wait for its completion notice, or
   `kill -0 <pid>`. Never `until ! pgrep -f "<cmd>"` (it matches its own command line and never
-  exits). Never run two `cargo test` at once.
+  exits). One `cargo test` at a time per worktree (they share its build lock). Tests in different
+  worktrees can run together, since each binary has its own containers on random ports, but on a
+  small box (1–2 vCPU) run one at a time anyway.
 - **Git.** Never push, merge or open a PR without the user's go-ahead. Follow-up work goes on the
   checked-out branch. Stage files by explicit path, never `git add -A` with unrelated local edits
   around. Commit messages: `type(scope): what changed` in plain words, ending with the
