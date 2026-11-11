@@ -665,8 +665,9 @@ the server, one mount, a runner), runs the suite in the runner and tears everyth
 run lock is `/tmp/agent-fs-bench.lock`, so a second run on the same machine is refused.
 `--smoke` uses small fixtures and also checks that every expected step ran.
 
-It needs a Linux host with bash, Docker, `flock` and `pkill`. Never run it on a Mac. It drops
-the kernel's caches between steps, which empties the host's page cache.
+It needs a Linux host with bash, Docker, `flock` and `pkill`. Never run it on a Mac. Once,
+before the local cold `grep -r`, it drops the kernel's caches, which empties the host's page
+cache (Postgres's and s3mock's included); the mount's cold run restarts the mount instead.
 
 Scenarios (`BENCH_SCENARIOS`, default all):
 
@@ -678,7 +679,7 @@ Scenarios (`BENCH_SCENARIOS`, default all):
 | Variable | Meaning |
 |---|---|
 | `BENCH_PG_PROFILE` | `production` (default) or `default`. |
-| `BENCH_GATE=1` | Exit non-zero when a gated step is over its limit, failed or was skipped. |
+| `BENCH_GATE=1` | Exit non-zero when a gated step is over its limit, failed, skipped or missing. |
 | `BENCH_SCENARIOS` | Comma list of `npm`, `git`, `grep`. |
 | `BENCH_KNOWLEDGE_FILES` | Files in the knowledge folder (5000; 200 with `--smoke`). |
 | `BENCH_GIT_URL`, `BENCH_GIT_REF`, `BENCH_GIT_REF2` | Another repository and the two refs of its fixture. |
@@ -688,7 +689,7 @@ Scenarios (`BENCH_SCENARIOS`, default all):
 | `BENCH_S3_REGION` | Default `us-east-1`. |
 | `BENCH_S3_ENDPOINT` | Optional, for an S3-compatible service (path-style). |
 | `BENCH_S3_PREFIX` | Default `bench-<random>`, so a run never touches other data. |
-| `BENCH_RUNNER_LOCATION` | Where the machine sits, for the report header. |
+| `BENCH_RUNNER_LOCATION` | Where the machine sits, for the report header (real S3 only). |
 
 Real S3 credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) come
 from the environment only. The run does not delete the objects under the prefix; it prints the
@@ -704,7 +705,7 @@ With `BENCH_GATE=1` the report judges the ratio of mount time to local time:
 | `rm -rf node_modules`, `cp -r node_modules` | 10x |
 | every other step | reported, not gated |
 
-The floor exists because local `grep -r` over 5,000 small files takes tens of milliseconds, so
+The floor exists because local `grep -r` is short enough that
 a pure ratio would gate on timer noise.
 
 Output goes to `target/bench/<UTC timestamp>/`: `steps.jsonl`, `header.json`, `report.md`,

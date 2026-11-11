@@ -1,7 +1,7 @@
 name: bench-gate
 
-# On demand and on release-candidate tags only: the gate run takes many minutes and its times
-# depend on the machine, so it does not run on every pull request.
+# On demand and on release-candidate tags only: its times depend on the machine, so it does
+# not run on every pull request.
 # N1 adds the macos-15 job to this workflow.
 on:
   workflow_dispatch:
