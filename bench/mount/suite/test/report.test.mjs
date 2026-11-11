@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildReport, parseStepLog, GREP_GATE_FLOOR_SECONDS } from "../report.mjs";
+import { buildReport, parseStepLog, GATES, GREP_GATE_FLOOR_SECONDS } from "../report.mjs";
 import { incompleteSteps } from "../check-complete.mjs";
 import { STEPS } from "../steps.mjs";
 
@@ -128,4 +128,36 @@ test("incompleteSteps lists failed, skipped and missing steps", () => {
   assert.equal(incompleteSteps(skipped, ["git"]).length, 1);
   assert.equal(incompleteSteps(allSteps().filter((s) => s.step !== "ls -lR"), ["grep"]).length, 2);
   assert.deepEqual(incompleteSteps(allSteps().filter((s) => s.scenario === "npm"), ["npm"]), []);
+});
+
+test("every gate names a step of its own scenario", () => {
+  for (const [name, { scenario }] of Object.entries(GATES)) assert.ok(STEPS[scenario].includes(name), name);
+});
+
+test("a miss never displays as at or under the limit", () => {
+  const r = buildReport({}, replace(allSteps(), "npm ci", pair("npm", "npm ci", 100, 504)), { gate: true });
+  assert.equal(r.exitCode, 1);
+  assert.equal(verdictOf(r.text, "npm ci"), "miss");
+  assert.match(r.text, /\| npm ci \|[^\n]*5\.1×/);
+});
+
+test("cold grep uses 5x local when that is above the floor", () => {
+  const pass = buildReport({}, replace(allSteps(), "cold grep -r", pair("grep", "cold grep -r", 0.4, 1.9)), { gate: true });
+  assert.equal(pass.exitCode, 0);
+  const miss = buildReport({}, replace(allSteps(), "cold grep -r", pair("grep", "cold grep -r", 0.4, 2.1)), { gate: true });
+  assert.equal(miss.exitCode, 1);
+});
+
+test("parseStepLog rejects JSON that is not an object", () => {
+  for (const bad of ["null", "5", "[1]"]) assert.throws(() => parseStepLog(`{"a":1}\n${bad}\n`), /line 2/);
+});
+
+test("a partial machine object prints no null or undefined", () => {
+  const { text } = buildReport({ machine: { vcpus: 4 } }, [], { gate: false });
+  assert.match(text, /Machine: 4 vCPU/);
+  assert.doesNotMatch(text, /null|undefined/);
+});
+
+test("incompleteSteps throws on an unknown scenario", () => {
+  assert.throws(() => incompleteSteps([], ["nmp"]), /nmp/);
 });

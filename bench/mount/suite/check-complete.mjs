@@ -8,9 +8,11 @@ import { PLACES, STEPS } from "./steps.mjs";
 const DEFAULT_SCENARIOS = Object.keys(STEPS).join(",");
 
 export function incompleteSteps(steps, scenarios) {
+  const unknown = scenarios.filter((s) => !STEPS[s]);
+  if (unknown.length) throw new Error(`unknown scenario: ${unknown.join(", ")}`);
   const problems = [];
   for (const scenario of scenarios) {
-    for (const name of STEPS[scenario] ?? []) {
+    for (const name of STEPS[scenario]) {
       for (const place of PLACES) {
         const entry = steps.find((s) => s.scenario === scenario && s.step === name && s.place === place);
         const label = `${scenario} / ${name} (${place})`;
@@ -25,11 +27,6 @@ export function incompleteSteps(steps, scenarios) {
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const scenarios = (process.env.BENCH_SCENARIOS || DEFAULT_SCENARIOS).split(",");
-  const unknown = scenarios.filter((s) => !STEPS[s]);
-  if (unknown.length) {
-    console.error(`unknown scenario: ${unknown.join(", ")}`);
-    process.exit(1);
-  }
   let problems;
   try {
     problems = incompleteSteps(parseStepLog(readFileSync(process.argv[2], "utf8")), scenarios);

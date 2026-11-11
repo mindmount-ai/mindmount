@@ -19,6 +19,8 @@ export const GATES = {
 
 const FLOORED_STEP = "cold grep -r";
 const RATIO_ONE_DECIMAL_BELOW = 10;
+// Ratios round up so a missed limit never shows as at or under it.
+const ROUNDING_EPSILON = 1e-9;
 const NO_VALUE = "-";
 
 export function parseStepLog(text) {
@@ -26,7 +28,9 @@ export function parseStepLog(text) {
   text.split("\n").forEach((line, index) => {
     if (line.trim() === "") return;
     try {
-      steps.push(JSON.parse(line));
+      const parsed = JSON.parse(line);
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not a JSON object");
+      steps.push(parsed);
     } catch (error) {
       throw new Error(`step log line ${index + 1} is not valid JSON: ${error.message}`);
     }
@@ -44,7 +48,8 @@ function ratioOf(local, mount) {
 
 function formatRatio(ratio) {
   if (ratio === Infinity) return "∞";
-  return ratio < RATIO_ONE_DECIMAL_BELOW ? `${ratio.toFixed(1)}×` : `${Math.round(ratio)}×`;
+  if (ratio >= RATIO_ONE_DECIMAL_BELOW) return `${Math.ceil(ratio - ROUNDING_EPSILON)}×`;
+  return `${(Math.ceil(ratio * 10 - ROUNDING_EPSILON) / 10).toFixed(1)}×`;
 }
 
 function formatRequests(requests) {
@@ -88,7 +93,13 @@ function headerBlock(header) {
   };
   const machine = header.machine ?? {};
   add("Commit", header.commit);
-  add("Machine", header.machine && `${machine.instance_type ?? "unknown type"}, ${machine.cpu_model}, ${machine.vcpus} vCPU, ${machine.ram_gb} GB RAM`);
+  const machineParts = [
+    machine.instance_type,
+    machine.cpu_model,
+    machine.vcpus != null && `${machine.vcpus} vCPU`,
+    machine.ram_gb != null && `${machine.ram_gb} GB RAM`,
+  ].filter(Boolean);
+  add("Machine", machineParts.length ? machineParts.join(", ") : null);
   add("OS", header.os);
   add("Kernel", header.kernel);
   add("Mount backend", header.mount_backend);
