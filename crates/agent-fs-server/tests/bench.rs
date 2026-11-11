@@ -218,13 +218,21 @@ async fn server_setting(name: &str) -> String {
     value
 }
 
+/// Printed besides the profile's own settings: fsync is the one setting that differs between
+/// the profiles (off under default, on under production), and the profile file leaves it out.
+const EXTRA_PROFILE_SETTINGS: [&str; 1] = ["fsync"];
+
 /// The first lines of every bench report, so a number is never read against the wrong database.
 async fn print_postgres_profile() {
     println!(
         "postgres profile: {}",
         agent_fs_testkit::postgres_profile().name()
     );
-    for name in agent_fs_testkit::profile_setting_names() {
+    let extra = EXTRA_PROFILE_SETTINGS.into_iter();
+    for name in agent_fs_testkit::profile_setting_names()
+        .into_iter()
+        .chain(extra)
+    {
         println!("  {name} = {}", server_setting(name).await);
     }
 }
