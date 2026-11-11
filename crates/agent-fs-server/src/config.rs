@@ -20,7 +20,11 @@ pub enum ConfigError {
     ZeroJobInterval,
     #[error("jobs.object_delete_grace_secs must be at least limits.presign_ttl_secs")]
     DeleteGraceBelowPresignTtl,
-    #[error("jobs.upload_stale_after_secs must be at least 180 (three upload heartbeats)")]
+    #[error(
+        "jobs.upload_stale_after_secs must be at least {} ({} upload heartbeats)",
+        (UPLOAD_HEARTBEAT * HEARTBEATS_BEFORE_STALE).as_secs(),
+        HEARTBEATS_BEFORE_STALE
+    )]
     UploadStaleTooShort,
     #[error("blobs.prefix {0:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]")]
     NonCanonicalBlobPrefix(String),
