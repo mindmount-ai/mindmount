@@ -218,6 +218,17 @@ async fn server_setting(name: &str) -> String {
     value
 }
 
+/// The first lines of every bench report, so a number is never read against the wrong database.
+async fn print_postgres_profile() {
+    println!(
+        "postgres profile: {}",
+        agent_fs_testkit::postgres_profile().name()
+    );
+    for name in agent_fs_testkit::profile_setting_names() {
+        println!("  {name} = {}", server_setting(name).await);
+    }
+}
+
 struct BatchLocks {
     name: &'static str,
     locks_taken: usize,
@@ -250,6 +261,7 @@ async fn measure_batch_locks(
 #[tokio::test]
 #[ignore = "benchmark: cargo test --release -p agent-fs-server --test bench -- --ignored --nocapture"]
 async fn server_side_targets() {
+    print_postgres_profile().await;
     let app = TestApp::spawn().await;
     app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
     app.owner_sql(&seed_files_sql(NEIGHBOUR_TENANTS, FILES_PER_NEIGHBOUR))

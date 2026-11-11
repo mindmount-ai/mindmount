@@ -155,9 +155,91 @@ fn set_aws_credentials() {
     }
 }
 
+/// Which Postgres settings the containerized database runs with. `Default` is the testkit's
+/// fast test database (the image's `-c fsync=off`), so earlier benchmark reports stay
+/// comparable. `Production` mirrors `bench/mount/postgres.production.conf` with fsync on, so a
+/// bench measures what an operator sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostgresProfile {
+    Default,
+    Production,
+}
+
+const PROFILE_VARIABLE: &str = "BENCH_PG_PROFILE";
+const PRODUCTION_PROFILE: &str = include_str!("../../../bench/mount/postgres.production.conf");
+/// work_mem 16 MB parallel hashes use `/dev/shm`, which Docker limits to 64 MB by default.
+const PRODUCTION_SHM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reads `BENCH_PG_PROFILE`: unset means `Default`. A typo panics instead of silently
+/// benchmarking the wrong database.
+pub fn postgres_profile() -> PostgresProfile {
+    match std::env::var(PROFILE_VARIABLE).as_deref() {
+        Err(_) | Ok("default") => PostgresProfile::Default,
+        Ok("production") => PostgresProfile::Production,
+        Ok(other) => panic!("{PROFILE_VARIABLE}={other:?}; allowed values: default, production"),
+    }
+}
+
+impl PostgresProfile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Production => "production",
+        }
+    }
+
+    /// The `(setting, value)` pairs the profile sets; none for `Default`.
+    pub fn settings(self) -> Vec<(&'static str, &'static str)> {
+        match self {
+            Self::Default => Vec::new(),
+            Self::Production => parse_profile(PRODUCTION_PROFILE),
+        }
+    }
+}
+
+/// The settings a profile can change, so the default profile prints the same `SHOW`s as the
+/// production one and the two reports line up.
+pub fn profile_setting_names() -> Vec<&'static str> {
+    parse_profile(PRODUCTION_PROFILE)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Plain `key = value` lines; `#` starts a comment, also after a value.
+fn parse_profile(text: &'static str) -> Vec<(&'static str, &'static str)> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim(), value.trim()))
+        .collect()
+}
+
+/// `None` keeps the image's own command. `with_cmd` replaces that command entirely, so the
+/// production list is explicit and leaves out `-c fsync=off`.
+fn postgres_args(profile: PostgresProfile) -> Option<Vec<String>> {
+    match profile {
+        PostgresProfile::Default => None,
+        PostgresProfile::Production => Some(
+            profile
+                .settings()
+                .into_iter()
+                .flat_map(|(key, value)| ["-c".to_owned(), format!("{key}={value}")])
+                .collect(),
+        ),
+    }
+}
+
 async fn start_postgres() -> ContainerAsync<Postgres> {
-    Postgres::default()
-        .with_tag(POSTGRES_TAG)
+    let profile = postgres_profile();
+    let image = Postgres::default().with_tag(POSTGRES_TAG);
+    let Some(args) = postgres_args(profile) else {
+        return image.start().await.expect("postgres");
+    };
+    image
+        .with_cmd(args)
+        .with_shm_size(PRODUCTION_SHM_BYTES)
         .start()
         .await
         .expect("postgres")
@@ -456,7 +538,7 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use super::started;
+    use super::{PostgresProfile, parse_profile, postgres_args, profile_setting_names, started};
 
     #[test]
     fn a_failed_start_is_not_tried_again() {
@@ -475,5 +557,40 @@ mod tests {
             assert!(message.contains("no docker"), "{message}");
         }
         assert_eq!(attempts.load(Ordering::Relaxed), 1, "started once");
+    }
+
+    #[test]
+    fn the_production_profile_sets_the_gate_values() {
+        let settings = PostgresProfile::Production.settings();
+        assert!(
+            settings.contains(&("shared_buffers", "1GB")),
+            "{settings:?}"
+        );
+        assert!(settings.contains(&("max_locks_per_transaction", "256")));
+        assert!(settings.contains(&("synchronous_commit", "on")));
+    }
+
+    #[test]
+    fn the_default_profile_changes_nothing() {
+        assert!(PostgresProfile::Default.settings().is_empty());
+    }
+
+    #[test]
+    fn the_default_profile_prints_the_production_setting_names() {
+        assert!(profile_setting_names().contains(&"shared_buffers"));
+    }
+
+    #[test]
+    fn comments_and_blank_lines_are_ignored() {
+        let text = "# x\n\na = b # trailing\n  # indented\nc=d\n";
+        assert_eq!(parse_profile(text), vec![("a", "b"), ("c", "d")]);
+    }
+
+    #[test]
+    fn the_production_command_has_no_fsync_off() {
+        assert_eq!(postgres_args(PostgresProfile::Default), None);
+        let args = postgres_args(PostgresProfile::Production).expect("a command");
+        assert!(!args.iter().any(|arg| arg.contains("fsync")), "{args:?}");
+        assert!(args.contains(&"shared_buffers=1GB".to_owned()), "{args:?}");
     }
 }

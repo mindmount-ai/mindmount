@@ -267,6 +267,7 @@ async fn timed_any(request: reqwest::RequestBuilder) -> Duration {
 #[tokio::test]
 #[ignore = "benchmark: cargo test --release -p agent-fs-server --test bench folder_scale -- --ignored --nocapture"]
 async fn folder_scale() {
+    crate::print_postgres_profile().await;
     let app = TestApp::spawn_with(|config| {
         config.limits.listing.max_subtree_nodes = SCALE_MAX_NODES;
     })
@@ -320,6 +321,7 @@ fn delete_requests<'a>(
 #[tokio::test]
 #[ignore = "benchmark: cargo test --release -p agent-fs-server --test bench delete_many -- --ignored --nocapture"]
 async fn delete_many() {
+    crate::print_postgres_profile().await;
     let app = TestApp::spawn().await;
     if without_carrier_index() {
         app.owner_raw("DROP INDEX nodes_carrier;").await;
@@ -427,6 +429,7 @@ fn etag_of(response: &reqwest::Response) -> String {
 #[tokio::test]
 #[ignore = "benchmark: cargo test --release -p agent-fs-server --test bench large_file -- --ignored --nocapture"]
 async fn large_file() {
+    crate::print_postgres_profile().await;
     let app = TestApp::spawn().await;
     let url = Actor::file_url("/large/data.bin");
     let original = large_content(None);
