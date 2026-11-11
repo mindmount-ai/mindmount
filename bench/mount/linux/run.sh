@@ -23,7 +23,8 @@ bench="$(cd "$here/.." && pwd)"
 export AGENT_FS_SHARE_DIR="${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}"
 
 PROJECT=agent-fs-bench
-LOCK_FILE="$repo/target/bench/.lock"
+# Machine-wide, not per checkout: the compose project and the share folder are machine-wide too.
+LOCK_FILE=/tmp/agent-fs-bench.lock
 S3MOCK_BUCKET=agent-fs
 S3MOCK_PREFIX=bench
 DEFAULT_REGION=us-east-1
@@ -69,6 +70,11 @@ fi
 
 real_s3=false
 [[ -z ${BENCH_S3_BUCKET:-} ]] || real_s3=true
+if ! $real_s3; then
+  for name in BENCH_S3_PREFIX BENCH_S3_REGION BENCH_S3_ENDPOINT; do
+    [[ -z ${!name+set} ]] || fail "$name is set without BENCH_S3_BUCKET; set the bucket for real S3 or unset it"
+  done
+fi
 if $real_s3; then
   if [[ -z ${BENCH_S3_PREFIX+set} ]]; then
     BENCH_S3_PREFIX="bench-$(od -An -N"$RANDOM_PREFIX_BYTES" -tx1 /dev/urandom | tr -d ' \n')"
@@ -78,6 +84,10 @@ if $real_s3; then
     || fail "BENCH_S3_PREFIX must not be empty or '/': a run must never touch other data in the bucket"
   [[ $BENCH_S3_PREFIX =~ $PREFIX_PATTERN ]] \
     || fail "BENCH_S3_PREFIX '$BENCH_S3_PREFIX' must be '/'-separated segments of [A-Za-z0-9._-]"
+  IFS=/ read -r -a prefix_segments <<< "$BENCH_S3_PREFIX"
+  for segment in "${prefix_segments[@]}"; do
+    [[ $segment != . && $segment != .. ]] || fail "BENCH_S3_PREFIX '$BENCH_S3_PREFIX' must not have a '.' or '..' segment"
+  done
   [[ -n ${AWS_ACCESS_KEY_ID:-} && -n ${AWS_SECRET_ACCESS_KEY:-} ]] \
     || fail "real S3 needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment"
   export AWS_REGION="$BENCH_S3_REGION"
@@ -89,7 +99,6 @@ fi
 
 # --- one run per machine ---------------------------------------------------------------------
 
-mkdir -p "$(dirname "$LOCK_FILE")"
 exec {lock_fd}> "$LOCK_FILE"
 flock -n "$lock_fd" || fail "another bench run holds $LOCK_FILE"
 
@@ -108,7 +117,10 @@ background_pid=""
 interruptible() {
   "$@" {lock_fd}>&- &
   background_pid=$!
-  wait "$background_pid"
+  local status=0
+  wait "$background_pid" || status=$?
+  background_pid=""
+  return "$status"
 }
 
 forward_args=()
@@ -216,10 +228,12 @@ s3_header() {
     "$(json_string "${BENCH_RUNNER_LOCATION:-}")"
 }
 
+# The values go in as written: mount.toml keeps to numbers and lists of plain strings, which
+# are JSON too, and header.mjs fails the run on anything that is not.
 mount_overrides() {
   local setting separator="" json="{"
   while read -r setting; do
-    json+="$separator$(json_string "${setting%% =*}"):$(json_string "${setting#*= }")"
+    json+="$separator$(json_string "${setting%% =*}"):${setting#*= }"
     separator=","
   done < <(grep -v -e '^#' -e '^[[:space:]]*$' "$here/mount.toml")
   printf '%s,"note":"limits lifted for the measurement"}' "$json"
@@ -237,6 +251,8 @@ fixtures_header() {
       "$(git -C "$repo" count-objects -v | sed -n "s/^in-pack: //p")"')
   local git_ref git_ref2 git_files git_objects
   read -r git_ref git_ref2 git_files git_objects <<< "$git_facts"
+  [[ $git_files =~ ^[0-9]+$ && $git_objects =~ ^[0-9]+$ ]] \
+    || fail "cannot count the git fixture's files and objects (got '$git_facts')"
   printf '{"npm":%s,"git":{"source":%s,"ref":%s,"ref2":%s,"tracked_files":%d,"objects":%d}}' \
     "$(json_string "$npm_set")" "$(json_string "$git_source")" "$(json_string "$git_ref")" \
     "$(json_string "$git_ref2")" "$git_files" "$git_objects"
@@ -249,22 +265,30 @@ npm_flags_header() {
 }
 
 echo "== header"
+# Plain assignments, so a failing collector stops the run (set -e ignores one inside an argument).
+commit=$(git -C "$repo" rev-parse HEAD)
+instance_type=$(cat /sys/devices/virtual/dmi/id/product_name 2> /dev/null || true)
 cpu_model=$(lscpu 2> /dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1)
 # shellcheck source=/dev/null
 os_name=$(. /etc/os-release && echo "${PRETTY_NAME:-}")
+pg_settings_json=$(pg_settings)
+s3_json=$(s3_header)
+mount_overrides_json=$(mount_overrides)
+fixtures_json=$(fixtures_header)
+npm_flags_json=$(npm_flags_header)
 runner_root env \
-  HEADER_COMMIT="$(git -C "$repo" rev-parse HEAD)" \
-  HEADER_INSTANCE_TYPE="$(cat /sys/devices/virtual/dmi/id/product_name 2> /dev/null || true)" \
+  HEADER_COMMIT="$commit" \
+  HEADER_INSTANCE_TYPE="$instance_type" \
   HEADER_CPU_MODEL="$cpu_model" \
   HEADER_OS="$os_name" \
   HEADER_MOUNT_BACKEND=fuse \
   HEADER_PG_PROFILE="$BENCH_PG_PROFILE" \
-  HEADER_PG_SETTINGS="$(pg_settings)" \
-  HEADER_S3="$(s3_header)" \
+  HEADER_PG_SETTINGS="$pg_settings_json" \
+  HEADER_S3="$s3_json" \
   HEADER_SERVER_OVERRIDES="{\"AGENT_FS_LIMITS__MAX_SUBTREE_NODES\":\"$SERVER_SUBTREE_LIMIT\"}" \
-  HEADER_MOUNT_OVERRIDES="$(mount_overrides)" \
-  HEADER_FIXTURES="$(fixtures_header)" \
-  HEADER_NPM_FLAGS="$(npm_flags_header)" \
+  HEADER_MOUNT_OVERRIDES="$mount_overrides_json" \
+  HEADER_FIXTURES="$fixtures_json" \
+  HEADER_NPM_FLAGS="$npm_flags_json" \
   sh -c "node $SUITE/header.mjs > /out/header.json"
 
 # --- the suite, serving its remount requests ---------------------------------------------------
@@ -274,7 +298,7 @@ serve_remount() {
   echo "== remount"
   runner_root rm -f /out/remount.request
   compose stop mount
-  compose up -d --no-build --wait mount
+  compose up -d --no-build --no-deps --wait mount
   runner_root touch /out/remount.done
 }
 
@@ -295,6 +319,7 @@ while kill -0 "$suite_pid" 2> /dev/null; do
 done
 suite_status=0
 wait "$suite_pid" || suite_status=$?
+background_pid=""
 ((suite_status == 0)) || fail "run-suite.sh stopped with a set-up error (exit $suite_status)"
 
 echo "== report"

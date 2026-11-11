@@ -7,7 +7,8 @@ x-share: &share ${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/bench
 x-mount: &mount
   image: agent-fs-bench/mount
   build: { context: ../../.., dockerfile: Dockerfile, target: mount }
-  environment: { AGENT_FS_TENANT: default }
+  # NO_COLOR: plain logs, saved to the run folder.
+  environment: { AGENT_FS_TENANT: default, NO_COLOR: "1" }
   devices: ["/dev/fuse"]
   cap_add: ["SYS_ADMIN"]
   security_opt: ["apparmor:unconfined"]
@@ -47,6 +48,8 @@ services:
     env_file: ${BENCH_SERVER_ENV_FILE:?run through run.sh}
     environment:
       - AGENT_FS_AUTH_MODE=none
+      # Plain logs, saved to the run folder.
+      - NO_COLOR=1
       - AGENT_FS_DATABASE_URL=postgres://postgres:postgres@postgres:5432/agent_fs
       # Limits lifted for the measurement, as the baseline report did; F3 removes it.
       - AGENT_FS_LIMITS__MAX_SUBTREE_NODES=1000000
