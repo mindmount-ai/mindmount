@@ -6,21 +6,21 @@
 
 **Architecture:** The mount saves a dirty file at every `flush` (each `close`). The shell's `>` opens the file, `dup2`s it onto stdout and closes the original descriptor before the command writes, so the first `flush` saves an empty file. New rule: a `flush` (not an `fsync`) of a file that is dirty only because of an open with `O_TRUNC`, a plain create, or a truncate — no `write` since the last successful upload — does not upload; it marks the file "save at release". The last `release` of such a file uploads it. A file that received a `write` still uploads at `flush`, exactly as today, and `release` still never uploads written data (the mmap-after-close case stays "discarded and logged").
 
-**Tech Stack:** Rust (`crates/agent-fs-mount`), tokio tests with the in-process `Harness` (`crates/agent-fs-mount/tests/common`), Python e2e (`docker/mount-e2e`).
+**Tech Stack:** Rust (`crates/mindmount-mount`), tokio tests with the in-process `Harness` (`crates/mindmount-mount/tests/common`), Python e2e (`docker/mount-e2e`).
 
-**Spec:** `docs/specs/2026-10-24-agent-fs-mount-design.md`, section "When uploads happen" (line ~260). This plan changes that section; the ruling is the user's approval in conversation on 2026-11-06 of the "save at release" pitch.
+**Spec:** `docs/specs/2026-10-24-mindmount-mount-design.md`, section "When uploads happen" (line ~260). This plan changes that section; the ruling is the user's approval in conversation on 2026-11-06 of the "save at release" pitch.
 
 ## Global Constraints
 
-- Paths below are relative to `apps/agent-fs` unless they start with `docs/`.
+- Paths below are relative to `apps/mindmount` unless they start with `docs/`.
 - `fsync` always uploads a dirty file (it is an explicit durability request): it never defers.
 - A file that had a `write` since its last successful upload uploads at `flush`, as today; errors reach `close()`.
 - `release` uploads only a file whose save was deferred by a `flush` and that had no `write` since. Any other dirty file at its last `release` keeps today's behaviour: discarded and logged with `DISCARDED_AT_RELEASE` ("unsaved changes discarded").
 - Defer only when the save status is `SaveStatus::Dirty`. A file whose status is `OutcomeUnknown` (an upload whose response never arrived) commits at `flush` as today, so its key is settled.
-- A failed upload at `release` is recorded in the error log (`/.agent-fs/errors`) like other failures that cannot reach the program; it never panics and never blocks other handles.
+- A failed upload at `release` is recorded in the error log (`/.mindmount/errors`) like other failures that cannot reach the program; it never panics and never blocks other handles.
 - Exclusive creates (`O_EXCL`) are unchanged: they reach the server at once.
 - Shutdown still saves every dirty file, deferred ones included (verify `core/shutdown.rs` covers them; add a test if it does not).
-- Do not stage or commit `docker/mount-e2e/compose.yml` (it carries the user's local, uncommitted port mapping), `docker/playground/`, `docs/` under `apps/agent-fs`, or `README.md` hunks you did not write. Stage files by explicit path, never `git add -A` / `git add .`.
+- Do not stage or commit `docker/mount-e2e/compose.yml` (it carries the user's local, uncommitted port mapping), `docker/playground/`, `docs/` under `apps/mindmount`, or `README.md` hunks you did not write. Stage files by explicit path, never `git add -A` / `git add .`.
 - Commit messages end with: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`
 - Code style: match the surrounding code (doc comments state the rule and its why; names reveal intent; no magic values).
 
@@ -29,10 +29,10 @@
 ### Task 1: Defer the save of an unwritten file from flush to release
 
 **Files:**
-- Modify: `crates/agent-fs-mount/src/buffer.rs` (`WriteState`: track whether a `write` happened since the last successful upload, and whether a flush deferred the save)
-- Modify: `crates/agent-fs-mount/src/core/write.rs` (`flush`, `fsync`, `release_write`)
-- Modify (if needed): `crates/agent-fs-mount/src/core/shutdown.rs`
-- Test: `crates/agent-fs-mount/tests/it/write.rs`, unit tests in `buffer.rs`
+- Modify: `crates/mindmount-mount/src/buffer.rs` (`WriteState`: track whether a `write` happened since the last successful upload, and whether a flush deferred the save)
+- Modify: `crates/mindmount-mount/src/core/write.rs` (`flush`, `fsync`, `release_write`)
+- Modify (if needed): `crates/mindmount-mount/src/core/shutdown.rs`
+- Test: `crates/mindmount-mount/tests/it/write.rs`, unit tests in `buffer.rs`
 
 **Interfaces:**
 - Produces: the behaviour in Global Constraints. No public API change other than test seams if needed.
@@ -52,7 +52,7 @@
 
 - [ ] **Step 2: Run the tests to verify the new expectations fail**
 
-  Run: `cargo test -p agent-fs-mount --test it write::`
+  Run: `cargo test -p mindmount-mount --test it write::`
   Expected: the renamed and new tests fail (two uploads, or saved at flush); the rest pass.
 
 - [ ] **Step 3: Implement**
@@ -66,14 +66,14 @@
 
 - [ ] **Step 4: Run the mount tests**
 
-  Run: `cargo test -p agent-fs-mount` then `cargo clippy -p agent-fs-mount --all-targets -- -D warnings` then `cargo fmt --check`
+  Run: `cargo test -p mindmount-mount` then `cargo clippy -p mindmount-mount --all-targets -- -D warnings` then `cargo fmt --check`
   Expected: all pass, no warnings.
 
 - [ ] **Step 5: Commit**
 
   ```bash
-  git add crates/agent-fs-mount/src/buffer.rs crates/agent-fs-mount/src/core/write.rs crates/agent-fs-mount/tests/it/write.rs  # plus shutdown.rs if changed
-  git commit -m "fix(agent-fs): an unwritten file saves at release, so shell redirection saves once"
+  git add crates/mindmount-mount/src/buffer.rs crates/mindmount-mount/src/core/write.rs crates/mindmount-mount/tests/it/write.rs  # plus shutdown.rs if changed
+  git commit -m "fix(mindmount): an unwritten file saves at release, so shell redirection saves once"
   ```
 
 ---
@@ -82,7 +82,7 @@
 
 **Files:**
 - Modify: `docker/mount-e2e/tests/test_behaviour.py`
-- Modify: `docs/specs/2026-10-24-agent-fs-mount-design.md` ("When uploads happen")
+- Modify: `docs/specs/2026-10-24-mindmount-mount-design.md` ("When uploads happen")
 - Modify: `README.md` (Mount section: where it describes when saves happen, and "Mount limitations" if it mentions the double upload)
 
 **Interfaces:**
@@ -96,20 +96,20 @@
 
 - [ ] **Step 2: Run the e2e suite**
 
-  Run (from `apps/agent-fs`): `docker/mount-e2e/run.sh`
+  Run (from `apps/mindmount`): `docker/mount-e2e/run.sh`
   Expected: all green. It builds images and takes about 15 minutes; run it in the background and wait for it to finish (never with a `pgrep -f` loop). The suite uses its own compose project; do not prune Docker globally.
 
 - [ ] **Step 3: Update the spec and README**
 
-  - Spec "When uploads happen": replace the bullet "`flush` (each `close`) and `fsync` upload a dirty file … `release` never commits" and the "Cost: the shell's `>` …" bullet with the new rule: `fsync` uploads a dirty file; `flush` uploads a file that had a `write`; a file dirty only from `O_TRUNC`, a plain create or a truncate is saved at its last `release`, because the shell's `>` closes a duplicate descriptor before the command writes. State the cost: for `touch` or `: > f`, `close()` returns before the save, a failed save shows only in `/.agent-fs/errors`, and other clients see the file a moment after `close()`. `release` still never uploads written data.
+  - Spec "When uploads happen": replace the bullet "`flush` (each `close`) and `fsync` upload a dirty file … `release` never commits" and the "Cost: the shell's `>` …" bullet with the new rule: `fsync` uploads a dirty file; `flush` uploads a file that had a `write`; a file dirty only from `O_TRUNC`, a plain create or a truncate is saved at its last `release`, because the shell's `>` closes a duplicate descriptor before the command writes. State the cost: for `touch` or `: > f`, `close()` returns before the save, a failed save shows only in `/.mindmount/errors`, and other clients see the file a moment after `close()`. `release` still never uploads written data.
   - README Mount section: the same rule in one or two sentences where saves on close are described; remove any mention that `>` uploads twice.
 
 - [ ] **Step 4: Commit**
 
   ```bash
-  git add docker/mount-e2e/tests/test_behaviour.py docs/specs/2026-10-24-agent-fs-mount-design.md
+  git add docker/mount-e2e/tests/test_behaviour.py docs/specs/2026-10-24-mindmount-mount-design.md
   # README.md already holds an unrelated uncommitted hunk (a link to an integration doc
   # in the Kubernetes section). Stage only this change's hunks: interactive `git add -p` is not
   # available, so write those hunks to a patch file and stage them with `git apply --cached`.
-  git commit -m "test(agent-fs): shell redirection records one change end to end"
+  git commit -m "test(mindmount): shell redirection records one change end to end"
   ```

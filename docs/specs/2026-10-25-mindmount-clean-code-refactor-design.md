@@ -1,12 +1,12 @@
-# agent-fs clean-code refactor: design
+# mindmount clean-code refactor: design
 
 **Status:** approved by the user on 2026-10-25 ("go for it").
 
-**Source:** the clean-code review in `2026-10-25-agent-fs-clean-code-review.md`. It gives the file:line evidence for every item below. Item numbers match the solutions list the user approved.
+**Source:** the clean-code review in `2026-10-25-mindmount-clean-code-review.md`. It gives the file:line evidence for every item below. Item numbers match the solutions list the user approved.
 
 ## Goal
 
-Remove the structural debt the review found in `apps/agent-fs` while leaving behaviour unchanged. The debt is:
+Remove the structural debt the review found in `apps/mindmount` while leaving behaviour unchanged. The debt is:
 
 - the same steps copied by hand instead of shared;
 - domain values stored as strings;
@@ -21,7 +21,7 @@ Behaviour changes are limited to the four "behaviour items" (32–34).
 
 1. **No wire or API behaviour change.** Status codes, JSON shapes and header names stay as they are. The OpenAPI document changes only where an item below names the change.
    - Exceptions: items 32 and 34 (client request timeouts; CLI flag rejection and `put` output).
-2. **External config keys do not change.** This covers file keys and `AGENT_FS_*` env vars (for example `AGENT_FS_LIMITS__LIST_MAX`). Regrouping `Limits` must keep the flat keys, using `#[serde(flatten)]`.
+2. **External config keys do not change.** This covers file keys and `MINDMOUNT_*` env vars (for example `MINDMOUNT_LIMITS__LIST_MAX`). Regrouping `Limits` must keep the flat keys, using `#[serde(flatten)]`.
 3. **Mount performance is unchanged.** The e2e benchmark's request-count asserts must still pass:
    - 0 requests to re-read a 50 MB file;
    - 0 requests to `stat` a cached file;
@@ -39,7 +39,7 @@ Behaviour changes are limited to the four "behaviour items" (32–34).
 
 ## Solutions
 
-### agent-fs-proto
+### mindmount-proto
 
 1. **`NodeKind` and `ChangeOp` enums in proto.**
    - Serde uses `snake_case`, matching today's strings exactly.
@@ -56,7 +56,7 @@ Behaviour changes are limited to the four "behaviour items" (32–34).
    - `truncated_reason: Option<TruncatedReason>` is the only stored state, with `is_complete()`. `complete` stays on the wire, emitted by a custom `Serialize` so the two can't disagree.
    - Mutually exclusive request fields become one enum: `ReadBatchTarget` / `LookupTarget`, or the existing fields plus a validating constructor if an untagged enum would change the JSON shape. The client's `ReadBatchPrefixRequest` workaround goes away.
 
-### agent-fs-server: storage
+### mindmount-server: storage
 
 4. **`store/locking.rs::with_locked_retry`.**
    - Signature: `with_locked_retry<T>(state, tenant, target: LockTarget<'_>, op: &'static str, body: impl AsyncFnMut(&mut Transaction<'_, Postgres>, &Resolved) -> AppResult<T>) -> AppResult<T>`.
@@ -80,7 +80,7 @@ Behaviour changes are limited to the four "behaviour items" (32–34).
    - delete the dead duplicate `LINKS_INTO_SUBTREE_SQL`;
    - no `StatusCode` in the storage layer.
 
-### agent-fs-server: API and auth
+### mindmount-server: API and auth
 
 9. **Extractors.**
    - `Tenant { id, caller }`.
@@ -106,7 +106,7 @@ Behaviour changes are limited to the four "behaviour items" (32–34).
     - **Duplicated helper:** `open.rs` reuses `text_header`.
     - **Repeated utoipa annotations:** shared response sets.
 
-### agent-fs-client
+### mindmount-client
 
 14. **One implementation per write.** `put`, `delete` and `move_path` become one-line wrappers over the `_with` forms.
 15. **One send path.**
@@ -123,7 +123,7 @@ Behaviour changes are limited to the four "behaviour items" (32–34).
     - Add a `range_header` helper.
     - The public API stays source-compatible (re-exports from `lib.rs`).
 
-### agent-fs-mount: core
+### mindmount-mount: core
 
 18. **Split up `Inner`.** Extract `SubtreePrefetcher`, `ChunkFetches`, `FileTable` (methods named for what they do) and `ReleasedWrites`.
 19. **One command for the mount's own changes.**
@@ -147,7 +147,7 @@ Behaviour changes are limited to the four "behaviour items" (32–34).
     - Named structs instead of anonymous tuples.
     - Test seams behind a `test-seams` feature, which integration tests enable through a self-referencing dev-dependency.
 
-### agent-fs-mount: adapter, runner and support modules
+### mindmount-mount: adapter, runner and support modules
 
 23. **One reply helper.** A `Respond<T>` trait plus `respond(reply, future)`, with names validated before spawning.
 24. **A straight-line shutdown.**
@@ -166,7 +166,7 @@ Behaviour changes are limited to the four "behaviour items" (32–34).
     - `pub(crate)` where nothing outside uses an item.
     - `Hold` behind `test-seams`.
 
-### agent-fs-cli, agent-fs-testkit, e2e
+### mindmount-cli, mindmount-testkit, e2e
 
 27. **Command pattern for subcommands.** A `Run` trait per subcommand; the migrate, keys and token code moves into `commands/*`; token mint uses `#[command(flatten)] MintArgs`.
 28. **`Auth::open(tenant)` plus builder methods**, used everywhere, tests included.

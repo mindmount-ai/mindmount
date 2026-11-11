@@ -1,4 +1,4 @@
-# agent-fs Server, Plan 2 of 3: Structure and Permissions — Implementation Plan
+# mindmount Server, Plan 2 of 3: Structure and Permissions — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -13,9 +13,9 @@ ACL changes and moves repoint `acl_node_id` with single range updates, so invari
 
 **Tech Stack:** As Plan 1: Rust, axum, sqlx, object_store, testcontainers.
 
-**Spec:** `docs/specs/2026-10-23-agent-fs-server-design.md`
+**Spec:** `docs/specs/2026-10-23-mindmount-server-design.md`
 
-**Prerequisite:** Plan 1 (`docs/plans/2026-10-23-agent-fs-1-foundation.md`) is complete. This plan relies on:
+**Prerequisite:** Plan 1 (`docs/plans/2026-10-23-mindmount-1-foundation.md`) is complete. This plan relies on:
 - `FsPath`, `EntryMeta`, `etag`;
 - `AppError`, `AppState`, `Caller`;
 - `resolve`, `resolve_and_lock`, `lock_paths`, `check`, `check_traversed_links`, `carrier_perm`, `paths_allow`, `readable_carrier_ids`;
@@ -27,14 +27,14 @@ ACL changes and moves repoint `acl_node_id` with single range updates, so invari
 ## Global Constraints
 
 The constraints in Plan 1 apply unchanged. One rule matters especially in this plan: an indexed column may only be compared to a literal, a `$n` parameter, or a column. A computed value such as a `p || '/'` bound must be computed in Rust and passed in, or materialized as a CTE column, never written inline in the comparison. Plan 1's other constraints, in particular:
-- `apps/agent-fs` is self-contained;
+- `apps/mindmount` is self-contained;
 - Postgres 16 with no extensions;
 - S3 via `BlobStore` only;
 - row-level security with a non-owner role;
 - `tenant_id` leads every index;
 - the ACL filter is `acl_node_id = ANY($n::uuid[])`;
 - add dependencies with `cargo add`;
-- run commands from `apps/agent-fs`;
+- run commands from `apps/mindmount`;
 - commit after every task, ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 
 Spec rules this plan must keep, verbatim:
@@ -70,9 +70,9 @@ Decisions this plan applies on top of those rules:
 ## File Structure
 
 ```
-crates/agent-fs-proto/src/
+crates/mindmount-proto/src/
 └── api.rs                         # request/response bodies for every Plan 2 endpoint
-crates/agent-fs-server/src/
+crates/mindmount-server/src/
 ├── config.rs                      # + snapshot defaults, metadata_max_bytes, max_inline_text_setting, batch_max_paths
 ├── tenancy.rs                     # + settings cache: settings(), invalidate_settings()
 ├── store/
@@ -88,7 +88,7 @@ crates/agent-fs-server/src/
     ├── admin.rs                   # /v1/tenant/settings, /v1/acl*, /v1/anchors, /v1/links
     ├── tree_ops.rs                # /v1/move, /v1/delete-folder, /v1/edit, /v1/metadata
     └── batch.rs                   # /v1/write-batch, /v1/read-batch, /v1/lookup
-crates/agent-fs-server/tests/
+crates/mindmount-server/tests/
 ├── common/mod.rs                  # + assert_carrier_invariant(), json helpers
 ├── settings.rs  acl.rs  anchors.rs  links.rs  moves.rs
 └── folders.rs  edit.rs  batch.rs
@@ -99,14 +99,14 @@ crates/agent-fs-server/tests/
 ### Task 1: Tenant settings
 
 **Files:**
-- Create: `crates/agent-fs-proto/src/api.rs`; modify `crates/agent-fs-proto/src/lib.rs` (`pub mod api;`)
-- Modify: `crates/agent-fs-server/src/config.rs`, `src/tenancy.rs`, `src/api/files.rs`
-- Create: `crates/agent-fs-server/src/api/admin.rs`; modify `src/api/mod.rs`
-- Create: `crates/agent-fs-server/tests/settings.rs`
+- Create: `crates/mindmount-proto/src/api.rs`; modify `crates/mindmount-proto/src/lib.rs` (`pub mod api;`)
+- Modify: `crates/mindmount-server/src/config.rs`, `src/tenancy.rs`, `src/api/files.rs`
+- Create: `crates/mindmount-server/src/api/admin.rs`; modify `src/api/mod.rs`
+- Create: `crates/mindmount-server/tests/settings.rs`
 
 **Interfaces:**
 - Produces:
-  - `agent_fs_proto::api::TenantSettings { inline_text_max_bytes: Option<usize>, snapshot_retention_days: Option<u32>, snapshot_keep_last: Option<u32> }`
+  - `mindmount_proto::api::TenantSettings { inline_text_max_bytes: Option<usize>, snapshot_retention_days: Option<u32>, snapshot_keep_last: Option<u32> }`
   - New `Limits` fields: `snapshot_retention_days: u32` (90), `snapshot_keep_last: u32` (20), `max_inline_text_setting: usize` (1 MiB), `metadata_max_bytes: usize` (64 KiB), `batch_max_paths: usize` (1,000)
   - `tenancy::EffectiveSettings { inline_text_max_bytes: usize, snapshot_retention_days: u32, snapshot_keep_last: u32 }`
   - `TenantRegistry::settings(&self, db: &Db, tenant: Uuid, limits: &Limits) -> AppResult<EffectiveSettings>` (cached for 30 s)
@@ -122,7 +122,7 @@ crates/agent-fs-server/tests/
 ```rust
 mod common;
 
-use agent_fs_proto::api::TenantSettings;
+use mindmount_proto::api::TenantSettings;
 use common::TestApp;
 use reqwest::Method;
 
@@ -160,12 +160,12 @@ async fn settings_need_admin_and_valid_values() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test settings`
-Expected: compile errors (`agent_fs_proto::api` missing).
+Run: `cargo test -p mindmount-server --test settings`
+Expected: compile errors (`mindmount_proto::api` missing).
 
 - [ ] **Step 3: Add the proto type**
 
-`crates/agent-fs-proto/src/api.rs`:
+`crates/mindmount-proto/src/api.rs`:
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -179,7 +179,7 @@ pub struct TenantSettings {
 }
 ```
 
-Add `pub mod api;` to `crates/agent-fs-proto/src/lib.rs`.
+Add `pub mod api;` to `crates/mindmount-proto/src/lib.rs`.
 
 - [ ] **Step 4: Extend `Limits`**
 
@@ -206,7 +206,7 @@ In `config.rs`, add the fields to `Limits` and to `Limits::default()`:
 ```rust
 use std::time::{Duration, Instant};
 
-use agent_fs_proto::api::TenantSettings;
+use mindmount_proto::api::TenantSettings;
 
 use crate::config::Limits;
 
@@ -268,7 +268,7 @@ In `app.rs`, add to `impl AppState`:
 Grant the app role `UPDATE` on `tenants`. Settings are written by the server. Create `migrations/0002_tenant_settings_update.sql`:
 
 ```sql
-GRANT UPDATE (settings) ON tenants TO agent_fs_app;
+GRANT UPDATE (settings) ON tenants TO mindmount_app;
 ```
 
 The test environment runs every migration at startup, so the grant applies to the test role too.
@@ -288,7 +288,7 @@ This is the only place Plan 1 reads the inline limit.
 `src/api/admin.rs`:
 
 ```rust
-use agent_fs_proto::api::TenantSettings;
+use mindmount_proto::api::TenantSettings;
 use axum::Json;
 use axum::extract::State;
 
@@ -340,14 +340,14 @@ In `src/api/mod.rs`, add `pub mod admin;` and the route:
 
 - [ ] **Step 8: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test settings --test files_write`
+Run: `cargo test -p mindmount-server --test settings --test files_write`
 Expected: all pass (Plan 1's write tests still pass with the default limit).
 
 - [ ] **Step 9: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): per-tenant settings with cached effective values
+git add apps/mindmount
+git commit -m "feat(mindmount): per-tenant settings with cached effective values
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -357,11 +357,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 2: ACL changes with propagation
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (ACL types)
-- Create: `crates/agent-fs-server/src/store/acl.rs`; modify `src/store/mod.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (ACL types)
+- Create: `crates/mindmount-server/src/store/acl.rs`; modify `src/store/mod.rs`
 - Modify: `src/api/admin.rs`, `src/api/mod.rs`
-- Modify: `crates/agent-fs-server/tests/common/mod.rs` (add `assert_carrier_invariant`)
-- Create: `crates/agent-fs-server/tests/acl.rs`
+- Modify: `crates/mindmount-server/tests/common/mod.rs` (add `assert_carrier_invariant`)
+- Create: `crates/mindmount-server/tests/acl.rs`
 
 **Interfaces:**
 - Produces (proto):
@@ -385,7 +385,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Add the proto types**
 
-Append to `crates/agent-fs-proto/src/api.rs`:
+Append to `crates/mindmount-proto/src/api.rs`:
 
 ```rust
 use uuid::Uuid;
@@ -480,8 +480,8 @@ pub async fn assert_carrier_invariant(app: &TestApp) {
 ```rust
 mod common;
 
-use agent_fs_proto::api::{AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{AclEntry, AclResponse, PrincipalType, ReadableIdsResponse, SetAclRequest};
+use mindmount_proto::path::FsPath;
 use common::{TestApp, assert_carrier_invariant};
 use reqwest::Method;
 
@@ -575,14 +575,14 @@ async fn readable_ids_endpoint() {
 
 - [ ] **Step 4: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test acl`
+Run: `cargo test -p mindmount-server --test acl`
 Expected: failures (routes missing).
 
 - [ ] **Step 5: Implement `store/acl.rs`**
 
 ```rust
-use agent_fs_proto::api::{AclEntry, AclResponse, PrincipalType};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{AclEntry, AclResponse, PrincipalType};
+use mindmount_proto::path::FsPath;
 use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -872,8 +872,8 @@ Add `pub mod acl;` to `store/mod.rs`. In `audit.rs`, add `#[derive(Clone)]` to `
 Append to `src/api/admin.rs`:
 
 ```rust
-use agent_fs_proto::api::{AclResponse, ReadableIdsResponse, SetAclRequest};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{AclResponse, ReadableIdsResponse, SetAclRequest};
+use mindmount_proto::path::FsPath;
 use axum::extract::Query;
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
@@ -949,14 +949,14 @@ Routes in `src/api/mod.rs`:
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test acl`
+Run: `cargo test -p mindmount-server --test acl`
 Expected: 6 tests pass.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): ACL endpoints with propagation that preserves nested carriers
+git add apps/mindmount
+git commit -m "feat(mindmount): ACL endpoints with propagation that preserves nested carriers
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -964,10 +964,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 3: Anchors and snapshot policy
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `PutAnchorRequest`)
-- Create: `crates/agent-fs-server/src/store/anchors.rs`; modify `src/store/mod.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (add `PutAnchorRequest`)
+- Create: `crates/mindmount-server/src/store/anchors.rs`; modify `src/store/mod.rs`
 - Modify: `src/api/admin.rs`, `src/api/mod.rs`
-- Create: `crates/agent-fs-server/tests/anchors.rs`
+- Create: `crates/mindmount-server/tests/anchors.rs`
 
 **Interfaces:**
 - Produces:
@@ -987,9 +987,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 mod common;
 
-use agent_fs_proto::api::{AclEntry, PrincipalType, PutAnchorRequest, SetAclRequest};
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::{AclEntry, PrincipalType, PutAnchorRequest, SetAclRequest};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 use common::{TestApp, assert_carrier_invariant};
 use reqwest::Method;
 
@@ -1053,12 +1053,12 @@ async fn invalid_anchor_operations() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test anchors`
+Run: `cargo test -p mindmount-server --test anchors`
 Expected: compile errors (`PutAnchorRequest` missing).
 
 - [ ] **Step 3: Add the proto type**
 
-Append to `crates/agent-fs-proto/src/api.rs`:
+Append to `crates/mindmount-proto/src/api.rs`:
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1072,8 +1072,8 @@ pub struct PutAnchorRequest {
 - [ ] **Step 4: Implement `store/anchors.rs`**
 
 ```rust
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -1233,8 +1233,8 @@ Add `pub mod anchors;` to `store/mod.rs`.
 Append to `src/api/admin.rs`:
 
 ```rust
-use agent_fs_proto::api::PutAnchorRequest;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::PutAnchorRequest;
+use mindmount_proto::types::EntryMeta;
 
 use crate::store::anchors::{delete_anchor, put_anchor};
 
@@ -1272,14 +1272,14 @@ Route in `src/api/mod.rs`:
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test anchors`
+Run: `cargo test -p mindmount-server --test anchors`
 Expected: 3 tests pass.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): anchors and snapshot policy endpoints
+git add apps/mindmount
+git commit -m "feat(mindmount): anchors and snapshot policy endpoints
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1289,10 +1289,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 4: Links
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `CreateLinkRequest`)
-- Create: `crates/agent-fs-server/src/store/links.rs`; modify `src/store/mod.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (add `CreateLinkRequest`)
+- Create: `crates/mindmount-server/src/store/links.rs`; modify `src/store/mod.rs`
 - Modify: `src/api/admin.rs`, `src/api/mod.rs`
-- Create: `crates/agent-fs-server/tests/links.rs`
+- Create: `crates/mindmount-server/tests/links.rs`
 
 **Interfaces:**
 - Produces:
@@ -1314,9 +1314,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 mod common;
 
-use agent_fs_proto::api::CreateLinkRequest;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, NodeKind};
+use mindmount_proto::api::CreateLinkRequest;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::{EntryMeta, NodeKind};
 use common::TestApp;
 use reqwest::Method;
 
@@ -1407,12 +1407,12 @@ async fn deleting_a_link_keeps_the_target() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test links`
+Run: `cargo test -p mindmount-server --test links`
 Expected: compile errors (`CreateLinkRequest` missing).
 
 - [ ] **Step 3: Add the proto type**
 
-Append to `crates/agent-fs-proto/src/api.rs`:
+Append to `crates/mindmount-proto/src/api.rs`:
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1428,8 +1428,8 @@ pub struct CreateLinkRequest {
 - [ ] **Step 4: Implement `store/links.rs`**
 
 ```rust
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -1589,7 +1589,7 @@ Add `pub mod links;` to `store/mod.rs`.
 Append to `src/api/admin.rs`:
 
 ```rust
-use agent_fs_proto::api::CreateLinkRequest;
+use mindmount_proto::api::CreateLinkRequest;
 
 use crate::store::links::{create_link, delete_link};
 
@@ -1628,14 +1628,14 @@ Route:
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test links`
+Run: `cargo test -p mindmount-server --test links`
 Expected: 5 tests pass.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): admin-managed file and folder links with flattening
+git add apps/mindmount
+git commit -m "feat(mindmount): admin-managed file and folder links with flattening
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1643,11 +1643,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 5: Move files and folders
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `MoveRequest`, `MoveResponse`)
-- Modify: `crates/agent-fs-server/src/store/files.rs`: extract `delete_file_locked` from Plan 1's `delete_file`.
-- Create: `crates/agent-fs-server/src/store/moves.rs`; modify `src/store/mod.rs`
-- Create: `crates/agent-fs-server/src/api/tree_ops.rs`; modify `src/api/mod.rs`
-- Create: `crates/agent-fs-server/tests/moves.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (add `MoveRequest`, `MoveResponse`)
+- Modify: `crates/mindmount-server/src/store/files.rs`: extract `delete_file_locked` from Plan 1's `delete_file`.
+- Create: `crates/mindmount-server/src/store/moves.rs`; modify `src/store/mod.rs`
+- Create: `crates/mindmount-server/src/api/tree_ops.rs`; modify `src/api/mod.rs`
+- Create: `crates/mindmount-server/tests/moves.rs`
 
 **Interfaces:**
 - Produces:
@@ -1674,8 +1674,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 mod common;
 
-use agent_fs_proto::api::{AclEntry, CreateLinkRequest, MoveRequest, MoveResponse, PrincipalType, SetAclRequest};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{AclEntry, CreateLinkRequest, MoveRequest, MoveResponse, PrincipalType, SetAclRequest};
+use mindmount_proto::path::FsPath;
 use common::{TestApp, assert_carrier_invariant};
 use reqwest::Method;
 
@@ -1813,12 +1813,12 @@ The `LIKE` in the test's `count` query is test-only SQL. Product queries never u
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test moves`
+Run: `cargo test -p mindmount-server --test moves`
 Expected: compile errors (`MoveRequest` missing).
 
 - [ ] **Step 3: Add the proto types**
 
-Append to `crates/agent-fs-proto/src/api.rs`:
+Append to `crates/mindmount-proto/src/api.rs`:
 
 ```rust
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1909,15 +1909,15 @@ In `delete_file`, replace the moved code with:
         return Ok(());
 ```
 
-Run `cargo test -p agent-fs-server --test files_delete`. Plan 1's 4 delete tests must still pass.
+Run `cargo test -p mindmount-server --test files_delete`. Plan 1's 4 delete tests must still pass.
 
 - [ ] **Step 5: Implement `store/moves.rs`**
 
 ```rust
 use std::collections::HashSet;
 
-use agent_fs_proto::api::MoveResponse;
-use agent_fs_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
+use mindmount_proto::api::MoveResponse;
+use mindmount_proto::path::{FsPath, MAX_PATH_BYTES, PathError};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -2129,7 +2129,7 @@ Add `pub mod moves;` to `store/mod.rs`.
 `src/api/tree_ops.rs`:
 
 ```rust
-use agent_fs_proto::api::{MoveRequest, MoveResponse};
+use mindmount_proto::api::{MoveRequest, MoveResponse};
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -2161,14 +2161,14 @@ In `src/api/mod.rs`, add `pub mod tree_ops;` and:
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test moves --test files_delete`
+Run: `cargo test -p mindmount-server --test moves --test files_delete`
 Expected: 8 + 4 tests pass.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): atomic file and folder moves with ACL rehoming
+git add apps/mindmount
+git commit -m "feat(mindmount): atomic file and folder moves with ACL rehoming
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2178,10 +2178,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 6: Delete a folder
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `DeleteFolderRequest`, `DeleteFolderResponse`)
-- Create: `crates/agent-fs-server/src/store/folders.rs`; modify `src/store/mod.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (add `DeleteFolderRequest`, `DeleteFolderResponse`)
+- Create: `crates/mindmount-server/src/store/folders.rs`; modify `src/store/mod.rs`
 - Modify: `src/api/tree_ops.rs`, `src/api/mod.rs`
-- Create: `crates/agent-fs-server/tests/folders.rs`
+- Create: `crates/mindmount-server/tests/folders.rs`
 
 **Interfaces:**
 - Produces:
@@ -2202,8 +2202,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 mod common;
 
-use agent_fs_proto::api::{AclEntry, CreateLinkRequest, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, PutAnchorRequest, SetAclRequest};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{AclEntry, CreateLinkRequest, DeleteFolderRequest, DeleteFolderResponse, PrincipalType, PutAnchorRequest, SetAclRequest};
+use mindmount_proto::path::FsPath;
 use common::TestApp;
 use reqwest::Method;
 
@@ -2280,7 +2280,7 @@ async fn invalid_targets() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test folders`
+Run: `cargo test -p mindmount-server --test folders`
 Expected: compile errors.
 
 - [ ] **Step 3: Add the proto types**
@@ -2303,8 +2303,8 @@ pub struct DeleteFolderResponse {
 ```rust
 use std::collections::HashSet;
 
-use agent_fs_proto::api::DeleteFolderResponse;
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::DeleteFolderResponse;
+use mindmount_proto::path::FsPath;
 use uuid::Uuid;
 
 use super::access::{Need, carrier_perm, check, paths_allow};
@@ -2453,7 +2453,7 @@ Add `pub mod folders;` to `store/mod.rs`.
 Append to `src/api/tree_ops.rs`:
 
 ```rust
-use agent_fs_proto::api::{DeleteFolderRequest, DeleteFolderResponse};
+use mindmount_proto::api::{DeleteFolderRequest, DeleteFolderResponse};
 
 use crate::store::folders::delete_folder;
 
@@ -2478,14 +2478,14 @@ Route:
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test folders`
+Run: `cargo test -p mindmount-server --test folders`
 Expected: 4 tests pass.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): all-or-nothing folder deletion with unlink auditing
+git add apps/mindmount
+git commit -m "feat(mindmount): all-or-nothing folder deletion with unlink auditing
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2493,14 +2493,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 7: Server-side atomic edit
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `EditRequest`)
-- Modify: `crates/agent-fs-server/src/store/files.rs`:
+- Modify: `crates/mindmount-proto/src/api.rs` (add `EditRequest`)
+- Modify: `crates/mindmount-server/src/store/files.rs`:
   - add `op_override: Option<ChangeOp>` to `WriteRequest`;
   - make `write_locked` and `locked_version` `pub(crate)`.
 - Modify: `src/api/files.rs` (set `op_override: None` in `put_file`)
-- Create: `crates/agent-fs-server/src/store/edit.rs`; modify `src/store/mod.rs`
+- Create: `crates/mindmount-server/src/store/edit.rs`; modify `src/store/mod.rs`
 - Modify: `src/api/tree_ops.rs`, `src/api/mod.rs`
-- Create: `crates/agent-fs-server/tests/edit.rs`
+- Create: `crates/mindmount-server/tests/edit.rs`
 
 **Interfaces:**
 - Produces:
@@ -2526,9 +2526,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 mod common;
 
-use agent_fs_proto::api::{EditRequest, PutAnchorRequest, TenantSettings};
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::{EditRequest, PutAnchorRequest, TenantSettings};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 use common::{Actor, TestApp};
 use reqwest::Method;
 
@@ -2610,7 +2610,7 @@ async fn an_edit_that_would_grow_past_the_cap_is_rejected_before_allocating() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test edit`
+Run: `cargo test -p mindmount-server --test edit`
 Expected: compile errors (`EditRequest` missing).
 
 - [ ] **Step 3: Add the proto type**
@@ -2672,8 +2672,8 @@ pub async fn read_text(state: &AppState, conn: &mut PgConnection, tenant: Uuid, 
 ```rust
 use std::convert::Infallible;
 
-use agent_fs_proto::api::EditRequest;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::EditRequest;
+use mindmount_proto::types::EntryMeta;
 use bytes::Bytes;
 use uuid::Uuid;
 
@@ -2777,8 +2777,8 @@ Add `pub mod edit;` to `store/mod.rs`.
 Append to `src/api/tree_ops.rs`:
 
 ```rust
-use agent_fs_proto::api::EditRequest;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::EditRequest;
+use mindmount_proto::types::EntryMeta;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
@@ -2814,14 +2814,14 @@ Route:
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test edit --test files_write`
+Run: `cargo test -p mindmount-server --test edit --test files_write`
 Expected: 5 edit tests pass; the Plan 1 write tests still pass.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): atomic server-side edit reusing the locked write path
+git add apps/mindmount
+git commit -m "feat(mindmount): atomic server-side edit reusing the locked write path
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2831,10 +2831,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 8: `PATCH /v1/metadata`
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `SetMetadataRequest`)
-- Modify: `crates/agent-fs-server/src/store/edit.rs` (add `set_metadata`)
+- Modify: `crates/mindmount-proto/src/api.rs` (add `SetMetadataRequest`)
+- Modify: `crates/mindmount-server/src/store/edit.rs` (add `set_metadata`)
 - Modify: `src/api/tree_ops.rs`, `src/api/mod.rs`
-- Modify: `crates/agent-fs-server/tests/edit.rs` (append tests)
+- Modify: `crates/mindmount-server/tests/edit.rs` (append tests)
 
 **Interfaces:**
 - Produces:
@@ -2847,7 +2847,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - [ ] **Step 1: Append the failing tests to `tests/edit.rs`**
 
 ```rust
-use agent_fs_proto::api::SetMetadataRequest;
+use mindmount_proto::api::SetMetadataRequest;
 
 #[tokio::test]
 async fn metadata_patch_replaces_bumps_version_and_audits() {
@@ -2877,7 +2877,7 @@ async fn metadata_patch_replaces_bumps_version_and_audits() {
 
 #[tokio::test]
 async fn metadata_patch_through_a_link_changes_the_target() {
-    use agent_fs_proto::api::CreateLinkRequest;
+    use mindmount_proto::api::CreateLinkRequest;
 
     let app = TestApp::spawn().await;
     app.root().put_text("/m.md", "x").await;
@@ -2893,7 +2893,7 @@ async fn metadata_patch_through_a_link_changes_the_target() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test edit metadata`
+Run: `cargo test -p mindmount-server --test edit metadata`
 Expected: compile error (`SetMetadataRequest` missing).
 
 - [ ] **Step 3: Add the proto type and `set_metadata`**
@@ -2912,7 +2912,7 @@ pub struct SetMetadataRequest {
 Append to `store/edit.rs`:
 
 ```rust
-use agent_fs_proto::api::SetMetadataRequest;
+use mindmount_proto::api::SetMetadataRequest;
 
 use super::audit::{ChangeRecord, record_change};
 use super::files::fetch_node;
@@ -2980,7 +2980,7 @@ pub async fn set_metadata(
 Append to `src/api/tree_ops.rs`:
 
 ```rust
-use agent_fs_proto::api::SetMetadataRequest;
+use mindmount_proto::api::SetMetadataRequest;
 
 use crate::store::edit::set_metadata;
 
@@ -3005,14 +3005,14 @@ Route:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test edit`
+Run: `cargo test -p mindmount-server --test edit`
 Expected: 7 tests pass.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): metadata PATCH with version bump and audit
+git add apps/mindmount
+git commit -m "feat(mindmount): metadata PATCH with version bump and audit
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3020,14 +3020,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 9: Batched resolution and `write-batch`
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `WriteBatchItem`, `WriteBatchRequest`, `WriteBatchResponse`)
-- Modify: `crates/agent-fs-server/src/store/resolver.rs`: extract `evaluate_chain` and add `resolve_batch`.
+- Modify: `crates/mindmount-proto/src/api.rs` (add `WriteBatchItem`, `WriteBatchRequest`, `WriteBatchResponse`)
+- Modify: `crates/mindmount-server/src/store/resolver.rs`: extract `evaluate_chain` and add `resolve_batch`.
 - Modify: `src/store/access.rs` (add `PermCache`, `check_cached`)
 - Modify: `src/store/audit.rs` (add `record_changes_batch`)
-- Create: `crates/agent-fs-server/src/store/batch.rs`; modify `src/store/mod.rs`
-- Create: `crates/agent-fs-server/src/api/batch.rs`
+- Create: `crates/mindmount-server/src/store/batch.rs`; modify `src/store/mod.rs`
+- Create: `crates/mindmount-server/src/api/batch.rs`
 - Modify: `src/api/mod.rs` (`routes` takes `&Limits` to set per-route body limits), `src/app.rs`
-- Create: `crates/agent-fs-server/tests/batch.rs`
+- Create: `crates/mindmount-server/tests/batch.rs`
 
 **Interfaces:**
 - Produces:
@@ -3054,8 +3054,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 mod common;
 
-use agent_fs_proto::api::{CreateLinkRequest, PutAnchorRequest, WriteBatchItem, WriteBatchRequest, WriteBatchResponse};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{CreateLinkRequest, PutAnchorRequest, WriteBatchItem, WriteBatchRequest, WriteBatchResponse};
+use mindmount_proto::path::FsPath;
 use common::TestApp;
 use reqwest::Method;
 
@@ -3216,7 +3216,7 @@ async fn handles_a_large_batch() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test batch`
+Run: `cargo test -p mindmount-server --test batch`
 Expected: compile errors (`WriteBatchItem` missing).
 
 - [ ] **Step 3: Add the proto types**
@@ -3358,7 +3358,7 @@ pub async fn resolve_batch(conn: &mut PgConnection, tenant: Uuid, paths: &[FsPat
 }
 ```
 
-Run `cargo test -p agent-fs-server --test resolver` and confirm Plan 1's 6 resolver tests still pass.
+Run `cargo test -p mindmount-server --test resolver` and confirm Plan 1's 6 resolver tests still pass.
 
 - [ ] **Step 5: Add `check_cached` to `store/access.rs`**
 
@@ -3454,9 +3454,9 @@ pub async fn record_changes_batch(
 ```rust
 use std::collections::{HashMap, HashSet};
 
-use agent_fs_proto::api::WriteBatchItem;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::WriteBatchItem;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -3818,7 +3818,7 @@ Add `pub mod batch;` to `store/mod.rs`.
 `src/api/batch.rs`:
 
 ```rust
-use agent_fs_proto::api::{WriteBatchRequest, WriteBatchResponse};
+use mindmount_proto::api::{WriteBatchRequest, WriteBatchResponse};
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -3863,14 +3863,14 @@ In `app.rs::router`, call `crate::api::routes(&state.config.limits)`. Add `pub m
 
 - [ ] **Step 9: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test batch --test resolver`
+Run: `cargo test -p mindmount-server --test batch --test resolver`
 Expected: 9 batch tests and 6 resolver tests pass.
 
 - [ ] **Step 10: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): all-or-nothing write-batch with grouped resolution and audit
+git add apps/mindmount
+git commit -m "feat(mindmount): all-or-nothing write-batch with grouped resolution and audit
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3878,10 +3878,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 10: `read-batch` and `lookup`
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add the read-batch and lookup types)
-- Modify: `crates/agent-fs-server/src/store/batch.rs` (add `read_batch`, `lookup`)
+- Modify: `crates/mindmount-proto/src/api.rs` (add the read-batch and lookup types)
+- Modify: `crates/mindmount-server/src/store/batch.rs` (add `read_batch`, `lookup`)
 - Modify: `src/api/batch.rs`, `src/api/mod.rs`
-- Modify: `crates/agent-fs-server/tests/batch.rs` (append tests)
+- Modify: `crates/mindmount-server/tests/batch.rs` (append tests)
 
 **Interfaces:**
 - Consumes (Plan 1): `Db::tenant_read_tx(tenant)` (a `REPEATABLE READ READ ONLY` tenant transaction), `access::check_traversed_links(conn, tenant, caller, resolved) -> AppResult<()>` (`not_found` when a traversed link's carrier is unreadable), `files::has_descendants`.
@@ -3910,8 +3910,8 @@ wire format.
 - [ ] **Step 1: Append the failing tests to `tests/batch.rs`**
 
 ```rust
-use agent_fs_proto::api::{AclEntry, LookupRequest, LookupResponse, PrincipalType, ReadBatchLine, ReadBatchRequest, SetAclRequest};
-use agent_fs_proto::error::ErrorCode;
+use mindmount_proto::api::{AclEntry, LookupRequest, LookupResponse, PrincipalType, ReadBatchLine, ReadBatchRequest, SetAclRequest};
+use mindmount_proto::error::ErrorCode;
 
 async fn read_batch(actor: common::Actor<'_>, request: &ReadBatchRequest) -> Vec<ReadBatchLine> {
     let response = actor.request(Method::POST, "/v1/read-batch").json(request).send().await.unwrap();
@@ -4047,7 +4047,7 @@ async fn lookup_by_id_and_external_key_filters_unreadable() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test batch read_batch lookup`
+Run: `cargo test -p mindmount-server --test batch read_batch lookup`
 Expected: compile errors (types missing).
 
 - [ ] **Step 3: Add the proto types**
@@ -4097,9 +4097,9 @@ pub struct LookupResponse {
 - [ ] **Step 4: Implement `read_batch` and `lookup` in `store/batch.rs`**
 
 ```rust
-use agent_fs_proto::api::{LookupRequest, ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary};
+use mindmount_proto::api::{LookupRequest, ReadBatchItem, ReadBatchLine, ReadBatchRequest, ReadBatchSummary};
 
-use agent_fs_proto::error::ErrorCode;
+use mindmount_proto::error::ErrorCode;
 
 use super::access::{carrier_perm, check, check_traversed_links, paths_allow, readable_carrier_ids};
 use super::files::{has_descendants, read_inline_content};
@@ -4315,7 +4315,7 @@ pub async fn lookup(state: &AppState, tenant: Uuid, caller: &Caller, request: &L
 Append to `src/api/batch.rs`:
 
 ```rust
-use agent_fs_proto::api::{LookupRequest, LookupResponse, ReadBatchRequest};
+use mindmount_proto::api::{LookupRequest, LookupResponse, ReadBatchRequest};
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
@@ -4362,7 +4362,7 @@ Routes:
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test batch`
+Run: `cargo test -p mindmount-server --test batch`
 Expected: 15 tests pass.
 
 - [ ] **Step 7: Run the whole suite**
@@ -4373,8 +4373,8 @@ Expected: all green.
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): read-batch (paths/prefix, NDJSON) and lookup by id or key
+git add apps/mindmount
+git commit -m "feat(mindmount): read-batch (paths/prefix, NDJSON) and lookup by id or key
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```

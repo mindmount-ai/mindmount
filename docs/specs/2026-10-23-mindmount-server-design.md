@@ -1,9 +1,9 @@
-# agent-fs Server v1 — Design
+# mindmount Server v1 — Design
 
 **Date:** 2026-10-23
-**Branch:** `worktree-agent-fs` (from `main`)
+**Branch:** `worktree-mindmount` (from `main`)
 **Status:** Draft — awaiting review
-**Related:** spec 3 (FUSE mount, `agent-fs mount`) follows in the same branch. Integrating a
+**Related:** spec 3 (FUSE mount, `mindmount mount`) follows in the same branch. Integrating a
 specific agent platform is a later, separate project.
 
 ## Problem
@@ -23,7 +23,7 @@ system inside its own backend. Such a store grows several limits:
 - **Many writers.** Several backend paths write the VFS tables directly, bypassing the
   access layer.
 
-`agent-fs` is a new, standalone, multi-tenant file service. It owns file storage
+`mindmount` is a new, standalone, multi-tenant file service. It owns file storage
 and enforces every rule behind one HTTP API.
 
 ## Goals
@@ -53,29 +53,29 @@ and enforces every rule behind one HTTP API.
 - Presigned or resumable (tus) uploads.
 - Object storage other than S3-compatible (the `BlobStore` trait allows GCS and Azure later).
 - A local-disk blob backend.
-- Rate limiting. That belongs to the gateway in front of `agent-fs`.
+- Rate limiting. That belongs to the gateway in front of `mindmount`.
 - Executable bits, `chmod`, hard links, extended attributes.
 
 ## Architecture
 
 ### Repository layout
 
-`apps/agent-fs` is a self-contained Cargo workspace. It imports nothing from the rest of
+`apps/mindmount` is a self-contained Cargo workspace. It imports nothing from the rest of
 the repository, so it can move to its own repository unchanged.
 
 ```
-apps/agent-fs/
+apps/mindmount/
 ├── crates/
-│   ├── agent-fs-proto/    # API types, error codes, normalized Path type (shared)
-│   ├── agent-fs-server/   # axum HTTP server: auth, tenancy, store, ACL, links, blobs, audit, search
-│   ├── agent-fs-client/   # async Rust client library (streaming up/down, ETags)
-│   └── agent-fs-cli/      # the `agent-fs` binary
+│   ├── mindmount-proto/    # API types, error codes, normalized Path type (shared)
+│   ├── mindmount-server/   # axum HTTP server: auth, tenancy, store, ACL, links, blobs, audit, search
+│   ├── mindmount-client/   # async Rust client library (streaming up/down, ETags)
+│   └── mindmount-cli/      # the `mindmount` binary
 ├── migrations/            # sqlx migrations, embedded in the binary
-├── docker-compose.yml     # postgres + adobe/s3mock + agent-fs
+├── docker-compose.yml     # postgres + adobe/s3mock + mindmount
 └── README.md
 ```
 
-### The `agent-fs` binary
+### The `mindmount` binary
 
 | Subcommand | Purpose |
 |---|---|
@@ -83,9 +83,9 @@ apps/agent-fs/
 | `migrate` | Apply database migrations (`--s3-lifecycle` also sets the bucket's abort-incomplete-multipart rule) |
 | `keys generate` | Write a development signing key pair |
 | `token mint` | Sign a development JWT (`--tenant --sub --groups --scope --paths --ttl`) |
-| `ls`, `cat`, `put`, `mv`, `rm`, `grep`, `glob`, `log` | Thin CLI over `agent-fs-client`, for testing and scripts |
+| `ls`, `cat`, `put`, `mv`, `rm`, `grep`, `glob`, `log` | Thin CLI over `mindmount-client`, for testing and scripts |
 
-`mount` is added by spec 3, behind a cargo feature, on top of `agent-fs-client`.
+`mount` is added by spec 3, behind a cargo feature, on top of `mindmount-client`.
 
 ### Dependencies
 
@@ -97,7 +97,7 @@ apps/agent-fs/
 ### Server properties
 
 - Stateless; scales horizontally. State lives in Postgres and object storage.
-- Configured by `agent-fs.toml`, overridden by `AGENT_FS_*` environment variables.
+- Configured by `mindmount.toml`, overridden by `MINDMOUNT_*` environment variables.
 - `tracing` with an OpenTelemetry (OTLP) exporter; Prometheus metrics at `/metrics`, on its own listener (`metrics_listen_addr`).
 
 ### Request flow
@@ -106,7 +106,7 @@ apps/agent-fs/
 HTTP → auth layer (JWT | open mode) → Caller{tenant, principal, groups, scopes, paths}
      → handler → Resolver (path + links → physical node, ACL carrier, snapshot policy)
      → AccessCheck (ACL ∩ scopes ∩ paths)
-     → Store (Postgres transaction, SET LOCAL agent_fs.tenant) + BlobStore (S3)
+     → Store (Postgres transaction, SET LOCAL mindmount.tenant) + BlobStore (S3)
      → AuditLog (+ snapshot if the subtree has snapshots on), same transaction
 ```
 
@@ -114,17 +114,17 @@ A committed change always has its audit row: both are written in the same transa
 
 ## Identity and authentication
 
-### JWT mode (default, `AGENT_FS_AUTH_MODE=jwt`)
+### JWT mode (default, `MINDMOUNT_AUTH_MODE=jwt`)
 
-`agent-fs` stores no users. It trusts JWTs signed by configured issuers. This is the same
+`mindmount` stores no users. It trusts JWTs signed by configured issuers. This is the same
 model as PostgREST, Supabase Storage, Hasura, and the Kubernetes API server.
 
 ```toml
 [[auth.issuers]]
 issuer   = "https://app.example.com"
-audience = "agent-fs"
+audience = "mindmount"
 jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodically
-# or: public_key_file = "/etc/agent-fs/issuer.pub"
+# or: public_key_file = "/etc/mindmount/issuer.pub"
 ```
 
 **Required claims:**
@@ -132,7 +132,7 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 ```json
 {
   "iss": "https://app.example.com",
-  "aud": "agent-fs",
+  "aud": "mindmount",
   "exp": 1793450000,
   "sub": "user_8f3a",
   "tenant": "tenant_acme",
@@ -162,13 +162,13 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 - Keys rotate by `kid` through the key set. Revocation relies on short lifetimes
   (5–15 minutes recommended); there is no server-side token state.
 
-### Open mode (`AGENT_FS_AUTH_MODE=none`)
+### Open mode (`MINDMOUNT_AUTH_MODE=none`)
 
-- **Tenant:** taken from the `X-Agent-Fs-Tenant` header, or `default` when the header is absent.
+- **Tenant:** taken from the `X-Mindmount-Tenant` header, or `default` when the header is absent.
 - **Caller:**
   - With no identity header, the request runs as **root**: admin scope, no ACL checks.
-  - The optional headers `X-Agent-Fs-Principal`, `X-Agent-Fs-Groups` and
-    `X-Agent-Fs-Scope` make the request behave exactly like a JWT with those claims.
+  - The optional headers `X-Mindmount-Principal`, `X-Mindmount-Groups` and
+    `X-Mindmount-Scope` make the request behave exactly like a JWT with those claims.
     Tests use this to exercise the ACL.
 - **Safety:** the server logs a prominent warning at startup, and `/health` reports `auth_mode: none`.
 
@@ -183,10 +183,10 @@ creates it. Creating a tenant also creates its root anchor `/` with the ACL entr
 ## Data model
 
 `tenants` is a small lookup table with no row-level security; the server maps the token's
-tenant to its UUID before it sets `agent_fs.tenant`. All other tables are
+tenant to its UUID before it sets `mindmount.tenant`. All other tables are
 `PARTITION BY HASH (tenant_id)` with 32 partitions, and every
 index leads with `tenant_id`. Row-level security filters on
-`tenant_id = current_setting('agent_fs.tenant')::uuid`. The server connects as a role
+`tenant_id = current_setting('mindmount.tenant')::uuid`. The server connects as a role
 that does not own the tables, so row-level security applies to it.
 
 ### `tenants`
@@ -224,7 +224,7 @@ CREATE TABLE nodes (
     media_type     TEXT,
     version        BIGINT NOT NULL DEFAULT 1,
     snapshots      BOOLEAN,           -- anchor: snapshot policy for the subtree; NULL = inherit
-    metadata       JSONB NOT NULL DEFAULT '{}',   -- opaque to agent-fs
+    metadata       JSONB NOT NULL DEFAULT '{}',   -- opaque to mindmount
     created_by     TEXT NOT NULL,
     modified_by    TEXT NOT NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -310,7 +310,7 @@ CREATE TABLE changes (
     content_sha256 BYTEA,
     size_bytes     BIGINT,
     actor          TEXT NOT NULL,
-    context        JSONB,              -- from X-Agent-Fs-Context
+    context        JSONB,              -- from X-Mindmount-Context
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, id)
 ) PARTITION BY HASH (tenant_id);
@@ -391,10 +391,10 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
   - Reads accept `If-None-Match` with one tag, a list, weak tags or `*`, and return `304` when
     any names the current version.
 - **Request headers:**
-  - `X-Agent-Fs-Context`: base64 of UTF-8 JSON, at most 1 KB. Stored on the request's audit rows.
-  - `X-Agent-Fs-Metadata`: base64 of UTF-8 JSON, at most 4 KB. Stored in `nodes.metadata`.
+  - `X-Mindmount-Context`: base64 of UTF-8 JSON, at most 1 KB. Stored on the request's audit rows.
+  - `X-Mindmount-Metadata`: base64 of UTF-8 JSON, at most 4 KB. Stored in `nodes.metadata`.
     Larger metadata goes through `PATCH /v1/metadata`.
-  - `X-Agent-Fs-External-Key`: optional; sets `nodes.external_key`.
+  - `X-Mindmount-External-Key`: optional; sets `nodes.external_key`.
 - **Errors:** JSON `{ "code", "message", "path", "request_id" }` (see "Errors").
 - **OpenAPI** is generated with `utoipa` and served at `/v1/openapi.json`. `/health` sits
   outside `/v1`; `/metrics` is served on its own listener (`metrics_listen_addr`), not on the API port.
@@ -773,7 +773,7 @@ access to a folder also hides its history.
 | 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts on readable paths; a batch item's `external_key` belongs to a node at another path, including when a concurrent batch claimed it first |
 | 412 | `version_conflict` | `If-Match` or `if_version` mismatch |
 | 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit |
-| 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-agent-fs-not-started: true` |
+| 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-mindmount-not-started: true` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
 - A failed `write-batch` adds `item_index` to the error body, including for resolution
@@ -836,7 +836,7 @@ pub trait BlobStore: Send + Sync {
 ```toml
 [blobs]
 backend = "s3"                    # the only variant in v1
-bucket = "agent-fs"
+bucket = "mindmount"
 region = "us-east-1"
 endpoint = "http://s3:9090"       # optional: s3mock, R2, …
 force_path_style = true
@@ -904,7 +904,7 @@ tests can assert that presigned URLs are produced, not that they expire.
   | literal grep over 110k files | < 500 ms |
   | 1,000-file `write-batch` | < 300 ms |
 
-- **CI:** a GitHub workflow filtered to `apps/agent-fs/**` that runs
+- **CI:** a GitHub workflow filtered to `apps/mindmount/**` that runs
   `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, and a Docker image build.
 
 ## Prior art
@@ -923,7 +923,7 @@ tests can assert that presigned URLs are produced, not that they expire.
 
 ## Future work
 
-- Spec 3: the FUSE mount (`agent-fs mount`) on `agent-fs-client`.
+- Spec 3: the FUSE mount (`mindmount mount`) on `mindmount-client`.
 - Change subscriptions or webhooks, using `changes.id` as the cursor.
 - Grep inside blob-stored text, with a size cap.
 - Presigned and resumable (tus) uploads.
@@ -937,7 +937,7 @@ tests can assert that presigned URLs are produced, not that they expire.
   from names). It would replace the missed-folder probe, at the cost of changing the path
   index's key.
 - Indexes whose operators are not leakproof (trigram for grep, for example): read queries
-  can go through a per-tenant view (`WHERE tenant_id = agent_fs_current_tenant()`, not
+  can go through a per-tenant view (`WHERE tenant_id = mindmount_current_tenant()`, not
   `security_barrier`) where the planner may use them, while row-level security keeps
   guarding writes on the base tables. This is safe only because the server writes every
   SQL statement itself.

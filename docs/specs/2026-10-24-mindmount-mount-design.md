@@ -1,9 +1,9 @@
-# agent-fs Mount — Design (spec 3)
+# mindmount Mount — Design (spec 3)
 
 **Date:** 2026-10-24
-**Branch:** `worktree-agent-fs` (from `main`)
+**Branch:** `worktree-mindmount` (from `main`)
 **Status:** Draft — awaiting review
-**Builds on:** `docs/specs/2026-10-23-agent-fs-server-design.md` (server v1,
+**Builds on:** `docs/specs/2026-10-23-mindmount-server-design.md` (server v1,
 implemented). Integrating a specific platform (sandbox pod, token issuing) is a later,
 separate project.
 
@@ -11,7 +11,7 @@ separate project.
 
 Agents and the programs they run (`ls`, `cat`, `grep -r`, `find`, editors, Python,
 pandas, openpyxl) work on files through the file system, not through an HTTP API.
-agent-fs stores files behind its API only. A mount makes agent-fs files appear as a
+mindmount stores files behind its API only. A mount makes mindmount files appear as a
 normal folder, so any program can use them, while the server keeps enforcing
 permissions, history and concurrency.
 
@@ -53,7 +53,7 @@ until close, every error as `EIO`, no client timeout. This design avoids each.
 
 ## Goals
 
-- `agent-fs mount`: a Linux FUSE mount of one server subtree, as one token sees it.
+- `mindmount mount`: a Linux FUSE mount of one server subtree, as one token sees it.
 - Behaves like a local folder for common tools: shell redirection and append, partial
   overwrite, `mkstemp` + rename, editor saves, `truncate`, `head`/`tail`, large files.
 - Smooth: 1 s metadata freshness, kernel page cache validated by ETag, no request
@@ -80,13 +80,13 @@ until close, every error as `EIO`, no client timeout. This design avoids each.
 ## Architecture
 
 ```
-apps/agent-fs/crates/
-├── agent-fs-client/   # + conditional writes, ranges, append, timeouts, retries, token file
-├── agent-fs-mount/    # NEW
+apps/mindmount/crates/
+├── mindmount-client/   # + conditional writes, ranges, append, timeouts, retries, token file
+├── mindmount-mount/    # NEW
 │   ├── core/          # all behaviour; async (tokio); no fuser types; builds on macOS
 │   ├── adapter/       # fuser::Filesystem → core; Linux only
-│   └── status/        # virtual /.agent-fs/ folder
-└── agent-fs-cli/      # `agent-fs mount` behind the `mount` cargo feature (Linux)
+│   └── status/        # virtual /.mindmount/ folder
+└── mindmount-cli/      # `mindmount mount` behind the `mount` cargo feature (Linux)
 ```
 
 - **`core`** owns the inode table, metadata and content caches, write buffers, base-ETag
@@ -97,12 +97,12 @@ apps/agent-fs/crates/
   that calls `core` and replies from that task (`fuser` reply objects are `Send`), so a
   slow request never blocks another. Mount options: `READDIRPLUS` (always),
   `ATOMIC_O_TRUNC`, `auto_unmount`, `default_permissions`, `allow_other`.
-- **`status`** serves the read-only virtual folder `/.agent-fs/` (see "Status folder").
+- **`status`** serves the read-only virtual folder `/.mindmount/` (see "Status folder").
 
 ### Command
 
 ```
-agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
+mindmount mount <mountpoint> --server URL [--root /path] [--read-only]
                [--token-file F] [--uid N --gid N] [--config F]
 ```
 
@@ -114,7 +114,7 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 - `--read-only`: every write returns `EROFS` locally, with no request.
 - `--token-file`: re-read when the file changes, and after a `401` (then the request is
   retried once). It is the CLI's global option and conflicts with `--token` /
-  `AGENT_FS_TOKEN` (accepted for tests); auth mode `none` works for dev.
+  `MINDMOUNT_TOKEN` (accepted for tests); auth mode `none` works for dev.
 - Runs in the foreground. On a signal it first lazily detaches the mount (new opens
   stop; open files still save on close), then uploads every dirty buffer at once within
   a deadline (default 20 s) and logs any it could not save (an unlinked file's buffer is
@@ -145,7 +145,7 @@ agent-fs mount <mountpoint> --server URL [--root /path] [--read-only]
 | Shutdown flush deadline | 20 s |
 | Rejected names | see "Rejected names" |
 
-**The mount's own folder.** `--cache-dir` (default `/var/cache/agent-fs`) is a parent
+**The mount's own folder.** `--cache-dir` (default `/var/cache/mindmount`) is a parent
 folder that several mounts may share. Each mount creates its own `mount-<random>/`
 folder there, mode 0700 (it holds cached tenant content), with a marker file it holds an exclusive lock on for its lifetime, and
 keeps its content cache and write buffers only inside it. At start it removes sibling
@@ -225,7 +225,7 @@ removes its own folder.
     ranged `GET` sends `If-Match` with it, so chunks from different versions never mix.
     If another writer saved a new version meanwhile, the server returns `412`: the read
     returns `ESTALE` (seen as `EIO` through the page cache, see "Known limitations") and
-    a line goes to `/.agent-fs/errors`. Re-opening reads the new
+    a line goes to `/.mindmount/errors`. Re-opening reads the new
     version. Old versions are not kept readable for open handles.
 - Inline text (≤ 256 KB by default) is always under the threshold, so it is fetched
   whole in one request. Blob-stored files serve ranges straight from S3.
@@ -304,7 +304,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     before the command writes. So `echo two > f` and `cat a > b` record one change on
     the server, not two.
   - Cost: for `touch` or `: > f`, `close()` returns before the save, and a failed save
-    shows only in `/.agent-fs/errors`. Other mounts and API clients see the created or
+    shows only in `/.mindmount/errors`. Other mounts and API clients see the created or
     truncated file a moment after `close()`, and not at all while another descriptor
     keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
   - `release` still never uploads written data: a mapping written after the last close
@@ -383,7 +383,7 @@ A `412` (or a failed target condition on a move) rejects the save:
 
 - The call returns `ESTALE` ("Stale file handle"): the file changed since this mount saw
   it; re-read and redo.
-- A line goes to `/.agent-fs/errors` and the log: path, base and current versions, who
+- A line goes to `/.mindmount/errors` and the log: path, base and current versions, who
   made the other change and when.
 - The buffer is discarded. Nothing is overwritten, and no copy is kept.
 
@@ -415,7 +415,7 @@ locks it already holds), because the server replays a key only for the same path
 An `O_RDWR` open of a file with such an unsettled append replays the append first, for the same reason.
 A false `ESTALE` from a lost response is therefore impossible, and later writes are never
 silently dropped by a replay. The retry needs the file to stay open: after the last
-close unsaved written data is discarded and listed in `/.agent-fs/errors` (see "When
+close unsaved written data is discarded and listed in `/.mindmount/errors` (see "When
 uploads happen").
 
 ### Folders
@@ -460,10 +460,10 @@ uploads happen").
   resolve on the host (owner decision H-2). An absolute server path would: the kernel
   resolves it against the host's root, so `/etc/x` on the server would reach the host's
   `/etc/x`. Its `readlink` text is instead relative and points into the status folder,
-  `[../…/].agent-fs/outside-root/<target without its leading slash>`, climbing one `..` per
+  `[../…/].mindmount/outside-root/<target without its leading slash>`, climbing one `..` per
   folder between the mount root and the link. A link at `/l` under root `/r` to
-  `/elsewhere/x` reads `.agent-fs/outside-root/elsewhere/x`; one at `/a/b/l` reads
-  `../../.agent-fs/outside-root/elsewhere/x`. Lookups below the status folder answer
+  `/elsewhere/x` reads `.mindmount/outside-root/elsewhere/x`; one at `/a/b/l` reads
+  `../../.mindmount/outside-root/elsewhere/x`. Lookups below the status folder answer
   `ENOENT`, so the symlink always dangles while the server path stays visible. Choose a
   wider `--root` to include link targets.
 - `symlink` and `link` (hard links) return `EPERM`: links are admin-managed.
@@ -505,8 +505,8 @@ normally.
 
 ## Status folder
 
-`/.agent-fs/` at the mount root is virtual, read-only (`EROFS` on writes), served from
-memory, hidden from listings and `grep -r`. A server entry named `.agent-fs` at the
+`/.mindmount/` at the mount root is virtual, read-only (`EROFS` on writes), served from
+memory, hidden from listings and `grep -r`. A server entry named `.mindmount` at the
 mount root is hidden from the mount and cannot be created through it.
 
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
@@ -546,7 +546,7 @@ has no fixed capacity, and tools that check free space before writing then go ah
   mount always sends one), each retry reusing it.
 - **Server down or hung:** calls fail after their timeout. A failed upload keeps its
   buffer while the file stays open, so a later `fsync` or `close` retries it; after the
-  last close the written data is discarded and listed in `/.agent-fs/errors`. At most 64
+  last close the written data is discarded and listed in `/.mindmount/errors`. At most 64
   requests in flight; one slow file never stalls the rest of the mount. While the last
   request failed within 5 s, a `getattr` of the mount root answers from its last record
   at once (one refresh runs in the background), so the status files stay quick to
@@ -570,7 +570,7 @@ has no fixed capacity, and tools that check free space before writing then go ah
 - A large file saved remotely while open: the mount answers the next chunk read with
   `ESTALE`, but ordinary (page-cached) reads surface it as `EIO`, because the kernel
   reports any failed page read as `EIO`. `O_DIRECT` reads surface `ESTALE`. Either way no
-  mixed bytes are returned and `/.agent-fs/errors` records the conflict.
+  mixed bytes are returned and `/.mindmount/errors` records the conflict.
 
 ## Server and client changes
 
@@ -620,7 +620,7 @@ has no fixed capacity, and tools that check free space before writing then go ah
 Each change gets tenant-isolation, concealment and concurrency tests in the existing
 suites, and OpenAPI entries.
 
-### Client (`agent-fs-client`)
+### Client (`mindmount-client`)
 
 - `put` with `If-Match` / `If-None-Match: *`; conditional `GET` returning not-modified;
   `Range` reads pinned with `If-Match`; `append`; move with `target_if_match`;
@@ -637,14 +637,14 @@ The existing CLI commands keep working and gain the timeouts.
 
 ### Delivery
 
-- `docker/mount/Dockerfile`: Debian slim with `fuse3`, the `agent-fs` binary built with
+- `docker/mount/Dockerfile`: Debian slim with `fuse3`, the `mindmount` binary built with
   the `mount` feature.
 - An example compose with the sidecar layout: a named volume, the mount container
   (`/dev/fuse`, `SYS_ADMIN`), and an unprivileged workload container.
 - README: Kubernetes layout — native sidecar (init container with
   `restartPolicy: Always`), `mountPropagation: Bidirectional` on the sidecar (requires
   `privileged: true`) and `HostToContainer` on the workload, a startup probe reading
-  `/.agent-fs/status`, and the stale-mount behaviour after a sidecar restart.
+  `/.mindmount/status`, and the stale-mount behaviour after a sidecar restart.
 - Starting from a FUSE file descriptor passed in by a node-level driver (the pattern
   that removes `privileged`) is checked for feasibility in `fuser`, documented, not
   built.
@@ -681,7 +681,7 @@ database, never on a developer's machine.
      read (ends at its timeout); recovery without remount.
    - Sidecar layout: shared named volume to an unprivileged workload running as a
      non-root user (`--uid`/`--gid` set to it), which can read and write; killing the
-     sidecar makes `/.agent-fs/status` fail; a restart clears the stale mount.
+     sidecar makes `/.mindmount/status` fail; a restart clears the stale mount.
    - `fsx` (random operations against a reference copy) and a `pjdfstest` subset
      excluding unsupported features (modes, owners, hard links, special files).
 4. **Smoothness benchmark** in the e2e stack:

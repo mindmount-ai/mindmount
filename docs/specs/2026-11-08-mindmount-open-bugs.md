@@ -1,6 +1,6 @@
-# agent-fs open bugs
+# mindmount open bugs
 
-All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, wave 4 fixed B-11, B-12, B-14, B-15, X-2, B-37, B-38, B-40, B-41, B-43 and B-44, wave 5 fixed B-01, B-02, B-18, B-19, B-21 and B-22, wave 6 fixed B-04, B-05, B-06, B-26, B-27, B-28, H-2, X-5, X-7 and X-8, partly fixed B-07 (the metadata cache prunes; `forget` is not honoured) and documented B-25, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-agent-fs-quality-pass-design.md`, "Out of scope").
+All known open bugs, in one place. Sources: the first diagnosis pass (2026-11-07, 63 unique findings: 10 fixed in PR #3, 2 held, 51 open), the quality-pass review, and the earlier backlog. B-24 and X-4 were fixed before the waves, wave 1 fixed X-1, X-3, B-13, B-17, B-23, B-29, B-30, B-39 and B-42, wave 2 fixed B-20, B-45, B-46, B-47, B-48, B-49 and B-50 and all of B-16 but `significant_drop_tightening`, wave 3 fixed B-03, B-08, B-09, B-10, B-31, B-32, B-33, B-35 and B-36, wave 4 fixed B-11, B-12, B-14, B-15, X-2, B-37, B-38, B-40, B-41, B-43 and B-44, wave 5 fixed B-01, B-02, B-18, B-19, B-21 and B-22, wave 6 fixed B-04, B-05, B-06, B-26, B-27, B-28, H-2, X-5, X-7 and X-8, partly fixed B-07 (the metadata cache prunes; `forget` is not honoured) and documented B-25, and two are closed by owner decision (B-34, B-51); the rest are open. Fixing them changes behaviour, so they were kept out of the quality pass (`docs/specs/2026-11-07-mindmount-quality-pass-design.md`, "Out of scope").
 
 **Re-verified:** every bug was checked again against `main` at `0e55cae` (after quality-pass themes 1-3) on 2026-11-08. The "Where now" lines refer to `0e55cae`. Each evidence section has a **Verified 0e55cae:** paragraph with the status and any change to the fix. The quoted evidence below it is the original text from before PR #3.
 
@@ -32,7 +32,7 @@ This doc is also the spec for fixing them: the decisions, waves and rules below 
 | B-46 | Pin Rust 1.99.1 (`rust-toolchain.toml`, CI, Dockerfiles, `linux-check.sh`) and set `rust-version = "1.99"`. |
 | B-51 | Closed: a poisoned lock means a bug and fails loudly, as `core/tables.rs` states. No `parking_lot`. |
 | H-1 | Deferred. The sweep's clean-up logic needs more thought first; the `unreferenced_since` note in its section is input, not a decision. |
-| H-2 | Fix: a link whose target is outside the mount root must never resolve on the host. Its `readlink` text is relative and points into the status folder (`.agent-fs/outside-root/<server path>`), so it always dangles. |
+| H-2 | Fix: a link whose target is outside the mount root must never resolve on the host. Its `readlink` text is relative and points into the status folder (`.mindmount/outside-root/<server path>`), so it always dangles. |
 
 ## Waves
 
@@ -61,7 +61,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 
 | ID | Severity | Area | Bug | Effect on the system |
 |---|---|---|---|---|
-| B-01 | Medium | CLI | **Fixed** (wave 5). `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `agent-fs cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
+| B-01 | Medium | CLI | **Fixed** (wave 5). `cat` (and any `read_response`/`read_at` caller) can hang forever on a stalled body | `mindmount cat` waits forever if the server stops sending mid-file; a script or agent that runs it freezes. |
 | B-02 | Medium | CLI | **Fixed** (wave 5). CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away | An upload from a stream can freeze forever the same way. |
 | B-03 | Medium | proto/server | **Fixed** (wave 3). Request types accept unknown fields: a misspelled `if_version` silently drops the concurrency guard (14 request types lack `deny_unknown_fields`) | A misspelled field (for example `if_version`) is ignored, so the request runs without the guard the caller asked for. |
 | B-04 | Medium | mount | **Fixed** (wave 6). Folder rename races with a save of a file below it that was opened after the lock set was computed | A file opened just after a folder rename starts can be saved under the old path: data lands in the wrong place. |
@@ -83,7 +83,7 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 | B-20 | Low | testkit | **Fixed** (wave 2). Testkit re-starts containers on every later test after a failed start (the Postgres leak is mostly not true: testcontainers removes the container on unwind) | Tests only: after one failed start, every later test in the binary starts a new container pair and can wait up to 180 s. |
 | B-21 | Low | CLI | **Fixed** (wave 5). `settings set` is an unguarded read-modify-write | Two admins changing settings at the same time: one change is lost. |
 | B-22 | Low | CLI | **Fixed** (wave 5). `--token` on argv; the CLI has no `--token-file` | The token shows in `ps` and shell history. |
-| B-23 | Low | CLI | **Fixed** (wave 1). Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`) | `agent-fs cat x | head` reports failure; scripts with `pipefail` break. |
+| B-23 | Low | CLI | **Fixed** (wave 1). Writing to a closed stdout reports an error and exits 1 (`mindmount ls / | head -1`) | `mindmount cat x | head` reports failure; scripts with `pipefail` break. |
 | B-24 | Low | CLI | **Fixed.** In `main` since theme 2 (task 9, f90ae27, `Text::notices` hook in `cli/src/output.rs`). Search/tree "truncated" notices bypass the writer and print enum Debug names | Was: the notice showed a Rust name, not the wire name. The `--json` part was never true: the JSON carries `truncated_reason`. |
 | B-25 | Low | mount | **Documented** (wave 6). Per-file facts (`FileTable`) are never dropped for files that stay live | Slow memory growth (smaller than B-07). |
 | B-26 | Low | mount | **Fixed** (wave 6). `load_into` accepts a short range answer, and `switch_to_whole` can ask for more bytes than the base version has (smaller impact than first written: the range request sends `If-Match`, so a stale ETag gives 412 and `ESTALE`) | A short answer leaves the local copy short. Hard to reach: a stale served ETag already ends in `ESTALE`. |
@@ -124,8 +124,8 @@ Closed: B-24, X-4 (fixed), B-34, B-51 (decisions). Deferred: H-1.
 
 | ID | Area | Bug | Effect / where |
 |---|---|---|---|
-| X-1 | proto | **Fixed** (wave 1). `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/` (expected `/z`) | `FsPath::rebase` in `crates/agent-fs-proto/src/path.rs`. Fixed by an early return in `FsPath::rebase` when `self == from`; test `path::tests::the_root_rebased_from_itself_is_the_target`. Evidence: P-T04 in `docs/specs/2026-11-07-agent-fs-quality-review.md` |
-| X-2 | server | **Fixed** (wave 4). Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/agent-fs-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
+| X-1 | proto | **Fixed** (wave 1). `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/` (expected `/z`) | `FsPath::rebase` in `crates/mindmount-proto/src/path.rs`. Fixed by an early return in `FsPath::rebase` when `self == from`; test `path::tests::the_root_rebased_from_itself_is_the_target`. Evidence: P-T04 in `docs/specs/2026-11-07-mindmount-quality-review.md` |
+| X-2 | server | **Fixed** (wave 4). Read-batch can build a shown path over 4096 bytes (`FsPath::rebase` is unchecked) | `crates/mindmount-server/src/store/batch/read.rs:493` (`shown`). The cursor rebase at `:427` is only an SQL bound and is harmless. A client then fails to parse the path. Same class as B-15. Fix: `try_rebase` and skip the row. Evidence: PR #3 section, row 5, of the quality review |
 | X-3 | docs | **Fixed** (wave 1). README "Development tokens" (line 80) says a new tenant's root has no ACL entries; in fact the root grants `tenant:*` read and write | The playground README is right |
 | X-4 | mount | **Fixed.** The mount panicked with "No CA certificates were loaded" on a box without `ca-certificates` | **Fixed** by plan task T11 and theme 3: `Client::new` returns a `Result`, and the CLI and mount fail with `cannot build the HTTP client` (`ClientError::Build`). Bundling roots is not done. Confirm in docker without `ca-certificates` |
 | X-5 | mount | **Fixed** (wave 6). Creating a file in a read-only folder behaves oddly | Seen in the playground. Cause found by reading the code: as root the kernel skips the mode bits, a plain create is mount-local, and the 403 shows only at release. Not yet reproduced. Fix: refuse with `EACCES` in `create` and `mkdir` when the parent's record says `can_write == false` |
@@ -171,7 +171,7 @@ The original findings, unchanged except for the ID heading. "Where now" is the l
 
 _Source: first pass, `client-cli.md`, [MEDIUM]_
 
-- where: crates/agent-fs-client/src/endpoints/files.rs:143-163; crates/agent-fs-cli/src/commands/cat.rs:57-69, 139-147
+- where: crates/mindmount-client/src/endpoints/files.rs:143-163; crates/mindmount-cli/src/commands/cat.rs:57-69, 139-147
 - rule: async-cancel-safety (no) / none — missing timeout
 - evidence:
   ```rust
@@ -183,13 +183,13 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
   while let Some(chunk) = stream.next().await { out.write_all(&chunk?)?; }
   let bytes = response.bytes().await?;   // --json path
   ```
-- problem: `Deadline::Stall` sets no total timeout (`total_timeout` returns `None`) and only bounds the *headers* with `stall_timeout`. The body is handed to the caller "not retried", but neither `stream_to_stdout` nor `CatFile::read` applies a per-chunk stall timeout, and `Client::checked` reads an error body with no timeout either. A server/S3 proxy that sends headers and then stops leaves `agent-fs cat` blocked indefinitely (`connect_timeout` does not apply after connect). `send()`/`read_body` already implements the right per-chunk timeout; this path bypasses it.
+- problem: `Deadline::Stall` sets no total timeout (`total_timeout` returns `None`) and only bounds the *headers* with `stall_timeout`. The body is handed to the caller "not retried", but neither `stream_to_stdout` nor `CatFile::read` applies a per-chunk stall timeout, and `Client::checked` reads an error body with no timeout either. A server/S3 proxy that sends headers and then stops leaves `mindmount cat` blocked indefinitely (`connect_timeout` does not apply after connect). `send()`/`read_body` already implements the right per-chunk timeout; this path bypasses it.
 - fix: in `stream_from`, wrap the returned body so each chunk is under `tokio::time::timeout(stall_timeout, ..)` (e.g. return a stream adapter, or expose `stall_timeout` and apply it in `stream_to_stdout`/`CatFile::read`); in `Client::checked`, read the error body via `read_body(response, stall_timeout)`.
 - confidence: high
 
 ### B-02: CLI `put` streams with unknown length: no deadline at all, and a known file size is thrown away
 
-**Status:** fixed in wave 5 6fa595d: `put` of a non-empty local file sends `Content-Length` (length deadline; a `/proc` file, which reports 0, goes as unknown length); an upload of unknown length must be answered within `queued_timeout` after its body ends, which covers the server's upload-slot wait; `agent-fs-cli it::files::put_of_a_local_file_sends_its_length`, `it::files::put_of_a_proc_file_stores_its_content`, `it::client::an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end`, `it::client::an_upload_of_unknown_length_may_wait_for_an_upload_slot`. Follow-up: a known-length upload's deadline (`request_timeout` plus length at the minimum rate, shared with the mount) can still end before the server's 30 s slot wait.
+**Status:** fixed in wave 5 6fa595d: `put` of a non-empty local file sends `Content-Length` (length deadline; a `/proc` file, which reports 0, goes as unknown length); an upload of unknown length must be answered within `queued_timeout` after its body ends, which covers the server's upload-slot wait; `mindmount-cli it::files::put_of_a_local_file_sends_its_length`, `it::files::put_of_a_proc_file_stores_its_content`, `it::client::an_upload_of_unknown_length_times_out_when_no_answer_follows_its_end`, `it::client::an_upload_of_unknown_length_may_wait_for_an_upload_slot`. Follow-up: a known-length upload's deadline (`request_timeout` plus length at the minimum rate, shared with the mount) can still end before the server's 30 s slot wait.
 
 **Where now:** CLI `put` streams with unknown length, no deadline. `cli/src/commands/files.rs:~118-127` `Body::wrap_stream(ReaderStream::new(file))`, `client.put(&remote, body, None)`. `client/src/endpoints/files.rs:84-110` `put`/`put_with`. `transport.rs:222-226` (`length.map(..)`, so `None` gives no timeout), `:232` header deadline is `None` for `Upload`
 
@@ -197,7 +197,7 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 
 _Source: first pass, `client-cli.md`, [MEDIUM]_
 
-- where: crates/agent-fs-cli/src/commands/files.rs:118-127; crates/agent-fs-client/src/transport.rs:204-223
+- where: crates/mindmount-cli/src/commands/files.rs:118-127; crates/mindmount-client/src/transport.rs:204-223
 - rule: none (timeouts)
 - evidence:
   ```rust
@@ -209,7 +209,7 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
   Deadline::Upload { length } => ... length.map(|length| ...)   // None => no timeout
   Deadline::Stall => Some(..), Deadline::Metadata | Deadline::Upload { .. } => None  // header deadline
   ```
-- problem: `put` with a stream body and no `content_length` yields `Deadline::Upload { length: None }` → no total timeout and no header deadline. If the server stops reading (or never answers after the body), `agent-fs put` hangs forever. For a regular local file the length is one `metadata()` call away, which would also send `Content-Length` instead of chunked encoding.
+- problem: `put` with a stream body and no `content_length` yields `Deadline::Upload { length: None }` → no total timeout and no header deadline. If the server stops reading (or never answers after the body), `mindmount put` hangs forever. For a regular local file the length is one `metadata()` call away, which would also send `Content-Length` instead of chunked encoding.
 - fix: for a local file, `file.metadata().await?.len()` and call `put_with` with `WriteOptions { content_length: Some(len), .. }`. For stdin (truly unknown), apply at least a header/stall deadline in `Deadline::Upload { length: None }` (e.g. `stall_timeout` for the response headers after the body is sent).
 - confidence: high
 
@@ -223,7 +223,7 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 
 _Source: first pass, `client-cli.md`, [MEDIUM]_
 
-- where: crates/agent-fs-proto/src/api.rs:107-123 (`SetMetadataRequest`, `EditRequest`), 126-135 (`MoveRequest`), 161-169 (`WriteBatchItem`), 592-597 (`RestoreRequest`), 186-201 (`ReadBatchRequest`)
+- where: crates/mindmount-proto/src/api.rs:107-123 (`SetMetadataRequest`, `EditRequest`), 126-135 (`MoveRequest`), 161-169 (`WriteBatchItem`), 592-597 (`RestoreRequest`), 186-201 (`ReadBatchRequest`)
 - rule: serde-deny-unknown-fields
 - evidence:
   ```rust
@@ -248,7 +248,7 @@ _Source: first pass, `client-cli.md`, [MEDIUM]_
 
 _Source: first pass, `mount-core.md`, [MEDIUM]_
 
-- where: crates/agent-fs-mount/src/core/namespace.rs:181-186, 227-236 (and `writers_below` 284-297)
+- where: crates/mindmount-mount/src/core/namespace.rs:181-186, 227-236 (and `writers_below` 284-297)
 - rule: none (lock-ordering / check-then-act)
 - evidence:
   ```rust
@@ -295,7 +295,7 @@ _Source: first pass, `mount-core.md`, [MEDIUM]_
 
 _Source: first pass, `mount-core.md`, [MEDIUM]_
 
-- where: crates/agent-fs-mount/src/core/read.rs:72-76, 157-209, 225-252; client crates/agent-fs-client/src/endpoints/files.rs:185-200
+- where: crates/mindmount-mount/src/core/read.rs:72-76, 157-209, 225-252; client crates/mindmount-client/src/endpoints/files.rs:185-200
 - rule: mem-unbounded / sec-unbounded-input (memory DoS)
 - evidence:
   ```rust
@@ -332,7 +332,7 @@ _Source: first pass, `mount-core.md`, [MEDIUM]_
 
 _Source: first pass, `mount-core.md`, [MEDIUM]_
 
-- where: crates/agent-fs-mount/src/core/write.rs:683-686 (`upload_body`), 556-566 (`switch_to_whole` -> `append_from`), 374-399 (`load_into` -> `copy_from`/`write_at`), 750-770 (`cache_saved` -> `insert_from`); read.rs:248-251 (`store_whole` -> `content.insert`); prefetcher.rs:287-302 (`cache_inline_content`)
+- where: crates/mindmount-mount/src/core/write.rs:683-686 (`upload_body`), 556-566 (`switch_to_whole` -> `append_from`), 374-399 (`load_into` -> `copy_from`/`write_at`), 750-770 (`cache_saved` -> `insert_from`); read.rs:248-251 (`store_whole` -> `content.insert`); prefetcher.rs:287-302 (`cache_inline_content`)
 - rule: async-no-blocking (async-spawn-blocking)
 - evidence:
   ```rust
@@ -347,7 +347,7 @@ _Source: first pass, `mount-core.md`, [MEDIUM]_
 - problem: FUSE ops run as tasks on the mount's Tokio runtime (`adapter.rs:57`). An upload
   above 64 MiB first hashes the whole buffer (up to 5 GiB) with blocking `pread`s. That takes
   seconds of one worker thread, and every other FUSE op queued on that worker stalls
-  (`getattr`, `/.agent-fs/status`, other files' reads). The same applies to `switch_to_whole`,
+  (`getattr`, `/.mindmount/status`, other files' reads). The same applies to `switch_to_whole`,
   which copies a large append buffer, and to `cache_saved`, which copies up to
   `whole_file_max_bytes`. The code already knows about this cost: chunk caching was moved to
   `spawn_blocking` on purpose (read.rs:441-450), but the larger copies were not.
@@ -358,7 +358,7 @@ _Source: first pass, `mount-core.md`, [MEDIUM]_
 
 _Source: first pass, `mount-rest.md`, [MEDIUM]_
 
-- where: crates/agent-fs-mount/src/buffer.rs:140-163 (`upload_body`, `sha256`), also `copy_from` :82, `append_from` :116, `drop_front` :126; called from core/write.rs:382, :564, :685, :721
+- where: crates/mindmount-mount/src/buffer.rs:140-163 (`upload_body`, `sha256`), also `copy_from` :82, `append_from` :116, `drop_front` :126; called from core/write.rs:382, :564, :685, :721
 - rule: async-spawn-blocking
 - evidence:
   ```rust
@@ -383,7 +383,7 @@ _Source: first pass, `mount-rest.md`, [MEDIUM]_
 
 _Source: first pass, `mount-rest.md`, [MEDIUM]_
 
-- where: crates/agent-fs-mount/src/inodes.rs:30-31, :67-88, :268-275; meta.rs:18, :52; adapter.rs (no `forget`/`batch_forget`)
+- where: crates/mindmount-mount/src/inodes.rs:30-31, :67-88, :268-275; meta.rs:18, :52; adapter.rs (no `forget`/`batch_forget`)
 - rule: mem-bounded-collections (and perf: O(n) scans)
 - evidence:
   ```rust
@@ -403,11 +403,11 @@ _Source: first pass, `mount-rest.md`, [MEDIUM]_
 
 **Where now:** No request/body-idle timeout; slow uploaders hold upload slots. `server/src/ingest.rs:134-137` `upload_slots.acquire().await` (no wait bound), the body is read in `pump` after it. `app.rs:206-226` `router()` has only `TraceLayer` and `request_id`. `api/files.rs:202` (PUT body), `:675` (append)
 
-**Verified 0e55cae:** OPEN. Fix: `tower-http` (0.7.1, already a dependency) has `RequestBodyTimeoutLayer`, which resets on every frame, so it is the per-chunk idle timeout and does not cut long uploads that keep sending. Add the `timeout` feature and the layer on the router. The error already maps through `ingest::interrupted` to 400. Also wrap `acquire()` in `tokio::time::timeout`, answering `unavailable` with Retry-After. Default about 60 s and configurable (`some_slow_cmd | agent-fs put` can pause). No new status codes. Do B-09 first.
+**Verified 0e55cae:** OPEN. Fix: `tower-http` (0.7.1, already a dependency) has `RequestBodyTimeoutLayer`, which resets on every frame, so it is the per-chunk idle timeout and does not cut long uploads that keep sending. Add the `timeout` feature and the layer on the router. The error already maps through `ingest::interrupted` to 400. Also wrap `acquire()` in `tokio::time::timeout`, answering `unavailable` with Retry-After. Default about 60 s and configurable (`some_slow_cmd | mindmount put` can pause). No new status codes. Do B-09 first.
 
 _Source: first pass, `server-api.md`, [MEDIUM]_
 
-- where: crates/agent-fs-server/src/app.rs:196-221 (router/serve); slot taken in ingest.rs:118
+- where: crates/mindmount-server/src/app.rs:196-221 (router/serve); slot taken in ingest.rs:118
 - rule: async-* (unbounded waits) / none
 - evidence:
   ```rust
@@ -460,7 +460,7 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
   batch over `write_batch_max_bytes` gets `413 "length limit exceeded"` with no `code:
   too_large` and no `request_id`. A malformed body gets 422 (or 415 without a content type), but
   the OpenAPI declares 400. `?at_change=abc` gets a plain-text 400. The client
-  (agent-fs-client/src/error.rs) then has `error: None`, so the mount and CLI cannot tell
+  (mindmount-client/src/error.rs) then has `error: None`, so the mount and CLI cannot tell
   "too large" from other failures, and support loses the request id.
 - fix: add one `ApiJson<T>`/`ApiQuery<T>` wrapper (or `#[derive(FromRequest)] #[from_request(via(Json), rejection(AppError))]`)
   with `impl From<JsonRejection> for AppError` that maps `PayloadTooLarge`→`too_large`,
@@ -478,7 +478,7 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 
 _Source: first pass, `server-api.md`, [MEDIUM]_
 
-- where: crates/agent-fs-server/src/api/mod.rs:89-93; default in config.rs:282 (`write_batch_max_bytes: 50_000_000`)
+- where: crates/mindmount-server/src/api/mod.rs:89-93; default in config.rs:282 (`write_batch_max_bytes: 50_000_000`)
 - rule: mem-* / unbounded input
 - evidence:
   ```rust
@@ -504,7 +504,7 @@ _Source: first pass, `server-api.md`, [MEDIUM]_
 
 _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
-- where: crates/agent-fs-server/src/store/folders.rs:158-164 (with store/subtree.rs:23-38)
+- where: crates/mindmount-server/src/store/folders.rs:158-164 (with store/subtree.rs:23-38)
 - rule: perf-bounded-collections / none
 - evidence:
   ```rust
@@ -528,7 +528,7 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
 _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
-- where: crates/agent-fs-server/src/store/history.rs:279-287, 390-395
+- where: crates/mindmount-server/src/store/history.rs:279-287, 390-395
 - rule: perf-bounded-collections / none
 - evidence:
   ```rust
@@ -552,7 +552,7 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
 _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
-- where: crates/agent-fs-server/src/store/batch/write.rs:492-511
+- where: crates/mindmount-server/src/store/batch/write.rs:492-511
 - rule: perf-n-plus-one / none
 - evidence:
   ```rust
@@ -575,7 +575,7 @@ _Source: first pass, `server-store-a.md`, [MEDIUM]_
 
 _Source: first pass, `server-store-b.md`, [MEDIUM]_
 
-- where: crates/agent-fs-server/src/blobs/s3.rs:128-145, crates/agent-fs-server/src/jobs.rs:146-157, 240
+- where: crates/mindmount-server/src/blobs/s3.rs:128-145, crates/mindmount-server/src/jobs.rs:146-157, 240
 - rule: perf-* / unbounded collection (mem-*)
 - evidence:
   ```rust
@@ -596,7 +596,7 @@ _Source: first pass, `server-store-b.md`, [MEDIUM]_
 
 _Source: first pass, `server-store-b.md`, [MEDIUM]_
 
-- where: crates/agent-fs-server/src/store/listing.rs:338
+- where: crates/mindmount-server/src/store/listing.rs:338
 - rule: err-* (one bad item fails the whole request)
 - evidence:
   ```rust
@@ -635,7 +635,7 @@ _Source: first pass, `workspace.md`, [MEDIUM]_
   unchecked_duration_subtraction = "warn" # Instant - Duration panics on underflow
   dbg_macro = "deny"
   todo = "deny"
-  print_stdout = "warn"                   # allow in agent-fs-cli
+  print_stdout = "warn"                   # allow in mindmount-cli
   ```
   Skip `missing_errors_doc`, `must_use_candidate`, `missing_const_for_fn`, `use_self`,
   `redundant_pub_crate`, `future_not_send` (CLI only, runs on `#[tokio::main]`, not spawned).
@@ -651,7 +651,7 @@ _Source: first pass, `workspace.md`, [MEDIUM]_
 
 _Source: first pass, `client-cli.md`, [LOW]_
 
-- where: crates/agent-fs-client/src/config.rs:9, crates/agent-fs-client/src/transport.rs:18-24
+- where: crates/mindmount-client/src/config.rs:9, crates/mindmount-client/src/transport.rs:18-24
 - rule: none (CLAUDE.md "exponential backoff with a cap")
 - evidence: `const DEFAULT_RETRY_DELAYS_MS: [u64; 3] = [100, 400, 1_600];` and `self.delays.iter().copied().chain(std::iter::repeat(last))`
 - problem: backoff is exponential and capped as the project rule asks, but deterministic. Many mounts that lose the server at the same moment (restart, LB blip) retry in lockstep at +100/+500/+2100 ms, hitting the server as synchronized bursts.
@@ -660,7 +660,7 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 ### B-18: An unknown `ErrorCode` from a newer server drops the whole error body
 
-**Status:** fixed in wave 5 30bec58: when the typed parse fails, the client keeps `code`, `message` and `request_id` as `ClientError::Api::unrecognized`, and the CLI prints them; the `ChangeOp` half is not done (a new op still fails the page with a decode error, loudly); `it::client::an_error_with_an_unknown_code_keeps_its_message`, `agent-fs-cli output::tests::an_unrecognized_error_prints_its_code_and_message`.
+**Status:** fixed in wave 5 30bec58: when the typed parse fails, the client keeps `code`, `message` and `request_id` as `ClientError::Api::unrecognized`, and the CLI prints them; the `ChangeOp` half is not done (a new op still fails the page with a decode error, loudly); `it::client::an_error_with_an_unknown_code_keeps_its_message`, `mindmount-cli output::tests::an_unrecognized_error_prints_its_code_and_message`.
 
 **Where now:** Unknown `ErrorCode` drops the whole error body. `proto/src/error.rs:3-21` `ErrorCode` (no `#[serde(other)]`), `:23` `wire_names!` (theme 3, `proto/src/names.rs`). `client/src/error.rs:~38-43` `serde_json::from_slice(body).ok()`
 
@@ -668,20 +668,20 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 _Source: first pass, `client-cli.md`, [LOW]_
 
-- where: crates/agent-fs-proto/src/error.rs:3-21; crates/agent-fs-client/src/error.rs:38-43
+- where: crates/mindmount-proto/src/error.rs:3-21; crates/mindmount-client/src/error.rs:38-43
 - rule: serde-default-compat / serde-enum-representation
 - evidence:
   ```rust
   pub enum ErrorCode { InvalidPath, ..., Internal }   // no #[serde(other)]
   error: serde_json::from_slice(body).ok(),
   ```
-- problem: if the server adds a code, an older client fails to parse `ApiError` and returns `Api { error: None }`: the CLI prints "agent-fs returned 4xx: (no error body)", losing the server's message and request_id. Same for `ChangeOp` in `ChangesResponse`, where a new op makes the whole `log` page fail to decode.
+- problem: if the server adds a code, an older client fails to parse `ApiError` and returns `Api { error: None }`: the CLI prints "mindmount returned 4xx: (no error body)", losing the server's message and request_id. Same for `ChangeOp` in `ChangesResponse`, where a new op makes the whole `log` page fail to decode.
 - fix: add an `#[serde(other)] Unknown` variant to `ErrorCode` (and `ChangeOp` if wire evolution is expected), or fall back to parsing `message`/`request_id` from a `serde_json::Value` when the typed parse fails.
 - confidence: high
 
 ### B-19: FsPath accepts control characters; CLI text output prints names raw
 
-**Status:** fixed in wave 5 cec3866: CLI text output escapes control characters in names and paths (`output::Escaped`); `FsPath` still accepts them (a wire and mount change, not made); `agent-fs-cli output::tests::control_characters_are_escaped_and_other_text_is_not`, `commands::files::tests::a_listing_escapes_control_characters_in_names`.
+**Status:** fixed in wave 5 cec3866: CLI text output escapes control characters in names and paths (`output::Escaped`); `FsPath` still accepts them (a wire and mount change, not made); `mindmount-cli output::tests::control_characters_are_escaped_and_other_text_is_not`, `commands::files::tests::a_listing_escapes_control_characters_in_names`.
 
 **Where now:** FsPath accepts control characters; CLI prints names raw. `proto/src/path.rs:62-82` (`validate` rejects only NUL, `:69`), `:226-237` `validate_segment`. CLI text output in `files.rs`, `search.rs`, `history.rs`
 
@@ -689,7 +689,7 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 _Source: first pass, `client-cli.md`, [LOW]_
 
-- where: crates/agent-fs-proto/src/path.rs:62-82, 209-220; crates/agent-fs-cli/src/commands/files.rs:214-222 (and tree/grep/glob/log text)
+- where: crates/mindmount-proto/src/path.rs:62-82, 209-220; crates/mindmount-cli/src/commands/files.rs:214-222 (and tree/grep/glob/log text)
 - rule: type-newtype-validated
 - evidence:
   ```rust
@@ -710,7 +710,7 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 _Source: first pass, `client-cli.md`, [LOW]_
 
-- where: crates/agent-fs-testkit/src/lib.rs:71-116
+- where: crates/mindmount-testkit/src/lib.rs:71-116
 - rule: test-fixture-raii
 - evidence:
   ```rust
@@ -733,7 +733,7 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 _Source: first pass, `client-cli.md`, [LOW]_
 
-- where: crates/agent-fs-cli/src/commands/admin.rs:179-188
+- where: crates/mindmount-cli/src/commands/admin.rs:179-188
 - rule: none
 - evidence:
   ```rust
@@ -747,32 +747,32 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 ### B-22: `--token` on argv; the CLI has no `--token-file`
 
-**Status:** fixed in wave 5 3dc4c8e: global `--token-file` (`AGENT_FS_TOKEN_FILE`) mapped to `Auth::TokenFile`, conflicting with `--token`; `agent-fs mount` uses it instead of its own flag; `agent-fs-cli it::basics::a_token_file_authenticates`, `it::basics::token_and_token_file_conflict`.
+**Status:** fixed in wave 5 3dc4c8e: global `--token-file` (`MINDMOUNT_TOKEN_FILE`) mapped to `Auth::TokenFile`, conflicting with `--token`; `mindmount mount` uses it instead of its own flag; `mindmount-cli it::basics::a_token_file_authenticates`, `it::basics::token_and_token_file_conflict`.
 
 **Where now:** `--token` on argv, no `--token-file`. `cli/src/commands/mod.rs:83-84` `token: Option<String>`, `auth()` at `~:96-101`. `Auth::TokenFile` exists in the client, and the mount has `--token-file`
 
-**Verified 0e55cae:** OPEN. Fix as written: a global `--token-file` (env `AGENT_FS_TOKEN_FILE`) mapped to `Auth::TokenFile`, `conflicts_with` `--token`, and a help warning. Additive flag. Size S.
+**Verified 0e55cae:** OPEN. Fix as written: a global `--token-file` (env `MINDMOUNT_TOKEN_FILE`) mapped to `Auth::TokenFile`, `conflicts_with` `--token`, and a help warning. Additive flag. Size S.
 
 _Source: first pass, `client-cli.md`, [LOW]_
 
-- where: crates/agent-fs-cli/src/commands/mod.rs:52-53
+- where: crates/mindmount-cli/src/commands/mod.rs:52-53
 - rule: obs-no-sensitive-data
-- evidence: `#[arg(long, global = true, env = "AGENT_FS_TOKEN", hide_env_values = true)] pub token: Option<String>,`
+- evidence: `#[arg(long, global = true, env = "MINDMOUNT_TOKEN", hide_env_values = true)] pub token: Option<String>,`
 - problem: env and help are handled, but the documented flag puts a bearer JWT in argv (visible to other users via `ps`/`/proc/<pid>/cmdline`, kept in shell history). The client already supports `Auth::TokenFile` and the mount exposes `--token-file`, but API commands do not.
-- fix: make `--token-file` (env `AGENT_FS_TOKEN_FILE`) a global connection option mapped to `Auth::TokenFile`; mention in help that `--token` is visible in process listings.
+- fix: make `--token-file` (env `MINDMOUNT_TOKEN_FILE`) a global connection option mapped to `Auth::TokenFile`; mention in help that `--token` is visible in process listings.
 - confidence: high
 
-### B-23: Writing to a closed stdout reports an error and exits 1 (`agent-fs ls / | head -1`)
+### B-23: Writing to a closed stdout reports an error and exits 1 (`mindmount ls / | head -1`)
 
 **Status:** fixed in wave 1 (82df088): a stdout write's `BrokenPipe` becomes `StdoutClosed`, and `main` exits 0 quietly (except when an earlier path already failed, which keeps exit 1); tests `a_closed_stdout_ends_the_command_quietly`, `a_closed_stdout_after_a_failed_path_still_exits_1`.
 
-**Where now:** Closed stdout (EPIPE) exits 1. `cli/src/output.rs:~48` `Printer::print`, `cat.rs` `stream_to_stdout`. `rg BrokenPipe crates/agent-fs-cli/src` finds nothing
+**Where now:** Closed stdout (EPIPE) exits 1. `cli/src/output.rs:~48` `Printer::print`, `cat.rs` `stream_to_stdout`. `rg BrokenPipe crates/mindmount-cli/src` finds nothing
 
 **Verified 0e55cae:** OPEN. Simplest single place: `main`, when it downcasts the error, treats `io::ErrorKind::BrokenPipe` as a clean exit (covers print, cat, tree). Do not swallow it for stderr writes. Size S.
 
 _Source: first pass, `client-cli.md`, [LOW]_
 
-- where: crates/agent-fs-cli/src/output.rs:48-52, crates/agent-fs-cli/src/main.rs:105-112
+- where: crates/mindmount-cli/src/output.rs:48-52, crates/mindmount-cli/src/main.rs:105-112
 - rule: none
 - evidence: `self.render(output, &mut out)?;` → `printer.error(&error)` → `error: Broken pipe (os error 32)`, `ExitCode::FAILURE`
 - problem: Rust ignores SIGPIPE, so a downstream `head` closing the pipe turns into an `EPIPE` error that the CLI prints to stderr and exits 1, unlike Unix tools. Scripts with `set -o pipefail` see a failure.
@@ -789,7 +789,7 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 _Source: first pass, `client-cli.md`, [LOW]_
 
-- where: crates/agent-fs-cli/src/commands/files.rs:274-279, search.rs:99-102, 115-117, history.rs:74-76
+- where: crates/mindmount-cli/src/commands/files.rs:274-279, search.rs:99-102, 115-117, history.rs:74-76
 - rule: type-display-vs-debug
 - evidence: `eprintln!("results truncated: {reason:?}");` inside `Text::text(&self, out: &mut dyn Write)`
 - problem: `Text` impls write to stderr directly instead of returning through the printer, so the unit-test helper `printed()` cannot observe them, and the user sees `Time`/`Bytes` rather than the wire names (`time`, `bytes`) used in `--json`. Minor, but the truncation signal is the one thing a user needs to notice.
@@ -806,7 +806,7 @@ _Source: first pass, `client-cli.md`, [LOW]_
 - CLI exit codes: usage errors exit 2 via clap; API errors exit 1 with `code: message` on stderr (or `ApiError` JSON with `--json`); `cat` reports per-path failures and still exits 1 (`Reported`). Results go to stdout, errors/notices to stderr.
 - `token mint`: TTL is `u32`, so `timestamp + ttl` cannot overflow; token goes to stdout only.
 - `lifecycle.rs`: only `NoSuchLifecycleConfiguration` counts as "no rules"; other failures abort before the replacing PUT.
-- CLI integration tests: harness clears `AGENT_FS_*` env, one `tests/it` binary as required.
+- CLI integration tests: harness clears `MINDMOUNT_*` env, one `tests/it` binary as required.
 
 ### B-25: Per-file facts (`FileTable`) are never dropped for files that stay live
 
@@ -818,7 +818,7 @@ _Source: first pass, `client-cli.md`, [LOW]_
 
 _Source: first pass, `mount-core.md`, [LOW]_
 
-- where: crates/agent-fs-mount/src/core/file_table.rs:67-80, 133-135, 194-199; read.rs:269-270
+- where: crates/mindmount-mount/src/core/file_table.rs:67-80, 133-135, 194-199; read.rs:269-270
 - rule: mem-unbounded
 - evidence:
   ```rust
@@ -847,7 +847,7 @@ _Source: first pass, `mount-core.md`, [LOW]_
 
 _Source: first pass, `mount-core.md`, [LOW]_
 
-- where: crates/agent-fs-mount/src/core/write.rs:338-348 and 384-398
+- where: crates/mindmount-mount/src/core/write.rs:338-348 and 384-398
 - rule: none (defensive correctness)
 - evidence:
   ```rust
@@ -881,7 +881,7 @@ _Source: first pass, `mount-core.md`, [LOW]_
 
 _Source: first pass, `mount-core.md`, [LOW]_
 
-- where: crates/agent-fs-mount/src/core/write.rs:316-320, 536-542
+- where: crates/mindmount-mount/src/core/write.rs:316-320, 536-542
 - rule: none
 - evidence:
   ```rust
@@ -911,7 +911,7 @@ Follow-up (wave 6): a server folder replaced by a file while a pending create or
 
 _Source: first pass, `mount-rest.md`, [LOW]_
 
-- where: crates/agent-fs-mount/src/inodes.rs:67-73; adapter.rs:28-29
+- where: crates/mindmount-mount/src/inodes.rs:67-73; adapter.rs:28-29
 - rule: none
 - evidence:
   ```rust
@@ -934,7 +934,7 @@ _Source: first pass, `mount-rest.md`, [LOW]_
 
 _Source: first pass, `mount-rest.md`, [LOW]_
 
-- where: crates/agent-fs-mount/src/content.rs:161-164, :200-207
+- where: crates/mindmount-mount/src/content.rs:161-164, :200-207
 - rule: none (race)
 - evidence:
   ```rust
@@ -959,7 +959,7 @@ _Source: first pass, `mount-rest.md`, [LOW]_
 
 _Source: first pass, `mount-rest.md`, [LOW]_
 
-- where: crates/agent-fs-mount/src/runner.rs:251-263, :78-83
+- where: crates/mindmount-mount/src/runner.rs:251-263, :78-83
 - rule: none
 - evidence: `termination()` installs tokio signal handlers, which stay installed after the `Signal` streams drop; nothing listens once `ending()` returns.
 - problem: after the first Ctrl-C the process ignores further Ctrl-C/SIGTERM for up to `shutdown_flush_deadline + FUSE_LOOP_EXIT_WAIT + LATE_SAVE_DEADLINE` (default about 27 s) while saves hang on a dead server. The operator's only way out is SIGKILL.
@@ -987,7 +987,7 @@ _Source: first pass, `mount-rest.md`, [LOW]_
 
 _Source: first pass, `server-api.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/api/headers.rs:87-116
+- where: crates/mindmount-server/src/api/headers.rs:87-116
 - rule: none (RFC 9110)
 - evidence:
   ```rust
@@ -1020,7 +1020,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 _Source: first pass, `server-api.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/auth/jwt.rs:378-384; error.rs:190-215
+- where: crates/mindmount-server/src/auth/jwt.rs:378-384; error.rs:190-215
 - rule: none (RFC 6750 / 9110)
 - evidence:
   ```rust
@@ -1042,7 +1042,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 _Source: first pass, `server-api.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/app.rs:203-207
+- where: crates/mindmount-server/src/app.rs:203-207
 - rule: none
 - evidence:
   ```rust
@@ -1061,11 +1061,11 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 **Where now:** Tenant caches and tenant auto-create. `server/src/tenancy.rs:40-65` `resolve`, `:67-85` settings cache, `:105-145` `create`. Called from `api/extract.rs:42` for every authenticated route
 
-**Verified 0e55cae:** MOSTLY NOT A BUG. Auto-create is the specified design (`docs/specs/2026-10-23-agent-fs-server-design.md:177-181`: the first valid request for an unknown tenant creates it). In JWT mode only a trusted issuer names tenants. In open mode (`auth.mode = none`) anyone can, but that mode is documented as fully open and warns at startup (`auth/mod.rs:123`). Each cache entry matches a tenant row, so memory grows with the data. Recommended: close as by design; optionally drop stale settings entries or note open mode in the README.
+**Verified 0e55cae:** MOSTLY NOT A BUG. Auto-create is the specified design (`docs/specs/2026-10-23-mindmount-server-design.md:177-181`: the first valid request for an unknown tenant creates it). In JWT mode only a trusted issuer names tenants. In open mode (`auth.mode = none`) anyone can, but that mode is documented as fully open and warns at startup (`auth/mod.rs:123`). Each cache entry matches a tenant row, so memory grows with the data. Recommended: close as by design; optionally drop stale settings entries or note open mode in the README.
 
 _Source: first pass, `server-api.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/tenancy.rs:74-97
+- where: crates/mindmount-server/src/tenancy.rs:74-97
 - rule: mem-* (unbounded collections)
 - evidence:
   ```rust
@@ -1074,7 +1074,7 @@ _Source: first pass, `server-api.md`, [LOW]_
   ...
   None => create(db, external_id).await?,
   ```
-- problem: in `auth.mode = none` any client can send `x-agent-fs-tenant: <random>` on a GET,
+- problem: in `auth.mode = none` any client can send `x-mindmount-tenant: <random>` on a GET,
   which creates a DB tenant (root node and ACL row) and a cache entry per request, with no
   eviction. In JWT mode the issuer bounds it, but a long-lived process still never shrinks the
   maps (settings entries stay after their TTL).
@@ -1092,7 +1092,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 _Source: first pass, `server-api.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/auth/jwt.rs:170-176, 305-306
+- where: crates/mindmount-server/src/auth/jwt.rs:170-176, 305-306
 - rule: err-context (anyhow `.context`)
 - evidence:
   ```rust
@@ -1119,7 +1119,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 _Source: first pass, `server-api.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/auth/jwt.rs:284-295, 130-136
+- where: crates/mindmount-server/src/auth/jwt.rs:284-295, 130-136
 - rule: perf-* (wasted work)
 - evidence:
   ```rust
@@ -1148,7 +1148,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 _Source: first pass, `server-api.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/api/admin.rs:43-53 (`AdminScope`, "records no audit context")
+- where: crates/mindmount-server/src/api/admin.rs:43-53 (`AdminScope`, "records no audit context")
 - rule: none
 - evidence: `AdminScope(Tenant { id: tenant, .. }): AdminScope,` → `tenant_settings::put(...)`
   with no `RequestContext`.
@@ -1201,7 +1201,7 @@ _Source: first pass, `server-api.md`, [LOW]_
 
 _Source: first pass, `server-store-a.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/store/files.rs:149-158
+- where: crates/mindmount-server/src/store/files.rs:149-158
 - rule: perf-n-plus-one
 - evidence:
   ```rust
@@ -1224,7 +1224,7 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 
 _Source: first pass, `server-store-a.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/store/access.rs:367-369; crates/agent-fs-server/src/store/history.rs:194
+- where: crates/mindmount-server/src/store/access.rs:367-369; crates/mindmount-server/src/store/history.rs:194
 - rule: perf-choose-collection (HashSet for membership)
 - evidence:
   ```rust
@@ -1245,7 +1245,7 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 
 _Source: first pass, `server-store-a.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/store/acl.rs:88-100 (creation), 335-349 (removal)
+- where: crates/mindmount-server/src/store/acl.rs:88-100 (creation), 335-349 (removal)
 - rule: none (audit completeness)
 - evidence:
   ```rust
@@ -1270,7 +1270,7 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 
 _Source: first pass, `server-store-a.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/store/batch/read.rs:451-493
+- where: crates/mindmount-server/src/store/batch/read.rs:451-493
 - rule: none
 - evidence:
   ```rust
@@ -1288,7 +1288,7 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 - confidence: medium
 
 ## Checked and fine
-- **RLS / tenant scoping:** every query in scope runs on a transaction from `tenant_tx`/`tenant_read_tx` (set_config `agent_fs.tenant`, tx-local), directly or through `with_locked_retry`, and also filters `tenant_id = $1`. All five tenant tables and `idempotency_keys` have the `tenant_isolation` policy with USING and WITH CHECK. `tenant_read_tx` issues `SET TRANSACTION` as its first statement.
+- **RLS / tenant scoping:** every query in scope runs on a transaction from `tenant_tx`/`tenant_read_tx` (set_config `mindmount.tenant`, tx-local), directly or through `with_locked_retry`, and also filters `tenant_id = $1`. All five tenant tables and `idempotency_keys` have the `tenant_isolation` policy with USING and WITH CHECK. `tenant_read_tx` issues `SET TRANSACTION` as its first statement.
 - **Check-then-write races:** ACL, anchor, edit, metadata, delete-file, delete-folder and batch writes all run resolve, advisory-lock (physical exclusive, ancestors shared, sorted) and resolve again, and recheck preconditions against `locked_version` / `FOR UPDATE` versions. `set_acl`/`remove_acl`/`delete_anchor` hold the carrier path exclusively, so writers below (shared on it) and `create_link` (shared on the target) serialize against the repoint. `delete_anchor`'s `is_link_target` check cannot race a link creation for the same reason. Batch writes catch the external-key unique violation in a savepoint and name the holder again.
 - **ACL inheritance:** `make_carrier_locked`/`unmake_carrier_locked` repoint only `acl_node_id = previous` inside the subtree, so nested carriers are untouched. `parent_carrier` resolves the physical parent. `carrier_perm` caps by token scopes. Admin bypass matches `require_write`/`require_admin`. `check_route` checks token paths before links and before the physical path, as documented. `validate_entries` bounds the count and size of entries and rejects duplicates.
 - **History visibility:** `CHANGES_SQL`/`VERSIONS_SQL`/`visible_snapshot` apply the same rule (recorded carrier plus current carrier while the node exists), and `acl`/`policy` rows are admin-only. Token `paths` apply to admins too. `list_changes` has a limit clamp and a statement-time budget. Restore re-checks write access through `commit_write` and binds an in-place restore with `IfMatch`. `touch_snapshot_blob` protects the blob between the two transactions.
@@ -1303,11 +1303,11 @@ _Source: first pass, `server-store-a.md`, [LOW]_
 
 **Where now:** Idempotency key past retention but not pruned gives 409. `server/src/store/idempotency.rs:17-19` `REMEMBER_SQL` (`ON CONFLICT (tenant_id, key) DO NOTHING`), `:126-152` `remember`, `:23-25` `RECALL_SQL`. Prune at `jobs.rs:56-57`
 
-**Verified 0e55cae:** OPEN. Fix as written: `ON CONFLICT .. DO UPDATE SET .. created_at = now() WHERE idempotency_keys.created_at <= $cutoff`, with the cutoff from `database_cutoff`. `agent_fs_app` already has UPDATE on the table. No migration or wire change. Size S.
+**Verified 0e55cae:** OPEN. Fix as written: `ON CONFLICT .. DO UPDATE SET .. created_at = now() WHERE idempotency_keys.created_at <= $cutoff`, with the cutoff from `database_cutoff`. `mindmount_app` already has UPDATE on the table. No migration or wire change. Size S.
 
 _Source: first pass, `server-store-b.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/store/idempotency.rs:18-20, 141-143; 24-26
+- where: crates/mindmount-server/src/store/idempotency.rs:18-20, 141-143; 24-26
 - rule: none
 - evidence: `REMEMBER_SQL ... ON CONFLICT (tenant_id, key) DO NOTHING` checks against all rows, while `RECALL_SQL` only reads `created_at > $6`.
 - problem: Between `idempotency_retention_secs` and the next prune pass (up to `interval_secs`), reusing a key runs the operation, `remember` hits the conflict and rolls it back with `version_conflict`, and `or_replay`'s `recall` finds nothing (the row is past the cutoff). The client gets a 409 "idempotency key already used" with nothing to replay. The window is small, and well-behaved clients don't reuse keys.
@@ -1324,7 +1324,7 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 
 _Source: first pass, `server-store-b.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/ingest.rs:134-138
+- where: crates/mindmount-server/src/ingest.rs:134-138
 - rule: err-* (error swallowing)
 - evidence:
   ```rust
@@ -1348,7 +1348,7 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 
 _Source: first pass, `server-store-b.md`, [LOW]_
 
-- where: crates/agent-fs-server/src/api/files.rs:136-160 (ingest before `commit_write`), store/write.rs:272-288
+- where: crates/mindmount-server/src/api/files.rs:136-160 (ingest before `commit_write`), store/write.rs:272-288
 - rule: none
 - evidence: `ingest(...)` completes the object before `commit_write`. On any `Err` from `commit_write` (precondition, `forbidden`, or `remember` refusing a reused key), nothing deletes `Stored::Blob(key)`.
 - problem: This matches the spec ("On rollback, the new object is left for the orphan-object sweep"). Still, a client that retries a 5 GiB PUT with the same `Idempotency-Key` re-uploads the whole body, then rolls back and gets the replay, and each attempt leaves up to 5 GiB of storage for a day. The same happens with repeated `If-Match` failures.
@@ -1365,7 +1365,7 @@ _Source: first pass, `server-store-b.md`, [LOW]_
 
 _Source: first pass, `workspace.md`, [LOW]_
 
-- where: crates/agent-fs-testkit/src/lib.rs:119-125; crates/agent-fs-server/src/auth/jwt.rs:567-568
+- where: crates/mindmount-testkit/src/lib.rs:119-125; crates/mindmount-server/src/auth/jwt.rs:567-568
 - rule: unsafe-safety-comment
 - evidence:
   ```rust
@@ -1400,7 +1400,7 @@ _Source: first pass, `workspace.md`, [LOW]_
 - evidence: `channel = "stable"` / `FROM rust:1-bookworm AS build`
 - problem: each new stable release can add clippy lints, so an untouched `main` can go red overnight
   under `-D warnings`; local, CI and Docker builds may also use different compilers. Edition 2024
-  plus let-chains (`if let ... && let ...`, crates/agent-fs-cli/src/main.rs:85) need >= 1.88, which
+  plus let-chains (`if let ... && let ...`, crates/mindmount-cli/src/main.rs:85) need >= 1.88, which
   nothing declares.
 - fix: pin `channel = "1.xx"` in rust-toolchain.toml, use the same in the Dockerfile tag, and set
   `rust-version = "1.xx"` in `[workspace.package]` (inherit with `rust-version.workspace = true`).
@@ -1408,7 +1408,7 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 ### B-47: Server image runs as root; build context copies everything but `target`
 
-**Status:** fixed in wave 2 (d5910bc): the server stage runs as `agentfs` (`USER 10001:10001`); `.dockerignore` keeps `.git`, `.claude`, `.agents`, `.superpowers`, `dev-keys`, `docs`, `docker/*/tests` and `**/.data` out of the context; the playground `keys` service runs as `0:0`; checked with `id -u`, a write probe, a listing of the build stage, a playground run and the mount e2e (Task 10).
+**Status:** fixed in wave 2 (d5910bc): the server stage runs as `mindmount` (`USER 10001:10001`); `.dockerignore` keeps `.git`, `.claude`, `.agents`, `.superpowers`, `dev-keys`, `docs`, `docker/*/tests` and `**/.data` out of the context; the playground `keys` service runs as `0:0`; checked with `id -u`, a write probe, a listing of the build stage, a playground run and the mount e2e (Task 10).
 
 **Where now:** Server image runs as root; broad build context. `Dockerfile:22-27` (server stage, no `USER`). `.dockerignore` is `target` only (the context also holds `.git`, `.superpowers`, `docs`, `.agents`, `.claude`, `dev-keys/`)
 
@@ -1422,14 +1422,14 @@ _Source: first pass, `workspace.md`, [LOW]_
   ```dockerfile
   FROM debian:bookworm-slim AS server
   ...
-  ENTRYPOINT ["agent-fs"]
+  ENTRYPOINT ["mindmount"]
   ```
   `.dockerignore` contains only `target`.
-- problem: `agent-fs serve` needs no privileges but runs as uid 0, widening any RCE. `COPY . .` sends
+- problem: `mindmount serve` needs no privileges but runs as uid 0, widening any RCE. `COPY . .` sends
   `.git`, `.claude`, `.agents`, `.superpowers`, `dev-keys/` (gitignored local issuer keys) and docs into
   the build stage: any doc edit busts the layer and recompiles from the `COPY`, and local secrets
   sit in the build cache (not in the final image, which copies only the binary).
-- fix: add `RUN useradd -r -u 10001 agentfs` + `USER agentfs` to the `server` stage (the mount stage
+- fix: add `RUN useradd -r -u 10001 mindmount` + `USER mindmount` to the `server` stage (the mount stage
   needs root/SYS_ADMIN, leave it); extend `.dockerignore` with `.git`, `.claude`, `.agents`,
   `.superpowers`, `dev-keys`, `docs`, `docker/*/tests`.
 - confidence: high
@@ -1438,13 +1438,13 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 **Status:** fixed in wave 2 (54e0750): `aws-sdk-s3` builds without its `rustls` default (keeping `default-https-client`; `aws-config` keeps its defaults), so rustls 0.21, hyper 0.14 and h2 0.3 leave the graph; test `it::local::migrate_installs_the_s3_lifecycle_rule`.
 
-**Where now:** aws-sdk default features pull a second HTTP/TLS stack. `crates/agent-fs-cli/Cargo.toml:13-14`, used only in `cli/src/lifecycle.rs:3-30`. `Cargo.lock` still has rustls 0.21.12 and 0.23.46, hyper 0.14.32 and 1.12.0
+**Where now:** aws-sdk default features pull a second HTTP/TLS stack. `crates/mindmount-cli/Cargo.toml:13-14`, used only in `cli/src/lifecycle.rs:3-30`. `Cargo.lock` still has rustls 0.21.12 and 0.23.46, hyper 0.14.32 and 1.12.0
 
 **Verified 0e55cae:** OPEN. Drop the "through `object_store`" option: it has no bucket-lifecycle API. Keep the feature trim (`default-features = false`, `rt-tokio`, `behavior-version-latest`, an HTTPS client feature on hyper 1 and rustls 0.23) and check `cargo tree -i rustls@0.21.12`. It needs a trial build; if no feature set removes the legacy stack, close as won't fix (it is not a bug). Size S-M.
 
 _Source: first pass, `workspace.md`, [LOW]_
 
-- where: crates/agent-fs-cli/Cargo.toml (`aws-config = "1.13.0"`, `aws-sdk-s3 = "1.155.0"`), used only in crates/agent-fs-cli/src/lifecycle.rs
+- where: crates/mindmount-cli/Cargo.toml (`aws-config = "1.13.0"`, `aws-sdk-s3 = "1.155.0"`), used only in crates/mindmount-cli/src/lifecycle.rs
 - rule: perf-* / deps (compile time)
 - evidence (`cargo tree -i rustls@0.21.12 -e features`): `aws-sdk-s3 feature "default-https-client"`
   -> `aws-smithy-http-client feature "rustls-aws-lc"` -> `hyper-rustls 0.24` -> `rustls 0.21`, `hyper 0.14`, `h2 0.3`, `http 0.2`.
@@ -1470,7 +1470,7 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 _Source: first pass, `workspace.md`, [LOW]_
 
-- where: crates/agent-fs-proto/Cargo.toml & crates/agent-fs-server/Cargo.toml (`uuid = "1.28.0"`) vs client/mount/cli/testkit (`uuid = "1.29.0"`); tokio, serde, sqlx, reqwest, chrono, base64, sha2 repeated in 3-6 manifests
+- where: crates/mindmount-proto/Cargo.toml & crates/mindmount-server/Cargo.toml (`uuid = "1.28.0"`) vs client/mount/cli/testkit (`uuid = "1.29.0"`); tokio, serde, sqlx, reqwest, chrono, base64, sha2 repeated in 3-6 manifests
 - rule: proj-workspace-deps
 - evidence: `uuid = { version = "1.28.0", features = ["serde", "v4"] }` (proto, server) vs `uuid = { version = "1.29.0", features = ["v4"] }` (client)
 - problem: harmless today (the lockfile resolves one version), but upgrades need N edits and drift
@@ -1507,7 +1507,7 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 _Source: first pass, `workspace.md`, [LOW]_
 
-- where: crates/agent-fs-mount/src (104 `unwrap`/`expect` in non-test code, nearly all `.lock().unwrap()`, e.g. core/file_table.rs:86,110,127,158,169; core/mod.rs:218,258,275; core/dir.rs:104,186,219)
+- where: crates/mindmount-mount/src (104 `unwrap`/`expect` in non-test code, nearly all `.lock().unwrap()`, e.g. core/file_table.rs:86,110,127,158,169; core/mod.rs:218,258,275; core/dir.rs:104,186,219)
 - rule: err-no-unwrap-prod / async-* (lock choice)
 - evidence: `self.inner.meta.lock().unwrap().fresh(path).cloned()` (core/mod.rs:329)
 - problem: a panic while any of these locks is held poisons it; every later FUSE op touching it
@@ -1521,28 +1521,28 @@ _Source: first pass, `workspace.md`, [LOW]_
 ## Grep results (for the coordinator)
 
 - `unsafe`: 6 production/test sites. All production ones have SAFETY comments
-  (agent-fs-mount/src/runner.rs:36-37 getuid/getgid, :280-281 umount2; testkit atexit at lib.rs:84-85).
-  Missing: crates/agent-fs-mount/tests/write_memory.rs:17-28 (`unsafe impl GlobalAlloc`, trivially
+  (mindmount-mount/src/runner.rs:36-37 getuid/getgid, :280-281 umount2; testkit atexit at lib.rs:84-85).
+  Missing: crates/mindmount-mount/tests/write_memory.rs:17-28 (`unsafe impl GlobalAlloc`, trivially
   forwarding to `System`, correct). Wrong invariant: the two `set_var` sites above.
 - `unwrap()`/`expect(` outside `#[cfg(test)]` and `tests/`: client 4, mount 104, server 15, testkit 20
   (test helper, fine). Server ones are lock poisoning (tenancy.rs, jwt.rs), startup
   (telemetry.rs:36-38, auth/dev.rs:18-23), and invariants (`HeaderValue::from_str(&uuid)`,
-  `etag is ASCII`). One worth a look by the server reviewer: crates/agent-fs-server/src/store/node.rs:131
+  `etag is ASCII`). One worth a look by the server reviewer: crates/mindmount-server/src/store/node.rs:131
   `FsPath::parse(&self.path).expect("stored paths are valid")` panics a request if a DB row ever
   holds a path the current parser rejects (e.g. after tightening path rules). Client ones are
   invariants (transport.rs:161,279,281).
 - Blocking I/O in async: mount uses `std::fs` and `pread` for its local cache/buffers
   (content.rs, buffer.rs, core/read.rs) inside async core methods; that is a design choice for the
-  mount reviewers. crates/agent-fs-client/src/auth.rs:117-122 does `std::fs::metadata` and
+  mount reviewers. crates/mindmount-client/src/auth.rs:117-122 does `std::fs::metadata` and
   `read_to_string` on the token file inside the request path (small file, page-cache hit; LOW at most).
   No `std::thread::sleep` in non-test code.
-- `println!`/`eprintln!` outside agent-fs-cli: none. `todo!`/`unimplemented!`/`dbg!`: none.
+- `println!`/`eprintln!` outside mindmount-cli: none. `todo!`/`unimplemented!`/`dbg!`: none.
 - `cargo audit` / `cargo deny` / `cargo machete`: not installed, not run.
 
 ## Checked and fine
 
-- Features are additive: `agent-fs-proto` `openapi`/`sqlx` only add derives; `agent-fs-cli`
-  `mount` only adds a subcommand; `agent-fs-mount` `test-seams` is enabled only via the
+- Features are additive: `mindmount-proto` `openapi`/`sqlx` only add derives; `mindmount-cli`
+  `mount` only adds a subcommand; `mindmount-mount` `test-seams` is enabled only via the
   self dev-dependency and gates counters/holds (`#[cfg(any(test, feature = "test-seams"))]`).
   `fuser` is target-gated to Linux and exact-pinned (`=0.18.0`) on purpose.
 - No obviously unused dependencies (each `[dependencies]` entry is referenced in its crate's `src`).
@@ -1572,7 +1572,7 @@ _Source: first pass, `workspace.md`, [LOW]_
 
 _Source: first pass, `server-store-b.md`_
 
-- where: crates/agent-fs-server/src/jobs.rs:26-39; store/blob_rows.rs:17-21 (`last_used_at` is set only by claim and restore)
+- where: crates/mindmount-server/src/jobs.rs:26-39; store/blob_rows.rs:17-21 (`last_used_at` is set only by claim and restore)
 - rule: none (lifecycle race)
 - evidence:
   ```sql
@@ -1586,15 +1586,15 @@ _Source: first pass, `server-store-b.md`_
 
 ### H-2: A link whose target is outside the mount root becomes an absolute symlink into the host filesystem
 
-**Status:** fixed in wave 6 (1dceda1): `readlink` of an out-of-root link answers `[../…/].agent-fs/outside-root/<target>`, which never resolves on the host; `attr::tests::link_text_outside_the_root_dangles_in_the_status_folder`, e2e `test_a_link_outside_the_root_dangles_in_the_status_folder`.
+**Status:** fixed in wave 6 (1dceda1): `readlink` of an out-of-root link answers `[../…/].mindmount/outside-root/<target>`, which never resolves on the host; `attr::tests::link_text_outside_the_root_dangles_in_the_status_folder`, e2e `test_a_link_outside_the_root_dangles_in_the_status_folder`.
 
-**Where now:** `mount/src/attr.rs:217-223` `link_text` (returns the target as is when it is not under the root). Used at `core/mod.rs:293` (`attr_of`) and `core/lookup.rs:146` (`readlink`). Test `attr.rs:259-265`. Spec `docs/specs/2026-10-24-agent-fs-mount-design.md:409-415`
+**Where now:** `mount/src/attr.rs:217-223` `link_text` (returns the target as is when it is not under the root). Used at `core/mod.rs:293` (`attr_of`) and `core/lookup.rs:146` (`readlink`). Test `attr.rs:259-265`. Spec `docs/specs/2026-10-24-mindmount-mount-design.md:409-415`
 
-**Verified 0e55cae:** OPEN, owner decision. Only mounts with `--root` are affected: with root `/` every target is inside the root. The spec says the symlink is dangling, which is true only when that path does not exist on the host. Recommended default: a relative text that climbs to the mount root and into the status folder, `../../.agent-fs/outside-root/<server path>`. Lookups below `.agent-fs` answer `ENOENT` (`lookup.rs:24-28`), so it always dangles and the server path stays visible. Update the spec "Links", the README "Mount" section and the unit test. The e2e stack needs a mount with `--root`. Size S.
+**Verified 0e55cae:** OPEN, owner decision. Only mounts with `--root` are affected: with root `/` every target is inside the root. The spec says the symlink is dangling, which is true only when that path does not exist on the host. Recommended default: a relative text that climbs to the mount root and into the status folder, `../../.mindmount/outside-root/<server path>`. Lookups below `.mindmount` answer `ENOENT` (`lookup.rs:24-28`), so it always dangles and the server path stays visible. Update the spec "Links", the README "Mount" section and the unit test. The e2e stack needs a mount with `--root`. Size S.
 
 _Source: first pass, `mount-rest.md`_
 
-- where: crates/agent-fs-mount/src/attr.rs:208-213
+- where: crates/mindmount-mount/src/attr.rs:208-213
 - rule: none (security: path confusion)
 - evidence:
   ```rust
@@ -1604,14 +1604,14 @@ _Source: first pass, `mount-rest.md`_
           return target.as_str().to_owned();
   ```
 - problem: the kernel resolves an absolute symlink against the reading process's root, not the server. A server link `/proj/notes -> /home/agent/.bashrc`, or a mount rooted at `/proj` with a link to `/tmp/x` or `/etc/...`, does not dangle on the mount host. It points at a real host file. An agent that writes to `mnt/notes` then overwrites a host file with its own privileges, and a read returns host data that looks like tenant content. Links are admin-managed on the server, so whoever can create links in a tenant can steer the mount host's writes outside the mount.
-- fix: never emit an absolute target for an out-of-root link. Either answer `readlink` with a target that cannot resolve on the host (for example a relative path climbing into a reserved non-existent name such as `.agent-fs/outside-root/<server path>`), or hide such links / give them `ENOENT` on readlink. Update the spec's "Links" section to match.
+- fix: never emit an absolute target for an out-of-root link. Either answer `readlink` with a target that cannot resolve on the host (for example a relative path climbing into a reserved non-existent name such as `.mindmount/outside-root/<server path>`), or hide such links / give them `ENOENT` on readlink. Update the spec's "Links" section to match.
 - confidence: medium (behaviour is certain; severity depends on who may create links)
 
 ### X-1: `FsPath::root().rebase(&root, &p("/z"))` returns the invalid path `/z/`
 
 **Status:** fixed in wave 1 (10bf400): early return in `FsPath::rebase` when `self == from`; test `path::tests::the_root_rebased_from_itself_is_the_target`.
 
-**Where now:** `crates/agent-fs-proto/src/path.rs:194-205` `rebase`
+**Where now:** `crates/mindmount-proto/src/path.rs:194-205` `rebase`
 
 **Verified 0e55cae:** OPEN, description accurate. When `self == from == root`, `rest` is `"/"` (non-empty), so the early `rest.is_empty()` return does not fire and the result is `/z/`. The tests at `path.rs:459-477` cover other cases but not `root.rebase(&root, &p("/z"))`. Fix: `if self == from { return to.clone(); }` at the top; `try_rebase` inherits it. Add that test. Size S. Latent.
 
@@ -1619,7 +1619,7 @@ _Source: first pass, `mount-rest.md`_
 
 **Status:** fixed in wave 4 (e5348e8): `try_rebase` and skip; `it::batch::a_prefix_read_through_a_long_link_leaves_out_too_long_paths`.
 
-**Where now:** `crates/agent-fs-server/src/store/batch/read.rs:427` and `:493`
+**Where now:** `crates/mindmount-server/src/store/batch/read.rs:427` and `:493`
 
 **Verified 0e55cae:** OPEN-CHANGED, only one of the two sites is a bug. `:493` (`shown`) goes into the item line and, for the last item, into `next_cursor`. `:427` is used only as the SQL bound `after`; it is never parsed or sent, so it is harmless. Fix at `:493`: `let Ok(shown) = row.node.path.try_rebase(&resolved.physical, prefix) else { continue };`. Paging is unaffected (`after` advances by the physical path at `:482`). `try_rebase` exists (`proto/src/path.rs:209-215`). Fix together with B-15 and B-41 (one skip policy).
 
@@ -1629,11 +1629,11 @@ _Source: first pass, `mount-rest.md`_
 
 **Where now:** `README.md:80`
 
-**Verified 0e55cae:** OPEN, docs only. The claim is confirmed: `crates/agent-fs-server/src/tenancy.rs:103` and `create` insert the root anchor plus `tenant:*` read and write. Fix: reword the README (the root grants `tenant:*` read and write to every token of the tenant; `acl set` restricts it) and check `docs/specs` for the same sentence. The playground README was not re-read. Size S.
+**Verified 0e55cae:** OPEN, docs only. The claim is confirmed: `crates/mindmount-server/src/tenancy.rs:103` and `create` insert the root anchor plus `tenant:*` read and write. Fix: reword the README (the root grants `tenant:*` read and write to every token of the tenant; `acl set` restricts it) and check `docs/specs` for the same sentence. The playground README was not re-read. Size S.
 
 ### X-4: The mount panics with "No CA certificates were loaded"
 
-**Where now:** `crates/agent-fs-client/src/transport.rs:~182` (`.map_err(ClientError::Build)?`), `error.rs:15-17`. `cli/src/commands/mod.rs:105`, `cli/src/mount.rs:53`. `mount/src/errno.rs:130`
+**Where now:** `crates/mindmount-client/src/transport.rs:~182` (`.map_err(ClientError::Build)?`), `error.rs:15-17`. `cli/src/commands/mod.rs:105`, `cli/src/mount.rs:53`. `mount/src/errno.rs:130`
 
 **Verified 0e55cae:** FIXED. `Client::new` returns a `Result` (theme 3), so there is no panic path from it. The message is "cannot build the HTTP client" with the reqwest source (not "building the HTTP client"). Bundling roots is not done (no webpki-roots feature on reqwest). Residual: reqwest's platform verifier may still panic lazily at connect time instead of at build; confirm in docker with a mount image without `ca-certificates`.
 
@@ -1643,12 +1643,12 @@ _Source: first pass, `mount-rest.md`_
 
 **Where now:** `mount/src/attr.rs:96-105`, `core/write/open.rs:95-103`, `core/write/release.rs:73-76,117-124`, `core/namespace.rs:17-35`, `runner.rs:239`
 
-**Verified 0e55cae:** OPEN. Explained by reading the code, not reproduced. A folder without `can_write` shows mode `0555` and the mount uses `default_permissions`, so a non-root caller gets `EACCES` from the kernel. Root bypasses the mode bits. A plain create is mount-local and sends no request, so it succeeds; the save at release gets 403, which is logged only in `.agent-fs/errors`, and the pending create is detached.
+**Verified 0e55cae:** OPEN. Explained by reading the code, not reproduced. A folder without `can_write` shows mode `0555` and the mount uses `default_permissions`, so a non-root caller gets `EACCES` from the kernel. Root bypasses the mode bits. A plain create is mount-local and sends no request, so it succeeds; the save at release gets 403, which is logged only in `.mindmount/errors`, and the pending create is detached.
 
 - So `touch ro/x` exits 0 and the file then vanishes; `echo hi > ro/x` loses its data (bash ignores the flush error); `mkdir ro/d` succeeds locally. `O_EXCL` asks the server and gets `EACCES`.
 - It is a bug: the answer is known before the create (the parent's record carries `can_write`), but it surfaces only at close, where programs ignore it.
 - Fix: in plain `create` and `mkdir`, refuse with `EACCES` when the parent's record says `can_write == false` (no new request; a local parent counts as writable). Caveat: implicit folders from a subtree prefetch inherit `root_can_write` until a listing corrects them (`prefetch.rs:81-84`).
-- Size S. Update the spec "Permissions and modes". Test in the core suite with a fake (the e2e stack runs in open mode). Repro in the playground as root: `as.sh admin acl set /secret user:bob=r`, mount as bob, `touch /mnt/bob/secret/x; echo $?; ls /mnt/bob/secret; cat /mnt/bob/.agent-fs/errors`.
+- Size S. Update the spec "Permissions and modes". Test in the core suite with a fake (the e2e stack runs in open mode). Repro in the playground as root: `as.sh admin acl set /secret user:bob=r`, mount as bob, `touch /mnt/bob/secret/x; echo $?; ls /mnt/bob/secret; cat /mnt/bob/.mindmount/errors`.
 
 ### X-6: `ftruncate` ctime is stale for about 1 s
 
@@ -1656,7 +1656,7 @@ _Source: first pass, `mount-rest.md`_
 
 **Verified 0e55cae:** OPEN, cause not found by reading. By the code, the `setattr` reply and later `getattr` answers should already carry the new time (`write/mod.rs:147`, `core/mod.rs:414-422`, `adapter.rs:122`). One possible window: in `after_upload` (`core/write/upload.rs:222-244`), `mark_saved` clears `unsaved_change_at` before `remember_saved_change` and `put_own` run, so a `getattr` in between sees the old time, cached for 1 s. It has no await, so it probably does not explain a failure on every run. Next step: run `ftruncate/00.t` alone in mount-e2e with `RUST_LOG=debug` and log the `setattr` reply and every `getattr`. If the window is the cause, publish the saved change before clearing the unsaved time (S). A fix drops the baseline line.
 
-**Wave 6 (reproduction):** not reproduced at `4962779`, so no code change. A throwaway mount-e2e stack (`-p agent-fs-x6-repro`, `RUST_LOG=agent_fs_mount=debug` on `mount-a`, temporary `debug!` lines, not committed, on the `lookup`, `create`, `open`, `setattr`, `getattr`, `flush` and `release` replies and in `after_upload`) ran `ftruncate/00.t` alone 25 times and the whole pjdfstest subset once in the suite's order, all in folders made by a server `put`. Test 15 passed in all 26 runs, and the subset showed no failure outside the baseline. The baseline entries that did not fail were `ftruncate/00.t:15`, `open/00.t:33` and `open/00.t:34`. The log shows the order: the `setattr` reply already carries the truncate's time as mtime (and so as ctime), for example 59.644 s against 58.617 s at create. `release` saves, and `after_upload` logs the same `changed_at`. Then the test's `stat` is answered by the kernel from the `setattr` reply's attributes: in all 29 truncates to 123 bytes in the log (the 26 runs of the ctime case, plus 3 from the subset's `truncate` scripts), the mount got no `getattr` for the file before its `unlink`. The `after_upload` window above (`mark_saved` before `remember_saved_change`) can only matter to a `getattr` that runs during the save, and none did. X-6 stays open with its baseline line until a full e2e run (or a reproduction elsewhere) shows test 15 failing or passing for good.
+**Wave 6 (reproduction):** not reproduced at `4962779`, so no code change. A throwaway mount-e2e stack (`-p mindmount-x6-repro`, `RUST_LOG=mindmount_mount=debug` on `mount-a`, temporary `debug!` lines, not committed, on the `lookup`, `create`, `open`, `setattr`, `getattr`, `flush` and `release` replies and in `after_upload`) ran `ftruncate/00.t` alone 25 times and the whole pjdfstest subset once in the suite's order, all in folders made by a server `put`. Test 15 passed in all 26 runs, and the subset showed no failure outside the baseline. The baseline entries that did not fail were `ftruncate/00.t:15`, `open/00.t:33` and `open/00.t:34`. The log shows the order: the `setattr` reply already carries the truncate's time as mtime (and so as ctime), for example 59.644 s against 58.617 s at create. `release` saves, and `after_upload` logs the same `changed_at`. Then the test's `stat` is answered by the kernel from the `setattr` reply's attributes: in all 29 truncates to 123 bytes in the log (the 26 runs of the ctime case, plus 3 from the subset's `truncate` scripts), the mount got no `getattr` for the file before its `unlink`. The `after_upload` window above (`mark_saved` before `remember_saved_change`) can only matter to a `getattr` that runs during the save, and none did. X-6 stays open with its baseline line until a full e2e run (or a reproduction elsewhere) shows test 15 failing or passing for good.
 
 ### X-7: A folder kept as mount-local switches to the server listing only after a parent listing
 

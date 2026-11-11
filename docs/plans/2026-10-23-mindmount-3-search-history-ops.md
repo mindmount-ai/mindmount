@@ -1,8 +1,8 @@
-# agent-fs Server, Plan 3 of 3: Search, History, and Operations — Implementation Plan
+# mindmount Server, Plan 3 of 3: Search, History, and Operations — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Finish `agent-fs` v1:
+**Goal:** Finish `mindmount` v1:
 - link-aware glob, grep and tree;
 - the history API (changes, versions, snapshot reads, restore) with history access rules;
 - background jobs (blob sweeps, snapshot retention);
@@ -17,7 +17,7 @@
 
 **Tech Stack:** As Plans 1–2, plus `globset`, `regex`, `regex-syntax`, `utoipa`, `metrics` with `metrics-exporter-prometheus`, `opentelemetry-otlp` with `tracing-opentelemetry`, and `aws-sdk-s3` (CLI only, for the lifecycle rule).
 
-**Spec:** `docs/specs/2026-10-23-agent-fs-server-design.md`
+**Spec:** `docs/specs/2026-10-23-mindmount-server-design.md`
 
 **Prerequisites:** Plans 1 and 2 are complete. This plan uses:
 - `Db::tenant_read_tx` (`REPEATABLE READ, READ ONLY`) for every read path;
@@ -67,9 +67,9 @@ Spec rules for this plan, verbatim:
 ## File Structure
 
 ```
-crates/agent-fs-proto/src/api.rs          # + search, tree, history, restore types
-crates/agent-fs-client/                   # new crate: async client over the HTTP API
-crates/agent-fs-server/src/
+crates/mindmount-proto/src/api.rs          # + search, tree, history, restore types
+crates/mindmount-client/                   # new crate: async client over the HTTP API
+crates/mindmount-server/src/
 ├── config.rs                             # + JobsConfig, search limits
 ├── store/
 │   ├── search.rs                         # scopes, glob, grep
@@ -79,14 +79,14 @@ crates/agent-fs-server/src/
 ├── telemetry.rs                          # metrics middleware + /metrics, OTel init
 ├── openapi.rs                            # utoipa document
 └── api/{search.rs, history.rs}
-crates/agent-fs-server/tests/
+crates/mindmount-server/tests/
 ├── search.rs  tree.rs  history.rs  jobs.rs  client.rs  openapi.rs
 ├── query_plans.rs                        # EXPLAIN as the RLS role
 └── bench.rs                              # #[ignore] benchmark harness
-crates/agent-fs-cli/src/{main.rs, commands.rs, lifecycle.rs}
+crates/mindmount-cli/src/{main.rs, commands.rs, lifecycle.rs}
 migrations/0003_blob_reference_indexes.sql
-.github/workflows/agent-fs.yml            # repo root
-apps/agent-fs/README.md
+.github/workflows/mindmount.yml            # repo root
+apps/mindmount/README.md
 ```
 
 ---
@@ -94,11 +94,11 @@ apps/agent-fs/README.md
 ### Task 1: Search scopes through links, and `glob`
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `TruncatedReason`, `GlobRequest`, `GlobResponse`)
-- Modify: `crates/agent-fs-server/src/config.rs` (add search limits to `Limits`)
-- Create: `crates/agent-fs-server/src/store/search.rs`; modify `src/store/mod.rs`
-- Create: `crates/agent-fs-server/src/api/search.rs`; modify `src/api/mod.rs`
-- Create: `crates/agent-fs-server/tests/search.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (add `TruncatedReason`, `GlobRequest`, `GlobResponse`)
+- Modify: `crates/mindmount-server/src/config.rs` (add search limits to `Limits`)
+- Create: `crates/mindmount-server/src/store/search.rs`; modify `src/store/mod.rs`
+- Create: `crates/mindmount-server/src/api/search.rs`; modify `src/api/mod.rs`
+- Create: `crates/mindmount-server/tests/search.rs`
 
 **Interfaces:**
 - Produces:
@@ -129,7 +129,7 @@ apps/agent-fs/README.md
 - [ ] **Step 1: Add dependencies**
 
 ```bash
-cd crates/agent-fs-server && cargo add globset && cd ../..
+cd crates/mindmount-server && cargo add globset && cd ../..
 ```
 
 - [ ] **Step 2: Write the failing tests**
@@ -139,8 +139,8 @@ cd crates/agent-fs-server && cargo add globset && cd ../..
 ```rust
 mod common;
 
-use agent_fs_proto::api::{AclEntry, CreateLinkRequest, GlobRequest, GlobResponse, PrincipalType, SetAclRequest};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{AclEntry, CreateLinkRequest, GlobRequest, GlobResponse, PrincipalType, SetAclRequest};
+use mindmount_proto::path::FsPath;
 use common::{Actor, TestApp};
 use reqwest::Method;
 
@@ -225,7 +225,7 @@ async fn hides_unreadable_files_and_reports_truncation() {
     let found = glob(app.user("alice"), "/kb", "**/*.md", Some(3)).await;
     assert_eq!(strs(&found.paths), vec!["/kb/f0.md", "/kb/f1.md", "/kb/f2.md"]);
     assert!(!found.complete);
-    assert_eq!(found.truncated_reason, Some(agent_fs_proto::api::TruncatedReason::Limit));
+    assert_eq!(found.truncated_reason, Some(mindmount_proto::api::TruncatedReason::Limit));
 }
 
 #[tokio::test]
@@ -247,12 +247,12 @@ async fn a_spent_time_budget_returns_partial_results() {
     app.root().put_text("/kb/a.md", "x").await;
     let found = glob(app.root(), "/kb", "**/*.md", None).await;
     assert!(!found.complete);
-    assert_eq!(found.truncated_reason, Some(agent_fs_proto::api::TruncatedReason::Time));
+    assert_eq!(found.truncated_reason, Some(mindmount_proto::api::TruncatedReason::Time));
 }
 
 #[tokio::test]
 async fn a_statement_timeout_counts_as_an_exhausted_budget() {
-    use agent_fs_server::store::search::{limit_statement_time, within_budget};
+    use mindmount_server::store::search::{limit_statement_time, within_budget};
     use std::time::{Duration, Instant};
 
     let app = TestApp::spawn().await;
@@ -270,12 +270,12 @@ In `an_unreadable_link_is_not_searchable_even_when_its_target_is_readable`, the 
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test search`
+Run: `cargo test -p mindmount-server --test search`
 Expected: compile errors (`GlobRequest` missing).
 
 - [ ] **Step 4: Add the proto types and limits**
 
-Append to `crates/agent-fs-proto/src/api.rs`:
+Append to `crates/mindmount-proto/src/api.rs`:
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,9 +309,9 @@ Add to `Limits` (and `Default`): `search_link_depth: i32 = 4`, `search_max_scope
 ```rust
 use std::time::{Duration, Instant};
 
-use agent_fs_proto::api::{GlobRequest, GlobResponse, TruncatedReason};
-use agent_fs_proto::error::ErrorCode;
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{GlobRequest, GlobResponse, TruncatedReason};
+use mindmount_proto::error::ErrorCode;
+use mindmount_proto::path::FsPath;
 use globset::{GlobBuilder, GlobMatcher};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -611,7 +611,7 @@ The non-basename branch binds a constant `NULL` as `$2`, so both queries share o
 
 `statement_timeout` is set with `set_config(…, true)`, the parameterized form of `SET LOCAL`, so it ends with the transaction and never leaks to the pooled connection.
 
-`FsPath` needs one more helper. Add to `crates/agent-fs-proto/src/path.rs`:
+`FsPath` needs one more helper. Add to `crates/mindmount-proto/src/path.rs`:
 
 ```rust
     /// Appends a relative path ("a/b/c.md"); `None` if any segment is invalid.
@@ -630,7 +630,7 @@ Add `pub mod search;` to `store/mod.rs`.
 `src/api/search.rs`:
 
 ```rust
-use agent_fs_proto::api::{GlobRequest, GlobResponse};
+use mindmount_proto::api::{GlobRequest, GlobResponse};
 use axum::Json;
 use axum::extract::State;
 
@@ -653,14 +653,14 @@ Route in `api/mod.rs` (add `pub mod search;`):
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test search && cargo test -p agent-fs-proto`
+Run: `cargo test -p mindmount-server --test search && cargo test -p mindmount-proto`
 Expected: 7 search tests pass; proto tests still pass.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): link-aware search scopes and glob
+git add apps/mindmount
+git commit -m "feat(mindmount): link-aware search scopes and glob
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -668,11 +668,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 2: `grep`
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `GrepOutput`, `GrepRequest`, `GrepLine`)
-- Modify: `crates/agent-fs-server/src/config.rs` (add grep limits)
-- Modify: `crates/agent-fs-server/src/store/search.rs` (add `required_literals`, `grep`)
+- Modify: `crates/mindmount-proto/src/api.rs` (add `GrepOutput`, `GrepRequest`, `GrepLine`)
+- Modify: `crates/mindmount-server/src/config.rs` (add grep limits)
+- Modify: `crates/mindmount-server/src/store/search.rs` (add `required_literals`, `grep`)
 - Modify: `src/api/search.rs`, `src/api/mod.rs`
-- Modify: `crates/agent-fs-server/tests/search.rs` (append tests)
+- Modify: `crates/mindmount-server/tests/search.rs` (append tests)
 
 **Interfaces:**
 - Produces:
@@ -702,7 +702,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - [ ] **Step 1: Add dependencies**
 
 ```bash
-cd crates/agent-fs-server && cargo add regex regex-syntax && cd ../..
+cd crates/mindmount-server && cargo add regex regex-syntax && cd ../..
 ```
 
 - [ ] **Step 2: Write the failing tests**
@@ -737,7 +737,7 @@ mod tests {
 Append integration tests to `tests/search.rs`:
 
 ```rust
-use agent_fs_proto::api::{GrepLine, GrepOutput, GrepRequest, TruncatedReason};
+use mindmount_proto::api::{GrepLine, GrepOutput, GrepRequest, TruncatedReason};
 
 fn grep_request(path: &str, pattern: &str) -> GrepRequest {
     GrepRequest {
@@ -869,7 +869,7 @@ A third unit test in the same `tests` module guards the per-file work bound (200
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --lib search && cargo test -p agent-fs-server --test search`
+Run: `cargo test -p mindmount-server --lib search && cargo test -p mindmount-server --test search`
 Expected: compile errors (`GrepRequest`, `required_literals` missing).
 
 - [ ] **Step 4: Add the proto types and limits**
@@ -918,7 +918,7 @@ Append to `src/store/search.rs` (above the tests module):
 ```rust
 use std::collections::BTreeSet;
 
-use agent_fs_proto::api::{GrepLine, GrepOutput, GrepRequest};
+use mindmount_proto::api::{GrepLine, GrepOutput, GrepRequest};
 use regex::{Regex, RegexBuilder};
 use regex_syntax::ParserBuilder;
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
@@ -1154,7 +1154,7 @@ The limit check runs before a hit is added. So `limit = 3` emits 3 matches, and 
 Append to `src/api/search.rs`:
 
 ```rust
-use agent_fs_proto::api::GrepRequest;
+use mindmount_proto::api::GrepRequest;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 
@@ -1188,14 +1188,14 @@ Switch Plan 2's `read_batch_handler` to the shared `search::ndjson` helper as we
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --lib search && cargo test -p agent-fs-server --test search --test batch`
+Run: `cargo test -p mindmount-server --lib search && cargo test -p mindmount-server --test search --test batch`
 Expected: the 3 unit tests, 12 search tests, and the batch tests pass.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): grep with literal pre-filter in SQL and exact Rust regex matching
+git add apps/mindmount
+git commit -m "feat(mindmount): grep with literal pre-filter in SQL and exact Rust regex matching
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1203,12 +1203,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 3: `tree`
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `TreeEntry`, `TreeResponse`)
-- Modify: `crates/agent-fs-server/src/config.rs` (add tree limits)
-- Create: `crates/agent-fs-server/src/store/tree.rs`; modify `src/store/mod.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (add `TreeEntry`, `TreeResponse`)
+- Modify: `crates/mindmount-server/src/config.rs` (add tree limits)
+- Create: `crates/mindmount-server/src/store/tree.rs`; modify `src/store/mod.rs`
 - Modify: `src/api/search.rs`, `src/api/mod.rs`
-- Modify: `crates/agent-fs-server/tests/common/mod.rs` (shared search helpers, JWT helpers)
-- Create: `crates/agent-fs-server/tests/tree.rs`
+- Modify: `crates/mindmount-server/tests/common/mod.rs` (shared search helpers, JWT helpers)
+- Create: `crates/mindmount-server/tests/tree.rs`
 
 **Interfaces:**
 - Produces:
@@ -1239,12 +1239,12 @@ Move `p`, `link` and `restrict` from `tests/search.rs` into `tests/common/mod.rs
 Open mode can't express a `paths` restriction, so tests that need one run the app in JWT mode. Add to `tests/common/mod.rs`:
 
 ```rust
-use agent_fs_server::auth::dev::{DevKeyPair, TokenRequest, generate_keypair, mint_token};
-use agent_fs_server::config::{AuthMode, IssuerConfig};
+use mindmount_server::auth::dev::{DevKeyPair, TokenRequest, generate_keypair, mint_token};
+use mindmount_server::config::{AuthMode, IssuerConfig};
 
 pub const ADMIN_SCOPES: &str = "fs:read fs:write fs:admin";
 const JWT_ISSUER: &str = "test";
-const JWT_AUDIENCE: &str = "agent-fs";
+const JWT_AUDIENCE: &str = "mindmount";
 const JWT_TTL_SECS: i64 = 300;
 
 pub struct JwtMinter {
@@ -1272,7 +1272,7 @@ impl JwtMinter {
 impl TestApp {
     pub async fn spawn_jwt() -> (TestApp, JwtMinter) {
         let keys = generate_keypair();
-        let key_file = std::env::temp_dir().join(format!("agent-fs-{}.pub", Uuid::new_v4()));
+        let key_file = std::env::temp_dir().join(format!("mindmount-{}.pub", Uuid::new_v4()));
         std::fs::write(&key_file, &keys.public_pem).unwrap();
         let app = TestApp::spawn_with(|config| {
             config.auth.mode = AuthMode::Jwt;
@@ -1294,7 +1294,7 @@ impl TestApp {
 }
 ```
 
-Run `cargo test -p agent-fs-server --test search`; it must still pass.
+Run `cargo test -p mindmount-server --test search`; it must still pass.
 
 - [ ] **Step 2: Write the failing tests**
 
@@ -1303,8 +1303,8 @@ Run `cargo test -p agent-fs-server --test search`; it must still pass.
 ```rust
 mod common;
 
-use agent_fs_proto::api::{CreateLinkRequest, TreeResponse, TruncatedReason};
-use agent_fs_proto::types::NodeKind;
+use mindmount_proto::api::{CreateLinkRequest, TreeResponse, TruncatedReason};
+use mindmount_proto::types::NodeKind;
 use common::{ADMIN_SCOPES, Actor, TestApp, link, p, restrict};
 use reqwest::Method;
 
@@ -1384,7 +1384,7 @@ async fn links_to_targets_outside_the_token_paths_are_not_listed() {
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test tree`
+Run: `cargo test -p mindmount-server --test tree`
 Expected: compile errors (`TreeResponse` missing).
 
 - [ ] **Step 4: Add the proto types and limits**
@@ -1419,9 +1419,9 @@ Add to `Limits` (and `Default`): `tree_default_depth: u32 = 3`, `tree_max_depth:
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
-use agent_fs_proto::api::{TreeEntry, TreeResponse, TruncatedReason};
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::NodeKind;
+use mindmount_proto::api::{TreeEntry, TreeResponse, TruncatedReason};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::NodeKind;
 use uuid::Uuid;
 
 use super::access::paths_allow;
@@ -1578,8 +1578,8 @@ Add `pub mod tree;` to `store/mod.rs`.
 Append to `src/api/search.rs`:
 
 ```rust
-use agent_fs_proto::api::TreeResponse;
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::TreeResponse;
+use mindmount_proto::path::FsPath;
 use axum::extract::Query;
 use serde::Deserialize;
 
@@ -1612,14 +1612,14 @@ Route:
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test tree --test search`
+Run: `cargo test -p mindmount-server --test tree --test search`
 Expected: 4 tree tests and 12 search tests pass.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): breadth-first tree with per-folder caps and traversable links
+git add apps/mindmount
+git commit -m "feat(mindmount): breadth-first tree with per-folder caps and traversable links
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1629,10 +1629,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 4: The change log (`GET /v1/changes`) with history access rules
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `ChangeEntry`, `ChangesResponse`)
-- Create: `crates/agent-fs-server/src/store/history.rs`; modify `src/store/mod.rs`
-- Create: `crates/agent-fs-server/src/api/history.rs`; modify `src/api/mod.rs`
-- Create: `crates/agent-fs-server/tests/history.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (add `ChangeEntry`, `ChangesResponse`)
+- Create: `crates/mindmount-server/src/store/history.rs`; modify `src/store/mod.rs`
+- Create: `crates/mindmount-server/src/api/history.rs`; modify `src/api/mod.rs`
+- Create: `crates/mindmount-server/tests/history.rs`
 
 **Interfaces:**
 - Produces:
@@ -1662,7 +1662,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 mod common;
 
-use agent_fs_proto::api::{AclEntry, ChangesResponse, EditRequest, MoveRequest, PrincipalType, SetAclRequest};
+use mindmount_proto::api::{AclEntry, ChangesResponse, EditRequest, MoveRequest, PrincipalType, SetAclRequest};
 use common::{Actor, TestApp, p};
 use reqwest::Method;
 
@@ -1766,7 +1766,7 @@ This requires `common::p` from Task 3, Step 1.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test history`
+Run: `cargo test -p mindmount-server --test history`
 Expected: compile errors (`ChangesResponse` missing).
 
 - [ ] **Step 3: Add the proto types**
@@ -1801,8 +1801,8 @@ pub struct ChangesResponse {
 - [ ] **Step 4: Implement `store/history.rs` (changes)**
 
 ```rust
-use agent_fs_proto::api::{ChangeEntry, ChangesResponse};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{ChangeEntry, ChangesResponse};
+use mindmount_proto::path::FsPath;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
@@ -1936,8 +1936,8 @@ Add `pub mod history;` to `store/mod.rs`.
 `src/api/history.rs`:
 
 ```rust
-use agent_fs_proto::api::ChangesResponse;
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::ChangesResponse;
+use mindmount_proto::path::FsPath;
 use axum::Json;
 use axum::extract::{Query, State};
 use chrono::{DateTime, Utc};
@@ -1988,14 +1988,14 @@ In `api/mod.rs`, add `pub mod history;` and:
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test history`
+Run: `cargo test -p mindmount-server --test history`
 Expected: 5 tests pass.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): change log with history access rules and move redaction
+git add apps/mindmount
+git commit -m "feat(mindmount): change log with history access rules and move redaction
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2003,12 +2003,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 5: Versions, snapshot reads (`?at_change=`), and restore
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (add `VersionEntry`, `VersionsResponse`, `RestoreRequest`)
-- Modify: `crates/agent-fs-server/src/store/files.rs`: add `Precondition::IfVersion(i64)` and handle it in `check_precondition`.
-- Modify: `crates/agent-fs-server/src/store/history.rs` (add `SnapshotRow`, `load_snapshot`, `list_versions`, `restore`)
+- Modify: `crates/mindmount-proto/src/api.rs` (add `VersionEntry`, `VersionsResponse`, `RestoreRequest`)
+- Modify: `crates/mindmount-server/src/store/files.rs`: add `Precondition::IfVersion(i64)` and handle it in `check_precondition`.
+- Modify: `crates/mindmount-server/src/store/history.rs` (add `SnapshotRow`, `load_snapshot`, `list_versions`, `restore`)
 - Modify: `src/api/files.rs` (add `at_change` to `ReadQuery`; `FileRead` carries `etag` and `size`)
 - Modify: `src/api/history.rs`, `src/api/mod.rs`
-- Modify: `crates/agent-fs-server/tests/history.rs` (append tests)
+- Modify: `crates/mindmount-server/tests/history.rs` (append tests)
 
 **Interfaces:**
 - Produces:
@@ -2038,8 +2038,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - [ ] **Step 1: Append the failing tests to `tests/history.rs`**
 
 ```rust
-use agent_fs_proto::api::{PutAnchorRequest, RestoreRequest, VersionsResponse};
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::{PutAnchorRequest, RestoreRequest, VersionsResponse};
+use mindmount_proto::types::EntryMeta;
 use common::ADMIN_SCOPES;
 
 async fn kept_anchor(app: &TestApp) {
@@ -2181,7 +2181,7 @@ The fenced token is `fs:admin`, which bypasses the ACL but not `paths`. Change i
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test history`
+Run: `cargo test -p mindmount-server --test history`
 Expected: compile errors (`RestoreRequest` missing).
 
 - [ ] **Step 3: Add the proto types**
@@ -2225,8 +2225,8 @@ In `store/files.rs`, add the variant `IfVersion(i64)` and two arms to `check_pre
 - [ ] **Step 5: Implement snapshots, versions and restore in `store/history.rs`**
 
 ```rust
-use agent_fs_proto::api::{RestoreRequest, VersionEntry, VersionsResponse};
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::{RestoreRequest, VersionEntry, VersionsResponse};
+use mindmount_proto::types::EntryMeta;
 use sqlx::PgConnection;
 
 use super::access::{Need, carrier_perm, check};
@@ -2472,7 +2472,7 @@ As in Plan 1's live branch, `size` is the length of the representation actually 
 Append to `src/api/history.rs`:
 
 ```rust
-use agent_fs_proto::api::{RestoreRequest, VersionsResponse};
+use mindmount_proto::api::{RestoreRequest, VersionsResponse};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use uuid::Uuid;
@@ -2509,14 +2509,14 @@ Routes:
 
 - [ ] **Step 8: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test history --test files_read`
+Run: `cargo test -p mindmount-server --test history --test files_read`
 Expected: 11 history tests pass; the Plan 1 read tests still pass after the `FileRead` change.
 
 - [ ] **Step 9: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): versions, snapshot reads, and restore through the locked write path
+git add apps/mindmount
+git commit -m "feat(mindmount): versions, snapshot reads, and restore through the locked write path
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2526,12 +2526,12 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 6: Background jobs (blob sweeps, snapshot retention)
 
 **Files:**
-- Create: `apps/agent-fs/migrations/0003_blob_reference_indexes.sql`
-- Modify: `crates/agent-fs-server/src/config.rs` (add `JobsConfig` to `Config`)
-- Modify: `crates/agent-fs-server/src/blobs/mod.rs`, `blobs/s3.rs` (add `list_older_than`)
-- Create: `crates/agent-fs-server/src/jobs.rs`; modify `src/lib.rs`, `src/app.rs` (spawn in `serve`)
-- Modify: `crates/agent-fs-server/tests/common/mod.rs` (`test_config` sets `jobs.enabled = false`)
-- Create: `crates/agent-fs-server/tests/jobs.rs`
+- Create: `apps/mindmount/migrations/0003_blob_reference_indexes.sql`
+- Modify: `crates/mindmount-server/src/config.rs` (add `JobsConfig` to `Config`)
+- Modify: `crates/mindmount-server/src/blobs/mod.rs`, `blobs/s3.rs` (add `list_older_than`)
+- Create: `crates/mindmount-server/src/jobs.rs`; modify `src/lib.rs`, `src/app.rs` (spawn in `serve`)
+- Modify: `crates/mindmount-server/tests/common/mod.rs` (`test_config` sets `jobs.enabled = false`)
+- Create: `crates/mindmount-server/tests/jobs.rs`
 
 **Interfaces:**
 - Produces:
@@ -2573,11 +2573,11 @@ mod common;
 
 use std::time::Duration;
 
-use agent_fs_proto::api::{PutAnchorRequest, TenantSettings};
-use agent_fs_server::blobs::BlobKey;
-use agent_fs_server::jobs::{prune_snapshots, release_lead, sweep_orphan_objects, sweep_unreferenced_blobs, try_lead};
-use agent_fs_server::store::blob_rows::claim_blob;
-use agent_fs_server::store::history::touch_snapshot_blob;
+use mindmount_proto::api::{PutAnchorRequest, TenantSettings};
+use mindmount_server::blobs::BlobKey;
+use mindmount_server::jobs::{prune_snapshots, release_lead, sweep_orphan_objects, sweep_unreferenced_blobs, try_lead};
+use mindmount_server::store::blob_rows::claim_blob;
+use mindmount_server::store::history::touch_snapshot_blob;
 use bytes::Bytes;
 use common::{Actor, TestApp, p};
 use reqwest::Method;
@@ -2706,7 +2706,7 @@ async fn only_one_instance_leads() {
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test jobs`
+Run: `cargo test -p mindmount-server --test jobs`
 Expected: compile errors (`jobs` module missing).
 
 - [ ] **Step 4: Add `JobsConfig` and `list_older_than`**
@@ -2769,8 +2769,8 @@ use crate::blobs::BlobKey;
 use crate::db::Db;
 use crate::error::AppResult;
 
-/// "agentfs1": the session advisory lock that elects the job runner.
-const LEADER_LOCK_KEY: i64 = 0x6167_656E_7466_7331;
+/// "mindmnt1" (ASCII bytes): the session advisory lock that elects the job runner.
+const LEADER_LOCK_KEY: i64 = 0x6D69_6E64_6D6E_7431;
 const SWEEP_BATCH: i64 = 1_000;
 const ORPHAN_CHECK_CHUNK: usize = 1_000;
 
@@ -2906,46 +2906,46 @@ Add `pub mod jobs;` to `lib.rs`. In `app::serve`, build the state, call `crate::
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test jobs`
+Run: `cargo test -p mindmount-server --test jobs`
 Expected: 6 tests pass.
 
 - [ ] **Step 7: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): leader-elected background jobs for blob sweeps and snapshot retention
+git add apps/mindmount
+git commit -m "feat(mindmount): leader-elected background jobs for blob sweeps and snapshot retention
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
-### Task 7: The `agent-fs-client` crate and the CLI file commands
+### Task 7: The `mindmount-client` crate and the CLI file commands
 
 **Files:**
-- Create: `crates/agent-fs-client/Cargo.toml` (via `cargo new --lib`), `crates/agent-fs-client/src/lib.rs`
-- Create: `crates/agent-fs-server/tests/client.rs` (client integration tests against `TestApp`)
-- Create: `crates/agent-fs-cli/src/commands.rs`, `crates/agent-fs-cli/src/lifecycle.rs`; modify `crates/agent-fs-cli/src/main.rs`
+- Create: `crates/mindmount-client/Cargo.toml` (via `cargo new --lib`), `crates/mindmount-client/src/lib.rs`
+- Create: `crates/mindmount-server/tests/client.rs` (client integration tests against `TestApp`)
+- Create: `crates/mindmount-cli/src/commands.rs`, `crates/mindmount-cli/src/lifecycle.rs`; modify `crates/mindmount-cli/src/main.rs`
 
 **Interfaces:**
-- Produces (`agent_fs_client`):
+- Produces (`mindmount_client`):
   - `Auth::{Bearer(String), Open { tenant: String, principal: Option<String>, groups: Vec<String>, scope: Option<String> }}`
   - `ClientError::{Api { status: u16, error: Option<ApiError> }, Http(reqwest::Error)}`, with `ClientError::code(&self) -> Option<ErrorCode>`
   - `Client::new(base_url, auth)`
   - Methods: `put`, `read`, `stat`, `list`, `delete`, `move_path`, `edit`, `glob`, `grep`, `changes`, `write_batch`. Each mirrors its endpoint and returns the proto type.
-- CLI: `agent-fs [--server URL] [--token T | --tenant T] <ls|cat|put|mv|rm|grep|glob|log> …`
-  - `--server` reads `AGENT_FS_SERVER` (default `http://localhost:7070`).
-  - `--token` reads `AGENT_FS_TOKEN`; `--tenant` reads `AGENT_FS_TENANT`. Without a token the CLI uses open mode.
-- CLI: `agent-fs migrate --s3-lifecycle --config <file>` also installs the bucket rule "abort incomplete multipart uploads after 1 day" on the blob prefix. It merges with existing rules and replaces any older rule with the same id. Only a `NoSuchLifecycleConfiguration` answer counts as "no existing rules"; any other read failure aborts before the PUT, which would otherwise erase the bucket's other rules.
+- CLI: `mindmount [--server URL] [--token T | --tenant T] <ls|cat|put|mv|rm|grep|glob|log> …`
+  - `--server` reads `MINDMOUNT_SERVER` (default `http://localhost:7070`).
+  - `--token` reads `MINDMOUNT_TOKEN`; `--tenant` reads `MINDMOUNT_TENANT`. Without a token the CLI uses open mode.
+- CLI: `mindmount migrate --s3-lifecycle --config <file>` also installs the bucket rule "abort incomplete multipart uploads after 1 day" on the blob prefix. It merges with existing rules and replaces any older rule with the same id. Only a `NoSuchLifecycleConfiguration` answer counts as "no existing rules"; any other read failure aborts before the PUT, which would otherwise erase the bucket's other rules.
 
 - [ ] **Step 1: Create the crate and add dependencies**
 
 ```bash
-cargo new --lib crates/agent-fs-client
-cd crates/agent-fs-client
-cargo add agent-fs-proto --path ../agent-fs-proto
+cargo new --lib crates/mindmount-client
+cd crates/mindmount-client
+cargo add mindmount-proto --path ../mindmount-proto
 cargo add reqwest --features json,stream
 cargo add bytes serde serde_json thiserror futures
-cd ../agent-fs-server
-cargo add --dev agent-fs-client --path ../agent-fs-client
+cd ../mindmount-server
+cargo add --dev mindmount-client --path ../mindmount-client
 cd ../..
 ```
 
@@ -2953,14 +2953,14 @@ Use the workspace `edition`, `license` and `publish` keys.
 
 - [ ] **Step 2: Write the failing client tests**
 
-`crates/agent-fs-server/tests/client.rs`:
+`crates/mindmount-server/tests/client.rs`:
 
 ```rust
 mod common;
 
-use agent_fs_client::{Auth, Client};
-use agent_fs_proto::api::{EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest};
-use agent_fs_proto::error::ErrorCode;
+use mindmount_client::{Auth, Client};
+use mindmount_proto::api::{EditRequest, GlobRequest, GrepLine, GrepOutput, GrepRequest};
+use mindmount_proto::error::ErrorCode;
 use common::{TestApp, p};
 
 fn client(app: &TestApp) -> Client {
@@ -3005,40 +3005,40 @@ async fn round_trips_every_file_operation() {
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test client`
-Expected: compile errors (`agent_fs_client` is empty).
+Run: `cargo test -p mindmount-server --test client`
+Expected: compile errors (`mindmount_client` is empty).
 
 - [ ] **Step 4: Implement the client**
 
-`crates/agent-fs-client/src/lib.rs`:
+`crates/mindmount-client/src/lib.rs`:
 
 ```rust
-use agent_fs_proto::api::{
+use mindmount_proto::api::{
     ChangesResponse, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepRequest, MoveRequest, MoveResponse,
     WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
 };
-use agent_fs_proto::error::{ApiError, ErrorCode};
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, ListResponse};
+use mindmount_proto::error::{ApiError, ErrorCode};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::{EntryMeta, ListResponse};
 use bytes::Bytes;
 use reqwest::{Method, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 
-const TENANT_HEADER: &str = "x-agent-fs-tenant";
-const PRINCIPAL_HEADER: &str = "x-agent-fs-principal";
-const GROUPS_HEADER: &str = "x-agent-fs-groups";
-const SCOPE_HEADER: &str = "x-agent-fs-scope";
+const TENANT_HEADER: &str = "x-mindmount-tenant";
+const PRINCIPAL_HEADER: &str = "x-mindmount-principal";
+const GROUPS_HEADER: &str = "x-mindmount-groups";
+const SCOPE_HEADER: &str = "x-mindmount-scope";
 
 #[derive(Debug, Clone)]
 pub enum Auth {
     Bearer(String),
-    /// Open mode (`AGENT_FS_AUTH_MODE=none`). Without a principal the server treats the caller as root.
+    /// Open mode (`MINDMOUNT_AUTH_MODE=none`). Without a principal the server treats the caller as root.
     Open { tenant: String, principal: Option<String>, groups: Vec<String>, scope: Option<String> },
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("agent-fs returned {status}: {}", error.as_ref().map_or("", |e| e.message.as_str()))]
+    #[error("mindmount returned {status}: {}", error.as_ref().map_or("", |e| e.message.as_str()))]
     Api { status: u16, error: Option<ApiError> },
     #[error(transparent)]
     Http(#[from] reqwest::Error),
@@ -3191,30 +3191,30 @@ fn bad_line(error: serde_json::Error) -> ApiError {
 
 - [ ] **Step 5: Run the client tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test client`
+Run: `cargo test -p mindmount-server --test client`
 Expected: 1 test passes.
 
 - [ ] **Step 6: Add the CLI file commands**
 
 ```bash
-cd crates/agent-fs-cli
-cargo add agent-fs-client --path ../agent-fs-client
-cargo add agent-fs-proto --path ../agent-fs-proto
+cd crates/mindmount-cli
+cargo add mindmount-client --path ../mindmount-client
+cargo add mindmount-proto --path ../mindmount-proto
 cargo add tokio-util --features io
 cargo add futures
 cd ../..
 ```
 
-`crates/agent-fs-cli/src/commands.rs`:
+`crates/mindmount-cli/src/commands.rs`:
 
 ```rust
 use std::io::Write;
 use std::path::PathBuf;
 
-use agent_fs_client::{Auth, Client};
-use agent_fs_proto::api::{GlobRequest, GrepLine, GrepOutput, GrepRequest};
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::NodeKind;
+use mindmount_client::{Auth, Client};
+use mindmount_proto::api::{GlobRequest, GrepLine, GrepOutput, GrepRequest};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::NodeKind;
 use clap::{Args, Subcommand};
 use futures::StreamExt;
 
@@ -3222,12 +3222,12 @@ const STDIN_MARKER: &str = "-";
 
 #[derive(Args)]
 pub struct Connection {
-    #[arg(long, env = "AGENT_FS_SERVER", default_value = "http://localhost:7070")]
+    #[arg(long, env = "MINDMOUNT_SERVER", default_value = "http://localhost:7070")]
     pub server: String,
-    #[arg(long, env = "AGENT_FS_TOKEN")]
+    #[arg(long, env = "MINDMOUNT_TOKEN")]
     pub token: Option<String>,
     /// Open mode only (no token): the tenant to act in.
-    #[arg(long, env = "AGENT_FS_TENANT", default_value = "default")]
+    #[arg(long, env = "MINDMOUNT_TENANT", default_value = "default")]
     pub tenant: String,
 }
 
@@ -3355,20 +3355,20 @@ pub async fn run(connection: &Connection, command: FileCommand) -> anyhow::Resul
 }
 ```
 
-`crates/agent-fs-cli/src/lifecycle.rs`:
+`crates/mindmount-cli/src/lifecycle.rs`:
 
 ```bash
-cd crates/agent-fs-cli && cargo add aws-config aws-sdk-s3 && cd ../..
+cd crates/mindmount-cli && cargo add aws-config aws-sdk-s3 && cd ../..
 ```
 
 ```rust
-use agent_fs_server::config::BlobConfig;
+use mindmount_server::config::BlobConfig;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::types::{
     AbortIncompleteMultipartUpload, BucketLifecycleConfiguration, ExpirationStatus, LifecycleRule, LifecycleRuleFilter,
 };
 
-const RULE_ID: &str = "agent-fs-abort-incomplete-uploads";
+const RULE_ID: &str = "mindmount-abort-incomplete-uploads";
 const ABORT_AFTER_DAYS: i32 = 1;
 const NO_LIFECYCLE_CONFIGURATION: &str = "NoSuchLifecycleConfiguration";
 
@@ -3441,7 +3441,7 @@ mod commands;
 mod lifecycle;
 
 #[derive(Parser)]
-#[command(name = "agent-fs", about = "Multi-tenant file service for agents")]
+#[command(name = "mindmount", about = "Multi-tenant file service for agents")]
 struct Cli {
     #[command(flatten)]
     connection: commands::Connection,
@@ -3454,12 +3454,12 @@ Add `#[command(flatten)] File(commands::FileCommand)` as a variant of `Command`,
 
 ```rust
     Migrate {
-        #[arg(long, env = "AGENT_FS_MIGRATE_DATABASE_URL")]
+        #[arg(long, env = "MINDMOUNT_MIGRATE_DATABASE_URL")]
         database_url: String,
         /// Also install the abort-incomplete-multipart-uploads lifecycle rule (needs --config).
         #[arg(long)]
         s3_lifecycle: bool,
-        #[arg(long, env = "AGENT_FS_CONFIG")]
+        #[arg(long, env = "MINDMOUNT_CONFIG")]
         config: Option<PathBuf>,
     },
 ```
@@ -3470,7 +3470,7 @@ Match arms:
         Command::File(command) => commands::run(&cli.connection, command).await,
         Command::Migrate { database_url, s3_lifecycle, config } => {
             let pool = sqlx::PgPool::connect(&database_url).await?;
-            agent_fs_server::db::MIGRATOR.run(&pool).await?;
+            mindmount_server::db::MIGRATOR.run(&pool).await?;
             println!("migrations applied");
             if s3_lifecycle {
                 let config = Config::load(config.as_deref())?;
@@ -3499,19 +3499,19 @@ mod tests {
 
 - [ ] **Step 7: Verify the CLI**
 
-Run: `cargo test -p agent-fs-cli`
+Run: `cargo test -p mindmount-cli`
 Expected: `cli_definition_is_valid` and `only_a_missing_configuration_counts_as_no_rules` pass.
 
-Manual check, from `apps/agent-fs`:
+Manual check, from `apps/mindmount`:
 1. Run `docker compose up -d`.
-2. Run `cargo run -p agent-fs-cli -- put Cargo.toml /docs/cargo.toml`, then `ls /docs`, `cat /docs/cargo.toml`, `grep workspace /docs`, `log /docs -r`.
+2. Run `cargo run -p mindmount-cli -- put Cargo.toml /docs/cargo.toml`, then `ls /docs`, `cat /docs/cargo.toml`, `grep workspace /docs`, `log /docs -r`.
 3. Expected: each command prints the corresponding results, and `log` shows the `create` row.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): Rust client, CLI file commands, S3 lifecycle rule installer
+git add apps/mindmount
+git commit -m "feat(mindmount): Rust client, CLI file commands, S3 lifecycle rule installer
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3519,16 +3519,16 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 8: OpenAPI document, Prometheus metrics, OpenTelemetry tracing
 
 **Files:**
-- Modify: `crates/agent-fs-proto/Cargo.toml` (optional `openapi` feature), and every proto type (`ToSchema`)
-- Create: `crates/agent-fs-server/src/openapi.rs`, `src/telemetry.rs`; modify `src/lib.rs`, `src/app.rs`
+- Modify: `crates/mindmount-proto/Cargo.toml` (optional `openapi` feature), and every proto type (`ToSchema`)
+- Create: `crates/mindmount-server/src/openapi.rs`, `src/telemetry.rs`; modify `src/lib.rs`, `src/app.rs`
 - Modify: every handler in `src/api/*.rs` (add a `#[utoipa::path]` annotation)
-- Modify: `crates/agent-fs-cli/src/main.rs` (`telemetry::init_tracing`)
-- Create: `crates/agent-fs-server/tests/openapi.rs`
+- Modify: `crates/mindmount-cli/src/main.rs` (`telemetry::init_tracing`)
+- Create: `crates/mindmount-server/tests/openapi.rs`
 
 **Interfaces:**
 - Produces:
   - `GET /v1/openapi.json`: the OpenAPI 3.1 document listing all 29 operations below.
-  - `GET /metrics`: Prometheus text format, with `agent_fs_http_requests_total{method,route,status}` and `agent_fs_http_request_duration_seconds{method,route,status}`.
+  - `GET /metrics`: Prometheus text format, with `mindmount_http_requests_total{method,route,status}` and `mindmount_http_request_duration_seconds{method,route,status}`.
   - `telemetry::metrics_handle() -> &'static PrometheusHandle`: the recorder is installed once per process.
   - `telemetry::track_requests`: a middleware used as a `route_layer`, so `MatchedPath` is set.
   - `telemetry::init_tracing() -> anyhow::Result<Option<SdkTracerProvider>>`: a JSON-capable fmt layer, plus OTLP export when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
@@ -3562,17 +3562,17 @@ The 29 operations (method, path, handler):
 - [ ] **Step 1: Add dependencies**
 
 ```bash
-cd crates/agent-fs-proto && cargo add utoipa --optional --features chrono,uuid && cd ../..
-cd crates/agent-fs-server
+cd crates/mindmount-proto && cargo add utoipa --optional --features chrono,uuid && cd ../..
+cd crates/mindmount-server
 cargo add utoipa --features axum_extras,chrono,uuid
-cargo add agent-fs-proto --path ../agent-fs-proto --features openapi
+cargo add mindmount-proto --path ../mindmount-proto --features openapi
 cargo add metrics metrics-exporter-prometheus
 cargo add opentelemetry opentelemetry-otlp tracing-opentelemetry
 cargo add opentelemetry_sdk --features rt-tokio
 cd ../..
 ```
 
-In `crates/agent-fs-proto/Cargo.toml`, add:
+In `crates/mindmount-proto/Cargo.toml`, add:
 
 ```toml
 [features]
@@ -3612,14 +3612,14 @@ async fn metrics_count_requests_by_route() {
     let app = common::TestApp::spawn().await;
     app.root().put_text("/m.md", "x").await;
     let body = app.client.get(app.url("/metrics")).send().await.unwrap().text().await.unwrap();
-    assert!(body.contains("agent_fs_http_requests_total"));
+    assert!(body.contains("mindmount_http_requests_total"));
     assert!(body.contains(r#"route="/v1/files/{*path}""#));
 }
 ```
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test openapi`
+Run: `cargo test -p mindmount-server --test openapi`
 Expected: failures (`/v1/openapi.json` and `/metrics` return 404).
 
 - [ ] **Step 4: Derive schemas on the proto types**
@@ -3644,15 +3644,15 @@ Every handler in the table gets a `#[utoipa::path]` attribute. These three cover
            ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"),
            ("at_change" = Option<i64>, Query, description = "Read a snapshot")),
     responses((status = 200, description = "File content"), (status = 206, description = "Range"),
-              (status = 304), (status = 302), (status = 404, body = agent_fs_proto::error::ApiError)),
+              (status = 304), (status = 302), (status = 404, body = mindmount_proto::error::ApiError)),
     tag = "files"
 )]
 pub async fn get_file(/* unchanged */) -> AppResult<Response> { /* unchanged */ }
 
 #[utoipa::path(
     post, path = "/v1/move",
-    request_body = agent_fs_proto::api::MoveRequest,
-    responses((status = 200, body = agent_fs_proto::api::MoveResponse), (status = 409, body = agent_fs_proto::error::ApiError)),
+    request_body = mindmount_proto::api::MoveRequest,
+    responses((status = 200, body = mindmount_proto::api::MoveResponse), (status = 409, body = mindmount_proto::error::ApiError)),
     tag = "tree"
 )]
 pub async fn move_handler(/* unchanged */) -> AppResult<Json<MoveResponse>> { /* unchanged */ }
@@ -3662,7 +3662,7 @@ pub async fn move_handler(/* unchanged */) -> AppResult<Json<MoveResponse>> { /*
     params(("path" = String, Query), ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query),
            ("until" = Option<String>, Query), ("actor" = Option<String>, Query), ("op" = Option<String>, Query),
            ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
-    responses((status = 200, body = agent_fs_proto::api::ChangesResponse)),
+    responses((status = 200, body = mindmount_proto::api::ChangesResponse)),
     tag = "history"
 )]
 pub async fn changes_handler(/* unchanged */) -> AppResult<Json<ChangesResponse>> { /* unchanged */ }
@@ -3681,7 +3681,7 @@ use crate::api::{admin, batch, browse, files, history, search, tree_ops};
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "agent-fs", description = "Multi-tenant file service for agents"),
+    info(title = "mindmount", description = "Multi-tenant file service for agents"),
     paths(
         files::get_file, files::head_file, files::put_file, files::delete_file_handler,
         browse::stat, browse::list,
@@ -3718,11 +3718,11 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
-const REQUESTS_TOTAL: &str = "agent_fs_http_requests_total";
-const REQUEST_DURATION: &str = "agent_fs_http_request_duration_seconds";
+const REQUESTS_TOTAL: &str = "mindmount_http_requests_total";
+const REQUEST_DURATION: &str = "mindmount_http_request_duration_seconds";
 const DURATION_BUCKETS: [f64; 11] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
 const OTLP_ENDPOINT_ENV: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
-const SERVICE_NAME: &str = "agent-fs";
+const SERVICE_NAME: &str = "mindmount";
 const UNMATCHED_ROUTE: &str = "unmatched";
 
 static METRICS: OnceLock<PrometheusHandle> = OnceLock::new();
@@ -3802,7 +3802,7 @@ pub fn router(state: AppState) -> Router {
 In the CLI `main.rs`, replace the `tracing_subscriber::fmt()…init()` line with:
 
 ```rust
-    let tracer_provider = agent_fs_server::telemetry::init_tracing()?;
+    let tracer_provider = mindmount_server::telemetry::init_tracing()?;
 ```
 
 At the end of `main`, before returning, flush spans:
@@ -3817,19 +3817,19 @@ At the end of `main`, before returning, flush spans:
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test openapi && cargo test`
+Run: `cargo test -p mindmount-server --test openapi && cargo test`
 Expected: 2 openapi/metrics tests pass, and the whole suite passes.
 
 Manual check:
 1. From the repo root, run `docker compose -f docker-compose.infra.yaml up -d otel-collector` (OTLP HTTP on port 4318).
-2. From `apps/agent-fs`, run `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 cargo run -p agent-fs-cli -- serve --config agent-fs.example.toml`.
+2. From `apps/mindmount`, run `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 cargo run -p mindmount-cli -- serve --config mindmount.example.toml`.
 3. Expected: request spans appear in `docker compose -f docker-compose.infra.yaml logs otel-collector`.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "feat(agent-fs): OpenAPI document, Prometheus metrics, OTLP tracing
+git add apps/mindmount
+git commit -m "feat(mindmount): OpenAPI document, Prometheus metrics, OTLP tracing
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3837,10 +3837,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 9: Query-plan tests under row-level security
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/store/resolver.rs` (add `pub fn chain_sql() -> String`, used by `chain_rows` and `resolve_batch`)
-- Modify: `crates/agent-fs-server/src/store/files.rs` (add `pub const HAS_DESCENDANTS_SQL`, `pub const READ_CONTENT_SQL`, used by `has_descendants` and `read_inline_content`)
-- Modify: `crates/agent-fs-server/tests/common/mod.rs` (add `owner_raw`)
-- Create: `crates/agent-fs-server/tests/query_plans.rs`
+- Modify: `crates/mindmount-server/src/store/resolver.rs` (add `pub fn chain_sql() -> String`, used by `chain_rows` and `resolve_batch`)
+- Modify: `crates/mindmount-server/src/store/files.rs` (add `pub const HAS_DESCENDANTS_SQL`, `pub const READ_CONTENT_SQL`, used by `has_descendants` and `read_inline_content`)
+- Modify: `crates/mindmount-server/tests/common/mod.rs` (add `owner_raw`)
+- Create: `crates/mindmount-server/tests/query_plans.rs`
 
 **Interfaces:**
 - Produces:
@@ -3866,7 +3866,7 @@ pub const HAS_DESCENDANTS_SQL: &str =
 pub const READ_CONTENT_SQL: &str = "SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2";
 ```
 
-Use them in `has_descendants` and `read_inline_content`. Run `cargo test -p agent-fs-server`; behaviour is unchanged.
+Use them in `has_descendants` and `read_inline_content`. Run `cargo test -p mindmount-server`; behaviour is unchanged.
 
 Add to `TestApp` in `tests/common/mod.rs`:
 
@@ -3886,13 +3886,13 @@ Add to `TestApp` in `tests/common/mod.rs`:
 ```rust
 mod common;
 
-use agent_fs_proto::path::FsPath;
-use agent_fs_server::store::files::{HAS_DESCENDANTS_SQL, READ_CONTENT_SQL};
-use agent_fs_server::store::history::CHANGES_SQL;
-use agent_fs_server::store::listing::{EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL};
-use agent_fs_server::store::moves::{LINKS_INTO_SUBTREE_SQL, LINKS_IN_SUBTREE_SQL};
-use agent_fs_server::store::resolver::chain_sql;
-use agent_fs_server::store::search::SCOPES_SQL;
+use mindmount_proto::path::FsPath;
+use mindmount_server::store::files::{HAS_DESCENDANTS_SQL, READ_CONTENT_SQL};
+use mindmount_server::store::history::CHANGES_SQL;
+use mindmount_server::store::listing::{EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL};
+use mindmount_server::store::moves::{LINKS_INTO_SUBTREE_SQL, LINKS_IN_SUBTREE_SQL};
+use mindmount_server::store::resolver::chain_sql;
+use mindmount_server::store::search::SCOPES_SQL;
 use common::TestApp;
 use serde_json::Value;
 use sqlx::postgres::PgArguments;
@@ -4007,7 +4007,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
 
 - [ ] **Step 3: Run the test**
 
-Run: `cargo test -p agent-fs-server --test query_plans -- --nocapture`
+Run: `cargo test -p mindmount-server --test query_plans -- --nocapture`
 Expected: PASS.
 
 If `changes` with `recursive = true` plans a `Seq Scan`, the four-way `OR` in `CHANGES_SQL` defeated the planner. Rewrite `CHANGES_SQL` as a `UNION` of the `path` branch and the `old_path` branch. Each branch keeps all the other filters and its own `ORDER BY c.id DESC LIMIT $12`. Then apply an outer `ORDER BY id DESC LIMIT $12`, and run Task 4's tests again. Fix any other failing query the same way: make every indexed comparison a parameter or column comparison, per the index rule. Never relax the test.
@@ -4015,8 +4015,8 @@ If `changes` with `recursive = true` plans a `Seq Scan`, the four-way `OR` in `C
 - [ ] **Step 4: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "test(agent-fs): EXPLAIN guards for hot queries under row-level security
+git add apps/mindmount
+git commit -m "test(mindmount): EXPLAIN guards for hot queries under row-level security
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4026,14 +4026,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 10: Benchmark harness, CI workflow, README
 
 **Files:**
-- Create: `crates/agent-fs-server/tests/bench.rs` (`#[ignore]`)
-- Create: `.github/workflows/agent-fs.yml` (repo root)
-- Create: `apps/agent-fs/README.md`
+- Create: `crates/mindmount-server/tests/bench.rs` (`#[ignore]`)
+- Create: `.github/workflows/mindmount.yml` (repo root)
+- Create: `apps/mindmount/README.md`
 
 **Interfaces:**
 - Produces:
-  - `cargo test -p agent-fs-server --test bench -- --ignored --nocapture` prints a p50/p99 table and asserts the spec's targets.
-  - CI runs `fmt --check`, `clippy -D warnings`, `test` and `docker build` on pushes that touch `apps/agent-fs/**`.
+  - `cargo test -p mindmount-server --test bench -- --ignored --nocapture` prints a p50/p99 table and asserts the spec's targets.
+  - CI runs `fmt --check`, `clippy -D warnings`, `test` and `docker build` on pushes that touch `apps/mindmount/**`.
   - The README covers quickstart, auth, configuration, production setup, and concepts.
 
 Spec targets (measured over loopback HTTP, which adds well under 1 ms):
@@ -4054,7 +4054,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use agent_fs_proto::api::{GrepOutput, GrepRequest, WriteBatchItem, WriteBatchRequest};
+use mindmount_proto::api::{GrepOutput, GrepRequest, WriteBatchItem, WriteBatchRequest};
 use common::{Actor, TestApp, p};
 use reqwest::Method;
 
@@ -4089,7 +4089,7 @@ fn doc_path(i: usize) -> String {
 }
 
 #[tokio::test]
-#[ignore = "benchmark: cargo test -p agent-fs-server --test bench -- --ignored --nocapture"]
+#[ignore = "benchmark: cargo test -p mindmount-server --test bench -- --ignored --nocapture"]
 async fn server_side_targets() {
     let app = TestApp::spawn().await;
     app.owner_sql(&format!(
@@ -4154,21 +4154,21 @@ async fn server_side_targets() {
 }
 ```
 
-Run: `cargo test -p agent-fs-server --test bench -- --ignored --nocapture`
+Run: `cargo test -p mindmount-server --test bench -- --ignored --nocapture`
 Expected: the table prints and every assertion passes. If a target fails, `EXPLAIN` the slow query as the RLS role (Task 9's helper) before changing any code.
 
 - [ ] **Step 2: Add the CI workflow**
 
-`.github/workflows/agent-fs.yml` (repo root):
+`.github/workflows/mindmount.yml` (repo root):
 
 ```yaml
-name: agent-fs
+name: mindmount
 
 on:
   push:
     paths:
-      - "apps/agent-fs/**"
-      - ".github/workflows/agent-fs.yml"
+      - "apps/mindmount/**"
+      - ".github/workflows/mindmount.yml"
     branches-ignore:
       - main
 
@@ -4177,7 +4177,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     defaults:
       run:
-        working-directory: apps/agent-fs
+        working-directory: apps/mindmount
     steps:
       - uses: actions/checkout@v6
 
@@ -4187,7 +4187,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/agent-fs
+          workspaces: apps/mindmount
 
       - name: Format
         run: cargo fmt --all --check
@@ -4199,17 +4199,17 @@ jobs:
         run: cargo test
 
       - name: Docker image
-        run: docker build -t agent-fs:ci .
+        run: docker build -t mindmount:ci .
 ```
 
 `cargo test` needs Docker for testcontainers; GitHub's Ubuntu runners have it.
 
 - [ ] **Step 3: Write the README**
 
-`apps/agent-fs/README.md`:
+`apps/mindmount/README.md`:
 
 ````markdown
-# agent-fs
+# mindmount
 
 A multi-tenant file service for AI agents. Files, folders, and links live in Postgres and
 S3-compatible storage behind one HTTP API that enforces per-path permissions, keeps an audit
@@ -4218,23 +4218,23 @@ log of every change, and snapshots content where you ask it to.
 ## Quickstart
 
 ```bash
-docker compose up -d                       # postgres, s3mock, migrations, agent-fs (open mode)
+docker compose up -d                       # postgres, s3mock, migrations, mindmount (open mode)
 curl -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
 curl localhost:7070/v1/files/docs/cargo.toml
 curl 'localhost:7070/v1/list?path=/docs'
 ```
 
-Open mode (`AGENT_FS_AUTH_MODE=none`) is for local use only: requests without identity
+Open mode (`MINDMOUNT_AUTH_MODE=none`) is for local use only: requests without identity
 headers run as root in the `default` tenant.
 
 ## Authentication
 
-agent-fs stores no users. It trusts JWTs from the issuers you configure:
+mindmount stores no users. It trusts JWTs from the issuers you configure:
 
 ```toml
 [[auth.issuers]]
 issuer = "https://app.example.com"
-audience = "agent-fs"
+audience = "mindmount"
 jwks_url = "https://app.example.com/.well-known/jwks.json"   # or public_key_file = "issuer.pub"
 ```
 
@@ -4244,8 +4244,8 @@ optional `paths` (prefixes the token is limited to). Allowed algorithms: EdDSA, 
 For development:
 
 ```bash
-agent-fs keys generate --out ./dev-keys
-agent-fs token mint --key ./dev-keys/issuer.key --tenant demo --sub alice --scope "fs:read fs:write"
+mindmount keys generate --out ./dev-keys
+mindmount token mint --key ./dev-keys/issuer.key --tenant demo --sub alice --scope "fs:read fs:write"
 ```
 
 ## Concepts
@@ -4263,23 +4263,23 @@ The full API is served at `/v1/openapi.json`.
 
 ## Configuration
 
-`agent-fs serve --config agent-fs.toml`; every key can be overridden with `AGENT_FS_*` env
-vars (`__` separates nested keys, e.g. `AGENT_FS_BLOBS__BUCKET`). See `agent-fs.example.toml`.
+`mindmount serve --config mindmount.toml`; every key can be overridden with `MINDMOUNT_*` env
+vars (`__` separates nested keys, e.g. `MINDMOUNT_BLOBS__BUCKET`). See `mindmount.example.toml`.
 
 ## Production setup
 
 1. **Database roles.** Run migrations as an owner role:
-   `agent-fs migrate --database-url postgres://owner@…`. The migration creates the
-   `agent_fs_app` group role. Create the server's login role as a member — it must *not* own
+   `mindmount migrate --database-url postgres://owner@…`. The migration creates the
+   `mindmount_app` group role. Create the server's login role as a member — it must *not* own
    the tables, or row-level security does not apply:
 
    ```sql
-   CREATE ROLE agent_fs_server LOGIN PASSWORD '…' IN ROLE agent_fs_app;
+   CREATE ROLE mindmount_server LOGIN PASSWORD '…' IN ROLE mindmount_app;
    ```
 
 2. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
-   `agent-fs migrate --database-url … --s3-lifecycle --config agent-fs.toml`.
+   `mindmount migrate --database-url … --s3-lifecycle --config mindmount.toml`.
 
 3. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at a
    time holds the Postgres advisory lock that elects the runner.
@@ -4291,18 +4291,18 @@ vars (`__` separates nested keys, e.g. `AGENT_FS_BLOBS__BUCKET`). See `agent-fs.
 
 ```bash
 cargo test                                                     # needs Docker (testcontainers)
-cargo test -p agent-fs-server --test bench -- --ignored --nocapture   # benchmark
+cargo test -p mindmount-server --test bench -- --ignored --nocapture   # benchmark
 ```
 ````
 
 - [ ] **Step 4: Verify and commit**
 
-Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test && docker build -t agent-fs:local .`
+Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test && docker build -t mindmount:local .`
 Expected: all green, and the image builds.
 
 ```bash
-git add apps/agent-fs .github/workflows/agent-fs.yml
-git commit -m "chore(agent-fs): benchmark harness, CI workflow, README
+git add apps/mindmount .github/workflows/mindmount.yml
+git commit -m "chore(mindmount): benchmark harness, CI workflow, README
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -4312,8 +4312,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 11: Tenant-isolation and concurrency suites
 
 **Files:**
-- Create: `crates/agent-fs-server/tests/isolation.rs`, `crates/agent-fs-server/tests/concurrency.rs`
-- Modify: `crates/agent-fs-server/tests/common/mod.rs`: add `TestApp::as_tenant(&self, tenant: &str) -> Actor`, for root in another tenant. `Actor` gets a `tenant: Option<String>` override, used by `request`.
+- Create: `crates/mindmount-server/tests/isolation.rs`, `crates/mindmount-server/tests/concurrency.rs`
+- Modify: `crates/mindmount-server/tests/common/mod.rs`: add `TestApp::as_tenant(&self, tenant: &str) -> Actor`, for root in another tenant. `Actor` gets a `tenant: Option<String>` override, used by `request`.
 
 **Interfaces:**
 - Consumes: every endpoint from Plans 1–3, `assert_carrier_invariant`, the dev JWT minting from Plan 1.
@@ -4337,13 +4337,13 @@ In `tests/common/mod.rs`, give `Actor` a field `tenant: Option<String>`. In `req
 ```rust
 mod common;
 
-use agent_fs_proto::api::{
+use mindmount_proto::api::{
     GlobRequest, GlobResponse, LookupRequest, LookupResponse, PutAnchorRequest, ReadableIdsResponse, RestoreRequest,
     VersionsResponse,
 };
-use agent_fs_proto::types::{EntryMeta, ListResponse};
-use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
-use agent_fs_server::config::{AuthMode, IssuerConfig};
+use mindmount_proto::types::{EntryMeta, ListResponse};
+use mindmount_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
+use mindmount_server::config::{AuthMode, IssuerConfig};
 use common::{Actor, TestApp, link, p};
 use reqwest::Method;
 
@@ -4391,13 +4391,13 @@ async fn another_tenant_reaches_nothing_through_any_endpoint() {
 #[tokio::test]
 async fn jwt_tenant_cannot_be_overridden_by_headers() {
     let keys = generate_keypair();
-    let key_file = std::env::temp_dir().join(format!("agent-fs-{}.pub", uuid::Uuid::new_v4()));
+    let key_file = std::env::temp_dir().join(format!("mindmount-{}.pub", uuid::Uuid::new_v4()));
     std::fs::write(&key_file, &keys.public_pem).unwrap();
     let app = TestApp::spawn_with(|config| {
         config.auth.mode = AuthMode::Jwt;
         config.auth.issuers = vec![IssuerConfig {
             issuer: "test".into(),
-            audience: "agent-fs".into(),
+            audience: "mindmount".into(),
             jwks_url: None,
             public_key_file: Some(key_file.clone()),
             hs256_secret_env: None,
@@ -4407,7 +4407,7 @@ async fn jwt_tenant_cannot_be_overridden_by_headers() {
     let token = |tenant: &str| {
         mint_token(&keys.private_pem, &TokenRequest {
             issuer: "test".into(),
-            audience: "agent-fs".into(),
+            audience: "mindmount".into(),
             tenant: tenant.into(),
             subject: "u".into(),
             groups: vec![],
@@ -4420,7 +4420,7 @@ async fn jwt_tenant_cannot_be_overridden_by_headers() {
     let a = token("tenant-a");
     let b = token("tenant-b");
     app.client.put(app.url("/v1/files/x.md")).bearer_auth(&a).body("a").send().await.unwrap();
-    let sneaky = app.client.get(app.url("/v1/files/x.md")).bearer_auth(&b).header("x-agent-fs-tenant", "tenant-a")
+    let sneaky = app.client.get(app.url("/v1/files/x.md")).bearer_auth(&b).header("x-mindmount-tenant", "tenant-a")
         .send().await.unwrap();
     assert_eq!(sneaky.status(), 404);
     let unauthenticated = app.client.get(app.url("/v1/files/x.md")).send().await.unwrap();
@@ -4435,8 +4435,8 @@ async fn jwt_tenant_cannot_be_overridden_by_headers() {
 ```rust
 mod common;
 
-use agent_fs_proto::api::{AclEntry, MoveRequest, PrincipalType, SetAclRequest};
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::api::{AclEntry, MoveRequest, PrincipalType, SetAclRequest};
+use mindmount_proto::path::FsPath;
 use common::{Actor, TestApp, assert_carrier_invariant, link, p};
 use futures::future::join_all;
 use reqwest::Method;
@@ -4555,14 +4555,14 @@ async fn acl_changes_during_writes_keep_invariant_six() {
 
 - [ ] **Step 4: Run the suites**
 
-Run: `cargo test -p agent-fs-server --test isolation --test concurrency`
-Expected: 2 + 5 tests pass. Run the concurrency suite several times (`for i in 1 2 3 4 5; do cargo test -p agent-fs-server --test concurrency || break; done`); it must never flake.
+Run: `cargo test -p mindmount-server --test isolation --test concurrency`
+Expected: 2 + 5 tests pass. Run the concurrency suite several times (`for i in 1 2 3 4 5; do cargo test -p mindmount-server --test concurrency || break; done`); it must never flake.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add apps/agent-fs
-git commit -m "test(agent-fs): tenant isolation and concurrency suites
+git add apps/mindmount
+git commit -m "test(mindmount): tenant isolation and concurrency suites
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```

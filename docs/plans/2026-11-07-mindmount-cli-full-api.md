@@ -2,20 +2,20 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** The `agent-fs` CLI covers every `/v1` route except `write-batch` and `read-batch`, and every API command can print the server's JSON with a global `--json`.
+**Goal:** The `mindmount` CLI covers every `/v1` route except `write-batch` and `read-batch`, and every API command can print the server's JSON with a global `--json`.
 
-**Architecture:** `agent-fs-client` gains one typed method per missing route. In the CLI, every API command produces a value that is `Serialize` and implements a CLI trait `Text`; one `Printer` (the only reader of `--json`) prints it as JSON or as text. `cat` is the one command that streams bytes in text mode. Commands are split by family into `commands/{files,search,history,admin}.rs`, each a clap `Subcommand` enum flattened into the top-level `Command`.
+**Architecture:** `mindmount-client` gains one typed method per missing route. In the CLI, every API command produces a value that is `Serialize` and implements a CLI trait `Text`; one `Printer` (the only reader of `--json`) prints it as JSON or as text. `cat` is the one command that streams bytes in text mode. Commands are split by family into `commands/{files,search,history,admin}.rs`, each a clap `Subcommand` enum flattened into the top-level `Command`.
 
-**Tech Stack:** Rust 2024, clap 4 (derive), reqwest 0.13 (through `agent-fs-client`), serde/serde_json, base64 0.22, tokio; tests with `agent-fs-testkit` (Postgres and S3 in testcontainers, needs Docker).
+**Tech Stack:** Rust 2024, clap 4 (derive), reqwest 0.13 (through `mindmount-client`), serde/serde_json, base64 0.22, tokio; tests with `mindmount-testkit` (Postgres and S3 in testcontainers, needs Docker).
 
-**Spec:** `docs/specs/2026-11-06-agent-fs-cli-design.md`. Read it before starting a task; this plan argues from it.
+**Spec:** `docs/specs/2026-11-06-mindmount-cli-design.md`. Read it before starting a task; this plan argues from it.
 
 ## Global Constraints
 
 - Run every command from the repo root. Tests need Docker (testcontainers).
 - **Never run two `cargo test` at once.** Wait for a long run with a background run and its completion notice, not `pgrep` loops.
 - Every task leaves the workspace green: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and the tests the task names. Task 8 runs `cargo test --workspace` and `docker/dev/linux-check.sh`.
-- No wire or API behaviour change on the server. Moving `TreeQuery`/`VersionsQuery` into `agent-fs-proto` keeps their field names and query-string shape.
+- No wire or API behaviour change on the server. Moving `TreeQuery`/`VersionsQuery` into `mindmount-proto` keeps their field names and query-string shape.
 - `--json` changes only the printing, never which requests a command sends.
 - `--json` output: one compact JSON document per run (`serde_json::to_writer`), then `\n`.
 - Exit codes: 0 success; 1 a request or I/O error; 2 a usage error (clap's text, also with `--json`).
@@ -31,22 +31,22 @@
 
 | File | Responsibility |
 |---|---|
-| `crates/agent-fs-proto/src/wire.rs` | + `PathQuery`, `TreeQuery`, `VersionsQuery` (query-string shapes shared by server and client) |
-| `crates/agent-fs-server/src/api/search.rs`, `history.rs` | use the proto query types instead of local copies |
-| `crates/agent-fs-client/src/endpoints/admin.rs` (new) | ACL, readable ids, anchors, links, tenant settings |
-| `crates/agent-fs-client/src/endpoints/{files,history,search,tree,batch}.rs` | `read_at`; `versions`, `restore`; `tree`; `delete_folder`, `set_metadata`; `lookup` |
-| `crates/agent-fs-server/tests/it/client_routes.rs` (new) | client methods against a real server |
-| `crates/agent-fs-cli/src/output.rs` (new) | `Text`, `Output`, `Printer`, `Done`, `Reported`, error printing |
-| `crates/agent-fs-cli/src/commands/mod.rs` | `Connection`, `Run`, `Respond`, shared helpers |
-| `crates/agent-fs-cli/src/commands/files.rs` (new) | `ls stat tree cat put edit mv rm meta lookup` |
-| `crates/agent-fs-cli/src/commands/cat.rs` (new) | `cat` streaming and its JSON object |
-| `crates/agent-fs-cli/src/commands/search.rs` (new) | `grep glob` |
-| `crates/agent-fs-cli/src/commands/history.rs` (new) | `log versions restore` |
-| `crates/agent-fs-cli/src/commands/admin.rs` (new) | `ln acl anchor settings` |
-| `crates/agent-fs-cli/src/commands/acl_entry.rs` (new) | `user:bob=rw` parsing |
-| `crates/agent-fs-cli/src/commands/settings.rs` (new) | `key=value` parsing and merging |
-| `crates/agent-fs-cli/src/main.rs` | `--json`, dispatch, exit codes |
-| `crates/agent-fs-cli/tests/it/` (new) | end-to-end: the built binary against a testkit server |
+| `crates/mindmount-proto/src/wire.rs` | + `PathQuery`, `TreeQuery`, `VersionsQuery` (query-string shapes shared by server and client) |
+| `crates/mindmount-server/src/api/search.rs`, `history.rs` | use the proto query types instead of local copies |
+| `crates/mindmount-client/src/endpoints/admin.rs` (new) | ACL, readable ids, anchors, links, tenant settings |
+| `crates/mindmount-client/src/endpoints/{files,history,search,tree,batch}.rs` | `read_at`; `versions`, `restore`; `tree`; `delete_folder`, `set_metadata`; `lookup` |
+| `crates/mindmount-server/tests/it/client_routes.rs` (new) | client methods against a real server |
+| `crates/mindmount-cli/src/output.rs` (new) | `Text`, `Output`, `Printer`, `Done`, `Reported`, error printing |
+| `crates/mindmount-cli/src/commands/mod.rs` | `Connection`, `Run`, `Respond`, shared helpers |
+| `crates/mindmount-cli/src/commands/files.rs` (new) | `ls stat tree cat put edit mv rm meta lookup` |
+| `crates/mindmount-cli/src/commands/cat.rs` (new) | `cat` streaming and its JSON object |
+| `crates/mindmount-cli/src/commands/search.rs` (new) | `grep glob` |
+| `crates/mindmount-cli/src/commands/history.rs` (new) | `log versions restore` |
+| `crates/mindmount-cli/src/commands/admin.rs` (new) | `ln acl anchor settings` |
+| `crates/mindmount-cli/src/commands/acl_entry.rs` (new) | `user:bob=rw` parsing |
+| `crates/mindmount-cli/src/commands/settings.rs` (new) | `key=value` parsing and merging |
+| `crates/mindmount-cli/src/main.rs` | `--json`, dispatch, exit codes |
+| `crates/mindmount-cli/tests/it/` (new) | end-to-end: the built binary against a testkit server |
 | `README.md` | "CLI" section |
 
 ---
@@ -54,12 +54,12 @@
 ### Task 1: Shared query types and the client's read methods
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/wire.rs` (after `ChangesQuery`, ~line 69)
-- Modify: `crates/agent-fs-server/src/api/search.rs:15-21` (delete local `TreeQuery`)
-- Modify: `crates/agent-fs-server/src/api/history.rs:49-53` (delete local `VersionsQuery`)
-- Create: `crates/agent-fs-client/src/endpoints/admin.rs`
-- Modify: `crates/agent-fs-client/src/endpoints/{mod,files,history,search,batch}.rs`
-- Create: `crates/agent-fs-server/tests/it/client_routes.rs`; Modify: `crates/agent-fs-server/tests/it/main.rs` (add `mod client_routes;`)
+- Modify: `crates/mindmount-proto/src/wire.rs` (after `ChangesQuery`, ~line 69)
+- Modify: `crates/mindmount-server/src/api/search.rs:15-21` (delete local `TreeQuery`)
+- Modify: `crates/mindmount-server/src/api/history.rs:49-53` (delete local `VersionsQuery`)
+- Create: `crates/mindmount-client/src/endpoints/admin.rs`
+- Modify: `crates/mindmount-client/src/endpoints/{mod,files,history,search,batch}.rs`
+- Create: `crates/mindmount-server/tests/it/client_routes.rs`; Modify: `crates/mindmount-server/tests/it/main.rs` (add `mod client_routes;`)
 
 **Interfaces:**
 - Produces (proto `wire`):
@@ -81,7 +81,7 @@
 
 - [ ] **Step 1: Add the query types to proto with a serialization test**
 
-In `crates/agent-fs-proto/src/wire.rs`, add `use uuid::Uuid;` to the imports and, after `ChangesQuery`:
+In `crates/mindmount-proto/src/wire.rs`, add `use uuid::Uuid;` to the imports and, after `ChangesQuery`:
 
 ```rust
 /// The `?path=` query of the routes that take only a path (`GET /v1/acl`, the `DELETE`s of
@@ -124,31 +124,31 @@ fn tree_query_leaves_out_unset_limits() {
 
 - [ ] **Step 2: Run it**
 
-Run: `cargo test -p agent-fs-proto wire::tests`
+Run: `cargo test -p mindmount-proto wire::tests`
 Expected: PASS (serde_urlencoded skips `None`). If it fails because `None` is written as an empty value, add `#[serde(skip_serializing_if = "Option::is_none")]` to the three `Option` fields of `TreeQuery` and the two of `VersionsQuery`, and re-run.
 
 - [ ] **Step 3: Point the server at the proto types**
 
-In `crates/agent-fs-server/src/api/search.rs`, delete the local `TreeQuery` struct (lines 15-21) and add `use agent_fs_proto::wire::TreeQuery;`. Remove `use serde::Deserialize;` if nothing else uses it.
-In `crates/agent-fs-server/src/api/history.rs`, delete the local `VersionsQuery` (lines 49-53, keep nothing of it) and change the import to `use agent_fs_proto::wire::{ChangesQuery, VersionsQuery};`. Remove now-unused imports (`serde::Deserialize`, `uuid::Uuid`) only if the compiler reports them unused.
+In `crates/mindmount-server/src/api/search.rs`, delete the local `TreeQuery` struct (lines 15-21) and add `use mindmount_proto::wire::TreeQuery;`. Remove `use serde::Deserialize;` if nothing else uses it.
+In `crates/mindmount-server/src/api/history.rs`, delete the local `VersionsQuery` (lines 49-53, keep nothing of it) and change the import to `use mindmount_proto::wire::{ChangesQuery, VersionsQuery};`. Remove now-unused imports (`serde::Deserialize`, `uuid::Uuid`) only if the compiler reports them unused.
 
-Run: `cargo build -p agent-fs-server && cargo test -p agent-fs-server --test openapi`
+Run: `cargo build -p mindmount-server && cargo test -p mindmount-server --test openapi`
 Expected: builds; the OpenAPI test passes unchanged (the `params(...)` attributes, not the structs, describe the query).
 
 - [ ] **Step 4: Write the failing client tests**
 
-Create `crates/agent-fs-server/tests/it/client_routes.rs`:
+Create `crates/mindmount-server/tests/it/client_routes.rs`:
 
 ```rust
 //! The client's methods for the routes beyond files and search, against a real server.
 
 use crate::common;
 
-use agent_fs_client::{Auth, Client};
-use agent_fs_proto::api::{LookupRequest, PrincipalType};
-use agent_fs_proto::error::ErrorCode;
-use agent_fs_proto::types::NodeKind;
-use agent_fs_proto::wire::TreeQuery;
+use mindmount_client::{Auth, Client};
+use mindmount_proto::api::{LookupRequest, PrincipalType};
+use mindmount_proto::error::ErrorCode;
+use mindmount_proto::types::NodeKind;
+use mindmount_proto::wire::TreeQuery;
 use common::{TestApp, p};
 
 fn root(app: &TestApp) -> Client {
@@ -250,22 +250,22 @@ async fn readable_ids_is_everything_for_root() {
 async fn tenant_settings_start_with_no_overrides() {
     let app = TestApp::spawn().await;
     let settings = root(&app).tenant_settings().await.unwrap();
-    assert_eq!(settings, agent_fs_proto::api::TenantSettings::default());
+    assert_eq!(settings, mindmount_proto::api::TenantSettings::default());
 }
 ```
 
 A successful `read_at` needs snapshots, which need `put_anchor` (Task 2); Task 2's restore test covers it.
 
-Add `mod client_routes;` to `crates/agent-fs-server/tests/it/main.rs` next to `mod client;`.
+Add `mod client_routes;` to `crates/mindmount-server/tests/it/main.rs` next to `mod client;`.
 
 - [ ] **Step 5: Run them to see them fail**
 
-Run: `cargo test -p agent-fs-server --test it client_routes`
+Run: `cargo test -p mindmount-server --test it client_routes`
 Expected: compile errors: no method `tree`, `versions`, `lookup`, `read_at`, `acl`, `readable_ids`, `tenant_settings` on `Client`.
 
 - [ ] **Step 6: Implement the read methods**
 
-`crates/agent-fs-client/src/endpoints/search.rs` — add to the imports `TreeResponse` and `agent_fs_proto::wire::TreeQuery`, and to the impl:
+`crates/mindmount-client/src/endpoints/search.rs` — add to the imports `TreeResponse` and `mindmount_proto::wire::TreeQuery`, and to the impl:
 
 ```rust
     pub async fn tree(&self, query: &TreeQuery) -> Result<TreeResponse> {
@@ -274,7 +274,7 @@ Expected: compile errors: no method `tree`, `versions`, `lookup`, `read_at`, `ac
     }
 ```
 
-`crates/agent-fs-client/src/endpoints/history.rs` — import `VersionsResponse` and `VersionsQuery`, add:
+`crates/mindmount-client/src/endpoints/history.rs` — import `VersionsResponse` and `VersionsQuery`, add:
 
 ```rust
     /// The file's snapshots, newest first. Empty when no anchor above it keeps snapshots.
@@ -288,7 +288,7 @@ Expected: compile errors: no method `tree`, `versions`, `lookup`, `read_at`, `ac
     }
 ```
 
-`crates/agent-fs-client/src/endpoints/batch.rs` — import `LookupRequest, LookupResponse`, add:
+`crates/mindmount-client/src/endpoints/batch.rs` — import `LookupRequest, LookupResponse`, add:
 
 ```rust
     pub async fn lookup(&self, request: &LookupRequest) -> Result<LookupResponse> {
@@ -297,7 +297,7 @@ Expected: compile errors: no method `tree`, `versions`, `lookup`, `read_at`, `ac
     }
 ```
 
-`crates/agent-fs-client/src/endpoints/files.rs` — replace `read_response` with a shared private helper and add `read_at`:
+`crates/mindmount-client/src/endpoints/files.rs` — replace `read_response` with a shared private helper and add `read_at`:
 
 ```rust
     /// The checked response, for streaming a file with `bytes_stream()`. Returns once the
@@ -325,12 +325,12 @@ Expected: compile errors: no method `tree`, `versions`, `lookup`, `read_at`, `ac
 
 (Keep the body of the old `read_response` exactly as it was inside `stream_from`; only the URL becomes a parameter.)
 
-Create `crates/agent-fs-client/src/endpoints/admin.rs`:
+Create `crates/mindmount-client/src/endpoints/admin.rs`:
 
 ```rust
-use agent_fs_proto::api::{AclResponse, ReadableIdsResponse, TenantSettings};
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::wire::{PathQuery, routes};
+use mindmount_proto::api::{AclResponse, ReadableIdsResponse, TenantSettings};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::wire::{PathQuery, routes};
 use reqwest::Method;
 
 use crate::error::Result;
@@ -361,11 +361,11 @@ impl Client {
 }
 ```
 
-Add `mod admin;` to `crates/agent-fs-client/src/endpoints/mod.rs`.
+Add `mod admin;` to `crates/mindmount-client/src/endpoints/mod.rs`.
 
 - [ ] **Step 7: Run the tests**
 
-Run: `cargo test -p agent-fs-server --test it client_routes`
+Run: `cargo test -p mindmount-server --test it client_routes`
 Expected: all PASS. If `tree_walks_the_folder_breadth_first` disagrees on implicit folder entries, print `tree.entries` and match the server's documented order (breadth-first, name order) rather than changing the server.
 
 - [ ] **Step 8: Lint and commit**
@@ -373,12 +373,12 @@ Expected: all PASS. If `tree_walks_the_folder_breadth_first` disagrees on implic
 Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings`
 
 ```bash
-git add crates/agent-fs-proto/src/wire.rs crates/agent-fs-server/src/api/search.rs \
-  crates/agent-fs-server/src/api/history.rs crates/agent-fs-client/src/endpoints/admin.rs \
-  crates/agent-fs-client/src/endpoints/mod.rs crates/agent-fs-client/src/endpoints/files.rs \
-  crates/agent-fs-client/src/endpoints/history.rs crates/agent-fs-client/src/endpoints/search.rs \
-  crates/agent-fs-client/src/endpoints/batch.rs crates/agent-fs-server/tests/it/client_routes.rs \
-  crates/agent-fs-server/tests/it/main.rs
+git add crates/mindmount-proto/src/wire.rs crates/mindmount-server/src/api/search.rs \
+  crates/mindmount-server/src/api/history.rs crates/mindmount-client/src/endpoints/admin.rs \
+  crates/mindmount-client/src/endpoints/mod.rs crates/mindmount-client/src/endpoints/files.rs \
+  crates/mindmount-client/src/endpoints/history.rs crates/mindmount-client/src/endpoints/search.rs \
+  crates/mindmount-client/src/endpoints/batch.rs crates/mindmount-server/tests/it/client_routes.rs \
+  crates/mindmount-server/tests/it/main.rs
 git commit -m "feat(client): tree, versions, lookup, read_at, acl, readable ids and settings reads
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -389,8 +389,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 2: The client's write methods
 
 **Files:**
-- Modify: `crates/agent-fs-client/src/endpoints/admin.rs`, `history.rs`, `tree.rs`
-- Test: `crates/agent-fs-server/tests/it/client_routes.rs`
+- Modify: `crates/mindmount-client/src/endpoints/admin.rs`, `history.rs`, `tree.rs`
+- Test: `crates/mindmount-server/tests/it/client_routes.rs`
 
 **Interfaces:**
 - Consumes: Task 1's `PathQuery`, `path_query`, `read_at`, `versions`, `acl`.
@@ -410,7 +410,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `crates/agent-fs-server/tests/it/client_routes.rs` (extend the imports with `AclEntry, CreateLinkRequest, PutAnchorRequest, RestoreRequest, SetAclRequest, SetMetadataRequest, TenantSettings` and add `use futures::StreamExt;`):
+Append to `crates/mindmount-server/tests/it/client_routes.rs` (extend the imports with `AclEntry, CreateLinkRequest, PutAnchorRequest, RestoreRequest, SetAclRequest, SetMetadataRequest, TenantSettings` and add `use futures::StreamExt;`):
 
 ```rust
 async fn snapshotted(fs: &Client, folder: &str) {
@@ -572,12 +572,12 @@ async fn set_tenant_settings_replaces_and_returns_them() {
 
 - [ ] **Step 2: Run to see them fail**
 
-Run: `cargo test -p agent-fs-server --test it client_routes`
+Run: `cargo test -p mindmount-server --test it client_routes`
 Expected: compile errors for the ten missing methods.
 
 - [ ] **Step 3: Implement**
 
-`crates/agent-fs-client/src/endpoints/history.rs` — import `RestoreRequest`, `EntryMeta`; add:
+`crates/mindmount-client/src/endpoints/history.rs` — import `RestoreRequest`, `EntryMeta`; add:
 
 ```rust
     /// Writes a snapshot back (`change_id`), to its file's path or `request.path`.
@@ -587,7 +587,7 @@ Expected: compile errors for the ten missing methods.
     }
 ```
 
-`crates/agent-fs-client/src/endpoints/tree.rs` — import `DeleteFolderRequest, DeleteFolderResponse, SetMetadataRequest`; add:
+`crates/mindmount-client/src/endpoints/tree.rs` — import `DeleteFolderRequest, DeleteFolderResponse, SetMetadataRequest`; add:
 
 ```rust
     /// Deletes the folder and everything under it in one request.
@@ -603,7 +603,7 @@ Expected: compile errors for the ten missing methods.
     }
 ```
 
-`crates/agent-fs-client/src/endpoints/admin.rs` — extend imports (`CreateLinkRequest, PutAnchorRequest, SetAclRequest`, `EntryMeta`) and add:
+`crates/mindmount-client/src/endpoints/admin.rs` — extend imports (`CreateLinkRequest, PutAnchorRequest, SetAclRequest`, `EntryMeta`) and add:
 
 ```rust
     /// Replaces the entries of `request.path`, making it a carrier.
@@ -650,7 +650,7 @@ Expected: compile errors for the ten missing methods.
 
 - [ ] **Step 4: Run the tests**
 
-Run: `cargo test -p agent-fs-server --test it client_routes`
+Run: `cargo test -p mindmount-server --test it client_routes`
 Expected: all PASS.
 
 - [ ] **Step 5: Lint and commit**
@@ -658,8 +658,8 @@ Expected: all PASS.
 Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings`
 
 ```bash
-git add crates/agent-fs-client/src/endpoints/admin.rs crates/agent-fs-client/src/endpoints/history.rs \
-  crates/agent-fs-client/src/endpoints/tree.rs crates/agent-fs-server/tests/it/client_routes.rs
+git add crates/mindmount-client/src/endpoints/admin.rs crates/mindmount-client/src/endpoints/history.rs \
+  crates/mindmount-client/src/endpoints/tree.rs crates/mindmount-server/tests/it/client_routes.rs
 git commit -m "feat(client): restore, delete-folder, metadata, ACL, anchor, link and settings writes
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -670,9 +670,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 3: The output interface, and the existing commands moved onto it
 
 **Files:**
-- Create: `crates/agent-fs-cli/src/output.rs`
-- Create: `crates/agent-fs-cli/src/commands/files.rs`, `search.rs`, `history.rs`
-- Modify: `crates/agent-fs-cli/src/commands/mod.rs` (keep `Connection`, `Run`, dev constants, `STDIN_MARKER`; move `FileCommand` out), `crates/agent-fs-cli/src/main.rs`, `crates/agent-fs-cli/Cargo.toml`
+- Create: `crates/mindmount-cli/src/output.rs`
+- Create: `crates/mindmount-cli/src/commands/files.rs`, `search.rs`, `history.rs`
+- Modify: `crates/mindmount-cli/src/commands/mod.rs` (keep `Connection`, `Run`, dev constants, `STDIN_MARKER`; move `FileCommand` out), `crates/mindmount-cli/src/main.rs`, `crates/mindmount-cli/Cargo.toml`
 
 **Interfaces:**
 - Produces (`output.rs`):
@@ -695,7 +695,7 @@ Two refinements of the spec's "Code layout", both from Rust constraints. `Serial
 
 - [ ] **Step 1: Add dependencies**
 
-In `crates/agent-fs-cli/Cargo.toml` `[dependencies]` add:
+In `crates/mindmount-cli/Cargo.toml` `[dependencies]` add:
 
 ```toml
 base64 = "0.22.1"
@@ -705,7 +705,7 @@ serde_json = "1.0.154"
 
 - [ ] **Step 2: Write `output.rs` with its unit tests first**
 
-Create `crates/agent-fs-cli/src/output.rs`:
+Create `crates/mindmount-cli/src/output.rs`:
 
 ```rust
 //! How API commands print. A command builds a value and hands it to the `Printer`; the
@@ -713,10 +713,10 @@ Create `crates/agent-fs-cli/src/output.rs`:
 
 use std::io::{self, Write};
 
-use agent_fs_client::ClientError;
-use agent_fs_proto::error::ErrorCode;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_client::ClientError;
+use mindmount_proto::error::ErrorCode;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 use serde::Serialize;
 
 /// The human form of a command's result: one record per line, tab-separated fields.
@@ -919,12 +919,12 @@ If `ApiError` has fields beyond `code`, `message`, `path`, `request_id` without 
 - [ ] **Step 3: Run the output tests**
 
 Add `mod output;` to `main.rs` (next to `mod commands;`).
-Run: `cargo test -p agent-fs-cli output::tests`
+Run: `cargo test -p mindmount-cli output::tests`
 Expected: PASS (the module compiles on its own; nothing uses it yet, so `#[allow(dead_code)]` is not needed in a test build, but `clippy` may warn: Step 7 wires it in).
 
 - [ ] **Step 4: Add `Respond` and split the existing commands**
 
-In `crates/agent-fs-cli/src/commands/mod.rs`: keep `Connection`, `Run`, `STDIN_MARKER`, the `DEV_*` constants, `mod keys; mod migrate; mod token;` and their `pub use`. Delete `FileCommand`, `grep_output`, `put_summary`, their `impl Run`, and the tests that test them (they move below). Add:
+In `crates/mindmount-cli/src/commands/mod.rs`: keep `Connection`, `Run`, `STDIN_MARKER`, the `DEV_*` constants, `mod keys; mod migrate; mod token;` and their `pub use`. Delete `FileCommand`, `grep_output`, `put_summary`, their `impl Run`, and the tests that test them (they move below). Add:
 
 ```rust
 mod files;
@@ -935,7 +935,7 @@ pub use files::FileCommand;
 pub use history::HistoryCommand;
 pub use search::SearchCommand;
 
-use agent_fs_client::Client;
+use mindmount_client::Client;
 
 use crate::output::Printer;
 
@@ -945,16 +945,16 @@ pub trait Respond {
 }
 ```
 
-Create `crates/agent-fs-cli/src/commands/files.rs` with `ls`, `cat` (single path, unchanged for now: Task 5 rewrites it), `put`, `mv`, `rm` moved from the old enum:
+Create `crates/mindmount-cli/src/commands/files.rs` with `ls`, `cat` (single path, unchanged for now: Task 5 rewrites it), `put`, `mv`, `rm` moved from the old enum:
 
 ```rust
 use std::io::{self, Write};
 
-use agent_fs_client::Client;
-use agent_fs_client::reqwest::Body;
-use agent_fs_proto::api::MoveResponse;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::ListResponse;
+use mindmount_client::Client;
+use mindmount_client::reqwest::Body;
+use mindmount_proto::api::MoveResponse;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::ListResponse;
 use clap::Subcommand;
 use futures::StreamExt;
 use tokio_util::io::ReaderStream;
@@ -1039,14 +1039,14 @@ impl Text for MoveResponse {
 
 Copy the `Mv` field attributes exactly as they are in the old enum (check whether `overwrite` is `#[arg(long)]` there; keep it identical). Copy the old `Cat`, `Put`, `Mv`, `Rm` doc comments verbatim.
 
-Create `crates/agent-fs-cli/src/commands/search.rs` with `grep` and `glob` moved from the old enum: copy the old `Grep { .. }` variant (all its fields and `#[arg]` attributes) and `Glob` variant verbatim, and `grep_output` verbatim. Then:
+Create `crates/mindmount-cli/src/commands/search.rs` with `grep` and `glob` moved from the old enum: copy the old `Grep { .. }` variant (all its fields and `#[arg]` attributes) and `Glob` variant verbatim, and `grep_output` verbatim. Then:
 
 ```rust
 use std::io::{self, Write};
 
-use agent_fs_client::Client;
-use agent_fs_proto::api::{GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest};
-use agent_fs_proto::path::FsPath;
+use mindmount_client::Client;
+use mindmount_proto::api::{GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest};
+use mindmount_proto::path::FsPath;
 use clap::Subcommand;
 use serde::Serialize;
 
@@ -1140,14 +1140,14 @@ impl Text for GlobResponse {
 
 (`GrepLine` derives `Serialize`; its `#[serde(from = ...)]` affects only deserializing.)
 
-Create `crates/agent-fs-cli/src/commands/history.rs` with `log` moved verbatim (variant and attributes) and:
+Create `crates/mindmount-cli/src/commands/history.rs` with `log` moved verbatim (variant and attributes) and:
 
 ```rust
 use std::io::{self, Write};
 
-use agent_fs_client::Client;
-use agent_fs_proto::api::ChangesResponse;
-use agent_fs_proto::path::FsPath;
+use mindmount_client::Client;
+use mindmount_proto::api::ChangesResponse;
+use mindmount_proto::path::FsPath;
 use clap::Subcommand;
 
 use super::Respond;
@@ -1207,7 +1207,7 @@ Move `grep_files_only_conflicts_with_count` and `a_path_argument_must_be_a_valid
 ```rust
     #[test]
     fn a_write_shows_its_version_or_says_it_is_unknown() {
-        let mut entry = agent_fs_proto::types::EntryMeta::implicit_dir(
+        let mut entry = mindmount_proto::types::EntryMeta::implicit_dir(
             FsPath::parse("/a.md").unwrap(),
             true,
         );
@@ -1224,7 +1224,7 @@ Add to `files.rs` tests:
     #[test]
     fn ls_prints_kind_size_and_name() {
         let mut file = EntryMeta::implicit_dir(FsPath::parse("/d/a.md").unwrap(), true);
-        file.kind = agent_fs_proto::types::NodeKind::File;
+        file.kind = mindmount_proto::types::NodeKind::File;
         file.size_bytes = Some(3);
         let dir = EntryMeta::implicit_dir(FsPath::parse("/d/sub").unwrap(), true);
         let listing = ListResponse {
@@ -1238,11 +1238,11 @@ Add to `files.rs` tests:
     }
 ```
 
-(Import `agent_fs_proto::types::EntryMeta` in the test module. If `NodeKind::Dir.as_str()` is not `"dir"`, use what `as_str` returns in the expected string.)
+(Import `mindmount_proto::types::EntryMeta` in the test module. If `NodeKind::Dir.as_str()` is not `"dir"`, use what `as_str` returns in the expected string.)
 
 - [ ] **Step 6: Wire `--json`, dispatch and exit codes in `main.rs`**
 
-In `crates/agent-fs-cli/src/main.rs`:
+In `crates/mindmount-cli/src/main.rs`:
 
 ```rust
 use std::process::ExitCode;
@@ -1251,7 +1251,7 @@ use output::{Printer, Reported};
 use commands::{Respond, Run};
 
 #[derive(Parser)]
-#[command(name = "agent-fs", about = "Multi-tenant file service for agents")]
+#[command(name = "mindmount", about = "Multi-tenant file service for agents")]
 struct Cli {
     #[command(flatten)]
     connection: commands::Connection,
@@ -1279,7 +1279,7 @@ Replace `main` and `run`:
 ```rust
 #[tokio::main]
 async fn main() -> ExitCode {
-    let tracer_provider = match agent_fs_server::telemetry::init_tracing() {
+    let tracer_provider = match mindmount_server::telemetry::init_tracing() {
         Ok(provider) => provider,
         Err(error) => {
             eprintln!("Error: {error:?}");
@@ -1321,7 +1321,7 @@ async fn run(cli: Cli) -> ExitCode {
 async fn run_local(command: Command, connection: &commands::Connection) -> ExitCode {
     let result = match command {
         Command::Serve { config } => async {
-            agent_fs_server::app::serve(Config::load(config.as_deref())?).await
+            mindmount_server::app::serve(Config::load(config.as_deref())?).await
         }
         .await,
         Command::Migrate(args) => args.run(connection).await,
@@ -1349,7 +1349,7 @@ The `Serve` arm is an `async` block so `?` works inside a function that returns 
 
 - [ ] **Step 7: Build, run the unit tests, lint**
 
-Run: `cargo test -p agent-fs-cli`
+Run: `cargo test -p mindmount-cli`
 Expected: PASS (unit tests only; this crate has no integration tests yet).
 Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings`
 Expected: clean.
@@ -1359,10 +1359,10 @@ Manual smoke test is Task 4's job (it adds the end-to-end harness).
 - [ ] **Step 8: Commit**
 
 ```bash
-git add crates/agent-fs-cli/Cargo.toml Cargo.lock crates/agent-fs-cli/src/output.rs \
-  crates/agent-fs-cli/src/main.rs crates/agent-fs-cli/src/commands/mod.rs \
-  crates/agent-fs-cli/src/commands/files.rs crates/agent-fs-cli/src/commands/search.rs \
-  crates/agent-fs-cli/src/commands/history.rs
+git add crates/mindmount-cli/Cargo.toml Cargo.lock crates/mindmount-cli/src/output.rs \
+  crates/mindmount-cli/src/main.rs crates/mindmount-cli/src/commands/mod.rs \
+  crates/mindmount-cli/src/commands/files.rs crates/mindmount-cli/src/commands/search.rs \
+  crates/mindmount-cli/src/commands/history.rs
 git commit -m "feat(cli): one printer with a global --json, existing commands moved onto it
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -1373,11 +1373,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 4: End-to-end harness, and the existing commands under it
 
 **Files:**
-- Modify: `crates/agent-fs-cli/Cargo.toml` (`[dev-dependencies]`)
-- Create: `crates/agent-fs-cli/tests/it/main.rs`, `crates/agent-fs-cli/tests/it/harness.rs`, `crates/agent-fs-cli/tests/it/basics.rs`
+- Modify: `crates/mindmount-cli/Cargo.toml` (`[dev-dependencies]`)
+- Create: `crates/mindmount-cli/tests/it/main.rs`, `crates/mindmount-cli/tests/it/harness.rs`, `crates/mindmount-cli/tests/it/basics.rs`
 
 **Interfaces:**
-- Consumes: the `agent-fs` binary (`env!("CARGO_BIN_EXE_agent-fs")`), `agent_fs_testkit::TestServer`.
+- Consumes: the `mindmount` binary (`env!("CARGO_BIN_EXE_mindmount")`), `mindmount_testkit::TestServer`.
 - Produces (`harness.rs`, used by Tasks 5–7):
   ```rust
   pub struct Fs { pub server: TestServer, token: Option<String> }
@@ -1397,7 +1397,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ```toml
 [dev-dependencies]
-agent-fs-testkit = { path = "../agent-fs-testkit" }
+mindmount-testkit = { path = "../mindmount-testkit" }
 chrono = "0.4.45"
 serde_json = "1.0.154"
 tempfile = "3.27.0"
@@ -1408,30 +1408,30 @@ uuid = { version = "1.29.0", features = ["v4"] }
 
 - [ ] **Step 2: Write the harness**
 
-`crates/agent-fs-cli/tests/it/main.rs`:
+`crates/mindmount-cli/tests/it/main.rs`:
 
 ```rust
-//! The `agent-fs` binary against an in-process server (`agent-fs-testkit`).
+//! The `mindmount` binary against an in-process server (`mindmount-testkit`).
 
 mod basics;
 mod harness;
 ```
 
-`crates/agent-fs-cli/tests/it/harness.rs`:
+`crates/mindmount-cli/tests/it/harness.rs`:
 
 ```rust
 #![allow(dead_code)]
 
 use std::process::Stdio;
 
-use agent_fs_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
-use agent_fs_server::config::{AuthConfig, AuthMode, IssuerConfig};
-use agent_fs_testkit::TestServer;
+use mindmount_server::auth::dev::{TokenRequest, generate_keypair, mint_token};
+use mindmount_server::config::{AuthConfig, AuthMode, IssuerConfig};
+use mindmount_testkit::TestServer;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-const ISSUER: &str = "agent-fs-cli-test";
-const AUDIENCE: &str = "agent-fs-cli-test";
+const ISSUER: &str = "mindmount-cli-test";
+const AUDIENCE: &str = "mindmount-cli-test";
 const TOKEN_TTL_SECS: i64 = 3600;
 pub const ADMIN_SCOPE: &str = "fs:read fs:write fs:admin";
 pub const USER_SCOPE: &str = "fs:read fs:write";
@@ -1495,7 +1495,7 @@ impl Fs {
     pub async fn jwt() -> (Self, Issuer) {
         let keys = generate_keypair();
         let public_key_file =
-            std::env::temp_dir().join(format!("agent-fs-cli-test-{}.pem", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("mindmount-cli-test-{}.pem", uuid::Uuid::new_v4()));
         std::fs::write(&public_key_file, &keys.public_pem).expect("write public key");
         let server = TestServer::spawn_with(|config| {
             config.auth = AuthConfig {
@@ -1536,11 +1536,11 @@ impl Fs {
     }
 
     pub async fn run_stdin(&self, args: &[&str], stdin: &[u8]) -> Ran {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-fs"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mindmount"));
         command
-            .env_remove("AGENT_FS_TOKEN")
-            .env_remove("AGENT_FS_SERVER")
-            .env_remove("AGENT_FS_TENANT")
+            .env_remove("MINDMOUNT_TOKEN")
+            .env_remove("MINDMOUNT_SERVER")
+            .env_remove("MINDMOUNT_TENANT")
             .args(["--server", &self.server.base_url, "--tenant", &self.server.tenant])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1548,7 +1548,7 @@ impl Fs {
         if let Some(token) = &self.token {
             command.args(["--token", token]);
         }
-        let mut child = command.args(args).spawn().expect("spawn agent-fs");
+        let mut child = command.args(args).spawn().expect("spawn mindmount");
         let mut input = child.stdin.take().unwrap();
         input.write_all(stdin).await.unwrap();
         drop(input);
@@ -1563,11 +1563,11 @@ impl Fs {
 }
 ```
 
-If `TestServer` does not derive `Clone`, it does (`#[derive(Clone)]` in testkit). If the `config.auth` field names differ, copy them from `crates/agent-fs-server/tests/common/mod.rs` `spawn_jwt`.
+If `TestServer` does not derive `Clone`, it does (`#[derive(Clone)]` in testkit). If the `config.auth` field names differ, copy them from `crates/mindmount-server/tests/common/mod.rs` `spawn_jwt`.
 
 - [ ] **Step 3: Write the basics tests**
 
-`crates/agent-fs-cli/tests/it/basics.rs`:
+`crates/mindmount-cli/tests/it/basics.rs`:
 
 ```rust
 //! The commands that existed before `--json`, and the exit codes.
@@ -1631,7 +1631,7 @@ The `log` op name for a first write: check `ChangeOp::as_str()` (likely `"create
 
 - [ ] **Step 4: Run them**
 
-Run: `cargo test -p agent-fs-cli --test it`
+Run: `cargo test -p mindmount-cli --test it`
 Expected: all PASS. A failure here means Task 3 changed an existing text output or the JSON wiring: fix Task 3's code, not the expectation (the expectations are the current outputs).
 
 - [ ] **Step 5: Lint and commit**
@@ -1639,8 +1639,8 @@ Expected: all PASS. A failure here means Task 3 changed an existing text output 
 Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings`
 
 ```bash
-git add crates/agent-fs-cli/Cargo.toml Cargo.lock crates/agent-fs-cli/tests/it/main.rs \
-  crates/agent-fs-cli/tests/it/harness.rs crates/agent-fs-cli/tests/it/basics.rs
+git add crates/mindmount-cli/Cargo.toml Cargo.lock crates/mindmount-cli/tests/it/main.rs \
+  crates/mindmount-cli/tests/it/harness.rs crates/mindmount-cli/tests/it/basics.rs
 git commit -m "test(cli): end-to-end harness running the binary against a test server
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -1651,9 +1651,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 5: `cat` with several paths, `--at`, and its JSON object
 
 **Files:**
-- Create: `crates/agent-fs-cli/src/commands/cat.rs`
-- Modify: `crates/agent-fs-cli/src/commands/files.rs` (the `Cat` variant), `crates/agent-fs-cli/src/commands/mod.rs` (`mod cat;`), `crates/agent-fs-cli/src/main.rs` (usage check)
-- Create: `crates/agent-fs-cli/tests/it/cat.rs`; Modify: `tests/it/main.rs`
+- Create: `crates/mindmount-cli/src/commands/cat.rs`
+- Modify: `crates/mindmount-cli/src/commands/files.rs` (the `Cat` variant), `crates/mindmount-cli/src/commands/mod.rs` (`mod cat;`), `crates/mindmount-cli/src/main.rs` (usage check)
+- Create: `crates/mindmount-cli/tests/it/cat.rs`; Modify: `tests/it/main.rs`
 
 **Interfaces:**
 - Consumes: `Client::read_response`, `Client::read_at` (Task 1), `Printer`, `Reported`, `Text` (Task 3).
@@ -1668,7 +1668,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the unit tests for the JSON object**
 
-Create `crates/agent-fs-cli/src/commands/cat.rs` with the tests first (the module body follows in Step 3):
+Create `crates/mindmount-cli/src/commands/cat.rs` with the tests first (the module body follows in Step 3):
 
 ```rust
 #[cfg(test)]
@@ -1705,7 +1705,7 @@ mod tests {
 - [ ] **Step 2: Run to see it fail**
 
 Add `mod cat;` to `commands/mod.rs`.
-Run: `cargo test -p agent-fs-cli cat::tests`
+Run: `cargo test -p mindmount-cli cat::tests`
 Expected: FAIL to compile (`CatFile` undefined).
 
 - [ ] **Step 3: Implement `cat.rs`**
@@ -1718,10 +1718,10 @@ Put above the tests:
 
 use std::io::{self, Write};
 
-use agent_fs_client::Client;
-use agent_fs_client::reqwest::Response;
-use agent_fs_client::reqwest::header::{CONTENT_TYPE, ETAG};
-use agent_fs_proto::path::FsPath;
+use mindmount_client::Client;
+use mindmount_client::reqwest::Response;
+use mindmount_client::reqwest::header::{CONTENT_TYPE, ETAG};
+use mindmount_proto::path::FsPath;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures::StreamExt;
@@ -1854,11 +1854,11 @@ async fn stream_to_stdout(response: Response) -> anyhow::Result<()> {
 }
 ```
 
-`agent_fs_client` re-exports `reqwest`, so `agent_fs_client::reqwest::header::{CONTENT_TYPE, ETAG}` resolves. Holding the stdout lock across `.await` is fine here (single-threaded use, no other writer); if clippy flags `await_holding_lock`, take the lock per chunk instead.
+`mindmount_client` re-exports `reqwest`, so `mindmount_client::reqwest::header::{CONTENT_TYPE, ETAG}` resolves. Holding the stdout lock across `.await` is fine here (single-threaded use, no other writer); if clippy flags `await_holding_lock`, take the lock per chunk instead.
 
 - [ ] **Step 4: Run the unit tests**
 
-Run: `cargo test -p agent-fs-cli cat::tests`
+Run: `cargo test -p mindmount-cli cat::tests`
 Expected: PASS.
 
 - [ ] **Step 5: Switch the `Cat` command over and add the usage check**
@@ -1926,7 +1926,7 @@ Import `clap::CommandFactory` in `main.rs`.
 
 - [ ] **Step 6: Write the end-to-end tests**
 
-`crates/agent-fs-cli/tests/it/cat.rs` (add `mod cat;` to `tests/it/main.rs`):
+`crates/mindmount-cli/tests/it/cat.rs` (add `mod cat;` to `tests/it/main.rs`):
 
 ```rust
 use crate::harness::Fs;
@@ -1964,8 +1964,8 @@ async fn at_reads_a_snapshot() {
     // directly here because `anchor set` arrives in Task 7.
     fs.server
         .client()
-        .put_anchor(&agent_fs_proto::api::PutAnchorRequest {
-            path: agent_fs_testkit::p("/n"),
+        .put_anchor(&mindmount_proto::api::PutAnchorRequest {
+            path: mindmount_testkit::p("/n"),
             snapshots: Some(true),
         })
         .await
@@ -1975,7 +1975,7 @@ async fn at_reads_a_snapshot() {
     let versions = fs
         .server
         .client()
-        .versions(&agent_fs_testkit::p("/n/plan.md"))
+        .versions(&mindmount_testkit::p("/n/plan.md"))
         .await
         .unwrap();
     let oldest = versions.versions.last().unwrap().change_id.to_string();
@@ -2003,11 +2003,11 @@ async fn binary_content_is_base64_in_json() {
 }
 ```
 
-Add `agent-fs-proto = { path = "../agent-fs-proto" }` to the CLI's `[dev-dependencies]` only if the tests cannot reach `agent_fs_proto` (it is a normal dependency of the CLI crate, which integration tests can use, so this should not be needed).
+Add `mindmount-proto = { path = "../mindmount-proto" }` to the CLI's `[dev-dependencies]` only if the tests cannot reach `mindmount_proto` (it is a normal dependency of the CLI crate, which integration tests can use, so this should not be needed).
 
 - [ ] **Step 7: Run them**
 
-Run: `cargo test -p agent-fs-cli`
+Run: `cargo test -p mindmount-cli`
 Expected: all PASS (unit and `--test it`).
 
 - [ ] **Step 8: Lint and commit**
@@ -2015,9 +2015,9 @@ Expected: all PASS (unit and `--test it`).
 Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings`
 
 ```bash
-git add crates/agent-fs-cli/src/commands/cat.rs crates/agent-fs-cli/src/commands/files.rs \
-  crates/agent-fs-cli/src/commands/mod.rs crates/agent-fs-cli/src/main.rs \
-  crates/agent-fs-cli/tests/it/cat.rs crates/agent-fs-cli/tests/it/main.rs
+git add crates/mindmount-cli/src/commands/cat.rs crates/mindmount-cli/src/commands/files.rs \
+  crates/mindmount-cli/src/commands/mod.rs crates/mindmount-cli/src/main.rs \
+  crates/mindmount-cli/tests/it/cat.rs crates/mindmount-cli/tests/it/main.rs
 git commit -m "feat(cli): cat several paths, --at snapshots, and a JSON object per file
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -2028,8 +2028,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 6: `stat`, `tree`, `rm -r`, `edit`, `meta set`, `lookup`, `versions`, `restore`
 
 **Files:**
-- Modify: `crates/agent-fs-cli/src/commands/files.rs`, `history.rs`
-- Create: `crates/agent-fs-cli/tests/it/files.rs`; Modify: `tests/it/main.rs`
+- Modify: `crates/mindmount-cli/src/commands/files.rs`, `history.rs`
+- Create: `crates/mindmount-cli/tests/it/files.rs`; Modify: `tests/it/main.rs`
 
 **Interfaces:**
 - Consumes: Task 1–2 client methods; `Written`, `Done`, `Text`, `Printer`.
@@ -2074,7 +2074,7 @@ Use the serde names of `NodeKind` that `EntryMeta` JSON uses (check `types.rs`: 
 
 - [ ] **Step 2: Run to see them fail**
 
-Run: `cargo test -p agent-fs-cli files::tests`
+Run: `cargo test -p mindmount-cli files::tests`
 Expected: FAIL to compile (`Text` not implemented for `EntryMeta`, `TreeResponse`).
 
 - [ ] **Step 3: Implement the commands and text forms**
@@ -2149,7 +2149,7 @@ fn parse_json(raw: &str) -> Result<serde_json::Value, String> {
 }
 ```
 
-Imports to add: `agent_fs_client::Uuid`, `agent_fs_proto::api::{DeleteFolderResponse, EditRequest, LookupRequest, LookupResponse, SetMetadataRequest, TreeResponse}`, `agent_fs_proto::types::EntryMeta`, `agent_fs_proto::wire::TreeQuery`.
+Imports to add: `mindmount_client::Uuid`, `mindmount_proto::api::{DeleteFolderResponse, EditRequest, LookupRequest, LookupResponse, SetMetadataRequest, TreeResponse}`, `mindmount_proto::types::EntryMeta`, `mindmount_proto::wire::TreeQuery`.
 
 Arms:
 
@@ -2291,7 +2291,7 @@ impl Text for LookupResponse {
 }
 ```
 
-Check `NodeKind`'s variants in `crates/agent-fs-proto/src/types.rs:15` (`Dir`, `File`, `Link` expected) and `FsPath::name()` exists (`path.rs`); use the actual names. Remove the now-unused `MetaCommand` import warnings.
+Check `NodeKind`'s variants in `crates/mindmount-proto/src/types.rs:15` (`Dir`, `File`, `Link` expected) and `FsPath::name()` exists (`path.rs`); use the actual names. Remove the now-unused `MetaCommand` import warnings.
 
 In `history.rs`, add:
 
@@ -2344,16 +2344,16 @@ impl Text for VersionsResponse {
 }
 ```
 
-(imports: `agent_fs_proto::api::{RestoreRequest, VersionsResponse}`, `crate::output::Written`.)
+(imports: `mindmount_proto::api::{RestoreRequest, VersionsResponse}`, `crate::output::Written`.)
 
 - [ ] **Step 4: Run the unit tests**
 
-Run: `cargo test -p agent-fs-cli`
+Run: `cargo test -p mindmount-cli`
 Expected: PASS.
 
 - [ ] **Step 5: Write the end-to-end tests**
 
-`crates/agent-fs-cli/tests/it/files.rs` (add `mod files;` to `tests/it/main.rs`):
+`crates/mindmount-cli/tests/it/files.rs` (add `mod files;` to `tests/it/main.rs`):
 
 ```rust
 use crate::harness::Fs;
@@ -2414,8 +2414,8 @@ async fn versions_and_restore() {
     let fs = Fs::open().await;
     fs.server
         .client()
-        .put_anchor(&agent_fs_proto::api::PutAnchorRequest {
-            path: agent_fs_testkit::p("/n"),
+        .put_anchor(&mindmount_proto::api::PutAnchorRequest {
+            path: mindmount_testkit::p("/n"),
             snapshots: Some(true),
         })
         .await
@@ -2435,7 +2435,7 @@ Note: `rm` of a folder answers `is_a_directory`, exit 1; the assertion documents
 
 - [ ] **Step 6: Run them**
 
-Run: `cargo test -p agent-fs-cli`
+Run: `cargo test -p mindmount-cli`
 Expected: all PASS.
 
 - [ ] **Step 7: Lint and commit**
@@ -2443,8 +2443,8 @@ Expected: all PASS.
 Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings`
 
 ```bash
-git add crates/agent-fs-cli/src/commands/files.rs crates/agent-fs-cli/src/commands/history.rs \
-  crates/agent-fs-cli/tests/it/files.rs crates/agent-fs-cli/tests/it/main.rs
+git add crates/mindmount-cli/src/commands/files.rs crates/mindmount-cli/src/commands/history.rs \
+  crates/mindmount-cli/tests/it/files.rs crates/mindmount-cli/tests/it/main.rs
 git commit -m "feat(cli): stat, tree, rm -r, edit, meta set, lookup, versions and restore
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -2455,9 +2455,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 7: Administration: `ln`, `acl`, `anchor`, `settings`
 
 **Files:**
-- Create: `crates/agent-fs-cli/src/commands/acl_entry.rs`, `settings.rs`, `admin.rs`
-- Modify: `crates/agent-fs-cli/src/commands/mod.rs`, `crates/agent-fs-cli/src/main.rs`
-- Create: `crates/agent-fs-cli/tests/it/admin.rs`; Modify: `tests/it/main.rs`
+- Create: `crates/mindmount-cli/src/commands/acl_entry.rs`, `settings.rs`, `admin.rs`
+- Modify: `crates/mindmount-cli/src/commands/mod.rs`, `crates/mindmount-cli/src/main.rs`
+- Create: `crates/mindmount-cli/tests/it/admin.rs`; Modify: `tests/it/main.rs`
 
 **Interfaces:**
 - Consumes: Task 1–2 client methods; `Done`, `Text`, `Printer`; `impl Text for EntryMeta` (Task 6).
@@ -2471,7 +2471,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the parsing unit tests**
 
-`crates/agent-fs-cli/src/commands/acl_entry.rs` tests:
+`crates/mindmount-cli/src/commands/acl_entry.rs` tests:
 
 ```rust
 #[cfg(test)]
@@ -2505,7 +2505,7 @@ mod tests {
 }
 ```
 
-`crates/agent-fs-cli/src/commands/settings.rs` tests:
+`crates/mindmount-cli/src/commands/settings.rs` tests:
 
 ```rust
 #[cfg(test)]
@@ -2552,7 +2552,7 @@ mod tests {
 - [ ] **Step 2: Run to see them fail**
 
 Add `mod acl_entry; mod settings;` to `commands/mod.rs`.
-Run: `cargo test -p agent-fs-cli acl_entry settings`
+Run: `cargo test -p mindmount-cli acl_entry settings`
 Expected: FAIL to compile.
 
 - [ ] **Step 3: Implement the parsers**
@@ -2564,7 +2564,7 @@ Expected: FAIL to compile.
 
 use std::str::FromStr;
 
-use agent_fs_proto::api::{AclEntry, PrincipalType};
+use mindmount_proto::api::{AclEntry, PrincipalType};
 
 /// The one principal id `tenant` takes: everyone in the tenant.
 const EVERYONE: &str = "*";
@@ -2625,7 +2625,7 @@ pub fn entry_line(entry: &AclEntry) -> String {
 
 use std::str::FromStr;
 
-use agent_fs_proto::api::TenantSettings;
+use mindmount_proto::api::TenantSettings;
 
 /// The value that clears an override, so the server default applies again.
 const DEFAULT_VALUE: &str = "default";
@@ -2679,7 +2679,7 @@ impl FromStr for SettingAssignment {
 
 - [ ] **Step 4: Run the parser tests**
 
-Run: `cargo test -p agent-fs-cli acl_entry settings`
+Run: `cargo test -p mindmount-cli acl_entry settings`
 Expected: PASS.
 
 - [ ] **Step 5: Implement `admin.rs`**
@@ -2690,12 +2690,12 @@ Expected: PASS.
 
 use std::io::{self, Write};
 
-use agent_fs_client::Client;
-use agent_fs_proto::api::{
+use mindmount_client::Client;
+use mindmount_proto::api::{
     AclResponse, CreateLinkRequest, PutAnchorRequest, ReadableIdsResponse, SetAclRequest,
     TenantSettings,
 };
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::path::FsPath;
 use clap::{Subcommand, ValueEnum};
 
 use super::Respond;
@@ -2950,7 +2950,7 @@ mod tests {
 
 - [ ] **Step 6: Write the end-to-end tests (the JWT ACL flow included)**
 
-`crates/agent-fs-cli/tests/it/admin.rs` (add `mod admin;` to `tests/it/main.rs`):
+`crates/mindmount-cli/tests/it/admin.rs` (add `mod admin;` to `tests/it/main.rs`):
 
 ```rust
 use crate::harness::{ADMIN_SCOPE, Fs, USER_SCOPE};
@@ -3037,7 +3037,7 @@ If the root's `acl get` in JWT mode needs the admin's `paths`-free token (it doe
 
 - [ ] **Step 7: Run them**
 
-Run: `cargo test -p agent-fs-cli`
+Run: `cargo test -p mindmount-cli`
 Expected: all PASS.
 
 - [ ] **Step 8: Lint and commit**
@@ -3045,10 +3045,10 @@ Expected: all PASS.
 Run: `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings`
 
 ```bash
-git add crates/agent-fs-cli/src/commands/acl_entry.rs crates/agent-fs-cli/src/commands/settings.rs \
-  crates/agent-fs-cli/src/commands/admin.rs crates/agent-fs-cli/src/commands/mod.rs \
-  crates/agent-fs-cli/src/main.rs crates/agent-fs-cli/tests/it/admin.rs \
-  crates/agent-fs-cli/tests/it/main.rs
+git add crates/mindmount-cli/src/commands/acl_entry.rs crates/mindmount-cli/src/commands/settings.rs \
+  crates/mindmount-cli/src/commands/admin.rs crates/mindmount-cli/src/commands/mod.rs \
+  crates/mindmount-cli/src/main.rs crates/mindmount-cli/tests/it/admin.rs \
+  crates/mindmount-cli/tests/it/main.rs
 git commit -m "feat(cli): ln, acl, anchor and settings commands
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
@@ -3065,14 +3065,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 Add a `## CLI` section after the "Development tokens" section, with:
 
-- one paragraph: the `agent-fs` binary talks to the server at `--server` / `AGENT_FS_SERVER` with `--token` / `AGENT_FS_TOKEN` (open mode: `--tenant`);
+- one paragraph: the `mindmount` binary talks to the server at `--server` / `MINDMOUNT_SERVER` with `--token` / `MINDMOUNT_TOKEN` (open mode: `--tenant`);
 - the three command tables from the spec ("Files and folders", "Search and history", "Administration"), command and one-line meaning (drop the route column or keep it; keep it, agents use it to find the JSON shape in `/v1/openapi.json`);
 - the ACL entry syntax with the three examples;
 - `--json`: prints the server's response shape; `cat --json` prints `{path, etag, media_type, size_bytes, content | content_base64}`; commands whose route returns nothing print `{"deleted": path}`, `{"unlinked": path}`, `{"acl_cleared": path}`, `{"anchor_removed": path}`;
 - exit codes 0, 1, 2 and where errors go (stderr; JSON with `--json` for request errors);
 - `settings set` changes only the named keys; `key=default` clears one.
 
-In "Development tokens", replace "until an admin grants access (`PUT /v1/acl`)" with "until an admin grants access (`agent-fs acl set`, or `PUT /v1/acl`)". Do not fix the "no ACL entries" sentence: it is a separate backlog item.
+In "Development tokens", replace "until an admin grants access (`PUT /v1/acl`)" with "until an admin grants access (`mindmount acl set`, or `PUT /v1/acl`)". Do not fix the "no ACL entries" sentence: it is a separate backlog item.
 
 - [ ] **Step 2: Run the full checks, one at a time**
 

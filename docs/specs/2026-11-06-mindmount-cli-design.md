@@ -1,10 +1,10 @@
-# agent-fs CLI: full API coverage
+# mindmount CLI: full API coverage
 
-**Status:** design approved by the user on 2026-11-06; revised after a spec review on 2026-11-07 (`cat` reads with `GET`, `read-batch` out of scope, `settings set` merges, usage errors stay clap text); implemented 2026-11-07 (plan docs/plans/2026-11-07-agent-fs-cli-full-api.md).
+**Status:** design approved by the user on 2026-11-06; revised after a spec review on 2026-11-07 (`cat` reads with `GET`, `read-batch` out of scope, `settings set` merges, usage errors stay clap text); implemented 2026-11-07 (plan docs/plans/2026-11-07-mindmount-cli-full-api.md).
 
 ## Goal
 
-Make the `agent-fs` CLI cover the `/v1` API, so a person or an agent can do from a shell
+Make the `mindmount` CLI cover the `/v1` API, so a person or an agent can do from a shell
 everything the server offers, including administration (ACLs, links, anchors, tenant
 settings). Agents parse CLI output, so every command can also print the server's JSON.
 
@@ -16,7 +16,7 @@ HTTP calls.
 
 In scope:
 
-- a typed `agent-fs-client` method for every route the client lacks;
+- a typed `mindmount-client` method for every route the client lacks;
 - the CLI commands below, all printing through one output interface;
 - a global `--json` flag;
 - tests and a README CLI section.
@@ -27,18 +27,18 @@ Out of scope:
   `cat` cover a shell. `read-batch` cannot read a snapshot and returns no content for
   blob files, so `cat` on top of it would need special cases. A bulk subtree read
   (`cat -r <prefix>`) can be a later feature.
-- Splitting `agent-fs` into separate server, mount and CLI binaries (a later task).
+- Splitting `mindmount` into separate server, mount and CLI binaries (a later task).
 - The playground: moving it to the production `mount` image and replacing `curl` in
-  `grant.sh`/`lock.sh` with `agent-fs acl` is the next task, built on this one.
+  `grant.sh`/`lock.sh` with `mindmount acl` is the next task, built on this one.
 - The README's wrong "a new tenant's root carries no ACL entries" sentence (backlog).
 - `serve`, `migrate`, `keys`, `token` and `mount` keep their behaviour. They do not
   talk to the file API, and `--json` does not apply to them.
 
 ## Commands
 
-`*` marks a command that exists today. Paths are absolute agent-fs paths (`FsPath`).
+`*` marks a command that exists today. Paths are absolute mindmount paths (`FsPath`).
 Every command accepts the global connection options (`--server`, `--token`, `--token-file`, `--tenant`)
-and `--json`. `--token-file` (`AGENT_FS_TOKEN_FILE`) conflicts with `--token` / `AGENT_FS_TOKEN`.
+and `--json`. `--token-file` (`MINDMOUNT_TOKEN_FILE`) conflicts with `--token` / `MINDMOUNT_TOKEN`.
 
 ### Files and folders
 
@@ -197,8 +197,8 @@ Rules:
 
 ## Client library
 
-`agent-fs-client` gains one method per missing route, beside the existing ones and in the
-same style (typed request and response from `agent-fs-proto`, the existing retry
+`mindmount-client` gains one method per missing route, beside the existing ones and in the
+same style (typed request and response from `mindmount-proto`, the existing retry
 classes):
 
 - `tree`, `versions`, `restore`, `delete_folder`, `set_metadata`, `lookup`;
@@ -213,9 +213,9 @@ does, so `cat` can stream it and read its headers.
 
 ## Code layout
 
-- `crates/agent-fs-cli/src/output.rs`: the `Output` trait, the printer, error printing,
+- `crates/mindmount-cli/src/output.rs`: the `Output` trait, the printer, error printing,
   and the small result structs.
-- `crates/agent-fs-cli/src/commands/`: one module per command group (`files`, `search`,
+- `crates/mindmount-cli/src/commands/`: one module per command group (`files`, `search`,
   `history`, `admin`) instead of growing `mod.rs`; `acl` entry parsing in its own module
   with unit tests.
 - Commands return `anyhow::Result<Box<dyn Output>>` (or an enum, if dyn proves awkward
@@ -223,11 +223,11 @@ does, so `cat` can stream it and read its headers.
 
 ## Testing
 
-- **Client methods:** `crates/agent-fs-server/tests/it/client.rs`, which already runs the
+- **Client methods:** `crates/mindmount-server/tests/it/client.rs`, which already runs the
   client against a real server. One test per new method, including an `fs:admin` refusal
   for the admin routes.
-- **CLI end to end:** a new `crates/agent-fs-cli/tests/it` binary (the crate's single
-  integration-test binary). It starts a testkit server and runs the built `agent-fs`
+- **CLI end to end:** a new `crates/mindmount-cli/tests/it` binary (the crate's single
+  integration-test binary). It starts a testkit server and runs the built `mindmount`
   binary:
   - every command once, text and `--json`;
   - every `--json` output parses as JSON, and request errors with `--json` parse too;
@@ -250,5 +250,5 @@ does, so `cat` can stream it and read its headers.
 ## Docs
 
 - README: a "CLI" section with the command tables, the ACL entry syntax, `--json`, and the
-  exit codes. The `PUT /v1/acl` mention in "Development tokens" points to `agent-fs acl`.
+  exit codes. The `PUT /v1/acl` mention in "Development tokens" points to `mindmount acl`.
 - `CLAUDE.md`: no change (commands and conventions are unchanged).

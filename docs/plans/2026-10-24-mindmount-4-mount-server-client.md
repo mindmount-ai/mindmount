@@ -1,8 +1,8 @@
-# agent-fs Mount, Plan 1 of 2 (Plan 4): Server and Client Changes — Implementation Plan
+# mindmount Mount, Plan 1 of 2 (Plan 4): Server and Client Changes — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Give the server and `agent-fs-client` everything the FUSE mount (Plan 5) needs:
+**Goal:** Give the server and `mindmount-client` everything the FUSE mount (Plan 5) needs:
 - reads pinned to a version (`If-Match` on `GET`/`HEAD`);
 - idempotent retries (`Idempotency-Key` on `PUT`, append, `DELETE` and move);
 - a condition on a move's target (`target_if_match`);
@@ -20,7 +20,7 @@
 
 **Tech Stack:** As Plans 1–3 (Rust 2024, axum 0.8, sqlx 0.9, reqwest 0.13, testcontainers-modules 0.15). The client adds `tokio` (`time`) and `uuid`.
 
-**Spec:** `docs/specs/2026-10-24-agent-fs-mount-design.md` (section "Server and client changes"). The server spec, `docs/specs/2026-10-23-agent-fs-server-design.md`, still governs everything this plan does not change.
+**Spec:** `docs/specs/2026-10-24-mindmount-mount-design.md` (section "Server and client changes"). The server spec, `docs/specs/2026-10-23-mindmount-server-design.md`, still governs everything this plan does not change.
 
 **Prerequisites:** Plans 1–3 are complete (HEAD `78d4c5ea` or later). This plan uses:
 - `files::{commit_write, write_locked, delete_file, check_existing_file, check_precondition, locked_version, read_inline_content, blob_object_key, delete_orphaned_upload, WriteRequest, WriteOutcome, Precondition}`;
@@ -38,7 +38,7 @@ Plans 1–3's constraints apply unchanged. The ones this plan leans on:
 - **Reads use `tenant_read_tx`** and end with `rollback()`; writes use `tenant_tx`.
 - **Concealment guiding rule.** Checks run in this order: the token's paths on the requested path (403), then traversed links (404), then the token's paths on the physical path (403), then the node's carrier or folder visibility (404 / 409). Only then come structural errors and preconditions. A new check (`If-Match`, `target_if_match`, append) never answers before access is settled, so a `412` never reveals something a `404` would hide.
 - **The token's `paths` restriction applies to every path a response reveals**, including link targets in subtree reads.
-- **Every new table** is hash-partitioned by `tenant_id` (32 partitions), has row-level security enabled with the `tenant_isolation` policy, and is granted to `agent_fs_app`, as `0001_init.sql` does.
+- **Every new table** is hash-partitioned by `tenant_id` (32 partitions), has row-level security enabled with the `tenant_isolation` policy, and is granted to `mindmount_app`, as `0001_init.sql` does.
 - **Every routed operation** gets a probe in `tests/isolation.rs` (the suite fails on an unprobed route) and an entry in `src/openapi.rs`; `tests/openapi.rs` counts operations.
 - **Each task runs `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings`** before its commit.
 - **Dependencies** are added with `cargo add`. **Commit after every task**, ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
@@ -74,10 +74,10 @@ These are decided here. All three, and the idempotency and move details decided 
 
 ```
 migrations/0004_idempotency_keys.sql                  # NEW: idempotency_keys table (partitioned, RLS)
-crates/agent-fs-proto/src/api.rs                      # MoveRequest.target_if_match; ReadBatchRequest cursor,
+crates/mindmount-proto/src/api.rs                      # MoveRequest.target_if_match; ReadBatchRequest cursor,
                                                       # inline_max_bytes, include_links_and_anchors;
                                                       # ReadBatchSummary.next_cursor
-crates/agent-fs-server/src/
+crates/mindmount-server/src/
 ├── api/
 │   ├── files.rs                                      # If-Match on reads; append_file; idempotent PUT/DELETE
 │   ├── headers.rs                                    # check_read_if_match
@@ -94,12 +94,12 @@ crates/agent-fs-server/src/
 ├── config.rs                                         # JobsConfig.idempotency_retention_secs
 ├── jobs.rs                                           # prune_idempotency_keys
 └── openapi.rs                                        # files::append_file
-crates/agent-fs-server/tests/
+crates/mindmount-server/tests/
 ├── files_read.rs  idempotency.rs (NEW)  append.rs (NEW)  moves.rs  batch.rs
 ├── client.rs  concurrency.rs  isolation.rs  openapi.rs  jobs.rs
-crates/agent-fs-client/src/lib.rs                     # config, retries, token file, new methods
-crates/agent-fs-client/Cargo.toml                     # + tokio (time), uuid
-apps/agent-fs/README.md                               # API notes
+crates/mindmount-client/src/lib.rs                     # config, retries, token file, new methods
+crates/mindmount-client/Cargo.toml                     # + tokio (time), uuid
+apps/mindmount/README.md                               # API notes
 ```
 
 ---
@@ -107,8 +107,8 @@ apps/agent-fs/README.md                               # API notes
 ### Task 1: Client foundation — config, timeouts, retries, token file
 
 **Files:**
-- Modify: `crates/agent-fs-client/Cargo.toml`, `crates/agent-fs-client/src/lib.rs`
-- Test: `crates/agent-fs-server/tests/client.rs`
+- Modify: `crates/mindmount-client/Cargo.toml`, `crates/mindmount-client/src/lib.rs`
+- Test: `crates/mindmount-server/tests/client.rs`
 
 **Interfaces:**
 - Consumes: the existing `Client`, `Auth`, `ClientError`.
@@ -130,19 +130,19 @@ apps/agent-fs/README.md                               # API notes
 - [ ] **Step 1: Add dependencies**
 
 ```bash
-cd crates/agent-fs-client && cargo add tokio --features time && cargo add uuid --features v4 && cd ../..
+cd crates/mindmount-client && cargo add tokio --features time && cargo add uuid --features v4 && cd ../..
 ```
 
 - [ ] **Step 2: Write the failing tests**
 
-Append to `crates/agent-fs-server/tests/client.rs` (keep the existing tests; extend the `use` lines as shown):
+Append to `crates/mindmount-server/tests/client.rs` (keep the existing tests; extend the `use` lines as shown):
 
 ```rust
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_fs_client::{ClientConfig, RetryPolicy};
+use mindmount_client::{ClientConfig, RetryPolicy};
 use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use common::ADMIN_SCOPES;
@@ -267,7 +267,7 @@ async fn a_slow_metadata_call_times_out() {
 }
 
 fn token_path() -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("agent-fs-token-{}", uuid::Uuid::new_v4()))
+    std::env::temp_dir().join(format!("mindmount-token-{}", uuid::Uuid::new_v4()))
 }
 
 #[tokio::test]
@@ -392,28 +392,28 @@ async fn an_unconditional_write_is_not_retried_after_a_cut_body() {
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test client`
+Run: `cargo test -p mindmount-server --test client`
 Expected: compile errors: `ClientConfig`, `RetryPolicy`, `Client::with_config`, `Auth::TokenFile`, `ClientError::Timeout` and `ClientError::status` do not exist.
 
 - [ ] **Step 4: Implement**
 
-Replace the top of `crates/agent-fs-client/src/lib.rs`, from the `use` lines through the end of `impl ClientError`, with:
+Replace the top of `crates/mindmount-client/src/lib.rs`, from the `use` lines through the end of `impl ClientError`, with:
 
 ```rust
-//! HTTP client for agent-fs. Paths are percent-encoded once, per segment, from the
+//! HTTP client for mindmount. Paths are percent-encoded once, per segment, from the
 //! unencoded `FsPath`; errors are the server's JSON `ApiError` body.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use agent_fs_proto::api::{
+use mindmount_proto::api::{
     ChangesResponse, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepRequest, MoveRequest,
     MoveResponse, WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
 };
-use agent_fs_proto::error::{ApiError, ErrorCode};
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, ListResponse};
+use mindmount_proto::error::{ApiError, ErrorCode};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::{EntryMeta, ListResponse};
 use bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
@@ -422,10 +422,10 @@ use serde::de::DeserializeOwned;
 /// Re-exported so callers can build streaming request bodies without their own reqwest dependency.
 pub use reqwest;
 
-const TENANT_HEADER: &str = "x-agent-fs-tenant";
-const PRINCIPAL_HEADER: &str = "x-agent-fs-principal";
-const GROUPS_HEADER: &str = "x-agent-fs-groups";
-const SCOPE_HEADER: &str = "x-agent-fs-scope";
+const TENANT_HEADER: &str = "x-mindmount-tenant";
+const PRINCIPAL_HEADER: &str = "x-mindmount-principal";
+const GROUPS_HEADER: &str = "x-mindmount-groups";
+const SCOPE_HEADER: &str = "x-mindmount-scope";
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -497,7 +497,7 @@ pub enum Auth {
     Bearer(String),
     /// A JWT read from this file: again when the file changes, and after a `401`.
     TokenFile(PathBuf),
-    /// Open mode (`AGENT_FS_AUTH_MODE=none`). Without a principal the server treats the caller as root.
+    /// Open mode (`MINDMOUNT_AUTH_MODE=none`). Without a principal the server treats the caller as root.
     Open {
         tenant: String,
         principal: Option<String>,
@@ -529,7 +529,7 @@ impl std::fmt::Debug for Auth {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    #[error("agent-fs returned {status}: {}", error.as_ref().map_or("(no error body)", |e| e.message.as_str()))]
+    #[error("mindmount returned {status}: {}", error.as_ref().map_or("(no error body)", |e| e.message.as_str()))]
     Api {
         status: u16,
         error: Option<ApiError>,
@@ -965,15 +965,15 @@ Then route the existing public methods through `send`, keeping their signatures:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test client && cargo test -p agent-fs-client`
+Run: `cargo test -p mindmount-server --test client && cargo test -p mindmount-client`
 Expected: PASS (the existing client tests and the ten new ones).
 
 - [ ] **Step 6: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-client crates/agent-fs-server/tests/client.rs Cargo.lock
-git commit -m "feat(agent-fs): client timeouts, retries and a reloading token file
+git add crates/mindmount-client crates/mindmount-server/tests/client.rs Cargo.lock
+git commit -m "feat(mindmount): client timeouts, retries and a reloading token file
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -983,9 +983,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 2: `If-Match` on reads; conditional and ranged client reads
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/api/headers.rs`, `crates/agent-fs-server/src/api/files.rs`
-- Modify: `crates/agent-fs-client/src/lib.rs`
-- Test: `crates/agent-fs-server/tests/files_read.rs`, `tests/client.rs`, `tests/isolation.rs`
+- Modify: `crates/mindmount-server/src/api/headers.rs`, `crates/mindmount-server/src/api/files.rs`
+- Modify: `crates/mindmount-client/src/lib.rs`
+- Test: `crates/mindmount-server/tests/files_read.rs`, `tests/client.rs`, `tests/isolation.rs`
 
 **Interfaces:**
 - Consumes: `load_live_read`, `load_snapshot_read`, `not_modified` (files.rs); Task 1's `send`, `Retry`.
@@ -1001,7 +1001,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the failing server tests**
 
-Append to `crates/agent-fs-server/tests/files_read.rs` (add `use agent_fs_proto::error::ApiError;` and `use common::restrict;` if missing):
+Append to `crates/mindmount-server/tests/files_read.rs` (add `use mindmount_proto::error::ApiError;` and `use common::restrict;` if missing):
 
 ```rust
 fn etag_header(response: &reqwest::Response) -> String {
@@ -1086,7 +1086,7 @@ In `tests/isolation.rs`, `probe_reads_and_mutations`, after the `HEAD {path}` as
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test files_read if_match`
+Run: `cargo test -p mindmount-server --test files_read if_match`
 Expected: FAIL: stale `If-Match` returns `200`/`206`, not `412`.
 
 - [ ] **Step 3: Implement the server check**
@@ -1126,11 +1126,11 @@ In `src/api/files.rs`, import it and call it first in both loaders, right after 
     if let Some(response) = not_modified(request.headers, &tag) {
 ```
 
-Extend the `#[utoipa::path]` of `get_file` and `head_file`: add the parameter `("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")` and the response `(status = 412, body = agent_fs_proto::error::ApiError)`.
+Extend the `#[utoipa::path]` of `get_file` and `head_file`: add the parameter `("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise")` and the response `(status = 412, body = mindmount_proto::error::ApiError)`.
 
 - [ ] **Step 4: Write the failing client test**
 
-Append to `tests/client.rs` (add `use agent_fs_client::Fetched;`):
+Append to `tests/client.rs` (add `use mindmount_client::Fetched;`):
 
 ```rust
 #[tokio::test]
@@ -1168,7 +1168,7 @@ async fn conditional_and_ranged_reads() {
 
 - [ ] **Step 5: Implement the client methods**
 
-In `crates/agent-fs-client/src/lib.rs`, after `Result`:
+In `crates/mindmount-client/src/lib.rs`, after `Result`:
 
 ```rust
 /// A conditional read's outcome.
@@ -1245,15 +1245,15 @@ In `impl Client`:
 
 - [ ] **Step 6: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test files_read --test client --test isolation --test openapi`
+Run: `cargo test -p mindmount-server --test files_read --test client --test isolation --test openapi`
 Expected: PASS.
 
 - [ ] **Step 7: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-server crates/agent-fs-client
-git commit -m "feat(agent-fs): If-Match on reads; conditional and ranged client reads
+git add crates/mindmount-server crates/mindmount-client
+git commit -m "feat(mindmount): If-Match on reads; conditional and ranged client reads
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1264,10 +1264,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Files:**
 - Create: `migrations/0004_idempotency_keys.sql`
-- Create: `crates/agent-fs-server/src/store/idempotency.rs`; modify `src/store/mod.rs`
-- Create: `crates/agent-fs-server/src/api/idempotency.rs`; modify `src/api/mod.rs`
+- Create: `crates/mindmount-server/src/store/idempotency.rs`; modify `src/store/mod.rs`
+- Create: `crates/mindmount-server/src/api/idempotency.rs`; modify `src/api/mod.rs`
 - Modify: `src/store/audit.rs`, `src/store/files.rs`, `src/store/moves.rs`, `src/api/files.rs`, `src/api/tree_ops.rs`, `src/config.rs`, `src/jobs.rs`, `README.md`
-- Test: create `crates/agent-fs-server/tests/idempotency.rs`; modify `tests/concurrency.rs`, `tests/jobs.rs`
+- Test: create `crates/mindmount-server/tests/idempotency.rs`; modify `tests/concurrency.rs`, `tests/jobs.rs`
 
 **Interfaces:**
 - Consumes: `commit_write`, `delete_file`, `move_path`, `RequestContext`, `jobs::database_cutoff`.
@@ -1296,7 +1296,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the failing tests**
 
-Create `crates/agent-fs-server/tests/idempotency.rs`:
+Create `crates/mindmount-server/tests/idempotency.rs`:
 
 ```rust
 //! A write retried with its `Idempotency-Key` after a lost response gets the first attempt's
@@ -1304,8 +1304,8 @@ Create `crates/agent-fs-server/tests/idempotency.rs`:
 
 mod common;
 
-use agent_fs_proto::api::{MoveRequest, MoveResponse};
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::api::{MoveRequest, MoveResponse};
+use mindmount_proto::types::EntryMeta;
 use common::{Actor, TestApp, count, p};
 use reqwest::{Method, RequestBuilder, Response};
 use uuid::Uuid;
@@ -1557,7 +1557,7 @@ async fn old_idempotency_keys_are_pruned() {
     )
     .await;
     let tenant = app.tenant_uuid().await;
-    let pruned = agent_fs_server::jobs::prune_idempotency_keys(
+    let pruned = mindmount_server::jobs::prune_idempotency_keys(
         &app.state,
         tenant,
         std::time::Duration::from_secs(86_400),
@@ -1573,7 +1573,7 @@ async fn old_idempotency_keys_are_pruned() {
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test idempotency`
+Run: `cargo test -p mindmount-server --test idempotency`
 Expected: FAIL: retries answer `412`/`404`; the table `idempotency_keys` does not exist.
 
 - [ ] **Step 3: Add the migration**
@@ -1609,9 +1609,9 @@ END $$;
 
 ALTER TABLE idempotency_keys ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON idempotency_keys
-    USING (tenant_id = agent_fs_current_tenant())
-    WITH CHECK (tenant_id = agent_fs_current_tenant());
-GRANT SELECT, INSERT, UPDATE, DELETE ON idempotency_keys TO agent_fs_app;
+    USING (tenant_id = mindmount_current_tenant())
+    WITH CHECK (tenant_id = mindmount_current_tenant());
+GRANT SELECT, INSERT, UPDATE, DELETE ON idempotency_keys TO mindmount_app;
 ```
 
 - [ ] **Step 4: Implement the store side**
@@ -1813,7 +1813,7 @@ In `delete_file`, before `tx.commit()`:
 ```rust
 //! Reading `Idempotency-Key` and replaying a recorded result to a retry.
 
-use agent_fs_proto::error::ErrorCode;
+use mindmount_proto::error::ErrorCode;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use uuid::Uuid;
@@ -1995,19 +1995,19 @@ In `run_for_tenant`, after the orphan sweep:
     }
 ```
 
-README, Configuration table, the `AGENT_FS_JOBS__*` row's notes become: "`ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400)."
+README, Configuration table, the `MINDMOUNT_JOBS__*` row's notes become: "`ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400)."
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test idempotency --test concurrency --test jobs --test files_write --test files_delete --test moves --test openapi --test isolation --test schema`
+Run: `cargo test -p mindmount-server --test idempotency --test concurrency --test jobs --test files_write --test files_delete --test moves --test openapi --test isolation --test schema`
 Expected: PASS.
 
 - [ ] **Step 8: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add migrations crates/agent-fs-server README.md
-git commit -m "feat(agent-fs): Idempotency-Key replays a retried PUT, DELETE or move
+git add migrations crates/mindmount-server README.md
+git commit -m "feat(mindmount): Idempotency-Key replays a retried PUT, DELETE or move
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2017,9 +2017,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 4: Move with a target condition (`target_if_match`)
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (`MoveRequest`)
-- Modify: `crates/agent-fs-server/src/api/tree_ops.rs`, `src/store/moves.rs`
-- Modify: every `MoveRequest { … }` literal: `crates/agent-fs-client/src/lib.rs`, `tests/concurrency.rs`, `tests/moves.rs`, `tests/isolation.rs`, `tests/history.rs`, `tests/idempotency.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (`MoveRequest`)
+- Modify: `crates/mindmount-server/src/api/tree_ops.rs`, `src/store/moves.rs`
+- Modify: every `MoveRequest { … }` literal: `crates/mindmount-client/src/lib.rs`, `tests/concurrency.rs`, `tests/moves.rs`, `tests/isolation.rs`, `tests/history.rs`, `tests/idempotency.rs`
 - Test: `tests/moves.rs`, `tests/concurrency.rs`, `tests/isolation.rs`
 
 **Interfaces:**
@@ -2037,7 +2037,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Add the field and update literals**
 
-In `crates/agent-fs-proto/src/api.rs`:
+In `crates/mindmount-proto/src/api.rs`:
 
 ```rust
 pub struct MoveRequest {
@@ -2055,7 +2055,7 @@ Add `target_if_match: None,` to every `MoveRequest {` literal (`grep -rn "MoveRe
 
 - [ ] **Step 2: Write the failing tests**
 
-Append to `tests/moves.rs` (reuse its imports; add `use agent_fs_proto::api::MoveRequest;` and `use common::restrict;` if missing):
+Append to `tests/moves.rs` (reuse its imports; add `use mindmount_proto::api::MoveRequest;` and `use common::restrict;` if missing):
 
 ```rust
 async fn conditional_move(
@@ -2234,7 +2234,7 @@ In `tests/isolation.rs`, `probe_reads_and_mutations`, after the existing move pr
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test moves target_condition`
+Run: `cargo test -p mindmount-server --test moves target_condition`
 Expected: FAIL: the condition is ignored (`200` where `412` or `400` is expected).
 
 - [ ] **Step 4: Implement**
@@ -2256,7 +2256,7 @@ Expected: FAIL: the condition is ignored (`200` where `412` or `400` is expected
     };
 ```
 
-and pass `target_if_match` as the new last argument of `move_path`. Add `(status = 412, body = agent_fs_proto::error::ApiError)` to the handler's OpenAPI responses.
+and pass `target_if_match` as the new last argument of `move_path`. Add `(status = 412, body = mindmount_proto::error::ApiError)` to the handler's OpenAPI responses.
 
 `src/store/moves.rs`, new parameter `target_if_match: Option<(Uuid, i64)>` on `move_path` (document it: "With `overwrite`, the destination file must still be this node at this version"). Replace the `replaced` match:
 
@@ -2301,7 +2301,7 @@ Import `locked_version` from `super::files`.
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test moves --test concurrency --test isolation --test history --test idempotency --test client`
+Run: `cargo test -p mindmount-server --test moves --test concurrency --test isolation --test history --test idempotency --test client`
 Expected: PASS.
 
 - [ ] **Step 6: Lint and commit**
@@ -2309,7 +2309,7 @@ Expected: PASS.
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
 git add crates
-git commit -m "feat(agent-fs): move replaces its target only while target_if_match holds
+git commit -m "feat(mindmount): move replaces its target only while target_if_match holds
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2319,8 +2319,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 5: Append (`POST /v1/files/{*path}?append`)
 
 **Files:**
-- Modify: `crates/agent-fs-server/src/api/files.rs`, `src/api/mod.rs`, `src/openapi.rs`
-- Test: create `crates/agent-fs-server/tests/append.rs`; modify `tests/concurrency.rs`, `tests/isolation.rs`, `tests/openapi.rs`
+- Modify: `crates/mindmount-server/src/api/files.rs`, `src/api/mod.rs`, `src/openapi.rs`
+- Test: create `crates/mindmount-server/tests/append.rs`; modify `tests/concurrency.rs`, `tests/isolation.rs`, `tests/openapi.rs`
 
 **Interfaces:**
 - Consumes:
@@ -2344,7 +2344,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the failing tests**
 
-Create `crates/agent-fs-server/tests/append.rs`:
+Create `crates/mindmount-server/tests/append.rs`:
 
 ```rust
 //! `POST /v1/files/{path}?append`: the body is added to the end of the file the caller's
@@ -2352,7 +2352,7 @@ Create `crates/agent-fs-server/tests/append.rs`:
 
 mod common;
 
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::types::EntryMeta;
 use common::{Actor, TestApp, count, restrict};
 use reqwest::{Method, Response};
 
@@ -2551,7 +2551,7 @@ In `tests/openapi.rs`: `EXPECTED_OPERATIONS` becomes `30`, and its comment reads
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test append`
+Run: `cargo test -p mindmount-server --test append`
 Expected: FAIL with `405 Method Not Allowed` on every `POST`.
 
 - [ ] **Step 3: Implement**
@@ -2659,9 +2659,9 @@ async fn append_to(
 
 #[utoipa::path(
     post, path = "/v1/files/{path}",
-    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result"), ("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
+    params(("path" = String, Path, description = "File path without the leading slash, percent-encoded per segment"), ("append" = String, Query, description = "Required flag: add the body to the end of the file"), ("if-match" = String, Header, description = "Required: the version the body is appended to"), ("idempotency-key" = Option<String>, Header, description = "UUID naming this operation; a retry with the same key gets the first attempt's result"), ("x-mindmount-context" = Option<String>, Header, description = "JSON audit context recorded with the change")),
     request_body(content = Vec<u8>, description = "Bytes to append", content_type = "application/octet-stream"),
-    responses((status = 200, description = "Appended", body = agent_fs_proto::types::EntryMeta), (status = 400, body = agent_fs_proto::error::ApiError), (status = 404, body = agent_fs_proto::error::ApiError), (status = 409, body = agent_fs_proto::error::ApiError), (status = 412, body = agent_fs_proto::error::ApiError), (status = 413, body = agent_fs_proto::error::ApiError)),
+    responses((status = 200, description = "Appended", body = mindmount_proto::types::EntryMeta), (status = 400, body = mindmount_proto::error::ApiError), (status = 404, body = mindmount_proto::error::ApiError), (status = 409, body = mindmount_proto::error::ApiError), (status = 412, body = mindmount_proto::error::ApiError), (status = 413, body = mindmount_proto::error::ApiError)),
     tag = "files"
 )]
 pub async fn append_file(
@@ -2710,15 +2710,15 @@ In `src/api/mod.rs`, extend the files route with `.post(files::append_file)`. In
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test append --test concurrency --test isolation --test openapi`
+Run: `cargo test -p mindmount-server --test append --test concurrency --test isolation --test openapi`
 Expected: PASS.
 
 - [ ] **Step 5: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-server
-git commit -m "feat(agent-fs): append the body to a file's current version
+git add crates/mindmount-server
+git commit -m "feat(mindmount): append the body to a file's current version
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2728,8 +2728,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 6: Client conditional, idempotent writes
 
 **Files:**
-- Modify: `crates/agent-fs-client/src/lib.rs`, `apps/agent-fs/README.md`
-- Test: `crates/agent-fs-server/tests/client.rs`
+- Modify: `crates/mindmount-client/src/lib.rs`, `apps/mindmount/README.md`
+- Test: `crates/mindmount-server/tests/client.rs`
 
 **Interfaces:**
 - Consumes: Task 1's `send_buffered` (the retry boundary includes the response body, so a write whose response body is lost is retried with the same key), `metadata_request`, `upload_timeout`; the server features of Tasks 3–5.
@@ -2751,7 +2751,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the failing tests**
 
-Append to `tests/client.rs` (add `use agent_fs_client::{Uuid, WriteCondition, WriteOptions};`, `use agent_fs_proto::api::MoveRequest;`, `use axum::body::Body as AxumBody;`, `use axum::extract::Request;`, `use axum::response::IntoResponse;`; `AtomicUsize` and `Ordering` are already imported by Task 1):
+Append to `tests/client.rs` (add `use mindmount_client::{Uuid, WriteCondition, WriteOptions};`, `use mindmount_proto::api::MoveRequest;`, `use axum::body::Body as AxumBody;`, `use axum::extract::Request;`, `use axum::response::IntoResponse;`; `AtomicUsize` and `Ordering` are already imported by Task 1):
 
 ```rust
 fn if_match(tag: &str) -> WriteOptions {
@@ -2937,16 +2937,16 @@ async fn a_keyed_write_whose_response_body_is_cut_is_answered_by_the_retry() {
 }
 ```
 
-(`futures` is already a dependency of `agent-fs-server`, so its tests can use it.)
+(`futures` is already a dependency of `mindmount-server`, so its tests can use it.)
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test client conditional_writes lost_write keyed_write`
+Run: `cargo test -p mindmount-server --test client conditional_writes lost_write keyed_write`
 Expected: compile errors: `WriteOptions`, `put_with`, `append`, `delete_with`, `move_with` do not exist.
 
 - [ ] **Step 3: Implement**
 
-In `crates/agent-fs-client/src/lib.rs` (add `pub use uuid::Uuid;` near `pub use reqwest;`):
+In `crates/mindmount-client/src/lib.rs` (add `pub use uuid::Uuid;` near `pub use reqwest;`):
 
 ```rust
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
@@ -3071,7 +3071,7 @@ In `impl Client`:
 
 - [ ] **Step 4: README**
 
-In `apps/agent-fs/README.md`, after the bullet list of the "API" section, add:
+In `apps/mindmount/README.md`, after the bullet list of the "API" section, add:
 
 ```markdown
 Conditional and retried requests:
@@ -3087,15 +3087,15 @@ Conditional and retried requests:
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run: `cargo test -p agent-fs-server --test client`
+Run: `cargo test -p mindmount-server --test client`
 Expected: PASS.
 
 - [ ] **Step 6: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-client crates/agent-fs-server/tests/client.rs README.md
-git commit -m "feat(agent-fs): client conditional, idempotent writes and append
+git add crates/mindmount-client crates/mindmount-server/tests/client.rs README.md
+git commit -m "feat(mindmount): client conditional, idempotent writes and append
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3105,10 +3105,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 7: Resumable subtree reads (`read-batch` prefix mode)
 
 **Files:**
-- Modify: `crates/agent-fs-proto/src/api.rs` (`ReadBatchRequest`, `ReadBatchSummary`)
-- Modify: `crates/agent-fs-server/src/store/batch.rs`
+- Modify: `crates/mindmount-proto/src/api.rs` (`ReadBatchRequest`, `ReadBatchSummary`)
+- Modify: `crates/mindmount-server/src/store/batch.rs`
 - Modify: every `ReadBatchRequest {` / `ReadBatchSummary {` literal (`tests/batch.rs`, `tests/isolation.rs`, `src/store/batch.rs`)
-- Modify: `crates/agent-fs-client/src/lib.rs`, `apps/agent-fs/README.md`
+- Modify: `crates/mindmount-client/src/lib.rs`, `apps/mindmount/README.md`
 - Test: `tests/batch.rs`, `tests/client.rs`, `tests/isolation.rs`
 
 **Interfaces:**
@@ -3136,7 +3136,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Add the fields and update literals**
 
-In `crates/agent-fs-proto/src/api.rs`:
+In `crates/mindmount-proto/src/api.rs`:
 
 ```rust
 /// Exactly one of `paths` and `prefix`.
@@ -3172,7 +3172,7 @@ Update every literal (`grep -rn "ReadBatchRequest {\|ReadBatchSummary {" crates`
 
 - [ ] **Step 2: Write the failing tests**
 
-Append to `tests/batch.rs` (reuse `read_batch`, `prefix_request`, `shown_paths`, `is_complete`, `error_of`; add `use common::{JwtIssuer, restrict};` and `use agent_fs_proto::types::NodeKind;` if missing):
+Append to `tests/batch.rs` (reuse `read_batch`, `prefix_request`, `shown_paths`, `is_complete`, `error_of`; add `use common::{JwtIssuer, restrict};` and `use mindmount_proto::types::NodeKind;` if missing):
 
 ```rust
 fn subtree_request(prefix: &str, cursor: Option<&str>, inline_max: Option<u64>) -> ReadBatchRequest {
@@ -3345,7 +3345,7 @@ async fn a_subtree_read_leaves_out_links_whose_target_is_outside_the_token_paths
             .await
             .unwrap();
     }
-    let link = agent_fs_proto::api::CreateLinkRequest {
+    let link = mindmount_proto::api::CreateLinkRequest {
         path: FsPath::parse("/kb/alias").unwrap(),
         target: FsPath::parse("/other").unwrap(),
         traverse: true,
@@ -3390,7 +3390,7 @@ In `tests/isolation.rs`, after the existing `by_prefix` probe:
     );
 ```
 
-Append to `tests/client.rs` (add `use agent_fs_client::ReadBatchPrefixRequest;`):
+Append to `tests/client.rs` (add `use mindmount_client::ReadBatchPrefixRequest;`):
 
 ```rust
 #[tokio::test]
@@ -3422,7 +3422,7 @@ async fn subtree_pages_follow_the_cursor() {
 
 - [ ] **Step 3: Run the tests to verify they fail**
 
-Run: `cargo test -p agent-fs-server --test batch subtree`
+Run: `cargo test -p mindmount-server --test batch subtree`
 Expected: FAIL: no `next_cursor`, links and anchors are missing, and cursors are ignored.
 
 - [ ] **Step 4: Implement**
@@ -3561,7 +3561,7 @@ The page query becomes `sqlx::query_as(sqlx::AssertSqlSafe(PREFIX_PAGE_SQL.repla
 
 - [ ] **Step 5: Client**
 
-In `crates/agent-fs-client/src/lib.rs` (import `ReadBatchItem`, `ReadBatchLine`, `ReadBatchRequest`):
+In `crates/mindmount-client/src/lib.rs` (import `ReadBatchItem`, `ReadBatchLine`, `ReadBatchRequest`):
 
 ```rust
 /// One page of a subtree read, in path order.
@@ -3631,7 +3631,7 @@ Expected: PASS (the benchmark and the large-upload test stay ignored).
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
 git add crates README.md
-git commit -m "feat(agent-fs): resumable subtree reads with links, anchors and an inline cap
+git commit -m "feat(mindmount): resumable subtree reads with links, anchors and an inline cap
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3662,7 +3662,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ## Produces for Plan 5
 
-Final client surface (`agent-fs-client`), exact, as implemented (checked against `crates/agent-fs-client/src/lib.rs` at the end of Task 7):
+Final client surface (`mindmount-client`), exact, as implemented (checked against `crates/mindmount-client/src/lib.rs` at the end of Task 7):
 
 ```rust
 pub use reqwest;
@@ -3775,7 +3775,7 @@ Server behaviour Plan 5 relies on:
 
 Deviations from the contract file (`scratchpad/mount-plan-contract.md`), for the Plan 5 author:
 1. `Auth::None` does not exist. Open mode is `Auth::Open { tenant, principal: None, groups: vec![], scope: None }`.
-2. `Fetched::Content` carries `{ bytes, etag }`, not `{ bytes, meta }`: a file `GET` returns headers, not an `EntryMeta`. Use the size from `bytes.len()` and the version from the ETag (`agent_fs_proto::types::parse_etag`).
+2. `Fetched::Content` carries `{ bytes, etag }`, not `{ bytes, meta }`: a file `GET` returns headers, not an `EntryMeta`. Use the size from `bytes.len()` and the version from the ETag (`mindmount_proto::types::parse_etag`).
 3. `WriteOptions` has an extra field, `content_length: Option<u64>`, for streamed bodies.
 4. `ClientConfig` has an extra field, `min_upload_bytes_per_sec`. `stall_timeout` applies to receiving bytes: it is a per-call header deadline for content reads and a per-chunk deadline for every buffered body, not a global reqwest `read_timeout`. An upload's deadline comes from its length; a streamed upload without `content_length` has no total deadline.
 5. Idempotency results are stored in their own table, not on `changes` rows (see "Recorded deviations"; now in the spec). A replay additionally requires the same operation kind and paths and a still-writable caller.

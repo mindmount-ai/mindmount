@@ -1,21 +1,21 @@
-# agent-fs Mount, Plan 2 of 2 (Plan 5): the Mount — Implementation Plan
+# mindmount Mount, Plan 2 of 2 (Plan 5): the Mount — Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** `agent-fs mount`: a Linux FUSE mount of one agent-fs subtree that behaves like a
+**Goal:** `mindmount mount`: a Linux FUSE mount of one mindmount subtree that behaves like a
 local folder for common tools, stays smooth (1 s freshness, ETag-validated page cache,
 ranged reads), never silently overwrites a change it did not see, and runs as a sidecar.
 
 **Architecture:**
-- A new crate `agent-fs-mount` holds **`MountCore`**: every behaviour of the mount in plain,
+- A new crate `mindmount-mount` holds **`MountCore`**: every behaviour of the mount in plain,
   async Rust (tokio) with no `fuser` types. It owns the inode table, metadata records, the
   disk content cache, write buffers, the base-ETag rule, local empty folders, rejected
-  names, the error mapping and the virtual `/.agent-fs/` folder. It builds and is tested on
+  names, the error mapping and the virtual `/.mindmount/` folder. It builds and is tested on
   macOS against a real server.
 - A thin Linux-only **adapter** implements `fuser::Filesystem` (fuser 0.18, `&self`
   methods). Each request is moved onto a tokio task that calls `MountCore` and replies from
   that task, so a slow request never blocks another.
-- **`agent-fs mount`** (CLI, `mount` cargo feature, Linux) wires the client, the core, the
+- **`mindmount mount`** (CLI, `mount` cargo feature, Linux) wires the client, the core, the
   fuser session, signals and the stale-mount cleanup together.
 - Real mounts are exercised only inside Docker (`docker/mount-e2e/`), never on a developer's
   machine.
@@ -26,15 +26,15 @@ ranged reads), never silently overwrites a change it did not see, and runs as a 
 commit `d3beed6f5f15c204a8af3df2f518241931a42e94`) and fsx (fleetfs `fuse-xfstests`, tag
 `fleetfs-xfs-v2026.03.20`).
 
-**Spec:** `docs/specs/2026-10-24-agent-fs-mount-design.md` (everything except the
+**Spec:** `docs/specs/2026-10-24-mindmount-mount-design.md` (everything except the
 "Server and client changes" section, which Plan 4 builds).
 
-**Prerequisites:** Plan 4 (`docs/plans/2026-10-24-agent-fs-4-mount-server-client.md`)
+**Prerequisites:** Plan 4 (`docs/plans/2026-10-24-mindmount-4-mount-server-client.md`)
 is complete. This plan consumes exactly these client items (binding contract; Plan 4's
 "Produces for Plan 5" section is the authority if it records a deviation):
 
 ```rust
-// agent_fs_client (as recorded in Plan 4's "Produces for Plan 5")
+// mindmount_client (as recorded in Plan 4's "Produces for Plan 5")
 pub struct ClientConfig { pub request_timeout: Duration, pub connect_timeout: Duration,
                           pub stall_timeout: Duration, pub min_upload_bytes_per_sec: u64,
                           pub retry: RetryPolicy }
@@ -59,8 +59,8 @@ pub struct ReadBatchPrefixRequest { pub prefix: FsPath, pub cursor: Option<Strin
 pub struct ReadBatchPage { pub items: Vec<ReadBatchItem>, pub next_cursor: Option<String> }
 pub enum ClientError { Api { status, error }, Timeout, Http(reqwest::Error), Decode(..),
                        TokenFile(io::Error), InvalidToken, MissingHeader(&'static str) }
-// MoveRequest (agent_fs_proto::api) gains `target_if_match: Option<String>` (requires overwrite).
-// agent_fs_proto::types::parse_etag(&str) -> Option<(Uuid, i64)> recovers node id and version.
+// MoveRequest (mindmount_proto::api) gains `target_if_match: Option<String>` (requires overwrite).
+// mindmount_proto::types::parse_etag(&str) -> Option<(Uuid, i64)> recovers node id and version.
 ```
 
 Retry facts this plan relies on (Plan 4): the client's retry boundary includes reading the
@@ -89,7 +89,7 @@ Plans 1–4's constraints apply unchanged. The ones this plan leans on:
 - **Disk.** The workspace keeps the lean dev profile (`debug = "line-tables-only"`, no debug
   info for dependencies). Docker builds use BuildKit cache mounts; never copy `target/` into
   an image. After e2e runs, `docker compose -p <project> down -v`.
-- **Core has no fuser types.** `crates/agent-fs-mount/src/core/**` and every module except
+- **Core has no fuser types.** `crates/mindmount-mount/src/core/**` and every module except
   `adapter.rs` and `runner.rs` compile on macOS; `fuser` is a
   `[target.'cfg(target_os = "linux")'.dependencies]` entry.
 - **The server is the authority** for permissions, versions and existence. The mount
@@ -107,19 +107,19 @@ Plans 1–4's constraints apply unchanged. The ones this plan leans on:
   (macOS or Linux), the task's tests, and a commit whose message ends with
   `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Dependencies are added with
   `cargo add` (latest versions), except `fuser`, which is pinned `=0.18.0`.
-- Commands run from `apps/agent-fs` unless stated.
+- Commands run from `apps/mindmount` unless stated.
 
 ## File Structure
 
 ```
-apps/agent-fs/
+apps/mindmount/
 ├── Cargo.toml                                  # workspace members gain the two new crates
 ├── crates/
-│   ├── agent-fs-testkit/                       # NEW (Task 1): shared test containers + test server
+│   ├── mindmount-testkit/                       # NEW (Task 1): shared test containers + test server
 │   │   ├── Cargo.toml
 │   │   └── src/lib.rs                          # env(), TestServer, admin helpers over HTTP
-│   ├── agent-fs-server/tests/common/mod.rs     # MODIFY (Task 1): env() comes from testkit
-│   ├── agent-fs-mount/                         # NEW
+│   ├── mindmount-server/tests/common/mod.rs     # MODIFY (Task 1): env() comes from testkit
+│   ├── mindmount-mount/                         # NEW
 │   │   ├── Cargo.toml
 │   │   ├── src/
 │   │   │   ├── lib.rs                          # module tree, public re-exports
@@ -153,7 +153,7 @@ apps/agent-fs/
 │   │       ├── common/proxy.rs                 # breakable TCP proxy                              (T7, T10)
 │   │       ├── workdir.rs, lookup.rs, dirs.rs, read_small.rs, read_large.rs, write.rs,
 │   │       │   write_memory.rs, append.rs, namespace.rs, failures.rs, prefetch.rs
-│   └── agent-fs-cli/
+│   └── mindmount-cli/
 │       ├── Cargo.toml                          # `mount` feature                                   (T12)
 │       └── src/{main.rs, commands.rs, mount.rs}                                                      (T12)
 ├── docker/
@@ -165,7 +165,7 @@ apps/agent-fs/
 │       └── tests/{conftest.py, test_behaviour.py, test_two_mounts.py,
 │                   test_failures.py, test_suites.py, bench.py}
 ├── README.md                                   # mount + Kubernetes sections                       (T13)
-└── ../../.github/workflows/agent-fs.yml        # Linux mount job                                   (T15)
+└── ../../.github/workflows/mindmount.yml        # Linux mount job                                   (T15)
 ```
 
 ### Core API (shared vocabulary for every task)
@@ -173,9 +173,9 @@ apps/agent-fs/
 ```rust
 pub type Ino = u64;
 pub const ROOT_INO: Ino = 1;          // the mount root (MountConfig::root on the server)
-pub const STATUS_DIR_INO: Ino = 2;    // /.agent-fs
-pub const ERRORS_FILE_INO: Ino = 3;   // /.agent-fs/errors
-pub const STATUS_FILE_INO: Ino = 4;   // /.agent-fs/status
+pub const STATUS_DIR_INO: Ino = 2;    // /.mindmount
+pub const ERRORS_FILE_INO: Ino = 3;   // /.mindmount/errors
+pub const STATUS_FILE_INO: Ino = 4;   // /.mindmount/status
 pub const FIRST_DYNAMIC_INO: Ino = 16;
 
 pub enum Kind { File, Dir, Symlink }
@@ -265,7 +265,7 @@ known (success, `412`, any other `4xx`).
 
 **5. The mount owns only its own folder.** `MountConfig::cache_dir` is a parent folder that
 several mounts may share. At start a mount creates `cache_dir/mount-<random>/` holding a
-marker file `.agent-fs-mount` and takes an exclusive `flock` on it for its lifetime; content
+marker file `.mindmount-mount` and takes an exclusive `flock` on it for its lifetime; content
 and write buffers live only inside that folder. At start it removes sibling `mount-*`
 folders only when they carry the marker *and* their lock can be taken (a crashed mount's
 leftovers). It never removes anything else, and never `cache_dir` itself.
@@ -279,13 +279,13 @@ straight into the temp file — never the whole file in memory.
 ### Task 1: Test kit, mount crate skeleton, configuration and rejected names
 
 **Files:**
-- Create: `crates/agent-fs-testkit/Cargo.toml`, `crates/agent-fs-testkit/src/lib.rs`
-- Modify: `crates/agent-fs-server/tests/common/mod.rs` (replace the container bootstrap with a re-export), `crates/agent-fs-server/Cargo.toml` (dev-dependency)
-- Create: `crates/agent-fs-mount/Cargo.toml`, `src/lib.rs`, `src/config.rs`, `src/names.rs`
+- Create: `crates/mindmount-testkit/Cargo.toml`, `crates/mindmount-testkit/src/lib.rs`
+- Modify: `crates/mindmount-server/tests/common/mod.rs` (replace the container bootstrap with a re-export), `crates/mindmount-server/Cargo.toml` (dev-dependency)
+- Create: `crates/mindmount-mount/Cargo.toml`, `src/lib.rs`, `src/config.rs`, `src/names.rs`
 - Modify: `Cargo.toml` (workspace members are `crates/*`; nothing to add unless the glob changed)
 
 **Interfaces:**
-- Produces (testkit): `agent_fs_testkit::{env, TestEnv, BUCKET, TestServer}`;
+- Produces (testkit): `mindmount_testkit::{env, TestEnv, BUCKET, TestServer}`;
   `TestServer::spawn() -> TestServer` (fields `base_url: String`, `tenant: String`);
   `TestServer::client(&self) -> Client` (root, open mode);
   `TestServer::client_as(&self, principal: &str, groups: &[&str]) -> Client`;
@@ -299,43 +299,43 @@ straight into the temp file — never the whole file in memory.
 - [ ] **Step 1: Create the test kit crate**
 
 ```bash
-mkdir -p crates/agent-fs-testkit/src
-cat > crates/agent-fs-testkit/Cargo.toml <<'EOF'
+mkdir -p crates/mindmount-testkit/src
+cat > crates/mindmount-testkit/Cargo.toml <<'EOF'
 [package]
-name = "agent-fs-testkit"
+name = "mindmount-testkit"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 EOF
-cargo add -p agent-fs-testkit --path crates/agent-fs-server
-cargo add -p agent-fs-testkit --path crates/agent-fs-client
-cargo add -p agent-fs-testkit --path crates/agent-fs-proto
-cargo add -p agent-fs-testkit sqlx --features runtime-tokio,postgres,migrate
-cargo add -p agent-fs-testkit testcontainers-modules --features postgres,watchdog
-cargo add -p agent-fs-testkit tokio --features full
-cargo add -p agent-fs-testkit reqwest --features json
-cargo add -p agent-fs-testkit uuid --features v4
-cargo add -p agent-fs-server --dev --path crates/agent-fs-testkit
+cargo add -p mindmount-testkit --path crates/mindmount-server
+cargo add -p mindmount-testkit --path crates/mindmount-client
+cargo add -p mindmount-testkit --path crates/mindmount-proto
+cargo add -p mindmount-testkit sqlx --features runtime-tokio,postgres,migrate
+cargo add -p mindmount-testkit testcontainers-modules --features postgres,watchdog
+cargo add -p mindmount-testkit tokio --features full
+cargo add -p mindmount-testkit reqwest --features json
+cargo add -p mindmount-testkit uuid --features v4
+cargo add -p mindmount-server --dev --path crates/mindmount-testkit
 ```
 
-`crates/agent-fs-testkit/src/lib.rs` — move the body of `env()`, `TestEnv`, `BUCKET`,
+`crates/mindmount-testkit/src/lib.rs` — move the body of `env()`, `TestEnv`, `BUCKET`,
 `CONTAINER_IDS`, `atexit`, `remove_containers` and `wait_for_http` **verbatim** from
-`crates/agent-fs-server/tests/common/mod.rs` (lines from `pub const BUCKET` through the end of
+`crates/mindmount-server/tests/common/mod.rs` (lines from `pub const BUCKET` through the end of
 `wait_for_http`) into this file, make them `pub`, then add the server and admin helpers:
 
 ```rust
 //! Shared test infrastructure: one Postgres + s3mock per test process, and in-process
-//! agent-fs servers on random ports. Used by the server's and the mount's integration tests.
+//! mindmount servers on random ports. Used by the server's and the mount's integration tests.
 
-// (moved verbatim from agent-fs-server/tests/common/mod.rs)
+// (moved verbatim from mindmount-server/tests/common/mod.rs)
 // pub const BUCKET … pub struct TestEnv … pub fn env() … async fn wait_for_http …
 
-use agent_fs_client::{Auth, Client};
-use agent_fs_proto::api::{AclEntry, CreateLinkRequest, PrincipalType, PutAnchorRequest, SetAclRequest};
-use agent_fs_proto::path::FsPath;
-use agent_fs_server::app::{build_state, serve_on};
-use agent_fs_server::config::{AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, JobsConfig, Limits};
+use mindmount_client::{Auth, Client};
+use mindmount_proto::api::{AclEntry, CreateLinkRequest, PrincipalType, PutAnchorRequest, SetAclRequest};
+use mindmount_proto::path::FsPath;
+use mindmount_server::app::{build_state, serve_on};
+use mindmount_server::config::{AuthConfig, AuthMode, BlobBackend, BlobConfig, Config, JobsConfig, Limits};
 use uuid::Uuid;
 
 /// Many servers share one Postgres (`max_connections` 100), so each gets a small pool.
@@ -353,7 +353,7 @@ pub fn test_config() -> Config {
             region: "us-east-1".into(),
             endpoint: Some(env.s3_endpoint.clone()),
             force_path_style: true,
-            prefix: "agent-fs".into(),
+            prefix: "mindmount".into(),
         },
         limits: Limits { db_max_connections: TEST_DB_MAX_CONNECTIONS, ..Limits::default() },
         jobs: JobsConfig { enabled: false, ..JobsConfig::default() },
@@ -396,7 +396,7 @@ impl TestServer {
     async fn admin(&self, method: reqwest::Method, route: &str, body: serde_json::Value) {
         let response = reqwest::Client::new()
             .request(method, format!("{}{route}", self.base_url))
-            .header("x-agent-fs-tenant", &self.tenant)
+            .header("x-mindmount-tenant", &self.tenant)
             .json(&body)
             .send()
             .await
@@ -437,12 +437,12 @@ impl TestServer {
 }
 ```
 
-Add `serde_json` with `cargo add -p agent-fs-testkit serde_json`.
+Add `serde_json` with `cargo add -p mindmount-testkit serde_json`.
 
-In `crates/agent-fs-server/tests/common/mod.rs`, delete the moved items and add at the top:
+In `crates/mindmount-server/tests/common/mod.rs`, delete the moved items and add at the top:
 
 ```rust
-pub use agent_fs_testkit::{BUCKET, TestEnv, env, test_config};
+pub use mindmount_testkit::{BUCKET, TestEnv, env, test_config};
 ```
 
 Then delete the server file's own `test_config` (now re-exported) and its
@@ -450,39 +450,39 @@ Then delete the server file's own `test_config` (now re-exported) and its
 
 - [ ] **Step 2: Run the server suite to prove the move changed nothing**
 
-Run: `cargo test -p agent-fs-server`
+Run: `cargo test -p mindmount-server`
 Expected: same pass count as before the move (359 workspace tests at Plan 3; Plan 4 adds more), 0 failed.
 
 - [ ] **Step 3: Create the mount crate skeleton**
 
 ```bash
-mkdir -p crates/agent-fs-mount/src crates/agent-fs-mount/tests
-cat > crates/agent-fs-mount/Cargo.toml <<'EOF'
+mkdir -p crates/mindmount-mount/src crates/mindmount-mount/tests
+cat > crates/mindmount-mount/Cargo.toml <<'EOF'
 [package]
-name = "agent-fs-mount"
+name = "mindmount-mount"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 EOF
-cargo add -p agent-fs-mount --path crates/agent-fs-client
-cargo add -p agent-fs-mount --path crates/agent-fs-proto
-cargo add -p agent-fs-mount bytes libc tempfile tracing globset base64 serde_json
-cargo add -p agent-fs-mount serde --features derive
-cargo add -p agent-fs-mount tokio --features rt-multi-thread,sync,time,fs,macros,signal,io-util
-cargo add -p agent-fs-mount tokio-util --features io
-cargo add -p agent-fs-mount uuid --features v4
-cargo add -p agent-fs-mount chrono
-cargo add -p agent-fs-mount fuser@=0.18.0 --target 'cfg(target_os = "linux")'
-cargo add -p agent-fs-mount --dev --path crates/agent-fs-testkit
-cargo add -p agent-fs-mount --dev tokio --features full
+cargo add -p mindmount-mount --path crates/mindmount-client
+cargo add -p mindmount-mount --path crates/mindmount-proto
+cargo add -p mindmount-mount bytes libc tempfile tracing globset base64 serde_json
+cargo add -p mindmount-mount serde --features derive
+cargo add -p mindmount-mount tokio --features rt-multi-thread,sync,time,fs,macros,signal,io-util
+cargo add -p mindmount-mount tokio-util --features io
+cargo add -p mindmount-mount uuid --features v4
+cargo add -p mindmount-mount chrono
+cargo add -p mindmount-mount fuser@=0.18.0 --target 'cfg(target_os = "linux")'
+cargo add -p mindmount-mount --dev --path crates/mindmount-testkit
+cargo add -p mindmount-mount --dev tokio --features full
 ```
 
-`crates/agent-fs-mount/src/lib.rs` (modules are added task by task; this is the final tree,
+`crates/mindmount-mount/src/lib.rs` (modules are added task by task; this is the final tree,
 commented lines are uncommented by the task that creates the module):
 
 ```rust
-//! A FUSE mount of an agent-fs subtree. `core` holds all behaviour and has no FUSE types;
+//! A FUSE mount of an mindmount subtree. `core` holds all behaviour and has no FUSE types;
 //! `adapter` and `runner` (Linux only) connect it to the kernel through `fuser`.
 
 pub mod config;
@@ -508,14 +508,14 @@ pub use config::{MountConfig, MountSettings};
 
 - [ ] **Step 4: Write the failing configuration and name tests**
 
-`crates/agent-fs-mount/src/config.rs` (tests at the bottom; write them first, with
+`crates/mindmount-mount/src/config.rs` (tests at the bottom; write them first, with
 `MountConfig::new` and `RejectedNames::default` stubbed to `todo!()`):
 
 ```rust
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::path::FsPath;
 use serde::Deserialize;
 
 use crate::names::RejectedNames;
@@ -691,12 +691,12 @@ mod tests {
 }
 ```
 
-Add the dev-dependency: `cargo add -p agent-fs-mount --dev toml`.
+Add the dev-dependency: `cargo add -p mindmount-mount --dev toml`.
 
-`crates/agent-fs-mount/src/names.rs`:
+`crates/mindmount-mount/src/names.rs`:
 
 ```rust
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::path::FsPath;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
 /// Dependency/build folders and editor scratch files. Matched against each name of a new
@@ -708,7 +708,7 @@ pub const DEFAULT_REJECTED_NAMES: &[&str] = &[
 ];
 
 /// The name reserved for the status folder at the mount root.
-pub const STATUS_DIR_NAME: &str = ".agent-fs";
+pub const STATUS_DIR_NAME: &str = ".mindmount";
 /// Linux `NAME_MAX`.
 pub const MAX_NAME_BYTES: usize = 255;
 
@@ -750,7 +750,7 @@ pub enum NameCheck {
     Allowed,
     /// The name, or a folder above it below the mount root, matches a rejected pattern.
     Rejected,
-    /// `.agent-fs` directly under the mount root.
+    /// `.mindmount` directly under the mount root.
     Reserved,
     TooLong,
 }
@@ -821,8 +821,8 @@ mod tests {
 
     #[test]
     fn reserves_the_status_folder_at_the_root_only() {
-        assert_eq!(check("/r", "/r", ".agent-fs"), NameCheck::Reserved);
-        assert_eq!(check("/r", "/r/a", ".agent-fs"), NameCheck::Allowed);
+        assert_eq!(check("/r", "/r", ".mindmount"), NameCheck::Reserved);
+        assert_eq!(check("/r", "/r/a", ".mindmount"), NameCheck::Allowed);
     }
 
     #[test]
@@ -834,8 +834,8 @@ mod tests {
 
 /// `FsPath::join` errors as error numbers: a too-long path is `ENAMETOOLONG`, anything
 /// else (`.`/`..`, NUL, empty) is `EINVAL`.
-pub fn join_errno(error: agent_fs_proto::path::PathError) -> crate::errno::Errno {
-    use agent_fs_proto::path::PathError;
+pub fn join_errno(error: mindmount_proto::path::PathError) -> crate::errno::Errno {
+    use mindmount_proto::path::PathError;
     match error {
         PathError::TooLong | PathError::SegmentTooLong => crate::errno::Errno::ENAMETOOLONG,
         _ => crate::errno::Errno::EINVAL,
@@ -848,7 +848,7 @@ pub fn join_errno(error: agent_fs_proto::path::PathError) -> crate::errno::Errno
 
 - [ ] **Step 5: Run the tests, see them fail on the `todo!()`s, implement, see them pass**
 
-Run: `cargo test -p agent-fs-mount --lib`
+Run: `cargo test -p mindmount-mount --lib`
 Expected first: FAIL (`not yet implemented`). After filling in the code above: PASS (9 tests:
 3 config, 6 names).
 
@@ -856,9 +856,9 @@ Expected first: FAIL (`not yet implemented`). After filling in the code above: P
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-cargo test -p agent-fs-server -p agent-fs-mount
-git add crates/agent-fs-testkit crates/agent-fs-mount crates/agent-fs-server Cargo.lock
-git commit -m "feat(agent-fs): mount crate skeleton, config, rejected names; shared test kit
+cargo test -p mindmount-server -p mindmount-mount
+git add crates/mindmount-testkit crates/mindmount-mount crates/mindmount-server Cargo.lock
+git commit -m "feat(mindmount): mount crate skeleton, config, rejected names; shared test kit
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -868,8 +868,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ### Task 2: Error mapping and the `Remote` client wrapper
 
 **Files:**
-- Create: `crates/agent-fs-mount/src/errno.rs`, `crates/agent-fs-mount/src/remote.rs`
-- Modify: `crates/agent-fs-mount/src/lib.rs` (uncomment `errno`, `remote`)
+- Create: `crates/mindmount-mount/src/errno.rs`, `crates/mindmount-mount/src/remote.rs`
+- Modify: `crates/mindmount-mount/src/lib.rs` (uncomment `errno`, `remote`)
 
 **Interfaces:**
 - Consumes: the Plan 4 client contract (Prerequisites).
@@ -891,11 +891,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Write the failing mapping tests**
 
-`crates/agent-fs-mount/src/errno.rs`:
+`crates/mindmount-mount/src/errno.rs`:
 
 ```rust
-use agent_fs_client::ClientError;
-use agent_fs_proto::error::{ApiError, ErrorCode};
+use mindmount_client::ClientError;
+use mindmount_proto::error::{ApiError, ErrorCode};
 
 /// An error number for the kernel. Values come from `libc`, so they are right on each target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1045,7 +1045,7 @@ mod tests {
 
 - [ ] **Step 2: Run the mapping tests**
 
-Run: `cargo test -p agent-fs-mount --lib errno`
+Run: `cargo test -p mindmount-mount --lib errno`
 Expected: PASS (3 tests). (They compile only once `errno` is uncommented in `lib.rs`.)
 
 - [ ] **Step 3: Add `join_errno` to `names.rs`, then write `Remote`**
@@ -1063,7 +1063,7 @@ fn long_and_invalid_joins_map_to_errnos() {
 }
 ```
 
-`crates/agent-fs-mount/src/remote.rs`. The only module that imports the client's request
+`crates/mindmount-mount/src/remote.rs`. The only module that imports the client's request
 types; every request goes through `call`, which takes an in-flight permit, counts the request
 and records health.
 
@@ -1073,13 +1073,13 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agent_fs_client::{
+use mindmount_client::{
     Client, ClientError, Fetched, ReadBatchPage, ReadBatchPrefixRequest, WriteCondition,
     WriteOptions, reqwest,
 };
-use agent_fs_proto::api::MoveRequest;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, ListResponse};
+use mindmount_proto::api::MoveRequest;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::{EntryMeta, ListResponse};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use tokio::sync::Semaphore;
@@ -1243,16 +1243,16 @@ If Plan 4 made `MoveRequest` gain other fields, build it with `..` defaults per 
 
 - [ ] **Step 4: Write the `Remote` test (real server, in-flight limit, counts, health)**
 
-`crates/agent-fs-mount/tests/remote.rs`:
+`crates/mindmount-mount/tests/remote.rs`:
 
 ```rust
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_fs_client::{Auth, Client, ClientConfig, RetryPolicy};
-use agent_fs_mount::remote::Remote;
-use agent_fs_proto::path::FsPath;
-use agent_fs_testkit::TestServer;
+use mindmount_client::{Auth, Client, ClientConfig, RetryPolicy};
+use mindmount_mount::remote::Remote;
+use mindmount_proto::path::FsPath;
+use mindmount_testkit::TestServer;
 
 fn p(raw: &str) -> FsPath {
     FsPath::parse(raw).unwrap()
@@ -1315,15 +1315,15 @@ async fn limits_requests_in_flight() {
 
 - [ ] **Step 5: Run**
 
-Run: `cargo test -p agent-fs-mount`
+Run: `cargo test -p mindmount-mount`
 Expected: PASS (unit tests from Tasks 1–2, plus 3 `remote` tests).
 
 - [ ] **Step 6: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount Cargo.lock
-git commit -m "feat(agent-fs): mount error mapping and request-counting client wrapper
+git add crates/mindmount-mount Cargo.lock
+git commit -m "feat(mindmount): mount error mapping and request-counting client wrapper
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -1415,8 +1415,8 @@ impl KernelNotifier for RecordingNotifier {
 ```rust
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, NodeKind};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::{EntryMeta, NodeKind};
 
 pub type Ino = u64;
 pub const ROOT_INO: Ino = 1;
@@ -1569,7 +1569,7 @@ mod tests {
 ```rust
 use std::collections::{BTreeSet, HashMap};
 
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::path::FsPath;
 
 use crate::attr::{FIRST_DYNAMIC_INO, Ino, Kind, ROOT_INO};
 
@@ -1765,8 +1765,8 @@ mod tests {
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 
 /// Server metadata per path, with the time it was fetched. Keyed by the path the mount
 /// asked for (a listing through a link shows entries at the requested path).
@@ -1922,7 +1922,7 @@ use std::path::{Path, PathBuf};
 /// Every mount's own folder is `<cache_dir>/mount-<random>`.
 pub const MOUNT_DIR_PREFIX: &str = "mount-";
 /// Present in every folder a mount created; also the file the mount keeps locked.
-pub const MOUNT_DIR_MARKER: &str = ".agent-fs-mount";
+pub const MOUNT_DIR_MARKER: &str = ".mindmount-mount";
 
 /// This mount's own folder under the shared cache folder (plan "Concurrency model" rule 5).
 /// Holds an exclusive lock on its marker for the mount's lifetime; removes itself on drop.
@@ -1989,7 +1989,7 @@ a mount process crashes.)
 ```rust
 use std::fs;
 
-use agent_fs_mount::workdir::{MOUNT_DIR_MARKER, MountDir};
+use mindmount_mount::workdir::{MOUNT_DIR_MARKER, MountDir};
 
 #[test]
 fn two_mounts_share_a_cache_folder_without_touching_each_other() {
@@ -2035,7 +2035,7 @@ fn a_mount_removes_its_own_folder_when_dropped() {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --lib locks` and `cargo test -p agent-fs-mount --test workdir`
+Run: `cargo test -p mindmount-mount --lib locks` and `cargo test -p mindmount-mount --test workdir`
 → PASS (2 + 4 tests).
 
 - [ ] **Step 2: The error log and token expiry**
@@ -2047,7 +2047,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
 
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::path::FsPath;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 
@@ -2067,7 +2067,7 @@ impl ErrorLog {
     /// One line: time, operation, path, error, detail. The same line goes to stderr.
     pub fn record(&self, op: &str, path: &FsPath, errno: Errno, detail: &str) {
         let line = format!("{} {op} {path} {} {detail}", Utc::now().to_rfc3339(), errno.name());
-        tracing::warn!(target: "agent_fs_mount", "{line}");
+        tracing::warn!(target: "mindmount_mount", "{line}");
         let mut lines = self.lines.lock().unwrap();
         if lines.len() == self.capacity {
             lines.pop_front();
@@ -2126,16 +2126,16 @@ mod tests {
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_fs_client::{Auth, Client, ClientConfig, RetryPolicy, reqwest};
-use agent_fs_mount::attr::{Ino, ROOT_INO};
-use agent_fs_mount::core::MountCore;
-use agent_fs_mount::errno::Errno;
-use agent_fs_mount::notify::RecordingNotifier;
-use agent_fs_mount::remote::RequestCounts;
-use agent_fs_mount::{Lookup, MountConfig};
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
-use agent_fs_testkit::TestServer;
+use mindmount_client::{Auth, Client, ClientConfig, RetryPolicy, reqwest};
+use mindmount_mount::attr::{Ino, ROOT_INO};
+use mindmount_mount::core::MountCore;
+use mindmount_mount::errno::Errno;
+use mindmount_mount::notify::RecordingNotifier;
+use mindmount_mount::remote::RequestCounts;
+use mindmount_mount::{Lookup, MountConfig};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
+use mindmount_testkit::TestServer;
 
 pub fn p(raw: &str) -> FsPath {
     FsPath::parse(raw).unwrap()
@@ -2240,12 +2240,12 @@ pub fn unreachable_core() -> MountCore {
         Auth::Open { tenant: "t".into(), principal: None, groups: vec![], scope: None },
         config,
     );
-    let cache = std::env::temp_dir().join(format!("agent-fs-mount-{}", uuid::Uuid::new_v4()));
+    let cache = std::env::temp_dir().join(format!("mindmount-mount-{}", uuid::Uuid::new_v4()));
     MountCore::new(MountConfig::new(FsPath::root(), cache, 1000, 1000), client, Arc::new(RecordingNotifier::default())).unwrap()
 }
 ```
 
-Add the dev-dependency: `cargo add -p agent-fs-mount --dev uuid --features v4`.
+Add the dev-dependency: `cargo add -p mindmount-mount --dev uuid --features v4`.
 
 `tests/lookup.rs`:
 
@@ -2254,10 +2254,10 @@ mod common;
 
 use std::time::Duration;
 
-use agent_fs_mount::Lookup;
-use agent_fs_mount::attr::{ERRORS_FILE_INO, Kind, ROOT_INO, STATUS_DIR_INO};
-use agent_fs_mount::errno::Errno;
-use agent_fs_proto::api::PrincipalType;
+use mindmount_mount::Lookup;
+use mindmount_mount::attr::{ERRORS_FILE_INO, Kind, ROOT_INO, STATUS_DIR_INO};
+use mindmount_mount::errno::Errno;
+use mindmount_proto::api::PrincipalType;
 use common::{Harness, p, unreachable_core};
 
 #[tokio::test]
@@ -2322,8 +2322,8 @@ async fn the_root_option_shows_a_server_subtree() {
 #[tokio::test]
 async fn the_status_folder_hides_a_server_entry_with_its_name() {
     let h = Harness::new().await;
-    h.put("/.agent-fs/real.txt", "x").await;
-    let Lookup::Found(dir) = h.core.lookup(ROOT_INO, ".agent-fs").await.unwrap() else { panic!() };
+    h.put("/.mindmount/real.txt", "x").await;
+    let Lookup::Found(dir) = h.core.lookup(ROOT_INO, ".mindmount").await.unwrap() else { panic!() };
     assert_eq!(dir.attr.ino, STATUS_DIR_INO);
     let Lookup::Found(errors) = h.core.lookup(STATUS_DIR_INO, "errors").await.unwrap() else { panic!() };
     assert_eq!(errors.attr.ino, ERRORS_FILE_INO);
@@ -2331,8 +2331,8 @@ async fn the_status_folder_hides_a_server_entry_with_its_name() {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --test lookup`
-Expected: FAIL to compile (`agent_fs_mount::core::MountCore` does not exist).
+Run: `cargo test -p mindmount-mount --test lookup`
+Expected: FAIL to compile (`mindmount_mount::core::MountCore` does not exist).
 
 - [ ] **Step 4: Implement `MountCore` and lookup**
 
@@ -2347,9 +2347,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use agent_fs_client::Client;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::EntryMeta;
+use mindmount_client::Client;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 
 use crate::attr::{Attr, Entry, Ino, Kind, Owner, link_text};
 use crate::config::MountConfig;
@@ -2386,7 +2386,7 @@ pub(crate) struct Inner {
 
 /// An open file handle. Later tasks add `Read` (Task 5) and `Write` (Task 7).
 pub(crate) enum Handle {
-    /// `/.agent-fs/errors` or `/.agent-fs/status`: a snapshot rendered at open.
+    /// `/.mindmount/errors` or `/.mindmount/status`: a snapshot rendered at open.
     Virtual(bytes::Bytes),
 }
 
@@ -2612,7 +2612,7 @@ pub use errno::Errno;
 
 - [ ] **Step 5: Run the tests**
 
-Run: `cargo test -p agent-fs-mount`
+Run: `cargo test -p mindmount-mount`
 Expected: PASS (unit tests incl. attr, inodes, status, locks; 6 `lookup` tests; 4 `workdir`
 tests; 3 `remote` tests).
 
@@ -2620,8 +2620,8 @@ tests; 3 `remote` tests).
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount Cargo.lock
-git commit -m "feat(agent-fs): mount core with inodes, metadata records and lookup
+git add crates/mindmount-mount Cargo.lock
+git commit -m "feat(mindmount): mount core with inodes, metadata records and lookup
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2650,8 +2650,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```rust
 mod common;
 
-use agent_fs_mount::attr::{Kind, ROOT_INO, STATUS_DIR_INO};
-use agent_fs_proto::api::WriteBatchItem;
+use mindmount_mount::attr::{Kind, ROOT_INO, STATUS_DIR_INO};
+use mindmount_proto::api::WriteBatchItem;
 use common::{Harness, p};
 
 async fn names(h: &Harness, ino: u64) -> Vec<String> {
@@ -2706,14 +2706,14 @@ async fn readdir_resumes_from_an_offset() {
 async fn links_are_symlinks_and_the_status_folder_is_hidden() {
     let h = Harness::new().await;
     h.put("/docs/a.md", "x").await;
-    h.put("/.agent-fs/real.txt", "x").await;
+    h.put("/.mindmount/real.txt", "x").await;
     h.server.link("/l", "/docs").await;
     let fh = h.core.opendir(ROOT_INO).await.unwrap();
     let items = h.core.readdir(fh, 0).unwrap();
     let kinds: Vec<(&str, Kind)> = items.iter().map(|i| (i.name.as_str(), i.attr.kind)).collect();
     assert!(kinds.contains(&("l", Kind::Symlink)));
     assert!(kinds.contains(&("docs", Kind::Dir)));
-    assert!(!items.iter().any(|i| i.name == ".agent-fs"));
+    assert!(!items.iter().any(|i| i.name == ".mindmount"));
 }
 
 #[tokio::test]
@@ -2733,7 +2733,7 @@ async fn each_opendir_re_lists_so_new_names_appear_at_once() {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --test dirs`
+Run: `cargo test -p mindmount-mount --test dirs`
 Expected: FAIL to compile (`opendir` missing).
 
 - [ ] **Step 2: Implement**
@@ -2757,7 +2757,7 @@ Add to `Inner`: `pub dirs: Mutex<HashMap<u64, Vec<DirItem>>>,` (empty in `new`).
 ```rust
 use std::time::SystemTime;
 
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::path::FsPath;
 
 use crate::attr::{Attr, DirItem, ERRORS_FILE_INO, Ino, Kind, ROOT_INO, STATUS_DIR_INO, STATUS_FILE_INO};
 use crate::errno::{Errno, Op, errno_for, is_not_found};
@@ -2866,15 +2866,15 @@ impl MountCore {
 
 - [ ] **Step 2b: Run**
 
-Run: `cargo test -p agent-fs-mount --test dirs`
+Run: `cargo test -p mindmount-mount --test dirs`
 Expected: PASS (5 tests).
 
 - [ ] **Step 3: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount
-git commit -m "feat(agent-fs): mount directory listing with READDIRPLUS records
+git add crates/mindmount-mount
+git commit -m "feat(mindmount): mount directory listing with READDIRPLUS records
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2890,7 +2890,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Interfaces:**
 - Consumes: `Remote::get_if_changed`, `fetch_meta`, `KernelNotifier::inval_inode`,
-  `agent_fs_proto::types::parse_etag`.
+  `mindmount_proto::types::parse_etag`.
 - Produces:
   - `ContentKey { node_id: Uuid, version: i64, chunk: Option<u64> }` with `ContentKey::whole`,
     `ContentKey::chunk`; `ContentCache::{new, get, insert, insert_from, contains, used_bytes, capacity}`.
@@ -3079,7 +3079,7 @@ mod tests {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --lib content`
+Run: `cargo test -p mindmount-mount --lib content`
 Expected: PASS (3 tests).
 
 - [ ] **Step 2: Write the failing read tests**
@@ -3087,7 +3087,7 @@ Expected: PASS (3 tests).
 Add to `tests/common/mod.rs`:
 
 ```rust
-use agent_fs_mount::OpenMode;
+use mindmount_mount::OpenMode;
 
 impl Harness {
     /// open(O_RDONLY) + read to EOF in 128 KiB requests (the kernel's usual size) + release.
@@ -3119,8 +3119,8 @@ mod common;
 
 use std::time::Duration;
 
-use agent_fs_mount::OpenMode;
-use agent_fs_mount::attr::STATUS_FILE_INO;
+use mindmount_mount::OpenMode;
+use mindmount_mount::attr::STATUS_FILE_INO;
 use common::Harness;
 
 #[tokio::test]
@@ -3184,7 +3184,7 @@ async fn status_files_are_read_with_direct_io() {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --test read_small`
+Run: `cargo test -p mindmount-mount --test read_small`
 Expected: FAIL to compile (`OpenMode`, `open`, `read`, `release` missing).
 
 - [ ] **Step 3: Implement open/read/release for reading**
@@ -3274,9 +3274,9 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use agent_fs_client::Fetched;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, parse_etag};
+use mindmount_client::Fetched;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::{EntryMeta, parse_etag};
 use bytes::Bytes;
 use uuid::Uuid;
 
@@ -3491,15 +3491,15 @@ Uncomment `pub mod content;` in `lib.rs`, add `pub use attr::{OpenMode, Opened};
 
 - [ ] **Step 4: Run**
 
-Run: `cargo test -p agent-fs-mount`
+Run: `cargo test -p mindmount-mount`
 Expected: PASS (5 `read_small` tests plus everything earlier).
 
 - [ ] **Step 5: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount
-git commit -m "feat(agent-fs): mount content cache and ETag-validated small-file reads
+git add crates/mindmount-mount
+git commit -m "feat(mindmount): mount content cache and ETag-validated small-file reads
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3527,8 +3527,8 @@ mod common;
 
 use std::time::Duration;
 
-use agent_fs_mount::OpenMode;
-use agent_fs_mount::errno::Errno;
+use mindmount_mount::OpenMode;
+use mindmount_mount::errno::Errno;
 use common::Harness;
 
 const MIB: usize = 1024 * 1024;
@@ -3610,7 +3610,7 @@ async fn a_remote_save_between_chunks_fails_the_read_instead_of_mixing_versions(
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --test read_large`
+Run: `cargo test -p mindmount-mount --test read_large`
 Expected: FAIL (`open` returns `EFBIG` from the Task 5 stub).
 
 - [ ] **Step 2: Implement**
@@ -3702,15 +3702,15 @@ impl MountCore {
 
 - [ ] **Step 3: Run**
 
-Run: `cargo test -p agent-fs-mount --test read_large`
+Run: `cargo test -p mindmount-mount --test read_large`
 Expected: PASS (4 tests).
 
 - [ ] **Step 4: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount
-git commit -m "feat(agent-fs): mount reads large files by version-pinned ranges
+git add crates/mindmount-mount
+git commit -m "feat(mindmount): mount reads large files by version-pinned ranges
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -3762,7 +3762,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 `src/buffer.rs`:
 
-Add the dependencies: `cargo add -p agent-fs-mount sha2 hex`.
+Add the dependencies: `cargo add -p mindmount-mount sha2 hex`.
 
 ```rust
 use std::fs::File;
@@ -3770,7 +3770,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
-use agent_fs_client::reqwest;
+use mindmount_client::reqwest;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -4000,7 +4000,7 @@ mod tests {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --lib buffer` → PASS (4 tests).
+Run: `cargo test -p mindmount-mount --lib buffer` → PASS (4 tests).
 
 - [ ] **Step 2: Write the failing write tests**
 
@@ -4157,10 +4157,10 @@ mod common;
 
 use std::time::Duration;
 
-use agent_fs_mount::attr::Kind;
-use agent_fs_mount::errno::Errno;
-use agent_fs_mount::remote::RequestKind;
-use agent_fs_mount::{OpenMode, SetAttr};
+use mindmount_mount::attr::Kind;
+use mindmount_mount::errno::Errno;
+use mindmount_mount::remote::RequestKind;
+use mindmount_mount::{OpenMode, SetAttr};
 use bytes::Bytes;
 use common::proxy::Mode;
 use common::{Harness, p};
@@ -4457,7 +4457,7 @@ mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use agent_fs_mount::OpenMode;
+use mindmount_mount::OpenMode;
 use bytes::Bytes;
 use common::Harness;
 
@@ -4504,7 +4504,7 @@ async fn a_partial_write_to_a_large_file_keeps_memory_bounded() {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --test write --test write_memory`
+Run: `cargo test -p mindmount-mount --test write --test write_memory`
 Expected: FAIL to compile (`create`, `write`, `flush`, `SetAttr`, `hold_requests` missing).
 
 - [ ] **Step 3: Implement**
@@ -4669,10 +4669,10 @@ In `src/core/read.rs`:
 ```rust
 use std::sync::Arc;
 
-use agent_fs_client::{ClientError, WriteCondition};
-use agent_fs_client::reqwest;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, parse_etag};
+use mindmount_client::{ClientError, WriteCondition};
+use mindmount_client::reqwest;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::{EntryMeta, parse_etag};
 use bytes::Bytes;
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -5161,15 +5161,15 @@ holding a `WriteState` mutex.
 
 - [ ] **Step 4: Run**
 
-Run: `cargo test -p agent-fs-mount`
+Run: `cargo test -p mindmount-mount`
 Expected: PASS (20 `write` tests, 1 `write_memory` test, plus everything earlier).
 
 - [ ] **Step 5: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount
-git commit -m "feat(agent-fs): mount writes with commit on flush and base-ETag conflicts
+git add crates/mindmount-mount
+git commit -m "feat(mindmount): mount writes with commit on flush and base-ETag conflicts
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5200,8 +5200,8 @@ mod common;
 
 use std::time::Duration;
 
-use agent_fs_mount::OpenMode;
-use agent_fs_mount::errno::Errno;
+use mindmount_mount::OpenMode;
+use mindmount_mount::errno::Errno;
 use bytes::Bytes;
 use common::Harness;
 use common::proxy::Mode;
@@ -5333,7 +5333,7 @@ async fn a_lost_append_response_is_replayed_once_and_later_bytes_follow() {
 
 - [ ] **Step 2: Run, and fix what fails**
 
-Run: `cargo test -p agent-fs-mount --test append`
+Run: `cargo test -p mindmount-mount --test append`
 Expected: PASS (7 tests). Note: `RDWR|APPEND` opens load the whole content in
 `new_write_state` (`mode.read` is set), so the last test's read needs no switch; the write
 at offset 2 is then a whole-buffer write.
@@ -5342,8 +5342,8 @@ at offset 2 is then a whole-buffer write.
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount
-git commit -m "test(agent-fs): mount appends send only the new bytes
+git add crates/mindmount-mount
+git commit -m "test(mindmount): mount appends send only the new bytes
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5375,10 +5375,10 @@ mod common;
 
 use std::time::Duration;
 
-use agent_fs_mount::attr::ROOT_INO;
-use agent_fs_mount::errno::Errno;
-use agent_fs_mount::remote::RequestKind;
-use agent_fs_mount::{Lookup, OpenMode};
+use mindmount_mount::attr::ROOT_INO;
+use mindmount_mount::errno::Errno;
+use mindmount_mount::remote::RequestKind;
+use mindmount_mount::{Lookup, OpenMode};
 use bytes::Bytes;
 use common::{Harness, p};
 
@@ -5623,7 +5623,7 @@ async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server(
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --test namespace`
+Run: `cargo test -p mindmount-mount --test namespace`
 Expected: FAIL to compile (`rename`, `unlink`, `mkdir`, `rmdir` missing).
 
 - [ ] **Step 2: Implement**
@@ -5645,8 +5645,8 @@ Add to `src/core/mod.rs`:
 ```rust
 use std::time::SystemTime;
 
-use agent_fs_proto::error::ErrorCode;
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::error::ErrorCode;
+use mindmount_proto::path::FsPath;
 use uuid::Uuid;
 
 use crate::attr::{Attr, Entry, Ino, Kind, ROOT_INO, STATUS_DIR_INO};
@@ -5876,20 +5876,20 @@ impl MountCore {
 ```
 
 Also call `self.refuse_virtual(parent, name)?` at the top of `create` in `write.rs` (after
-`check_writable_mount`), so creating inside `/.agent-fs/` is `EROFS`; make `refuse_virtual`
+`check_writable_mount`), so creating inside `/.mindmount/` is `EROFS`; make `refuse_virtual`
 `pub(crate)`.
 
 - [ ] **Step 3: Run**
 
-Run: `cargo test -p agent-fs-mount --test namespace`
-Expected: PASS (14 tests). Then the full crate: `cargo test -p agent-fs-mount` → PASS.
+Run: `cargo test -p mindmount-mount --test namespace`
+Expected: PASS (14 tests). Then the full crate: `cargo test -p mindmount-mount` → PASS.
 
 - [ ] **Step 4: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount
-git commit -m "feat(agent-fs): mount rename, unlink, local folders and rmdir
+git add crates/mindmount-mount
+git commit -m "feat(mindmount): mount rename, unlink, local folders and rmdir
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -5926,7 +5926,7 @@ The breakable proxy and `Harness::behind_proxy` already exist (Task 7). In
 ```rust
 impl Harness {
     pub async fn status_text(&self) -> String {
-        use agent_fs_mount::attr::STATUS_FILE_INO;
+        use mindmount_mount::attr::STATUS_FILE_INO;
         let opened = self.core.open(STATUS_FILE_INO, OpenMode::read_only()).await.unwrap();
         let bytes = self.core.read(opened.fh, 0, 64 * 1024).await.unwrap();
         self.core.release(opened.fh).await;
@@ -5942,8 +5942,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use agent_fs_mount::attr::ROOT_INO;
-use agent_fs_mount::errno::Errno;
+use mindmount_mount::attr::ROOT_INO;
+use mindmount_mount::errno::Errno;
 use common::proxy::Mode;
 use common::{Harness, p};
 
@@ -5997,7 +5997,7 @@ async fn a_hung_server_times_out_without_blocking_other_requests() {
 async fn a_failed_upload_keeps_the_buffer_and_the_next_flush_saves_it() {
     let (h, proxy) = Harness::behind_proxy().await;
     let (root, _) = h.parent_and_name("/x").await;
-    let mode = agent_fs_mount::OpenMode { write: true, ..Default::default() };
+    let mode = mindmount_mount::OpenMode { write: true, ..Default::default() };
     let (_, opened) = h.core.create(root, "kept.txt", mode).await.unwrap();
     h.core.write(opened.fh, 0, bytes::Bytes::from_static(b"precious")).await.unwrap();
     proxy.set(Mode::Refuse);
@@ -6012,7 +6012,7 @@ async fn a_failed_upload_keeps_the_buffer_and_the_next_flush_saves_it() {
 async fn shutdown_saves_dirty_buffers() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
-    let mode = agent_fs_mount::OpenMode { write: true, ..Default::default() };
+    let mode = mindmount_mount::OpenMode { write: true, ..Default::default() };
     let (_, opened) = h.core.create(root, "late.txt", mode).await.unwrap();
     h.core.write(opened.fh, 0, bytes::Bytes::from_static(b"unflushed")).await.unwrap();
     let report = h.core.shutdown(Duration::from_secs(5)).await;
@@ -6033,9 +6033,9 @@ async fn the_status_file_shows_the_token_expiry() {
 }
 ```
 
-Add the dev-dependency `cargo add -p agent-fs-mount --dev base64`.
+Add the dev-dependency `cargo add -p mindmount-mount --dev base64`.
 
-Run: `cargo test -p agent-fs-mount --test failures`
+Run: `cargo test -p mindmount-mount --test failures`
 Expected: FAIL (`shutdown` missing; the status body has no `reachable:` line).
 
 - [ ] **Step 2: Implement**
@@ -6043,7 +6043,7 @@ Expected: FAIL (`shutdown` missing; the status body has no `reachable:` line).
 Replace `render_status` in `src/core/lookup.rs`:
 
 ```rust
-    /// `/.agent-fs/status`: one `key: value` per line, for people and health checks.
+    /// `/.mindmount/status`: one `key: value` per line, for people and health checks.
     pub(crate) fn render_status(&self) -> String {
         let config = &self.inner.config;
         let health = self.inner.remote.health();
@@ -6086,7 +6086,7 @@ Replace `render_status` in `src/core/lookup.rs`:
 ```rust
 use std::time::{Duration, Instant};
 
-use agent_fs_proto::path::FsPath;
+use mindmount_proto::path::FsPath;
 
 use crate::errno::Errno;
 
@@ -6146,15 +6146,15 @@ impl MountCore {
 
 - [ ] **Step 3: Run**
 
-Run: `cargo test -p agent-fs-mount --test failures`
-Expected: PASS (6 tests). Then `cargo test -p agent-fs-mount` → PASS.
+Run: `cargo test -p mindmount-mount --test failures`
+Expected: PASS (6 tests). Then `cargo test -p mindmount-mount` → PASS.
 
 - [ ] **Step 4: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount
-git commit -m "feat(agent-fs): mount status file, failure handling and shutdown flush
+git add crates/mindmount-mount
+git commit -m "feat(mindmount): mount status file, failure handling and shutdown flush
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -6199,9 +6199,9 @@ still re-lists.
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
-use agent_fs_proto::api::ReadBatchItem;
-use agent_fs_proto::path::FsPath;
-use agent_fs_proto::types::{EntryMeta, NodeKind};
+use mindmount_proto::api::ReadBatchItem;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::{EntryMeta, NodeKind};
 
 /// Abandon subtree reads longer than this many pages (fall back to per-folder listing).
 pub const MAX_SUBTREE_PAGES: usize = 50;
@@ -6365,7 +6365,7 @@ mod tests {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --lib prefetch` → PASS (3 tests).
+Run: `cargo test -p mindmount-mount --lib prefetch` → PASS (3 tests).
 
 - [ ] **Step 2: Write the failing walk tests**
 
@@ -6377,9 +6377,9 @@ mod common;
 use std::future::Future;
 use std::pin::Pin;
 
-use agent_fs_mount::attr::{Ino, Kind, ROOT_INO};
-use agent_fs_mount::OpenMode;
-use agent_fs_proto::api::WriteBatchItem;
+use mindmount_mount::attr::{Ino, Kind, ROOT_INO};
+use mindmount_mount::OpenMode;
+use mindmount_proto::api::WriteBatchItem;
 use common::{Harness, p};
 
 /// 4 × 4 × 4 folders with 2 small text files each (128 files, 84 folders).
@@ -6455,7 +6455,7 @@ async fn a_single_listing_never_prefetches() {
 }
 ```
 
-Run: `cargo test -p agent-fs-mount --test prefetch`
+Run: `cargo test -p mindmount-mount --test prefetch`
 Expected: the first test FAILS (`read_batch == 0`, many `list`/`get` calls).
 
 - [ ] **Step 3: Wire it into the core**
@@ -6545,7 +6545,7 @@ impl MountCore {
         }
     }
 
-    fn store_inline_content(&self, items: &[agent_fs_proto::api::ReadBatchItem]) {
+    fn store_inline_content(&self, items: &[mindmount_proto::api::ReadBatchItem]) {
         for item in items {
             if let (Some(meta), Some(content)) = (&item.meta, &item.content)
                 && let (Some(node), Some(version)) = (meta.node_id, meta.version)
@@ -6559,38 +6559,38 @@ impl MountCore {
 
 - [ ] **Step 4: Run**
 
-Run: `cargo test -p agent-fs-mount --test prefetch`
-Expected: PASS (2 tests). Then `cargo test -p agent-fs-mount` → PASS.
+Run: `cargo test -p mindmount-mount --test prefetch`
+Expected: PASS (2 tests). Then `cargo test -p mindmount-mount` → PASS.
 
 - [ ] **Step 5: Lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings
-git add crates/agent-fs-mount
-git commit -m "feat(agent-fs): mount reads a subtree once a recursive walk is detected
+git add crates/mindmount-mount
+git commit -m "feat(mindmount): mount reads a subtree once a recursive walk is detected
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
 
 ---
 
-### Task 12: The fuser adapter, the runner and `agent-fs mount`
+### Task 12: The fuser adapter, the runner and `mindmount mount`
 
 **Files:**
-- Create: `crates/agent-fs-mount/src/adapter.rs`, `crates/agent-fs-mount/src/runner.rs`
+- Create: `crates/mindmount-mount/src/adapter.rs`, `crates/mindmount-mount/src/runner.rs`
   (both `#[cfg(target_os = "linux")]`)
-- Create: `crates/agent-fs-cli/src/mount.rs`, `docker/dev/linux-check.sh`
-- Modify: `crates/agent-fs-mount/src/lib.rs`, `src/core/mod.rs` (`pub fn attr_ttl(&self) -> Duration`),
-  `crates/agent-fs-cli/Cargo.toml` (`mount` feature), `crates/agent-fs-cli/src/main.rs`,
-  `crates/agent-fs-cli/src/commands.rs` (`Connection` args become `global = true`)
+- Create: `crates/mindmount-cli/src/mount.rs`, `docker/dev/linux-check.sh`
+- Modify: `crates/mindmount-mount/src/lib.rs`, `src/core/mod.rs` (`pub fn attr_ttl(&self) -> Duration`),
+  `crates/mindmount-cli/Cargo.toml` (`mount` feature), `crates/mindmount-cli/src/main.rs`,
+  `crates/mindmount-cli/src/commands.rs` (`Connection` args become `global = true`)
 
 **Interfaces:**
 - Consumes: the whole Core API; fuser 0.18 (`Filesystem` with `&self` methods,
   `Config { mount_options, acl, n_threads, .. }`, `SessionACL::All`, `Session::{new, notifier,
   unmount_callable, run}`, `Notifier::inval_inode(INodeNo, i64, i64)`, `InitFlags`,
   `FopenFlags`, `RenameFlags`).
-- Produces: `adapter::{AgentFs, FuseNotifier}`, `runner::{run, process_owner}`,
-  CLI `agent-fs mount <mountpoint> [--root P] [--read-only] [--token-file F] [--uid N --gid N]
+- Produces: `adapter::{Mindmount, FuseNotifier}`, `runner::{run, process_owner}`,
+  CLI `mindmount mount <mountpoint> [--root P] [--read-only] [--token-file F] [--uid N --gid N]
   [--cache-dir D] [--config F]` (plus the global `--server`, `--token`, `--tenant`).
 
 **Investigations recorded here (spec "Open questions"):**
@@ -6601,7 +6601,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Adapter — compile-checked unit tests first**
 
-`crates/agent-fs-mount/src/adapter.rs`:
+`crates/mindmount-mount/src/adapter.rs`:
 
 ```rust
 //! Linux only: `fuser::Filesystem` over `MountCore`. Every request is moved onto a tokio
@@ -6629,12 +6629,12 @@ use crate::notify::KernelNotifier;
 
 const BLOCK_SIZE: u32 = 4096;
 
-pub struct AgentFs {
+pub struct Mindmount {
     core: MountCore,
     runtime: Handle,
 }
 
-impl AgentFs {
+impl Mindmount {
     pub fn new(core: MountCore, runtime: Handle) -> Self {
         Self { core, runtime }
     }
@@ -6731,7 +6731,7 @@ fn reply_empty(reply: ReplyEmpty, result: Result<(), Errno>) {
     }
 }
 
-impl Filesystem for AgentFs {
+impl Filesystem for Mindmount {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
         config
             .add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC | InitFlags::FUSE_DO_READDIRPLUS | InitFlags::FUSE_PARALLEL_DIROPS)
@@ -6997,7 +6997,7 @@ mod tests {
         assert_send::<ReplyCreate>();
         assert_send::<ReplyWrite>();
         fn assert_filesystem<T: Filesystem>() {}
-        assert_filesystem::<AgentFs>();
+        assert_filesystem::<Mindmount>();
     }
 
     #[test]
@@ -7023,7 +7023,7 @@ Add `pub fn attr_ttl(&self) -> std::time::Duration { self.inner.config.attr_ttl 
 
 - [ ] **Step 2: The runner**
 
-`crates/agent-fs-mount/src/runner.rs`:
+`crates/mindmount-mount/src/runner.rs`:
 
 ```rust
 //! Linux only: mounts a `MountCore` with fuser and runs until SIGTERM/SIGINT or unmount.
@@ -7034,15 +7034,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use agent_fs_client::Client;
+use mindmount_client::Client;
 use fuser::{MountOption, SessionACL};
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::adapter::{AgentFs, FuseNotifier};
+use crate::adapter::{Mindmount, FuseNotifier};
 use crate::config::MountConfig;
 use crate::core::MountCore;
 
-const FSNAME: &str = "agent-fs";
+const FSNAME: &str = "mindmount";
 /// Requests are dispatched to tokio at once, so one kernel-reading thread is enough.
 const FUSE_LOOP_THREADS: usize = 1;
 
@@ -7057,7 +7057,7 @@ pub fn process_owner() -> (u32, u32) {
 pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result<()> {
     clear_stale_mount(mountpoint)?;
     std::fs::create_dir_all(mountpoint)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("agent-fs-mount").build()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("mindmount-mount").build()?;
     let slot = Arc::new(OnceLock::new());
     let deadline = config.shutdown_flush_deadline;
     let read_only = config.read_only;
@@ -7081,11 +7081,11 @@ pub fn run(mountpoint: &Path, config: MountConfig, client: Client) -> io::Result
     options.acl = SessionACL::All; // allow_other: the workload runs as another user
     options.n_threads = Some(FUSE_LOOP_THREADS);
 
-    let mut session = fuser::Session::new(AgentFs::new(core.clone(), runtime.handle().clone()), mountpoint, &options)?;
+    let mut session = fuser::Session::new(Mindmount::new(core.clone(), runtime.handle().clone()), mountpoint, &options)?;
     let _ = slot.set(session.notifier());
     let mut unmounter = session.unmount_callable();
     let (done_sender, done) = tokio::sync::oneshot::channel::<()>();
-    let fuse_loop = std::thread::Builder::new().name("agent-fs-fuse".into()).spawn(move || {
+    let fuse_loop = std::thread::Builder::new().name("mindmount-fuse".into()).spawn(move || {
         let result = session.run();
         let _ = done_sender.send(());
         result
@@ -7142,30 +7142,30 @@ fn clear_stale_mount(mountpoint: &Path) -> io::Result<()> {
 - [ ] **Step 3: The CLI command**
 
 ```bash
-cargo add -p agent-fs-cli --path crates/agent-fs-mount --optional
-cargo add -p agent-fs-cli toml
+cargo add -p mindmount-cli --path crates/mindmount-mount --optional
+cargo add -p mindmount-cli toml
 ```
 
-In `crates/agent-fs-cli/Cargo.toml` add:
+In `crates/mindmount-cli/Cargo.toml` add:
 
 ```toml
 [features]
-# Linux only: `agent-fs mount` (FUSE).
-mount = ["dep:agent-fs-mount"]
+# Linux only: `mindmount mount` (FUSE).
+mount = ["dep:mindmount-mount"]
 ```
 
 In `commands.rs`, add `global = true` to the three `Connection` arguments so
-`agent-fs mount /mnt --server URL` works.
+`mindmount mount /mnt --server URL` works.
 
-`crates/agent-fs-cli/src/mount.rs`:
+`crates/mindmount-cli/src/mount.rs`:
 
 ```rust
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agent_fs_client::{Auth, Client, ClientConfig, RetryPolicy};
-use agent_fs_mount::{MountConfig, MountSettings};
-use agent_fs_proto::path::FsPath;
+use mindmount_client::{Auth, Client, ClientConfig, RetryPolicy};
+use mindmount_mount::{MountConfig, MountSettings};
+use mindmount_proto::path::FsPath;
 use anyhow::Context;
 
 use crate::commands::Connection;
@@ -7175,7 +7175,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_UPLOAD_BYTES_PER_SEC: u64 = 1024 * 1024;
 const RETRY_DELAYS_MS: [u64; 3] = [100, 400, 1600];
-const DEFAULT_CACHE_DIR: &str = "/var/cache/agent-fs";
+const DEFAULT_CACHE_DIR: &str = "/var/cache/mindmount";
 
 #[derive(clap::Args)]
 pub struct MountArgs {
@@ -7188,7 +7188,7 @@ pub struct MountArgs {
     #[arg(long)]
     pub read_only: bool,
     /// JWT file, re-read when it changes and after a 401.
-    #[arg(long, env = "AGENT_FS_TOKEN_FILE")]
+    #[arg(long, env = "MINDMOUNT_TOKEN_FILE")]
     pub token_file: Option<PathBuf>,
     /// Owner shown for every entry (the workload's user); defaults to this process's user.
     #[arg(long)]
@@ -7196,7 +7196,7 @@ pub struct MountArgs {
     #[arg(long)]
     pub gid: Option<u32>,
     /// Parent of this mount's own work folder (content cache, write buffers). Several mounts
-    /// may share it; only folders created by agent-fs mounts are ever removed.
+    /// may share it; only folders created by mindmount mounts are ever removed.
     #[arg(long, default_value = DEFAULT_CACHE_DIR)]
     pub cache_dir: PathBuf,
     /// TOML tuning file (README "Mount settings").
@@ -7207,7 +7207,7 @@ pub struct MountArgs {
 /// Runs on its own thread: the runner builds its own tokio runtime.
 pub fn run(connection: &Connection, args: MountArgs) -> anyhow::Result<()> {
     let root = FsPath::parse(&args.root).map_err(|e| anyhow::anyhow!("--root: {e}"))?;
-    let (process_uid, process_gid) = agent_fs_mount::runner::process_owner();
+    let (process_uid, process_gid) = mindmount_mount::runner::process_owner();
     let mut config = MountConfig::new(
         root,
         args.cache_dir,
@@ -7235,7 +7235,7 @@ pub fn run(connection: &Connection, args: MountArgs) -> anyhow::Result<()> {
         retry: RetryPolicy { attempts: 3, delays: RETRY_DELAYS_MS.map(Duration::from_millis).to_vec() },
     };
     let client = Client::with_config(connection.server.clone(), auth, client_config);
-    agent_fs_mount::runner::run(&args.mountpoint, config, client).context("mount")
+    mindmount_mount::runner::run(&args.mountpoint, config, client).context("mount")
 }
 ```
 
@@ -7275,23 +7275,23 @@ and the arm in `run` (the runner needs a thread outside the tokio runtime):
 
 ```bash
 #!/usr/bin/env bash
-# Lints and unit-tests the Linux-only mount code (adapter, runner, `agent-fs mount`) in a
+# Lints and unit-tests the Linux-only mount code (adapter, runner, `mindmount mount`) in a
 # Linux container, so macOS hosts never build for Linux natively. Build caches live in two
 # named Docker volumes; remove them with:
-#   docker volume rm agent-fs-linux-target agent-fs-linux-registry
+#   docker volume rm mindmount-linux-target mindmount-linux-registry
 set -euo pipefail
 workspace="$(cd "$(dirname "$0")/../.." && pwd)"
 docker run --rm \
   -v "$workspace":/src:ro \
-  -v agent-fs-linux-target:/target \
-  -v agent-fs-linux-registry:/usr/local/cargo/registry \
+  -v mindmount-linux-target:/target \
+  -v mindmount-linux-registry:/usr/local/cargo/registry \
   -e CARGO_TARGET_DIR=/target \
   -w /src \
   rust:1-bookworm \
   bash -c 'rustup component add clippy >/dev/null &&
-    cargo clippy --locked --workspace --all-targets --features agent-fs-cli/mount -- -D warnings &&
-    cargo test --locked -p agent-fs-mount --lib &&
-    cargo test --locked -p agent-fs-cli --features mount --bin agent-fs'
+    cargo clippy --locked --workspace --all-targets --features mindmount-cli/mount -- -D warnings &&
+    cargo test --locked -p mindmount-mount --lib &&
+    cargo test --locked -p mindmount-cli --features mount --bin mindmount'
 ```
 
 `chmod +x docker/dev/linux-check.sh`.
@@ -7300,19 +7300,19 @@ docker run --rm \
 
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings   # host (macOS: core only)
-cargo test -p agent-fs-mount -p agent-fs-cli                    # host
+cargo test -p mindmount-mount -p mindmount-cli                    # host
 docker/dev/linux-check.sh                                       # Linux-only code
 ```
 
 Expected: all PASS; `linux-check.sh` runs the 3 adapter tests and the CLI definition test
 with the `mount` feature. On a Linux host the plain `cargo clippy --all-targets --features
-agent-fs-cli/mount` also works.
+mindmount-cli/mount` also works.
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add crates/agent-fs-mount crates/agent-fs-cli docker/dev Cargo.lock
-git commit -m "feat(agent-fs): fuser adapter, mount runner and the agent-fs mount command
+git add crates/mindmount-mount crates/mindmount-cli docker/dev Cargo.lock
+git commit -m "feat(mindmount): fuser adapter, mount runner and the mindmount mount command
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -7328,9 +7328,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   sidecar", "Kubernetes", "Mount limitations")
 
 **Interfaces:**
-- Consumes: `agent-fs mount` (Task 12).
-- Produces: the `agent-fs-mount` image recipe; the shared-folder layout reused by Task 14
-  (a host directory `${AGENT_FS_SHARE_DIR}` bind-mounted with `rshared` into the mount
+- Consumes: `mindmount mount` (Task 12).
+- Produces: the `mindmount-mount` image recipe; the shared-folder layout reused by Task 14
+  (a host directory `${MINDMOUNT_SHARE_DIR}` bind-mounted with `rshared` into the mount
   container and `rslave` into workloads).
 
 **Why a bind with propagation, not a named volume:** the spike showed a named volume
@@ -7338,7 +7338,7 @@ happens to work on Docker Desktop, but a FUSE mount made inside one container on
 another container through a bind whose source is on a shared mount, with `rshared` on the
 sidecar and `rslave` on the workload. On Docker Desktop the source must live inside the
 Linux VM under `/var/lib/docker/…` (other VM paths are not shared); on Linux hosts any path
-under `/` works. `AGENT_FS_SHARE_DIR` defaults to `/var/lib/docker/agent-fs-share`, which
+under `/` works. `MINDMOUNT_SHARE_DIR` defaults to `/var/lib/docker/mindmount-share`, which
 works on both.
 
 - [ ] **Step 1: The image**
@@ -7347,22 +7347,22 @@ works on both.
 
 ```dockerfile
 # syntax=docker/dockerfile:1.7
-# Build context: apps/agent-fs. The Rust build runs here, never on the host.
+# Build context: apps/mindmount. The Rust build runs here, never on the host.
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,id=agent-fs-cargo-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=agent-fs-mount-target,target=/src/target \
-    cargo build --locked --release -p agent-fs-cli --features mount \
- && cp target/release/agent-fs /agent-fs
+RUN --mount=type=cache,id=mindmount-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=mindmount-mount-target,target=/src/target \
+    cargo build --locked --release -p mindmount-cli --features mount \
+ && cp target/release/mindmount /mindmount
 
 FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates fuse3 \
  && rm -rf /var/lib/apt/lists/* \
  && echo user_allow_other >> /etc/fuse.conf
-COPY --from=build /agent-fs /usr/local/bin/agent-fs
-ENTRYPOINT ["agent-fs"]
+COPY --from=build /mindmount /usr/local/bin/mindmount
+ENTRYPOINT ["mindmount"]
 CMD ["mount", "/shared/fs"]
 ```
 
@@ -7373,42 +7373,42 @@ CMD ["mount", "/shared/fs"]
 `docker/mount/compose.example.yml`:
 
 ```yaml
-# A sidecar mount shared with an unprivileged workload. Run from apps/agent-fs:
+# A sidecar mount shared with an unprivileged workload. Run from apps/mindmount:
 #   docker compose -f docker/mount/compose.example.yml up -d --build
 #   docker compose -f docker/mount/compose.example.yml exec workload ls -l /workspace/fs
 #   docker compose -f docker/mount/compose.example.yml down -v
-name: agent-fs-mount-example
+name: mindmount-mount-example
 
-x-share: &share_dir ${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/example
+x-share: &share_dir ${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}/example
 
 services:
   postgres:
     image: postgres:16-alpine
-    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: agent_fs }
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: mindmount }
     healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
 
   s3:
     image: adobe/s3mock:4.7.0
     environment:
-      initialBuckets: agent-fs
+      initialBuckets: mindmount
       JAVA_TOOL_OPTIONS: -Xmx192m -XX:MaxMetaspaceSize=128m
 
   migrate:
     build: { context: ../.., dockerfile: Dockerfile }
     command: ["migrate"]
     environment:
-      AGENT_FS_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
+      MINDMOUNT_MIGRATE_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
     depends_on: { postgres: { condition: service_healthy } }
 
-  agent-fs:
+  mindmount:
     build: { context: ../.., dockerfile: Dockerfile }
     environment:
-      AGENT_FS_AUTH_MODE: none
-      AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
-      AGENT_FS_BLOBS__BACKEND: s3
-      AGENT_FS_BLOBS__BUCKET: agent-fs
-      AGENT_FS_BLOBS__ENDPOINT: http://s3:9090
-      AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
+      MINDMOUNT_AUTH_MODE: none
+      MINDMOUNT_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
+      MINDMOUNT_BLOBS__BACKEND: s3
+      MINDMOUNT_BLOBS__BUCKET: mindmount
+      MINDMOUNT_BLOBS__ENDPOINT: http://s3:9090
+      MINDMOUNT_BLOBS__FORCE_PATH_STYLE: "true"
       AWS_ACCESS_KEY_ID: dev
       AWS_SECRET_ACCESS_KEY: dev
       AWS_REGION: us-east-1
@@ -7420,8 +7420,8 @@ services:
     build: { context: ../.., dockerfile: docker/mount/Dockerfile }
     command: ["mount", "/shared/fs", "--uid", "1000", "--gid", "1000"]
     environment:
-      AGENT_FS_SERVER: http://agent-fs:7070
-      AGENT_FS_TENANT: default
+      MINDMOUNT_SERVER: http://mindmount:7070
+      MINDMOUNT_TENANT: default
     devices: ["/dev/fuse"]
     cap_add: ["SYS_ADMIN"]
     security_opt: ["apparmor:unconfined"]
@@ -7431,11 +7431,11 @@ services:
         target: /shared
         bind: { propagation: rshared, create_host_path: true }
     healthcheck:
-      test: ["CMD", "cat", "/shared/fs/.agent-fs/status"]
+      test: ["CMD", "cat", "/shared/fs/.mindmount/status"]
       interval: 2s
       retries: 30
     stop_grace_period: 30s
-    depends_on: { agent-fs: { condition: service_started } }
+    depends_on: { mindmount: { condition: service_started } }
 
   workload:
     image: debian:bookworm-slim
@@ -7454,8 +7454,8 @@ its dead mount block `down -v`):
 
 ```bash
 #!/usr/bin/env bash
-# Lazily unmounts a dead agent-fs mount left in a share directory and removes the directory.
-# Usage: docker/mount/cleanup-share.sh /var/lib/docker/agent-fs-share/example
+# Lazily unmounts a dead mindmount mount left in a share directory and removes the directory.
+# Usage: docker/mount/cleanup-share.sh /var/lib/docker/mindmount-share/example
 set -euo pipefail
 share="$1"
 docker run --rm --privileged -v "$share:/share:rshared" debian:bookworm-slim \
@@ -7469,11 +7469,11 @@ docker run --rm --privileged -v "$(dirname "$share"):/parent" debian:bookworm-sl
 ```bash
 docker compose -f docker/mount/compose.example.yml up -d --build
 docker compose -f docker/mount/compose.example.yml exec workload sh -c \
-  'echo hello > /workspace/fs/hello.txt && cat /workspace/fs/hello.txt && ls -l /workspace/fs && cat /workspace/fs/.agent-fs/status'
-docker compose -f docker/mount/compose.example.yml exec mount agent-fs --server http://agent-fs:7070 cat /hello.txt
+  'echo hello > /workspace/fs/hello.txt && cat /workspace/fs/hello.txt && ls -l /workspace/fs && cat /workspace/fs/.mindmount/status'
+docker compose -f docker/mount/compose.example.yml exec mount mindmount --server http://mindmount:7070 cat /hello.txt
 docker compose -f docker/mount/compose.example.yml down -v
-docker/mount/cleanup-share.sh "${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/example"
-docker image rm agent-fs-mount-example-mount agent-fs-mount-example-agent-fs agent-fs-mount-example-migrate
+docker/mount/cleanup-share.sh "${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}/example"
+docker image rm mindmount-mount-example-mount mindmount-mount-example-mindmount mindmount-mount-example-migrate
 ```
 
 Expected: `hello` printed twice (through the workload's view and through the API);
@@ -7482,13 +7482,13 @@ Expected: `hello` printed twice (through the workload's view and through the API
 
 - [ ] **Step 4: README**
 
-Add these sections to `apps/agent-fs/README.md` (after the CLI section), with this content:
+Add these sections to `apps/mindmount/README.md` (after the CLI section), with this content:
 
-- **Mount** — what `agent-fs mount` is (Linux, FUSE, built with `--features mount`), the
+- **Mount** — what `mindmount mount` is (Linux, FUSE, built with `--features mount`), the
   command line from Task 12 with one line per flag, and the behaviour summary from the
   spec: 1 s freshness; ETag-validated page cache; ranged reads above 8 MiB; saves on
   `close`/`fsync` only, conditional on the base ETag; a lost save returns `ESTALE` and is
-  listed in `/.agent-fs/errors`; `cat a > b` uploads twice; `>>` sends only new bytes;
+  listed in `/.mindmount/errors`; `cat a > b` uploads twice; `>>` sends only new bytes;
   empty folders exist only in the mount until a file is written inside; links are
   symlinks and cannot be created through the mount; no executable bits (run scripts with
   their interpreter); rejected names (the default list) return `EPERM` — install
@@ -7503,25 +7503,25 @@ Add these sections to `apps/agent-fs/README.md` (after the CLI section), with th
   with their defaults, and that a TTL of 0 is refused.
 - **Running the mount as a sidecar** — the compose example above, the
   `rshared`/`rslave` rule, the Docker Desktop `/var/lib/docker/…` rule, `--uid/--gid` set
-  to the workload's user, `allow_other`, health checks on `/.agent-fs/status` (an empty
+  to the workload's user, `allow_other`, health checks on `/.mindmount/status` (an empty
   folder means the sidecar is gone), and `cleanup-share.sh`.
 - **Kubernetes** — this pod snippet and the notes below it:
 
 ```yaml
 spec:
   initContainers:
-    - name: agent-fs-mount            # native sidecar (Kubernetes 1.29+)
-      image: agent-fs-mount:latest
+    - name: mindmount-mount            # native sidecar (Kubernetes 1.29+)
+      image: mindmount-mount:latest
       restartPolicy: Always
       args: ["mount", "/shared/fs", "--uid", "1000", "--gid", "1000",
-             "--token-file", "/var/run/agent-fs/token"]
-      env: [{ name: AGENT_FS_SERVER, value: "http://agent-fs:7070" }]
+             "--token-file", "/var/run/mindmount/token"]
+      env: [{ name: MINDMOUNT_SERVER, value: "http://mindmount:7070" }]
       securityContext: { privileged: true }   # required by Bidirectional propagation
       volumeMounts:
         - { name: fs, mountPath: /shared, mountPropagation: Bidirectional }
-        - { name: token, mountPath: /var/run/agent-fs, readOnly: true }
+        - { name: token, mountPath: /var/run/mindmount, readOnly: true }
       startupProbe:
-        exec: { command: ["cat", "/shared/fs/.agent-fs/status"] }
+        exec: { command: ["cat", "/shared/fs/.mindmount/status"] }
         periodSeconds: 1
         failureThreshold: 30
   containers:
@@ -7531,7 +7531,7 @@ spec:
         - { name: fs, mountPath: /workspace, mountPropagation: HostToContainer }
   volumes:
     - { name: fs, emptyDir: {} }
-    - { name: token, secret: { secretName: agent-fs-token } }
+    - { name: token, secret: { secretName: mindmount-token } }
 ```
 
   Notes: the sandbox has no token and no privileges; whoever writes the token file is the
@@ -7551,7 +7551,7 @@ spec:
 ```bash
 chmod +x docker/mount/cleanup-share.sh
 git add docker/mount README.md
-git commit -m "feat(agent-fs): mount image, sidecar compose example and README
+git commit -m "feat(mindmount): mount image, sidecar compose example and README
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -7571,14 +7571,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - Consumes: the image and share layout from Task 13.
 - Produces: `docker/mount-e2e/run.sh` (exit 0 = all green), used by Task 15 and CI.
 
-Layout: one compose project `agent-fs-mount-e2e`, its own Postgres and s3mock, the server,
+Layout: one compose project `mindmount-mount-e2e`, its own Postgres and s3mock, the server,
 toxiproxy in front of the server, three mounts and a test runner:
 
 | Service | Server URL | Mount point | Notes |
 |---|---|---|---|
 | `mount-a` | `http://toxiproxy:17070` | `/share/a/fs` | failures are injected here |
-| `mount-b` | `http://agent-fs:7070` | `/share/b/fs` | the "other mount" |
-| `mount-ro` | `http://agent-fs:7070` | `/share/ro/fs` | `--read-only` |
+| `mount-b` | `http://mindmount:7070` | `/share/b/fs` | the "other mount" |
+| `mount-ro` | `http://mindmount:7070` | `/share/ro/fs` | `--read-only` |
 | `runner` | — | sees all three under `/share` (`rslave`) | Python + pytest, vim-tiny, fsx, pjdfstest |
 
 All mounts use `--uid 1000 --gid 1000`. The runner runs tests as root and switches to uid
@@ -7589,18 +7589,18 @@ All mounts use `--uid 1000 --gid 1000`. The runner runs tests as root and switch
 `docker/mount-e2e/toxiproxy.json`:
 
 ```json
-[{ "name": "agent-fs", "listen": "0.0.0.0:17070", "upstream": "agent-fs:7070", "enabled": true }]
+[{ "name": "mindmount", "listen": "0.0.0.0:17070", "upstream": "mindmount:7070", "enabled": true }]
 ```
 
 `docker/mount-e2e/compose.yml`:
 
 ```yaml
-name: agent-fs-mount-e2e
+name: mindmount-mount-e2e
 
-x-share: &share ${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}/e2e
+x-share: &share ${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}/e2e
 x-mount: &mount
   build: { context: ../.., dockerfile: docker/mount/Dockerfile }
-  environment: { AGENT_FS_TENANT: default }
+  environment: { MINDMOUNT_TENANT: default }
   devices: ["/dev/fuse"]
   cap_add: ["SYS_ADMIN"]
   security_opt: ["apparmor:unconfined"]
@@ -7614,25 +7614,25 @@ x-mount: &mount
 services:
   postgres:
     image: postgres:16-alpine
-    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: agent_fs }
+    environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: mindmount }
     healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
   s3:
     image: adobe/s3mock:4.7.0
-    environment: { initialBuckets: agent-fs, JAVA_TOOL_OPTIONS: "-Xmx192m -XX:MaxMetaspaceSize=128m" }
+    environment: { initialBuckets: mindmount, JAVA_TOOL_OPTIONS: "-Xmx192m -XX:MaxMetaspaceSize=128m" }
   migrate:
     build: { context: ../.., dockerfile: Dockerfile }
     command: ["migrate"]
-    environment: { AGENT_FS_MIGRATE_DATABASE_URL: "postgres://postgres:postgres@postgres:5432/agent_fs" }
+    environment: { MINDMOUNT_MIGRATE_DATABASE_URL: "postgres://postgres:postgres@postgres:5432/mindmount" }
     depends_on: { postgres: { condition: service_healthy } }
-  agent-fs:
+  mindmount:
     build: { context: ../.., dockerfile: Dockerfile }
     environment:
-      AGENT_FS_AUTH_MODE: none
-      AGENT_FS_DATABASE_URL: postgres://postgres:postgres@postgres:5432/agent_fs
-      AGENT_FS_BLOBS__BACKEND: s3
-      AGENT_FS_BLOBS__BUCKET: agent-fs
-      AGENT_FS_BLOBS__ENDPOINT: http://s3:9090
-      AGENT_FS_BLOBS__FORCE_PATH_STYLE: "true"
+      MINDMOUNT_AUTH_MODE: none
+      MINDMOUNT_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
+      MINDMOUNT_BLOBS__BACKEND: s3
+      MINDMOUNT_BLOBS__BUCKET: mindmount
+      MINDMOUNT_BLOBS__ENDPOINT: http://s3:9090
+      MINDMOUNT_BLOBS__FORCE_PATH_STYLE: "true"
       AWS_ACCESS_KEY_ID: dev
       AWS_SECRET_ACCESS_KEY: dev
       AWS_REGION: us-east-1
@@ -7643,27 +7643,27 @@ services:
     image: ghcr.io/shopify/toxiproxy:2.9.0
     command: ["-host=0.0.0.0", "-config=/toxiproxy.json"]
     volumes: ["./toxiproxy.json:/toxiproxy.json:ro"]
-    depends_on: [agent-fs]
+    depends_on: [mindmount]
   mount-a:
     <<: *mount
     command: ["--server", "http://toxiproxy:17070", "mount", "/share/a/fs", "--uid", "1000", "--gid", "1000"]
-    healthcheck: { test: ["CMD", "cat", "/share/a/fs/.agent-fs/status"], interval: 2s, retries: 60 }
+    healthcheck: { test: ["CMD", "cat", "/share/a/fs/.mindmount/status"], interval: 2s, retries: 60 }
     depends_on: [toxiproxy]
   mount-b:
     <<: *mount
-    command: ["--server", "http://agent-fs:7070", "mount", "/share/b/fs", "--uid", "1000", "--gid", "1000"]
-    healthcheck: { test: ["CMD", "cat", "/share/b/fs/.agent-fs/status"], interval: 2s, retries: 60 }
-    depends_on: [agent-fs]
+    command: ["--server", "http://mindmount:7070", "mount", "/share/b/fs", "--uid", "1000", "--gid", "1000"]
+    healthcheck: { test: ["CMD", "cat", "/share/b/fs/.mindmount/status"], interval: 2s, retries: 60 }
+    depends_on: [mindmount]
   mount-ro:
     <<: *mount
-    command: ["--server", "http://agent-fs:7070", "mount", "/share/ro/fs", "--read-only", "--uid", "1000", "--gid", "1000"]
-    healthcheck: { test: ["CMD", "cat", "/share/ro/fs/.agent-fs/status"], interval: 2s, retries: 60 }
-    depends_on: [agent-fs]
+    command: ["--server", "http://mindmount:7070", "mount", "/share/ro/fs", "--read-only", "--uid", "1000", "--gid", "1000"]
+    healthcheck: { test: ["CMD", "cat", "/share/ro/fs/.mindmount/status"], interval: 2s, retries: 60 }
+    depends_on: [mindmount]
   runner:
     build: { context: ., dockerfile: runner.Dockerfile }
     command: ["sleep", "infinity"]
     environment:
-      AGENT_FS_URL: http://agent-fs:7070
+      MINDMOUNT_URL: http://mindmount:7070
       TOXIPROXY_URL: http://toxiproxy:8474
     volumes:
       - type: bind
@@ -7710,7 +7710,7 @@ import uuid
 
 import pytest
 
-API = os.environ["AGENT_FS_URL"]
+API = os.environ["MINDMOUNT_URL"]
 TOXIPROXY = os.environ["TOXIPROXY_URL"]
 TENANT = "default"
 MOUNT_A = "/share/a/fs"
@@ -7721,7 +7721,7 @@ MOUNT_RO = "/share/ro/fs"
 def api(method, route, body=None, headers=None):
     data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
     request = urllib.request.Request(f"{API}{route}", data=data, method=method)
-    request.add_header("x-agent-fs-tenant", TENANT)
+    request.add_header("x-mindmount-tenant", TENANT)
     if body is not None and not isinstance(body, bytes):
         request.add_header("content-type", "application/json")
     for key, value in (headers or {}).items():
@@ -7746,7 +7746,7 @@ def write_batch(items):
 
 def requests_of(mount):
     """The mount's request counters from its status file."""
-    with open(f"{mount}/.agent-fs/status") as status:
+    with open(f"{mount}/.mindmount/status") as status:
         line = next(l for l in status if l.startswith("requests:"))
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
 
@@ -8002,7 +8002,7 @@ def test_a_lost_save_is_estale_and_logged(folder):
             f.write("b's edit of v1")
     assert raised.value.errno == errno.ESTALE
     assert get(f"{folder}/f") == b"v2 from mount a"
-    assert f"{folder}/f" in open(f"{MOUNT_B}/.agent-fs/errors").read()
+    assert f"{folder}/f" in open(f"{MOUNT_B}/.mindmount/errors").read()
 
 
 def test_a_remote_save_between_chunk_reads_is_estale(folder):
@@ -8033,30 +8033,30 @@ from conftest import MOUNT_A, put, toxiproxy
 @pytest.fixture
 def proxy():
     yield
-    toxiproxy("POST", "/proxies/agent-fs", {"enabled": True})
+    toxiproxy("POST", "/proxies/mindmount", {"enabled": True})
     try:
-        toxiproxy("DELETE", "/proxies/agent-fs/toxics/hang")
+        toxiproxy("DELETE", "/proxies/mindmount/toxics/hang")
     except Exception:
         pass
 
 
 def test_a_stopped_server_fails_fast_and_the_mount_recovers(folder, proxy):
     put(f"{folder}/f", "x")
-    toxiproxy("POST", "/proxies/agent-fs", {"enabled": False})
+    toxiproxy("POST", "/proxies/mindmount", {"enabled": False})
     started = time.monotonic()
     with pytest.raises(OSError) as raised:
         os.stat(f"{MOUNT_A}{folder}/not-cached")
     assert raised.value.errno == errno.EIO
     assert time.monotonic() - started < 5  # three quick connection refusals with backoff
-    assert "reachable: no" in open(f"{MOUNT_A}/.agent-fs/status").read()
-    toxiproxy("POST", "/proxies/agent-fs", {"enabled": True})
+    assert "reachable: no" in open(f"{MOUNT_A}/.mindmount/status").read()
+    toxiproxy("POST", "/proxies/mindmount", {"enabled": True})
     time.sleep(1.1)
     assert open(f"{MOUNT_A}{folder}/f").read() == "x"
 
 
 def test_a_hung_server_times_out_and_ctrl_c_ends_at_the_timeout(folder, proxy):
     put(f"{folder}/f", "x")
-    toxiproxy("POST", "/proxies/agent-fs/toxics", {"name": "hang", "type": "timeout", "attributes": {"timeout": 0}})
+    toxiproxy("POST", "/proxies/mindmount/toxics", {"name": "hang", "type": "timeout", "attributes": {"timeout": 0}})
     started = time.monotonic()
     with pytest.raises(OSError) as raised:
         os.stat(f"{MOUNT_A}{folder}/hung")
@@ -8068,7 +8068,7 @@ def test_a_hung_server_times_out_and_ctrl_c_ends_at_the_timeout(folder, proxy):
     time.sleep(0.5)
     reader.send_signal(signal.SIGINT)
     assert reader.wait(timeout=45) != 0
-    toxiproxy("DELETE", "/proxies/agent-fs/toxics/hang")
+    toxiproxy("DELETE", "/proxies/mindmount/toxics/hang")
     time.sleep(1.1)
     assert open(f"{MOUNT_A}{folder}/f").read() == "x"
 ```
@@ -8141,15 +8141,15 @@ test) rather than listing it. Commit the baseline with the reasons.
 ```bash
 #!/usr/bin/env bash
 # The real-mount suite. Every mount lives in a container; nothing is mounted on the host.
-# Usage (from apps/agent-fs): docker/mount-e2e/run.sh [pytest args]
+# Usage (from apps/mindmount): docker/mount-e2e/run.sh [pytest args]
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-export AGENT_FS_SHARE_DIR="${AGENT_FS_SHARE_DIR:-/var/lib/docker/agent-fs-share}"
+export MINDMOUNT_SHARE_DIR="${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}"
 compose=(docker compose -f "$here/compose.yml")
 
 cleanup() {
   "${compose[@]}" down -v --remove-orphans || true
-  "$here/../mount/cleanup-share.sh" "$AGENT_FS_SHARE_DIR/e2e" || true
+  "$here/../mount/cleanup-share.sh" "$MINDMOUNT_SHARE_DIR/e2e" || true
 }
 trap cleanup EXIT
 
@@ -8160,13 +8160,13 @@ echo "== pytest"
 
 echo "== sidecar death is visible to the workload"
 "${compose[@]}" kill -s SIGKILL mount-a
-if "${compose[@]}" exec -T runner cat /share/a/fs/.agent-fs/status >/dev/null 2>&1; then
+if "${compose[@]}" exec -T runner cat /share/a/fs/.mindmount/status >/dev/null 2>&1; then
   echo "FAIL: status still readable after the sidecar was killed" >&2
   exit 1
 fi
 echo "== a restarted sidecar clears the stale mount"
 "${compose[@]}" up -d --wait mount-a
-"${compose[@]}" exec -T runner cat /share/a/fs/.agent-fs/status | grep -q "reachable: yes"
+"${compose[@]}" exec -T runner cat /share/a/fs/.mindmount/status | grep -q "reachable: yes"
 echo "e2e: all green"
 ```
 
@@ -8175,18 +8175,18 @@ the health checks.)
 
 - [ ] **Step 7: Run it, iterate until green**
 
-Run (from `apps/agent-fs`): `docker/mount-e2e/run.sh`
+Run (from `apps/mindmount`): `docker/mount-e2e/run.sh`
 Expected: `e2e: all green`. Each failure is either a core bug (fix in the core with a core
 test reproducing it, then re-run) or a pjdfstest baseline entry with a reason from the
-allowed list. After the run: `docker image ls | grep agent-fs-mount-e2e` and remove the
+allowed list. After the run: `docker image ls | grep mindmount-mount-e2e` and remove the
 images (`docker image rm …`) unless you will run again soon; `docker builder prune`
 only if `docker system df` shows the build cache above 10 GB.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add docker/mount-e2e README.md crates/agent-fs-mount
-git commit -m "test(agent-fs): real-mount e2e suite in Docker (probes, two mounts, failures, fsx, pjdfstest)
+git add docker/mount-e2e README.md crates/mindmount-mount
+git commit -m "test(mindmount): real-mount e2e suite in Docker (probes, two mounts, failures, fsx, pjdfstest)
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -8197,7 +8197,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 **Files:**
 - Create: `docker/mount-e2e/tests/bench.py`
-- Modify: `docker/mount-e2e/run.sh` (`--bench` flag), `.github/workflows/agent-fs.yml`
+- Modify: `docker/mount-e2e/run.sh` (`--bench` flag), `.github/workflows/mindmount.yml`
   (repository root), `README.md` (benchmark table)
 
 **Interfaces:**
@@ -8316,11 +8316,11 @@ README.
 
 - [ ] **Step 4: CI**
 
-In `.github/workflows/agent-fs.yml`, in the existing `check` job (Linux), after `Clippy`:
+In `.github/workflows/mindmount.yml`, in the existing `check` job (Linux), after `Clippy`:
 
 ```yaml
       - name: Clippy (mount feature)
-        run: cargo clippy --all-targets --features agent-fs-cli/mount -- -D warnings
+        run: cargo clippy --all-targets --features mindmount-cli/mount -- -D warnings
 ```
 
 (`cargo test --workspace` already runs the mount core tests.) Add a job:
@@ -8331,17 +8331,17 @@ In `.github/workflows/agent-fs.yml`, in the existing `check` job (Linux), after 
     needs: check
     defaults:
       run:
-        working-directory: apps/agent-fs
+        working-directory: apps/mindmount
     steps:
       - uses: actions/checkout@v6
       - name: Real-mount e2e and benchmark (Docker)
         env:
-          AGENT_FS_SHARE_DIR: /tmp/agent-fs-share
+          MINDMOUNT_SHARE_DIR: /tmp/mindmount-share
         run: docker/mount-e2e/run.sh --bench
 ```
 
 On a Linux host the share directory can live anywhere under `/` (the root mount is
-shared); `/tmp/agent-fs-share` avoids needing write access to `/var/lib/docker`.
+shared); `/tmp/mindmount-share` avoids needing write access to `/var/lib/docker`.
 
 - [ ] **Step 5: README and commit**
 
@@ -8350,8 +8350,8 @@ version, date) next to the spec targets, then:
 
 ```bash
 chmod +x docker/mount-e2e/run.sh
-git add docker/mount-e2e README.md ../../.github/workflows/agent-fs.yml
-git commit -m "test(agent-fs): mount smoothness benchmark and CI e2e job
+git add docker/mount-e2e README.md ../../.github/workflows/mindmount.yml
+git commit -m "test(mindmount): mount smoothness benchmark and CI e2e job
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```

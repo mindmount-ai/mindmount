@@ -1,8 +1,8 @@
-# agent-fs quality pass: design
+# mindmount quality pass: design
 
 **Status:** approved by the user on 2026-11-07, part by part, in a brainstorming session.
 
-**Source:** `2026-11-07-agent-fs-quality-review.md` gives the file:line evidence for every item below. IDs such as `ST-T05` (quality review) and `R-server-store-03` (open rust-skills finding) refer to that file.
+**Source:** `2026-11-07-mindmount-quality-review.md` gives the file:line evidence for every item below. IDs such as `ST-T05` (quality review) and `R-server-store-03` (open rust-skills finding) refer to that file.
 
 ## Goal
 
@@ -27,7 +27,7 @@ These rules apply to every task in every theme. They follow the approved 2026-10
 1. **No wire or API behaviour change.** Status codes, JSON shapes and header names stay the same. The OpenAPI document does not change, except where an item below names the change.
    - Exception: an error message whose text is wrong today may change (`P-D02`). The error code and status stay the same.
    - The client crate's public Rust API may change: it has no users (see the "no users yet" decision). The CLI's commands, flags and output do not change.
-2. **External config keys do not change.** This covers file keys and `AGENT_FS_*` env vars.
+2. **External config keys do not change.** This covers file keys and `MINDMOUNT_*` env vars.
 3. **Mount performance does not change.** The e2e benchmark's request-count asserts must still pass.
 4. **Mount lock order does not change:** InodeLock → WriteState tokio mutex → std mutexes. A std mutex is never held across an await.
 5. **Every task leaves the workspace green:**
@@ -49,7 +49,7 @@ These go to GitHub issues, not to this work:
 
 ## Theme 1: test code
 
-**Scope:** `tests/`, `#[cfg(test)]` modules, `agent-fs-testkit`, and the test-code findings of the rust-skills review (all Part B items tagged Theme 1). Production code changes only where a test needs a hook.
+**Scope:** `tests/`, `#[cfg(test)]` modules, `mindmount-testkit`, and the test-code findings of the rust-skills review (all Part B items tagged Theme 1). Production code changes only where a test needs a hook.
 
 ### 1A. Delete redundant tests
 
@@ -98,7 +98,7 @@ Assert the exact value, not only "it failed" or "it is ok".
 - `ST-D01`: `db_insert_file`, and a carrier option on `db_insert_link`. Paths are bound, not pasted into SQL with `format!`.
 - `ST-D05`: one HTTP stub helper in `client.rs`.
 - `ST-D03`: shared move, stat and status request builders on `Actor`, without the idempotency builders and the concealment `Route` arms.
-- `M-D04`: one shared `p()` (use `agent_fs_testkit::p`), one offline core builder, one item builder, one exclusive-create mode constant.
+- `M-D04`: one shared `p()` (use `mindmount_testkit::p`), one offline core builder, one item builder, one exclusive-create mode constant.
 - `ST-D06`: rename `make_carrier` to `db_make_carrier`. Calls do not switch to the API.
 - `M-T04`: a `server_lacks` helper that checks for a 404, used by the 13 "not on the server" asserts.
 - From the rust-skills test findings: one "poll until blocked" helper and a typed JWT actor.
@@ -162,7 +162,7 @@ Theme 3 has seven tasks, in this order.
    - `AppError`'s `Display` prints the wire name of the code, not its `Debug` form.
    - The two ways to detect "ran out of the search budget" become one.
 2. **Newtype ids and the `Operation` bundle.**
-   - **On the wire, in `agent-fs-proto`:** `NodeId`, `CarrierId`, `OperationId`, `ChangeId`, `Version`, and an `ETag` type in place of `String` and free functions. Each has `serde(transparent)`, and `sqlx(transparent)` behind proto's existing `sqlx` feature. The JSON and the OpenAPI schema stay a UUID string or an integer.
+   - **On the wire, in `mindmount-proto`:** `NodeId`, `CarrierId`, `OperationId`, `ChangeId`, `Version`, and an `ETag` type in place of `String` and free functions. Each has `serde(transparent)`, and `sqlx(transparent)` behind proto's existing `sqlx` feature. The JSON and the OpenAPI schema stay a UUID string or an integer.
    - **Server only:** `TenantId` and a `Sha256` digest type.
    - **Mount:** inode numbers and file handles get their own types.
    - **The `Operation` bundle (`SS-D06`):** the store functions take one `&Operation` (tenant, caller, request context) in place of `(tenant, caller, ctx)`. It carries a `TenantId`. It lives in `store/`, so the store does not depend on `api/`. Handlers build it from the `Mutation` extractor. `Caller.tenant` and `Tenant.id` stop carrying the tenant twice.

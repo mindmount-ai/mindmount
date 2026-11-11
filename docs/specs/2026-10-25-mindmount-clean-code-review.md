@@ -1,6 +1,6 @@
-# agent-fs: clean-code review
+# mindmount: clean-code review
 
-Branch `worktree-agent-fs` at `cc09117c`.
+Branch `worktree-mindmount` at `cc09117c`.
 
 This is a read-only review of about 41k lines across six crates, with one reviewer per area. I checked the headline claims against the code: the retry-loop count, the string comparisons, the client timeouts, the dead `redacted` field and the mislabelled log entry.
 
@@ -9,7 +9,7 @@ This is a read-only review of about 41k lines across six crates, with one review
 1. **Domain values stored as strings.** Node kind and change op are plain `String`s in proto, the server's storage layer (about 30 places), the API handlers and the CLI.
    - Fix: move `ChangeOp` and `NodeKind` into proto, with `sqlx::Type` and serde.
 2. **The wire contract is not defined once.** Header names, routes and the query structs (`ListQuery`, `StatQuery`, `ChangesQuery`) are defined separately in the client, the server and the tests.
-   - Fix: define them once in `agent-fs-proto`.
+   - Fix: define them once in `mindmount-proto`.
 3. **The same steps are copy-pasted instead of shared.**
    - Server storage: the resolve-lock-retry loop is copied 13 times. Fix: one `with_locked_retry` helper (template method).
    - Server API: about 25 handlers repeat the same opening steps. Fix: axum extractors.
@@ -53,15 +53,15 @@ This is a read-only review of about 41k lines across six crates, with one review
 
 ---
 
-# Clean-code review: agent-fs-proto, agent-fs-cli, agent-fs-testkit, mount-e2e
+# Clean-code review: mindmount-proto, mindmount-cli, mindmount-testkit, mount-e2e
 
-Scope: `apps/agent-fs/crates/{agent-fs-proto,agent-fs-cli,agent-fs-testkit}`, plus
-`agent-fs-server/tests/common/mod.rs`, `agent-fs-mount/tests/common/`, and `docker/mount-e2e/`.
-Read-only review; paths below are relative to `apps/agent-fs/`.
+Scope: `apps/mindmount/crates/{mindmount-proto,mindmount-cli,mindmount-testkit}`, plus
+`mindmount-server/tests/common/mod.rs`, `mindmount-mount/tests/common/`, and `docker/mount-e2e/`.
+Read-only review; paths below are relative to `apps/mindmount/`.
 
 ---
 
-## 1. agent-fs-proto
+## 1. mindmount-proto
 
 **Overall:** A small, well-documented crate. `FsPath` is a strong newtype with good tests and
 clear error variants. The weak spots are stringly-typed wire fields where an enum already exists
@@ -71,10 +71,10 @@ on the server, the same "completeness" state duplicated in four response types, 
 ### High
 
 **P1. `ChangeEntry.op` and `VersionEntry.op` are `String`, but the server has the enum**
-`crates/agent-fs-proto/src/api.rs:365`, `:392`; enum at `crates/agent-fs-server/src/store/audit.rs:9`.
+`crates/mindmount-proto/src/api.rs:365`, `:392`; enum at `crates/mindmount-server/src/store/audit.rs:9`.
 Clients (e.g. CLI `log`) get an untyped string while the server owns a closed `ChangeOp` set
 with `as_str()`. Integrators have to guess the vocabulary.
-*Refactor:* move `ChangeOp` into `agent-fs-proto::api` with `#[serde(rename_all = "snake_case")]`
+*Refactor:* move `ChangeOp` into `mindmount-proto::api` with `#[serde(rename_all = "snake_case")]`
 (+ `ToSchema`), use it in `ChangeEntry`/`VersionEntry`, and keep `as_str()` for SQL binds in the
 server. The history filter `op: Option<String>` (`server/src/api/history.rs:27`) can become
 `Option<ChangeOp>` too, giving a 400 on typos for free.
@@ -91,12 +91,12 @@ into the four types (wire format unchanged). Add a `TruncatedReason::Bytes`/`Lim
 
 **P3. Wire header names are not in the wire crate**
 `TENANT_HEADER`, `PRINCIPAL_HEADER`, `GROUPS_HEADER`, `SCOPE_HEADER`, `IDEMPOTENCY_KEY_HEADER`
-are defined twice: `crates/agent-fs-client/src/lib.rs:26-31` and
-`crates/agent-fs-server/src/auth/open.rs:7-10` / `server/src/api/idempotency.rs:18`; the testkit
+are defined twice: `crates/mindmount-client/src/lib.rs:26-31` and
+`crates/mindmount-server/src/auth/open.rs:7-10` / `server/src/api/idempotency.rs:18`; the testkit
 and server test helpers hard-code the literals again (`testkit/src/lib.rs:201`,
-`server/tests/common/mod.rs:304-312`), and `x-agent-fs-context`/`-metadata`/`-external-key` are
+`server/tests/common/mod.rs:304-312`), and `x-mindmount-context`/`-metadata`/`-external-key` are
 only literals in utoipa attributes.
-*Refactor:* add `agent-fs-proto/src/headers.rs` with every `x-agent-fs-*` / `idempotency-key`
+*Refactor:* add `mindmount-proto/src/headers.rs` with every `x-mindmount-*` / `idempotency-key`
 constant; client, server, testkit and tests import from there.
 
 ### Medium
@@ -154,7 +154,7 @@ byte-order index strategy. *Refactor (optional):* move to a server-side extensio
 
 ---
 
-## 2. agent-fs-cli
+## 2. mindmount-cli
 
 **Overall:** Short and readable; subcommands are thin wrappers and tests cover the tricky clap
 interactions. Main debts: `run()` in `main.rs` mixes dispatch with inline business logic for
@@ -164,7 +164,7 @@ copy-pasted, and some flag combinations are silently resolved instead of rejecte
 ### High
 
 **C1. `main::run` is a dispatcher that also implements three commands inline**
-`crates/agent-fs-cli/src/main.rs:102-173`. `Migrate` (DB + optional S3 rule + printing), `Keys
+`crates/mindmount-cli/src/main.rs:102-173`. `Migrate` (DB + optional S3 rule + printing), `Keys
 Generate` (file writes) and `Token Mint` (destructures 9 fields into `TokenRequest`) are coded in
 the match arms, while `File` and `Mount` delegate to modules. Mixed abstraction levels; the
 function grows with every command.
@@ -177,7 +177,7 @@ so the arm becomes `Command::Token(TokenCommand::Mint(args)) => dev_token::mint(
 `commands.rs:37-46` and `mount.rs:70-81` both spell out `Auth::Open { tenant, principal: None,
 groups: vec![], scope: None }`; `mount::auth` re-implements `Connection::client`'s token/open
 choice with one extra branch.
-*Refactor:* add `Auth::open(tenant)` in `agent-fs-client`, and `Connection::auth(&self,
+*Refactor:* add `Auth::open(tenant)` in `mindmount-client`, and `Connection::auth(&self,
 token_file: Option<&Path>) -> Auth` used by both `Connection::client` and `mount::run`.
 
 ### Medium
@@ -215,7 +215,7 @@ than inventing `0`.
 `std::thread::spawn(...).join()` into `mount::run_on_own_thread` so `main` only dispatches.
 
 **C8. Magic dev defaults in clap attributes**
-`main.rs:59` `"./dev-keys"`, `:70` `"agent-fs-dev"`, `:72` `"agent-fs"`, `:80` `"fs:read fs:write"`,
+`main.rs:59` `"./dev-keys"`, `:70` `"mindmount-dev"`, `:72` `"mindmount"`, `:80` `"fs:read fs:write"`,
 `:84` `3600`; `commands.rs:20` `"http://localhost:7070"`. `issuer.key`/`issuer.pub` literals are
 repeated in the doc string and `main.rs:140-142`.
 *Refactor:* named consts (`DEFAULT_DEV_ISSUER`, `DEFAULT_TOKEN_TTL_SECS`, `PRIVATE_KEY_FILE`,
@@ -231,7 +231,7 @@ reuse that if so.
 
 ---
 
-## 3. agent-fs-testkit (+ duplication with server/mount test helpers)
+## 3. mindmount-testkit (+ duplication with server/mount test helpers)
 
 **Overall:** The testkit itself is compact and well-commented (container lifecycle, small pools).
 The mount tests use it properly. The server's `tests/common/mod.rs`, however, re-implements most of
@@ -256,7 +256,7 @@ asserts `201`/`200`, the other `is_success()`; one takes `traverse`, the other h
 
 **T3. Open-mode header building is copied, with literal header names**
 `testkit/src/lib.rs:198-211` (`admin`) and `server/tests/common/mod.rs:299-315`
-(`Actor::request`) both add `x-agent-fs-*` headers by hand; `agent-fs-client` already does this
+(`Actor::request`) both add `x-mindmount-*` headers by hand; `mindmount-client` already does this
 (`client/src/lib.rs:412`). See P3.
 *Refactor:* use proto header constants; `TestServer::admin` can use `self.client()` if the client
 grows `set_acl`/`create_link`/`put_anchor`, removing the raw `reqwest` path entirely.
@@ -288,14 +288,14 @@ free functions are mixed (`owner_sql` is a method; `count(app, ..)`, `add_anchor
 `TestApp` methods, and keep a single `impl TestApp`.
 
 **T7. `p()` helper copied three times** — `server/tests/common/mod.rs:409`,
-`mount/tests/common/mod.rs:19`, `proto/src/path.rs:244`. Export `agent_fs_testkit::p` (or
+`mount/tests/common/mod.rs:19`, `proto/src/path.rs:244`. Export `mindmount_testkit::p` (or
 `fs_path`) and use it in both test suites.
 
 ### Low
 
 **T8. Magic values in testkit** — `testkit/src/lib.rs:68` `"16-alpine"`, `:69` `"adobe/s3mock",
 "4.7.0"`, `:69/83` port `9090`, `:82` `5432`, `:112` `180`s, `:118-122` `120 × 500ms`,
-`:60-62`/`:143` `"us-east-1"` twice, `:146` `"agent-fs"` prefix, `:91` role `agent_fs_test`.
+`:60-62`/`:143` `"us-east-1"` twice, `:146` `"mindmount"` prefix, `:91` role `mindmount_test`.
 *Refactor:* named consts (`POSTGRES_TAG`, `S3MOCK_IMAGE`, `S3MOCK_PORT`, `TEST_REGION`,
 `ENV_START_TIMEOUT`, `READY_POLL_ATTEMPTS`, …).
 
@@ -306,7 +306,7 @@ starts containers, registers cleanup, migrates + creates role. *Refactor:* extra
 **T10. `TestServer` isn't `Clone`; the mount harness rebuilds it by struct literal**
 (`mount/tests/common/mod.rs:56-59`). Derive `Clone` and write `self.server.clone()`.
 
-**Mount tests:** `agent-fs-mount/tests/common/mod.rs` reuses `TestServer` correctly; the only
+**Mount tests:** `mindmount-mount/tests/common/mod.rs` reuses `TestServer` correctly; the only
 overlap is `p()` (T7), the hand-built `Auth::Open` in `unreachable_core` (`:233-239`, see C2), and
 magic `128 * 1024` / `64 * 1024` read sizes (`:135`, `:173`) that deserve names.
 
@@ -330,7 +330,7 @@ benchmark, and magic numbers / sleeps that bypass the existing `PAST_FRESHNESS_S
 - **Low — magic numbers:** `bench.py:106,108` `time.sleep(1.1)` (use `PAST_FRESHNESS_SECONDS`),
   `bench.py:123` `150 * 1024 * 1024` (name `COLD_READ_BYTES_PER_SEC`), `conftest.py:44-45`
   batch size `1000`, `test_failures.py:48,76` `5`/`40` with arithmetic in comments (derive from
-  named retry constants), `"/proxies/agent-fs"` repeated in `test_failures.py`.
+  named retry constants), `"/proxies/mindmount"` repeated in `test_failures.py`.
 - **Low — copy-paste tests:** `test_suites.py:13-24` `test_fsx_without_mmap`/`with_mmap` differ only
   by `-R -W`; use `@pytest.mark.parametrize`.
 - **Low — single-letter names:** `l` in `test_suites.py:34-38,54`, `conftest.py:51`; `m` in
@@ -341,9 +341,9 @@ benchmark, and magic numbers / sleeps that bypass the existing `PAST_FRESHNESS_S
 - **Low — `conftest.api()` (`conftest.py:22-31`) branches on `isinstance(body, ...)` twice;** split
   into `api_json` and `api_bytes`, and use the proto header name (see P3) via a single
   `TENANT_HEADER` constant.
-# Clean-code review: agent-fs-server `store/`, `ingest.rs`, `jobs.rs`, `db.rs`, `blobs/`
+# Clean-code review: mindmount-server `store/`, `ingest.rs`, `jobs.rs`, `db.rs`, `blobs/`
 
-Paths are relative to `apps/agent-fs/crates/agent-fs-server/src/`.
+Paths are relative to `apps/mindmount/crates/mindmount-server/src/`.
 
 ## Overall assessment
 
@@ -532,9 +532,9 @@ Replace the inline parses with `stored_path`, and make `NodeRow::fs_path` return
 - `ingest` takes six positional parameters (`ingest.rs:73`). `expected_sha256` and `upload_slots` could move into an `IngestRequest`/`IngestLimits` struct.
 - The "unreferenced blob" predicate is duplicated between `LOCK_UNREFERENCED_SQL` and `DELETE_LOCKED_SQL` (`jobs.rs:26-39`). That duplication is deliberate (the re-check under a fresh snapshot), so a `const UNREFERENCED_PREDICATE` spliced into both would keep it in sync without hiding the intent.
 - Tests: `tests/query_plans.rs` imports production SQL constants that exist only for it (`moves::LINKS_INTO_SUBTREE_SQL`, `files::READ_CONTENT_SQL`, `HAS_DESCENDANTS_SQL`, `resolver::chain_sql`). That is reasonable for plan probes, but it is why dead SQL survives in `moves.rs`.
-# Clean-code review: agent-fs-server HTTP, auth and app layers
+# Clean-code review: mindmount-server HTTP, auth and app layers
 
-Scope: `apps/agent-fs/crates/agent-fs-server/src/{api/*, auth/*, app.rs, config.rs, error.rs, lib.rs, openapi.rs, telemetry.rs, tenancy.rs}`. All paths below are relative to `src/`.
+Scope: `apps/mindmount/crates/mindmount-server/src/{api/*, auth/*, app.rs, config.rs, error.rs, lib.rs, openapi.rs, telemetry.rs, tenancy.rs}`. All paths below are relative to `src/`.
 
 ## Overall assessment
 
@@ -551,7 +551,7 @@ Names are mostly good, comments explain *why*, and most handlers are thin wrappe
 
 **Refactor:** Add axum extractors that implement `FromRequestParts<AppState>`:
 - `Tenant { caller: Caller, id: Uuid }`, which resolves the tenant once.
-- `Mutation(RequestContext)`, which reads `x-agent-fs-context` plus `Idempotency-Key` with the limit from state. This also removes the three hand-built copies in `files.rs:100-109, 470-477, 661-667` that bypass `headers::request_context`.
+- `Mutation(RequestContext)`, which reads `x-mindmount-context` plus `Idempotency-Key` with the limit from state. This also removes the three hand-built copies in `files.rs:100-109, 470-477, 661-667` that bypass `headers::request_context`.
 - Optionally `Scoped<R: Need>`, for example `ReadScope`, `WriteScope` and `AdminScope` marker types, so that the scope check is part of the signature instead of the first line of the body.
 - `QueryPath(FsPath)`, which wraps `Query<PathQuery>` and `parse_query_path`. `StatQuery` (`browse.rs:23`) is a byte-for-byte duplicate of `PathQuery` (`headers.rs:58`).
 
@@ -573,7 +573,7 @@ Names are mostly good, comments explain *why*, and most handlers are thin wrappe
 **Refactor:**
 - Add a `ContentSource { etag, recorded_size, inline: Option<String>, blob_sha: Option<Vec<u8>> }` built by two small functions, `from_node` and `from_snapshot`. Then a single `build_read(source, request)` does the conditional checks, payload choice and range.
 - Replace the nested `Result` with `enum ReadOutcome { Serve(FileRead), NotModified(Response) }`.
-- Move the snapshot ETag format (`files.rs:302`, written inline as `format!("\"{}:c{change_id}\"")`) next to `agent_fs_proto::types::etag` as `snapshot_etag(node_id, change_id)`, so that both ETag shapes are defined in one place.
+- Move the snapshot ETag format (`files.rs:302`, written inline as `format!("\"{}:c{change_id}\"")`) next to `mindmount_proto::types::etag` as `snapshot_etag(node_id, change_id)`, so that both ETag shapes are defined in one place.
 
 ### H4. Put and append duplicate ingest, commit, orphan cleanup and response
 **Where:** `api/files.rs:114-138` vs `597-634`. The orphan-cleanup lines are repeated verbatim at `134-137` and `630-633`. The `too_large` message is repeated at `94-97` and `590-592`.
@@ -632,7 +632,7 @@ Names are mostly good, comments explain *why*, and most handlers are thin wrappe
 
 ### M5. Repeated utoipa annotations
 **Where:** Every mutating handler in `admin.rs`, `tree_ops.rs`, `files.rs`, `history.rs` and `batch.rs` repeats the same three parameter declarations, with descriptions copied verbatim 5 to 12 times:
-- `("x-agent-fs-context" = Option<String>, Header, description = "JSON audit context recorded with the change")`
+- `("x-mindmount-context" = Option<String>, Header, description = "JSON audit context recorded with the change")`
 - `("path" = String, Path, description = "File path without the leading slash…")`
 - `("idempotency-key" …)`
 
@@ -709,10 +709,10 @@ Rename them by mechanism (`insert_link_row` vs `create_link_via_api`) and put al
 5. M1 and M2, the typed kinds and headers.
 
 The rest can follow opportunistically.
-# Clean-code review: `agent-fs-client`
+# Clean-code review: `mindmount-client`
 
-Scope: `apps/agent-fs/crates/agent-fs-client/src/lib.rs` (957 lines), `Cargo.toml`.
-All paths below are relative to `apps/agent-fs/crates/agent-fs-client/`.
+Scope: `apps/mindmount/crates/mindmount-client/src/lib.rs` (957 lines), `Cargo.toml`.
+All paths below are relative to `apps/mindmount/crates/mindmount-client/`.
 
 ## Overall assessment
 
@@ -785,16 +785,16 @@ The same "non-2xx → `ClientError::Api { status, error }`" rule is written twic
 **Refactor:** add `ClientError::from_response_body(status, &[u8])` in `error.rs`, used by both. Make `is_transient` take `Result<StatusCode>` (map the outcome with `.as_ref().map(|a| a.status())` at the single call site) and delete the trait.
 
 ### M4. Wire header names duplicated between client and server
-`src/lib.rs:26-31` vs `crates/agent-fs-server/src/auth/open.rs:7-10`, `crates/agent-fs-server/src/api/idempotency.rs:18` (and a literal in `crates/agent-fs-testkit/src/lib.rs:201`)
+`src/lib.rs:26-31` vs `crates/mindmount-server/src/auth/open.rs:7-10`, `crates/mindmount-server/src/api/idempotency.rs:18` (and a literal in `crates/mindmount-testkit/src/lib.rs:201`)
 
 These are protocol constants, and a rename on one side breaks the other silently.
-**Refactor:** move `TENANT_HEADER`, `PRINCIPAL_HEADER`, `GROUPS_HEADER`, `SCOPE_HEADER` and `IDEMPOTENCY_KEY_HEADER` (and the `/v1/...` route paths, see L3) into `agent-fs-proto` (e.g. `proto::wire`), and import them in client, server and testkit.
+**Refactor:** move `TENANT_HEADER`, `PRINCIPAL_HEADER`, `GROUPS_HEADER`, `SCOPE_HEADER` and `IDEMPOTENCY_KEY_HEADER` (and the `/v1/...` route paths, see L3) into `mindmount-proto` (e.g. `proto::wire`), and import them in client, server and testkit.
 
 ### M5. Query strings are built by hand
 `src/lib.rs:717-723` (`list`), `901-907` (`changes`), `707` (`stat`)
 
-Each builds a `Vec<(&str, String)>` with conditional `push`es and `to_string()`. Meanwhile the server already defines `ListQuery`, `StatQuery` and `ChangesQuery` (`crates/agent-fs-server/src/api/browse.rs:23-28`, `history.rs:20`).
-**Refactor:** move those query structs to `agent-fs-proto` with `#[derive(Serialize, Deserialize)]` and `skip_serializing_if = "Option::is_none"`, then call `.query(&ListQuery { path, cursor, limit })`. That gives one source of truth for parameter names.
+Each builds a `Vec<(&str, String)>` with conditional `push`es and `to_string()`. Meanwhile the server already defines `ListQuery`, `StatQuery` and `ChangesQuery` (`crates/mindmount-server/src/api/browse.rs:23-28`, `history.rs:20`).
+**Refactor:** move those query structs to `mindmount-proto` with `#[derive(Serialize, Deserialize)]` and `skip_serializing_if = "Option::is_none"`, then call `.query(&ListQuery { path, cursor, limit })`. That gives one source of truth for parameter names.
 
 ---
 
@@ -817,7 +817,7 @@ The `bytes={}-{}` format with `end - 1`, the temporary `partial` flag, and the c
 ### L4. Type mismatch forces conversion boilerplate
 `src/lib.rs:206`, `857-859`
 
-`ReadBatchPrefixRequest.max_bytes` is `u64`, but the proto `ReadBatchRequest.max_bytes` is `usize` (`crates/agent-fs-proto/src/api.rs:191`), while `inline_max_bytes` is `u64` on both sides.
+`ReadBatchPrefixRequest.max_bytes` is `u64`, but the proto `ReadBatchRequest.max_bytes` is `usize` (`crates/mindmount-proto/src/api.rs:191`), while `inline_max_bytes` is `u64` on both sides.
 **Refactor:** align the client field type to `usize`, or make the proto field `u64` for consistency with `inline_max_bytes`, and drop the `try_from` / `unwrap_or` conversion.
 
 ### L5. Dead dependency and a leaky public surface
@@ -831,9 +831,9 @@ The `bytes={}-{}` format with `end - 1`, the temporary `partial` flag, and the c
 
 This is minor, but it mixes the wire format (NDJSON item and summary lines) into the endpoint method.
 **Refactor:** add `impl FromIterator<ReadBatchLine> for ReadBatchPage` (or `ReadBatchPage::from_lines`) in the module that owns the type, so the method ends with `.into_iter().collect()`.
-# Clean-code review: `agent-fs-mount` core (`src/core/*`, `src/meta.rs`)
+# Clean-code review: `mindmount-mount` core (`src/core/*`, `src/meta.rs`)
 
-Paths below are relative to `apps/agent-fs/crates/agent-fs-mount/src/`.
+Paths below are relative to `apps/mindmount/crates/mindmount-mount/src/`.
 
 ## Overall assessment
 
@@ -1105,9 +1105,9 @@ These fields hide their meaning at use sites (`.0`, `|(_, evictions_before)|`):
 
 ### Not a style issue, but worth a look
 `commit` (`write.rs:511-516`) silently clears `dirty` and `pending` for an orphaned inode and returns `Ok`. `release_write` then skips the "discarded at release" log because the inode is orphaned. Dropping unsaved bytes of an unlinked file is by spec, but the silent clear inside `commit` is easy to misread. That is another reason for the single orphan rule in M2.
-# Clean-code review: agent-fs-mount edges (adapter, runner, remote, support modules)
+# Clean-code review: mindmount-mount edges (adapter, runner, remote, support modules)
 
-Scope: `apps/agent-fs/crates/agent-fs-mount/src/{adapter,runner,remote,buffer,attr,config,content,errno,inodes,lib,locks,names,notify,prefetch,status,workdir}.rs` and `tests/` helpers. `src/core/` and `meta.rs` were read for context only; findings that land there are flagged.
+Scope: `apps/mindmount/crates/mindmount-mount/src/{adapter,runner,remote,buffer,attr,config,content,errno,inodes,lib,locks,names,notify,prefetch,status,workdir}.rs` and `tests/` helpers. `src/core/` and `meta.rs` were read for context only; findings that land there are flagged.
 
 ## Overall assessment
 
@@ -1173,7 +1173,7 @@ On every request, `Remote::call` locks a `Mutex<Option<Arc<Hold>>>`, clones it a
 Separately, `record` treats `status 0..=499` as "the server answered" (219-221), while `core/write.rs:35 outcome_unknown` treats `>= 500 | Timeout | Http` as "may not have been applied". These are near-complements of one concept, written twice.
 **Refactor:**
 - Replace the flags with `enum Reachability { Unknown, Reachable { since: DateTime<Utc> }, Unreachable { at: Instant, wall: DateTime<Utc>, error: String } }` plus `fn is_known_down()`. Format the timestamp at render time.
-- Add `ClientError::server_answered()` (or `is_server_failure()`) in `agent-fs-client` and use it in both places.
+- Add `ClientError::server_answered()` (or `is_server_failure()`) in `mindmount-client` and use it in both places.
 
 ### M3. `WriteState` relies on a convention to stay consistent — `buffer.rs:189-209`
 The doc says "code that replaces `buffer` or `mode` directly calls `publish_size`". The fields are `pub`, and core assigns `state.mode = …` and `state.buffer = …` directly at `core/write.rs:272, 423, 488-490, 615`, sometimes with a `publish_size()` immediately after and sometimes later. `dirty`, `on_server`, `pending` and `handles` are also mutated freely (22 direct writes in core).
@@ -1191,7 +1191,7 @@ The doc says "code that replaces `buffer` or `mode` directly calls `publish_size
 
 ### M6. "File size from `EntryMeta`" is implemented three times, two different ways — `attr.rs:119-122`, `core/write.rs:43-45`, `core/read.rs:73`
 `attr.rs` uses `size_bytes.and_then(|s| u64::try_from(s).ok()).unwrap_or(0)`. `write.rs` and `read.rs` use `size_bytes.unwrap_or(0).max(0) as u64`.
-**Refactor:** add one `pub fn file_size(meta: &EntryMeta) -> u64` in `attr.rs` (or a method on `EntryMeta` in `agent-fs-proto`) and use it at all three sites.
+**Refactor:** add one `pub fn file_size(meta: &EntryMeta) -> u64` in `attr.rs` (or a method on `EntryMeta` in `mindmount-proto`) and use it at all three sites.
 
 ### M7. `MountConfig::apply` has ad-hoc, inconsistent validation — `config.rs:94-135`
 The same `if ms == 0 { return Err("… must be greater than 0".into()) }` appears three times. `negative_ttl_ms` accepts 0, and `max_in_flight` is silently clamped with `.max(1)` (126) while the others are rejected. Errors are bare `String`s.
@@ -1210,7 +1210,7 @@ The same `if ms == 0 { return Err("… must be greater than 0".into()) }` appear
 The override is redundant. Construct the `FileAttr` directly, or give `Attr` an explicit `Attr::negative()` constructor, so the intent ("an all-zero placeholder") is in one place.
 
 ### L3. A dead match arm, and an error mapping in the wrong module — `errno.rs:61`, `names.rs:104-110`
-- `ClientError::Http(e) if e.is_timeout()` cannot match: `agent-fs-client/src/lib.rs:156-163` converts every timeout to `ClientError::Timeout` before `Http` is constructed. Remove the arm.
+- `ClientError::Http(e) if e.is_timeout()` cannot match: `mindmount-client/src/lib.rs:156-163` converts every timeout to `ClientError::Timeout` before `Http` is constructed. Remove the arm.
 - `join_errno` (a `PathError → Errno` mapping) lives in `names.rs` and reaches back with fully qualified `crate::errno::Errno` paths. Move it to `errno.rs` next to `errno_for`.
 
 ### L4. The public surface is wider than its users, and one helper sits in the wrong module — `lib.rs:4-22`, `runner.rs:29-33`
