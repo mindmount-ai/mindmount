@@ -565,9 +565,6 @@ impl BlobStore for PruningBeforeCopy {
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError> {
         self.inner.head(key).await
     }
-    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        self.inner.delete(key).await
-    }
     async fn delete_many(&self, keys: &[BlobKey]) -> Result<Vec<Result<(), BlobError>>, BlobError> {
         self.inner.delete_many(keys).await
     }

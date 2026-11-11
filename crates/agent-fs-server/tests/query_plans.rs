@@ -9,6 +9,10 @@ mod common;
 
 use agent_fs_proto::path::FsPath;
 use agent_fs_server::jobs::{PRUNE_IDEMPOTENCY_SQL, PRUNE_VERSIONS_SQL};
+use agent_fs_server::object_deletes::{
+    BACK_OFF_SQL, FORGET_DELETED_SQL, LOCK_DUE_DELETES_SQL, QUEUE_STATS_SQL,
+    RELEASE_STALE_UPLOADS_SQL,
+};
 use agent_fs_server::store::files::READ_CONTENT_SQL;
 use agent_fs_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use agent_fs_server::store::history::{CHANGES_SQL, VERSION_SQL, VERSIONS_SQL};
@@ -65,8 +69,9 @@ const NEIGHBOUR_TENANTS: &str =
 /// For each tenant in `tenants` (a subquery with column `t`): folders `/kb` and
 /// `/kb/f0`..`/kb/f99` (anchors) holding `files` files (every tenth one blob-stored), a
 /// `traverse` link in each folder to the next one, a `create` change per node, a `move`
-/// change per tenth file, a current version per file (from its `create`), and a kept
-/// version per `move`.
+/// change per tenth file, a current version per file (from its `create`), a kept
+/// version per `move`, and per file a queued delete (half of them due) and a pending upload
+/// (half of them stale).
 fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
     let root = "(SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/')";
     let in_set = format!("IN (SELECT t FROM {tenants} st)");
@@ -124,6 +129,16 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
              SELECT c.tenant_id, c.node_id, c.id, c.acl_node_id, 'x', sha256('x'::bytea), 1,
                     now() - interval '30 days', now() - interval '30 days'
              FROM changes c WHERE c.tenant_id {in_set} AND c.op = 'move'"
+        ),
+        format!(
+            "INSERT INTO object_deletes (tenant_id, object_key, delete_after, next_attempt_at)
+             SELECT st.t, 'd' || i, now(), now() + (i % 2 * 2 - 1) * interval '1 hour'
+             FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
+        ),
+        format!(
+            "INSERT INTO object_uploads (tenant_id, object_key, heartbeat_at)
+             SELECT st.t, 'u' || i, now() - (i % 2) * interval '1 hour'
+             FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
         ),
         format!(
             "INSERT INTO idempotency_keys (tenant_id, key, actor, operation, paths, status,
@@ -606,6 +621,40 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             "prune versions does not use {kept_index}:\n{plan:#}"
         );
     }
+    let now = Utc::now();
+    let queued_keys = vec!["d1".to_owned(), "d2".to_owned()];
+    planner
+        .check("lock due deletes", LOCK_DUE_DELETES_SQL, |q| {
+            q.bind(tenant).bind(now).bind(1_000_i64)
+        })
+        .await;
+    planner
+        .check("forget deleted objects", FORGET_DELETED_SQL, |q| {
+            q.bind(tenant).bind(queued_keys.clone())
+        })
+        .await;
+    planner
+        .check("back off deletes", BACK_OFF_SQL, |q| {
+            q.bind(tenant)
+                .bind(queued_keys.clone())
+                .bind(vec!["e".to_owned(); 2])
+                .bind(12_i32)
+                .bind(3_600.0_f64)
+        })
+        .await;
+    planner
+        .check("release stale uploads", RELEASE_STALE_UPLOADS_SQL, |q| {
+            q.bind(tenant)
+                .bind(now - chrono::Duration::minutes(15))
+                .bind(1_000_i64)
+                .bind(GRACE_SECS)
+        })
+        .await;
+    planner
+        .check_tenant_wide("delete queue stats", QUEUE_STATS_SQL, |q| {
+            q.bind(tenant).bind(10_i32)
+        })
+        .await;
     planner
         .check("recall idempotency key", RECALL_SQL, |q| {
             q.bind(tenant)

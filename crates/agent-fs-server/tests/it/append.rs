@@ -136,7 +136,7 @@ async fn a_blob_that_cannot_be_read_back_is_a_server_error_not_a_bad_request() {
     tx.rollback().await.unwrap();
     app.state
         .blobs
-        .delete(&BlobKey::from_stored(key))
+        .delete_many(&[BlobKey::from_stored(key)])
         .await
         .unwrap();
 

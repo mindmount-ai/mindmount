@@ -117,13 +117,6 @@ impl BlobStore for S3BlobStore {
         }
     }
 
-    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        match self.store.delete(&Path::from(key.as_str())).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(other) => Err(map_error(other)),
-        }
-    }
-
     async fn delete_many(&self, keys: &[BlobKey]) -> Result<Vec<Result<(), BlobError>>, BlobError> {
         debug_assert!(keys.len() <= MAX_KEYS_PER_DELETE, "{} keys", keys.len());
         let paths: Vec<_> = keys

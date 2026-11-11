@@ -90,8 +90,10 @@ async fn delete_is_idempotent_and_presign_names_the_key() {
         .unwrap();
     assert!(url.contains(key.as_str()), "{url}");
 
-    store.delete(&key).await.unwrap();
-    store.delete(&key).await.unwrap();
+    for _ in 0..2 {
+        let results = store.delete_many(std::slice::from_ref(&key)).await.unwrap();
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+    }
     assert!(store.head(&key).await.unwrap().is_none());
 }
 
@@ -135,7 +137,7 @@ async fn copy_makes_an_independent_object() {
     upload_bytes(store.as_ref(), &a, b"payload").await;
 
     store.copy(&a, &b).await.unwrap();
-    store.delete(&a).await.unwrap();
+    store.delete_many(std::slice::from_ref(&a)).await.unwrap();
 
     let body: Vec<u8> = store
         .get(&b, None)

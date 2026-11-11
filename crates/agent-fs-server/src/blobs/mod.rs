@@ -102,7 +102,6 @@ pub trait BlobStore: Send + Sync {
     async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>, BlobError>;
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream, BlobError>;
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError>;
-    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
     /// Deletes up to `MAX_KEYS_PER_DELETE` keys in one `DeleteObjects` call; more is a caller
     /// bug. The outer `Err` means the whole call failed; otherwise there is one result per key,
     /// in input order, so the caller retries only the keys that failed. A key already gone is

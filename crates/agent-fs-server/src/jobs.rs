@@ -1,7 +1,8 @@
-//! Background maintenance: version retention (`prune_versions`) and idempotency key expiry
-//! (spec "Background jobs"). Only the instance holding the leader lock runs them. Objects are
-//! never deleted here by looking for what is unreferenced: a released object is queued in
-//! `object_deletes` by the statement that deletes its version.
+//! Background maintenance: version retention (`prune_versions`), the delete queue
+//! (`object_deletes`) and idempotency key expiry (spec "Background jobs"). Only the instance
+//! holding the leader lock runs them. Objects are never deleted by looking for what is
+//! unreferenced: a released object is queued in `object_deletes` by the statement that
+//! deletes its version, and the queue worker deletes it once due.
 
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use tracing::Instrument;
 use crate::app::AppState;
 use crate::db::Db;
 use crate::error::{AppResult, DbContext};
+use crate::object_deletes::{QueueStats, delete_due_objects, queue_stats, release_stale_uploads};
 use crate::store::ids::TenantId;
 use crate::store::objects::delete_versions;
 
@@ -118,30 +120,46 @@ pub async fn prune_idempotency_keys(
     Ok(pruned)
 }
 
-/// One pass: every tenant, every job. One tenant's failure is logged and does not stop the
-/// others.
+/// One pass: every tenant, every job, then the delete queue gauges, summed over the tenants
+/// whose jobs ran. One tenant's failure is logged and does not stop the others.
 pub async fn run_once(state: &AppState) -> AppResult<()> {
     let tenants: Vec<TenantId> = sqlx::query_scalar("SELECT id FROM tenants")
         .fetch_all(state.db.pool())
         .await
         .db("list_tenants")?;
+    let mut queue = QueueStats::default();
     for tenant in tenants {
-        if let Err(error) = run_for_tenant(state, tenant).await {
-            tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
+        match run_for_tenant(state, tenant).await {
+            Ok(stats) => queue = queue.merge(stats),
+            Err(error) => {
+                tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
+            }
         }
     }
+    queue.publish();
     Ok(())
 }
 
+/// Retention runs before the worker so the objects it releases are queued first; the queue's
+/// stats are read last, after the worker emptied what it could.
 #[tracing::instrument(skip_all, fields(%tenant))]
-async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
+async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<QueueStats> {
     let jobs = &state.config.jobs;
     let pruned = prune_versions(state, tenant).await?;
+    let stale_uploads = release_stale_uploads(state, tenant).await?;
+    let deletes = delete_due_objects(state, tenant).await?;
     let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
-    if pruned > 0 || keys > 0 {
-        tracing::info!(pruned, keys, "background jobs");
+    if pruned > 0 || stale_uploads > 0 || deletes.deleted > 0 || deletes.failed > 0 || keys > 0 {
+        tracing::info!(
+            pruned,
+            stale_uploads,
+            deleted_objects = deletes.deleted,
+            failed_deletes = deletes.failed,
+            keys,
+            "background jobs"
+        );
     }
-    Ok(())
+    queue_stats(state, tenant).await
 }
 
 /// The running periodic loop, so shutdown can end it between passes.
