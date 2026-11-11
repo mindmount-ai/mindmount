@@ -11,7 +11,7 @@ use futures::StreamExt;
 use futures::stream;
 use reqwest::Method;
 
-use crate::common::{Actor, TestApp, env, p};
+use crate::common::{Actor, TestApp, assert_references_intact, env, p};
 
 const SCALE_SIZES: [i64; 4] = [100_000, 200_000, 400_000, 800_000];
 /// Above the largest size, so no folder here is refused.
@@ -22,6 +22,9 @@ const DELETE_FILES: usize = 1_000;
 const DELETE_CONCURRENCY: usize = 16;
 const LARGE_FILE_BYTES: usize = 100 * 1024 * 1024;
 const RANGE_BYTES: usize = 4096;
+const FIXTURE_UPLOAD_CONCURRENCY: usize = 8;
+const FIXTURE_ROOT: &str = "/fixture";
+const BYTES_PER_MB: f64 = 1_000_000.0;
 
 /// `files` inline files of 256 bytes under `root`, laid out like a dependency folder:
 /// 1,000 files per top folder, 20 per leaf folder. Each file gets its current version row.
@@ -503,4 +506,100 @@ async fn large_file() {
         "stored blobs: {blobs}, {:.0}MB in total (each version is a whole object)",
         mib(blob_bytes)
     );
+}
+
+/// Every regular file under `dir` (symlinks skipped) with its size, as a path relative to
+/// the fixture root.
+fn walk_fixture(root: &std::path::Path, dir: &std::path::Path, files: &mut Vec<(String, u64)>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            walk_fixture(root, &entry.path(), files);
+        } else if kind.is_file() {
+            let relative = entry.path().strip_prefix(root).unwrap().to_path_buf();
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            files.push((relative, entry.metadata().unwrap().len()));
+        }
+    }
+}
+
+fn megabytes(bytes: i64) -> f64 {
+    #[expect(clippy::cast_precision_loss, reason = "a report figure")]
+    let value = bytes as f64 / BYTES_PER_MB;
+    value
+}
+
+/// Stored bytes of a tree of real files at the default inline threshold: uploads each file
+/// once and splits the stored bytes into inline text and S3 objects (`B`, the bytes a
+/// version-keeping policy multiplies). Sizes are in MB of 1,000,000 bytes.
+#[tokio::test]
+#[ignore = "benchmark: BENCH_FIXTURE_DIR=<dir> cargo test --release -p agent-fs-server --test bench fixture_storage -- --ignored --nocapture"]
+async fn fixture_storage() {
+    let Ok(dir) = std::env::var("BENCH_FIXTURE_DIR") else {
+        println!("BENCH_FIXTURE_DIR is not set: skipping");
+        return;
+    };
+    let root = std::path::PathBuf::from(&dir);
+    let mut files = Vec::new();
+    walk_fixture(&root, &root, &mut files);
+    let on_disk: u64 = files.iter().map(|(_, size)| size).sum();
+
+    let app = TestApp::spawn().await;
+    let refused: Vec<String> = stream::iter(files.iter())
+        .map(|(relative, _)| {
+            let app = &app;
+            let root = &root;
+            async move {
+                let url_path = format!("{FIXTURE_ROOT}/{relative}");
+                let Ok(fs_path) = agent_fs_proto::path::FsPath::parse(&url_path) else {
+                    return Some(format!("{relative}: not a valid path"));
+                };
+                let body = std::fs::read(root.join(relative)).unwrap();
+                let response = app
+                    .root()
+                    .request(Method::PUT, &format!("/v1/files/{}", fs_path.to_url_tail()))
+                    .body(body)
+                    .send()
+                    .await
+                    .expect("request failed");
+                let status = response.status();
+                (!status.is_success()).then(|| format!("{relative}: {status}"))
+            }
+        })
+        .buffer_unordered(FIXTURE_UPLOAD_CONCURRENCY)
+        .filter_map(|refusal| async move { refusal })
+        .collect()
+        .await;
+    for refusal in &refused {
+        println!("refused {refusal}");
+    }
+
+    let inline = app
+        .owner_texts(
+            "SELECT count(*) || ' ' || coalesce(sum(size_bytes), 0) FROM nodes
+             WHERE tenant_id = $1 AND kind = 'file' AND content IS NOT NULL",
+        )
+        .await;
+    let objects = app
+        .owner_texts(
+            "SELECT count(*) || ' ' || coalesce(sum(size_bytes), 0) FROM versions
+             WHERE tenant_id = $1 AND object_key IS NOT NULL",
+        )
+        .await;
+    let split = |row: &[String]| -> (i64, i64) {
+        let (count, bytes) = row[0].split_once(' ').unwrap();
+        (count.parse().unwrap(), bytes.parse().unwrap())
+    };
+    let (inline_files, inline_bytes) = split(&inline);
+    let (object_files, object_bytes) = split(&objects);
+    println!(
+        "fixture {dir}: files {} ({:.1} MB on disk), refused {}, inline {inline_files} ({:.1} MB), objects {object_files} (B = {:.1} MB)",
+        files.len(),
+        megabytes(i64::try_from(on_disk).unwrap()),
+        refused.len(),
+        megabytes(inline_bytes),
+        megabytes(object_bytes),
+    );
+    assert_references_intact(&app).await;
 }
