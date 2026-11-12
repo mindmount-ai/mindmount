@@ -177,8 +177,9 @@ them.
 **Removed:** the session lock (`LEADER_LOCK_KEY`, `try_lead`, `release_lead`, `lead_pass`,
 `abandon_lead`, `PassOutcome`), `OrphanSweepSchedule`, `PassPlan`, `run_pass`, and the setting
 `jobs.interval_secs`. `ConfigError::ZeroJobInterval` checks `jobs.maintenance_interval_secs`
-instead, with a new reason: a zero period would run the job at every check. Tests that need a tenant's work run once call `run_for_tenant` for their own tenant. Config files ignore unknown
-keys today, so an old `jobs.interval_secs` is simply ignored; there are no installs to warn.
+instead, with a new reason: a zero period would run the job at every check. Tests that need a
+tenant's work run once call `run_for_tenant` for their own tenant. Config files ignore unknown keys
+today, so an old `jobs.interval_secs` is simply ignored; there are no installs to warn.
 
 ### 2. Tenant settings without a cache
 

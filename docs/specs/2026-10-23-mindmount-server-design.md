@@ -98,8 +98,12 @@ apps/mindmount/
 
 ### Server properties
 
-- Stateless; scales horizontally. State lives in Postgres and object storage. Several instances may share one database and one bucket (see "Background jobs" and the README's "Several instances").
-- `/health` is liveness. `/ready` answers `200 {"status":"ready"}`, or `503 {"status":"shutting_down"}` once shutdown starts; it reads only the shutdown flag. On shutdown the instance keeps serving for `shutdown_drain_secs` (default 5) with `/ready` at 503 and `Connection: close` on every response, then stops.
+- Stateless; scales horizontally. State lives in Postgres and object storage. Several instances may
+  share one database and one bucket (see "Background jobs" and the README's "Several instances").
+- `/health` is liveness. `/ready` answers `200 {"status":"ready"}`, or
+  `503 {"status":"shutting_down"}` once shutdown starts; it reads only the shutdown flag. On shutdown
+  the instance keeps serving for `shutdown_drain_secs` (default 5) with `/ready` at 503 and
+  `Connection: close` on every response, then stops.
 - Configured by `mindmount.toml`, overridden by `MINDMOUNT_*` environment variables.
 - `tracing` with an OpenTelemetry (OTLP) exporter; Prometheus metrics at `/metrics`, on its own listener (`metrics_listen_addr`).
 
@@ -419,7 +423,8 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
   - `X-Mindmount-External-Key`: optional; sets `nodes.external_key`.
 - **Errors:** JSON `{ "code", "message", "path", "request_id" }` (see "Errors").
 - **OpenAPI** is generated with `utoipa` and served at `/v1/openapi.json`. `/health` and `/ready` sit
-  outside `/v1`; `/metrics` is served on its own listener (`metrics_listen_addr`), not on the API port.
+  outside `/v1`; `/metrics` is served on its own listener (`metrics_listen_addr`), not on the API
+  port.
 
 ### Files (`fs:read`, `fs:write`)
 
@@ -839,7 +844,14 @@ All limits are configurable and apply per instance. Defaults:
 
 ## Background jobs
 
-`serve` runs two jobs, `maintenance` (snapshot retention, unreferenced-blob sweep, idempotency-key prune; `jobs.maintenance_interval_secs`, default 300) and `orphan_sweep` (`jobs.orphan_sweep_interval_secs`, default 6 h). Every instance checks every 30 s whether a job is due. The time of each job's last finish is a row in `job_runs`, so the schedule is shared by all instances and survives restarts. A job runs on one instance at a time, the one holding its Job lock (a transaction-scoped Postgres advisory lock, held for the run). If the lock transaction ends early, the run goes on and another instance may start the same job; every job is safe to run twice at once. The work of each job:
+`serve` runs two jobs, `maintenance` (snapshot retention, unreferenced-blob sweep, idempotency-key
+prune; `jobs.maintenance_interval_secs`, default 300) and `orphan_sweep`
+(`jobs.orphan_sweep_interval_secs`, default 6 h). Every instance checks every 30 s whether a job is
+due. The time of each job's last finish is a row in `job_runs`, so the schedule is shared by all
+instances and survives restarts. A job runs on one instance at a time, the one holding its Job lock
+(a transaction-scoped Postgres advisory lock, held for the run). If the lock transaction ends early,
+the run goes on and another instance may start the same job; every job is safe to run twice at once.
+The work of each job:
 
 - **Unreferenced-blob sweep** and **orphan-object sweep**, as defined in "Blob lifecycle".
   The orphan-object sweep lists the whole tenant prefix, so it runs on its own interval,
