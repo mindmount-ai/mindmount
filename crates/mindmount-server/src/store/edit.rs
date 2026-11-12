@@ -9,6 +9,7 @@ use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{fetch_node, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
+use super::settings;
 use super::write::{WriteKind, WriteRequest, delete_orphaned_upload, write_locked};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
@@ -65,7 +66,6 @@ pub async fn edit_file(
 ) -> AppResult<EntryMeta> {
     validate_edit(edit)?;
     let limits = &state.config.limits;
-    let settings = state.settings(op.tenant).await?;
     let target = LockPath {
         path: &edit.path,
         follow: FollowFinal::Yes,
@@ -77,6 +77,7 @@ pub async fn edit_file(
         "the edit",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
+                let settings = settings::effective(tx, op.tenant, &limits.tenant_defaults).await?;
                 let (node, _) = op
                     .access()
                     .check_existing_file(tx, resolved, Need::Write)

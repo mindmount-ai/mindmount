@@ -347,12 +347,14 @@ async fn with_counting_authenticator(app: &TestApp) -> (TestApp, Arc<AtomicUsize
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(serve_on(listener, state.clone()));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(serve_on(listener, state.clone(), shutdown.clone()));
     let counted = TestApp::from_server(TestServer {
         metrics_base_url: base_url.clone(),
         base_url,
         tenant: app.tenant.clone(),
         state,
+        shutdown,
     });
     (counted, calls)
 }

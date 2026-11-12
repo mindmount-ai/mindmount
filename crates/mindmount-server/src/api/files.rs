@@ -40,7 +40,9 @@ use crate::store::node::NodeRow;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
+use crate::store::settings;
 use crate::store::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
+use crate::tenancy::EffectiveSettings;
 
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 
@@ -64,18 +66,20 @@ async fn resolve_in_read_tx<'t>(
     Ok((tx, resolved, Access::new(tenant, caller)))
 }
 
-/// Fails fast on access and structure problems before any bytes are uploaded. The write
-/// transaction re-checks everything under locks.
+/// Fails fast on access and structure problems before any bytes are uploaded, and returns the
+/// tenant's settings as of now. The write transaction re-checks everything under locks.
 async fn preflight_write(
     state: &AppState,
     tenant: TenantId,
     caller: &Caller,
     path: &FsPath,
-) -> AppResult<()> {
+) -> AppResult<EffectiveSettings> {
     let (mut tx, resolved, mut access) = resolve_in_read_tx(state, tenant, caller, path).await?;
     access.check_single_file_write(&mut tx, &resolved).await?;
+    let settings =
+        settings::effective(&mut tx, tenant, &state.config.limits.tenant_defaults).await?;
     tx.rollback().await?;
-    Ok(())
+    Ok(settings)
 }
 
 /// `too_large` when a declared size is over the file size cap.
@@ -145,6 +149,7 @@ async fn ingest_and_commit<S>(
     path: &FsPath,
     content: S,
     fields: WriteFields,
+    inline_max: usize,
 ) -> AppResult<Response>
 where
     S: Stream<Item = AppResult<Bytes>> + Unpin,
@@ -153,7 +158,7 @@ where
         content,
         state.blobs.as_ref(),
         op.tenant,
-        &ingest_limits(state, op.tenant).await?,
+        &ingest_limits(state, inline_max),
         fields.expected_digest,
         &state.upload_slots,
     )
@@ -214,17 +219,24 @@ pub async fn put_file(
     let fields = WriteFields::for_put(&headers, &path, limits)?;
     let op = op.with_idempotency_key(key);
     let written = async {
-        preflight_write(&state, op.tenant, &op.caller, &path).await?;
+        let settings = preflight_write(&state, op.tenant, &op.caller, &path).await?;
         let content = Box::pin(body.into_data_stream().map_err(interrupted));
-        ingest_and_commit(&state, &op, &path, content, fields).await
+        ingest_and_commit(
+            &state,
+            &op,
+            &path,
+            content,
+            fields,
+            settings.inline_max_bytes,
+        )
+        .await
     }
     .await;
     or_replay(&state, &op, KeyedOperation::Put(&path), written).await
 }
 
-async fn ingest_limits(state: &AppState, tenant: TenantId) -> AppResult<IngestLimits> {
-    let inline_max = state.settings(tenant).await?.inline_max_bytes;
-    Ok(IngestLimits::new(&state.config, inline_max))
+fn ingest_limits(state: &AppState, inline_max: usize) -> IngestLimits {
+    IngestLimits::new(&state.config, inline_max)
 }
 
 /// How the body is delivered. Any value other than `presigned` is served directly.
@@ -642,7 +654,7 @@ async fn load_for_append(
     op: &Operation,
     path: &FsPath,
     base: AppendBase,
-) -> AppResult<(NodeRow, Stored)> {
+) -> AppResult<(NodeRow, Stored, EffectiveSettings)> {
     let (mut tx, resolved, mut access) =
         resolve_in_read_tx(state, op.tenant, &op.caller, path).await?;
     let (node, _) = access
@@ -658,8 +670,10 @@ async fn load_for_append(
         },
         Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),
     };
+    let settings =
+        settings::effective(&mut tx, op.tenant, &state.config.limits.tenant_defaults).await?;
     tx.rollback().await?;
-    Ok((node.clone(), content))
+    Ok((node.clone(), content, settings))
 }
 
 /// Streams the current content. A failed read is the storage's `AppError`, so `ingest`
@@ -697,7 +711,7 @@ async fn append_to(
         suffix,
         suffix_length,
     } = append;
-    let (node, current) = load_for_append(state, op, path, base).await?;
+    let (node, current, settings) = load_for_append(state, op, path, base).await?;
     let current_size = node.size();
     reject_oversize(
         suffix_length.map(|length| current_size.saturating_add(length)),
@@ -707,7 +721,7 @@ async fn append_to(
     let tail = suffix.into_data_stream().map_err(interrupted);
     let content = Box::pin(head.chain(tail));
     let fields = WriteFields::for_append(base);
-    ingest_and_commit(state, op, path, content, fields).await
+    ingest_and_commit(state, op, path, content, fields, settings.inline_max_bytes).await
 }
 
 #[utoipa::path(

@@ -240,7 +240,9 @@ a body over a route's limit (`413 too_large`).
 A request body with a field the API does not know is refused with 400 naming it, so that a
 misspelled option (such as `if_version`) never runs unconditionally.
 
-Outside `/v1`: `/health` on the API port, and `/metrics` on its own listener (`metrics_listen_addr`).
+Outside `/v1`: `/health` (liveness) and `/ready` on the API port, and `/metrics` on its own
+listener (`metrics_listen_addr`). `/ready` answers `200 {"status":"ready"}`, and
+`503 {"status":"shutting_down"}` once the instance is shutting down; it checks no dependency.
 
 ## Configuration
 
@@ -254,8 +256,9 @@ with `MINDMOUNT_*` env vars, `__` separating nested keys:
 | `MINDMOUNT_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
 | `MINDMOUNT_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `MINDMOUNT_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
-| `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. |
-| `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `INTERVAL_SECS` (300), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400), `ORPHAN_SWEEP_INTERVAL_SECS` (21600). |
+| `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. All are per instance, `db_max_connections` (32) included. |
+| `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `MAINTENANCE_INTERVAL_SECS` (300), `ORPHAN_SWEEP_INTERVAL_SECS` (21600), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
+| `MINDMOUNT_SHUTDOWN_DRAIN_SECS` | `shutdown_drain_secs` | Default 5, may be 0. After SIGTERM the instance keeps serving this long with `/ready` at 503, then stops. |
 | `MINDMOUNT_MIGRATE_DATABASE_URL` | — | Owner role for `mindmount migrate`. |
 | `MINDMOUNT_LOG_FORMAT` | — | `json` for JSON logs. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Exports traces over OTLP when set. |
@@ -306,13 +309,49 @@ compresses full-page images in the write-ahead log.
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
    `mindmount migrate --database-url … --s3-lifecycle --config mindmount.toml`.
 
-4. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`; one instance at
-   a time holds the Postgres advisory lock that elects the runner. The snapshot retention
-   pass ranks all of a tenant's snapshots on every tick, so its cost grows with the snapshot
-   count. The orphan-object sweep lists the bucket at most every
-   `jobs.orphan_sweep_interval_secs` (6 h) and checks it a page at a time.
+4. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`. There are two:
+   `maintenance` (snapshot retention, unreferenced-blob sweep, idempotency-key prune, every
+   `jobs.maintenance_interval_secs`, 5 min) and `orphan_sweep` (every
+   `jobs.orphan_sweep_interval_secs`, 6 h). Each instance checks every 30 s whether a job is
+   due; the last finish of each job is a row in the `job_runs` table, so the schedule is shared
+   and survives restarts. A job runs on one instance at a time: the instance that runs it holds
+   that job's Job lock, a Postgres transaction-scoped advisory lock, for the whole run. The
+   snapshot retention pass ranks all of a tenant's snapshots on every run, so its cost grows
+   with the snapshot count. The orphan-object sweep lists the bucket a page at a time.
+   `jobs.enabled = false` keeps one instance from running jobs; the others still do.
 
-5. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
+   The Job lock's transaction can end before the run does (the connection breaks, or a
+   timeout ends it: Postgres `idle_in_transaction_session_timeout` or `transaction_timeout`,
+   PgBouncer `idle_transaction_timeout`, a network device that drops idle connections). The run
+   goes on and still records its finish, but another instance may start the same job, so two
+   runs overlap until the first ends. Every job is safe to run twice at once. Set those
+   timeouts longer than the longest job run, or accept the overlap.
+
+5. **Several instances.** Run two or more `mindmount serve` behind a load balancer on one
+   Postgres database and one bucket; no instance keeps state another needs, and a tenant
+   settings change is seen by every instance at once.
+   - Use the same config and the same JWT issuers on every instance.
+   - Run `mindmount migrate` once, connected directly to Postgres, before starting new code.
+     `serve` never migrates.
+   - Limits are per instance. **Connections:** N × `limits.db_max_connections`, plus room for
+     `migrate` and admin sessions, must stay at or below Postgres `max_connections`;
+     otherwise put PgBouncer in front. With jobs enabled, `limits.db_max_connections` must be
+     at least 3 (checked at start): each of the two jobs holds one connection for its Job
+     lock, and they can run at the same time, plus one for a run's queries. **Lock table:**
+     the `max_locks_per_transaction` rule in item 2 counts the batches running at once across
+     all instances, so its peak grows with N; PgBouncer does not change it.
+   - PgBouncer: `serve` works through PgBouncer 1.21+ in transaction mode with
+     `max_prepared_statements` set (sqlx uses named prepared statements). `migrate` takes a
+     session advisory lock, so it connects to Postgres directly.
+   - Point the load balancer's health check at `/ready`, not `/health`. On SIGTERM `/ready`
+     turns 503, every response carries `Connection: close`, the job loops stop, and after
+     `shutdown_drain_secs` the instance stops accepting connections and finishes in-flight
+     requests. The drain plus the longest in-flight request must fit in the orchestrator's
+     grace period (Kubernetes `terminationGracePeriodSeconds`, 30 s by default). A running job
+     gets 20 s from SIGTERM, then is aborted and stays due for another instance.
+   - Scrape `/metrics` on every instance; the counters and histograms add up.
+
+6. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
    (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits
    at most `limits.upload_slot_wait_secs` (30) for one of `limits.large_upload_concurrency`
    slots, then gets 503 with `Retry-After`. `write-batch` and `edit` read their whole body
@@ -322,7 +361,7 @@ compresses full-page images in the write-ahead log.
    request again after at least its `Retry-After` (up to 5 s), and waits up to 60 s for an
    `edit` or `write-batch` answer.
 
-6. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
+7. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
    `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
    to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces.
 

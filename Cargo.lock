@@ -2883,6 +2883,7 @@ dependencies = [
  "sqlx",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tower-http 0.7.1",
  "tracing",
  "tracing-opentelemetry",
@@ -2902,6 +2903,7 @@ dependencies = [
  "sqlx",
  "testcontainers-modules",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 
@@ -4980,6 +4982,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

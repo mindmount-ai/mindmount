@@ -210,6 +210,33 @@ async fn binary_content_is_stored_once_per_hash() {
 }
 
 #[tokio::test]
+async fn a_tenant_without_settings_uses_the_operator_inline_limit() {
+    let app = TestApp::spawn().await;
+    assert_eq!(
+        app.root()
+            .put_text("/small.md", &"x".repeat(1024))
+            .await
+            .status(),
+        201
+    );
+    assert!(
+        !common::stored_content(&app, "/small.md")
+            .await
+            .in_object_storage
+    );
+    let response = app
+        .root()
+        .put_text("/large.md", &"x".repeat(300 * 1024))
+        .await;
+    assert_eq!(response.status(), 201);
+    assert!(
+        common::stored_content(&app, "/large.md")
+            .await
+            .in_object_storage
+    );
+}
+
+#[tokio::test]
 async fn an_empty_file_is_stored_as_text() {
     let app = TestApp::spawn().await;
     let response = app.root().put_text("/empty.md", "").await;

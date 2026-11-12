@@ -4,27 +4,24 @@ use mindmount_proto::wire::IDEMPOTENCY_KEY_HEADER;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::instances::{finish_recorded, job, job_lock_holder, test_job_name};
 use async_trait::async_trait;
 use bytes::Bytes;
 use common::{Actor, TestApp, count};
-use futures::{StreamExt, stream};
+use futures::{FutureExt, StreamExt, stream};
 use mindmount_proto::api::TenantSettings;
 use mindmount_server::blobs::{
     BlobError, BlobKey, BlobKeyStream, BlobMeta, BlobStore, BlobUpload, ByteRange, ByteStream,
 };
-use mindmount_server::db::Db;
-use mindmount_server::error::{AppError, AppResult};
 use mindmount_server::jobs::{
-    PassOutcome, lead_pass, prune_idempotency_keys, prune_snapshots, release_lead, run_once,
-    sweep_orphan_objects, sweep_unreferenced_blobs, try_lead,
+    JOBS_STOP_GRACE, Job, JobOutcome, prune_idempotency_keys, prune_snapshots, run_for_tenant,
+    run_if_due, spawn_jobs, sweep_orphan_objects, sweep_unreferenced_blobs,
 };
 use mindmount_server::store::blob_rows::claim_blob;
 use mindmount_server::store::history::touch_snapshot_blob;
 use mindmount_server::store::ids::Sha256;
 use reqwest::Method;
-use sqlx::Postgres;
-use sqlx::pool::PoolConnection;
-use tracing::Instrument;
+use std::sync::atomic::Ordering;
 
 const BLOB_SIZE: usize = 300_000;
 
@@ -261,53 +258,6 @@ async fn a_blob_touched_by_restore_survives_pruning_and_the_sweep() {
     assert!(!object_exists(&app, &key).await);
 }
 
-/// The leader lock key is global to the database, so tests that take it run one at a time.
-static LEADER_LOCK_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// The leader lock, taken through `other_instance`, once it is free. A separate pool stands
-/// for another instance: a pooled connection that still held the session lock would get it
-/// again (session advisory locks are reentrant). A closed connection's lock is released when
-/// its backend exits, which can trail the close by a moment.
-async fn wait_to_lead(other_instance: &Db) -> PoolConnection<Postgres> {
-    common::wait_until("the leader lock to be released", async || {
-        try_lead(other_instance).await.unwrap()
-    })
-    .await
-}
-
-fn panicking_pass() -> AppResult<()> {
-    panic!("a background pass panicked")
-}
-
-/// A pass that panics or fails ends that pass only: `lead_pass` returns, and the leader
-/// connection is closed rather than returned to the pool still holding the session lock.
-#[tokio::test]
-async fn a_failed_or_panicking_pass_gives_up_the_lead() {
-    let _serial = LEADER_LOCK_TESTS.lock().await;
-    let app = TestApp::spawn().await;
-    let other_instance = Db::connect(&common::env().app_db_url, 1).await.unwrap();
-    let panicked = lead_pass(&app.state.db, async { panicking_pass() }).await;
-    assert_eq!(panicked, PassOutcome::Failed);
-    release_lead(wait_to_lead(&other_instance).await)
-        .await
-        .unwrap();
-
-    let failed = lead_pass(&app.state.db, async {
-        Err(AppError::internal("a background pass failed"))
-    })
-    .await;
-    assert_eq!(failed, PassOutcome::Failed);
-    release_lead(wait_to_lead(&other_instance).await)
-        .await
-        .unwrap();
-
-    let completed = lead_pass(&app.state.db, async { Ok(()) }).await;
-    assert_eq!(completed, PassOutcome::Completed);
-    release_lead(wait_to_lead(&other_instance).await)
-        .await
-        .unwrap();
-}
-
 /// Fails `delete` for one key and passes everything else to the real store.
 struct FailingDelete {
     inner: Arc<dyn BlobStore>,
@@ -431,25 +381,7 @@ async fn an_orphan_listing_that_fails_midway_still_sweeps_what_arrived() {
 }
 
 #[tokio::test]
-async fn only_one_instance_leads() {
-    let _serial = LEADER_LOCK_TESTS.lock().await;
-    let app = TestApp::spawn().await;
-    let leader = try_lead(&app.state.db)
-        .await
-        .unwrap()
-        .expect("first caller leads");
-    assert!(try_lead(&app.state.db).await.unwrap().is_none());
-    release_lead(leader).await.unwrap();
-    let again = try_lead(&app.state.db)
-        .await
-        .unwrap()
-        .expect("lock released");
-    release_lead(again).await.unwrap();
-}
-
-#[tokio::test]
-async fn a_job_pass_logs_inside_its_pass_and_tenant_spans() {
-    let _serial = LEADER_LOCK_TESTS.lock().await;
+async fn a_job_run_logs_inside_its_job_and_tenant_spans() {
     let app = TestApp::spawn().await;
     app.root()
         .request(Method::PUT, &Actor::file_url("/k.md"))
@@ -462,19 +394,21 @@ async fn a_job_pass_logs_inside_its_pass_and_tenant_spans() {
         "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
     )
     .await;
+    let tenant = app.tenant_id().await;
+    let job = Job {
+        name: test_job_name(),
+        interval: Duration::from_secs(3600),
+        run: Arc::new(move |state| async move { run_for_tenant(&state, tenant).await }.boxed()),
+    };
 
     let (_guard, logs) = common::logs::capture();
-    let state = app.state.clone();
-    let outcome = lead_pass(
-        &app.state.db,
-        async move { run_once(&state).await }.instrument(tracing::info_span!("jobs_pass")),
-    )
-    .await;
+    let outcome = run_if_due(&app.state, &job).await.unwrap();
 
-    assert_eq!(outcome, PassOutcome::Completed);
+    assert_eq!(outcome, JobOutcome::Finished);
     let log = logs.text();
     assert!(
-        log.contains("jobs_pass:run_for_tenant{tenant=") && log.contains("background jobs"),
+        log.contains(&format!("job{{job={}}}:run_for_tenant{{tenant=", job.name))
+            && log.contains("background jobs"),
         "{log}"
     );
 }
@@ -504,19 +438,54 @@ async fn old_idempotency_keys_are_pruned() {
     );
 }
 
+/// The job's run panics: the panic ends the run's task only, so the loop is still there to
+/// stop, and it ends normally.
 #[tokio::test]
-async fn stopping_the_jobs_loop_ends_it() {
-    let _serial = LEADER_LOCK_TESTS.lock().await;
-    let app = TestApp::spawn_with(|config| {
-        config.jobs.enabled = true;
-        config.jobs.interval = Duration::from_secs(3600);
+async fn stopping_the_job_loops_ends_them() {
+    let app = TestApp::spawn().await;
+    let name = test_job_name();
+    let (job, calls) = job(&name, |_| async { panic!("a job run panicked") }.boxed());
+    let (_guard, logs) = common::logs::capture();
+    let jobs = spawn_jobs(app.state.clone(), vec![job]);
+    common::wait_until("the first run to panic and free the lock", async || {
+        let ran = calls.load(Ordering::SeqCst) == 1;
+        (ran && job_lock_holder(&app, &name).await.is_none()).then_some(())
     })
     .await;
-    let jobs = mindmount_server::jobs::spawn(app.state.clone()).expect("jobs are enabled");
 
     tokio::time::timeout(Duration::from_secs(10), jobs.stop())
         .await
-        .expect("the loop stops while idle");
+        .expect("the loops stop while idle");
+    let log = logs.text();
+    assert!(log.contains("the job run panicked"), "{log}");
+    assert!(!log.contains("ended abnormally"), "{log}");
+}
+
+/// Shutdown aborts a run that outlives `JOBS_STOP_GRACE`; the aborted run records no finish,
+/// and its lock transaction is dropped, so another instance can run the job.
+#[tokio::test]
+async fn stopping_ends_a_long_run_without_recording_it() {
+    let app = TestApp::spawn().await;
+    let name = test_job_name();
+    let (endless, _calls) = job(&name, |_| std::future::pending().boxed());
+    let jobs = spawn_jobs(app.state.clone(), vec![endless]);
+    common::wait_until("the run to hold the job lock", async || {
+        job_lock_holder(&app, &name).await
+    })
+    .await;
+
+    tokio::time::timeout(JOBS_STOP_GRACE + Duration::from_secs(5), jobs.stop())
+        .await
+        .expect("stop returns once the grace is over");
+    assert!(!finish_recorded(&app, &name).await);
+
+    let other = app.spawn_instance().await;
+    let (quick, _calls) = job(&name, |_| async { Ok(()) }.boxed());
+    common::wait_until("the aborted run's lock to be dropped", async || {
+        let outcome = run_if_due(&other.state, &quick).await.unwrap();
+        (outcome == JobOutcome::Finished).then_some(())
+    })
+    .await;
 }
 
 #[tokio::test]

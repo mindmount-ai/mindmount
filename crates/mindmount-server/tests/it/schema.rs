@@ -372,3 +372,27 @@ async fn storage_columns_are_lz4_compressed_in_every_partition() {
     assert_eq!(not_lz4, Vec::<String>::new());
     assert_eq!(lz4, 2 * (partitions + 1) + snapshot_partitions + 1);
 }
+
+/// A job's finish is recorded by the app role with an upsert, which needs `INSERT` for the
+/// first finish and `UPDATE` for the later ones.
+#[tokio::test]
+async fn the_app_role_records_job_finishes() {
+    let pool = common::app_pool().await;
+    let job = format!("test-{}", Uuid::new_v4());
+    for _ in 0..2 {
+        sqlx::query(
+            "INSERT INTO job_runs (job, last_finished_at) VALUES ($1, now())
+             ON CONFLICT (job) DO UPDATE SET last_finished_at = EXCLUDED.last_finished_at",
+        )
+        .bind(&job)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM job_runs WHERE job = $1")
+        .bind(&job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+}

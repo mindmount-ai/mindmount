@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
 use mindmount_proto::api::{
     CreateLinkRequest, LookupRequest, LookupResponse, ReadBatchLine, ReadBatchRequest,
-    WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
+    TenantSettings, WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{NodeId, Version};
@@ -117,6 +117,36 @@ async fn validation_errors_name_the_item() {
     let response = batch(&app, vec![item("/ok.md", "x"), item("/nul.md", "a\0b")]).await;
     let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
     assert_eq!(error.item_index, Some(1));
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM nodes WHERE kind = 'file'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_item_over_the_tenant_inline_limit_is_refused_with_its_index() {
+    let app = TestApp::spawn().await;
+    let settings = TenantSettings {
+        inline_max_bytes: Some(8),
+        ..Default::default()
+    };
+    let saved = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+
+    let response = batch(
+        &app,
+        vec![item("/ok.md", "ok"), item("/big.md", &"x".repeat(9))],
+    )
+    .await;
+    let error = common::assert_refused(response, 413, ErrorCode::TooLarge).await;
+    assert_eq!(error.item_index, Some(1));
+    assert_eq!(error.message, "item content exceeds 8 bytes; use PUT");
     assert_eq!(
         count(&app, "SELECT count(*) FROM nodes WHERE kind = 'file'").await,
         0
