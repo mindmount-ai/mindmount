@@ -1,3 +1,7 @@
+> **Note (2026-11-12):** the owner replaced option A (one `BYTEA` column plus a text flag) with
+> two columns on `nodes`, `content_text` and `content_bytes`. The current design is in
+> `docs/specs/2026-11-12-small-files-in-postgres.md`; this plan is kept as a record.
+
 # Small files in Postgres, whatever their content: Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

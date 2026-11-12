@@ -588,7 +588,7 @@ has no fixed capacity, and tools that check free space before writing then go ah
    inline limit; otherwise the server writes a new blob (old content streamed from S3,
    then the new bytes), as for any write. Same audit row, version bump, snapshot and size
    rules as `PUT`: the result is stored exactly as a `PUT` of the full content would be
-   (in Postgres or a blob, with the text flag set from the content). Append costs a full
+   (in Postgres as text or binary, or a blob, decided from the content). Append costs a full
    rewrite of the file on the server, so the client sizes its deadline on the resulting
    size.
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after

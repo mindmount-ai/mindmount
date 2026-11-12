@@ -46,30 +46,43 @@ The 256 KiB default keeps 99%+ of files out of S3.
 | 1 | One size limit for all content, text and binary: default 256 KiB, tenant ceiling 1 MiB. Both stay configurable (operator default and ceiling, tenant setting). | The same rule as text today. The owner may lower the defaults later; no design depends on the values. |
 | 2 | No per-tenant byte cap on Postgres content. | Growth is bounded by the per-file limit and version retention. A cap needs a counter on every write; the paid edition's quota hook (Launch initiative) is the place for it. |
 | 3 | No measurement gate. The speed benchmark measures before and after. | Owner's call. |
-| 4 | One `BYTEA` column with `COMPRESSION lz4`, plus a `content_is_text` flag (option A). | One storage path. Grep keeps its SQL pre-filter and speed. Rejected: two columns (`TEXT` + `BYTEA`: two storage paths, three-way checks on every read); `BYTEA` without a flag (case-insensitive grep loses its SQL pre-filter and would fetch binaries only to discard them). |
+| 4 | Two columns on `nodes`, both `COMPRESSION lz4`: `content_text` (`TEXT`, the file's searchable text) and `content_bytes` (`BYTEA`, the original bytes of a small binary file). `snapshots` keeps one `content BYTEA` column with the original bytes. *Changed by the owner on 2026-11-12 (option A, one `BYTEA` column plus a text flag, replaced).* | A file can later have both: the original bytes of a docx in `content_bytes` and its text turned into markdown in `content_text`, so grep finds it. Grep reads `content_text` directly: no conversion, and its SQL pre-filter stays. A version only needs its bytes; restore decides again whether they are text. |
 | 5 | Postgres compresses (TOAST, lz4); the server does not. | lz4 is several times faster than the default `pglz` at a similar ratio, and gives up cheaply on already-compressed data. Compressing in the server would break grep's SQL pre-filter. Postgres 17+ (our minimum) supports lz4 in the official images, RDS and Cloud SQL. |
 | 6 | Server grep never searches binary files. | Same as ripgrep and `grep -rI`, which agent tools use. A full GNU-style search stays possible through the mount. |
-| 7 | What grep can search is one named SQL expression. | Text extracted from documents (docx, PDF) later plugs in there, without changing grep's matching, paging or response. |
+| 7 | What grep can search is one named SQL expression, the searchable text (`content_text`). | Text extracted from documents (docx, PDF) later lands in that column, without changing grep's matching, paging or response. |
 | 8 | Clean break on names, no backfill. | Pre-release: no compatibility code, no installs to migrate. |
 
 ## Design
 
 ### 1. Schema (new migration, next free number)
 
-On `nodes` and `snapshots`:
-
 ```sql
+ALTER TABLE nodes RENAME COLUMN content TO content_text;
 ALTER TABLE nodes
+    ALTER COLUMN content_text SET COMPRESSION lz4,
+    ADD COLUMN content_bytes BYTEA COMPRESSION lz4;
+ALTER TABLE snapshots
     ALTER COLUMN content TYPE BYTEA USING convert_to(content, 'UTF8'),
-    ALTER COLUMN content SET COMPRESSION lz4,
-    ADD COLUMN content_is_text BOOLEAN;
-UPDATE nodes SET content_is_text = true WHERE content IS NOT NULL;
--- the same for snapshots
+    ALTER COLUMN content SET COMPRESSION lz4;
+-- SET COMPRESSION does not reach existing partitions: set it on each one (pg_inherits loop)
 ```
 
-New `CHECK` rule on both tables: `(content IS NULL) = (content_is_text IS NULL)`. The existing
-rules stay: a file has exactly one of `content` or `blob_sha256`; links and folders have neither.
-No index changes (`nodes_path` does not include `content`).
+- `nodes.content_text`: the searchable text. Today the content of a small text file (valid
+  UTF-8 without NUL); later also text extracted from a binary document.
+- `nodes.content_bytes`: the original bytes of a small binary file.
+- `snapshots.content`: the original bytes of a version kept in Postgres, text or binary. Its
+  existing check stays: exactly one of `content` or `blob_sha256`.
+- **Read rule:** a file's bytes are `content_bytes` if set, else the S3 blob if `blob_sha256` is
+  set, else `content_text`.
+- **Checks on `nodes`**, named (the unnamed checks of `0001` are replaced):
+  `nodes_file_content` (a file has exactly one of `content_text`, `content_bytes`,
+  `blob_sha256`), `nodes_link_has_no_content` and `nodes_dir_has_no_content` (none of the
+  three), plus `nodes_file_shape`, `nodes_link_shape`, `nodes_dir_shape` for the other rules
+  each kind had. The content rule is strict for now; the extraction work relaxes it to allow
+  `content_text` beside the other two, and must keep "`content_text` is the content only when
+  `content_bytes` and `blob_sha256` are both `NULL`" true, since the read rule depends on it.
+- Existing rows are all text, so no data changes. No index changes (`nodes_path` does not
+  include the content).
 
 The migration fails on a Postgres built without lz4 (`compression method lz4 not supported`).
 The server design spec states the requirement.
@@ -77,10 +90,14 @@ The server design spec states the requirement.
 ### 2. Upload rule (`ingest.rs`)
 
 - A body that ends within the limit is stored in Postgres, whatever its content.
-- `content_is_text` = valid UTF-8 and no NUL byte, tested once on the buffered bytes. An empty
-  body is text.
+- Text (valid UTF-8 and no NUL byte, tested once on the buffered bytes) goes to
+  `content_text`; anything else to `content_bytes`. An empty body is text.
 - A body over the limit goes to S3, as today.
-- `Stored::Inline(String)` becomes `Stored::Inline { bytes: Bytes, is_text: bool }`.
+- `Stored::Inline(String)` becomes `Stored::Inline { bytes: Bytes, is_text: bool }`; the writer
+  maps it to the right column.
+- A write that changes the file sets the other two storage columns to `NULL` in the same
+  statement (text to binary clears `content_text`, binary to text clears `content_bytes`,
+  either to S3 clears both). This also keeps future extracted text from going stale.
 - Memory is unchanged: the server already buffers up to the limit per upload.
 
 ### 3. Settings (clean break)
@@ -96,27 +113,26 @@ Values stay 256 KiB and 1 MiB. The tenant settings API, `TenantSettings` in `min
 
 ### 4. Request paths
 
-Every path that reads or writes Postgres content moves from `String` to bytes plus the flag.
+Every path that reads Postgres content follows the read rule; every write sets one storage
+column and clears the other two.
 
 | Path | Behaviour |
 |---|---|
 | Read (`GET`, ranges, `HEAD`) | Content in Postgres is served from the row; a range is a byte slice. A small binary file no longer costs an S3 `GET`. `?redirect=presigned` serves Postgres content directly, as it does for text today. |
 | Append | Current bytes plus new bytes go through the upload rule. Past the limit the file moves to S3, as text does today. |
-| Edit | Text only. `read_text` reads `content, content_is_text`; a row with `content_is_text = false` gets the error a binary S3 file gets today, "file is not UTF-8 text". |
-| Batch write (`POST /v1/write-batch`) | Stays text-only (its JSON `content` is a string). Rows are saved with `content_is_text = true`. Binary batch items belong to the batch-write work in the speed initiative. |
-| Versions (`snapshots`, `store/audit.rs`, `store/history.rs`) | A version copies `content` and `content_is_text`; restore writes both back; reading a version serves bytes. |
+| Edit | Text only. `read_text` reads `content_bytes, content_text`; a row with `content_bytes` gets the error a binary S3 file gets today, "file is not UTF-8 text". |
+| Batch write (`POST /v1/write-batch`) | Stays text-only (its JSON `content` is a string). Rows are saved in `content_text`, with `content_bytes` and `blob_sha256` `NULL`. Binary batch items belong to the batch-write work in the speed initiative. |
+| Batch read (`POST /v1/read-batch`) | Returns `content` for rows with `content_text` only; a small binary file answers like a file in S3, with its meta only. |
+| Versions (`snapshots`, `store/audit.rs`, `store/history.rs`) | A version stores the bytes in `snapshots.content` (a text version stores its UTF-8 bytes); restore decides again with the upload rule whether they are text and writes `content_text` or `content_bytes`; reading a version serves bytes. |
 | Audit log (`changes`) | Unchanged: hash and size only. |
 | Clients (CLI, mount, HTTP client) | No change; the wire format is the same, apart from the grep field below. |
 | Existing small binary files in S3 | Stay in S3 until the next write. No backfill. |
 
 ### 5. Grep (`store/search/grep.rs`)
 
-- A named SQL fragment, `SEARCHABLE_TEXT_SQL`, with a doc comment, defines "the text grep can
-  search for this file":
-  `CASE WHEN content_is_text THEN convert_from(content, 'UTF8') END`.
-  `convert_from` cannot fail: the upload rule checked the bytes.
-- The page query computes it once per row through a `LATERAL` subquery, so the `LIKE`
-  pre-filter and the selected column do not decompress the value twice. The `LIKE` /
+- A named SQL fragment, `SEARCHABLE_TEXT_SQL`, with a doc comment, defines the searchable
+  text, "the text grep searches for this file": `n.content_text`. No conversion is needed.
+- The page query reads the fragment directly, with no subquery. The `LIKE` /
   `lower(translate(…))` pre-filter and the Rust matching are unchanged, reading this column.
 - A row where the fragment is `NULL` (a small binary file, or any file in S3) is counted and
   never read.
@@ -125,11 +141,12 @@ Every path that reads or writes Postgres content moves from `String` to bytes pl
 - A page stays bounded: 32 files of at most the limit each, and only text rows carry content.
 
 **Future extraction (not built here).** Text extracted from documents must not depend on where
-the document's bytes are stored (a 3 MB docx is in S3, a 40 KB one in Postgres). It would live
-in its own table keyed by node and the `content_sha256` it was extracted from, filled by a
-background job. `SEARCHABLE_TEXT_SQL` would become "the extracted text if present, else the
-content when `content_is_text`". A match in `report.docx` returns that path with lines of the
-extracted text.
+the document's bytes are stored (a 3 MB docx is in S3, a 40 KB one in Postgres). A background
+job writes it into `nodes.content_text`, only `WHERE content_sha256` still matches the content
+it was extracted from, so a newer write is never overwritten with stale text. The strict
+`nodes_file_content` check is relaxed then to allow `content_text` beside `content_bytes` or
+`blob_sha256`; the read rule keeps serving the original bytes. `SEARCHABLE_TEXT_SQL` does not
+change. A match in `report.docx` returns that path with lines of the extracted text.
 
 ## Error handling
 
@@ -137,14 +154,13 @@ extracted text.
 |---|---|
 | Edit of a small binary file | `400`, "file is not UTF-8 text" (same as a binary S3 file today) |
 | Tenant sets `inline_max_bytes` above `max_inline_setting` | `400`, "inline_max_bytes must be at most …" |
-| `content_is_text = true` row whose bytes are not UTF-8 (broken invariant; only the upload rule sets the flag) | Grep: `convert_from` fails the query, the request returns `500`. Edit: `500`. Never a panic. |
 | Postgres without lz4 | `migrate` fails with Postgres' own message (`compression method lz4 not supported`) |
 
 ## Testing
 
-**Unit (`ingest.rs`, no Docker):** a small body with NUL bytes is stored in Postgres with
-`is_text = false`; small UTF-8 with `is_text = true`; invalid UTF-8 without NUL with
-`is_text = false`; an empty body as text; a body one byte over the limit goes to S3.
+**Unit (`ingest.rs`, no Docker):** a small body with NUL bytes is stored in Postgres as
+binary; small UTF-8 as text; invalid UTF-8 without NUL as binary; an empty body as text; a
+body one byte over the limit goes to S3.
 
 **Integration (`mindmount-server` `tests/it`, existing modules):**
 
@@ -154,9 +170,15 @@ extracted text.
 - `edit` on a small binary file returns "file is not UTF-8 text".
 - Grep skips a small binary file containing the pattern and counts it in `skipped_files`; text
   files still match, case-sensitive and `-i`.
-- A version of a small binary file restores to the same bytes and `content_sha256`.
+- A version of a small binary file restores to the same bytes and `content_sha256`, in
+  `content_bytes`.
+- The storage column follows each write: text to binary to text clears the other column each
+  time.
+- Read-batch leaves out binary content; an empty file is text.
 - Settings validation uses the new names and the 1 MiB ceiling.
-- The `CHECK` rule refuses `content` without `content_is_text`, and the reverse.
+- The checks refuse a file with two of the three storage columns set (each pair) or none, and
+  a link or anchor with `content_text` or `content_bytes`. `nodes.content_text`,
+  `nodes.content_bytes` and `snapshots.content` are lz4 in every partition.
 
 **Other binaries:** `cargo test -p mindmount-server --test query_plans` (the grep query still
 uses the `(tenant_id, path)` index); `--test openapi` (the `skipped_files` rename);
@@ -168,7 +190,9 @@ before the PR.
 ## Docs
 
 - `docs/specs/2026-10-23-mindmount-server-design.md`: storage section (small files of any
-  content in Postgres, lz4, the flag) and the Postgres requirement (17+, built with lz4).
+  content in Postgres, lz4, the two columns and the read rule) and the Postgres requirement
+  (17+, built with lz4).
+- `docs/glossary.md`: "Inline content" and "Searchable text".
 - `README.md`: tenant settings names and meaning.
 - `mindmount.example.toml`: the renamed settings.
 - Operator note: suggest `wal_compression = lz4` (compresses full-page images in the

@@ -219,8 +219,8 @@ CREATE TABLE nodes (
     traverse       BOOLEAN,           -- link: followed by tree/glob/grep (NOT NULL for links, default false)
     acl_node_id    UUID NOT NULL,     -- nearest ACL carrier; self if this node is a carrier
     external_key   TEXT,              -- optional client-assigned stable key
-    content        BYTEA COMPRESSION lz4,   -- file: content kept in Postgres
-    content_is_text BOOLEAN,          -- with content: the upload rule found it to be text
+    content_text   TEXT COMPRESSION lz4,    -- file: searchable text; the content of a small text file
+    content_bytes  BYTEA COMPRESSION lz4,   -- file: original bytes of a small binary file
     blob_sha256    BYTEA,             -- file: blob in object storage (via blobs)
     content_sha256 BYTEA,             -- file: hash of the content, inline or blob
     size_bytes     BIGINT,            -- file: exact byte size
@@ -236,14 +236,18 @@ CREATE TABLE nodes (
     FOREIGN KEY (tenant_id, target_id)   REFERENCES nodes (tenant_id, id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, acl_node_id) REFERENCES nodes (tenant_id, id),
     FOREIGN KEY (tenant_id, blob_sha256) REFERENCES blobs (tenant_id, sha256),
-    CHECK (kind <> 'file' OR (target_id IS NULL AND traverse IS NULL AND snapshots IS NULL
-           AND content_sha256 IS NOT NULL AND size_bytes IS NOT NULL
-           AND ((content IS NULL) <> (blob_sha256 IS NULL)))),
-    CHECK (kind <> 'link' OR (target_id IS NOT NULL AND traverse IS NOT NULL AND snapshots IS NULL
-           AND content IS NULL AND blob_sha256 IS NULL)),
-    CHECK (kind <> 'dir'  OR (target_id IS NULL AND traverse IS NULL
-           AND content IS NULL AND blob_sha256 IS NULL)),
-    CONSTRAINT nodes_content_has_text_flag CHECK ((content IS NULL) = (content_is_text IS NULL))
+    CONSTRAINT nodes_file_shape CHECK (kind <> 'file' OR (target_id IS NULL AND traverse IS NULL
+           AND snapshots IS NULL AND content_sha256 IS NOT NULL AND size_bytes IS NOT NULL)),
+    CONSTRAINT nodes_link_shape CHECK (kind <> 'link' OR (target_id IS NOT NULL
+           AND traverse IS NOT NULL AND snapshots IS NULL)),
+    CONSTRAINT nodes_dir_shape CHECK (kind <> 'dir' OR (target_id IS NULL AND traverse IS NULL)),
+    -- strict for now; text extraction will allow content_text beside the other two
+    CONSTRAINT nodes_file_content CHECK (kind <> 'file'
+           OR num_nonnulls(content_text, content_bytes, blob_sha256) = 1),
+    CONSTRAINT nodes_link_has_no_content CHECK (kind <> 'link'
+           OR num_nonnulls(content_text, content_bytes, blob_sha256) = 0),
+    CONSTRAINT nodes_dir_has_no_content CHECK (kind <> 'dir'
+           OR num_nonnulls(content_text, content_bytes, blob_sha256) = 0)
 ) PARTITION BY HASH (tenant_id);
 
 CREATE UNIQUE INDEX ON nodes (tenant_id, path)
@@ -253,6 +257,11 @@ CREATE INDEX ON nodes (tenant_id, name, path);                       -- basename
 CREATE INDEX ON nodes (tenant_id, target_id) WHERE target_id IS NOT NULL;
 CREATE UNIQUE INDEX ON nodes (tenant_id, external_key) WHERE external_key IS NOT NULL;
 ```
+
+**Read rule.** A file's bytes are `content_bytes` if set, else the blob if `blob_sha256` is
+set, else `content_text`. `content_text` is the file's searchable text: today the content of a
+small text file, later also text extracted from a binary document. It is the content only
+when `content_bytes` and `blob_sha256` are both `NULL`, and the checks must keep it so.
 
 There is deliberately no `(tenant_id, acl_node_id)` index. The VFS benchmarks showed it
 leads the planner into slow plans.
@@ -338,16 +347,14 @@ CREATE TABLE snapshots (
     change_id      BIGINT NOT NULL,
     node_id        UUID NOT NULL,
     acl_node_id    UUID NOT NULL,     -- carrier at snapshot time (same as the change row)
-    content        BYTEA COMPRESSION lz4,
-    content_is_text BOOLEAN,
+    content        BYTEA COMPRESSION lz4,   -- original bytes, text or binary
     blob_sha256    BYTEA,
     content_sha256 BYTEA NOT NULL,
     size_bytes     BIGINT NOT NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, change_id),
     FOREIGN KEY (tenant_id, blob_sha256) REFERENCES blobs (tenant_id, sha256),
-    CHECK ((content IS NULL) <> (blob_sha256 IS NULL)),
-    CONSTRAINT snapshots_content_has_text_flag CHECK ((content IS NULL) = (content_is_text IS NULL))
+    CHECK ((content IS NULL) <> (blob_sha256 IS NULL))
 ) PARTITION BY HASH (tenant_id);
 
 CREATE INDEX ON snapshots (tenant_id, node_id, change_id DESC);
@@ -501,10 +508,11 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
 ### Streaming uploads
 
 1. **Inline or blob.** The server reads up to the tenant's inline limit (default 256 KB).
-   If the stream ends there, the file is stored in Postgres (`BYTEA`, compressed by
-   Postgres with lz4), whatever its content; `content_is_text` records whether it is valid
-   UTF-8 without a NUL byte. Otherwise it starts an S3 multipart upload, sends the
-   buffered prefix, and keeps streaming.
+   If the stream ends there, the file is stored in Postgres (compressed by Postgres with
+   lz4), whatever its content: valid UTF-8 without a NUL byte in `content_text`, anything
+   else in `content_bytes`. Otherwise it starts an S3 multipart upload, sends the
+   buffered prefix, and keeps streaming. Every write sets one of `content_text`,
+   `content_bytes` and `blob_sha256` and clears the other two in the same statement.
    Design: `docs/specs/2026-11-12-small-files-in-postgres.md`.
 2. **Hash while uploading.** Every chunk updates an incremental SHA-256 and fills an
    8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two parts
@@ -595,8 +603,7 @@ full.
 ### Edit
 
 1. Lock the row and check `if_version`.
-2. The file must be text: content in Postgres with `content_is_text`, or a text blob of
-   at most 5 MB, which is fetched, edited and stored again. Binary content, in Postgres or
+2. The file must be text: content in `content_text`, or a text blob of at most 5 MB, which is fetched, edited and stored again. Binary content, in Postgres or
    S3, gives `invalid_request` ("file is not UTF-8 text").
 3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
    several without `replace_all`, gives `invalid_request`.
@@ -735,19 +742,17 @@ access to a folder also hides its history.
   ACL filter `acl_node_id = ANY((SELECT ids FROM readable)::uuid[])` inside the scan.
 - **grep:**
   - Patterns use Rust `regex` syntax, which runs in linear time.
-  - Grep reads one SQL fragment, `SEARCHABLE_TEXT_SQL`: the text it can search for a file,
-    `CASE WHEN n.content_is_text THEN convert_from(n.content, 'UTF8') END`. It is computed
-    once per row in a `CROSS JOIN LATERAL (SELECT … AS text OFFSET 0)` subquery; the
-    `OFFSET 0` keeps the planner from repeating the decompression in the filter and the
-    select list. Text extracted from documents later plugs in there.
+  - Grep reads one SQL fragment, `SEARCHABLE_TEXT_SQL`: the file's searchable text,
+    `n.content_text`, read directly by the page query. Text extracted from documents will
+    land in that column.
   - `regex-syntax` extracts the literals every match must contain. SQL keeps only
     candidate files whose searchable text contains them (`LIKE ANY`, or a `lower(...)`
     comparison when case-insensitive), and Rust matches the candidates for the real
     result. The pre-filter never drops a true match, and only one regex engine decides.
   - A pattern with no required literal scans every file in scope with searchable text,
     within the time and byte limits.
-  - Files without searchable text (binary files and files in S3) are counted in
-    `skipped_files` and never read.
+  - Files without searchable text (`content_text` is `NULL`: binary files and files in S3)
+    are counted in `skipped_files` and never read.
 - **glob:**
   - The pattern's literal prefix becomes a path range.
   - `**/name.ext` patterns use the `(tenant_id, name, path)` index.
@@ -771,8 +776,8 @@ access to a folder also hides its history.
 - Resolve the path, check access, then serve.
 - Read endpoints run in a `REPEATABLE READ READ ONLY` transaction, so the metadata, ETag
   and content of a response all come from one snapshot. Readers never take locks.
-- Content in Postgres, text or binary, is returned directly, with `Range` support and no
-  presigned redirect. A blob is streamed from S3, with `Range` support.
+- Content in Postgres, text or binary, is returned directly by the read rule, with `Range`
+  support and no presigned redirect. A blob is streamed from S3, with `Range` support.
 - Every response carries an `ETag`; `If-None-Match` returns `304`. A snapshot read's ETag
   is `"{node_id}:c{change_id}"` and honours `If-None-Match` the same way.
 - Snapshot reads (`?at_change=`) follow "History access".

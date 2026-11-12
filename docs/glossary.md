@@ -32,8 +32,9 @@ English. A new internal term is added here first.
 - **Implicit folder**: a folder that exists only because something is stored under it. It
   has no row of its own and disappears when its last entry goes.
 - **Inline content**: any file, text or binary, whose body ends within the tenant's inline
-  limit (256 KB by default), stored directly in Postgres instead of as a blob. Only text
-  inline content is searched by server grep and returned by read-batch.
+  limit (256 KB by default), stored directly in Postgres instead of as a blob: text (valid
+  UTF-8 without NUL) in the `content_text` column, anything else in `content_bytes`. Only
+  text inline content is searched by server grep and returned by read-batch.
 - **Leader lock**: the advisory lock that picks which server instance runs the background
   jobs. Only the instance holding it runs sweeps and snapshot retention.
 - **Link**: an entry that points at a file or anchor elsewhere in the tenant. Access is
@@ -65,6 +66,10 @@ English. A new internal term is added here first.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
   released. A save succeeds only if the file is still the version the mount last saw.
+- **Searchable text**: the text server grep searches for a file, kept in the file's
+  `content_text` column. Today it is the content of a small text file; later it will also
+  be text extracted from a binary document (a docx turned into markdown). It is served as
+  the file's content only when the file has neither `content_bytes` nor a blob.
 - **Snapshot**: a stored copy of a file's content at one change. Snapshots are taken only
   under anchors whose snapshot setting is on, and they are what `/v1/versions` lists and
   `restore` uses.
