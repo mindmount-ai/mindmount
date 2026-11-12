@@ -10,7 +10,8 @@ the repository). Code facts are from `main` at `8e36aca`.
 Run two or more copies of `mindmount serve` behind a load balancer, on one Postgres database and
 one bucket. No instance keeps state another instance needs, and a settings change reaches every
 instance at once. A background job runs on one instance at a time while that instance holds the
-job's lock; if the lock is lost, the run stops within one check interval (see "Lost lock"). A
+job's lock; if the lock is lost early, two runs may overlap, which every job allows (see "Lost
+lock"). A
 load balancer can tell when an instance is ready for traffic and when it is going away.
 
 This spec says "copies" in plain English; code, settings and docs say "instance", the word they
@@ -67,7 +68,7 @@ sqlx's own session advisory lock.
 | # | Decision | Reason |
 |---|---|---|
 | 1 | Support direct Postgres and PgBouncer 1.21+ in transaction mode (`max_prepared_statements` set) for `serve`. `migrate` connects to Postgres directly. | The job lock becomes transaction-scoped and the pool stops sending `extra_float_digits` (Postgres 12+ already prints floats exactly by default), so one code path serves both setups. sqlx's named prepared statements need PgBouncer 1.21+ with `max_prepared_statements`. `migrate` runs once per rollout and uses sqlx's session lock, so it does not need the pooler. The implementation PR records one manual run through PgBouncer. |
-| 2 | Each background job has its own transaction-scoped advisory lock and a row in a new `job_runs` table, written in the lock's transaction. | Keeps today's advisory-lock pattern (Postgres job runners such as GoodJob use advisory locks too) and puts the schedule in Postgres, so it is shared and survives restarts. A lease row without a held lock (rejected) lets a long run overlap the next one. A row lock held for the run (rejected) takes a transaction id and holds back vacuum for the whole run. |
+| 2 | Each background job has its own transaction-scoped advisory lock and a row in a new `job_runs` table, written while the lock is held. | Keeps today's advisory-lock pattern (Postgres job runners such as GoodJob use advisory locks too) and puts the schedule in Postgres, so it is shared and survives restarts. A lease row without a held lock (rejected) lets a long run overlap the next one. A row lock held for the run (rejected) takes a transaction id and holds back vacuum for the whole run. |
 | 3 | Both jobs (maintenance and orphan sweep) use the same mechanism, one row each. | No special case for the 5-minute pass. The delete queue of the file-history work will be a third job on the same path. A job is two values and a function, with no registry or trait. |
 | 4 | Remove the tenant settings cache; read the row where it is used, inside a transaction the request already has. | Deleting the mechanism beats tuning it: a change is seen by every instance at once. The read is one primary-key statement in a transaction that is open anyway. A shorter TTL (rejected) keeps a window; `LISTEN/NOTIFY` (rejected) needs a session connection, which breaks decision 1. |
 | 5 | `/health` stays liveness; a new `/ready` checks the database and shutdown. S3 is not checked. | Readiness fails only when the instance can serve nothing. Without the database every request fails; without S3 only large-file content fails, while metadata, search and small files (in Postgres) still work. A database outage must not make an orchestrator restart every instance, so liveness does not check it. |
@@ -123,22 +124,18 @@ today).
 
 **One attempt** (`run_if_due(state, job)`):
 
-1. Begin a transaction on one pooled connection (the lock connection), then
-   `SET LOCAL idle_in_transaction_session_timeout = 0` and `SET LOCAL transaction_timeout = 0`,
-   so a Postgres timeout set for the role does not end a long run's lock. The `it` test for a
-   long run checks that both take effect inside the transaction; if `transaction_timeout` does
-   not, the README states it as a limit next to the heartbeat rule.
+1. Begin a transaction on one pooled connection (the lock connection).
 2. `SELECT pg_try_advisory_xact_lock(hashtextextended('mindmount.job:' || $1, 0))`. Not won:
    roll back; another instance is running the job.
 3. Won: `SELECT last_finished_at <= now() - make_interval(secs => $2) FROM job_runs WHERE
    job = $1` on the database clock. No row, or `true`: due. Otherwise roll back.
 4. Due: start the run in its own task (`tokio::spawn`, so a panic ends the run, not the loop).
-   It uses other pooled connections, not the lock connection. While it runs, the attempt sends
-   `SELECT 1` on the lock connection every `JOB_CHECK_INTERVAL` (the heartbeat).
-5. The run returned `Ok`: `INSERT INTO job_runs (job, last_finished_at) VALUES ($1,
-   clock_timestamp()) ON CONFLICT (job) DO UPDATE SET last_finished_at =
-   EXCLUDED.last_finished_at`, then commit. `clock_timestamp()`, not `now()`, because `now()` is
-   the transaction's start.
+   It uses other pooled connections, not the lock connection.
+5. The run returned `Ok`: record the finish with one statement on the pool, outside the lock
+   transaction: `INSERT INTO job_runs (job, last_finished_at) VALUES ($1, now()) ON CONFLICT
+   (job) DO UPDATE SET last_finished_at = EXCLUDED.last_finished_at`. Then commit the lock
+   transaction, which releases the lock. The finish is recorded before the lock goes, so the
+   next instance to take the lock sees it.
 6. The run returned an error (the tenant list could not be read) or panicked: log it and roll
    back. The rollback releases the lock; the row is unchanged, so the job is due again at the
    next check.
@@ -146,20 +143,21 @@ today).
 A run counts as finished even when some tenants failed: their errors are logged, and the next
 run tries them again.
 
-**Why the lock transaction is safe to hold.** It takes only an advisory lock until step 5, so it
-has no transaction id and holds back no vacuum. In READ COMMITTED it holds no snapshot between
-statements. Behind PgBouncer in transaction mode it pins one server connection for the run. The
-heartbeat keeps the connection from looking idle to PgBouncer's `idle_transaction_timeout` (if
-set above 30 s) and to network devices that drop idle TCP connections.
+**Why the lock transaction is safe to hold.** It takes only an advisory lock and writes nothing,
+so it has no transaction id and holds back no vacuum. In READ COMMITTED it holds no snapshot
+between statements. Behind PgBouncer in transaction mode it pins one server connection for the
+run. The server does not override the operator's timeouts on it.
 
-**Lost lock.** If a heartbeat fails (the connection broke, or a timeout the server cannot
-switch off ended the transaction), the lock is gone, so the attempt aborts the run task and logs
-it. Another instance can take the lock at its next check, so for up to one check interval the
-old run and a new one may overlap. That is safe: every job is safe to repeat and to run twice
-at once (the sweeps lock rows with `SKIP LOCKED`, deletes of rows and objects are idempotent,
-the prunes are plain `DELETE`s). An aborted run is cut at an await: an open transaction rolls
-back, and an object whose delete was skipped is left for the orphan sweep. If the lock keeps being lost before a run finishes,
-the job retries every check and logs each failure; the README names the settings that cause it.
+**Lost lock.** The lock transaction can end before the run does: the connection breaks, or an
+operator timeout ends it (`idle_in_transaction_session_timeout`, `transaction_timeout`,
+PgBouncer's `idle_transaction_timeout`, a network device that drops idle TCP connections). The
+run goes on, and another instance can take the lock at its next check and start the same job, so
+two runs may overlap until the first one ends. That is safe: every job is safe to repeat and to
+run twice at once (the sweeps lock rows with `SKIP LOCKED`, deletes of rows and objects are
+idempotent, the prunes are plain `DELETE`s). The finish is recorded outside the lock
+transaction (step 5), so a run longer than such a timeout still records it and the job does not
+start again at every check. The README names these timeouts as an accepted limit: set them
+longer than the longest job run, or accept the overlap.
 
 **The two jobs together.** They have separate locks, so they may run at the same time, on one
 instance or two. That is safe for the reasons above: the orphan sweep deletes only objects older
@@ -256,8 +254,8 @@ scrape every instance (Prometheus adds the `instance` label).
   a startup parameter PgBouncer would refuse. Postgres 12+ already prints floats exactly by default.
 - README: `serve` may connect through PgBouncer 1.21+ in transaction mode with
   `max_prepared_statements` set; `migrate` connects to Postgres directly (it takes a session
-  advisory lock); PgBouncer's `idle_transaction_timeout`, if set, must be over 30 s (the job
-  heartbeat).
+  advisory lock); PgBouncer's `idle_transaction_timeout` and the Postgres timeouts on idle or
+  long transactions belong to the accepted limit in "Lost lock".
 
 ### 7. Words and docs
 
@@ -286,7 +284,7 @@ scrape every instance (Prometheus adds the `instance` label).
 | Instance shutting down | `/ready` 503 `shutting_down` and `Connection: close` for `shutdown_drain_secs`, then the listener closes |
 | Job run fails as a whole or panics | Logged; the lock transaction rolls back; the job is due again at the next check |
 | Some tenants fail in a run | Logged per tenant; the run counts as finished |
-| Heartbeat fails (lock lost) | Run aborted and logged; the job is due again; another instance may take it at its next check |
+| Lock transaction ends before the run (connection lost, operator timeout) | The run goes on and records its finish; another instance may start the same job meanwhile (safe overlap) |
 | `jobs.maintenance_interval_secs` or `jobs.orphan_sweep_interval_secs` is 0 | Config error at start, as today |
 
 ## Testing
@@ -309,13 +307,11 @@ not race on `job_runs`, and no test runs the real `maintenance` or `orphan_sweep
 - Two instances race `run_if_due` for one due job: the job body runs once, `last_finished_at`
   is set once. A job not due is skipped by both.
 - A new instance (a restart) does not run a job that finished within its period.
-- A run longer than a 1 s `idle_in_transaction_session_timeout` and a 1 s `transaction_timeout`
-  still records its finish (the `SET LOCAL`s work). The timeouts are set only on that test
-  instance's pool (`PgConnectOptions::options`), never on the shared role, so other tests in
-  the binary are not affected.
 - A run whose lock connection is killed mid-run (`pg_terminate_backend` from the admin
-  connection) is aborted at the next heartbeat; the row is unchanged; the other instance runs
-  the job at its next attempt.
+  connection) still records its finish when it ends, so the job is not due again; while it
+  runs, the other instance may take the lock and start the job.
+- A run that fails leaves the row unchanged and releases the lock; the other instance runs the
+  job at its next attempt.
 - `/ready` is 200; 200 while the request pool is fully held; 503 `database` on the
   unreachable-database instance; 503 `shutting_down` after `shut_down`; `/health` is 200 in
   every case. A response during the drain carries `Connection: close`.
@@ -333,6 +329,18 @@ through a throwaway PgBouncer container in transaction mode, recorded in the PR 
 
 **Mount:** behaviour unchanged; no new tests.
 
+## Open for the owner
+
+The owner proxy marked these as the owner's call. The spec uses the default shown.
+
+- **Drain delay:** a setting, `shutdown_drain_secs` (default), or a fixed constant.
+- **Words:** "instance" in code and docs with "Job lock" in the glossary (default), or "copy".
+- **Lost lock:** accept a possible overlap and document the timeouts (default), or keep the lock
+  with a heartbeat and `SET LOCAL` timeouts of 0 in the lock transaction, which bounds the
+  overlap to one check but overrides the operator's timeouts.
+- **Probe pool:** `/ready` on its own one-connection pool (default), or on the request pool, so
+  an instance with a fully used pool counts as not ready.
+
 ## Non-goals
 
 - Cluster-wide limits or rate limits.
@@ -348,7 +356,7 @@ through a throwaway PgBouncer container in transaction mode, recorded in the PR 
 
 - Two instances on one database pass `instances.rs`: settings are seen at once, a job runs once
   per period whatever the number of instances, a restart does not re-run a finished job, a lost
-  lock aborts the run, and `/ready` reports each state.
+  lock still records the finish, and `/ready` reports each state.
 - No code or current doc mentions the leader lock, `jobs.interval_secs` or a settings TTL
   (`docs/plans/` and older specs' revision records excepted).
 - The PR states the speed benchmark numbers before and after removing the settings cache, and
