@@ -3,7 +3,7 @@
 **Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12;
 awaiting the owner's review. Not implemented yet.
 **Source:** initiative note `docs/product/initiatives/8-several-server-copies.md` (local, not in
-the repository). Code facts are from `main` at `8e36aca`.
+the repository). Code facts are from `main` at `33e5a99`.
 
 ## Goal
 
@@ -83,7 +83,7 @@ sqlx's own session advisory lock.
 
 ### 1. Job schedule in Postgres
 
-**Schema (new migration, next free number, for example `0005_job_runs.sql`):**
+**Schema (new migration, next free number, for example `0006_job_runs.sql`):**
 
 ```sql
 CREATE TABLE job_runs (
@@ -192,7 +192,7 @@ a tenant transaction can read it):
 | Append (`api/files.rs`) | in `load_for_append`'s read transaction, which returns them with what it loads |
 | Both | `ingest_and_commit` takes the settings from its caller; `ingest_limits` no longer reads |
 | Edit (`store/edit.rs`) | in the edit's write transaction, before the edit is applied |
-| Write-batch (`store/batch/write.rs`) | `validate_items` keeps its checks before any lock, using the ceiling `limits.tenant_defaults.max_inline_text_setting`; the exact check against the tenant's inline limit runs in the batch's write transaction |
+| Write-batch (`store/batch/write.rs`) | `validate_items` keeps its checks before any lock, using the ceiling `limits.tenant_defaults.max_inline_setting`; the exact check against the tenant's inline limit runs in the batch's write transaction |
 | Snapshot retention (`jobs.rs`, `prune_snapshots`) | in its own transaction, once per tenant per run |
 
 So every write runs one more statement, a primary-key lookup on `tenants`, inside a transaction
