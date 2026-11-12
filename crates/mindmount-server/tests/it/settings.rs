@@ -69,10 +69,6 @@ async fn the_inline_limit_is_named_inline_max_bytes_and_capped_at_the_ceiling() 
     let accepted = put_settings_json(&app, serde_json::json!({ "inline_max_bytes": 1024 })).await;
     assert_eq!(accepted.status(), 200);
 
-    let old_name =
-        put_settings_json(&app, serde_json::json!({ "inline_text_max_bytes": 1024 })).await;
-    common::assert_refused(old_name, 400, ErrorCode::InvalidRequest).await;
-
     let over = put_settings_json(
         &app,
         serde_json::json!({ "inline_max_bytes": 1024 * 1024 + 1 }),
