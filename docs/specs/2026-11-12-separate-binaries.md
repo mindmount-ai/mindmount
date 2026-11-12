@@ -1,8 +1,9 @@
 # Separate binaries: design
 
-**Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12. In
-the owner's review: he kept the mount's default log level and added a quiet switch (decision
-13); the playground tokens item is still open.
+**Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12;
+approved by the owner on 2026-11-12, who kept the mount's default log level, added a quiet
+switch (decision 13) and chose host-side token minting for the playground (decision 10). Plan:
+`docs/plans/2026-11-12-separate-binaries.md`.
 **Source:** initiative note `docs/product/initiatives/9-separate-binaries.md` (local, not in the
 repository). Its scope, "done when" and non-goals were agreed with the owner on 2026-11-12 and are
 taken as given here. Code facts are from `main` at `32425a8`.
@@ -90,7 +91,8 @@ Owner decision (review of the issue, 2026-11-12):
 13. **The mount's `info` lines can be turned off by flag, by environment variable and by
     config.** The flag is `mindmount mount --quiet` (`-q`), the config key is `quiet = true` in
     the mount's `--config` TOML file, and the environment variable is `MINDMOUNT_QUIET` (clap's
-    `env` on `--quiet`, as other CLI flags have). `RUST_LOG` still replaces the whole filter and
+    `env` on `--quiet`, as other CLI flags have; it takes true/false, 1/0, yes/no, on/off, and
+    anything else is a usage error, exit 2). `RUST_LOG` still replaces the whole filter and
     wins over all three. The mount's `--config` file is the CLI's only config source today
     (`MountSettings`, `crates/mindmount-mount/src/config.rs:196`), so no new file is added.
 
@@ -221,8 +223,13 @@ same one-liner goes into `AGENTS.md`'s command list.
 
 ### 5. Dockerfile
 
-- One build stage: `cargo build --locked --release -p mindmount-server -p mindmount-cli`, then
-  copies `target/release/mindmount` and `target/release/mindmount-server` out of the cache mount.
+- One build stage, one `RUN` with two commands:
+  `cargo build --locked --release -p mindmount-server && cargo build --locked --release -p mindmount-cli`,
+  then copies `target/release/mindmount` and `target/release/mindmount-server` out of the cache
+  mount. One `cargo build -p mindmount-server -p mindmount-cli` would merge features across both
+  packages and give the CLI the server's `mindmount-proto` features (`sqlx` among them), so the
+  shipped `mindmount` would not be the tree the dependency check passes. Two commands in one
+  target directory still compile shared crates with the same features once.
 - The `prebuilt` stage copies both files from the `mindmount-binary` context, each with
   `--chmod=0755` (artifact downloads lose the executable bit).
 - `server` image: `/usr/local/bin/mindmount-server` only, `ENTRYPOINT ["mindmount-server"]`,
@@ -318,7 +325,9 @@ its doc comment are deleted: the server binary has no global `--tenant` to colli
 CLI's mount parse tests in `main.rs` now run on every Linux `cargo test`. New CLI unit tests for
 decision 13: the filter choice (a function of `RUST_LOG`, the command, `--quiet` and the file's
 `quiet`) gives `RUST_LOG` when set, `warn` for a quiet mount by flag or by file, and the default
-otherwise; `mount -q`, `--quiet` and `MINDMOUNT_QUIET=true` set the flag; a settings file with `quiet = true` parses. Logging is
+otherwise; `mount -q` and `--quiet` set the flag; a settings file with `quiet = true` parses.
+`MINDMOUNT_QUIET` has no unit test (setting a variable in a test is `unsafe` in edition 2024 and
+races other tests); the task review checks its attribute. Logging is
 not mount behaviour in the core, so there is no core or e2e test.
 `cli_definition_is_valid` gets a twin for the server's `Cli`.
 
