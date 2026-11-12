@@ -171,7 +171,7 @@ From the spec reviews (a fresh reviewer against the code, and the owner proxy):
     never across the send, and takes no path pass; a rename sends the queue and waits after it
     registers its root and before it takes locks; `unlink` takes a path pass; every wait holds
     no lock. The mount spec's Concurrency model rules 1 and 3 are amended.
-29. **Shutdown sends the queue first**; a whole batch refused with `400` or `413` (a mount bug)
+29. **Shutdown sends the queue first**; a whole batch refused with `400` (a mount bug) or `413` (a mount bug or a proxy)
     fails its items loudly, with no fallback path (a `413` names a proxy body-size limit as a
     likely cause, and the README states the proxy limit; team lead); the batch caps are constants shared by
     server and mount, not settings; the batch handler applies concealment per item.
