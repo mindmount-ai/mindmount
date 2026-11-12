@@ -329,11 +329,10 @@ const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
 /// can succeed when retried.
 const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", STATEMENT_TIMEOUT_SQLSTATE];
 
-/// SQLSTATEs of a backend that is gone: terminated by an administrator, crashed, or not yet
-/// accepting connections.
-const CONNECTION_LOST_SQLSTATES: [&str; 3] = ["57P01", "57P02", "57P03"];
-/// SQLSTATE class 08, connection exception.
-const CONNECTION_EXCEPTION_CLASS: &str = "08";
+/// SQLSTATEs of a connection that is gone: terminated by an administrator, crashed, not yet
+/// accepting connections, or a connection exception (08000 general, 08003 does not exist,
+/// 08006 failure). Not all of class 08: 08P01 is a protocol violation, which a retry repeats.
+const CONNECTION_LOST_SQLSTATES: [&str; 6] = ["57P01", "57P02", "57P03", "08000", "08003", "08006"];
 
 fn sqlstate(error: &sqlx::Error) -> Option<String> {
     error
@@ -347,14 +346,12 @@ fn is_retryable(error: &sqlx::Error) -> bool {
 }
 
 /// The connection to the database broke: a socket error, or the server ended the session.
+/// Only `Db` uses it, to decide the one retry of a tenant transaction's opening statement.
 pub(crate) fn is_connection_lost(error: &sqlx::Error) -> bool {
     if matches!(error, sqlx::Error::Io(_)) {
         return true;
     }
-    sqlstate(error).is_some_and(|code| {
-        CONNECTION_LOST_SQLSTATES.contains(&code.as_str())
-            || code.starts_with(CONNECTION_EXCEPTION_CLASS)
-    })
+    sqlstate(error).is_some_and(|code| CONNECTION_LOST_SQLSTATES.contains(&code.as_str()))
 }
 
 /// The statement ran past `statement_timeout`: the search time budget ran out.
@@ -385,8 +382,9 @@ impl Error for DbFailure {
 impl AppError {
     pub(crate) fn from_db(operation: &'static str, error: sqlx::Error) -> Self {
         let message = match &error {
-            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => "database unavailable",
-            _ if is_connection_lost(&error) => "database unavailable",
+            sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed => {
+                "database unavailable"
+            }
             _ if is_retryable(&error) => "database busy; retry",
             _ => return Self::internal_from(operation, error),
         };
@@ -424,6 +422,14 @@ mod tests {
 
     use super::*;
     use crate::log_capture::capture_logs;
+
+    #[test]
+    fn a_socket_error_is_a_lost_connection_and_other_errors_are_not() {
+        let socket = sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert!(is_connection_lost(&socket));
+        assert!(!is_connection_lost(&sqlx::Error::RowNotFound));
+        assert!(!is_connection_lost(&sqlx::Error::PoolTimedOut));
+    }
 
     #[test]
     fn unauthenticated_answers_carry_www_authenticate() {
