@@ -197,6 +197,8 @@ pub const JOBS_STOP_GRACE: Duration = Duration::from_secs(20); // now pub
 pub type JobRun = Arc<dyn Fn(AppState) -> BoxFuture<'static, AppResult<()>> + Send + Sync>;
 #[derive(Clone)]
 pub struct Job { pub name: String, pub interval: Duration, pub run: JobRun }
+/// Why an attempt did or did not run the job, for tests and logs; the loop treats `Busy` and
+/// `NotDue` the same (skip).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobOutcome { Busy, NotDue, Finished, Failed }
 pub async fn run_if_due(state: &AppState, job: &Job) -> AppResult<JobOutcome>;
@@ -221,8 +223,9 @@ pub fn spawn_jobs(state: AppState, jobs: Vec<Job>) -> JobsHandle;
   roll back, `Failed` (the job stays due; running it again is safe); run `Err` or panic → log,
   roll back (ignore a rollback error), `Failed`. The run goes inside
   `info_span!("job", job = %job.name)`. `Err` is returned only when the transaction or the lock
-  query fails. The SQL strings are `pub const` (`TRY_JOB_LOCK_SQL`, `JOB_RECENTLY_FINISHED_SQL`,
-  `RECORD_FINISH_SQL`). The orphan sweep isolates tenants like maintenance does (a tenant's error
+  query fails. The SQL strings are private `const`s (`TRY_JOB_LOCK_SQL`,
+  `JOB_RECENTLY_FINISHED_SQL`, `RECORD_FINISH_SQL`): no other module, test or `query_plans`
+  reads them (they are primary-key lookups on a table of a few rows). The orphan sweep isolates tenants like maintenance does (a tenant's error
   is logged, the others go on).
 
   `default_jobs` uses `config.interval` for `maintenance` in this task (Task 3 renames it) and
@@ -257,12 +260,9 @@ async fn two_instances_run_a_due_job_once() {
     //    job_runs has one row for the name.
 }
 #[tokio::test]
-async fn a_job_that_is_not_due_is_skipped_by_every_instance() {
-    // a runs it once (Finished, counter 1); then a and b -> NotDue; counter == 1.
-}
-#[tokio::test]
-async fn a_restarted_instance_does_not_run_a_job_that_just_finished() {
-    // a runs it (Finished); c = a.spawn_instance().await; run_if_due(&c.state) -> NotDue.
+async fn a_job_that_just_finished_is_not_due_on_any_instance() {
+    // a runs it once (Finished, counter 1); then a, and b = a.spawn_instance().await (a new
+    // AppState, as after a restart) -> NotDue; counter == 1.
 }
 #[tokio::test]
 async fn a_run_whose_lock_connection_is_killed_still_records_its_finish() {
@@ -273,14 +273,16 @@ async fn a_run_whose_lock_connection_is_killed_still_records_its_finish() {
     // a's outcome -> Finished; counter == 2; job_runs has the row.
 }
 #[tokio::test]
-async fn a_failed_run_leaves_the_job_due_and_frees_the_lock() {
-    // call 0 returns Err, later calls Ok. a -> Failed, no row; b -> Finished, row present.
+async fn a_failed_or_panicking_run_leaves_the_job_due_and_frees_the_lock() {
+    // Err and panic take different paths in run_if_due (the run's Err vs the task's JoinError),
+    // so both are here, side by side. call 0 returns Err, call 1 panics, later calls Ok.
+    // a -> Failed, no row; a -> Failed again, no row; b -> Finished, row present.
 }
 ```
 
 In `jobs.rs` (it): replace `a_failed_or_panicking_pass_gives_up_the_lead` and
-`only_one_instance_leads` with `a_panicking_run_leaves_the_job_due` (call 0 panics → `Failed`;
-the next `run_if_due` on the same instance → `Finished`); remove `LEADER_LOCK_TESTS`. Rewrite
+`only_one_instance_leads` by nothing (the instances.rs tests cover them); remove
+`LEADER_LOCK_TESTS`. Rewrite
 `a_job_pass_logs_inside_its_pass_and_tenant_spans` as
 `a_job_run_logs_inside_its_job_and_tenant_spans`: a `Job` with a unique name whose run calls
 `run_for_tenant(&state, own_tenant)`; the log contains `job{job=`, `run_for_tenant{tenant=` and
@@ -305,7 +307,7 @@ Expected: PASS.
 
 - [ ] **Step 5: Commit** `feat(server): keep the job schedule in Postgres behind a job lock`
 
-### Task 3: Rename the maintenance period
+### Task 3: Rename the maintenance period and set the connection floor
 
 **Files:**
 - Modify: `crates/mindmount-server/src/config.rs` (`JobsConfig`, `ConfigError`, tests)
@@ -316,12 +318,21 @@ Expected: PASS.
   "maintenance_interval_secs")]`, default 300 s). `ConfigError::ZeroJobInterval` message:
   `"jobs.maintenance_interval_secs must be at least 1"`; the doc comment gives the new reason
   (a zero period would run the job at every check).
+- New `ConfigError::TooFewConnectionsForJobs`, message `"limits.database.db_max_connections must
+  be at least 3 when jobs.enabled is true"`, from `const MIN_DB_CONNECTIONS_WITH_JOBS: u32 = 3`
+  with a doc comment giving the reason (each of the two jobs holds one lock connection for its
+  whole run, and they can run at the same time; a run needs one more for its queries). Checked
+  in `Config::validate` (`config.rs`, after `self.jobs.validate()`), since it spans two
+  sections.
 
 - [ ] **Step 1: Write the failing tests** in `config.rs`: `a_zero_maintenance_interval_is_rejected`
   (env `MINDMOUNT_JOBS__MAINTENANCE_INTERVAL_SECS=0`, error contains
   `jobs.maintenance_interval_secs`), replacing `a_zero_job_interval_is_rejected`; update
   `todays_config_keys_still_load` to `maintenance_interval_secs = 7` and
-  `config.jobs.maintenance_interval`.
+  `config.jobs.maintenance_interval`; `too_few_connections_for_jobs_are_rejected`
+  (`MINDMOUNT_LIMITS__DATABASE__DB_MAX_CONNECTIONS=2` with jobs enabled is refused, the error
+  names both keys; `2` with `MINDMOUNT_JOBS__ENABLED=false` loads; `3` with jobs enabled loads).
+  Check the testkit `test_config` (pool 8, jobs disabled) still validates.
 - [ ] **Step 2: Run** `cargo test -p mindmount-server --lib config::`: compile error.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `--lib config::`, then the whole `it` binary. PASS.
@@ -410,14 +421,18 @@ Expected: PASS.
 Content: exactly the README items of the spec, section 7, and the "Lost lock" accepted limit
 (name `idle_in_transaction_session_timeout`, `transaction_timeout`, PgBouncer
 `idle_transaction_timeout`: set them longer than the longest job run, or accept the overlap);
-the two sizing rules of section 4, plus: with jobs enabled, `db_max_connections` must be at
-least 2 (a job run's lock transaction holds one pooled connection while the run uses others);
+the two sizing rules of section 4, plus the floor from Task 3 (with jobs enabled,
+`db_max_connections` is at least 3: one lock connection for each of the two jobs, which can run
+at the same time, plus one for a run's queries);
 PgBouncer 1.21+ transaction mode with
 `max_prepared_statements`, `migrate` directly; the time budget of section 3.
 
-- [ ] **Step 1:** `grep -rn -i "leader\|interval_secs\|SETTINGS_TTL\|cache\|elects the runner" README.md
-  docs/specs/2026-10-23-mindmount-server-design.md docs/glossary.md crates` lists every place.
-- [ ] **Step 2:** Edit them. Re-run the grep: only `docs/plans/` hits and the new names remain.
+- [ ] **Step 1:** `grep -rn -i "jobs\.interval_secs\|INTERVAL_SECS\b\|SETTINGS_TTL\|invalidate_settings\|cached copy\|leader\|elects the runner" README.md
+  docs/specs/2026-10-23-mindmount-server-design.md docs/glossary.md mindmount.example.toml crates`
+  lists every place (`docs/plans/` and older specs' revision records are history and stay out
+  of the check). Check that `MINDMOUNT_JOBS__INTERVAL_SECS` hits only the README row being
+  replaced.
+- [ ] **Step 2:** Edit them. Re-run the grep: no hits.
 - [ ] **Step 3: Commit** `docs: run several server instances`
 
 ### Task 7: Verification and the benchmark after

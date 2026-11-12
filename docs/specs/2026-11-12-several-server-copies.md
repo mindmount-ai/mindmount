@@ -230,7 +230,10 @@ two sizing rules for N instances:
 
 - **Connections:** N × `limits.database.db_max_connections`, plus room for
   `migrate` and admin sessions, must stay at or below Postgres `max_connections`; otherwise put
-  PgBouncer in front. A job run's lock connection comes from the request pool.
+  PgBouncer in front. A job run's lock connection comes from the request pool. With jobs
+  enabled, `db_max_connections` must be at least 3, checked at start: each of the two jobs
+  holds one lock connection for its whole run, they can run at the same time, and a run needs
+  one more for its queries.
 - **Lock table:** the existing `max_locks_per_transaction` rule (README, deep write-batches) is
   for the batches running at once across all instances, so its peak grows with N. PgBouncer does
   not change it.
