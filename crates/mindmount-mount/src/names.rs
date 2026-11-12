@@ -21,6 +21,10 @@ pub const DEFAULT_REJECTED_NAMES: &[&str] = &[
     "4913",
 ];
 
+/// Names whose exclusive create claims the name on the server at once instead of joining the
+/// group-commit queue: lock files are the way programs take a lock, and they need the answer.
+pub const DEFAULT_IMMEDIATE_CLAIM_NAMES: &[&str] = &["*.lock"];
+
 /// The name reserved for the status folder at the mount root.
 pub const STATUS_DIR_NAME: &str = ".mindmount";
 /// The folder below the status folder that the text of a link outside the mount root points
@@ -31,13 +35,15 @@ pub const OUTSIDE_ROOT_DIR_NAME: &str = "outside-root";
 pub const MAX_NAME_BYTES_U32: u32 = 255;
 pub const MAX_NAME_BYTES: usize = MAX_NAME_BYTES_U32 as usize;
 
+/// A list of name globs, matched against one name at a time. Used for the rejected names and
+/// for the names whose exclusive create is claimed at once (group commit).
 #[derive(Debug, Clone)]
-pub struct RejectedNames {
+pub struct NamePatterns {
     patterns: Vec<String>,
     set: GlobSet,
 }
 
-impl RejectedNames {
+impl NamePatterns {
     pub fn new(patterns: &[impl AsRef<str>]) -> Result<Self, globset::Error> {
         let mut builder = GlobSetBuilder::new();
         for pattern in patterns {
@@ -58,9 +64,13 @@ impl RejectedNames {
     }
 }
 
-impl Default for RejectedNames {
-    fn default() -> Self {
+impl NamePatterns {
+    pub fn default_rejected() -> Self {
         Self::new(DEFAULT_REJECTED_NAMES).expect("default patterns are valid globs")
+    }
+
+    pub fn default_immediate_claim() -> Self {
+        Self::new(DEFAULT_IMMEDIATE_CLAIM_NAMES).expect("default patterns are valid globs")
     }
 }
 
@@ -78,7 +88,7 @@ pub enum NameCheck {
 /// patterns apply only to creation; existing server entries with such names stay usable).
 /// Runs before `FsPath::join`, which would reject a long name as an invalid path.
 pub fn check_new_name(
-    rejected: &RejectedNames,
+    rejected: &NamePatterns,
     root: &FsPath,
     parent: &FsPath,
     name: &str,
@@ -111,7 +121,12 @@ mod tests {
     use super::*;
 
     fn check(root: &str, parent: &str, name: &str) -> NameCheck {
-        check_new_name(&RejectedNames::default(), &p(root), &p(parent), name)
+        check_new_name(
+            &NamePatterns::default_rejected(),
+            &p(root),
+            &p(parent),
+            name,
+        )
     }
 
     #[test]

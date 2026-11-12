@@ -2,6 +2,8 @@ mod binding;
 mod chunk_fetches;
 mod dir;
 mod file_table;
+#[allow(dead_code, unused_imports)] // the sender that uses the queue comes next
+mod group_commit;
 mod lookup;
 mod namespace;
 mod own_changes;

@@ -1,0 +1,349 @@
+use std::collections::{BTreeMap, HashMap};
+
+use mindmount_proto::ids::ETag;
+use mindmount_proto::path::FsPath;
+use mindmount_proto::{BATCH_MAX_BYTES, BATCH_MAX_ITEMS};
+use uuid::Uuid;
+
+use crate::attr::Ino;
+
+/// What the server must find at the path for the entry to apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Condition {
+    None,
+    IfMatch(ETag),
+    /// An exclusive create: the path must not exist.
+    MustNotExist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    /// Save the buffer of this inode.
+    Put {
+        ino: Ino,
+    },
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub path: FsPath,
+    pub kind: EntryKind,
+    pub condition: Condition,
+    /// A put of a file that is not on the server yet.
+    pub first_save: bool,
+    /// Sent with the item so a lost answer can be replayed (spec "Keys and lost answers").
+    pub key: Uuid,
+    /// Size of the put body; 0 for a delete.
+    pub body_len: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Pushed {
+    Queued,
+    /// A put of a first save met its delete: the file never existed on the server, so
+    /// neither is queued any more.
+    Dropped,
+}
+
+/// The entries waiting for the sender, at most one per path, in the order they were queued.
+///
+/// Why one per path: the server refuses a batch that names a path twice or nests paths, and a
+/// later entry for a path supersedes the earlier one anyway.
+#[derive(Debug, Default)]
+pub(crate) struct Queue {
+    next_seq: u64,
+    entries: BTreeMap<u64, Entry>,
+    by_path: HashMap<FsPath, u64>,
+    body_bytes: u64,
+}
+
+impl Queue {
+    /// Queues `entry`, merging it into the queued entry for the same path (spec "Merging
+    /// entries"). The merged entry keeps the first entry's condition and first-save flag,
+    /// because the first is what the server has to be asked for; it stays where the first
+    /// stood in the order.
+    ///
+    /// Keys: when the operation stays the same (put then put) the merged entry keeps the
+    /// first key. A lost answer puts entries back in the queue with their keys, and the server
+    /// may have recorded that key; the same key for the same operation on the same path
+    /// replays safely. When the operation changes (delete then put, put then delete) the merged
+    /// entry takes the new entry's key: the server may have recorded the first key for the
+    /// other operation, and a key recorded for a delete cannot be reused for a put.
+    pub fn push(&mut self, entry: Entry) -> Pushed {
+        let Some(&seq) = self.by_path.get(&entry.path) else {
+            self.insert_new(entry);
+            return Pushed::Queued;
+        };
+        let queued = &self.entries[&seq];
+        if queued.first_save && entry.kind == EntryKind::Delete {
+            self.remove(seq);
+            return Pushed::Dropped;
+        }
+        let same_operation =
+            std::mem::discriminant(&queued.kind) == std::mem::discriminant(&entry.kind);
+        let merged = Entry {
+            condition: queued.condition.clone(),
+            first_save: queued.first_save,
+            key: if same_operation {
+                queued.key
+            } else {
+                entry.key
+            },
+            ..entry
+        };
+        self.body_bytes = self.body_bytes - queued.body_len + merged.body_len;
+        self.entries.insert(seq, merged);
+        Pushed::Queued
+    }
+
+    /// A full batch is waiting: the sender need not wait out its window, and a save that
+    /// would add an entry waits for room (spec "Back-pressure").
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= BATCH_MAX_ITEMS || self.body_bytes >= BATCH_MAX_BYTES as u64
+    }
+
+    /// Removes and returns the next batch, in queue order. It ends before an entry whose
+    /// path is at, above or below a path already taken (that entry starts the next batch),
+    /// because the server refuses a nested batch, and before an entry that would pass a cap.
+    /// A first entry is always taken, so a single large entry cannot block the queue.
+    pub fn take_batch(&mut self) -> Vec<Entry> {
+        let mut taken: Vec<Entry> = Vec::new();
+        let mut bytes = 0u64;
+        for entry in self.entries.values() {
+            let nested = taken.iter().any(|t| {
+                t.path.is_same_or_descendant_of(&entry.path)
+                    || entry.path.is_same_or_descendant_of(&t.path)
+            });
+            let over_caps = !taken.is_empty()
+                && (taken.len() >= BATCH_MAX_ITEMS
+                    || bytes + entry.body_len > BATCH_MAX_BYTES as u64);
+            if nested || over_caps {
+                break;
+            }
+            bytes += entry.body_len;
+            taken.push(entry.clone());
+        }
+        for entry in &taken {
+            let seq = self.by_path[&entry.path];
+            self.remove(seq);
+        }
+        taken
+    }
+
+    /// A queued delete hides its path from lookups until its result is applied.
+    pub fn hides(&self, path: &FsPath) -> bool {
+        self.entry_for(path)
+            .is_some_and(|entry| entry.kind == EntryKind::Delete)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn entry_for(&self, path: &FsPath) -> Option<&Entry> {
+        self.by_path.get(path).map(|seq| &self.entries[seq])
+    }
+
+    fn insert_new(&mut self, entry: Entry) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.body_bytes += entry.body_len;
+        self.by_path.insert(entry.path.clone(), seq);
+        self.entries.insert(seq, entry);
+    }
+
+    fn remove(&mut self, seq: u64) {
+        let entry = self.entries.remove(&seq).expect("seq is queued");
+        self.by_path.remove(&entry.path);
+        self.body_bytes -= entry.body_len;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mindmount_testkit::p;
+
+    use super::*;
+
+    fn etag(raw: &str) -> ETag {
+        ETag::from(raw)
+    }
+
+    fn put(path: &str, condition: Condition, first_save: bool, body_len: u64) -> Entry {
+        Entry {
+            path: p(path),
+            kind: EntryKind::Put { ino: Ino(7) },
+            condition,
+            first_save,
+            key: Uuid::new_v4(),
+            body_len,
+        }
+    }
+
+    fn delete(path: &str, base: &str) -> Entry {
+        Entry {
+            path: p(path),
+            kind: EntryKind::Delete,
+            condition: Condition::IfMatch(etag(base)),
+            first_save: false,
+            key: Uuid::new_v4(),
+            body_len: 0,
+        }
+    }
+
+    #[test]
+    fn delete_then_put_keeps_the_delete_base() {
+        let mut q = Queue::default();
+        q.push(delete("/a", "\"b\""));
+        let new = put("/a", Condition::MustNotExist, true, 3);
+        let new_key = new.key;
+        assert_eq!(q.push(new), Pushed::Queued);
+        let merged = q.entry_for(&p("/a")).unwrap();
+        assert_eq!(merged.kind, EntryKind::Put { ino: Ino(7) });
+        assert_eq!(merged.condition, Condition::IfMatch(etag("\"b\"")));
+        assert!(!merged.first_save);
+        assert_eq!(merged.key, new_key);
+        assert_eq!((q.len(), q.hides(&p("/a"))), (1, false));
+    }
+
+    #[test]
+    fn put_then_delete_keeps_the_put_base() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::IfMatch(etag("\"b\"")), false, 5));
+        let new = delete("/a", "\"other\"");
+        let new_key = new.key;
+        assert_eq!(q.push(new), Pushed::Queued);
+        let merged = q.entry_for(&p("/a")).unwrap();
+        assert_eq!(merged.kind, EntryKind::Delete);
+        assert_eq!(merged.condition, Condition::IfMatch(etag("\"b\"")));
+        assert_eq!(merged.key, new_key);
+        assert_eq!(merged.body_len, 0);
+    }
+
+    #[test]
+    fn first_save_then_delete_drops_both() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::MustNotExist, true, 5));
+        assert_eq!(q.push(delete("/a", "\"x\"")), Pushed::Dropped);
+        assert_eq!(q.len(), 0);
+        assert!(q.entry_for(&p("/a")).is_none());
+        assert!(!q.is_full());
+    }
+
+    #[test]
+    fn must_not_exist_survives_a_later_put() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::MustNotExist, true, 1));
+        q.push(put("/a", Condition::None, false, 9));
+        let merged = q.entry_for(&p("/a")).unwrap();
+        assert_eq!(merged.condition, Condition::MustNotExist);
+        assert!(merged.first_save);
+        assert_eq!(merged.body_len, 9);
+    }
+
+    #[test]
+    fn put_then_put_keeps_the_first_condition() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::IfMatch(etag("\"b\"")), false, 1));
+        q.push(put("/a", Condition::IfMatch(etag("\"c\"")), false, 2));
+        let merged = q.entry_for(&p("/a")).unwrap();
+        assert_eq!(merged.condition, Condition::IfMatch(etag("\"b\"")));
+        assert_eq!(merged.body_len, 2);
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn a_merge_keeps_the_key_when_the_operation_stays_and_takes_the_new_one_when_it_changes() {
+        let mut q = Queue::default();
+        let first = put("/a", Condition::None, false, 1);
+        let first_key = first.key;
+        q.push(first);
+        q.push(put("/a", Condition::None, false, 2));
+        assert_eq!(q.entry_for(&p("/a")).unwrap().key, first_key);
+        let del = delete("/a", "\"b\"");
+        let del_key = del.key;
+        q.push(del);
+        assert_eq!(q.entry_for(&p("/a")).unwrap().key, del_key);
+        q.push(put("/a", Condition::None, false, 2));
+        assert_ne!(q.entry_for(&p("/a")).unwrap().key, del_key);
+    }
+
+    #[test]
+    fn a_merged_entry_keeps_its_place_in_the_order() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::None, false, 1));
+        q.push(put("/b", Condition::None, false, 1));
+        q.push(put("/a", Condition::None, false, 2));
+        let batch = q.take_batch();
+        assert_eq!(batch[0].path, p("/a"));
+        assert_eq!(batch[1].path, p("/b"));
+    }
+
+    #[test]
+    fn take_batch_stops_before_a_nested_path() {
+        let mut q = Queue::default();
+        q.push(put("/d/a", Condition::None, false, 1));
+        q.push(put("/e", Condition::None, false, 1));
+        q.push(delete("/d", "\"x\""));
+        q.push(put("/f", Condition::None, false, 1));
+        let first: Vec<_> = q.take_batch().into_iter().map(|e| e.path).collect();
+        assert_eq!(first, [p("/d/a"), p("/e")]);
+        let second: Vec<_> = q.take_batch().into_iter().map(|e| e.path).collect();
+        assert_eq!(second, [p("/d"), p("/f")]);
+        assert_eq!(q.len(), 0);
+    }
+
+    #[test]
+    fn take_batch_stops_before_a_path_below_a_taken_one() {
+        let mut q = Queue::default();
+        q.push(delete("/d", "\"x\""));
+        q.push(put("/d/a", Condition::None, false, 1));
+        assert_eq!(q.take_batch().len(), 1);
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn take_batch_respects_both_caps() {
+        let mut q = Queue::default();
+        for i in 0..BATCH_MAX_ITEMS + 5 {
+            q.push(put(&format!("/f{i}"), Condition::None, false, 1));
+        }
+        assert!(q.is_full());
+        assert_eq!(q.take_batch().len(), BATCH_MAX_ITEMS);
+        assert_eq!(q.len(), 5);
+        assert!(!q.is_full());
+
+        let mut q = Queue::default();
+        let half = BATCH_MAX_BYTES as u64 / 2;
+        q.push(put("/a", Condition::None, false, half));
+        q.push(put("/b", Condition::None, false, half));
+        q.push(put("/c", Condition::None, false, 1));
+        assert!(q.is_full());
+        assert_eq!(q.take_batch().len(), 2);
+        assert_eq!(q.len(), 1);
+        assert!(!q.is_full());
+    }
+
+    #[test]
+    fn a_single_entry_over_the_byte_cap_is_still_taken() {
+        let mut q = Queue::default();
+        q.push(put(
+            "/big",
+            Condition::None,
+            false,
+            BATCH_MAX_BYTES as u64 + 1,
+        ));
+        assert_eq!(q.take_batch().len(), 1);
+    }
+
+    #[test]
+    fn a_queued_delete_hides_its_path() {
+        let mut q = Queue::default();
+        q.push(delete("/a", "\"b\""));
+        q.push(put("/c", Condition::None, false, 1));
+        assert!(q.hides(&p("/a")));
+        assert!(!q.hides(&p("/c")));
+        assert!(!q.hides(&p("/zzz")));
+    }
+}
