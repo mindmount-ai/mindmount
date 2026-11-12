@@ -17,6 +17,7 @@ use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{NodeRow, fetch_node, locked_version};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
+use super::settings;
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::{BlobKey, BlobStore};
@@ -233,29 +234,104 @@ pub async fn commit_write(
     write: &WriteRequest<'_>,
 ) -> AppResult<WriteOutcome> {
     let retention = state.config.jobs.idempotency_retention;
-    let target = LockPath {
-        path: write.path,
-        follow: FollowFinal::Yes,
-    };
     with_locked_retry(
         state,
         op.tenant,
-        target,
+        write_target(write),
         "the write",
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
-                let mut access = op.access();
-                access.check_single_file_write(tx, resolved).await?;
-                let outcome = write_locked(tx, op, write, resolved).await?;
-                remember_write(
-                    tx, op.tenant, &op.ctx, &outcome, write.path, write.kind, retention,
-                )
-                .await?;
-                Ok(outcome)
+                op.access().check_single_file_write(tx, resolved).await?;
+                write_and_remember(tx, op, write, resolved, retention).await
             })
         },
     )
     .await
+}
+
+/// What `commit_buffered_write` did.
+pub enum BufferedCommit {
+    /// Boxed: a written outcome is large, the other answer is a number.
+    Written(Box<WriteOutcome>),
+    /// The content is inline but over the tenant's inline limit, as read under the locks.
+    /// Nothing was written. The caller uploads the content and commits it with
+    /// `commit_write`, so no object storage call runs while the path locks are held.
+    OverInlineLimit { inline_max_bytes: usize },
+}
+
+/// `commit_write` for content held inline against the ceiling `max_inline_setting` rather
+/// than the tenant's own inline limit, which nobody has read yet: the transaction reads it
+/// after the access checks, under the locks. A small `PUT` thus resolves its path once, with
+/// no read-only transaction before its body is read.
+pub async fn commit_buffered_write(
+    state: &AppState,
+    op: &Operation,
+    write: &WriteRequest<'_>,
+) -> AppResult<BufferedCommit> {
+    let retention = state.config.jobs.idempotency_retention;
+    with_locked_retry(
+        state,
+        op.tenant,
+        write_target(write),
+        "the write",
+        |Locked { tx, resolved, .. }| {
+            Box::pin(async move {
+                op.access().check_single_file_write(tx, resolved).await?;
+                if let Some(inline_max_bytes) =
+                    over_inline_limit(tx, state, op.tenant, write.content).await?
+                {
+                    // Nothing is written yet: the commit that follows ends the transaction
+                    // as a rollback would, and releases the locks.
+                    return Ok(BufferedCommit::OverInlineLimit { inline_max_bytes });
+                }
+                write_and_remember(tx, op, write, resolved, retention)
+                    .await
+                    .map(|outcome| BufferedCommit::Written(Box::new(outcome)))
+            })
+        },
+    )
+    .await
+}
+
+/// The paths a single-file write locks: its own, following a link at the path.
+fn write_target<'a>(write: &WriteRequest<'a>) -> LockPath<'a> {
+    LockPath {
+        path: write.path,
+        follow: FollowFinal::Yes,
+    }
+}
+
+/// The tenant's inline limit when inline `content` is over it. Content in object storage, or
+/// empty, is within any limit and needs no settings read.
+async fn over_inline_limit(
+    conn: &mut PgConnection,
+    state: &AppState,
+    tenant: TenantId,
+    content: &Ingested,
+) -> AppResult<Option<usize>> {
+    if matches!(content.stored, Stored::Blob(_)) || content.size == 0 {
+        return Ok(None);
+    }
+    let limit = settings::effective(conn, tenant, &state.config.limits.tenant_defaults)
+        .await?
+        .inline_max_bytes;
+    Ok((content.size > limit as u64).then_some(limit))
+}
+
+/// Writes under the locks and records the answer under the request's idempotency key.
+async fn write_and_remember(
+    conn: &mut PgConnection,
+    op: &Operation,
+    write: &WriteRequest<'_>,
+    resolved: &Resolved,
+    retention: Duration,
+) -> AppResult<WriteOutcome> {
+    let outcome = write_locked(conn, op, write, resolved).await?;
+    remember_write(
+        conn, op.tenant, &op.ctx, &outcome, write.path, write.kind, retention,
+    )
+    .await?;
+    Ok(outcome)
 }
 
 /// A new file cannot sit where nodes exist below it. The error names a descendant, so it is

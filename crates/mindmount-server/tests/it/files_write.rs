@@ -697,3 +697,100 @@ async fn a_replayed_large_put_deletes_its_own_upload() {
     let read = app.root().get_file("/x.bin").await;
     assert_eq!(read.bytes().await.unwrap().as_ref(), BLOB_BODY);
 }
+
+/// A `PUT` whose body arrives as a stream, so it carries no `Content-Length`.
+async fn put_streamed(actor: Actor<'_>, path: &str, body: &'static [u8]) -> reqwest::Response {
+    let chunks = futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from_static(body))]);
+    actor
+        .request(Method::PUT, &Actor::file_url(path))
+        .body(reqwest::Body::wrap_stream(chunks))
+        .send()
+        .await
+        .unwrap()
+}
+
+/// An error answer without its request id, which differs per request.
+async fn refusal(response: reqwest::Response) -> (u16, serde_json::Value) {
+    let status = response.status().as_u16();
+    let mut body: serde_json::Value = response.json().await.unwrap();
+    body.as_object_mut().unwrap().remove("request_id");
+    (status, body)
+}
+
+/// A small `PUT` with a length checks access in its write transaction; it answers exactly as
+/// a `PUT` without a length, which checks access before reading the body.
+#[tokio::test]
+async fn a_small_put_refused_by_access_answers_as_before() {
+    let app = TestApp::spawn().await;
+    app.db_make_carrier("/private", &[("user", "bob", true, true)])
+        .await;
+    app.root().seed_text("/read-only.md", "x").await;
+    app.db_make_carrier("/read-only.md", &[("user", "alice", true, false)])
+        .await;
+
+    for (path, status) in [("/private/x.md", 404), ("/read-only.md", 403)] {
+        let small = refusal(app.user("alice").put_text(path, "y").await).await;
+        let streamed = refusal(put_streamed(app.user("alice"), path, b"y").await).await;
+        assert_eq!(small.0, status, "{path}: {small:?}");
+        assert_eq!(small, streamed, "{path}");
+    }
+}
+
+/// A tenant whose inline limit is below the ceiling: a small `PUT` over it lands in object
+/// storage, and no upload is left behind.
+#[tokio::test]
+async fn a_small_put_over_a_lowered_tenant_limit_lands_in_s3() {
+    const INLINE_LIMIT: usize = 1024;
+    let app = TestApp::spawn().await;
+    let settings = TenantSettings {
+        inline_max_bytes: Some(INLINE_LIMIT),
+        ..Default::default()
+    };
+    let saved = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+
+    let body = "x".repeat(2 * INLINE_LIMIT);
+    let created = app.root().put_text("/two-kib.md", &body).await;
+    assert_eq!(created.status(), 201);
+    let read = app.root().get_file("/two-kib.md").await;
+    assert_eq!(read.text().await.unwrap(), body);
+    assert!(
+        common::stored_content(&app, "/two-kib.md")
+            .await
+            .in_object_storage
+    );
+    assert_eq!(stored_objects(&app).await.len(), 1);
+}
+
+/// A `PUT` without a length is refused before its body is read: the answer comes while the
+/// body is still open.
+#[tokio::test]
+async fn a_put_without_length_keeps_its_preflight() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/read-only.md", "x").await;
+    app.db_make_carrier("/read-only.md", &[("user", "alice", true, false)])
+        .await;
+    let (sender, body) =
+        futures::channel::mpsc::unbounded::<Result<bytes::Bytes, std::io::Error>>();
+    sender
+        .unbounded_send(Ok(bytes::Bytes::from_static(b"never finished")))
+        .unwrap();
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        app.user("alice")
+            .request(Method::PUT, &Actor::file_url("/read-only.md"))
+            .body(reqwest::Body::wrap_stream(body))
+            .send(),
+    )
+    .await
+    .expect("refused before the body ends")
+    .unwrap();
+    common::assert_refused(refused, 403, ErrorCode::Forbidden).await;
+    drop(sender);
+}

@@ -24,7 +24,7 @@ use crate::blobs::{BlobKey, ByteRange};
 use crate::config::Limits;
 use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
-use crate::ingest::{IngestLimits, Stored, ingest, interrupted};
+use crate::ingest::{IngestLimits, Ingested, Stored, ingest, interrupted};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
 };
@@ -41,7 +41,10 @@ use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::settings;
-use crate::store::write::{WriteKind, WriteRequest, commit_write, delete_orphaned_upload};
+use crate::store::write::{
+    BufferedCommit, WriteKind, WriteOutcome, WriteRequest, commit_buffered_write, commit_write,
+    delete_orphaned_upload,
+};
 use crate::tenancy::EffectiveSettings;
 
 const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
@@ -126,6 +129,32 @@ impl WriteFields {
         })
     }
 
+    /// The write of `content` at `path` with these fields.
+    fn into_request<'a>(self, path: &'a FsPath, content: &'a Ingested) -> WriteRequest<'a> {
+        WriteRequest {
+            path,
+            content,
+            media_type: self.media_type,
+            metadata: self.metadata,
+            external_key: self.external_key,
+            precondition: self.precondition,
+            kind: self.kind,
+        }
+    }
+
+    /// The fields of a write not committed, to write its content again. The digest was
+    /// checked when the content was first read, so it is not checked again.
+    fn from_request(write: WriteRequest<'_>) -> Self {
+        Self {
+            kind: write.kind,
+            precondition: write.precondition,
+            media_type: write.media_type,
+            metadata: write.metadata,
+            external_key: write.external_key,
+            expected_digest: None,
+        }
+    }
+
     /// An append keeps everything but the content of the version it extends.
     fn for_append(base: AppendBase) -> Self {
         Self {
@@ -163,37 +192,77 @@ where
         &state.upload_slots,
     )
     .await?;
-    let uploaded = match &ingested.stored {
-        Stored::Blob(key) => Some(key.clone()),
-        Stored::Text(_) | Stored::Bytes(_) => None,
+    let write = fields.into_request(path, &ingested);
+    match commit_write(state, op, &write).await {
+        Ok(outcome) => Ok(written_response(state, path, outcome)),
+        Err(error) => Err(delete_refused_upload(state, error, &ingested)),
+    }
+}
+
+/// A `PUT` whose declared length is within the inline-limit ceiling (`max_inline_setting`)
+/// resolves its path once: its body is read into memory, and the write transaction runs the
+/// checks a preflight would and reads the tenant's inline limit, under the locks. A body over
+/// that limit is uploaded from memory once the transaction has ended, then committed again:
+/// no object storage call runs while the path locks are held.
+async fn put_buffered<S>(
+    state: &AppState,
+    op: &Operation,
+    path: &FsPath,
+    content: S,
+    fields: WriteFields,
+) -> AppResult<Response>
+where
+    S: Stream<Item = AppResult<Bytes>> + Unpin,
+{
+    let ceiling = state.config.limits.tenant_defaults.max_inline_setting;
+    let buffered = ingest(
+        content,
+        state.blobs.as_ref(),
+        op.tenant,
+        &ingest_limits(state, ceiling),
+        fields.expected_digest,
+        &state.upload_slots,
+    )
+    .await?;
+    let write = fields.into_request(path, &buffered);
+    let inline_max_bytes = match commit_buffered_write(state, op, &write).await {
+        Ok(BufferedCommit::Written(outcome)) => return Ok(written_response(state, path, *outcome)),
+        Ok(BufferedCommit::OverInlineLimit { inline_max_bytes }) => inline_max_bytes,
+        Err(error) => return Err(delete_refused_upload(state, error, &buffered)),
     };
-    let write = WriteRequest {
-        path,
-        content: &ingested,
-        media_type: fields.media_type,
-        metadata: fields.metadata,
-        external_key: fields.external_key,
-        precondition: fields.precondition,
-        kind: fields.kind,
-    };
-    let outcome = match commit_write(state, op, &write).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            // A refusal (4xx) rolled the transaction back, so no row references this
-            // request's own key. After a 5xx the commit may have succeeded: leave it to the sweep.
-            if !error.is_system_failure()
-                && let Some(key) = uploaded
-            {
-                delete_orphaned_upload(state.blobs.clone(), key);
-            }
-            return Err(error);
+    let fields = WriteFields::from_request(write);
+    let bytes = match buffered.stored {
+        Stored::Text(text) => Bytes::from(text),
+        Stored::Bytes(bytes) => bytes,
+        Stored::Blob(_) => {
+            return Err(AppError::internal(
+                "content in object storage was reported over the inline limit",
+            ));
         }
     };
+    let content = stream::iter([Ok(bytes)]);
+    ingest_and_commit(state, op, path, content, fields, inline_max_bytes).await
+}
+
+/// The answer to a committed write; an upload the commit did not use (an identical blob
+/// already existed) is deleted.
+fn written_response(state: &AppState, path: &FsPath, outcome: WriteOutcome) -> Response {
     let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
     if let Some(orphan) = outcome.orphaned_upload {
         delete_orphaned_upload(state.blobs.clone(), orphan);
     }
-    Ok(response)
+    response
+}
+
+/// Deletes this request's upload after a refusal (4xx), which rolled the transaction back, so
+/// no row references it. After a 5xx the commit may have succeeded: leave it to the sweep.
+fn delete_refused_upload(state: &AppState, error: AppError, content: &Ingested) -> AppError {
+    if !error.is_system_failure()
+        && let Stored::Blob(key) = &content.stored
+    {
+        delete_orphaned_upload(state.blobs.clone(), key.clone());
+    }
+    error
 }
 
 #[utoipa::path(
@@ -218,9 +287,14 @@ pub async fn put_file(
     reject_oversize(content_length(&headers), limits.upload.max_file_bytes)?;
     let fields = WriteFields::for_put(&headers, &path, limits)?;
     let op = op.with_idempotency_key(key);
+    let fits_in_memory = content_length(&headers)
+        .is_some_and(|length| length <= limits.tenant_defaults.max_inline_setting as u64);
     let written = async {
-        let settings = preflight_write(&state, op.tenant, &op.caller, &path).await?;
         let content = Box::pin(body.into_data_stream().map_err(interrupted));
+        if fits_in_memory {
+            return put_buffered(&state, &op, &path, content, fields).await;
+        }
+        let settings = preflight_write(&state, op.tenant, &op.caller, &path).await?;
         ingest_and_commit(
             &state,
             &op,
