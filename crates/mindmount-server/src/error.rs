@@ -329,6 +329,12 @@ const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
 /// can succeed when retried.
 const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", STATEMENT_TIMEOUT_SQLSTATE];
 
+/// SQLSTATEs of a backend that is gone: terminated by an administrator, crashed, or not yet
+/// accepting connections.
+const CONNECTION_LOST_SQLSTATES: [&str; 3] = ["57P01", "57P02", "57P03"];
+/// SQLSTATE class 08, connection exception.
+const CONNECTION_EXCEPTION_CLASS: &str = "08";
+
 fn sqlstate(error: &sqlx::Error) -> Option<String> {
     error
         .as_database_error()
@@ -338,6 +344,17 @@ fn sqlstate(error: &sqlx::Error) -> Option<String> {
 
 fn is_retryable(error: &sqlx::Error) -> bool {
     sqlstate(error).is_some_and(|code| RETRYABLE_SQLSTATES.contains(&code.as_str()))
+}
+
+/// The connection to the database broke: a socket error, or the server ended the session.
+pub(crate) fn is_connection_lost(error: &sqlx::Error) -> bool {
+    if matches!(error, sqlx::Error::Io(_)) {
+        return true;
+    }
+    sqlstate(error).is_some_and(|code| {
+        CONNECTION_LOST_SQLSTATES.contains(&code.as_str())
+            || code.starts_with(CONNECTION_EXCEPTION_CLASS)
+    })
 }
 
 /// The statement ran past `statement_timeout`: the search time budget ran out.
@@ -368,9 +385,8 @@ impl Error for DbFailure {
 impl AppError {
     pub(crate) fn from_db(operation: &'static str, error: sqlx::Error) -> Self {
         let message = match &error {
-            sqlx::Error::PoolTimedOut | sqlx::Error::Io(_) | sqlx::Error::PoolClosed => {
-                "database unavailable"
-            }
+            sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => "database unavailable",
+            _ if is_connection_lost(&error) => "database unavailable",
             _ if is_retryable(&error) => "database busy; retry",
             _ => return Self::internal_from(operation, error),
         };
