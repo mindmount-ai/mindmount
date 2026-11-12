@@ -96,8 +96,8 @@ No code change. Product code is still `15a2eda`'s.
 **Interfaces:**
 - Produces: `commit_write` gains the case "inline body over the tenant's limit" as a distinct outcome (e.g. `WriteOutcome` or an error variant `NeedsBlob`) that the handler answers by uploading and calling `commit_write` again.
 
-- [ ] **Step 1: Failing tests:** `a_small_put_refused_by_access_answers_as_before` (403/404 bodies unchanged), `a_small_put_over_a_lowered_tenant_limit_lands_in_s3` (set the tenant's `inline_max_bytes` to 1 KiB, `PUT` 2 KiB with a length: 201, read back equal, the row has a blob), `a_put_without_length_keeps_its_preflight`.
-- [ ] **Step 2:** Run; they fail.
+- [ ] **Step 1: Guard tests** (they pass before and after the change; Step 5's hand count of statements is the proof that the preflight is gone): `a_small_put_refused_by_access_answers_as_before` (403/404 bodies unchanged), `a_small_put_over_a_lowered_tenant_limit_lands_in_s3` (set the tenant's `inline_max_bytes` to 1 KiB, `PUT` 2 KiB with a length: 201, read back equal, the row has a blob), `a_put_without_length_keeps_its_preflight`.
+- [ ] **Step 2:** Run; they pass on today's code.
 - [ ] **Step 3:** With `Content-Length` ≤ `limits.tenant_defaults.max_inline_setting`: read the body into memory, `commit_write` reads `settings::effective` inside the locked transaction; within the tenant's limit it stores inline; over it, the transaction rolls back, the handler uploads from memory (`ingest` with the buffered body) and runs `commit_write` again. No S3 call while path locks are held.
 - [ ] **Step 4:** Tests pass; whole server `it`; `query_plans`.
 - [ ] **Step 5: Commit** `perf(server): a small PUT resolves its path once`.
@@ -123,7 +123,7 @@ No code change. Product code is still `15a2eda`'s.
 - Modify: `crates/mindmount-proto/src/api.rs` (new types; `WriteBatch*` removed in Task 8)
 - Create: `crates/mindmount-proto/src/limits.rs` (constants; re-exported from `lib.rs`)
 - Modify: `crates/mindmount-proto/src/wire.rs` (`routes::BATCH = "/v1/batch"`)
-- Modify: `crates/mindmount-server/Cargo.toml` (axum feature `multipart`)
+- Modify: `crates/mindmount-server/Cargo.toml` (axum feature `multipart`; the `reqwest` dev-dependency gains `multipart`, so the tests can send a batch before `Client::batch` exists)
 - Modify: `crates/mindmount-server/src/api/batch.rs` (`batch_handler`), `api/mod.rs` (route, with `.layer(buffered())` like `write-batch` today: the shared buffered-body slot bounds memory and its `503` is the "did not start" answer clients rely on; the `BUFFERED_BODY_CONCURRENCY` comment says 72 MiB), `openapi.rs`
 - Create: `crates/mindmount-server/src/store/batch/run.rs` (empty run for now: checks only)
 - Test: `crates/mindmount-server/tests/it/batch.rs` (new tests beside the old ones until Task 8)
@@ -141,7 +141,7 @@ No code change. Product code is still `15a2eda`'s.
 
 - [ ] **Step 1: Failing tests:** one table-driven test `the_request_shape_is_refused_before_any_work`, a row per case with its status and code: `400 invalid_request` for no `items` part, items not JSON, an empty list, a put without its part, a part no item names, a part name used twice, `if_match` with `if_none_match`, `if_none_match` other than `*`, the same path twice, a path above another item, the root; `413 too_large` for 1,001 items and for bodies adding up to `BATCH_MAX_BYTES + 1`. Separately: `a_token_without_fs_write_is_forbidden` (`403`), and `a_valid_batch_is_accepted` (`200`, one result per item, a put `201` and a delete `204`).
 - [ ] **Step 2:** Run; they fail (404 route).
-- [ ] **Step 3:** Implement the types, the route (`DefaultBodyLimit` for this route = `BATCH_MAX_BYTES + BATCH_OVERHEAD_BYTES`), the multipart read (`items` first, then parts; part sizes summed while reading, stop at the cap) and `check_batch_shape`. Nesting uses the existing `first_nesting_ancestor`, made `pub(super)` in `store/batch/mod.rs` so `write.rs` keeps using it until Task 8. Until Task 7, the handler runs the shape checks and answers each item with the result of a single-file write (`commit_write` / `delete_file` per item) so the route works end to end; Task 7 replaces that with the bulk run. OpenAPI: request body `multipart/form-data` with an `items` field of `BatchItems` and binary fields; response `BatchResponse`.
+- [ ] **Step 3:** Implement the types, the route (`DefaultBodyLimit` for this route = `BATCH_MAX_BYTES + BATCH_OVERHEAD_BYTES`), the multipart read (`items` first, then parts; part sizes summed while reading, stop at the cap) and `check_batch_shape`. Nesting uses the existing `first_nesting_ancestor`, made `pub(super)` in `store/batch/mod.rs` so `write.rs` keeps using it until Task 8. Until Task 7, the handler runs the shape checks and then each item, in list order, through the single-file locked code (`write_locked` / `delete_file_locked` under its own savepoint, in one transaction); this is the per-item fallback of §4 step 4, which Task 7 keeps and puts behind the bulk run. OpenAPI: request body `multipart/form-data` with an `items` field of `BatchItems` and binary fields; response `BatchResponse`.
 - [ ] **Step 4:** Tests pass; `--test openapi`.
 - [ ] **Step 5: Commit** `feat(server): POST /v1/batch request format and its checks`.
 
@@ -226,7 +226,7 @@ No code change. Product code is still `15a2eda`'s.
 - Modify: `crates/mindmount-mount/src/core/mod.rs` (`Inner.group_commit: GroupCommit`). The sender is started lazily by the first entry, with a one-line doc comment saying why (`MountCore::new` is not async and runs outside a runtime in some tests, where `tokio::spawn` panics), and holds a `Weak<Inner>`: it ends when the core is dropped or at `shutdown`, so the work folder is still removed on drop.
 - Modify: `crates/mindmount-mount/src/core/write/release.rs` (`flush`, `fsync`, `release_write`), `write/upload.rs` (share the "apply a save result" code: `after_upload` and the `UploadOutcome` mapping become callable per item), `write/mod.rs` (`truncate_closed_file` waits first; append path waits first)
 - Modify: `crates/mindmount-mount/src/remote.rs` (`Remote::batch`, `RequestKind::Batch` labelled `batch`)
-- Modify: `crates/mindmount-mount/src/status.rs` (two lines), `crates/mindmount-mount/tests/common/mod.rs` (`settle`), `crates/mindmount-mount/tests/common/proxy.rs` (two new modes: `Hold`, a request held until the mode changes and then forwarded; `Answer(StatusCode)`, a canned status answered without forwarding)
+- Modify: `crates/mindmount-mount/src/status.rs` (two lines), `crates/mindmount-mount/tests/common/mod.rs` (`settle`), `crates/mindmount-mount/tests/common/proxy.rs` (two new modes: `Hold`, a request held until the mode changes and then forwarded; `Answer(StatusCode)`, a canned status answered without forwarding, after reading the whole request so the client sees the status, not a reset)
 - Modify: `crates/mindmount-mount/src/adapter.rs` only if `fsync` of a read handle needs routing (it already reaches `MountCore::fsync`)
 - Test: `crates/mindmount-mount/tests/it/group_commit.rs` (new module, added to `main.rs`); existing tests in `write.rs`, `failures.rs`, `append.rs`, `namespace.rs`, `remote.rs` whose `Put` counts change
 
@@ -267,7 +267,7 @@ No code change. Product code is still `15a2eda`'s.
   - `back_pressure_blocks_close_at_the_cap` (1,000 files queued behind a batch held with `Hold`, then 1,000 more: the next `release` waits until the held batch is let through);
   - `shutdown_sends_the_queue` (queued files are on the server after `shutdown`; with the proxy refusing, they are listed unsaved);
   - `a_lost_answer_whose_sha_differs_takes_the_older_result_as_base` (rule 4 per item: the proxy drops the answer, the file is written again before the retry: the newer bytes land, no `ESTALE`);
-  - `a_whole_batch_401_fails_every_item` (`Answer(401)`: each item `EACCES` or the errno a single request gets, an errors line each).
+  - `a_whole_batch_401_fails_every_item` (`Answer(401)`: each item `EACCES`, as `errno_for` maps a single request's 401, an errors line each).
 - [ ] **Step 2:** Run; they fail.
 - [ ] **Step 3:** Implement §5 "Back-pressure", "Keys and lost answers", "A whole batch refused" (no fallback path; a `413` line names the proxy body limit), "Failures of one item", "Unmount and shutdown". A transport failure: entries go back to the front of the queue with their keys, waiters get the error, and the sender retries with exponential backoff (100 ms doubling, cap 5 s; named constants). A `flush` that finds the queue full lets go of its mount file lock and pass, waits for room, and starts again.
 - [ ] **Step 4:** Existing tests per Task 10 Step 4; whole mount `it`.
