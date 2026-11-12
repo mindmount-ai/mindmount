@@ -16,7 +16,7 @@ x-server-build: &server-build
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     ports:
       - "127.0.0.1:5555:5432"
     environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: mindmount }

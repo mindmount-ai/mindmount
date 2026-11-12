@@ -19,7 +19,7 @@ x-mount: &mount
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     environment: { POSTGRES_PASSWORD: postgres, POSTGRES_DB: mindmount }
     healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
   s3:
