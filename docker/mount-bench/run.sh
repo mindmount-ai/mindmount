@@ -40,6 +40,9 @@ READY_LIMIT_SECONDS=120
 READY_BACKOFF_CAP_MS=2000
 REQUEST_POLL_SECONDS=1
 LOCAL_PASSES=3
+# What the steps read in the runner, read once before each place's suite (warm_fixtures); /tmp
+# holds node's compile cache, which npm turns on.
+WARM_PATHS=(/fixtures /npm-cache /tmp /usr/local/bin/node /usr/local/lib/node_modules/npm /usr/bin/git /usr/lib/git-core)
 SUITE=/bench/suite
 # Inside the stack: the server's metrics port (its own reads are not counted) and toxiproxy's admin API.
 METRICS_URL=http://mindmount:9464/metrics
@@ -247,10 +250,20 @@ serve_request() {
 # Each profile's toxics as toxiproxy read them back, a JSON object by profile, for the header.
 toxics_json=""
 
+# Untimed: only the cold grep is meant to be cold, and a page-cache drop before an earlier one
+# would leave the next place's steps reading from disk what they read: the fixtures, the npm
+# cache, node's compile cache, and the runner's node, npm and git. Running npm and git also
+# loads their libraries.
+warm_fixtures() {
+  runner_root find "${WARM_PATHS[@]}" -type f -exec cat {} + > /dev/null
+  runner sh -c 'npm --version && git --version' > /dev/null
+}
+
 # run_suite VAR=VALUE...: the timed steps of one place, answering the suite's requests meanwhile
 # (the local cold grep asks for a page-cache drop, the mount's for a remount).
 run_suite() {
   local pid
+  warm_fixtures
   runner env "$@" "$SUITE/run-suite.sh" &
   pid=$!
   serve_requests "$pid"
