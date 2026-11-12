@@ -8,11 +8,13 @@ everything from the repo root.
 |---|---|---|
 | `docker-compose.yaml` | | The stack. `PLAYGROUND_AUTH=none` on `up` switches the server to open mode. |
 | `server.toml` | `mindmount:/etc/mindmount/server.toml` | Trusts JWTs signed with the playground key. |
-| `scripts/*.sh` | `box:/playground/scripts` (on `PATH`) | Tokens, mounts, and the CLI as a given user. |
+| `scripts/mint-token.sh` | `token:/playground/scripts` | Mints a user's token; runs from the host (below). |
+| `scripts/*.sh` | `box:/playground/scripts` (on `PATH`) | Mounts, and the CLI as a given user. |
 | `queries.sql` | `postgres:/playground/queries.sql` | Named queries for watching the tables. |
 
-`.data/keys` on the host (git-ignored) holds the issuer key pair, generated once by the `keys`
-service. The server reads the public key; the box reads the private key so it can mint tokens.
+`.data` on the host (git-ignored) holds the issuer key pair in `keys`, generated once by the `keys`
+service, and the minted tokens in `tokens`. The server reads the public key; only the `token`
+service reads the private key, so the box never holds it. The box reads `.data/tokens`.
 Metrics are at `http://mindmount:9464/metrics` inside the compose network; no port is published.
 
 ## Start
@@ -27,13 +29,22 @@ docker compose -f docker/playground/docker-compose.yaml exec box bash          #
 docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d mindmount   # terminal 2
 ```
 
+## From the host
+
+Mint a token for each user. The one-shot `token` service writes it to `.data/tokens/<user>.jwt`,
+which the box sees as `/root/tokens/<user>.jwt`. The tenant is `demo`; set another with
+`-e PLAYGROUND_TENANT=<tenant>` after `run --rm`:
+
+```bash
+docker compose -f docker/playground/docker-compose.yaml run --rm token admin "fs:read fs:write fs:admin"
+docker compose -f docker/playground/docker-compose.yaml run --rm token bob     # fs:read fs:write
+```
+
 ## In the box (terminal 1)
 
 The box already has `fuse3`, the CA certificates, and `mindmount` (the mount and the CLI).
 
 ```bash
-mint-token.sh admin "fs:read fs:write fs:admin"    # /root/tokens/admin.jwt, tenant "demo"
-mint-token.sh bob                                  # fs:read fs:write
 mount.sh admin                                     # /mnt/admin, logs to /var/log/mindmount-admin.log
 mount.sh bob                                       # /mnt/bob
 
@@ -53,8 +64,9 @@ unmount.sh bob               # SIGTERM: saves pending writes, then detaches
   `acl set <path>` with no entries takes a folder away from them; with entries
   (`user:<id>=r|rw`, `group:<id>=r|rw`, `tenant:*=r|rw`) it replaces the path's entries.
 - A token limited with `--paths` cannot read the tenant root, so mount its subtree:
-  `mint-token.sh bob "fs:read fs:write" --paths /notes` then `mount.sh bob --root /notes`.
-- Re-minting a token into the same file takes effect without remounting.
+  from the host `... run --rm token bob "fs:read fs:write" --paths /notes`, then in the box
+  `mount.sh bob --root /notes`.
+- Re-minting a token (the same `run --rm token` command) takes effect without remounting.
 - Saves happen on `close`, and `bash` ignores close errors: a refused save shows in
   `/mnt/<user>/.mindmount/errors` and the mount's log, not on the command line.
 
@@ -88,8 +100,8 @@ docker compose -f docker/playground/docker-compose.yaml exec box tail -50 /var/l
 | `\i /playground/queries.sql` not found | That path exists only inside the container | From the Mac: `\i docker/playground/queries.sql` |
 | The server is unreachable from the Mac | The playground server publishes no port | Use `mindmount` in the box (`$MINDMOUNT_SERVER` is set), or add `ports: ["127.0.0.1:7071:7070"]` |
 | Mount fails: `/dev/fuse` or "permission denied" at mount | The container lost its FUSE settings | `up -d --force-recreate box` |
-| Every request 401 | Token expired (1 h), or the key changed after the token was minted (`.data/keys` deleted) | `mint-token.sh <user> …` again (the mount picks it up); after a key change also `restart mindmount` |
-| `forbidden` from `acl` | The admin token was minted without `fs:admin` | `mint-token.sh admin "fs:read fs:write fs:admin"` |
+| Every request 401 | Token expired (1 h), or the key changed after the token was minted (`.data/keys` deleted) | `run --rm token <user> …` again from the host (the mount picks it up); after a key change also `restart mindmount` |
+| `forbidden` from `acl` | The admin token was minted without `fs:admin` | From the host, `run --rm token admin "fs:read fs:write fs:admin"` |
 | Bob reads everything | A new tenant's root grants `tenant:*` read and write | `as.sh admin acl set <path>`, then add entries |
 | EACCES everywhere with a `--paths` token | The token cannot read the tenant root | `mount.sh <user> --root <path>` |
 | A write "worked" but is not in `nodes` | The save happens on close and was refused (403, conflict) | `.mindmount/errors` and the mount log; bash does not show close errors |
