@@ -1,7 +1,8 @@
 # Separate binaries: design
 
-**Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12. Waits
-for the owner's review.
+**Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12. In
+the owner's review: he kept the mount's default log level and added a quiet switch (decision
+13); the playground tokens item is still open.
 **Source:** initiative note `docs/product/initiatives/9-separate-binaries.md` (local, not in the
 repository). Its scope, "done when" and non-goals were agreed with the owner on 2026-11-12 and are
 taken as given here. Code facts are from `main` at `32425a8`.
@@ -73,7 +74,8 @@ Decided in the design session (owner proxy):
    the client, mount and CLI crates are the mount's three start, stop and save-report lines, and
    only `mount` runs that code. So `ls` and `cat` stay quiet and the mount keeps the lines an
    operator reads. `fuser`'s own `Mounting`/`Unmounting` lines drop out; the mount's `mounted`
-   line says the same. `RUST_LOG` replaces the default whole.
+   line says the same. `RUST_LOG` replaces the default whole. The owner confirmed this default
+   and added a way to turn the mount's `info` lines off (decision 13).
 10. **The playground mints tokens from the host.** A one-shot `token` service from the server
     image runs `mint-token.sh` and writes `.data/tokens/<user>.jwt`. The box mounts
     `.data/tokens` read-only and no longer holds the private key.
@@ -82,6 +84,14 @@ Decided in the design session (owner proxy):
     test of the default filter string.
 12. **The e2e job keeps testing a production build.** CI keeps one build step for the e2e
     binaries (section 4), so the mount it tests has no `test-seams` hooks.
+
+Owner decision (review of the issue, 2026-11-12):
+
+13. **The mount's `info` lines can be turned off by flag, by environment variable and by
+    config.** The flag is `mindmount mount --quiet` (`-q`), the config key is `quiet = true` in
+    the mount's `--config` TOML file, and the environment variable is `RUST_LOG`, which already
+    replaces the whole filter. The mount's `--config` file is the CLI's only config source today
+    (`MountSettings`, `crates/mindmount-mount/src/config.rs:196`), so no new file is added.
 
 ## Design
 
@@ -159,13 +169,25 @@ Source:
   `mount` builds its own".
 - The connection flags and `--json` stay global.
 
-**Logging** (`src/logging.rs`, called first in `main`):
+**Logging** (`src/logging.rs`, called in `main` right after argument parsing):
 
 - Text logs on **stderr**. This is a deliberate change: today the logs go to stdout and can mix
   into `cat` and `--json` output. JSON lines when `MINDMOUNT_LOG_FORMAT=json`
   (case-insensitive, as in the server).
-- The filter comes from `RUST_LOG`; without it, the named constant
-  `DEFAULT_LOG_FILTER = "warn,mindmount_mount=info"` (decision 9).
+- The filter, in this order:
+  1. `RUST_LOG` when set: it replaces the filter whole, also over `--quiet` (it is the one
+     setting that names every level, so it stays the expert's override);
+  2. `warn` for `mount` when `--quiet` is given or the mount's `--config` file sets
+     `quiet = true` (decision 13);
+  3. otherwise the named constant `DEFAULT_LOG_FILTER = "warn,mindmount_mount=info"`
+     (decision 9).
+- Logging starts after argument parsing, so the filter can depend on the command. A mount's
+  `--config` file is therefore read before logging starts; `mount` reads it once and hands the
+  parsed settings on, and a file that cannot be read or parsed fails as today (`Error: …`,
+  exit 1). Clap's own usage errors print without logging, as today.
+- `quiet` is a field of `MountSettings` (so `deny_unknown_fields` accepts it). The mount core
+  ignores it; only the CLI's logging setup reads it. `--quiet` is a plain `bool` flag, so a
+  file's `quiet = true` cannot be undone by a flag; leave the key out instead.
 - No OpenTelemetry: the `OTEL_*` variables do nothing in the CLI. The client and the mount have
   no spans, so an exporter would send empty traces (mount traces are a non-goal).
 - Setup cannot fail in a way the CLI must report: a `try_init` error is ignored, so `main` has
@@ -261,7 +283,8 @@ Linux-only). The header comment drops the feature.
   `MINDMOUNT_E2E_BINARIES`. The dated benchmark record ("release builds from
   `docker/mount/Dockerfile`") stays as written, with "(now the `Dockerfile`'s `mount` target)"
   added. A short note on the CLI's logging: stderr, `RUST_LOG`, the default,
-  `MINDMOUNT_LOG_FORMAT`.
+  `MINDMOUNT_LOG_FORMAT`. The Mount section lists `--quiet`, and the "Mount settings" table
+  gains `quiet` (default `false`: hide the mount's start, stop and save-report lines).
 - **`mindmount.example.toml`:** the issuer comment names `mindmount-server keys generate` and
   `mindmount-server token mint`.
 - **`AGENTS.md`:** the crates table (`mindmount-server` also builds the `mindmount-server`
@@ -271,7 +294,8 @@ Linux-only). The header comment drops the feature.
   Linux-only check on non-Linux hosts.
 - **The mount design spec** (`docs/specs/2026-10-24-mindmount-mount-design.md`), which
   `AGENTS.md` keeps current: the crate tree line 89 (`mindmount mount`, Linux only) and the
-  packaging lines 643–644 (the `Dockerfile`'s `mount` target holds the `mindmount` binary).
+  packaging lines 643–644 (the `Dockerfile`'s `mount` target holds the `mindmount` binary), and
+  the mount's options gain `--quiet` and the `quiet` setting.
 - Other specs and the plans are a record and stay as they are. No glossary change: the two
   binary names are product names, not new terms.
 
@@ -290,7 +314,11 @@ printer and exits 1. `mindmount serve` and the other moved commands get clap's u
 `mint_rejects_a_ttl_that_does_not_fit_a_u32`), and
 `lifecycle::only_a_missing_configuration_counts_as_no_rules`. `mint_keeps_its_own_tenant` and
 its doc comment are deleted: the server binary has no global `--tenant` to collide with. The
-CLI's mount parse tests in `main.rs` now run on every Linux `cargo test`.
+CLI's mount parse tests in `main.rs` now run on every Linux `cargo test`. New CLI unit tests for
+decision 13: the filter choice (a function of `RUST_LOG`, the command, `--quiet` and the file's
+`quiet`) gives `RUST_LOG` when set, `warn` for a quiet mount by flag or by file, and the default
+otherwise; `mount -q` and `--quiet` parse; a settings file with `quiet = true` parses. Logging is
+not mount behaviour in the core, so there is no core or e2e test.
 `cli_definition_is_valid` gets a twin for the server's `Cli`.
 
 **Integration:** `crates/mindmount-cli/tests/it/local.rs` moves to
