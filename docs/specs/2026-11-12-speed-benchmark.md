@@ -214,7 +214,8 @@ The old `header.mjs`, `delta.mjs` and `check-complete.mjs` fold into the scripts
 - **A fresh database per profile** (decision 23): `run.sh` stops the server, recreates
   `postgres` (`up -d --force-recreate --renew-anon-volumes --no-deps --wait postgres`: the
   image declares a data volume, and a plain recreate would keep it), runs `migrate` and the
-  role creation again, and starts the server again. Then it recreates the mount. Before the
+  role creation again (without `IF NOT EXISTS`, so a database that was not reset fails
+  loudly), and starts the server again. Then it recreates the mount. Before the
   first group of a profile, `run.sh` checks that the `nodes` table is empty and stops the run
   if not; the smoke run therefore checks it too.
 
@@ -338,7 +339,9 @@ when `BENCH_S3_BUCKET` is set.
   and defaults the region to `us-east-1`.
 - **Passed by name only** from the caller's environment: `MINDMOUNT_BLOBS__REGION` (when set),
   `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`. With none of the keys set,
-  the server uses the AWS SDK's other sources, such as an instance role.
+  the server uses object_store's other sources (`AmazonS3Builder::from_env`, `s3.rs:34`), such
+  as an instance role over IMDSv2, which from a container often needs the instance's hop limit
+  at 2; the README says to pass keys when the role is not reached.
 - Credentials never appear in a committed file, a log, the header or the report. `run.sh` never
   uses `set -x`. The header shows the bucket, region and prefix only.
 - **The run deletes nothing in the bucket.** At exit it prints the command that removes its
@@ -427,7 +430,7 @@ its head, and pastes `run.sh compare`. It adds the target column.
   cloud-like and remote mount, exit 0, then the self-compare prints with no header warning. The
   PR reports its output.
 - The full run is the deliverable: its `report.md` goes into the PR description (three
-  profiles, plus the real-S3 column or the owner's command to make it). Nothing is committed
+  profiles, plus the real-S3 table or the owner's command to make it). Nothing is committed
   under `docs/benchmarks/`.
 - `shellcheck` on the scripts. No change to `cargo test`, CI or mount-e2e, so their runs are
   not needed for this PR beyond the usual `cargo fmt --check` (nothing Rust changes).
