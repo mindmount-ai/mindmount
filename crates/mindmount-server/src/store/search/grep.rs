@@ -63,9 +63,6 @@ struct GrepRow {
 /// only, matching the ASCII-lowercased literals. `translate` first maps the Kelvin sign and
 /// the long s, the only non-ASCII characters Rust's case folding turns into ASCII letters
 /// (`k` and `s`). `LIKE ANY` evaluates the folded text once per row.
-///
-/// The query names the searchable text more than once, so a matching row may be
-/// decompressed twice; a release benchmark shows no measurable cost (grep p50 unchanged).
 pub const GREP_PAGE_SQL: &str = concat!(
     "SELECT n.path, ",
     searchable_text_sql!(),
