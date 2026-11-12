@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use mindmount_client::Client;
@@ -32,26 +32,52 @@ pub struct MountArgs {
     /// TOML tuning file (README "Mount settings").
     #[arg(long)]
     pub config: Option<PathBuf>,
+    /// Hide the mount's start, stop and save-report log lines (also `quiet = true` in --config).
+    #[arg(short, long, env = "MINDMOUNT_QUIET", value_parser = clap::builder::BoolishValueParser::new())]
+    pub quiet: bool,
 }
 
 impl MountArgs {
+    /// The flag or the settings file's `quiet = true`.
+    pub fn is_quiet(&self, settings: &MountSettings) -> bool {
+        self.quiet || settings.quiet == Some(true)
+    }
+
     /// The runner builds and blocks on its own tokio runtime. `spawn_blocking` threads carry
     /// this runtime's context, where that panics, so use a plain thread.
-    pub async fn run(self, connection: &Connection) -> anyhow::Result<()> {
+    pub async fn run(self, connection: &Connection, settings: MountSettings) -> anyhow::Result<()> {
         let connection = connection.clone();
-        std::thread::spawn(move || run_blocking(&connection, self))
+        std::thread::spawn(move || run_blocking(&connection, self, settings))
             .join()
             .map_err(|_| anyhow::anyhow!("the mount thread panicked"))?
     }
 }
 
-fn run_blocking(connection: &Connection, args: MountArgs) -> anyhow::Result<()> {
-    let config = mount_config(connection, &args)?;
+fn run_blocking(
+    connection: &Connection,
+    args: MountArgs,
+    settings: MountSettings,
+) -> anyhow::Result<()> {
+    let config = mount_config(connection, &args, settings)?;
     let client = Client::new(connection.server.clone(), connection.auth())?;
     mindmount_mount::runner::run(&args.mountpoint, config, client).context("mount")
 }
 
-fn mount_config(connection: &Connection, args: &MountArgs) -> anyhow::Result<MountConfig> {
+/// Reads the `--config` file; no file means the defaults.
+pub fn read_settings(path: Option<&Path>) -> anyhow::Result<MountSettings> {
+    let Some(path) = path else {
+        return Ok(MountSettings::default());
+    };
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn mount_config(
+    connection: &Connection,
+    args: &MountArgs,
+    settings: MountSettings,
+) -> anyhow::Result<MountConfig> {
     let process = mindmount_mount::runner::process_owner();
     let owner = EntryOwner {
         uid: args.uid.unwrap_or(process.uid),
@@ -61,13 +87,7 @@ fn mount_config(connection: &Connection, args: &MountArgs) -> anyhow::Result<Mou
     config.read_only = args.read_only;
     config.server_label = connection.server.clone();
     config.token_file = connection.token_file.clone();
-    if let Some(path) = &args.config {
-        let text =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let settings: MountSettings =
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        config.apply(settings)?;
-    }
+    config.apply(settings)?;
     Ok(config)
 }
 
@@ -94,12 +114,13 @@ mod tests {
             gid: Some(2000),
             cache_dir: DEFAULT_CACHE_DIR.into(),
             config: None,
+            quiet: false,
         }
     }
 
     #[test]
     fn flags_build_the_mount_config() {
-        let config = mount_config(&connection(), &args()).unwrap();
+        let config = mount_config(&connection(), &args(), MountSettings::default()).unwrap();
         assert_eq!(config.root.as_str(), "/team");
         assert!(config.read_only);
         assert_eq!(
@@ -117,28 +138,40 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let good = folder.path().join("good.toml");
         std::fs::write(&good, "attr_ttl_ms = 500\n").unwrap();
-        let config = mount_config(
-            &connection(),
-            &MountArgs {
-                config: Some(good),
-                ..args()
-            },
-        )
-        .unwrap();
+        let settings = read_settings(Some(&good)).unwrap();
+        let config = mount_config(&connection(), &args(), settings).unwrap();
         assert_eq!(config.attr_ttl, std::time::Duration::from_millis(500));
 
         let bad = folder.path().join("bad.toml");
         std::fs::write(&bad, "attr_ttl = 5\n").unwrap();
-        let refused = mount_config(
-            &connection(),
-            &MountArgs {
-                config: Some(bad),
-                ..args()
-            },
-        )
-        .expect_err("an unknown key is refused");
+        let refused = read_settings(Some(&bad)).expect_err("an unknown key is refused");
         assert!(
             format!("{refused:#}").contains("unknown field `attr_ttl`"),
+            "{refused:#}"
+        );
+    }
+
+    #[test]
+    fn quiet_comes_from_the_flag_or_the_settings_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("quiet.toml");
+        std::fs::write(&file, "quiet = true\n").unwrap();
+        let settings = read_settings(Some(&file)).unwrap();
+        assert!(args().is_quiet(&settings));
+
+        let flagged = MountArgs {
+            quiet: true,
+            ..args()
+        };
+        assert!(flagged.is_quiet(&MountSettings::default()));
+        assert!(!args().is_quiet(&MountSettings::default()));
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_named() {
+        let refused = read_settings(Some(Path::new("/no/such/mount.toml"))).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("/no/such/mount.toml"),
             "{refused:#}"
         );
     }
@@ -150,7 +183,7 @@ mod tests {
             token_file: Some("/run/token".into()),
             ..connection()
         };
-        let config = mount_config(&with_file, &args()).unwrap();
+        let config = mount_config(&with_file, &args(), MountSettings::default()).unwrap();
         assert_eq!(config.token_file, Some("/run/token".into()));
         assert!(matches!(with_file.auth(), Auth::TokenFile(_)));
     }

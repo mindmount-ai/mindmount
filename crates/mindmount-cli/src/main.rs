@@ -41,17 +41,33 @@ async fn main() -> ExitCode {
             .error(clap::error::ErrorKind::ArgumentConflict, message)
             .exit();
     }
+    #[cfg(target_os = "linux")]
+    if let Command::Mount(args) = &cli.command {
+        let settings = match mount::read_settings(args.config.as_deref()) {
+            Ok(settings) => settings,
+            Err(error) => return local_outcome(Err(error)),
+        };
+        logging::init(args.is_quiet(&settings));
+        return run_mount(cli, settings).await;
+    }
     logging::init(false);
     run(cli).await
 }
 
 async fn run(cli: Cli) -> ExitCode {
-    let connection = &cli.connection;
     match cli.command {
-        Command::Api(command) => respond(command, connection, cli.json).await,
+        Command::Api(command) => respond(command, &cli.connection, cli.json).await,
         #[cfg(target_os = "linux")]
-        Command::Mount(args) => local_outcome(args.run(connection).await),
+        Command::Mount(_) => unreachable!("mount is run by run_mount"),
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_mount(cli: Cli, settings: mindmount_mount::MountSettings) -> ExitCode {
+    let Command::Mount(args) = cli.command else {
+        unreachable!("run_mount is only called for mount");
+    };
+    local_outcome(args.run(&cli.connection, settings).await)
 }
 
 /// An API command. Only this path builds a client: building one needs CA certificates, and
@@ -129,6 +145,23 @@ mod tests {
         };
         assert!(args.read_only);
         assert_eq!(args.root.as_str(), "/");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mount_takes_quiet_by_flag() {
+        for (flags, expected) in [
+            (&["-q"][..], true),
+            (&["--quiet"][..], true),
+            (&[][..], false),
+        ] {
+            let cli = Cli::try_parse_from([&["mindmount", "mount", "/mnt/fs"][..], flags].concat())
+                .unwrap();
+            let Command::Mount(args) = cli.command else {
+                panic!("parsed as another command");
+            };
+            assert_eq!(args.quiet, expected, "{flags:?}");
+        }
     }
 
     #[cfg(target_os = "linux")]
