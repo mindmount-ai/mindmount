@@ -1,34 +1,52 @@
 //! Background maintenance: snapshot retention and the two blob sweeps (spec "Blob lifecycle",
-//! "Background jobs"). Only the instance holding the leader lock runs them.
+//! "Background jobs"). Each job runs on one instance at a time, behind its job lock, and its
+//! schedule is the `job_runs` table, shared by every instance.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use futures::stream::TryChunksError;
 use futures::{StreamExt, TryStreamExt};
-use sqlx::pool::PoolConnection;
-use sqlx::{PgConnection, Postgres};
+use sqlx::PgConnection;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
 use crate::app::AppState;
 use crate::blobs::{BlobKey, tenant_blob_prefix};
-use crate::db::Db;
+use crate::config::JobsConfig;
 use crate::error::{AppResult, DbContext, error_chain};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::settings;
 use crate::store::sql_count;
 
-/// "mindmnt1" (ASCII bytes): the session advisory lock that elects the job runner.
-const LEADER_LOCK_KEY: i64 = 0x6D69_6E64_6D6E_7431;
 const SWEEP_BATCH: usize = 1_000;
 const ORPHAN_CHECK_CHUNK: usize = 1_000;
 const SECS_PER_DAY: u64 = 86_400;
-/// A pass in progress gets this long to finish when the server shuts down.
-const JOBS_STOP_GRACE: Duration = Duration::from_secs(20);
+/// How often each instance asks whether a job is due. With the schedule shared, a longer
+/// check would let a job's period drift by up to one check; a check that loses the lock costs
+/// one round trip.
+pub const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// A run in progress gets this long to finish when the server shuts down.
+pub const JOBS_STOP_GRACE: Duration = Duration::from_secs(20);
+const MAINTENANCE_JOB: &str = "maintenance";
+const ORPHAN_SWEEP_JOB: &str = "orphan_sweep";
+
+/// Transaction-scoped, so it goes with the lock transaction's commit or rollback, and works
+/// behind a pooler in transaction mode.
+const TRY_JOB_LOCK_SQL: &str =
+    "SELECT pg_try_advisory_xact_lock(hashtextextended('mindmount.job:' || $1, 0))";
+/// On the database clock, so instances whose clocks differ agree on when a job is due.
+const JOB_RECENTLY_FINISHED_SQL: &str =
+    "SELECT last_finished_at > now() - make_interval(secs => $2) FROM job_runs WHERE job = $1";
+const RECORD_FINISH_SQL: &str = "INSERT INTO job_runs (job, last_finished_at) VALUES ($1, now())
+     ON CONFLICT (job) DO UPDATE SET last_finished_at = EXCLUDED.last_finished_at";
 
 /// Locks candidates without waiting: a row a writer is claiming (`claim_blob`) or restore is
 /// touching (`touch_snapshot_blob`) is skipped, not collected.
@@ -58,31 +76,6 @@ pub const PRUNE_SNAPSHOTS_SQL: &str = "DELETE FROM snapshots s
 
 pub const PRUNE_IDEMPOTENCY_SQL: &str =
     "DELETE FROM idempotency_keys WHERE tenant_id = $1 AND created_at < $2";
-
-/// The lock is held for as long as the returned connection is.
-pub async fn try_lead(db: &Db) -> AppResult<Option<PoolConnection<Postgres>>> {
-    let mut conn = db.pool().acquire().await?;
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(LEADER_LOCK_KEY)
-        .fetch_one(&mut *conn)
-        .await
-        .db("try_lead")?;
-    Ok(acquired.then_some(conn))
-}
-
-/// Session locks survive transaction end. If the unlock fails, the connection is closed
-/// instead of going back to the pool still holding the lock.
-pub async fn release_lead(mut conn: PoolConnection<Postgres>) -> AppResult<()> {
-    let unlocked = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(LEADER_LOCK_KEY)
-        .execute(&mut *conn)
-        .await;
-    if let Err(error) = unlocked {
-        abandon_lead(conn).await;
-        return Err(error).db("release_lead");
-    }
-    Ok(())
-}
 
 /// `now() - grace` on the database clock, which also stamps `last_used_at` and `created_at`.
 /// Bound as a parameter, never computed inline (row-level security index rule).
@@ -277,198 +270,226 @@ pub async fn prune_idempotency_keys(
     Ok(pruned)
 }
 
-/// Which jobs one pass runs.
-#[derive(Debug, Clone, Copy)]
-pub struct PassPlan {
-    /// The orphan-object sweep lists the whole bucket prefix, so it runs only on the passes
-    /// its own interval (`jobs.orphan_sweep_interval_secs`) allows.
-    pub sweep_orphans: bool,
+/// A job's run. It owns its `AppState` clone, so it can go into its own task.
+pub type JobRun = Arc<dyn Fn(AppState) -> BoxFuture<'static, AppResult<()>> + Send + Sync>;
+
+/// A background job: its run is due once `interval` has passed since its last finish.
+#[derive(Clone)]
+pub struct Job {
+    pub name: String,
+    pub interval: Duration,
+    pub run: JobRun,
 }
 
-/// Every tenant, every job. One tenant's failure is logged and does not stop the others.
-pub async fn run_once(state: &AppState) -> AppResult<()> {
-    run_pass(
-        state,
-        PassPlan {
-            sweep_orphans: true,
+/// Why an attempt did or did not run the job, for tests and logs; the loop treats `Busy` and
+/// `NotDue` the same (skip).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOutcome {
+    /// Another instance holds the job lock.
+    Busy,
+    /// The job finished less than its interval ago.
+    NotDue,
+    Finished,
+    /// The run failed or panicked, or its finish could not be recorded; the job stays due.
+    Failed,
+}
+
+/// The jobs `serve` schedules.
+pub fn default_jobs(config: &JobsConfig) -> Vec<Job> {
+    vec![
+        Job {
+            name: MAINTENANCE_JOB.to_owned(),
+            interval: config.interval,
+            run: Arc::new(|state| async move { run_maintenance(&state).await }.boxed()),
         },
-    )
-    .await
+        Job {
+            name: ORPHAN_SWEEP_JOB.to_owned(),
+            interval: config.orphan_sweep_interval,
+            run: Arc::new(|state| async move { run_orphan_sweep(&state).await }.boxed()),
+        },
+    ]
 }
 
-/// Every tenant, the jobs `plan` names. One tenant's failure is logged and does not stop the
-/// others.
-pub async fn run_pass(state: &AppState, plan: PassPlan) -> AppResult<()> {
-    let tenants: Vec<TenantId> = sqlx::query_scalar("SELECT id FROM tenants")
-        .fetch_all(state.db.pool())
+/// Runs `job` if this instance wins its lock and the job is due. The lock is held by a
+/// transaction on its own pooled connection for the whole run; the run uses other connections.
+///
+/// The finish is recorded outside the lock transaction, before it commits: the next instance
+/// to win the lock sees it, and a run whose lock connection ended early still records it
+/// (spec "Lost lock"). A failed or panicking run rolls back, which frees the lock and leaves
+/// the job due. Dropping the attempt aborts the run and drops the lock transaction unrecorded.
+///
+/// `Err` only when the lock transaction cannot be used: begun, locked or checked.
+pub async fn run_if_due(state: &AppState, job: &Job) -> AppResult<JobOutcome> {
+    attempt(state, job)
+        .instrument(tracing::info_span!("job", job = %job.name))
         .await
-        .db("list_tenants")?;
-    for tenant in tenants {
-        if let Err(error) = run_for_tenant(state, tenant, plan).await {
+}
+
+async fn attempt(state: &AppState, job: &Job) -> AppResult<JobOutcome> {
+    let mut lock = state.db.pool().begin().await?;
+    let won: bool = sqlx::query_scalar(TRY_JOB_LOCK_SQL)
+        .bind(&job.name)
+        .fetch_one(&mut *lock)
+        .await
+        .db("try_job_lock")?;
+    if !won {
+        lock.rollback().await?;
+        return Ok(JobOutcome::Busy);
+    }
+    let recently_finished: Option<bool> = sqlx::query_scalar(JOB_RECENTLY_FINISHED_SQL)
+        .bind(&job.name)
+        .bind(job.interval.as_secs_f64())
+        .fetch_optional(&mut *lock)
+        .await
+        .db("job_recently_finished")?;
+    if recently_finished == Some(true) {
+        lock.rollback().await?;
+        return Ok(JobOutcome::NotDue);
+    }
+
+    // Its own task, so a panic ends the run, not the loop.
+    let run = (job.run)(state.clone()).instrument(tracing::Span::current());
+    let ran = AbortOnDropHandle::new(tokio::spawn(run)).await;
+    match ran {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error.report(), "the job run failed");
+            let _ = lock.rollback().await;
+            return Ok(JobOutcome::Failed);
+        }
+        Err(error) => {
+            tracing::error!(%error, "the job run panicked");
+            let _ = lock.rollback().await;
+            return Ok(JobOutcome::Failed);
+        }
+    }
+    let recorded = sqlx::query(RECORD_FINISH_SQL)
+        .bind(&job.name)
+        .execute(state.db.pool())
+        .await;
+    if let Err(error) = recorded {
+        tracing::warn!(error = %error_chain(&error), "could not record the job's finish; it stays due");
+        let _ = lock.rollback().await;
+        return Ok(JobOutcome::Failed);
+    }
+    if let Err(error) = lock.commit().await {
+        tracing::warn!(error = %error_chain(&error), "could not commit the job lock transaction");
+    }
+    Ok(JobOutcome::Finished)
+}
+
+/// Every tenant: snapshot retention, unreferenced-blob sweep, idempotency-key prune. One
+/// tenant's failure is logged and does not stop the others.
+pub async fn run_maintenance(state: &AppState) -> AppResult<()> {
+    for tenant in list_tenants(state).await? {
+        if let Err(error) = run_for_tenant(state, tenant).await {
             tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
         }
     }
     Ok(())
 }
 
-/// Pruning runs first, so blobs it frees are collected once their grace period has passed.
-#[tracing::instrument(skip_all, fields(%tenant))]
-async fn run_for_tenant(state: &AppState, tenant: TenantId, plan: PassPlan) -> AppResult<()> {
-    let jobs = &state.config.jobs;
-    let pruned = prune_snapshots(state, tenant).await?;
-    let swept = sweep_unreferenced_blobs(state, tenant, jobs.unreferenced_grace).await?;
-    let orphans = if plan.sweep_orphans {
-        sweep_orphan_objects(state, tenant, jobs.orphan_grace).await?
-    } else {
-        0
-    };
-    let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
-    if pruned > 0 || swept > 0 || orphans > 0 || keys > 0 {
-        tracing::info!(pruned, swept, orphans, keys, "background jobs");
+/// Every tenant: the orphan-object sweep. One tenant's failure is logged and does not stop the
+/// others.
+pub async fn run_orphan_sweep(state: &AppState) -> AppResult<()> {
+    for tenant in list_tenants(state).await? {
+        if let Err(error) = sweep_orphans_for_tenant(state, tenant).await {
+            tracing::warn!(error = %error.report(), %tenant, "the orphan sweep failed for a tenant");
+        }
     }
     Ok(())
 }
 
-/// When the orphan-object sweep runs: at most once per `interval`, on the first pass due.
-struct OrphanSweepSchedule {
-    interval: Duration,
-    last: Option<Instant>,
+async fn list_tenants(state: &AppState) -> AppResult<Vec<TenantId>> {
+    let tenants = sqlx::query_scalar("SELECT id FROM tenants")
+        .fetch_all(state.db.pool())
+        .await
+        .db("list_tenants")?;
+    Ok(tenants)
 }
 
-impl OrphanSweepSchedule {
-    /// Whether a pass starting at `now` sweeps orphans; a `true` answer counts as a sweep.
-    fn due(&mut self, now: Instant) -> bool {
-        let due = self
-            .last
-            .is_none_or(|last| now.saturating_duration_since(last) >= self.interval);
-        if due {
-            self.last = Some(now);
-        }
-        due
+/// Pruning runs first, so blobs it frees are collected once their grace period has passed.
+#[tracing::instrument(skip_all, fields(%tenant))]
+pub async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
+    let jobs = &state.config.jobs;
+    let pruned = prune_snapshots(state, tenant).await?;
+    let swept = sweep_unreferenced_blobs(state, tenant, jobs.unreferenced_grace).await?;
+    let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
+    if pruned > 0 || swept > 0 || keys > 0 {
+        tracing::info!(pruned, swept, keys, "background jobs");
     }
+    Ok(())
 }
 
-/// The running periodic loop, so shutdown can end it between passes.
+#[tracing::instrument(skip_all, fields(%tenant))]
+async fn sweep_orphans_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
+    let orphans = sweep_orphan_objects(state, tenant, state.config.jobs.orphan_grace).await?;
+    if orphans > 0 {
+        tracing::info!(orphans, "background jobs");
+    }
+    Ok(())
+}
+
+/// The running job loops, so shutdown can end them.
 pub struct JobsHandle {
     stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    loops: JoinSet<()>,
 }
 
 impl JobsHandle {
-    /// Ends the loop after the pass in progress (at most `JOBS_STOP_GRACE`), then returns. An
-    /// abandoned pass's leader session ends when the process exits, which releases the lock.
-    pub async fn stop(self) {
+    /// No new attempt starts once this is called. Runs in progress get `JOBS_STOP_GRACE`
+    /// together; the loops still going then are aborted, which aborts their runs and drops
+    /// their lock transactions unrecorded, so the jobs stay due for another instance.
+    pub async fn stop(mut self) {
         let _ = self.stop.send(true);
-        let abort = self.task.abort_handle();
-        match tokio::time::timeout(JOBS_STOP_GRACE, self.task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "the background jobs loop ended abnormally"),
-            Err(_) => {
-                tracing::warn!("a background pass did not finish in time; abandoning it");
-                abort.abort();
+        let ended = tokio::time::timeout(JOBS_STOP_GRACE, async {
+            while let Some(ended) = self.loops.join_next().await {
+                if let Err(error) = ended {
+                    tracing::warn!(%error, "a job loop ended abnormally");
+                }
             }
+        })
+        .await;
+        if ended.is_err() {
+            tracing::warn!("a job run did not finish in time; aborting it");
+            self.loops.shutdown().await;
         }
     }
 }
 
-/// The periodic loop, or `None` when jobs are disabled. Only `app::serve` starts it. The stop
-/// signal is checked between passes only, so a running pass finishes and releases the lock.
+/// The job loops, or `None` when jobs are disabled on this instance (the other instances
+/// still run them). Only `app::serve` starts them.
 pub fn spawn(state: AppState) -> Option<JobsHandle> {
     if !state.config.jobs.enabled {
         return None;
     }
-    let (stop, mut stopped) = watch::channel(false);
-    let task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(state.config.jobs.interval);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut orphan_schedule = OrphanSweepSchedule {
-            interval: state.config.jobs.orphan_sweep_interval,
-            last: None,
-        };
-        loop {
-            tokio::select! {
-                // The first tick is ready at once; a requested stop must never start a pass.
-                biased;
-                _ = stopped.changed() => return,
-                _ = interval.tick() => {}
-            }
-            let plan = PassPlan {
-                sweep_orphans: orphan_schedule.due(Instant::now()),
-            };
-            let pass_state = state.clone();
-            let pass = async move { run_pass(&pass_state, plan).await }
-                .instrument(tracing::info_span!("jobs_pass"));
-            lead_pass(&state.db, pass).await;
-        }
-    });
-    Some(JobsHandle { stop, task })
+    let jobs = default_jobs(&state.config.jobs);
+    Some(spawn_jobs(state, jobs))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PassOutcome {
-    /// Another instance leads, or the lock could not be tried.
-    NotLeader,
-    Completed,
-    /// The pass failed or panicked; the leader connection was closed.
-    Failed,
-}
-
-/// Runs `pass` if this instance wins the leader lock. The pass runs in its own task, so a
-/// panic ends the pass, not the periodic loop. After a failure or a panic the leader
-/// connection may be in any state, so it is closed (which ends the session and its lock)
-/// instead of going back to the pool.
-pub async fn lead_pass(
-    db: &Db,
-    pass: impl Future<Output = AppResult<()>> + Send + 'static,
-) -> PassOutcome {
-    let leader = match try_lead(db).await {
-        Ok(Some(leader)) => leader,
-        Ok(None) => return PassOutcome::NotLeader,
-        Err(error) => {
-            tracing::warn!(error = %error.report(), "could not try the job leader lock");
-            return PassOutcome::NotLeader;
-        }
-    };
-    match tokio::spawn(pass).await {
-        Ok(Ok(())) => {
-            if let Err(error) = release_lead(leader).await {
-                tracing::warn!(error = %error.report(), "failed to release the job leader lock");
-            }
-            PassOutcome::Completed
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(error = %error.report(), "background jobs failed");
-            abandon_lead(leader).await;
-            PassOutcome::Failed
-        }
-        Err(error) => {
-            tracing::error!(%error, "background jobs panicked");
-            abandon_lead(leader).await;
-            PassOutcome::Failed
-        }
+/// One loop per job, so a long run of one job never delays another.
+pub fn spawn_jobs(state: AppState, jobs: Vec<Job>) -> JobsHandle {
+    let (stop, stopped) = watch::channel(false);
+    let mut loops = JoinSet::new();
+    for job in jobs {
+        loops.spawn(job_loop(state.clone(), job, stopped.clone()));
     }
+    JobsHandle { stop, loops }
 }
 
-async fn abandon_lead(leader: PoolConnection<Postgres>) {
-    if let Err(error) = leader.close().await {
-        tracing::warn!(%error, "could not close the job leader connection");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_orphan_sweep_runs_once_per_interval() {
-        let start = Instant::now();
-        let mut schedule = OrphanSweepSchedule {
-            interval: Duration::from_secs(60),
-            last: None,
-        };
-        assert!(schedule.due(start));
-        assert!(!schedule.due(start + Duration::from_secs(59)));
-        assert!(schedule.due(start + Duration::from_secs(60)));
-        assert!(!schedule.due(start + Duration::from_secs(61)));
+/// A check that comes while a run is still going waits for it (`MissedTickBehavior::Delay`).
+async fn job_loop(state: AppState, job: Job, mut stopped: watch::Receiver<bool>) {
+    let mut checks = tokio::time::interval(JOB_CHECK_INTERVAL);
+    checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            // The first tick is ready at once; a requested stop must never start an attempt.
+            biased;
+            _ = stopped.changed() => return,
+            _ = checks.tick() => {}
+        }
+        if let Err(error) = run_if_due(&state, &job).await {
+            tracing::warn!(error = %error.report(), job = %job.name, "could not try a job");
+        }
     }
 }

@@ -597,7 +597,7 @@ pub struct JobsConfig {
     #[serde(rename = "orphan_grace_secs", deserialize_with = "duration_from_secs")]
     pub orphan_grace: Duration,
     /// The least time between two orphan-object sweeps: each one lists the tenant's whole
-    /// blob prefix, which costs more than the other jobs, so it runs less often than a pass.
+    /// blob prefix, which costs more than maintenance, so it runs less often.
     #[serde(
         rename = "orphan_sweep_interval_secs",
         deserialize_with = "duration_from_secs"
