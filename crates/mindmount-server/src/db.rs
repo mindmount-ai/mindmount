@@ -1,5 +1,7 @@
 use sqlx::migrate::Migrator;
-use sqlx::postgres::PgPoolOptions;
+use std::str::FromStr;
+
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::error::{AppResult, DbContext};
@@ -35,9 +37,12 @@ pub struct Db {
 
 impl Db {
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, sqlx::Error> {
+        // PgBouncer refuses start-up parameters it does not know, and sqlx would send
+        // `extra_float_digits=2`; `None` leaves it out.
+        let options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
-            .connect(url)
+            .connect_with(options)
             .await?;
         Ok(Self { pool })
     }

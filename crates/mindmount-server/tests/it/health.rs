@@ -42,6 +42,11 @@ async fn public_routes_ignore_a_bad_bearer_token_in_jwt_mode() {
     assert_eq!(answer(app.url("/health"), Some("garbage")).await, health);
     assert_eq!(answer(app.url("/health"), Some(&expired)).await, health);
 
+    let ready = answer(app.url("/ready"), None).await;
+    assert_eq!(ready.0, 200, "/ready: {}", ready.1);
+    assert_eq!(answer(app.url("/ready"), Some("garbage")).await, ready);
+    assert_eq!(answer(app.url("/ready"), Some(&expired)).await, ready);
+
     // The metrics recorder is process-wide and parallel tests in this binary add samples
     // between calls, so only the status and the absence of an error body are comparable.
     for token in [None, Some("garbage"), Some(expired.as_str())] {
@@ -107,4 +112,16 @@ async fn an_owner_role_is_reported_as_bypassing_row_level_security() {
         .unwrap();
     let isolation = db.role_isolation().await.unwrap();
     assert!(!isolation.bypass_reasons().is_empty());
+}
+
+/// PgBouncer refuses start-up parameters it does not know, and sqlx sends `extra_float_digits=2`
+/// unless told not to.
+#[tokio::test]
+async fn the_pool_sends_no_extra_float_digits() {
+    let app = common::TestApp::spawn().await;
+    let (value,): (String,) = sqlx::query_as("SHOW extra_float_digits")
+        .fetch_one(app.state.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(value, "1");
 }
