@@ -12,16 +12,16 @@ path = "src/bin/mindmount-server/main.rs"
 [dependencies]
 mindmount-proto = { version = "0.1.0", path = "../mindmount-proto", features = ["openapi", "sqlx"] }
 anyhow.workspace = true
+async-trait = "0.1.92"
 aws-config = "1.13.0"
 # Its defaults minus `rustls`, which adds a legacy hyper 0.14 / rustls 0.21 client next to
 # the hyper 1 / rustls 0.23 one (`default-https-client`) everything else uses.
 aws-sdk-s3 = { version = "1.155.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
-async-trait = "0.1.92"
 axum = "0.8.9"
 base64.workspace = true
 bytes.workspace = true
-clap = { workspace = true, features = ["derive", "env"] }
 chrono = { workspace = true, features = ["serde"] }
+clap = { workspace = true, features = ["derive", "env"] }
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8", "pem"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 futures.workspace = true
