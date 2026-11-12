@@ -58,7 +58,7 @@ every choice made for the owner). Read both.
 ## Review Focus
 
 - **A database that was not reset.** Each profile must start on an empty `nodes` table;
-  `--renew-anon-volumes` is what makes it so. Task 2 checks the count after every reset, and
+  `rm --stop --force --volumes postgres` (a new data volume, nothing left behind) is what makes it so. Task 2 checks the count after every reset, and
   the role creation has no `IF NOT EXISTS`.
 - **Toxics that did not apply.** A wrong proxy name or stream would make cloud-like equal to
   local without a sign. Task 3's read-back must fail the run on any mismatch; Task 3's check
@@ -280,7 +280,8 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
   label=com.docker.compose.project=mindmount-bench` empty (the npm cache volume stays). Dry check of the
   real-S3 path with dummy values only: `BENCH_S3_BUCKET=bench-dry-run write_server_env real`
   writes no key and no endpoint line, and `compose -f docker-compose.yaml -f real-s3.yaml
-  config mindmount` with `AWS_ACCESS_KEY_ID=dummy` exported shows the `AWS_*` entries.
+  config mindmount`, run as `env AWS_ACCESS_KEY_ID=dummy AWS_SECRET_ACCESS_KEY=dummy
+  AWS_SESSION_TOKEN=dummy …` so no real key can be printed, shows the `AWS_*` entries.
   Shellcheck `run.sh`.
 - [ ] **Step 5: Commit** `feat(bench): mount benchmark stack with a fresh database per profile`.
 
@@ -323,8 +324,8 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
   `REAL_S3 = "real-s3"`; CLI `node steps.mjs <group>` prints the names one per line, and
   `node steps.mjs --profiles` prints `PROFILES_IN_ORDER` one per line.
   `run-suite.sh`, run as uid 1000 from `/`, reads `BENCH_PLACE` (`local`|`mount`),
-  `BENCH_PROFILE` (mount only), `BENCH_PASS` (local only, 1–3), `BENCH_ROOT` (an empty folder
-  to work in), `BENCH_METRICS_URL` (mount only); fixtures at `/fixtures`, cache at
+  `BENCH_PROFILE` (mount only), `BENCH_PASS` (local only, 1–3), `BENCH_ROOT` (a folder that
+  must not exist yet; the suite creates it), `BENCH_METRICS_URL` (mount only); fixtures at `/fixtures`, cache at
   `/npm-cache`, log `/out/steps.jsonl`. It runs the three groups and exits 0 once every step is
   logged (failed ones too), non-zero only for a set-up error.
 

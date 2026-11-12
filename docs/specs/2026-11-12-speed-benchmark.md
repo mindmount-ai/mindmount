@@ -433,7 +433,7 @@ its head, and pastes `run.sh compare`. It adds the target column.
 ## Testing
 
 - `run.sh --smoke` on the dev box: every step of every group present in local, local profile,
-  cloud-like and remote mount, exit 0, then the self-compare prints with no header warning. The
+  cloud-like and remote mount, exit 0, then the self-compare runs and exits 0. The
   PR reports its output.
 - The full run is the deliverable: its `report.md` goes into the PR description (three
   profiles, plus the real-S3 table or the owner's command to make it). Nothing is committed
