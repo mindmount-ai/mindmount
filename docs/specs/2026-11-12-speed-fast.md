@@ -171,8 +171,9 @@ From the spec reviews (a fresh reviewer against the code, and the owner proxy):
     never across the send, and takes no path pass; a rename sends the queue and waits after it
     registers its root and before it takes locks; `unlink` takes a path pass; every wait holds
     no lock. The mount spec's Concurrency model rules 1 and 3 are amended.
-29. **Shutdown sends the queue first**; a whole batch refused with `400` or `413` falls back to
-    single requests under the same keys; the batch handler applies concealment per item.
+29. **Shutdown sends the queue first**; a whole batch refused with `400` or `413` (a mount bug)
+    fails its items loudly, with no fallback path; the batch caps are constants shared by
+    server and mount, not settings; the batch handler applies concealment per item.
 
 ## Design
 
@@ -253,8 +254,8 @@ says how), and `cargo test -p mindmount-server --test query_plans` runs because 
 - Refused whole with 400, before any database work: no `items` part or bad JSON; an empty list;
   a put whose part is missing; a part no item names; a part name used twice; `if_match` with
   `if_none_match`; the same path twice; a path at or above another item's path; the root.
-  Refused whole with 413: more than `batch_max_items` (1,000) items, or put bodies that add up
-  to more than `batch_max_bytes` (64 MiB); the request as a whole may add up to 8 MiB more for
+  Refused whole with 413: more than `BATCH_MAX_ITEMS` (1,000) items, or put bodies that add up
+  to more than `BATCH_MAX_BYTES` (64 MiB); the request as a whole may add up to 8 MiB more for
   the `items` part and part headers. A put body over the tenant's inline limit is that item's
   own `too_large`, whatever its size. A token path check (`check_requested_path`) failure is the item's own result.
 
@@ -300,11 +301,12 @@ middleware.
 Each item is its own change in the audit log (`create`, `write` or `delete`), as if sent alone.
 A batch never touches S3: deletes leave blob removal to the sweep, as `DELETE` does today.
 
-**Limits:** the server config `limits.batch` replaces `write_batch_max_items` and
-`write_batch_max_bytes` with `batch_max_items` (1,000) and `batch_max_bytes` (64 MiB). Their
-defaults, and the default inline limit (256 KiB), are constants in `mindmount-proto`: the server
-config defaults to them, and the mount uses them as its caps and as its starting guess of the
-inline limit. Any `fs:write` caller now sees its tenant's inline limit in a batch answer; that is
+**Limits:** the caps are constants in `mindmount-proto`, `BATCH_MAX_ITEMS` (1,000) and
+`BATCH_MAX_BYTES` (64 MiB), read by the server and the mount alike; they are not server
+settings, so the two sides cannot disagree. The config keys `write_batch_max_items` and
+`write_batch_max_bytes` go. The default inline limit (256 KiB) also moves to a constant in
+`mindmount-proto`: the server config defaults to it, and the mount uses it as its starting guess
+of the tenant's limit. Any `fs:write` caller now sees its tenant's inline limit in a batch answer; that is
 intended (it is no secret, and an oversized `PUT` shows it anyway). The plan checks the
 lock count of a 1,000-item batch of deep paths (about 5 advisory locks per item) against
 `max_locks_per_transaction` × `max_connections` in `postgres-profile.conf`, and times one
@@ -366,7 +368,8 @@ what this mount shows:
   fetched by this mount (the `opendir` that `rm -r` does) is now removed by this mount (a queued or sent delete, or a folder removed this way). The folder
   is forgotten, as `forget_vanished_folder` does, and hidden like a queued delete until the
   deletes below it are applied. Nothing is sent: the implicit folder vanishes on the server when
-  its last file goes. Otherwise (an anchor, no such listing, or entries left), `rmdir` sends the
+  its last file goes. If a delete below it fails, the file shows again and so do the hidden
+  folders above it. Otherwise (an anchor, no such listing, or entries left), `rmdir` sends the
   queue and waits, then runs today's check. Accepted: a file another client writes into the
   folder meanwhile shows on the next listing.
 - A queued put's file is a pending create, or a server file with a dirty write state, as today.
@@ -419,9 +422,14 @@ sent is an older attempt's result, taken as the base for one more save. A key re
 batch item replays for a single `PUT` or `DELETE` with the same key and path, and the other way
 round (same operation names, same path matching).
 
-**A whole batch refused.** A `400` or `413` means a mount bug (the sender keeps batches valid):
-it is logged, and the items are sent as single-file requests under their own keys. A `401` or
-`403` fails every item as the single request would.
+A lasting failure (the server down, or a server bug that fails every attempt) holds the queue
+until it ends, as it would hold single requests; a statement that fails for one item is already
+isolated by the server's per-item fallback (section 4, step 4), so no client-side split exists.
+
+**A whole batch refused.** A `400` or `413` means a mount bug (the sender keeps batches valid,
+and the caps are shared constants). There is no second path: every item of that batch fails
+with `EIO`, each gets a line in `/.mindmount/errors` naming the refusal, and the server's error
+goes to the mount's log. A `401` or `403` fails every item as the single request would.
 
 **Failures of one item.** A rejected item writes a line to `/.mindmount/errors` (operation `save`
 or `delete`, path, error, detail, as today's lines). The error is kept on the file's inode and
@@ -505,9 +513,10 @@ the ratio either way. The other names stay. The mount spec's "Rejected names" an
   create through the batch and through the immediate-claim list; new-folder lookups send no
   `stat`; the status lines. Also: each merge rule of the queue (`rm f; echo x > f` saves a new
   version with no false `ESTALE`; `rm a; mkdir a; echo > a/x` works and splits the batch);
-  `rm -r` of a server tree sends no request until the batch and `rmdir` answers locally; a
+  `rm -r` of a server tree sends no request until the batch and `rmdir` answers locally, and a
+  failed delete inside it shows the file and its folders again; a
   rename racing a batch in flight writes to the new path only; a whole-batch `400` or `413`
-  falls back to single requests; a key recorded by a batch item replays for a single `PUT`
+  fails every item with `EIO` and an errors line; a key recorded by a batch item replays for a single `PUT`
   (server `it`) and the reverse; shutdown sends the queue; a kept error reaches only handles
   opened before the failure. Existing tests that count requests per operation change with it.
 - **mount-e2e** (`docker/mount-e2e/tests/`): two mounts racing an exclusive create of a `*.lock`
