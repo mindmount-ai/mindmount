@@ -1,0 +1,5 @@
+# The benchmark's mount settings (the mount's --config): npm writes node_modules and git writes
+# .git, so only editor scratch names stay rejected. Packages ship folders such as `target` and
+# `.cache`; a default list with only two names taken out could reject a folder inside a package
+# and fail `npm ci`.
+rejected_names = ["*.swp", "*.swo", "*~", ".#*", "4913"]
