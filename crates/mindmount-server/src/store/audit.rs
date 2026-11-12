@@ -270,7 +270,8 @@ pub struct SnapshotRecord<'a> {
     pub change_id: ChangeId,
     pub node_id: NodeId,
     pub carrier_id: CarrierId,
-    pub content: Option<&'a str>,
+    /// The original bytes, text or binary, for content kept in Postgres.
+    pub content: Option<&'a [u8]>,
     pub blob_sha256: Option<Sha256>,
     pub content_sha256: Sha256,
     pub size_bytes: i64,
@@ -282,8 +283,8 @@ pub async fn record_snapshot(
     record: &SnapshotRecord<'_>,
 ) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content, blob_sha256,
-                                content_sha256, size_bytes)
+        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
+                                blob_sha256, content_sha256, size_bytes)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(tenant)
@@ -313,16 +314,16 @@ pub async fn record_snapshots(
     let change_ids: Vec<ChangeId> = records.iter().map(|r| r.change_id).collect();
     let node_ids: Vec<NodeId> = records.iter().map(|r| r.node_id).collect();
     let carrier_ids: Vec<CarrierId> = records.iter().map(|r| r.carrier_id).collect();
-    let contents: Vec<Option<&str>> = records.iter().map(|r| r.content).collect();
+    let contents: Vec<Option<&[u8]>> = records.iter().map(|r| r.content).collect();
     let blob_sha256s: Vec<Option<Sha256>> = records.iter().map(|r| r.blob_sha256).collect();
     let content_sha256s: Vec<Sha256> = records.iter().map(|r| r.content_sha256).collect();
     let sizes: Vec<i64> = records.iter().map(|r| r.size_bytes).collect();
     sqlx::query(
-        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content, blob_sha256,
-                                content_sha256, size_bytes)
+        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
+                                blob_sha256, content_sha256, size_bytes)
          SELECT $1, r.change_id, r.node_id, r.acl_node_id, r.content, r.blob_sha256,
                 r.content_sha256, r.size_bytes
-         FROM unnest($2::bigint[], $3::uuid[], $4::uuid[], $5::text[], $6::bytea[],
+         FROM unnest($2::bigint[], $3::uuid[], $4::uuid[], $5::bytea[], $6::bytea[],
                      $7::bytea[], $8::bigint[])
               AS r(change_id, node_id, acl_node_id, content, blob_sha256, content_sha256,
                    size_bytes)",

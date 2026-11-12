@@ -17,6 +17,7 @@ use crate::store::access::{Access, Need, Perm, check_requested_path};
 use crate::store::budget::{
     BudgetOutcome, limit_statement_time, ran_out_of_time, search_deadline, within_budget,
 };
+use crate::store::files::TEXT_CONTENT_SQL;
 use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
@@ -213,16 +214,17 @@ async fn readable_file(
     Ok((file.clone(), perm))
 }
 
-/// Byte lengths of the inline contents among `ids`; blob files have none.
+/// Byte lengths of the text contents in Postgres among `ids` (`TEXT_CONTENT_SQL`); a file
+/// whose content is not text in Postgres has none.
 async fn inline_lengths(
     conn: &mut PgConnection,
     tenant: TenantId,
     ids: &[NodeId],
 ) -> AppResult<HashMap<NodeId, usize>> {
-    let rows: Vec<(NodeId, i32)> = sqlx::query_as(
-        "SELECT id, octet_length(content) FROM nodes
-         WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
-    )
+    let rows: Vec<(NodeId, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT n.id, octet_length({TEXT_CONTENT_SQL}) FROM nodes n
+         WHERE n.tenant_id = $1 AND n.id = ANY($2) AND {TEXT_CONTENT_SQL} IS NOT NULL"
+    )))
     .bind(tenant)
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -234,16 +236,16 @@ async fn inline_lengths(
         .collect())
 }
 
-/// The inline contents among `ids`.
+/// The text contents in Postgres among `ids` (`TEXT_CONTENT_SQL`).
 async fn inline_contents(
     conn: &mut PgConnection,
     tenant: TenantId,
     ids: &[NodeId],
 ) -> AppResult<HashMap<NodeId, String>> {
-    let rows: Vec<(NodeId, String)> = sqlx::query_as(
-        "SELECT id, content FROM nodes
-         WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
-    )
+    let rows: Vec<(NodeId, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT n.id, {TEXT_CONTENT_SQL} FROM nodes n
+         WHERE n.tenant_id = $1 AND n.id = ANY($2) AND {TEXT_CONTENT_SQL} IS NOT NULL"
+    )))
     .bind(tenant)
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -259,8 +261,9 @@ enum Candidate<'a> {
         shown: FsPath,
         node: &'a NodeRow,
         perm: Perm,
-        /// Byte length of the inline content; `None` for a blob file.
-        content_bytes: Option<usize>,
+        /// Byte length of the content; `None` for a file whose content is not text in
+        /// Postgres.
+        text_length: Option<usize>,
     },
 }
 
@@ -270,10 +273,8 @@ impl Candidate<'_> {
         match self {
             Self::Failed(path, _) => path.as_str().len(),
             Self::Entry {
-                shown,
-                content_bytes,
-                ..
-            } => shown.as_str().len() + content_bytes.unwrap_or(0),
+                shown, text_length, ..
+            } => shown.as_str().len() + text_length.unwrap_or(0),
         }
     }
 
@@ -281,12 +282,11 @@ impl Candidate<'_> {
         match self {
             Self::Entry {
                 node,
-                content_bytes: Some(_),
+                text_length: Some(_),
                 ..
             } => Some(node.id),
             Self::Entry {
-                content_bytes: None,
-                ..
+                text_length: None, ..
             }
             | Self::Failed(..) => None,
         }
@@ -406,7 +406,7 @@ async fn read_paths(
                 shown: path.clone(),
                 node,
                 perm: *perm,
-                content_bytes: lengths
+                text_length: lengths
                     .get(&node.id)
                     .copied()
                     .filter(|bytes| inline_fits(*bytes, inline_max)),
@@ -422,8 +422,9 @@ async fn read_paths(
 struct PrefixRow {
     #[sqlx(flatten)]
     node: NodeRow,
-    /// Byte length of the inline content; `None` for a blob file and for other nodes.
-    content_bytes: Option<i32>,
+    /// Byte length of the content; `None` for a file whose content is not text in Postgres
+    /// and for other nodes.
+    text_length: Option<i32>,
 }
 
 /// The node kinds a prefix walk returns: files, or with `include_links_and_anchors` also
@@ -486,7 +487,8 @@ async fn read_prefix(
             break;
         }
         let page = sqlx::query_as::<_, PrefixRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes
+            "SELECT {NODE_COLUMNS},
+                    octet_length({TEXT_CONTENT_SQL}) AS text_length
              FROM {NODE_FROM}
              WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = ANY($6)
                AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
@@ -563,8 +565,8 @@ async fn prefix_page_lines(
             shown,
             node: &row.node,
             perm,
-            content_bytes: row
-                .content_bytes
+            text_length: row
+                .text_length
                 .map(|bytes| usize::try_from(bytes).unwrap_or(0))
                 .filter(|bytes| inline_fits(*bytes, request.inline_max_bytes)),
         });

@@ -44,7 +44,7 @@ async fn records_changes_and_snapshots() {
             change_id,
             node_id: node,
             carrier_id,
-            content: Some("abc"),
+            content: Some(b"abc"),
             blob_sha256: None,
             content_sha256: Sha256::of(b"abc"),
             size_bytes: 3,

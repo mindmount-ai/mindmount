@@ -653,6 +653,16 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
         "text/markdown"
     );
     assert_eq!(back.text().await.unwrap(), "precious");
+    let stored = common::stored_content(&app, "/kept/back.md").await;
+    assert_eq!(
+        (
+            stored.text.as_deref(),
+            stored.bytes,
+            stored.in_object_storage
+        ),
+        (Some("precious"), None, false),
+        "the restore re-derives text from the bytes"
+    );
     assert!(ops(&changes(app.root(), "/kept/back.md", false).await).contains(&"restore"));
 }
 
@@ -1043,7 +1053,7 @@ async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
 async fn blob_snapshots_are_served_and_restored_from_their_blob() {
     let app = TestApp::spawn().await;
     let settings = TenantSettings {
-        inline_text_max_bytes: Some(8),
+        inline_max_bytes: Some(8),
         ..Default::default()
     };
     let saved = app
@@ -1094,6 +1104,75 @@ async fn blob_snapshots_are_served_and_restored_from_their_blob() {
         "the first long version"
     );
     assert_eq!(count(&app, "SELECT count(*) FROM blobs").await, 2);
+}
+
+#[tokio::test]
+async fn a_version_of_a_small_binary_file_restores_its_bytes() {
+    let app = TestApp::spawn().await;
+    let binary = [0x00_u8, 0x01, 0xff];
+    app.anchor("/kept", Some(true)).await;
+    let created = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/kept/b.bin"))
+        .body(binary.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let first_write: EntryMeta = created.json().await.unwrap();
+    app.root().seed_text("/kept/b.bin", "text").await;
+    let first = versions_at(app.root(), "/kept/b.bin")
+        .await
+        .versions
+        .last()
+        .unwrap()
+        .change_id;
+
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let snapshot_bytes: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT content FROM snapshots WHERE change_id = $1")
+            .bind(first.get())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(snapshot_bytes.as_deref(), Some(binary.as_slice()));
+
+    let old = app
+        .root()
+        .request(Method::GET, &snapshot_url("/kept/b.bin", first))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 200);
+    assert_eq!(old.bytes().await.unwrap().as_ref(), binary);
+
+    let body = RestoreRequest {
+        change_id: first,
+        path: None,
+        if_version: None,
+    };
+    let restored = restore(app.root(), &body).await;
+    assert_eq!(restored.status(), 200);
+    let restored: EntryMeta = restored.json().await.unwrap();
+    assert_eq!(restored.content_sha256, first_write.content_sha256);
+    let stored = common::stored_content(&app, "/kept/b.bin").await;
+    assert_eq!(stored.bytes.as_deref(), Some(binary.as_slice()));
+    assert_eq!(
+        stored.text, None,
+        "the restore re-derives binary from the bytes"
+    );
+    assert_eq!(
+        app.root()
+            .get_file("/kept/b.bin")
+            .await
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        binary
+    );
 }
 
 /// `GET /v1/versions` with `query`, as `actor`, read as JSON with its status.

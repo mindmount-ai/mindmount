@@ -266,7 +266,8 @@ pub struct SnapshotRow {
     #[sqlx(rename = "acl_node_id")]
     pub carrier_id: CarrierId,
     pub recorded_path: FsPath,
-    pub content: Option<String>,
+    /// The original bytes, text or binary, for content kept in Postgres.
+    pub content: Option<Vec<u8>>,
     pub blob_sha256: Option<Sha256>,
     pub content_sha256: Sha256,
     pub size_bytes: i64,
@@ -282,8 +283,9 @@ impl SnapshotRow {
 }
 
 pub const SNAPSHOT_SQL: &str = "
-SELECT s.change_id, s.node_id, s.acl_node_id, c.path AS recorded_path, s.content, s.blob_sha256,
-       s.content_sha256, s.size_bytes, n.acl_node_id AS current_acl
+SELECT s.change_id, s.node_id, s.acl_node_id, c.path AS recorded_path, s.content,
+       s.blob_sha256, s.content_sha256, s.size_bytes,
+       n.acl_node_id AS current_acl
 FROM snapshots s
 JOIN changes c ON c.tenant_id = s.tenant_id AND c.id = s.change_id
 LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
@@ -490,7 +492,7 @@ pub async fn restore(
         check_requested_path(&op.caller, path)?;
     }
     let mut tx = state.db.tenant_tx(op.tenant).await?;
-    let snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
+    let mut snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {
@@ -505,8 +507,9 @@ pub async fn restore(
             (path, precondition)
         }
     };
-    let stored = match (&snapshot.content, &snapshot.blob_sha256) {
-        (Some(text), _) => Stored::Inline(text.clone()),
+    // A snapshot keeps only the bytes: the upload rule decides again whether they are text.
+    let stored = match (snapshot.content.take(), &snapshot.blob_sha256) {
+        (Some(bytes), _) => Stored::inline(bytes),
         (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, op.tenant, sha).await?),
         (None, None) => return Err(AppError::internal("snapshot has no content")),
     };

@@ -30,7 +30,7 @@ and enforces every rule behind one HTTP API.
 
 - A multi-tenant file service. Tenants are fully isolated from each other.
 - Files, implicit folders, and admin-managed links to files and folders.
-- Text files stored inline in Postgres up to a size limit; larger or binary files in
+- Small files, text or binary, stored in Postgres up to a size limit; larger files in
   S3-compatible object storage, deduplicated by content hash.
 - Streaming upload and download with bounded server memory, whatever the file size.
 - Per-folder and per-file ACLs for users, groups, and the whole tenant, enforced inside
@@ -89,7 +89,9 @@ apps/mindmount/
 
 ### Dependencies
 
-- **PostgreSQL 17+, no extensions.** Runs on RDS, Cloud SQL, or stock Postgres.
+- **PostgreSQL 17+ built with lz4 (the official images, RDS and Cloud SQL are), no
+  extensions.** Runs on RDS, Cloud SQL, or stock Postgres. Suggested:
+  `wal_compression = lz4`.
 - **S3-compatible object storage** (AWS S3, R2, s3mock), accessed through the `object_store`
   crate behind a `BlobStore` trait.
 - **No other services.** No Redis, no queue.
@@ -195,7 +197,7 @@ that does not own the tables, so row-level security applies to it.
 CREATE TABLE tenants (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     external_id  TEXT NOT NULL UNIQUE,
-    settings     JSONB NOT NULL DEFAULT '{}',   -- inline_text_max_bytes, snapshot retention
+    settings     JSONB NOT NULL DEFAULT '{}',   -- inline_max_bytes, snapshot retention
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
@@ -217,7 +219,8 @@ CREATE TABLE nodes (
     traverse       BOOLEAN,           -- link: followed by tree/glob/grep (NOT NULL for links, default false)
     acl_node_id    UUID NOT NULL,     -- nearest ACL carrier; self if this node is a carrier
     external_key   TEXT,              -- optional client-assigned stable key
-    content        TEXT,              -- file: inline UTF-8 text
+    content_text   TEXT COMPRESSION lz4,    -- file: searchable text; the content of a small text file
+    content_bytes  BYTEA COMPRESSION lz4,   -- file: original bytes of a small binary file
     blob_sha256    BYTEA,             -- file: blob in object storage (via blobs)
     content_sha256 BYTEA,             -- file: hash of the content, inline or blob
     size_bytes     BIGINT,            -- file: exact byte size
@@ -233,13 +236,25 @@ CREATE TABLE nodes (
     FOREIGN KEY (tenant_id, target_id)   REFERENCES nodes (tenant_id, id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, acl_node_id) REFERENCES nodes (tenant_id, id),
     FOREIGN KEY (tenant_id, blob_sha256) REFERENCES blobs (tenant_id, sha256),
-    CHECK (kind <> 'file' OR (target_id IS NULL AND traverse IS NULL AND snapshots IS NULL
-           AND content_sha256 IS NOT NULL AND size_bytes IS NOT NULL
-           AND ((content IS NULL) <> (blob_sha256 IS NULL)))),
-    CHECK (kind <> 'link' OR (target_id IS NOT NULL AND traverse IS NOT NULL AND snapshots IS NULL
-           AND content IS NULL AND blob_sha256 IS NULL)),
-    CHECK (kind <> 'dir'  OR (target_id IS NULL AND traverse IS NULL
-           AND content IS NULL AND blob_sha256 IS NULL))
+    CONSTRAINT nodes_file_shape CHECK (kind <> 'file' OR (target_id IS NULL AND traverse IS NULL
+           AND snapshots IS NULL AND content_sha256 IS NOT NULL AND size_bytes IS NOT NULL)),
+    CONSTRAINT nodes_link_shape CHECK (kind <> 'link' OR (target_id IS NOT NULL
+           AND traverse IS NOT NULL AND snapshots IS NULL)),
+    CONSTRAINT nodes_dir_shape CHECK (kind <> 'dir' OR (target_id IS NULL AND traverse IS NULL)),
+    CONSTRAINT nodes_file_has_content CHECK (kind <> 'file'
+           OR (num_nonnulls(content_bytes, blob_sha256) <= 1
+               AND num_nonnulls(content_text, content_bytes, blob_sha256) >= 1)),
+    -- the one check text extraction drops, to keep extracted text beside the original bytes
+    CONSTRAINT nodes_file_text_is_alone CHECK (kind <> 'file' OR content_text IS NULL
+           OR num_nonnulls(content_bytes, blob_sha256) = 0),
+    -- text that is the content has the file's size, so extracted text cannot pose as content
+    CONSTRAINT nodes_text_content_matches_size CHECK (kind <> 'file'
+           OR content_bytes IS NOT NULL OR blob_sha256 IS NOT NULL
+           OR octet_length(content_text) = size_bytes),
+    CONSTRAINT nodes_link_has_no_content CHECK (kind <> 'link'
+           OR num_nonnulls(content_text, content_bytes, blob_sha256) = 0),
+    CONSTRAINT nodes_dir_has_no_content CHECK (kind <> 'dir'
+           OR num_nonnulls(content_text, content_bytes, blob_sha256) = 0)
 ) PARTITION BY HASH (tenant_id);
 
 CREATE UNIQUE INDEX ON nodes (tenant_id, path)
@@ -249,6 +264,12 @@ CREATE INDEX ON nodes (tenant_id, name, path);                       -- basename
 CREATE INDEX ON nodes (tenant_id, target_id) WHERE target_id IS NOT NULL;
 CREATE UNIQUE INDEX ON nodes (tenant_id, external_key) WHERE external_key IS NOT NULL;
 ```
+
+**Read rule.** A file's bytes are `content_bytes` if set, else the blob if `blob_sha256` is
+set, else `content_text`. `content_text` is the file's searchable text: today the content of a
+small text file, later also text extracted from a binary document. It is the content only
+when `content_bytes` and `blob_sha256` are both `NULL`, and the checks
+`nodes_file_has_content` and `nodes_text_content_matches_size` keep it so.
 
 There is deliberately no `(tenant_id, acl_node_id)` index. The VFS benchmarks showed it
 leads the planner into slow plans.
@@ -334,7 +355,7 @@ CREATE TABLE snapshots (
     change_id      BIGINT NOT NULL,
     node_id        UUID NOT NULL,
     acl_node_id    UUID NOT NULL,     -- carrier at snapshot time (same as the change row)
-    content        TEXT,
+    content        BYTEA COMPRESSION lz4,   -- original bytes, text or binary
     blob_sha256    BYTEA,
     content_sha256 BYTEA NOT NULL,
     size_bytes     BIGINT NOT NULL,
@@ -413,7 +434,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
 | `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. |
 | `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
-| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Blob files return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
+| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Only text carries `content`: binary files and blob files return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
 | `POST /v1/write-batch` | `{items: [{path, content, media_type, external_key, metadata, if_version}]}`: one transaction for up to 1,000 items. `content` is UTF-8 text without NUL characters, within the inline limit; larger or binary files go through `PUT`. |
 | `POST /v1/lookup` | `{node_ids[]}` or `{external_keys[]}`: paths and metadata for the nodes the caller can read. |
 
@@ -423,7 +444,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 |---|---|
 | `GET /v1/tree?path=&depth=&per_dir=&limit=` | Tree view. Defaults: depth 3, 20 entries per folder plus a "more" marker, 500 total. |
 | `POST /v1/glob` | `{path, pattern, limit}`: sorted virtual paths. |
-| `POST /v1/grep` | `{path, pattern, fixed, case_insensitive, include_glob, output: files\|lines\|count, context_lines, limit}`: streamed results with a final summary (`complete`, `truncated_reason`, `skipped_blob_files`). |
+| `POST /v1/grep` | `{path, pattern, fixed, case_insensitive, include_glob, output: files\|lines\|count, context_lines, limit}`: streamed results with a final summary (`complete`, `truncated_reason`, `skipped_files`). |
 
 ### History (`fs:read`; `restore` needs `fs:write`)
 
@@ -447,7 +468,7 @@ Every endpoint here follows "History access".
 | `DELETE /v1/acl?path=` | Stop the path being a carrier: its nodes inherit again. An anchor that has no snapshot policy and no link pointing at it is removed. |
 | `GET /v1/acl?path=` | The explicit and effective entries. |
 | `GET /v1/acl/readable-ids` | The caller's readable ACL carrier IDs, for integrators that filter their own derived data. Available with `fs:read`. `all: true` only for an ACL-bypassing token without a `paths` restriction. A restricted token gets only carriers on the way to or inside its prefixes, plus its `paths`, which integrators must also apply. |
-| `PUT /v1/tenant/settings` | Inline text limit and snapshot retention. `GET` and `PUT` answer with an `ETag` (`"settings-<16 hex>"`, from a hash of the settings); a `PUT` with `If-Match` stores only while the settings still have that tag, compared and swapped in one `UPDATE`, `412 version_conflict` otherwise. Without `If-Match` it replaces them. |
+| `PUT /v1/tenant/settings` | Inline limit and snapshot retention. `GET` and `PUT` answer with an `ETag` (`"settings-<16 hex>"`, from a hash of the settings); a `PUT` with `If-Match` stores only while the settings still have that tag, compared and swapped in one `UPDATE`, `412 version_conflict` otherwise. Without `If-Match` it replaces them. |
 
 ## Behaviour
 
@@ -495,10 +516,12 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
 ### Streaming uploads
 
 1. **Inline or blob.** The server reads up to the tenant's inline limit (default 256 KB).
-   If the stream ends there and the bytes are valid UTF-8 without a NUL byte, the file is
-   stored inline (Postgres `TEXT` cannot hold NUL).
-   Otherwise it starts an S3 multipart upload, sends the buffered prefix, and keeps
-   streaming.
+   If the stream ends there, the file is stored in Postgres (compressed by Postgres with
+   lz4), whatever its content: valid UTF-8 without a NUL byte in `content_text`, anything
+   else in `content_bytes`. Otherwise it starts an S3 multipart upload, sends the
+   buffered prefix, and keeps streaming. Every write sets one of `content_text`,
+   `content_bytes` and `blob_sha256` and clears the other two in the same statement.
+   Design: `docs/specs/2026-11-12-small-files-in-postgres.md`.
 2. **Hash while uploading.** Every chunk updates an incremental SHA-256 and fills an
    8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two parts
    are in flight.
@@ -588,8 +611,9 @@ full.
 ### Edit
 
 1. Lock the row and check `if_version`.
-2. The file must be text: inline, or a text blob of at most 5 MB, which is fetched,
-   edited and stored again.
+2. The file must be text: content in `content_text`, or a text blob of at most 5 MB, which
+   is fetched, edited and stored again. Binary content, in Postgres or S3, gives
+   `invalid_request` ("file is not UTF-8 text").
 3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
    several without `replace_all`, gives `invalid_request`.
    - The result's size is computed before replacing anything; above the edit limit (5 MB, the
@@ -727,13 +751,17 @@ access to a folder also hides its history.
   ACL filter `acl_node_id = ANY((SELECT ids FROM readable)::uuid[])` inside the scan.
 - **grep:**
   - Patterns use Rust `regex` syntax, which runs in linear time.
+  - Grep reads one SQL fragment, `SEARCHABLE_TEXT_SQL`: the file's searchable text,
+    `n.content_text`, read directly by the page query. Text extracted from documents will
+    land in that column.
   - `regex-syntax` extracts the literals every match must contain. SQL keeps only
-    candidate files containing them (`strpos(content, literal) > 0`, or a `lower(...)`
+    candidate files whose searchable text contains them (`LIKE ANY`, or a `lower(...)`
     comparison when case-insensitive), and Rust matches the candidates for the real
     result. The pre-filter never drops a true match, and only one regex engine decides.
-  - A pattern with no required literal scans every inline file in scope, within the
-    time and byte limits.
-  - Blob-stored files are counted in `skipped_blob_files` and never read.
+  - A pattern with no required literal scans every file in scope with searchable text,
+    within the time and byte limits.
+  - Files without searchable text (`content_text` is `NULL`: binary files and files in S3)
+    are counted in `skipped_files` and never read.
 - **glob:**
   - The pattern's literal prefix becomes a path range.
   - `**/name.ext` patterns use the `(tenant_id, name, path)` index.
@@ -743,7 +771,7 @@ access to a folder also hides its history.
   `SET LOCAL statement_timeout` set to the remaining time budget. A timeout ends the search
   with `truncated_reason: time` and the results found so far.
 - **Case-insensitive pre-filter.** Literals are lowercased in ASCII, and the SQL side
-  lowercases with `lower(translate(content, 'Kſ', 'ks'))`. The Kelvin sign and the long s
+  lowercases with `lower(translate(text, 'Kſ', 'ks'))`. The Kelvin sign and the long s
   are the only non-ASCII characters whose case folding is an ASCII letter, so the
   pre-filter never drops a match the Unicode-aware regex would find. A non-ASCII literal
   disables the pre-filter.
@@ -757,7 +785,8 @@ access to a folder also hides its history.
 - Resolve the path, check access, then serve.
 - Read endpoints run in a `REPEATABLE READ READ ONLY` transaction, so the metadata, ETag
   and content of a response all come from one snapshot. Readers never take locks.
-- Inline text is returned directly. A blob is streamed from S3, with `Range` support.
+- Content in Postgres, text or binary, is returned directly by the read rule, with `Range`
+  support and no presigned redirect. A blob is streamed from S3, with `Range` support.
 - Every response carries an `ETag`; `If-None-Match` returns `304`. A snapshot read's ETag
   is `"{node_id}:c{change_id}"` and honours `If-None-Match` the same way.
 - Snapshot reads (`?at_change=`) follow "History access".
@@ -793,7 +822,7 @@ All limits are configurable. Defaults:
 | Limit | Default |
 |---|---|
 | Max file size | 5 GiB |
-| Inline text (per-tenant setting) | 256 KB |
+| Inline content, text or binary (tenant setting `inline_max_bytes`) | 256 KB |
 | `edit` on a blob-stored text file | 5 MB |
 | `write-batch` | 1,000 items, 50 MB, each item ≤ the inline limit |
 | `read-batch` | 32 MB per response |

@@ -157,7 +157,7 @@ async fn retention_keeps_the_last_n_snapshots() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
     let settings = TenantSettings {
-        inline_text_max_bytes: None,
+        inline_max_bytes: None,
         snapshot_retention_days: Some(0),
         snapshot_keep_last: Some(2),
     };
@@ -187,7 +187,7 @@ async fn retention_keeps_recent_snapshots_beyond_the_last_n() {
     let app = TestApp::spawn().await;
     app.anchor("/kept", Some(true)).await;
     let settings = TenantSettings {
-        inline_text_max_bytes: None,
+        inline_max_bytes: None,
         snapshot_retention_days: Some(1),
         snapshot_keep_last: Some(1),
     };

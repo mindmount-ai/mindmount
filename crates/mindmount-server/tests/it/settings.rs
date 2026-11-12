@@ -11,7 +11,7 @@ const OVER_MAX_INLINE_SETTING: usize = 10 * 1024 * 1024;
 
 fn inline_limit(bytes: usize) -> TenantSettings {
     TenantSettings {
-        inline_text_max_bytes: Some(bytes),
+        inline_max_bytes: Some(bytes),
         snapshot_retention_days: None,
         snapshot_keep_last: None,
     }
@@ -39,7 +39,7 @@ async fn admin_sets_inline_limit_and_writes_follow_it() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(stored_settings(&app).await.inline_text_max_bytes, Some(10));
+    assert_eq!(stored_settings(&app).await.inline_max_bytes, Some(10));
 
     app.root()
         .seed_text("/long.md", "more than ten bytes")
@@ -52,6 +52,36 @@ async fn admin_sets_inline_limit_and_writes_follow_it() {
             .await
             .unwrap();
     assert!(is_blob);
+}
+
+async fn put_settings_json(app: &TestApp, body: serde_json::Value) -> reqwest::Response {
+    app.root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_inline_limit_is_named_inline_max_bytes_and_capped_at_the_ceiling() {
+    let app = TestApp::spawn().await;
+    let accepted = put_settings_json(&app, serde_json::json!({ "inline_max_bytes": 1024 })).await;
+    assert_eq!(accepted.status(), 200);
+
+    let over = put_settings_json(
+        &app,
+        serde_json::json!({ "inline_max_bytes": 1024 * 1024 + 1 }),
+    )
+    .await;
+    let error = common::assert_refused(over, 400, ErrorCode::InvalidRequest).await;
+    assert!(
+        error
+            .message
+            .contains("inline_max_bytes must be at most 1048576"),
+        "{}",
+        error.message
+    );
 }
 
 #[tokio::test]
@@ -79,7 +109,7 @@ async fn settings_need_valid_values() {
     let typo = app
         .root()
         .request(Method::PUT, "/v1/tenant/settings")
-        .json(&serde_json::json!({ "inline_text_max_byte": 10 }))
+        .json(&serde_json::json!({ "inline_max_byte": 10 }))
         .send()
         .await
         .unwrap();
@@ -94,7 +124,7 @@ async fn unset_settings_read_back_as_null_and_a_put_replaces_them() {
     assert_eq!(stored_settings(&app).await, TenantSettings::default());
 
     let full = TenantSettings {
-        inline_text_max_bytes: Some(10),
+        inline_max_bytes: Some(10),
         snapshot_retention_days: Some(7),
         snapshot_keep_last: Some(3),
     };
@@ -149,7 +179,7 @@ async fn tenant_settings_need_a_token_whose_paths_cover_the_root() {
 async fn a_settings_change_is_logged() {
     let app = TestApp::spawn().await;
     let change = TenantSettings {
-        inline_text_max_bytes: None,
+        inline_max_bytes: None,
         snapshot_retention_days: None,
         snapshot_keep_last: Some(3),
     };

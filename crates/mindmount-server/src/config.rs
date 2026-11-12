@@ -523,24 +523,24 @@ impl MetadataLimits {
     }
 }
 
-/// Defaults for a tenant's settings, and the ceiling a tenant may raise its inline text
+/// Defaults for a tenant's settings, and the ceiling a tenant may raise its inline
 /// threshold to.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct TenantDefaults {
-    pub inline_text_max_bytes: usize,
+    pub inline_max_bytes: usize,
     pub snapshot_retention_days: u32,
     pub snapshot_keep_last: u32,
-    pub max_inline_text_setting: usize,
+    pub max_inline_setting: usize,
 }
 
 impl Default for TenantDefaults {
     fn default() -> Self {
         Self {
-            inline_text_max_bytes: 256 * KIB,
+            inline_max_bytes: 256 * KIB,
             snapshot_retention_days: 90,
             snapshot_keep_last: 20,
-            max_inline_text_setting: MIB,
+            max_inline_setting: MIB,
         }
     }
 }
@@ -549,10 +549,7 @@ impl TenantDefaults {
     fn positive_limits(&self) -> [NamedLimit; 2] {
         [
             ("snapshot_keep_last", u64::from(self.snapshot_keep_last)),
-            (
-                "max_inline_text_setting",
-                widen(self.max_inline_text_setting),
-            ),
+            ("max_inline_setting", widen(self.max_inline_setting)),
         ]
     }
 
@@ -767,7 +764,7 @@ mod tests {
             jail.create_file("mindmount.toml", MINIMAL)?;
             let config = Config::load(Some(Path::new("mindmount.toml")))?;
             assert_eq!(config.auth.mode, AuthMode::Jwt);
-            assert_eq!(config.limits.tenant_defaults.inline_text_max_bytes, 262_144);
+            assert_eq!(config.limits.tenant_defaults.inline_max_bytes, 262_144);
             assert_eq!(config.limits.upload.max_file_bytes, 5 * 1024 * 1024 * 1024);
             assert_eq!(config.blobs.prefix, "mindmount");
             assert_eq!(config.listen_addr.port(), 7070);
@@ -798,7 +795,7 @@ mod tests {
     fn every_limits_env_key_sets_its_field() {
         const KEYS: [&str; 39] = [
             "max_file_bytes",
-            "inline_text_max_bytes",
+            "inline_max_bytes",
             "edit_blob_max_bytes",
             "write_batch_max_items",
             "write_batch_max_bytes",
@@ -813,7 +810,7 @@ mod tests {
             "presign_ttl_secs",
             "snapshot_retention_days",
             "snapshot_keep_last",
-            "max_inline_text_setting",
+            "max_inline_setting",
             "metadata_max_bytes",
             "batch_max_paths",
             "search_link_depth",
@@ -846,7 +843,7 @@ mod tests {
             }
             let limits = Config::load(Some(Path::new("mindmount.toml")))?.limits;
             assert_eq!(limits.upload.max_file_bytes, 101);
-            assert_eq!(limits.tenant_defaults.inline_text_max_bytes, 102);
+            assert_eq!(limits.tenant_defaults.inline_max_bytes, 102);
             assert_eq!(limits.upload.edit_blob_max_bytes, 103);
             assert_eq!(limits.batch.write_batch_max_items, 104);
             assert_eq!(limits.batch.write_batch_max_bytes, 105);
@@ -861,7 +858,7 @@ mod tests {
             assert_eq!(limits.upload.presign_ttl, Duration::from_secs(114));
             assert_eq!(limits.tenant_defaults.snapshot_retention_days, 115);
             assert_eq!(limits.tenant_defaults.snapshot_keep_last, 116);
-            assert_eq!(limits.tenant_defaults.max_inline_text_setting, 117);
+            assert_eq!(limits.tenant_defaults.max_inline_setting, 117);
             assert_eq!(limits.metadata.metadata_max_bytes, 118);
             assert_eq!(limits.batch.batch_max_paths, 119);
             assert_eq!(limits.search.search_link_depth, 120);
@@ -936,7 +933,7 @@ mod tests {
             "grep_max_scan_bytes",
             "metadata_max_bytes",
             "snapshot_keep_last",
-            "max_inline_text_setting",
+            "max_inline_setting",
             "db_max_connections",
         ];
         for limit in POSITIVE {

@@ -73,7 +73,7 @@ async fn a_failing_query_names_the_store_function_that_ran_it() {
 async fn a_bad_stored_path_is_an_internal_error_at_load() {
     let app = TestApp::spawn().await;
     app.owner_sql(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256, size_bytes, created_by, modified_by)
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content_text, content_sha256, size_bytes, created_by, modified_by)
          SELECT $1, 'no-leading-slash', 'file', acl_node_id, 'bad:1', 'x', sha256('x'::bytea), 1, 't', 't'
          FROM nodes WHERE tenant_id = $1 AND path = '/'",
     )

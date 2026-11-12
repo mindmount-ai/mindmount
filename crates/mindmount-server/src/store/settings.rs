@@ -25,12 +25,12 @@ pub trait ValidateSettings {
 impl ValidateSettings for TenantSettings {
     fn validate(&self, defaults: &TenantDefaults) -> AppResult<()> {
         if self
-            .inline_text_max_bytes
-            .is_some_and(|bytes| bytes > defaults.max_inline_text_setting)
+            .inline_max_bytes
+            .is_some_and(|bytes| bytes > defaults.max_inline_setting)
         {
             return Err(AppError::invalid_request(format!(
-                "inline_text_max_bytes must be at most {}",
-                defaults.max_inline_text_setting
+                "inline_max_bytes must be at most {}",
+                defaults.max_inline_setting
             )));
         }
         if self

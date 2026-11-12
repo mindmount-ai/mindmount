@@ -17,7 +17,7 @@ use crate::types::{ChangeOp, EntryMeta, NodeKind};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantSettings {
-    pub inline_text_max_bytes: Option<usize>,
+    pub inline_max_bytes: Option<usize>,
     pub snapshot_retention_days: Option<u32>,
     pub snapshot_keep_last: Option<u32>,
 }
@@ -405,8 +405,9 @@ impl TreeResponse {
     }
 }
 
-/// Searches the inline files under `path`. Results come in search-scope order (the root
-/// folder, then each followed link), and in path order within a scope.
+/// Searches the files with searchable text (text content kept in Postgres) under `path`;
+/// binary files and files in S3 are skipped and counted. Results come in search-scope order
+/// (the root folder, then each followed link), and in path order within a scope.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -449,7 +450,7 @@ pub enum GrepLine {
     Summary {
         complete: bool,
         truncated_reason: Option<TruncatedReason>,
-        skipped_blob_files: u64,
+        skipped_files: u64,
         files_scanned: u64,
     },
 }
@@ -458,13 +459,13 @@ impl GrepLine {
     /// The last line; `complete` is derived from `truncated_reason`, so build it here.
     pub fn summary(
         truncated_reason: Option<TruncatedReason>,
-        skipped_blob_files: u64,
+        skipped_files: u64,
         files_scanned: u64,
     ) -> Self {
         Self::Summary {
             complete: truncated_reason.is_none(),
             truncated_reason,
-            skipped_blob_files,
+            skipped_files,
             files_scanned,
         }
     }
@@ -683,7 +684,7 @@ mod tests {
                 "type": "summary",
                 "complete": true,
                 "truncated_reason": null,
-                "skipped_blob_files": 2,
+                "skipped_files": 2,
                 "files_scanned": 7
             })
         );

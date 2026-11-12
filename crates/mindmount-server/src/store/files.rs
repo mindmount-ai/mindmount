@@ -17,22 +17,58 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
-pub const READ_CONTENT_SQL: &str = "SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2";
+pub const READ_CONTENT_SQL: &str =
+    "SELECT content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
 
+/// The file's content when it is text, as opposed to its searchable text: by the read rule,
+/// `content_text` is the content only when `content_bytes` and `blob_sha256` are both `NULL`.
+/// `NULL` for any other row, so text extracted from a document never passes as its content.
+/// Reads `n`, the `nodes` row.
+pub const TEXT_CONTENT_SQL: &str =
+    "CASE WHEN n.content_bytes IS NULL AND n.blob_sha256 IS NULL THEN n.content_text END";
+
+/// A file's content kept in Postgres: the original bytes of a binary file, or the text of a
+/// text file.
+#[derive(Debug)]
+pub enum InlineContent {
+    Bytes(Vec<u8>),
+    Text(String),
+}
+
+impl InlineContent {
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Text(text) => text.into_bytes(),
+        }
+    }
+}
+
+/// The content of a file kept in Postgres (`blob_sha256` is `NULL`), by the read rule: a
+/// file's bytes are `content_bytes` if set, else the S3 blob if `blob_sha256` is set, else
+/// `content_text`. `content_text` is the file's searchable text, which is its content only
+/// when the other two are `NULL`; text extracted from a document never reaches a reader
+/// through here, because such a file always has `content_bytes` or a blob.
 pub async fn read_inline_content(
     conn: &mut PgConnection,
     tenant: TenantId,
     node_id: NodeId,
-) -> AppResult<String> {
-    sqlx::query_scalar(READ_CONTENT_SQL)
+) -> AppResult<InlineContent> {
+    let (bytes, text): (Option<Vec<u8>>, Option<String>) = sqlx::query_as(READ_CONTENT_SQL)
         .bind(tenant)
         .bind(node_id)
         .fetch_one(&mut *conn)
         .await
-        .db("read_inline_content")
+        .db("read_inline_content")?;
+    match (bytes, text) {
+        (Some(bytes), _) => Ok(InlineContent::Bytes(bytes)),
+        (None, Some(text)) => Ok(InlineContent::Text(text)),
+        (None, None) => Err(AppError::internal("file row has no content in Postgres")),
+    }
 }
 
-/// Current content as text: inline, or a UTF-8 blob no larger than `max_blob_bytes`.
+/// Current content as text: text kept in Postgres, or a UTF-8 blob no larger than
+/// `max_blob_bytes`.
 pub async fn read_text(
     state: &AppState,
     conn: &mut PgConnection,
@@ -41,7 +77,10 @@ pub async fn read_text(
     max_blob_bytes: u64,
 ) -> AppResult<String> {
     let Some(sha) = &node.blob_sha256 else {
-        return read_inline_content(conn, tenant, node.id).await;
+        return match read_inline_content(conn, tenant, node.id).await? {
+            InlineContent::Text(text) => Ok(text),
+            InlineContent::Bytes(_) => Err(AppError::invalid_request("file is not UTF-8 text")),
+        };
     };
     if node.size() > max_blob_bytes {
         return Err(AppError::too_large(format!(

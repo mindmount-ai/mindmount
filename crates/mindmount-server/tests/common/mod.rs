@@ -23,7 +23,7 @@ use uuid::Uuid;
 pub use mindmount_testkit::{ADMIN_SCOPES, JwtIssuer, READ_WRITE_SCOPES, TestServer, env, p};
 
 /// Owner SQL runs one statement or one transaction at a time.
-const OWNER_POOL_MAX_CONNECTIONS: u32 = 1;
+pub const OWNER_POOL_MAX_CONNECTIONS: u32 = 1;
 
 pub async fn app_pool() -> PgPool {
     PgPool::connect(&env().app_db_url).await.expect("app pool")
@@ -292,7 +292,7 @@ impl TestApp {
     pub async fn db_insert_file(&self, path: &str) {
         let tenant = self.tenant_id().await;
         sqlx::query(
-            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
+            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_sha256, size_bytes, created_by, modified_by)
              SELECT $1, $2, 'file', acl_node_id, 'x', sha256('x'::bytea), 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
         )
         .bind(tenant)
@@ -409,6 +409,34 @@ pub async fn count(app: &TestApp, sql: &'static str) -> i64 {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap()
+}
+
+/// Where a file's current content lives, read from its row.
+#[derive(Debug)]
+pub struct StoredContent {
+    /// `content_text`: the content of a text file kept in Postgres.
+    pub text: Option<String>,
+    /// `content_bytes`: the bytes of a binary file kept in Postgres.
+    pub bytes: Option<Vec<u8>>,
+    pub in_object_storage: bool,
+}
+
+/// The storage columns of the file at `path`, read under row-level security.
+pub async fn stored_content(app: &TestApp, path: &str) -> StoredContent {
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let (text, bytes, in_object_storage) = sqlx::query_as(
+        "SELECT content_text, content_bytes, blob_sha256 IS NOT NULL FROM nodes WHERE path = $1",
+    )
+    .bind(path)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    StoredContent {
+        text,
+        bytes,
+        in_object_storage,
+    }
 }
 
 /// Invariant 6: every node's `acl_node_id` is itself (a carrier) or its deepest carrier

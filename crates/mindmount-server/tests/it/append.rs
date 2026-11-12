@@ -4,6 +4,7 @@
 use crate::common;
 
 use common::{Actor, TestApp, count, etag_of};
+use mindmount_proto::api::TenantSettings;
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ETag, Version};
 use mindmount_proto::types::EntryMeta;
@@ -52,7 +53,7 @@ async fn appending_extends_inline_text() {
     assert_eq!(
         count(
             &app,
-            "SELECT count(*) FROM nodes WHERE path = '/log.md' AND content IS NOT NULL"
+            "SELECT count(*) FROM nodes WHERE path = '/log.md' AND content_text IS NOT NULL"
         )
         .await,
         1
@@ -60,7 +61,7 @@ async fn appending_extends_inline_text() {
 }
 
 #[tokio::test]
-async fn appending_past_the_inline_limit_or_a_nul_byte_makes_a_blob() {
+async fn appending_past_the_inline_limit_makes_a_blob() {
     let app = TestApp::spawn().await;
     let big = "x".repeat(250 * 1024);
     let etag = etag_of(&app.root().put_text("/big.md", &big).await);
@@ -75,7 +76,16 @@ async fn appending_past_the_inline_limit_or_a_nul_byte_makes_a_blob() {
     let body = app.root().get_file("/big.md").await.text().await.unwrap();
     assert_eq!(body.len(), 260 * 1024);
     assert!(body.ends_with('y'));
+    assert!(
+        common::stored_content(&app, "/big.md")
+            .await
+            .in_object_storage
+    );
+}
 
+#[tokio::test]
+async fn appending_a_nul_byte_keeps_a_small_file_in_postgres_as_binary() {
+    let app = TestApp::spawn().await;
     let etag = etag_of(&app.root().put_text("/nul.md", "text").await);
     assert_eq!(
         append(&app.root(), "/nul.md", Some(etag.as_str()), vec![0u8])
@@ -83,10 +93,56 @@ async fn appending_past_the_inline_limit_or_a_nul_byte_makes_a_blob() {
             .status(),
         200
     );
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE path IN ('/big.md', '/nul.md') AND blob_sha256 IS NOT NULL").await,
-        2
+    let stored = common::stored_content(&app, "/nul.md").await;
+    assert!(!stored.in_object_storage);
+    assert_eq!(stored.text, None);
+    assert_eq!(stored.bytes.as_deref(), Some(b"text\0".as_slice()));
+}
+
+#[tokio::test]
+async fn appending_to_a_small_binary_file_moves_it_to_s3_past_the_limit() {
+    let app = TestApp::spawn().await;
+    let settings = TenantSettings {
+        inline_max_bytes: Some(8),
+        ..Default::default()
+    };
+    let saved = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+
+    let etag = etag_of(
+        &app.root()
+            .request(Method::PUT, &Actor::file_url("/b.bin"))
+            .body(vec![0xff_u8; 4])
+            .send()
+            .await
+            .unwrap(),
     );
+    let appended = append(&app.root(), "/b.bin", Some(etag.as_str()), vec![0xfe_u8; 4]).await;
+    assert_eq!(appended.status(), 200);
+    let stored = common::stored_content(&app, "/b.bin").await;
+    assert!(!stored.in_object_storage);
+    assert_eq!(stored.text, None);
+    assert_eq!(stored.bytes.map(|bytes| bytes.len()), Some(8));
+
+    let etag = etag_of(&appended);
+    let appended = append(&app.root(), "/b.bin", Some(etag.as_str()), vec![0xfd_u8]).await;
+    assert_eq!(appended.status(), 200);
+    let stored = common::stored_content(&app, "/b.bin").await;
+    assert!(stored.in_object_storage);
+    assert_eq!(stored.text, None);
+    assert_eq!(stored.bytes, None);
+
+    let mut expected = vec![0xff_u8; 4];
+    expected.extend([0xfe; 4]);
+    expected.push(0xfd);
+    let read = app.root().get_file("/b.bin").await.bytes().await.unwrap();
+    assert_eq!(read.as_ref(), expected.as_slice());
 }
 
 async fn put_blob(app: &TestApp, path: &str) -> ETag {

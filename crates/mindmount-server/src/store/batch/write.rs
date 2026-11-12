@@ -44,6 +44,8 @@ fn validate_item(item: &WriteBatchItem, limits: &Limits, inline_max: usize) -> A
             "item content exceeds {inline_max} bytes; use PUT"
         )));
     }
+    // Batch items are stored as text in `content_text`, and a Postgres `TEXT` value never
+    // holds NUL; content with NUL is binary and goes through `PUT`.
     if item.content.contains('\0') {
         return Err(AppError::invalid_request(
             "item content must not contain NUL characters; use PUT",
@@ -99,7 +101,7 @@ pub async fn write_batch(
     items: &[WriteBatchItem],
 ) -> AppResult<Vec<EntryMeta>> {
     let limits = &state.config.limits;
-    let inline_max = state.settings(op.tenant).await?.inline_text_max_bytes;
+    let inline_max = state.settings(op.tenant).await?.inline_max_bytes;
     validate_items(items, limits, inline_max)?;
     let paths: Vec<FsPath> = items.iter().map(|item| item.path.clone()).collect();
 
@@ -404,7 +406,8 @@ async fn apply_updates(
         .map(|p| p.item.external_key.as_deref())
         .collect();
     sqlx::query(
-        "UPDATE nodes n SET content = u.content, blob_sha256 = NULL, content_sha256 = u.sha,
+        "UPDATE nodes n SET content_text = u.content, content_bytes = NULL,
+                blob_sha256 = NULL, content_sha256 = u.sha,
                 size_bytes = u.size, media_type = coalesce(u.media, n.media_type),
                 metadata = coalesce(u.meta, n.metadata), external_key = coalesce(u.ekey, n.external_key),
                 version = n.version + 1, modified_by = $9, modified_at = now()
@@ -453,8 +456,8 @@ async fn apply_inserts(
         .collect();
     let rows: Vec<(String, NodeId)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "INSERT INTO nodes ({NEW_FILE_COLUMNS})
-         SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, NULL::bytea, u.sha, u.size, u.media,
-                coalesce(u.meta, '{{}}'::jsonb), $10, $10
+         SELECT $1, u.path, 'file', u.acl, u.ekey, u.content, NULL::bytea,
+                NULL::bytea, u.sha, u.size, u.media, coalesce(u.meta, '{{}}'::jsonb), $10, $10
          FROM unnest($2::text[], $3::uuid[], $4::text[], $5::bytea[], $6::bigint[], $7::text[],
                      $8::jsonb[], $9::text[]) AS u(path, acl, content, sha, size, media, meta, ekey)
          RETURNING path, id"
@@ -514,7 +517,7 @@ async fn record_batch(
             change_id,
             node_id: *id,
             carrier_id: batch_row(nodes, id)?.carrier_id,
-            content: Some(&p.item.content),
+            content: Some(p.item.content.as_bytes()),
             blob_sha256: None,
             content_sha256: p.sha,
             size_bytes: p.size,

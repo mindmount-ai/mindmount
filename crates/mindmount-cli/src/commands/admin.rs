@@ -312,13 +312,13 @@ mod tests {
     #[test]
     fn settings_get_lists_the_three_keys_in_order() {
         let settings = TenantSettings {
-            inline_text_max_bytes: Some(1024),
+            inline_max_bytes: Some(1024),
             snapshot_retention_days: None,
             snapshot_keep_last: Some(5),
         };
         assert_eq!(
             crate::output::tests::printed(false, &settings),
-            "inline_text_max_bytes\t1024\nsnapshot_retention_days\tdefault\nsnapshot_keep_last\t5\n"
+            "inline_max_bytes\t1024\nsnapshot_retention_days\tdefault\nsnapshot_keep_last\t5\n"
         );
     }
 
@@ -347,7 +347,7 @@ mod tests {
         assert_json_round_trip::<TenantSettings>(
             "settings get, settings set",
             json!({
-                "inline_text_max_bytes": 1024,
+                "inline_max_bytes": 1024,
                 "snapshot_retention_days": 30,
                 "snapshot_keep_last": 5
             }),

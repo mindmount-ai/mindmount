@@ -22,6 +22,7 @@ const SEEDED_FILES: i64 = 110_000;
 const NEIGHBOURS: i64 = 20;
 const FILES_PER_NEIGHBOUR: i64 = 5_000;
 const POINT_SAMPLES: usize = 200;
+const SMALL_BINARY_BYTES: usize = 4 * 1024;
 const LIST_SAMPLES: usize = 50;
 const GREP_SAMPLES: usize = 5;
 const WARM_UP_WAVES: usize = 3;
@@ -38,18 +39,18 @@ const TENANT: &str = "(SELECT $1::uuid AS t)";
 const NEIGHBOUR_TENANTS: &str =
     "(SELECT tenant_id AS t FROM nodes WHERE tenant_id <> $1 AND path = '/')";
 
-/// `files` inline files of 1,320 bytes per tenant in `tenants` (a subquery with column `t`),
+/// `files` inline files of about 1,320 bytes per tenant in `tenants` (a subquery with column `t`),
 /// five per folder under `/kb/companies`; every 500th one contains "pricing tiers".
 fn seed_files_sql(tenants: &str, files: i64) -> String {
     format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256,
-                            size_bytes, created_by, modified_by)
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text,
+                            content_sha256, size_bytes, created_by, modified_by)
          SELECT st.t, '/kb/companies/c' || (i / 5) || '/doc' || i || '.md', 'file',
                 (SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/'),
-                repeat(md5(i::text) || ' ', 40)
-                    || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END,
-                sha256(int8send(i)), 1320, 's', 's'
-         FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
+                f.body, sha256(int8send(i)), octet_length(f.body), 's', 's'
+         FROM {tenants} st CROSS JOIN generate_series(1, {files}) i
+              CROSS JOIN LATERAL (SELECT repeat(md5(i::text) || ' ', 40)
+                  || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END AS body) f"
     )
 }
 
@@ -263,6 +264,19 @@ async fn server_side_targets() {
         app.root()
             .request(Method::GET, &Actor::file_url(&doc_path(i)))
     };
+    let small_binary = vec![0xff_u8; SMALL_BINARY_BYTES];
+    let binary_path = |prefix: &str, i: usize| Actor::file_url(&format!("/bin/{prefix}{i}.bin"));
+    let binary_write_request = |i: usize| {
+        app.root()
+            .request(Method::PUT, &binary_path("b", i))
+            .body(small_binary.clone())
+    };
+    let binary_warm_up_write = |i: usize| {
+        app.root()
+            .request(Method::PUT, &binary_path("w", i))
+            .body(small_binary.clone())
+    };
+    let binary_read_request = |i: usize| app.root().request(Method::GET, &binary_path("b", i));
     let list_request = |_: usize| {
         app.root()
             .request(Method::GET, "/v1/list")
@@ -293,7 +307,13 @@ async fn server_side_targets() {
     ];
     warm_up(
         &app,
-        &[&stat_request, &read_request, &list_request, &grep_request],
+        &[
+            &stat_request,
+            &read_request,
+            &list_request,
+            &grep_request,
+            &binary_warm_up_write,
+        ],
     )
     .await;
     for path_of in [shallow_batch_path, deep_batch_path] {
@@ -302,6 +322,8 @@ async fn server_side_targets() {
 
     let mut stat = time(&app, build(POINT_SAMPLES, stat_request)).await;
     let mut read = time(&app, build(POINT_SAMPLES, read_request)).await;
+    let mut binary_writes = time(&app, build(POINT_SAMPLES, binary_write_request)).await;
+    let mut binary_reads = time(&app, build(POINT_SAMPLES, binary_read_request)).await;
     let mut list = time(&app, build(LIST_SAMPLES, list_request)).await;
     let mut grep_runs = time(&app, build(GREP_SAMPLES, grep_request)).await;
     let mut shallow_batches = time(
@@ -349,6 +371,16 @@ async fn server_side_targets() {
             "write-batch 1000 deep",
             percentile(&mut deep_batches, 0.5),
             percentile(&mut deep_batches, 0.99),
+        ),
+        (
+            "small binary write (4 KiB)",
+            percentile(&mut binary_writes, 0.5),
+            percentile(&mut binary_writes, 0.99),
+        ),
+        (
+            "small binary read (4 KiB)",
+            percentile(&mut binary_reads, 0.5),
+            percentile(&mut binary_reads, 0.99),
         ),
     ];
     println!("{:<34} {:>10} {:>10}", "operation", "p50", "p99");

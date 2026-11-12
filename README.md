@@ -145,6 +145,14 @@ another admin changed the settings in between, it reads them again and re-applie
 (up to 3 times), so neither change is lost. Tenant settings need an `fs:admin` token without
 `paths`, or with `/` among them.
 
+The tenant settings:
+
+- `inline_max_bytes`: files whose body ends within this many bytes are stored in Postgres.
+  Default 256 KiB, at most the server's `max_inline_setting` (1 MiB). A change applies to new
+  writes only.
+- `snapshot_retention_days`: how many days snapshots are kept.
+- `snapshot_keep_last`: how many of the latest snapshots are kept per file.
+
 An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id>` or
 `tenant:*`, the access is `r` or `rw`. For example `user:bob=rw`, `group:eng=r`,
 `tenant:*=rw`. Anything else is a usage error before any request.
@@ -215,8 +223,9 @@ Conditional and retried requests:
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's
-  `next_cursor`), caps inline content with `inline_max_bytes` (`0`: metadata only), and with
-  `include_links_and_anchors` also returns links and readable anchors. A prefix read stops at
+  `next_cursor`), caps inline content with the read-batch field `inline_max_bytes` (`0`: metadata only),
+  and with `include_links_and_anchors` also returns links and readable anchors. Only text files carry
+  `content`; binary files, in Postgres or S3, return metadata only. A prefix read stops at
   the search time budget (`limits.search_time_budget_ms`) with `complete: false`, or answers
   `503` if it found nothing to return yet.
 - `GET /v1/versions` pages with `limit` (100, at most 1000) and `cursor`; keep following
@@ -257,6 +266,10 @@ The server image runs as the non-root uid/gid 10001, so bind-mounted config and 
 readable by it.
 
 ## Production setup
+
+Postgres 17+ built with lz4 (the official images, RDS and Cloud SQL are): file content kept in
+Postgres is compressed with lz4. Suggested: `wal_compression = lz4`, a Postgres setting that
+compresses full-page images in the write-ahead log.
 
 1. **Database roles.** Run migrations as an owner role:
    `mindmount migrate --database-url postgres://owner@…`. The migration creates the

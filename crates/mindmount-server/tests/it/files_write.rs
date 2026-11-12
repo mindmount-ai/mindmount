@@ -1,5 +1,6 @@
 use crate::common;
 
+use mindmount_proto::api::{GrepLine, GrepOutput, GrepRequest, TenantSettings};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::Version;
 use mindmount_proto::wire::{
@@ -206,6 +207,117 @@ async fn binary_content_is_stored_once_per_hash() {
         .await,
         2
     );
+}
+
+#[tokio::test]
+async fn an_empty_file_is_stored_as_text() {
+    let app = TestApp::spawn().await;
+    let response = app.root().put_text("/empty.md", "").await;
+    assert_eq!(response.status(), 201);
+    let stored = common::stored_content(&app, "/empty.md").await;
+    assert_eq!(stored.text.as_deref(), Some(""));
+    assert_eq!(stored.bytes, None);
+    assert!(!stored.in_object_storage);
+}
+
+/// The paths a grep for `pattern` under `/` matches, and its count of skipped files.
+async fn grep_root(app: &TestApp, pattern: &str) -> (Vec<String>, u64) {
+    let request = GrepRequest {
+        path: common::p("/"),
+        pattern: pattern.into(),
+        fixed: true,
+        case_insensitive: false,
+        include_glob: None,
+        output: GrepOutput::Files,
+        context_lines: 0,
+        limit: None,
+    };
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/grep")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut paths = Vec::new();
+    let mut skipped = None;
+    for line in response.text().await.unwrap().lines() {
+        match serde_json::from_str(line).unwrap() {
+            GrepLine::File { path, .. } => paths.push(path.to_string()),
+            GrepLine::Summary { skipped_files, .. } => skipped = Some(skipped_files),
+            other => panic!("unexpected grep line {other:?}"),
+        }
+    }
+    (paths, skipped.expect("grep ends with a summary"))
+}
+
+/// The storage column a write is expected to land in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Column {
+    Text,
+    Bytes,
+    Blob,
+}
+
+#[tokio::test]
+async fn the_storage_column_follows_each_write() {
+    const INLINE_LIMIT: usize = 16;
+    let app = TestApp::spawn().await;
+    let settings = TenantSettings {
+        inline_max_bytes: Some(INLINE_LIMIT),
+        ..Default::default()
+    };
+    let saved = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
+    let binary_needle = [0xff, b'n', b'e', b'e', b'd', b'l', b'e'];
+    let large_needle = format!("needle{}", "x".repeat(INLINE_LIMIT));
+    let writes: [(&[u8], Column); 5] = [
+        (b"needle", Column::Text),
+        (&binary_needle, Column::Bytes),
+        (b"needle", Column::Text),
+        (large_needle.as_bytes(), Column::Blob),
+        (b"needle", Column::Text),
+    ];
+    for (body, column) in writes {
+        let response = app
+            .root()
+            .request(Method::PUT, &Actor::file_url("/k.dat"))
+            .body(body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let stored = common::stored_content(&app, "/k.dat").await;
+        let in_text = stored.text.as_deref().map(str::as_bytes);
+        let in_bytes = stored.bytes.as_deref();
+        match column {
+            Column::Text => assert_eq!(
+                (in_text, in_bytes, stored.in_object_storage),
+                (Some(body), None, false)
+            ),
+            Column::Bytes => assert_eq!(
+                (in_text, in_bytes, stored.in_object_storage),
+                (None, Some(body), false)
+            ),
+            Column::Blob => assert_eq!(
+                (in_text, in_bytes, stored.in_object_storage),
+                (None, None, true)
+            ),
+        }
+        let expected = if column == Column::Text {
+            (vec!["/k.dat".to_owned()], 0)
+        } else {
+            (vec![], 1)
+        };
+        assert_eq!(grep_root(&app, "needle").await, expected, "{column:?}");
+    }
 }
 
 #[tokio::test]
@@ -483,8 +595,8 @@ async fn a_write_with_an_if_none_match_tag_or_both_conditions_is_refused() {
     );
 }
 
-/// A body with a NUL byte, which `TEXT` cannot hold, so it always goes to object storage.
-const BLOB_BODY: &[u8] = b"blob\0content";
+/// A body over the default inline limit, so it always goes to object storage.
+const BLOB_BODY: &[u8] = &[0xff; 256 * 1024 + 1];
 
 /// Every object stored under the app's tenant, however new.
 async fn stored_objects(app: &TestApp) -> Vec<BlobKey> {

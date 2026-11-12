@@ -13,8 +13,28 @@ use crate::store::ids::{Sha256, TenantId};
 
 #[derive(Debug)]
 pub enum Stored {
-    Inline(String),
+    /// Text kept in Postgres (`content_text`): UTF-8 without a NUL byte.
+    Text(String),
+    /// Any other content kept in Postgres (`content_bytes`).
+    Bytes(Bytes),
+    /// Content in object storage (`blob_sha256`).
     Blob(BlobKey),
+}
+
+impl Stored {
+    /// The upload rule for a body within the inline limit: text is valid UTF-8 without a NUL
+    /// byte, which is what a Postgres `TEXT` column accepts, so grep, edit and read-batch can
+    /// read it as a string; anything else is kept as bytes. Upload and restore both decide
+    /// here, so the two never disagree.
+    pub fn inline(bytes: Vec<u8>) -> Self {
+        if bytes.contains(&NUL) {
+            return Self::Bytes(Bytes::from(bytes));
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::Text(text),
+            Err(not_utf8) => Self::Bytes(Bytes::from(not_utf8.into_bytes())),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -69,7 +89,6 @@ impl Progress {
     }
 }
 
-/// Valid UTF-8, but PostgreSQL `TEXT` cannot store it, so such content goes to a blob.
 const NUL: u8 = 0;
 
 /// A body that broke off mid-upload is the client's fault. A caller maps its client body
@@ -87,11 +106,12 @@ fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
     }
 }
 
-/// Buffers at most `inline_max` bytes. If the body ends within that and is UTF-8 without a
-/// NUL byte, it is stored inline. Otherwise the buffered prefix and the rest of the stream go to object
-/// storage, hashed chunk by chunk. On an error while uploading, the multipart upload is
-/// aborted. A failed `finish`, a failed abort, or a cancelled request leaves it to the bucket's
-/// abort-incomplete-uploads lifecycle rule (`migrate --s3-lifecycle`).
+/// Buffers at most `inline_max` bytes. A body that ends within that is stored in Postgres,
+/// whatever its content, as text or bytes by the upload rule (`Stored::inline`). Otherwise
+/// the buffered prefix and the rest of the stream go to object storage, hashed chunk by chunk.
+/// On an error while uploading, the multipart upload is aborted. A failed `finish`, a failed
+/// abort, or a cancelled request leaves it to the bucket's abort-incomplete-uploads lifecycle
+/// rule (`migrate --s3-lifecycle`).
 pub async fn ingest<S>(
     mut body: S,
     blobs: &dyn BlobStore,
@@ -121,19 +141,14 @@ where
         head.extend_from_slice(&chunk);
     }
 
-    if overflow.is_none() && !head.contains(&NUL) {
-        match String::from_utf8(head) {
-            Ok(text) => {
-                let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
-                verify_digest(&sha256, expected_sha256)?;
-                return Ok(Ingested {
-                    stored: Stored::Inline(text),
-                    sha256,
-                    size: progress.size,
-                });
-            }
-            Err(not_utf8) => head = not_utf8.into_bytes(),
-        }
+    if overflow.is_none() {
+        let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
+        verify_digest(&sha256, expected_sha256)?;
+        return Ok(Ingested {
+            stored: Stored::inline(head),
+            sha256,
+            size: progress.size,
+        });
     }
 
     let _permit = tokio::time::timeout(limits.slot_wait, upload_slots.acquire())
@@ -199,4 +214,29 @@ where
         write_in_parts(upload, part_bytes, chunk).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Stored;
+
+    #[test]
+    fn nul_bytes_are_not_text() {
+        assert!(matches!(Stored::inline(b"a\0b".to_vec()), Stored::Bytes(_)));
+    }
+
+    #[test]
+    fn utf8_is_text() {
+        assert!(matches!(Stored::inline("héllo".into()), Stored::Text(text) if text == "héllo"));
+    }
+
+    #[test]
+    fn invalid_utf8_without_nul_is_not_text() {
+        assert!(matches!(Stored::inline(vec![0xff, 0xfe]), Stored::Bytes(_)));
+    }
+
+    #[test]
+    fn empty_bytes_are_text() {
+        assert!(matches!(Stored::inline(Vec::new()), Stored::Text(text) if text.is_empty()));
+    }
 }
