@@ -13,8 +13,8 @@ use crate::store::ids::{Sha256, TenantId};
 
 #[derive(Debug)]
 pub enum Stored {
-    /// Content kept in Postgres; `is_text` when the upload rule found it to be UTF-8 text
-    /// without NUL, which grep, edit and read-batch rely on.
+    /// Content kept in Postgres, text or binary; `is_text` when it is UTF-8 without NUL,
+    /// which grep, edit and read-batch rely on.
     Inline {
         bytes: Bytes,
         is_text: bool,
@@ -74,9 +74,13 @@ impl Progress {
     }
 }
 
-/// Valid UTF-8, but text content never holds it (`convert_from` refuses it), so such
-/// content goes to a blob.
 const NUL: u8 = 0;
+
+/// Text is valid UTF-8 without a NUL byte: what Postgres `convert_from` accepts, so grep,
+/// edit and read-batch can treat the stored bytes as a string.
+fn content_is_text(bytes: &[u8]) -> bool {
+    !bytes.contains(&NUL) && std::str::from_utf8(bytes).is_ok()
+}
 
 /// A body that broke off mid-upload is the client's fault. A caller maps its client body
 /// stream with this; a stream with another source yields that source's own `AppError`.
@@ -93,11 +97,12 @@ fn verify_digest(actual: &Sha256, expected: Option<Sha256>) -> AppResult<()> {
     }
 }
 
-/// Buffers at most `inline_max` bytes. If the body ends within that and is UTF-8 without a
-/// NUL byte, it is stored inline. Otherwise the buffered prefix and the rest of the stream go to object
-/// storage, hashed chunk by chunk. On an error while uploading, the multipart upload is
-/// aborted. A failed `finish`, a failed abort, or a cancelled request leaves it to the bucket's
-/// abort-incomplete-uploads lifecycle rule (`migrate --s3-lifecycle`).
+/// Buffers at most `inline_max` bytes. A body that ends within that is stored in Postgres,
+/// whatever its content; `is_text` records whether it is UTF-8 without a NUL byte. Otherwise
+/// the buffered prefix and the rest of the stream go to object storage, hashed chunk by chunk.
+/// On an error while uploading, the multipart upload is aborted. A failed `finish`, a failed
+/// abort, or a cancelled request leaves it to the bucket's abort-incomplete-uploads lifecycle
+/// rule (`migrate --s3-lifecycle`).
 pub async fn ingest<S>(
     mut body: S,
     blobs: &dyn BlobStore,
@@ -127,13 +132,13 @@ where
         head.extend_from_slice(&chunk);
     }
 
-    if overflow.is_none() && !head.contains(&NUL) && std::str::from_utf8(&head).is_ok() {
+    if overflow.is_none() {
         let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
         verify_digest(&sha256, expected_sha256)?;
         return Ok(Ingested {
             stored: Stored::Inline {
+                is_text: content_is_text(&head),
                 bytes: Bytes::from(head),
-                is_text: true,
             },
             sha256,
             size: progress.size,
@@ -203,4 +208,29 @@ where
         write_in_parts(upload, part_bytes, chunk).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_is_text;
+
+    #[test]
+    fn nul_bytes_are_not_text() {
+        assert!(!content_is_text(b"a\0b"));
+    }
+
+    #[test]
+    fn utf8_is_text() {
+        assert!(content_is_text("héllo".as_bytes()));
+    }
+
+    #[test]
+    fn invalid_utf8_without_nul_is_not_text() {
+        assert!(!content_is_text(&[0xff, 0xfe]));
+    }
+
+    #[test]
+    fn empty_bytes_are_text() {
+        assert!(content_is_text(b""));
+    }
 }

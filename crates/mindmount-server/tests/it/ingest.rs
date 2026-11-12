@@ -143,12 +143,10 @@ fn assert_upload_aborted(store: &RecordingStore) {
     );
 }
 
-#[tokio::test]
-async fn small_text_is_inline_and_hashed() {
+async fn ingest_small(data: &[u8]) -> mindmount_server::ingest::Ingested {
     let blobs = real_store();
     let slots = Semaphore::new(1);
-    let data = "hello ünïcode".as_bytes();
-    let result = ingest(
+    ingest(
         chunks(data, 3),
         blobs.as_ref(),
         TenantId::new_v4(),
@@ -157,7 +155,24 @@ async fn small_text_is_inline_and_hashed() {
         &slots,
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn object_bytes(blobs: &dyn BlobStore, key: &BlobKey) -> Vec<u8> {
+    blobs
+        .get(key, None)
+        .await
+        .unwrap()
+        .map_ok(|b| b.to_vec())
+        .try_concat()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn small_utf8_is_stored_in_postgres_as_text() {
+    let data = "hello ünïcode".as_bytes();
+    let result = ingest_small(data).await;
     assert!(matches!(
         result.stored,
         Stored::Inline { ref bytes, is_text: true } if bytes.as_ref() == data
@@ -167,13 +182,55 @@ async fn small_text_is_inline_and_hashed() {
 }
 
 #[tokio::test]
-async fn binary_and_large_text_become_blobs() {
+async fn small_bytes_with_nul_are_stored_in_postgres_as_binary() {
+    let data = b"a\0b";
+    let result = ingest_small(data).await;
+    assert!(
+        matches!(
+            result.stored,
+            Stored::Inline { ref bytes, is_text: false } if bytes.as_ref() == data
+        ),
+        "{:?}",
+        result.stored
+    );
+    assert_eq!(result.sha256, Sha256::of(data));
+    assert_eq!(result.size, data.len() as u64);
+}
+
+#[tokio::test]
+async fn small_invalid_utf8_is_stored_in_postgres_as_binary() {
+    let data = [0xff_u8, 0xfe, 0x00, 0x01];
+    let result = ingest_small(&data).await;
+    assert!(
+        matches!(
+            result.stored,
+            Stored::Inline { ref bytes, is_text: false } if bytes.as_ref() == data
+        ),
+        "{:?}",
+        result.stored
+    );
+    assert_eq!(result.sha256, Sha256::of(&data));
+}
+
+#[tokio::test]
+async fn an_empty_body_is_text() {
+    let result = ingest_small(b"").await;
+    assert!(
+        matches!(result.stored, Stored::Inline { ref bytes, is_text: true } if bytes.is_empty()),
+        "{:?}",
+        result.stored
+    );
+    assert_eq!(result.size, 0);
+}
+
+#[tokio::test]
+async fn a_body_one_byte_over_the_limit_goes_to_s3() {
     let blobs = real_store();
     let slots = Semaphore::new(1);
 
-    let binary = [0xff_u8, 0xfe, 0x00, 0x01];
+    let binary = vec![0xff_u8; 1025];
     let result = ingest(
-        chunks(&binary, 2),
+        chunks(&binary, 300),
         blobs.as_ref(),
         TenantId::new_v4(),
         &limits(1024, 1 << 20),
@@ -182,7 +239,10 @@ async fn binary_and_large_text_become_blobs() {
     )
     .await
     .unwrap();
-    assert!(matches!(result.stored, Stored::Blob(_)));
+    let Stored::Blob(key) = result.stored else {
+        panic!("expected blob, got {:?}", result.stored)
+    };
+    assert_eq!(object_bytes(blobs.as_ref(), &key).await, binary);
 
     let large = "a".repeat(5000);
     let result = ingest(
@@ -198,45 +258,8 @@ async fn binary_and_large_text_become_blobs() {
     let Stored::Blob(key) = result.stored else {
         panic!("expected blob")
     };
-    let stored: Vec<u8> = blobs
-        .get(&key, None)
-        .await
-        .unwrap()
-        .map_ok(|b| b.to_vec())
-        .try_concat()
-        .await
-        .unwrap();
-    assert_eq!(stored, large.as_bytes());
+    assert_eq!(object_bytes(blobs.as_ref(), &key).await, large.as_bytes());
     assert_eq!(result.sha256, Sha256::of(large.as_bytes()));
-}
-
-#[tokio::test]
-async fn utf8_with_nul_becomes_a_blob() {
-    let blobs = real_store();
-    let slots = Semaphore::new(1);
-    let data = b"a\0b";
-    let result = ingest(
-        chunks(data, 3),
-        blobs.as_ref(),
-        TenantId::new_v4(),
-        &limits(1024, 1 << 20),
-        None,
-        &slots,
-    )
-    .await
-    .unwrap();
-    let Stored::Blob(key) = result.stored else {
-        panic!("NUL cannot be stored in TEXT")
-    };
-    let stored: Vec<u8> = blobs
-        .get(&key, None)
-        .await
-        .unwrap()
-        .map_ok(|b| b.to_vec())
-        .try_concat()
-        .await
-        .unwrap();
-    assert_eq!(stored, data);
 }
 
 #[tokio::test]

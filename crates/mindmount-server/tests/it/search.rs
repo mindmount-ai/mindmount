@@ -545,6 +545,64 @@ async fn grep_follows_traversable_links_and_skips_blobs_and_hidden_files() {
     assert_eq!(matches(&everything).len(), 1, "secret file is hidden");
 }
 
+fn listed_files(lines: &[GrepLine]) -> Vec<String> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            GrepLine::File { path, .. } => Some(path.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn grep_skips_small_binary_files_and_counts_them() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/kb/t.md", "pricing tiers").await;
+    app.root().seed_text("/kb/u.md", "Pricing plans").await;
+    let mut not_text = b"\xff".to_vec();
+    not_text.extend_from_slice(b"pricing");
+    for (path, body) in [
+        ("/kb/b.bin", b"pricing\0tiers".to_vec()),
+        ("/kb/c.bin", not_text),
+    ] {
+        let response = app
+            .root()
+            .request(Method::PUT, &Actor::file_url(path))
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(
+            common::stored_content(&app, path).await.is_text,
+            Some(false)
+        );
+    }
+
+    let exact = grep(app.root(), &grep_request("/kb", "pricing")).await;
+    assert_eq!(matched_paths(&exact), vec!["/kb/t.md"]);
+    assert_eq!(summary(&exact), (true, None, 2));
+
+    let mut any_case = grep_request("/kb", "pricing");
+    any_case.case_insensitive = true;
+    let found = grep(app.root(), &any_case).await;
+    assert_eq!(matched_paths(&found), vec!["/kb/t.md", "/kb/u.md"]);
+    assert_eq!(summary(&found).2, 2);
+
+    for output in [GrepOutput::Files, GrepOutput::Count] {
+        let mut listed = any_case.clone();
+        listed.output = output;
+        let lines = grep(app.root(), &listed).await;
+        assert_eq!(
+            listed_files(&lines),
+            vec!["/kb/t.md", "/kb/u.md"],
+            "{output:?}"
+        );
+        assert_eq!(summary(&lines).2, 2, "{output:?}");
+    }
+}
+
 #[tokio::test]
 async fn grep_truncates_at_the_limit_and_rejects_bad_regex() {
     let app = TestApp::spawn().await;

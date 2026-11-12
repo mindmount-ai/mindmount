@@ -23,7 +23,7 @@ use uuid::Uuid;
 pub use mindmount_testkit::{ADMIN_SCOPES, JwtIssuer, READ_WRITE_SCOPES, TestServer, env, p};
 
 /// Owner SQL runs one statement or one transaction at a time.
-const OWNER_POOL_MAX_CONNECTIONS: u32 = 1;
+pub const OWNER_POOL_MAX_CONNECTIONS: u32 = 1;
 
 pub async fn app_pool() -> PgPool {
     PgPool::connect(&env().app_db_url).await.expect("app pool")
@@ -409,6 +409,33 @@ pub async fn count(app: &TestApp, sql: &'static str) -> i64 {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap()
+}
+
+/// Where a file's current content lives, read from its row.
+#[derive(Debug)]
+pub struct StoredContent {
+    /// The bytes kept in Postgres, `None` when the content is in object storage.
+    pub content: Option<Vec<u8>>,
+    pub is_text: Option<bool>,
+    pub in_object_storage: bool,
+}
+
+/// The storage columns of the file at `path`, read under row-level security.
+pub async fn stored_content(app: &TestApp, path: &str) -> StoredContent {
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let (content, is_text, in_object_storage) = sqlx::query_as(
+        "SELECT content, content_is_text, blob_sha256 IS NOT NULL FROM nodes WHERE path = $1",
+    )
+    .bind(path)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    StoredContent {
+        content,
+        is_text,
+        in_object_storage,
+    }
 }
 
 /// Invariant 6: every node's `acl_node_id` is itself (a carrier) or its deepest carrier

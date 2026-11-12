@@ -30,7 +30,7 @@ and enforces every rule behind one HTTP API.
 
 - A multi-tenant file service. Tenants are fully isolated from each other.
 - Files, implicit folders, and admin-managed links to files and folders.
-- Text files stored inline in Postgres up to a size limit; larger or binary files in
+- Small files, text or binary, stored in Postgres up to a size limit; larger files in
   S3-compatible object storage, deduplicated by content hash.
 - Streaming upload and download with bounded server memory, whatever the file size.
 - Per-folder and per-file ACLs for users, groups, and the whole tenant, enforced inside
@@ -89,7 +89,9 @@ apps/mindmount/
 
 ### Dependencies
 
-- **PostgreSQL 17+ built with lz4 (the official images, RDS and Cloud SQL are), no extensions.** Runs on RDS, Cloud SQL, or stock Postgres.
+- **PostgreSQL 17+ built with lz4 (the official images, RDS and Cloud SQL are), no
+  extensions.** Runs on RDS, Cloud SQL, or stock Postgres. Suggested:
+  `wal_compression = lz4`.
 - **S3-compatible object storage** (AWS S3, R2, s3mock), accessed through the `object_store`
   crate behind a `BlobStore` trait.
 - **No other services.** No Redis, no queue.
@@ -417,7 +419,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
 | `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. |
 | `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
-| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Blob files return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
+| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Only text carries `content`: binary files and blob files return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
 | `POST /v1/write-batch` | `{items: [{path, content, media_type, external_key, metadata, if_version}]}`: one transaction for up to 1,000 items. `content` is UTF-8 text without NUL characters, within the inline limit; larger or binary files go through `PUT`. |
 | `POST /v1/lookup` | `{node_ids[]}` or `{external_keys[]}`: paths and metadata for the nodes the caller can read. |
 
@@ -499,10 +501,10 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
 ### Streaming uploads
 
 1. **Inline or blob.** The server reads up to the tenant's inline limit (default 256 KB).
-   If the stream ends there and the bytes are valid UTF-8 without a NUL byte, the file is
-   stored inline (Postgres `TEXT` cannot hold NUL).
-   Otherwise it starts an S3 multipart upload, sends the buffered prefix, and keeps
-   streaming.
+   If the stream ends there, the file is stored in Postgres (`BYTEA`, compressed by
+   Postgres with lz4), whatever its content; `content_is_text` records whether it is valid
+   UTF-8 without a NUL byte. Otherwise it starts an S3 multipart upload, sends the
+   buffered prefix, and keeps streaming.
 2. **Hash while uploading.** Every chunk updates an incremental SHA-256 and fills an
    8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two parts
    are in flight.
@@ -592,8 +594,9 @@ full.
 ### Edit
 
 1. Lock the row and check `if_version`.
-2. The file must be text: inline, or a text blob of at most 5 MB, which is fetched,
-   edited and stored again.
+2. The file must be text: content in Postgres with `content_is_text`, or a text blob of
+   at most 5 MB, which is fetched, edited and stored again. Binary content, in Postgres or
+   S3, gives `invalid_request` ("file is not UTF-8 text").
 3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
    several without `replace_all`, gives `invalid_request`.
    - The result's size is computed before replacing anything; above the edit limit (5 MB, the
@@ -740,9 +743,10 @@ access to a folder also hides its history.
     candidate files whose searchable text contains them (`LIKE ANY`, or a `lower(...)`
     comparison when case-insensitive), and Rust matches the candidates for the real
     result. The pre-filter never drops a true match, and only one regex engine decides.
-  - A pattern with no required literal scans every inline file in scope, within the
-    time and byte limits.
-  - Blob-stored files are counted in `skipped_blob_files` and never read.
+  - A pattern with no required literal scans every file in scope with searchable text,
+    within the time and byte limits.
+  - Files without searchable text (binary content in Postgres, and blobs) are counted in
+    `skipped_blob_files` and never read.
 - **glob:**
   - The pattern's literal prefix becomes a path range.
   - `**/name.ext` patterns use the `(tenant_id, name, path)` index.
@@ -766,7 +770,8 @@ access to a folder also hides its history.
 - Resolve the path, check access, then serve.
 - Read endpoints run in a `REPEATABLE READ READ ONLY` transaction, so the metadata, ETag
   and content of a response all come from one snapshot. Readers never take locks.
-- Inline text is returned directly. A blob is streamed from S3, with `Range` support.
+- Content in Postgres, text or binary, is returned directly, with `Range` support and no
+  presigned redirect. A blob is streamed from S3, with `Range` support.
 - Every response carries an `ETag`; `If-None-Match` returns `304`. A snapshot read's ETag
   is `"{node_id}:c{change_id}"` and honours `If-None-Match` the same way.
 - Snapshot reads (`?at_change=`) follow "History access".
@@ -802,7 +807,7 @@ All limits are configurable. Defaults:
 | Limit | Default |
 |---|---|
 | Max file size | 5 GiB |
-| Inline text (per-tenant setting) | 256 KB |
+| Inline content, text or binary (tenant setting `inline_max_bytes`) | 256 KB |
 | `edit` on a blob-stored text file | 5 MB |
 | `write-batch` | 1,000 items, 50 MB, each item ≤ the inline limit |
 | `read-batch` | 32 MB per response |

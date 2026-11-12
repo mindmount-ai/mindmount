@@ -523,7 +523,7 @@ impl MetadataLimits {
     }
 }
 
-/// Defaults for a tenant's settings, and the ceiling a tenant may raise its inline text
+/// Defaults for a tenant's settings, and the ceiling a tenant may raise its inline
 /// threshold to.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]

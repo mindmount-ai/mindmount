@@ -397,7 +397,7 @@ async fn grep_scope(
             {
                 continue;
             }
-            let Some(content) = text else {
+            let Some(text) = text else {
                 run.skipped_blob_files += 1;
                 continue;
             };
@@ -406,11 +406,11 @@ async fn grep_scope(
                 continue;
             };
             run.files_scanned += 1;
-            run.bytes_scanned += content.len() as u64;
+            run.bytes_scanned += text.len() as u64;
             if query.prefilter.is_none() && run.bytes_scanned > query.max_scan_bytes {
                 return Ok(run.stop(TruncatedReason::Bytes));
             }
-            if !run.emit_file(query, &shown, &content)? {
+            if !run.emit_file(query, &shown, &text)? {
                 return Ok(false);
             }
         }

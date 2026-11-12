@@ -31,8 +31,9 @@ English. A new internal term is added here first.
   it can find the file again whatever its path.
 - **Implicit folder**: a folder that exists only because something is stored under it. It
   has no row of its own and disappears when its last entry goes.
-- **Inline content**: a small text file stored directly in Postgres instead of as a blob.
-  Valid UTF-8 up to the tenant's inline limit (256 KB by default) is stored inline.
+- **Inline content**: any file, text or binary, whose body ends within the tenant's inline
+  limit (256 KB by default), stored directly in Postgres instead of as a blob. Only text
+  inline content is searched by server grep and returned by read-batch.
 - **Leader lock**: the advisory lock that picks which server instance runs the background
   jobs. Only the instance holding it runs sweeps and snapshot retention.
 - **Link**: an entry that points at a file or anchor elsewhere in the tenant. Access is

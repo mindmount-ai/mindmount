@@ -154,7 +154,9 @@ async fn generated_name_is_the_last_segment() {
 
 /// A pool connected as the table owner, which bypasses row-level security.
 async fn owner_pool() -> sqlx::PgPool {
-    sqlx::PgPool::connect(&common::env().admin_db_url)
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(common::OWNER_POOL_MAX_CONNECTIONS)
+        .connect(&common::env().admin_db_url)
         .await
         .expect("owner pool")
 }

@@ -227,8 +227,9 @@ removes its own folder.
     returns `ESTALE` (seen as `EIO` through the page cache, see "Known limitations") and
     a line goes to `/.mindmount/errors`. Re-opening reads the new
     version. Old versions are not kept readable for open handles.
-- Inline text (≤ 256 KB by default) is always under the threshold, so it is fetched
-  whole in one request. Blob-stored files serve ranges straight from S3.
+- Content in Postgres (≤ 256 KB by default, text or binary) is always under the
+  threshold, so it is fetched whole in one request. Blob-stored files serve ranges
+  straight from S3.
 
 ### Recursive reads
 
@@ -583,12 +584,13 @@ has no fixed capacity, and tools that check free space before writing then go ah
    `412 version_conflict`. Checked inside the move's transaction, under its locks.
    `target_if_match` without `overwrite: true` is `400`: it would never be checked.
 3. **Append.** `POST /v1/files/{*path}?append` with `If-Match` (required) and the new
-   bytes as the body. Inline text is extended in the database while within the inline
-   limit; otherwise the server writes a new blob (old content streamed from S3, then the
-   new bytes), as for any write. Same audit row, version bump, snapshot and size rules
-   as `PUT`: the result is stored exactly as a `PUT` of the full content would be
-   (inline or blob, text or binary detection). Append costs a full rewrite of the file on
-   the server, so the client sizes its deadline on the resulting size.
+   bytes as the body. Content in Postgres is extended in the database while within the
+   inline limit; otherwise the server writes a new blob (old content streamed from S3,
+   then the new bytes), as for any write. Same audit row, version bump, snapshot and size
+   rules as `PUT`: the result is stored exactly as a `PUT` of the full content would be
+   (in Postgres or a blob, with the text flag set from the content). Append costs a full
+   rewrite of the file on the server, so the client sizes its deadline on the resulting
+   size.
 4. **Resumable subtree reads.** `read-batch` prefix mode accepts `cursor` (resume after
    the last path, in path order on the existing index) and `inline_max_bytes` (larger
    files return metadata only; `0` gives a pure recursive metadata listing; it also

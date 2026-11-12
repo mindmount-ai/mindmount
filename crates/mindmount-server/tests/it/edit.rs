@@ -140,21 +140,49 @@ async fn edits_blob_stored_text_and_audits_with_snapshot() {
     assert_eq!(count(&app, "SELECT count(*) FROM snapshots").await, 2);
 }
 
-#[tokio::test]
-async fn binary_files_cannot_be_edited() {
-    let app = TestApp::spawn().await;
-    app.root()
-        .request(Method::PUT, &Actor::file_url("/b.bin"))
-        .body(vec![0xff_u8, 0xfe, 0x00])
+async fn put_bytes(app: &TestApp, path: &str, body: Vec<u8>) {
+    let response = app
+        .root()
+        .request(Method::PUT, &Actor::file_url(path))
+        .body(body)
         .send()
         .await
         .unwrap();
-    common::assert_refused(
+    assert_eq!(response.status(), 201);
+}
+
+#[tokio::test]
+async fn binary_files_cannot_be_edited() {
+    let app = TestApp::spawn().await;
+    put_bytes(&app, "/b.bin", vec![0xff_u8; 300_000]).await;
+    assert!(
+        common::stored_content(&app, "/b.bin")
+            .await
+            .in_object_storage
+    );
+    let refused = common::assert_refused(
         send(app.root(), &edit("/b.bin", "x", "y", false, None)).await,
         400,
         ErrorCode::InvalidRequest,
     )
     .await;
+    assert_eq!(refused.message, "file is not UTF-8 text");
+}
+
+#[tokio::test]
+async fn small_binary_files_cannot_be_edited() {
+    let app = TestApp::spawn().await;
+    put_bytes(&app, "/b.bin", vec![0xff_u8, 0xfe, 0x00]).await;
+    let stored = common::stored_content(&app, "/b.bin").await;
+    assert!(!stored.in_object_storage);
+    assert_eq!(stored.is_text, Some(false));
+    let refused = common::assert_refused(
+        send(app.root(), &edit("/b.bin", "x", "y", false, None)).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+    assert_eq!(refused.message, "file is not UTF-8 text");
 }
 
 #[tokio::test]

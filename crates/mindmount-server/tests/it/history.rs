@@ -1096,6 +1096,70 @@ async fn blob_snapshots_are_served_and_restored_from_their_blob() {
     assert_eq!(count(&app, "SELECT count(*) FROM blobs").await, 2);
 }
 
+#[tokio::test]
+async fn a_version_of_a_small_binary_file_restores_its_bytes() {
+    let app = TestApp::spawn().await;
+    let binary = [0x00_u8, 0x01, 0xff];
+    app.anchor("/kept", Some(true)).await;
+    let first_write: EntryMeta = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/kept/b.bin"))
+        .body(binary.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    app.root().seed_text("/kept/b.bin", "text").await;
+    let first = versions_at(app.root(), "/kept/b.bin")
+        .await
+        .versions
+        .last()
+        .unwrap()
+        .change_id;
+
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    let snapshot_is_text: Option<bool> =
+        sqlx::query_scalar("SELECT content_is_text FROM snapshots WHERE change_id = $1")
+            .bind(first.get())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(snapshot_is_text, Some(false));
+
+    let old = app
+        .root()
+        .request(Method::GET, &snapshot_url("/kept/b.bin", first))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), 200);
+    assert_eq!(old.bytes().await.unwrap().as_ref(), binary);
+
+    let body = RestoreRequest {
+        change_id: first,
+        path: None,
+        if_version: None,
+    };
+    let restored = restore(app.root(), &body).await;
+    assert_eq!(restored.status(), 200);
+    let restored: EntryMeta = restored.json().await.unwrap();
+    assert_eq!(restored.content_sha256, first_write.content_sha256);
+    assert_eq!(
+        app.root()
+            .get_file("/kept/b.bin")
+            .await
+            .bytes()
+            .await
+            .unwrap()
+            .as_ref(),
+        binary
+    );
+}
+
 /// `GET /v1/versions` with `query`, as `actor`, read as JSON with its status.
 async fn versions_page(actor: Actor<'_>, query: &[(&str, String)]) -> serde_json::Value {
     let response = versions(actor, query).await;

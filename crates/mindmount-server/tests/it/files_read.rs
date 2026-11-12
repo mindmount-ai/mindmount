@@ -160,20 +160,93 @@ async fn implicit_folders_are_a_directory_only_to_callers_who_can_see_below_them
     assert_eq!(head.status(), 409);
 }
 
-#[tokio::test]
-async fn small_content_with_nul_round_trips() {
-    let app = TestApp::spawn().await;
+const SMALL_BINARY: [u8; 5] = [0x00, 0xff, 0x10, 0x80, 0x00];
+
+async fn put_small_binary(app: &TestApp, path: &str) {
     let written = app
         .root()
-        .request(Method::PUT, &Actor::file_url("/nul.bin"))
-        .body(b"a\0b".to_vec())
+        .request(Method::PUT, &Actor::file_url(path))
+        .body(SMALL_BINARY.to_vec())
         .send()
         .await
         .unwrap();
     assert_eq!(written.status(), 201);
-    let read = app.root().get_file("/nul.bin").await;
-    assert_eq!(read.headers()["content-length"], "3");
-    assert_eq!(read.bytes().await.unwrap().as_ref(), b"a\0b");
+}
+
+async fn get_range(app: &TestApp, path: &str, range: &str) -> reqwest::Response {
+    app.root()
+        .request(Method::GET, &Actor::file_url(path))
+        .header("range", range)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn small_binary_files_are_served_from_postgres() {
+    let app = TestApp::spawn().await;
+    put_small_binary(&app, "/b.bin").await;
+
+    let stored = common::stored_content(&app, "/b.bin").await;
+    assert_eq!(stored.content.as_deref(), Some(SMALL_BINARY.as_slice()));
+    assert_eq!(stored.is_text, Some(false));
+    assert!(!stored.in_object_storage);
+    assert_eq!(common::count(&app, "SELECT count(*) FROM blobs").await, 0);
+
+    let read = app.root().get_file("/b.bin").await;
+    assert_eq!(read.status(), 200);
+    assert_eq!(read.headers()["content-length"], "5");
+    assert_eq!(read.bytes().await.unwrap().as_ref(), SMALL_BINARY);
+
+    let presigned = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(app.url(&format!("{}?redirect=presigned", Actor::file_url("/b.bin"))))
+        .header(TENANT_HEADER, &app.tenant)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(presigned.status(), 200);
+    assert_eq!(presigned.bytes().await.unwrap().as_ref(), SMALL_BINARY);
+}
+
+#[tokio::test]
+async fn small_binary_files_serve_ranges_and_head() {
+    let app = TestApp::spawn().await;
+    put_small_binary(&app, "/b.bin").await;
+    assert_eq!(
+        common::stored_content(&app, "/b.bin").await.is_text,
+        Some(false)
+    );
+
+    let middle = get_range(&app, "/b.bin", "bytes=1-2").await;
+    assert_eq!(middle.status(), 206);
+    assert_eq!(middle.headers()["content-range"], "bytes 1-2/5");
+    assert_eq!(middle.bytes().await.unwrap().as_ref(), [0xff, 0x10]);
+
+    let first = get_range(&app, "/b.bin", "bytes=0-0").await;
+    assert_eq!(first.status(), 206);
+    assert_eq!(first.bytes().await.unwrap().as_ref(), [0x00]);
+
+    let suffix = get_range(&app, "/b.bin", "bytes=-2").await;
+    assert_eq!(suffix.status(), 206);
+    assert_eq!(suffix.bytes().await.unwrap().as_ref(), [0x80, 0x00]);
+
+    let past_the_end = get_range(&app, "/b.bin", "bytes=3-99").await;
+    assert_eq!(past_the_end.status(), 206);
+    assert_eq!(past_the_end.headers()["content-range"], "bytes 3-4/5");
+    assert_eq!(past_the_end.bytes().await.unwrap().as_ref(), [0x80, 0x00]);
+
+    let head = app
+        .root()
+        .request(Method::HEAD, &Actor::file_url("/b.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["content-length"], "5");
+    assert!(head.bytes().await.unwrap().is_empty());
 }
 
 #[tokio::test]

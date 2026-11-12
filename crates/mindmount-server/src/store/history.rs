@@ -495,7 +495,7 @@ pub async fn restore(
         check_requested_path(&op.caller, path)?;
     }
     let mut tx = state.db.tenant_tx(op.tenant).await?;
-    let snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
+    let mut snapshot = load_snapshot(&mut tx, &mut op.access(), body.change_id).await?;
     // In place, the write is bound to the node read here: a file that takes the path before
     // the write commits is never overwritten (version conflict instead).
     let (destination, precondition) = match &body.path {
@@ -511,12 +511,12 @@ pub async fn restore(
         }
     };
     let stored = match (
-        &snapshot.content,
+        snapshot.content.take(),
         snapshot.content_is_text,
         &snapshot.blob_sha256,
     ) {
         (Some(bytes), Some(is_text), _) => Stored::Inline {
-            bytes: Bytes::from(bytes.clone()),
+            bytes: Bytes::from(bytes),
             is_text,
         },
         (Some(_), None, _) => return Err(AppError::internal("snapshot content has no text flag")),
