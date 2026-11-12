@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
@@ -109,12 +110,10 @@ impl Queue {
     /// A first entry is always taken, so a single large entry cannot block the queue.
     pub fn take_batch(&mut self) -> Vec<Entry> {
         let mut taken: Vec<Entry> = Vec::new();
+        let mut taken_paths: BTreeSet<&str> = BTreeSet::new();
         let mut bytes = 0u64;
         for entry in self.entries.values() {
-            let nested = taken.iter().any(|t| {
-                t.path.is_same_or_descendant_of(&entry.path)
-                    || entry.path.is_same_or_descendant_of(&t.path)
-            });
+            let nested = nests_with_any(&taken_paths, &entry.path);
             let over_caps = !taken.is_empty()
                 && (taken.len() >= BATCH_MAX_ITEMS
                     || bytes + entry.body_len > BATCH_MAX_BYTES as u64);
@@ -122,6 +121,7 @@ impl Queue {
                 break;
             }
             bytes += entry.body_len;
+            taken_paths.insert(entry.path.as_str());
             taken.push(entry.clone());
         }
         for entry in &taken {
@@ -158,6 +158,33 @@ impl Queue {
         self.by_path.remove(&entry.path);
         self.body_bytes -= entry.body_len;
     }
+}
+
+/// Whether `path` is at, above or below one of `taken`. Looks up each folder above `path`
+/// and the first taken path at or after `path`'s child prefix: O(depth + log n), where
+/// comparing against every taken path would make a 1,000-entry batch quadratic.
+fn nests_with_any(taken: &BTreeSet<&str>, path: &FsPath) -> bool {
+    if taken.is_empty() {
+        return false;
+    }
+    if path.is_root() || taken.contains("/") {
+        return true;
+    }
+    let raw = path.as_str();
+    // Each `/` after the leading one ends a folder above `path`.
+    let at_or_above = raw
+        .match_indices('/')
+        .skip(1)
+        .any(|(end, _)| taken.contains(&raw[..end]))
+        || taken.contains(raw);
+    if at_or_above {
+        return true;
+    }
+    let prefix = path.child_prefix();
+    taken
+        .range::<&str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+        .next()
+        .is_some_and(|first| first.starts_with(&prefix))
 }
 
 #[cfg(test)]
@@ -335,6 +362,28 @@ mod tests {
             BATCH_MAX_BYTES as u64 + 1,
         ));
         assert_eq!(q.take_batch().len(), 1);
+    }
+
+    #[test]
+    fn take_batch_tells_a_sibling_with_a_shared_prefix_from_a_child() {
+        let mut q = Queue::default();
+        q.push(put("/d-x", Condition::None, false, 1));
+        q.push(put("/dx", Condition::None, false, 1));
+        q.push(put("/d", Condition::None, false, 1));
+        q.push(put("/d/a/b", Condition::None, false, 1));
+        let first: Vec<_> = q.take_batch().into_iter().map(|e| e.path).collect();
+        assert_eq!(first, [p("/d-x"), p("/dx"), p("/d")]);
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn take_batch_stops_before_the_root_and_after_it() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::None, false, 1));
+        q.push(delete("/", "\"x\""));
+        assert_eq!(q.take_batch().len(), 1);
+        q.push(put("/b", Condition::None, false, 1));
+        assert_eq!(q.take_batch().len(), 1, "the root nests with every path");
     }
 
     #[test]
