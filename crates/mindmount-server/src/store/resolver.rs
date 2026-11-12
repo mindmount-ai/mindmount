@@ -254,17 +254,30 @@ pub async fn resolve_each(
     paths: &[FsPath],
     max_hops: u8,
 ) -> AppResult<Vec<AppResult<Resolved>>> {
-    let chains: BTreeSet<String> = paths
+    let targets: Vec<(&FsPath, FollowFinal)> =
+        paths.iter().map(|path| (path, FollowFinal::Yes)).collect();
+    resolve_targets(conn, tenant, &targets, max_hops).await
+}
+
+/// `resolve_each` with a follow mode per path: one query for all the chains, and `resolve`
+/// only for an item that crosses a link (one query per hop).
+pub async fn resolve_targets(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    targets: &[(&FsPath, FollowFinal)],
+    max_hops: u8,
+) -> AppResult<Vec<AppResult<Resolved>>> {
+    let chains: BTreeSet<String> = targets
         .iter()
-        .flat_map(FsPath::ancestors_and_self)
+        .flat_map(|(path, _)| path.ancestors_and_self())
         .map(|step| step.as_str().to_owned())
         .collect();
     let chains: Vec<String> = chains.into_iter().collect();
     let rows = rows_at(conn, tenant, &chains).await?;
 
-    let mut resolved = Vec::with_capacity(paths.len());
-    for path in paths {
-        let item = match evaluate_chain(path, path, &[], &rows, FollowFinal::Yes) {
+    let mut resolved = Vec::with_capacity(targets.len());
+    for &(path, follow) in targets {
+        let item = match evaluate_chain(path, path, &[], &rows, follow) {
             Ok(ChainOutcome::Done {
                 carrier_id,
                 keeps_snapshots,
@@ -277,7 +290,7 @@ pub async fn resolve_each(
                 traversed_links: Vec::new(),
             }),
             Ok(ChainOutcome::Follow { .. }) => {
-                match resolve(conn, tenant, path, FollowFinal::Yes, max_hops).await {
+                match resolve(conn, tenant, path, follow, max_hops).await {
                     Err(error) if error.is_system_failure() => return Err(error),
                     outcome => outcome,
                 }

@@ -295,21 +295,25 @@ compresses full-page images in the write-ahead log.
 2. **Lock table.** Writes take one transaction-scoped advisory lock per path: the written
    path exclusively and every ancestor folder shared, all in one statement in a global path
    order. A single-file write, move, link or ACL change needs only a few dozen. A
-   `write-batch` needs one per distinct path across its items, roughly
+   `POST /v1/batch` needs one per distinct path across its items, roughly
    `items × (ancestor folders not shared with other items + 1)`, plus a few hundred relation
-   locks. Measured on 1,000-item batches (`tests/bench.rs`):
+   locks. Measured with two 1,000-item batches holding their locks at once, on stock
+   Postgres (`tests/it/batch.rs`, `two_npm_like_batches_fit_stock_postgres`):
 
-   | Batch | Advisory locks | Peak `pg_locks` entries |
-   |---|---|---|
-   | 1,000 files in 50 shared folders | 1,053 | 1,376 |
-   | 1,000 files, each in its own 4-folder chain | 5,003 | 5,109 |
+   | Batch | Advisory locks per batch |
+   |---|---|
+   | 1,000 files of an `npm ci` (100 packages in one `node_modules`) | 1,203 |
+   | 1,000 files, each 5 folders deep in its own chain (worst case) | 5,002 |
 
-   Postgres sizes its shared lock table as roughly `max_locks_per_transaction ×
-   (max_connections + max_prepared_transactions)`, about 7,700 entries with the defaults
-   (64 × ~120 backends). Two deep batches at once exhaust it ("out of shared memory").
-   Size it for your peak of concurrent batches: for example, four concurrent worst-case
-   batches need about 20,000 entries, so `max_locks_per_transaction = 256` with 100
-   connections. Shallow batches that share folders need far fewer.
+   Postgres sizes its shared lock table as `max_locks_per_transaction ×
+   (max_connections + max_prepared_transactions)`: 6,400 entries with the defaults
+   (64 × 100), which two `npm ci` batches at once (2,406) fill to less than half. Size it
+   for your peak of concurrent worst-case batches, about 5,000 entries for each writer
+   that sends one: `max_locks_per_transaction ≥ 5,000 × writers / max_connections`, for
+   example 256 with 100 connections for four at once. Postgres may find room past the
+   table's size in spare shared memory (two worst-case batches at once did on the stock
+   test container), but nothing promises it; past that, a batch fails with "out of shared
+   memory".
 
 3. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:

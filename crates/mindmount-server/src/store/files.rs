@@ -19,6 +19,9 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
+/// A delete names a link at its path: links are removed through their own route.
+pub(crate) const LINK_AT_PATH_MESSAGE: &str = "path is a link; use DELETE /v1/links";
+
 pub const READ_CONTENT_SQL: &str =
     "SELECT content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
 
@@ -146,9 +149,7 @@ pub(crate) async fn delete_and_remember(
         .is_some_and(|node| node.kind == NodeKind::Link)
     {
         access.check(conn, resolved, Need::Write).await?;
-        return Err(AppError::invalid_request(
-            "path is a link; use DELETE /v1/links",
-        ));
+        return Err(AppError::invalid_request(LINK_AT_PATH_MESSAGE));
     }
     let (node, _) = access
         .check_existing_file(conn, resolved, Need::Write)

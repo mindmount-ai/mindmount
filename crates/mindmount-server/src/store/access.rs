@@ -121,6 +121,51 @@ async fn carrier_perm(
     })
 }
 
+/// `carrier_perm` for many carriers in one query; a carrier with no matching entry gets no
+/// access.
+async fn carrier_perms(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    caller: &Caller,
+    carrier_ids: &[CarrierId],
+) -> AppResult<HashMap<CarrierId, Perm>> {
+    if caller.bypasses_acl() {
+        let all = Perm {
+            read: true,
+            write: true,
+        };
+        return Ok(carrier_ids.iter().map(|id| (*id, all)).collect());
+    }
+    let rows: Vec<(CarrierId, bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT acl_node_id, bool_or(can_read), bool_or(can_write)
+         FROM acl_entries WHERE tenant_id = $1 AND acl_node_id = ANY($2) AND {}
+         GROUP BY acl_node_id",
+        principal_match(3, 4)
+    )))
+    .bind(tenant)
+    .bind(carrier_ids)
+    .bind(&caller.principal)
+    .bind(&caller.groups)
+    .fetch_all(&mut *conn)
+    .await
+    .db("carrier_perms")?;
+    let granted: HashMap<CarrierId, (bool, bool)> = rows
+        .into_iter()
+        .map(|(id, read, write)| (id, (read, write)))
+        .collect();
+    Ok(carrier_ids
+        .iter()
+        .map(|id| {
+            let (read, write) = granted.get(id).copied().unwrap_or_default();
+            let perm = Perm {
+                read: read && caller.scopes.read,
+                write: write && caller.scopes.write,
+            };
+            (*id, perm)
+        })
+        .collect())
+}
+
 /// Every path must sit inside some allowed prefix. An empty restriction allows nothing.
 pub fn paths_allow(caller: &Caller, paths: &[&FsPath]) -> bool {
     let Some(allowed) = &caller.paths else {
@@ -180,6 +225,29 @@ impl PermCache {
         Ok(perm)
     }
 
+    /// Looks up, in one query, every carrier in `carrier_ids` not cached yet.
+    async fn load(
+        &mut self,
+        conn: &mut PgConnection,
+        tenant: TenantId,
+        caller: &Caller,
+        carrier_ids: &[CarrierId],
+    ) -> AppResult<()> {
+        let mut missing: Vec<CarrierId> = carrier_ids
+            .iter()
+            .copied()
+            .filter(|id| !self.perms.contains_key(id))
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let perms = carrier_perms(conn, tenant, caller, &missing).await?;
+        self.perms.extend(perms);
+        Ok(())
+    }
+
     async fn readable(
         &mut self,
         conn: &mut PgConnection,
@@ -228,6 +296,18 @@ impl<'a> Access<'a> {
     ) -> AppResult<Perm> {
         self.perms
             .perm(conn, self.tenant, self.caller, carrier_id)
+            .await
+    }
+
+    /// Caches the caller's permission on each of `carrier_ids` with one query, so that the
+    /// checks of many items that follow ask the database nothing more about them.
+    pub async fn load_perms(
+        &mut self,
+        conn: &mut PgConnection,
+        carrier_ids: &[CarrierId],
+    ) -> AppResult<()> {
+        self.perms
+            .load(conn, self.tenant, self.caller, carrier_ids)
             .await
     }
 

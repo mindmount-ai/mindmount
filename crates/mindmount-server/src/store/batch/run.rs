@@ -10,6 +10,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use sqlx::{Connection, PgConnection};
 
+use super::bulk::run_in_bulk;
 use super::first_nesting_ancestor;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult};
@@ -24,7 +25,7 @@ use crate::store::locking::{LockTarget, Locked, with_locked_retry};
 use crate::store::media::guess_media_type;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
-use crate::store::resolver::{FollowFinal, Resolved, resolve};
+use crate::store::resolver::{FollowFinal, Resolved, resolve_targets};
 use crate::store::settings;
 use crate::store::write::{WriteKind, WriteRequest, write_and_remember};
 
@@ -125,17 +126,18 @@ pub struct BatchRun {
 }
 
 /// Runs a batch that passed `check_batch_shape` in one tenant transaction: every path
-/// locked in one sorted pass, then each item in list order under its own savepoint, so a
-/// refused item is rolled back alone and answered with its error.
+/// locked in one sorted pass, every item checked in bulk, and the items that pass written in
+/// bulk under one savepoint (`run_in_bulk`), so a refused item is left out alone and
+/// answered with its error.
 pub async fn run_batch(
     state: &AppState,
     op: &Operation,
     items: &[BatchItem],
     bodies: &HashMap<String, Bytes>,
 ) -> AppResult<BatchRun> {
-    let targets: Vec<(FsPath, FollowFinal)> = items
+    let targets: Vec<(&FsPath, FollowFinal)> = items
         .iter()
-        .map(|item| (item.path().clone(), follow_mode(item)))
+        .map(|item| (item.path(), follow_mode(item)))
         .collect();
     with_locked_retry(
         state,
@@ -148,13 +150,8 @@ pub async fn run_batch(
                     settings::effective(tx, op.tenant, &state.config.limits.tenant_defaults)
                         .await?
                         .inline_max_bytes;
-                let pending: Vec<(&BatchItem, AppResult<&Resolved>)> = items
-                    .iter()
-                    .zip(resolved)
-                    .map(|(item, resolved)| (item, resolved.as_ref().map_err(Clone::clone)))
-                    .collect();
                 let results =
-                    run_one_by_one(tx, state, op, &pending, bodies, inline_max_bytes).await?;
+                    run_in_bulk(tx, state, op, items, resolved, bodies, inline_max_bytes).await?;
                 Ok(BatchRun {
                     inline_max_bytes: inline_max_bytes as u64,
                     results,
@@ -174,10 +171,11 @@ fn follow_mode(item: &BatchItem) -> FollowFinal {
     }
 }
 
-/// Runs each item through the single-file code under locks the caller holds, in list order,
-/// each under its own savepoint: one result per item, an item's error its result. An item
-/// that failed to resolve keeps that error. The outer error is a failure of the transaction
-/// itself, which ends the batch.
+/// The fallback of the bulk run: runs each item through the single-file code under locks
+/// the caller holds, in list order, each under its own savepoint, with its own idempotency
+/// key: one result per item, an item's error its result. An item that failed to resolve
+/// keeps that error. The outer error is a failure of the transaction itself, which ends the
+/// batch.
 pub(super) async fn run_one_by_one(
     conn: &mut PgConnection,
     state: &AppState,
@@ -310,7 +308,7 @@ async fn run_delete(
 
 /// A put's precondition; `check_batch_shape` has refused `if_match` with `if_none_match`
 /// and any `if_none_match` but `*`.
-fn put_precondition(put: &BatchPut) -> AppResult<Precondition> {
+pub(super) fn put_precondition(put: &BatchPut) -> AppResult<Precondition> {
     if put.if_none_match.is_some() {
         return Ok(Precondition::CreateOnly);
     }
@@ -318,7 +316,9 @@ fn put_precondition(put: &BatchPut) -> AppResult<Precondition> {
 }
 
 /// An item's `if_match`, as the `If-Match` header of a write: exactly one current version.
-fn if_match_precondition(if_match: Option<&mindmount_proto::ids::ETag>) -> AppResult<Precondition> {
+pub(super) fn if_match_precondition(
+    if_match: Option<&mindmount_proto::ids::ETag>,
+) -> AppResult<Precondition> {
     let Some(tag) = if_match else {
         return Ok(Precondition::None);
     };
@@ -341,25 +341,7 @@ fn inline_content(body: &Bytes) -> Ingested {
 /// physical paths and shared locks on their folders, in one sorted pass. An item that fails
 /// to resolve keeps its error and takes no lock.
 struct LockItems<'a> {
-    targets: &'a [(FsPath, FollowFinal)],
-}
-
-impl LockItems<'_> {
-    async fn resolve_all(
-        &self,
-        conn: &mut PgConnection,
-        tenant: TenantId,
-        max_hops: u8,
-    ) -> AppResult<Vec<AppResult<Resolved>>> {
-        let mut resolved = Vec::with_capacity(self.targets.len());
-        for (path, follow) in self.targets {
-            match resolve(conn, tenant, path, *follow, max_hops).await {
-                Err(error) if error.is_system_failure() => return Err(error),
-                outcome => resolved.push(outcome),
-            }
-        }
-        Ok(resolved)
-    }
+    targets: &'a [(&'a FsPath, FollowFinal)],
 }
 
 /// The physical path each item reached, `None` for one that did not resolve.
@@ -379,7 +361,7 @@ impl LockTarget for LockItems<'_> {
         tenant: TenantId,
         max_hops: u8,
     ) -> AppResult<Option<Self::Locked>> {
-        let first = self.resolve_all(conn, tenant, max_hops).await?;
+        let first = resolve_targets(conn, tenant, self.targets, max_hops).await?;
         let exclusive: Vec<FsPath> = physical_paths(&first)
             .into_iter()
             .flatten()
@@ -387,7 +369,7 @@ impl LockTarget for LockItems<'_> {
             .collect();
         let shared: Vec<FsPath> = exclusive.iter().flat_map(FsPath::ancestors).collect();
         lock_paths(conn, tenant, &exclusive, &shared).await?;
-        let mut locked = self.resolve_all(conn, tenant, max_hops).await?;
+        let mut locked = resolve_targets(conn, tenant, self.targets, max_hops).await?;
         let unchanged = physical_paths(&locked) == physical_paths(&first);
         if !unchanged {
             return Ok(None);

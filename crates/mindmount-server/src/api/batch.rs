@@ -14,8 +14,8 @@ use mindmount_proto::limits::BATCH_MAX_BYTES;
 
 use super::extract::{ApiJson, Mutation, ReadScope, Tenant};
 use super::responses::ndjson;
-use crate::app::AppState;
-use crate::error::{AppError, AppResult};
+use crate::app::{AppState, answers_for_caller};
+use crate::error::{AppError, AppResult, Obstruction};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, PayloadTooLarge, Unavailable, UnavailableNotStarted,
 };
@@ -24,6 +24,7 @@ use crate::store::access::check_requested_path;
 use crate::store::batch::{
     ItemDone, check_batch_shape, check_item_count, lookup, read_batch, run_batch, write_batch,
 };
+use crate::store::operation::Operation;
 
 /// The name of the part that holds the batch's item list, sent first.
 const ITEMS_PART: &str = "items";
@@ -48,9 +49,10 @@ pub async fn batch_handler(
     let (items, bodies) = read_batch_request(multipart).await?;
     check_batch_shape(&items, &bodies)?;
     let run = run_batch(&state, &op, &items, &bodies).await?;
+    let results = conceal_per_item(&state, &op, run.results).await;
     Ok(Json(BatchResponse {
         inline_max_bytes: run.inline_max_bytes,
-        items: run.results.into_iter().map(item_result).collect(),
+        items: results.into_iter().map(item_result).collect(),
     }))
 }
 
@@ -131,21 +133,63 @@ fn request_error(status: StatusCode, message: String) -> AppError {
     AppError::invalid_request(message)
 }
 
-/// One item's answer. Until per-item concealment lands, an error that a hidden node caused
-/// answers `not_found` at the requested path, whoever asks: the batch response never
-/// carries an obstruction for the middleware.
+/// Item errors travel inside a 200, out of the concealment middleware's reach, so each one a
+/// hidden node caused is decided here by the middleware's rule (`answers_for_caller`): the
+/// error itself when the caller can see what is in the way, the answer their route gives
+/// otherwise. The obstructed items share one read transaction; when it fails, they all
+/// answer `not_found`, as the middleware does. No obstruction is left for the middleware.
+async fn conceal_per_item(
+    state: &AppState,
+    op: &Operation,
+    results: Vec<AppResult<ItemDone>>,
+) -> Vec<AppResult<ItemDone>> {
+    let obstructions: Vec<&Obstruction> = results
+        .iter()
+        .filter_map(|result| result.as_ref().err()?.obstruction.as_deref())
+        .collect();
+    if obstructions.is_empty() {
+        return results;
+    }
+    let answers: Vec<Option<AppError>> =
+        match answers_for_caller(state, op.tenant, &op.caller, &obstructions).await {
+            Ok(answers) => answers,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error.report(),
+                    "could not decide the batch items' obstruction answers; concealing"
+                );
+                obstructions
+                    .iter()
+                    .map(|obstruction| Some(obstruction.concealed()))
+                    .collect()
+            }
+        };
+    let mut answers = answers.into_iter();
+    results
+        .into_iter()
+        .map(|result| match result {
+            Err(mut error) => {
+                let Some(obstruction) = error.obstruction.take() else {
+                    return Err(error);
+                };
+                Err(match answers.next() {
+                    Some(None) => error,
+                    Some(Some(answer)) => answer,
+                    None => obstruction.concealed(),
+                })
+            }
+            done => done,
+        })
+        .collect()
+}
+
+/// One item's answer, its concealment settled (`conceal_per_item`).
 fn item_result(result: AppResult<ItemDone>) -> BatchItemResult {
     let (status, entry, error) = match result {
         Ok(ItemDone::Created(entry)) => (StatusCode::CREATED, Some(entry), None),
         Ok(ItemDone::Replaced(entry)) => (StatusCode::OK, Some(entry), None),
         Ok(ItemDone::Deleted) => (StatusCode::NO_CONTENT, None, None),
-        Err(error) => {
-            let error = match error.obstruction.as_deref() {
-                Some(obstruction) => obstruction.concealed(),
-                None => error,
-            };
-            (error.status(), None, Some(error.into_item_error()))
-        }
+        Err(error) => (error.status(), None, Some(error.into_item_error())),
     };
     BatchItemResult {
         status: status.as_u16(),

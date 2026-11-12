@@ -13,10 +13,13 @@ use mindmount_proto::path::FsPath;
 use mindmount_server::jobs::{
     DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL, PRUNE_SNAPSHOTS_SQL,
 };
+use mindmount_server::store::batch::{
+    DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
+};
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use mindmount_server::store::history::{CHANGES_SQL, SNAPSHOT_SQL, VERSIONS_SQL};
-use mindmount_server::store::idempotency::RECALL_SQL;
+use mindmount_server::store::idempotency::{RECALL_KEYS_SQL, RECALL_SQL, REMEMBER_KEYS_SQL};
 use mindmount_server::store::ids::TenantId;
 use mindmount_server::store::listing::{
     EXISTING_FOLDERS_SQL, LIST_CHILDREN_SQL, READABLE_DESCENDANTS_SQL,
@@ -578,6 +581,59 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     planner
         .check("prune idempotency keys", PRUNE_IDEMPOTENCY_SQL, |q| {
             q.bind(tenant).bind(long_ago)
+        })
+        .await;
+
+    // The bulk statements of `POST /v1/batch`.
+    planner
+        .check("batch: lock versions", LOCK_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(vec![doc])
+        })
+        .await;
+    planner
+        .check("batch: external key holders", KEY_HOLDERS_SQL, |q| {
+            q.bind(tenant).bind(vec!["src:1".to_owned()])
+        })
+        .await;
+    planner
+        .check("batch: links to deleted files", LINKS_TO_SQL, |q| {
+            q.bind(tenant).bind(vec![doc])
+        })
+        .await;
+    planner
+        .check("batch: delete files", DELETE_NODES_SQL, |q| {
+            q.bind(tenant).bind(vec![doc])
+        })
+        .await;
+    planner
+        .check("batch: update files", UPDATE_FILES_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec![doc])
+                .bind(vec![Some("x".to_owned())])
+                .bind(vec![None::<Vec<u8>>])
+                .bind(vec![vec![0_u8; 32]])
+                .bind(vec![1_i64])
+                .bind(vec![None::<String>])
+                .bind(vec![None::<Value>])
+                .bind(vec![None::<String>])
+                .bind("s")
+        })
+        .await;
+    planner
+        .check("batch: recall idempotency keys", RECALL_KEYS_SQL, |q| {
+            q.bind(tenant).bind(vec![Uuid::new_v4()]).bind(long_ago)
+        })
+        .await;
+    planner
+        .check("batch: remember idempotency keys", REMEMBER_KEYS_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec![Uuid::new_v4()])
+                .bind("s")
+                .bind(vec!["put".to_owned()])
+                .bind(vec!["/kb/doc1.md".to_owned()])
+                .bind(vec![201_i16])
+                .bind(vec![None::<Value>])
+                .bind(long_ago)
         })
         .await;
 

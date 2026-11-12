@@ -1,10 +1,13 @@
 //! Results of keyed writes, replayed to a retry whose first attempt already succeeded.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use mindmount_proto::path::FsPath;
 use serde::Serialize;
 use sqlx::PgConnection;
+use uuid::Uuid;
 
 use super::access::{Access, Need};
 use super::audit::RequestContext;
@@ -32,6 +35,26 @@ pub const REMEMBER_SQL: &str = "INSERT INTO idempotency_keys
 pub const RECALL_SQL: &str = "SELECT status AS outcome, body FROM idempotency_keys
  WHERE tenant_id = $1 AND key = $2 AND actor = $3 AND operation = $4 AND paths = $5
    AND created_at > $6";
+
+/// `RECALL_SQL` for many keys at once, whatever operation each names: `$2` the keys, `$3` the
+/// oldest `created_at` still replayed. A key recorded for another caller, operation or paths
+/// is returned too, since it is taken.
+pub const RECALL_KEYS_SQL: &str = "SELECT key, actor, operation, paths, status AS outcome, body
+ FROM idempotency_keys
+ WHERE tenant_id = $1 AND key = ANY($2) AND created_at > $3";
+
+/// `REMEMBER_SQL` for many keyed operations of one path each, in one statement: `$2` the
+/// keys, `$4` the operation names, `$5` the paths, `$6` the outcomes, `$7` the bodies, `$8`
+/// the retention cutoff. A key recorded after the cutoff updates nothing.
+pub const REMEMBER_KEYS_SQL: &str = "INSERT INTO idempotency_keys
+     (tenant_id, key, actor, operation, paths, status, body)
+ SELECT $1, r.key, $3, r.operation, ARRAY[r.path], r.status, r.body
+ FROM unnest($2::uuid[], $4::text[], $5::text[], $6::smallint[], $7::jsonb[])
+      AS r(key, operation, path, status, body)
+ ON CONFLICT (tenant_id, key) DO UPDATE
+   SET actor = EXCLUDED.actor, operation = EXCLUDED.operation, paths = EXCLUDED.paths,
+       status = EXCLUDED.status, body = EXCLUDED.body, created_at = now()
+   WHERE idempotency_keys.created_at <= $8";
 
 /// A row of `RECALL_SQL`: the stored outcome code and the recorded body.
 #[derive(sqlx::FromRow)]
@@ -68,6 +91,14 @@ impl KeyedOperation<'_> {
         match *self {
             Self::Put(path) | Self::Append(path) | Self::Delete(path) => vec![path],
             Self::Move { from, to } => vec![from, to],
+        }
+    }
+
+    /// The one path of an operation that names one, as a batch item does.
+    fn single_path(&self) -> AppResult<&FsPath> {
+        match *self {
+            Self::Put(path) | Self::Append(path) | Self::Delete(path) => Ok(path),
+            Self::Move { .. } => Err(AppError::internal("a move names two paths")),
         }
     }
 
@@ -163,6 +194,127 @@ pub async fn remember(
         return Err(AppError::version_conflict("idempotency key already used"));
     }
     Ok(())
+}
+
+/// One keyed operation of a batch, as `remember_keys` records it: an operation on one path.
+pub struct KeyRecord<'a> {
+    pub key: Uuid,
+    pub keyed: KeyedOperation<'a>,
+    pub outcome: KeyedOutcome,
+    pub body: Option<serde_json::Value>,
+}
+
+/// `remember` for many keyed operations of one request in one statement. A key recorded
+/// within `retention` (by another request meanwhile) refuses them all, as `remember` refuses
+/// one; the caller then records them one by one.
+pub async fn remember_keys(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    request: &RequestContext,
+    records: &[KeyRecord<'_>],
+    cutoff: DateTime<Utc>,
+) -> AppResult<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<Uuid> = records.iter().map(|record| record.key).collect();
+    let operations: Vec<&str> = records.iter().map(|record| record.keyed.name()).collect();
+    let paths: Vec<&str> = records
+        .iter()
+        .map(|record| record.keyed.single_path().map(FsPath::as_str))
+        .collect::<AppResult<_>>()?;
+    let outcomes: Vec<i16> = records
+        .iter()
+        .map(|record| record.outcome.stored())
+        .collect();
+    let bodies: Vec<Option<&serde_json::Value>> =
+        records.iter().map(|record| record.body.as_ref()).collect();
+    let recorded = sqlx::query(REMEMBER_KEYS_SQL)
+        .bind(tenant)
+        .bind(&keys)
+        .bind(&request.actor)
+        .bind(&operations)
+        .bind(&paths)
+        .bind(&outcomes)
+        .bind(&bodies)
+        .bind(cutoff)
+        .execute(&mut *conn)
+        .await
+        .db("remember_keys")?
+        .rows_affected();
+    if recorded != records.len() as u64 {
+        return Err(AppError::version_conflict("idempotency key already used"));
+    }
+    Ok(())
+}
+
+/// A row of `RECALL_KEYS_SQL`.
+#[derive(sqlx::FromRow)]
+struct RecordedRow {
+    key: Uuid,
+    actor: String,
+    operation: String,
+    paths: Vec<String>,
+    outcome: i16,
+    body: Option<serde_json::Value>,
+}
+
+/// What a key means for an operation that carries it.
+pub enum KeyState {
+    /// Not recorded within retention: the operation records it.
+    Free,
+    /// Recorded for this same operation by the same caller: its answer.
+    Recorded(Remembered),
+    /// Recorded for something else: the operation is refused, as `remember` refuses it.
+    Taken,
+}
+
+/// The keys recorded within retention among those a batch carries, read in one query.
+#[derive(Default)]
+pub struct RecordedKeys {
+    rows: HashMap<Uuid, RecordedRow>,
+}
+
+impl RecordedKeys {
+    /// What `key` means for `actor`'s `keyed` operation.
+    pub fn state(&self, key: Uuid, actor: &str, keyed: KeyedOperation<'_>) -> AppResult<KeyState> {
+        let Some(row) = self.rows.get(&key) else {
+            return Ok(KeyState::Free);
+        };
+        let same = row.actor == actor
+            && row.operation == keyed.name()
+            && row.paths == keyed.stored_paths();
+        if !same {
+            return Ok(KeyState::Taken);
+        }
+        Ok(KeyState::Recorded(Remembered {
+            outcome: KeyedOutcome::from_stored(row.outcome)?,
+            body: row.body.clone(),
+        }))
+    }
+}
+
+/// The rows of `keys` recorded after `cutoff` (`database_cutoff` of the retention). The
+/// caller decides access first, as `recall` does, before it answers with a recorded result.
+pub async fn recall_keys(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    keys: &[Uuid],
+    cutoff: DateTime<Utc>,
+) -> AppResult<RecordedKeys> {
+    if keys.is_empty() {
+        return Ok(RecordedKeys::default());
+    }
+    let rows: Vec<RecordedRow> = sqlx::query_as(RECALL_KEYS_SQL)
+        .bind(tenant)
+        .bind(keys)
+        .bind(cutoff)
+        .fetch_all(&mut *conn)
+        .await
+        .db("recall_keys")?;
+    Ok(RecordedKeys {
+        rows: rows.into_iter().map(|row| (row.key, row)).collect(),
+    })
 }
 
 /// A recorded answer: how the operation succeeded, and its JSON body if it had one.
