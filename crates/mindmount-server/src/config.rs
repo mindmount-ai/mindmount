@@ -16,10 +16,13 @@ const REDACTED: &str = "<redacted>";
 pub enum ConfigError {
     #[error("limits.{0} must be at least 1")]
     NotPositive(&'static str),
-    #[error("jobs.interval_secs must be at least 1")]
+    /// A zero period makes the job due at every check, so it would run back to back.
+    #[error("jobs.maintenance_interval_secs must be at least 1")]
     ZeroJobInterval,
     #[error("jobs.orphan_sweep_interval_secs must be at least 1")]
     ZeroOrphanSweepInterval,
+    #[error("limits.db_max_connections must be at least 3 when jobs.enabled is true")]
+    TooFewConnectionsForJobs,
     #[error("blobs.prefix {0:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]")]
     NonCanonicalBlobPrefix(String),
     #[error("issuer {0}: set public_key_file or jwks_url, not both")]
@@ -587,8 +590,12 @@ impl DatabaseLimits {
 #[serde(default)]
 pub struct JobsConfig {
     pub enabled: bool,
-    #[serde(rename = "interval_secs", deserialize_with = "duration_from_secs")]
-    pub interval: Duration,
+    /// The least time between two maintenance runs.
+    #[serde(
+        rename = "maintenance_interval_secs",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub maintenance_interval: Duration,
     #[serde(
         rename = "unreferenced_grace_secs",
         deserialize_with = "duration_from_secs"
@@ -611,6 +618,9 @@ pub struct JobsConfig {
     pub idempotency_retention: Duration,
 }
 
+/// Each of the two jobs holds one connection for its whole run (its job lock), and they can run
+/// at the same time; a run needs one more for its queries.
+const MIN_DB_CONNECTIONS_WITH_JOBS: u32 = 3;
 const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(86_400);
 const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(21_600);
 
@@ -618,7 +628,7 @@ impl Default for JobsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval: Duration::from_secs(300),
+            maintenance_interval: Duration::from_secs(300),
             unreferenced_grace: Duration::from_secs(3_600),
             orphan_grace: Duration::from_secs(86_400),
             orphan_sweep_interval: ORPHAN_SWEEP_INTERVAL,
@@ -628,9 +638,9 @@ impl Default for JobsConfig {
 }
 
 impl JobsConfig {
-    /// `tokio::time::interval` panics on a zero period.
+    /// A zero period would make a job due at every check.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.interval.is_zero() {
+        if self.maintenance_interval.is_zero() {
             return Err(ConfigError::ZeroJobInterval);
         }
         if self.orphan_sweep_interval.is_zero() {
@@ -683,7 +693,13 @@ impl Config {
         self.auth.validate()?;
         self.blobs.validate()?;
         self.limits.validate()?;
-        self.jobs.validate()
+        self.jobs.validate()?;
+        if self.jobs.enabled
+            && self.limits.database.db_max_connections < MIN_DB_CONNECTIONS_WITH_JOBS
+        {
+            return Err(ConfigError::TooFewConnectionsForJobs);
+        }
+        Ok(())
     }
 }
 
@@ -986,16 +1002,40 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_job_interval_is_rejected() {
+    fn a_zero_maintenance_interval_is_rejected() {
         Jail::expect_with(|jail| {
             jail.create_file("mindmount.toml", MINIMAL)?;
-            jail.set_env("MINDMOUNT_JOBS__INTERVAL_SECS", "0");
+            jail.set_env("MINDMOUNT_JOBS__MAINTENANCE_INTERVAL_SECS", "0");
             let error = Config::load(Some(Path::new("mindmount.toml")))
                 .expect_err("a zero interval is rejected");
-            assert!(error.to_string().contains("jobs.interval_secs"), "{error}");
+            assert!(
+                error.to_string().contains("jobs.maintenance_interval_secs"),
+                "{error}"
+            );
             Ok(())
         });
         assert!(JobsConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn too_few_connections_for_jobs_are_rejected() {
+        let load = |connections: &str, jobs_enabled: &str| {
+            let mut result = None;
+            Jail::expect_with(|jail| {
+                jail.create_file("mindmount.toml", MINIMAL)?;
+                jail.set_env("MINDMOUNT_LIMITS__DB_MAX_CONNECTIONS", connections);
+                jail.set_env("MINDMOUNT_JOBS__ENABLED", jobs_enabled);
+                result = Some(Config::load(Some(Path::new("mindmount.toml"))));
+                Ok(())
+            });
+            result.expect("the closure ran")
+        };
+        let error = load("2", "true").expect_err("2 connections cannot run the jobs");
+        let message = error.to_string();
+        assert!(message.contains("limits.db_max_connections"), "{message}");
+        assert!(message.contains("jobs.enabled"), "{message}");
+        assert!(load("2", "false").is_ok());
+        assert!(load("3", "true").is_ok());
     }
 
     #[test]
@@ -1064,7 +1104,7 @@ mod tests {
                     hs256_secret_env = "C_SECRET"
                     [jobs]
                     enabled = false
-                    interval_secs = 7
+                    maintenance_interval_secs = 7
                     unreferenced_grace_secs = 8
                     orphan_grace_secs = 9
                     idempotency_retention_secs = 10
@@ -1075,7 +1115,7 @@ mod tests {
             let config = Config::load(Some(Path::new("mindmount.toml")))?;
             assert_eq!(config.auth.issuers.len(), 3);
             assert!(!config.jobs.enabled);
-            assert_eq!(config.jobs.interval, Duration::from_secs(7));
+            assert_eq!(config.jobs.maintenance_interval, Duration::from_secs(7));
             assert_eq!(config.jobs.unreferenced_grace, Duration::from_secs(8));
             assert_eq!(config.jobs.orphan_grace, Duration::from_secs(9));
             assert_eq!(config.jobs.idempotency_retention, Duration::from_secs(10));

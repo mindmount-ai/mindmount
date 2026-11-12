@@ -299,7 +299,7 @@ pub fn default_jobs(config: &JobsConfig) -> Vec<Job> {
     vec![
         Job {
             name: MAINTENANCE_JOB.to_owned(),
-            interval: config.interval,
+            interval: config.maintenance_interval,
             run: Arc::new(|state| async move { run_maintenance(&state).await }.boxed()),
         },
         Job {
