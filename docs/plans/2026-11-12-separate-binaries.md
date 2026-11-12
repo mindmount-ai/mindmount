@@ -153,7 +153,8 @@ The CLI keeps its copies of the commands until Task 2, so both binaries build af
   `crates/mindmount-cli/src/lifecycle.rs`, `crates/mindmount-cli/tests/it/local.rs`
 - Modify: `.github/workflows/ci.yml` (the dependency check, and the two mount-feature steps go,
   so no commit leaves CI pointing at a feature that does not exist),
-  `docker/dev/linux-check.sh` (its commands, Task 4 Step 5's list, done here for the same reason)
+  `docker/dev/linux-check.sh` (its commands, Task 4 Step 5's list, done here for the same reason),
+  `Dockerfile` (only `--features mount` goes, for the same reason)
 
 **Interfaces:**
 - Consumes: Task 1 (the commands now live in the server).
@@ -204,6 +205,8 @@ The CLI keeps its copies of the commands until Task 2, so both binaries build af
   - `ci.yml`: remove "Clippy (mount feature)" and "Test (mount feature)"; in "Build the binary
     for the end-to-end job" drop `--features mount` (Task 4 finishes that step).
   - `linux-check.sh`: the four commands of Task 4 Step 5.
+  - `Dockerfile`: drop `--features mount` from its cargo line (Task 4 finishes the file), so
+    source builds keep working between the commits.
 
 - [ ] **Step 4: Run the CLI's tests and lints.**
   Run: `cargo test -p mindmount-cli` then `cargo clippy --all-targets -- -D warnings`
@@ -216,7 +219,7 @@ The CLI keeps its copies of the commands until Task 2, so both binaries build af
 - [ ] **Step 6: Commit.**
   ```bash
   git add -u crates/mindmount-cli
-  git add crates/mindmount-cli/src/logging.rs .github/workflows/ci.yml docker/dev/linux-check.sh Cargo.toml Cargo.lock
+  git add crates/mindmount-cli/src/logging.rs .github/workflows/ci.yml docker/dev/linux-check.sh Dockerfile Cargo.toml Cargo.lock
   git commit -m "refactor(cli): drop the server commands, the server dependency and the mount feature"
   ```
 
@@ -281,7 +284,8 @@ The CLI keeps its copies of the commands until Task 2, so both binaries build af
     neither → not quiet.
   - `an_unreadable_settings_file_is_named`: the error of
     `read_settings(Some(Path::new("/no/such/mount.toml")))` contains `/no/such/mount.toml`.
-  - The `args()` helper sets `quiet: false`.
+  - The `args()` helper sets `quiet: false`. `flags_build_the_mount_config` and
+    `a_connection_token_file_reaches_the_mount_config` pass `MountSettings::default()`.
   In `main.rs`: `mount_takes_quiet_by_flag` parses `["mindmount","mount","/mnt/fs","-q"]` and
   `[…,"--quiet"]`, each giving `args.quiet == true`, and plain `mount /mnt/fs` giving `false`.
 
@@ -307,11 +311,12 @@ The CLI keeps its copies of the commands until Task 2, so both binaries build af
 - (`docker/dev/linux-check.sh` was done in Task 2, with the list in Step 5 below.)
 
 - [ ] **Step 1: CI.** The e2e build step runs
-  `cargo test --locked -p mindmount-cli -p mindmount-server --no-run`. Replace its comment: the
-  binaries `cargo test --workspace` leaves are not shipped builds (the mount crate's
-  dev-dependency on itself turns on `test-seams`, and its `tokio` dev-dependency turns on
-  `test-util`), so this step builds both binaries with only the two crates' own
-  dev-dependencies; it recompiles `tokio` and the crates above it. The artifact keeps its name
+  `cargo test --locked -p mindmount-cli -p mindmount-server --no-run`. Replace its comment with
+  these points: the binaries `cargo test --workspace` leaves carry test hooks (the mount crate's
+  dev-dependency on itself turns on `test-seams`, its `tokio` dev-dependency turns on
+  `test-util`); this step's binaries have none, but their dependency features may differ from
+  the release build (extra derives and transport features from test dependencies, with no
+  behaviour change); it recompiles `tokio` and the crates above it. Never say "shipped build". The artifact keeps its name
   and uploads both files:
   ```yaml
           path: |
@@ -330,7 +335,8 @@ The CLI keeps its copies of the commands until Task 2, so both binaries build af
   same features compile once (one target directory). `prebuilt`: two `COPY
   --from=mindmount-binary --chmod=0755` lines (`mindmount`, `mindmount-server`). `mount`: copies
   only `/mindmount`. `server`: copies only `/mindmount-server` to
-  `/usr/local/bin/mindmount-server`, `ENTRYPOINT ["mindmount-server"]`, `CMD ["serve"]`. Header:
+  `/usr/local/bin/mindmount-server`, `ENTRYPOINT ["mindmount-server"]`, `CMD ["serve"]`. A comment
+  above the `RUN` says why there are two commands, so nobody merges them. Header:
   one stage builds both binaries; each image holds one; `BINARY_SOURCE=prebuilt` takes both
   from the `mindmount-binary` context.
 
@@ -434,8 +440,7 @@ The CLI keeps its copies of the commands until Task 2, so both binaries build af
     `Dockerfile`'s `mount` target holds the `mindmount` binary); the options synopsis at line 106
     gains `[-q|--quiet]`, with one sentence under it: `--quiet` (`MINDMOUNT_QUIET`, or
     `quiet = true` in `--config`) hides the mount's start, stop and save-report lines.
-  - This spec's status line: "Approved by the owner on 2026-11-12. Implemented in issue #43
-    (plan `docs/plans/2026-11-12-separate-binaries.md`)."
+  - This spec's status line: keep it, and append "Implemented in issue #43."
 
 - [ ] **Step 4: Check for old names.** The pattern is
   `mindmount (serve|migrate|keys|token)|features mount|mindmount-cli/mount|MINDMOUNT_E2E_BINARY\b`.

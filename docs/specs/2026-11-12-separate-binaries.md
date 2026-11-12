@@ -83,8 +83,15 @@ Decided in the design session (owner proxy):
 11. **No test of clap's own behaviour.** No test that `mindmount serve` is refused (the CLI's
     command enum has no `Serve`, and the dependency check keeps the server code out), and no
     test of the default filter string.
-12. **The e2e job keeps testing a production build.** CI keeps one build step for the e2e
-    binaries (section 4), so the mount it tests has no `test-seams` hooks.
+12. **The e2e job tests a build with no test hooks.** CI keeps one build step for the e2e
+    binaries (section 4), so the mount it tests has no `test-seams` or `test-util` code. Its
+    dependency features may differ from the release build: the CLI's test dependencies (the
+    testkit, which links the server) add extra derives (`mindmount-proto`'s `sqlx` and
+    `openapi`) and transport features (reqwest, rustls, hyper-util, tower), with no path in the
+    mount's code. Two plain `cargo build` runs would give the exact release feature set but cost
+    about 1.6× the step's compile work on every run (about 121 crate builds against about 73,
+    from `cargo tree -e features`). The release image uses the plain builds (section 5). If a bug
+    ever appears only with the CLI's exact feature set, the step switches to plain builds.
 
 Owner decision (review of the issue, 2026-11-12):
 
@@ -213,7 +220,8 @@ same one-liner goes into `AGENTS.md`'s command list.
   `cargo test --locked -p mindmount-cli -p mindmount-server --no-run` (decision 12). The
   binaries `cargo test --workspace` leaves behind are not used: the workspace build turns on the
   mount crate's `test-seams` feature (its dev-dependency on itself), which no production build
-  has. Like today's step, it recompiles `tokio` and the crates above it (hyper, reqwest, sqlx,
+  has. The step's binaries have no test hooks, but their dependency features may differ from the
+  release build (decision 12). Like today's step, it recompiles `tokio` and the crates above it (hyper, reqwest, sqlx,
   axum, …), because the mount crate's dev-dependency turns on `tokio`'s `test-util` in the
   workspace build; that is the price of a build with no test-only features. The step's comment
   says this (today's "no dependency compiles again" is wrong), and the PR records the step's
