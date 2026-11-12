@@ -89,8 +89,9 @@ Owner decision (review of the issue, 2026-11-12):
 
 13. **The mount's `info` lines can be turned off by flag, by environment variable and by
     config.** The flag is `mindmount mount --quiet` (`-q`), the config key is `quiet = true` in
-    the mount's `--config` TOML file, and the environment variable is `RUST_LOG`, which already
-    replaces the whole filter. The mount's `--config` file is the CLI's only config source today
+    the mount's `--config` TOML file, and the environment variable is `MINDMOUNT_QUIET` (clap's
+    `env` on `--quiet`, as other CLI flags have). `RUST_LOG` still replaces the whole filter and
+    wins over all three. The mount's `--config` file is the CLI's only config source today
     (`MountSettings`, `crates/mindmount-mount/src/config.rs:196`), so no new file is added.
 
 ## Design
@@ -177,8 +178,8 @@ Source:
 - The filter, in this order:
   1. `RUST_LOG` when set: it replaces the filter whole, also over `--quiet` (it is the one
      setting that names every level, so it stays the expert's override);
-  2. `warn` for `mount` when `--quiet` is given or the mount's `--config` file sets
-     `quiet = true` (decision 13);
+  2. `warn` for `mount` when `--quiet` is given (or `MINDMOUNT_QUIET` is true) or the mount's
+     `--config` file sets `quiet = true` (decision 13);
   3. otherwise the named constant `DEFAULT_LOG_FILTER = "warn,mindmount_mount=info"`
      (decision 9).
 - Logging starts after argument parsing, so the filter can depend on the command. A mount's
@@ -283,7 +284,7 @@ Linux-only). The header comment drops the feature.
   `MINDMOUNT_E2E_BINARIES`. The dated benchmark record ("release builds from
   `docker/mount/Dockerfile`") stays as written, with "(now the `Dockerfile`'s `mount` target)"
   added. A short note on the CLI's logging: stderr, `RUST_LOG`, the default,
-  `MINDMOUNT_LOG_FORMAT`. The Mount section lists `--quiet`, and the "Mount settings" table
+  `MINDMOUNT_LOG_FORMAT`. The Mount section lists `--quiet` (`MINDMOUNT_QUIET`), and the "Mount settings" table
   gains `quiet` (default `false`: hide the mount's start, stop and save-report lines).
 - **`mindmount.example.toml`:** the issuer comment names `mindmount-server keys generate` and
   `mindmount-server token mint`.
@@ -295,7 +296,7 @@ Linux-only). The header comment drops the feature.
 - **The mount design spec** (`docs/specs/2026-10-24-mindmount-mount-design.md`), which
   `AGENTS.md` keeps current: the crate tree line 89 (`mindmount mount`, Linux only) and the
   packaging lines 643–644 (the `Dockerfile`'s `mount` target holds the `mindmount` binary), and
-  the mount's options gain `--quiet` and the `quiet` setting.
+  the mount's options gain `--quiet` (`MINDMOUNT_QUIET`) and the `quiet` setting.
 - Other specs and the plans are a record and stay as they are. No glossary change: the two
   binary names are product names, not new terms.
 
@@ -317,7 +318,7 @@ its doc comment are deleted: the server binary has no global `--tenant` to colli
 CLI's mount parse tests in `main.rs` now run on every Linux `cargo test`. New CLI unit tests for
 decision 13: the filter choice (a function of `RUST_LOG`, the command, `--quiet` and the file's
 `quiet`) gives `RUST_LOG` when set, `warn` for a quiet mount by flag or by file, and the default
-otherwise; `mount -q` and `--quiet` parse; a settings file with `quiet = true` parses. Logging is
+otherwise; `mount -q`, `--quiet` and `MINDMOUNT_QUIET=true` set the flag; a settings file with `quiet = true` parses. Logging is
 not mount behaviour in the core, so there is no core or e2e test.
 `cli_definition_is_valid` gets a twin for the server's `Cli`.
 
