@@ -109,15 +109,25 @@ async fn a_move_inside_one_acl_area_does_not_rewrite_carriers() {
     for file in ["/src/a.md", "/src/sub/b.md"] {
         app.root().seed_text(file, "x").await;
     }
-    app.owner_raw(
-        "CREATE TABLE carrier_writes (node UUID);
-         GRANT INSERT ON carrier_writes TO PUBLIC;
-         CREATE FUNCTION log_carrier_write() RETURNS trigger LANGUAGE plpgsql AS
-           $$ BEGIN INSERT INTO carrier_writes VALUES (NEW.id); RETURN NEW; END $$;
-         CREATE TRIGGER log_carrier_write AFTER UPDATE OF acl_node_id ON nodes
-           FOR EACH ROW EXECUTE FUNCTION log_carrier_write();",
-    )
-    .await;
+    // Every test of the binary shares one database: the log, the function and the trigger
+    // are named after this test's tenant, fire for its rows only, and are dropped at the end.
+    // The DDL takes the lock on `nodes` first, so it never waits on a partition while holding
+    // another (a deadlock with the other tests' statements).
+    let tenant = app.tenant_id().await;
+    let name = format!("carrier_writes_{}", tenant.to_string().replace('-', ""));
+    let pool = app.owner_pool().await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE;
+         CREATE TABLE {name} (node UUID);
+         GRANT INSERT ON {name} TO PUBLIC;
+         CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN INSERT INTO {name} VALUES (NEW.id); RETURN NEW; END $$;
+         CREATE TRIGGER {name} AFTER UPDATE OF acl_node_id ON nodes
+           FOR EACH ROW WHEN (NEW.tenant_id = '{tenant}') EXECUTE FUNCTION {name}();"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
     let response = mv(&app, "/src", "/dst", false).await;
     assert_eq!(response.status(), 200);
     assert_eq!(
@@ -125,10 +135,18 @@ async fn a_move_inside_one_acl_area_does_not_rewrite_carriers() {
         2,
         "the two files"
     );
-    let rewritten: i64 = sqlx::query_scalar("SELECT count(*) FROM carrier_writes")
-        .fetch_one(app.owner_pool().await)
-        .await
-        .unwrap();
+    let rewritten: i64 =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {name}")))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE;
+         DROP TRIGGER {name} ON nodes; DROP FUNCTION {name}(); DROP TABLE {name};"
+    )))
+    .execute(pool)
+    .await
+    .unwrap();
     assert_eq!(rewritten, 0, "no row names a new carrier");
     assert_carrier_invariant(&app).await;
 }
