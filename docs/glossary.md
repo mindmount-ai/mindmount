@@ -36,8 +36,9 @@ English. A new internal term is added here first.
   rule: text (valid UTF-8 without NUL) in the `content_text` column, anything else in
   `content_bytes`. Only text inline content is searched by server grep and returned by
   read-batch.
-- **Leader lock**: the advisory lock that picks which server instance runs the background
-  jobs. Only the instance holding it runs sweeps and snapshot retention.
+- **Job lock**: the transaction-scoped advisory lock one server instance holds while it runs
+  a background job, so a job never runs on two instances at once. Each job has its own lock,
+  and its schedule is a row in `job_runs`.
 - **Link**: an entry that points at a file or anchor elsewhere in the tenant. Access is
   checked on the target, and search follows it only if it was made with `traverse: true`.
   The mount shows links as symlinks.
@@ -46,7 +47,7 @@ English. A new internal term is added here first.
   - **Path lock**: each write takes a Postgres advisory lock on its path (exclusive) and on
     every folder above it (shared) for the length of its transaction, so writes, moves and
     ACL changes on the same paths happen one after another.
-  - **Leader lock**: see above.
+  - **Job lock**: see above.
   - **Mount file lock**: inside the mount, one in-process lock per file while its write
     state, upload or name changes.
   File locks a program takes on the mount (`flock`, `fcntl`) are not sent to the server, so
