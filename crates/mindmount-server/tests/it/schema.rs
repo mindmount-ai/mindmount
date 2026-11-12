@@ -98,8 +98,8 @@ async fn read_transactions_see_one_snapshot_and_cannot_write() {
 
     let mut write = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/late.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text, content_sha256, size_bytes, created_by, modified_by)
+         VALUES ($1, '/late.md', 'file', $2, 'x', true, sha256('x'::bytea), 1, 't', 't')",
     )
     .bind(tenant)
     .bind(root)
@@ -137,8 +137,8 @@ async fn generated_name_is_the_last_segment() {
     let root = insert_root(&db, tenant).await;
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/a/b.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text, content_sha256, size_bytes, created_by, modified_by)
+         VALUES ($1, '/a/b.md', 'file', $2, 'x', true, sha256('x'::bytea), 1, 't', 't')",
     )
     .bind(tenant)
     .bind(root)
@@ -150,4 +150,116 @@ async fn generated_name_is_the_last_segment() {
         .await
         .unwrap();
     assert_eq!(name, "b.md");
+}
+
+/// A pool connected as the table owner, which bypasses row-level security.
+async fn owner_pool() -> sqlx::PgPool {
+    sqlx::PgPool::connect(&common::env().admin_db_url)
+        .await
+        .expect("owner pool")
+}
+
+/// The name of the constraint the insert violated; panics if it did not fail on one.
+fn violated_constraint(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> String {
+    let error = result.expect_err("the insert must violate a constraint");
+    error
+        .as_database_error()
+        .and_then(|db| db.constraint())
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("not a constraint violation: {error}"))
+}
+
+#[tokio::test]
+async fn content_and_its_text_flag_are_set_together() {
+    let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
+    let tenant = TenantId::new_v4();
+    let root = insert_root(&db, tenant).await;
+    let owner = owner_pool().await;
+    let blob_sha: Vec<u8> = vec![7; 32];
+    sqlx::query(
+        "INSERT INTO blobs (tenant_id, sha256, object_key, size_bytes) VALUES ($1, $2, 'k', 1)",
+    )
+    .bind(tenant)
+    .bind(&blob_sha)
+    .execute(&owner)
+    .await
+    .unwrap();
+
+    let inline_without_flag = sqlx::query(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text,
+                            content_sha256, size_bytes, created_by, modified_by)
+         VALUES ($1, '/inline.md', 'file', $2, '\\x61'::bytea, NULL, sha256('a'::bytea), 1,
+                 't', 't')",
+    )
+    .bind(tenant)
+    .bind(root)
+    .execute(&owner)
+    .await;
+    assert_eq!(
+        violated_constraint(inline_without_flag),
+        "nodes_content_has_text_flag"
+    );
+    let blob_with_flag = sqlx::query(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, blob_sha256, content_is_text,
+                            content_sha256, size_bytes, created_by, modified_by)
+         VALUES ($1, '/blob.bin', 'file', $2, $3, true, $3, 1, 't', 't')",
+    )
+    .bind(tenant)
+    .bind(root)
+    .bind(&blob_sha)
+    .execute(&owner)
+    .await;
+    assert_eq!(
+        violated_constraint(blob_with_flag),
+        "nodes_content_has_text_flag"
+    );
+
+    let snapshot_without_flag = sqlx::query(
+        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
+                                content_is_text, content_sha256, size_bytes)
+         VALUES ($1, 1, $2, $2, '\\x61'::bytea, NULL, sha256('a'::bytea), 1)",
+    )
+    .bind(tenant)
+    .bind(root)
+    .execute(&owner)
+    .await;
+    assert_eq!(
+        violated_constraint(snapshot_without_flag),
+        "snapshots_content_has_text_flag"
+    );
+    let blob_snapshot_with_flag = sqlx::query(
+        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, blob_sha256,
+                                content_is_text, content_sha256, size_bytes)
+         VALUES ($1, 2, $2, $2, $3, true, $3, 1)",
+    )
+    .bind(tenant)
+    .bind(root)
+    .bind(&blob_sha)
+    .execute(&owner)
+    .await;
+    assert_eq!(
+        violated_constraint(blob_snapshot_with_flag),
+        "snapshots_content_has_text_flag"
+    );
+}
+
+/// Counts the `content` columns of `nodes`, `snapshots` and their partitions whose
+/// compression method compares to lz4 (`'l'`) with `operator`.
+async fn content_columns_compressed(owner: &sqlx::PgPool, operator: &str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+         WHERE c.relkind IN ('r', 'p')
+           AND (c.relname LIKE 'nodes%' OR c.relname LIKE 'snapshots%')
+           AND a.attname = 'content' AND a.attcompression {operator} 'l'"
+    )))
+    .fetch_one(owner)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn content_is_lz4_compressed_in_every_partition() {
+    let owner = owner_pool().await;
+    assert_eq!(content_columns_compressed(&owner, "<>").await, 0);
+    assert!(content_columns_compressed(&owner, "=").await > 0);
 }

@@ -160,7 +160,7 @@ where
     .await?;
     let uploaded = match &ingested.stored {
         Stored::Blob(key) => Some(key.clone()),
-        Stored::Inline(_) => None,
+        Stored::Inline { .. } => None,
     };
     let write = WriteRequest {
         path,
@@ -277,7 +277,7 @@ struct ReadOptions<'a> {
 
 enum Payload {
     Headers,
-    Inline(String),
+    Inline(Bytes),
     Blob(BlobKey),
     Redirect(String),
 }
@@ -293,7 +293,7 @@ enum FileRead {
 struct FileContent {
     node: NodeRow,
     payload: Payload,
-    /// Bytes in the representation served: the inline text's own length, or the recorded
+    /// Bytes in the representation served: the inline content's own length, or the recorded
     /// size for a blob. Headers and ranges use this, never a separately read value.
     size: u64,
     range: Option<ByteRange>,
@@ -303,11 +303,11 @@ struct FileContent {
 
 /// Where the bytes of a read are stored.
 enum StoredBody {
-    /// The live file's inline text, loaded only when the body is served.
+    /// The live file's content in Postgres, loaded only when the body is served.
     LiveInline(NodeId),
-    Inline(String),
+    Inline(Bytes),
     Blob(Sha256),
-    /// A snapshot row that holds neither text nor a blob.
+    /// A snapshot row that holds neither content nor a blob.
     Missing,
 }
 
@@ -333,7 +333,7 @@ impl ContentSource {
     fn from_snapshot(snapshot: SnapshotRow) -> Self {
         let recorded_size = snapshot.size();
         let body = match (snapshot.content, snapshot.blob_sha256) {
-            (Some(text), _) => StoredBody::Inline(text),
+            (Some(bytes), _) => StoredBody::Inline(Bytes::from(bytes)),
             (None, Some(sha)) => StoredBody::Blob(sha),
             (None, None) => StoredBody::Missing,
         };
@@ -443,17 +443,19 @@ async fn load_payload(
     recorded_size: u64,
     redirect: Option<Redirect>,
 ) -> AppResult<(Payload, u64)> {
-    let text = match body {
-        StoredBody::LiveInline(node_id) => read_inline_content(conn, tenant, node_id).await?,
-        StoredBody::Inline(text) => text,
+    let bytes = match body {
+        StoredBody::LiveInline(node_id) => {
+            Bytes::from(read_inline_content(conn, tenant, node_id).await?.bytes)
+        }
+        StoredBody::Inline(bytes) => bytes,
         StoredBody::Blob(sha) => {
             let payload = blob_payload(state, conn, tenant, &sha, redirect).await?;
             return Ok((payload, recorded_size));
         }
         StoredBody::Missing => return Err(AppError::internal("snapshot has no content")),
     };
-    let size = text.len() as u64;
-    Ok((Payload::Inline(text), size))
+    let size = bytes.len() as u64;
+    Ok((Payload::Inline(bytes), size))
 }
 
 fn file_headers(response: &mut Response, content: &FileContent) {
@@ -492,14 +494,13 @@ fn file_headers(response: &mut Response, content: &FileContent) {
     }
 }
 
-/// `byte_range` clamps to `size`, which for inline content is the text's own length, so
-/// the slice is always in bounds. The text is moved into the body, not copied.
+/// `byte_range` clamps to `size`, which for inline content is its own length, so the slice
+/// is always in bounds. The bytes are moved into the body, not copied.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "`byte_range` clamps both ends to the inline text's length, a `usize`"
+    reason = "`byte_range` clamps both ends to the inline content's length, a `usize`"
 )]
-fn inline_body(text: String, range: Option<ByteRange>) -> bytes::Bytes {
-    let bytes = bytes::Bytes::from(text);
+fn inline_body(bytes: Bytes, range: Option<ByteRange>) -> Bytes {
     match range {
         Some(range) => bytes.slice(range.start as usize..range.end_exclusive as usize),
         None => bytes,
@@ -516,7 +517,7 @@ async fn body_response(state: &AppState, mut content: FileContent) -> AppResult<
     // `file_headers` reads no payload, so the payload can be taken out and consumed.
     let mut response = match std::mem::replace(&mut content.payload, Payload::Headers) {
         Payload::Redirect(url) => return redirect_response(&url),
-        Payload::Inline(text) => (status, inline_body(text, content.range)).into_response(),
+        Payload::Inline(bytes) => (status, inline_body(bytes, content.range)).into_response(),
         Payload::Blob(key) => (
             status,
             Body::from_stream(state.blobs.get(&key, content.range).await?),
@@ -644,7 +645,13 @@ async fn load_for_append(
         return Err(AppError::changed_since_read());
     }
     let content = match &node.blob_sha256 {
-        None => Stored::Inline(read_inline_content(&mut tx, op.tenant, node.id).await?),
+        None => {
+            let current = read_inline_content(&mut tx, op.tenant, node.id).await?;
+            Stored::Inline {
+                bytes: Bytes::from(current.bytes),
+                is_text: current.is_text,
+            }
+        }
         Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),
     };
     tx.rollback().await?;
@@ -658,7 +665,7 @@ fn current_content_stream(
     content: Stored,
 ) -> BoxStream<'static, AppResult<Bytes>> {
     match content {
-        Stored::Inline(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
+        Stored::Inline { bytes, .. } => stream::once(async move { Ok(bytes) }).boxed(),
         Stored::Blob(key) => {
             let blobs = state.blobs.clone();
             stream::once(async move {

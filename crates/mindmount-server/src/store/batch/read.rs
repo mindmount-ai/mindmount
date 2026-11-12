@@ -213,7 +213,8 @@ async fn readable_file(
     Ok((file.clone(), perm))
 }
 
-/// Byte lengths of the inline contents among `ids`; blob files have none.
+/// Byte lengths of the text contents in Postgres among `ids`; a file whose content is not
+/// text in Postgres has none.
 async fn inline_lengths(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -221,7 +222,7 @@ async fn inline_lengths(
 ) -> AppResult<HashMap<NodeId, usize>> {
     let rows: Vec<(NodeId, i32)> = sqlx::query_as(
         "SELECT id, octet_length(content) FROM nodes
-         WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
+         WHERE tenant_id = $1 AND id = ANY($2) AND content_is_text",
     )
     .bind(tenant)
     .bind(ids)
@@ -234,15 +235,15 @@ async fn inline_lengths(
         .collect())
 }
 
-/// The inline contents among `ids`.
+/// The text contents in Postgres among `ids`.
 async fn inline_contents(
     conn: &mut PgConnection,
     tenant: TenantId,
     ids: &[NodeId],
 ) -> AppResult<HashMap<NodeId, String>> {
     let rows: Vec<(NodeId, String)> = sqlx::query_as(
-        "SELECT id, content FROM nodes
-         WHERE tenant_id = $1 AND id = ANY($2) AND content IS NOT NULL",
+        "SELECT id, convert_from(content, 'UTF8') FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) AND content_is_text",
     )
     .bind(tenant)
     .bind(ids)
@@ -259,7 +260,8 @@ enum Candidate<'a> {
         shown: FsPath,
         node: &'a NodeRow,
         perm: Perm,
-        /// Byte length of the inline content; `None` for a blob file.
+        /// Byte length of the content; `None` for a file whose content is not text in
+        /// Postgres.
         content_bytes: Option<usize>,
     },
 }
@@ -422,7 +424,8 @@ async fn read_paths(
 struct PrefixRow {
     #[sqlx(flatten)]
     node: NodeRow,
-    /// Byte length of the inline content; `None` for a blob file and for other nodes.
+    /// Byte length of the content; `None` for a file whose content is not text in Postgres
+    /// and for other nodes.
     content_bytes: Option<i32>,
 }
 
@@ -486,7 +489,8 @@ async fn read_prefix(
             break;
         }
         let page = sqlx::query_as::<_, PrefixRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT {NODE_COLUMNS}, octet_length(n.content) AS content_bytes
+            "SELECT {NODE_COLUMNS},
+                    CASE WHEN n.content_is_text THEN octet_length(n.content) END AS content_bytes
              FROM {NODE_FROM}
              WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = ANY($6)
                AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))

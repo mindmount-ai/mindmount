@@ -457,3 +457,17 @@ async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
         .unwrap();
     assert_eq!(untouched.version, Some(Version::new(1)));
 }
+
+/// The upload rule flags only valid UTF-8 as text; a row that breaks that is a server fault,
+/// so the edit answers `500` and never panics.
+#[tokio::test]
+async fn edit_answers_500_for_a_text_row_that_is_not_utf8() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/a.md", "alpha").await;
+    app.owner_sql(
+        "UPDATE nodes SET content = '\\xff'::bytea WHERE tenant_id = $1 AND path = '/a.md'",
+    )
+    .await;
+    let response = send(app.root(), &edit("/a.md", "alpha", "beta", false, None)).await;
+    assert_eq!(response.status(), 500);
+}

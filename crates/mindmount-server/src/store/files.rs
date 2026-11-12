@@ -17,14 +17,24 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
-pub const READ_CONTENT_SQL: &str = "SELECT content FROM nodes WHERE tenant_id = $1 AND id = $2";
+pub const READ_CONTENT_SQL: &str =
+    "SELECT content, content_is_text FROM nodes WHERE tenant_id = $1 AND id = $2";
+
+/// A file's content kept in Postgres, with whether the upload rule found it to be text.
+#[derive(Debug, sqlx::FromRow)]
+pub struct InlineContent {
+    #[sqlx(rename = "content")]
+    pub bytes: Vec<u8>,
+    #[sqlx(rename = "content_is_text")]
+    pub is_text: bool,
+}
 
 pub async fn read_inline_content(
     conn: &mut PgConnection,
     tenant: TenantId,
     node_id: NodeId,
-) -> AppResult<String> {
-    sqlx::query_scalar(READ_CONTENT_SQL)
+) -> AppResult<InlineContent> {
+    sqlx::query_as(READ_CONTENT_SQL)
         .bind(tenant)
         .bind(node_id)
         .fetch_one(&mut *conn)
@@ -32,7 +42,8 @@ pub async fn read_inline_content(
         .db("read_inline_content")
 }
 
-/// Current content as text: inline, or a UTF-8 blob no larger than `max_blob_bytes`.
+/// Current content as text: text kept in Postgres, or a UTF-8 blob no larger than
+/// `max_blob_bytes`.
 pub async fn read_text(
     state: &AppState,
     conn: &mut PgConnection,
@@ -41,7 +52,14 @@ pub async fn read_text(
     max_blob_bytes: u64,
 ) -> AppResult<String> {
     let Some(sha) = &node.blob_sha256 else {
-        return read_inline_content(conn, tenant, node.id).await;
+        let content = read_inline_content(conn, tenant, node.id).await?;
+        if !content.is_text {
+            return Err(AppError::invalid_request("file is not UTF-8 text"));
+        }
+        // The upload rule checked the bytes before setting the flag; a row that breaks this
+        // is a server fault, never a panic.
+        return String::from_utf8(content.bytes)
+            .map_err(|_| AppError::internal("a text row holds bytes that are not UTF-8"));
     };
     if node.size() > max_blob_bytes {
         return Err(AppError::too_large(format!(

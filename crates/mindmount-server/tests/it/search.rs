@@ -714,3 +714,18 @@ async fn a_nul_in_the_pattern_searches_without_a_prefilter() {
     assert!(matches(&literal).is_empty());
     assert_eq!(summary(&literal), (true, None, 0));
 }
+
+/// The upload rule flags only valid UTF-8 as text; a row that breaks that is a server fault,
+/// so grep answers `500` and never panics.
+#[tokio::test]
+async fn grep_answers_500_for_a_text_row_that_is_not_utf8() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/kb/a.md", "needle").await;
+    app.owner_sql(
+        "UPDATE nodes SET content = '\\xff'::bytea WHERE tenant_id = $1 AND path = '/kb/a.md'",
+    )
+    .await;
+    let response = grep_response(app.root(), &grep_request("/kb", "needle")).await;
+    assert_eq!(response.status(), 500);
+    assert_eq!(app.root().stat("/kb/a.md").await.status(), 200);
+}

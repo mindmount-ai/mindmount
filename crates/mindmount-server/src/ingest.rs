@@ -13,7 +13,12 @@ use crate::store::ids::{Sha256, TenantId};
 
 #[derive(Debug)]
 pub enum Stored {
-    Inline(String),
+    /// Content kept in Postgres; `is_text` when the upload rule found it to be UTF-8 text
+    /// without NUL, which grep, edit and read-batch rely on.
+    Inline {
+        bytes: Bytes,
+        is_text: bool,
+    },
     Blob(BlobKey),
 }
 
@@ -69,7 +74,8 @@ impl Progress {
     }
 }
 
-/// Valid UTF-8, but PostgreSQL `TEXT` cannot store it, so such content goes to a blob.
+/// Valid UTF-8, but text content never holds it (`convert_from` refuses it), so such
+/// content goes to a blob.
 const NUL: u8 = 0;
 
 /// A body that broke off mid-upload is the client's fault. A caller maps its client body
@@ -121,19 +127,17 @@ where
         head.extend_from_slice(&chunk);
     }
 
-    if overflow.is_none() && !head.contains(&NUL) {
-        match String::from_utf8(head) {
-            Ok(text) => {
-                let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
-                verify_digest(&sha256, expected_sha256)?;
-                return Ok(Ingested {
-                    stored: Stored::Inline(text),
-                    sha256,
-                    size: progress.size,
-                });
-            }
-            Err(not_utf8) => head = not_utf8.into_bytes(),
-        }
+    if overflow.is_none() && !head.contains(&NUL) && std::str::from_utf8(&head).is_ok() {
+        let sha256 = Sha256::from_bytes(progress.hasher.finalize().into());
+        verify_digest(&sha256, expected_sha256)?;
+        return Ok(Ingested {
+            stored: Stored::Inline {
+                bytes: Bytes::from(head),
+                is_text: true,
+            },
+            sha256,
+            size: progress.size,
+        });
     }
 
     let _permit = tokio::time::timeout(limits.slot_wait, upload_slots.acquire())

@@ -23,8 +23,9 @@ use crate::store::sql_count;
 
 const MAX_PREFILTER_LITERALS: usize = 16;
 const MIN_PREFILTER_LITERAL_BYTES: usize = 2;
-/// Candidate files fetched per query. Each holds at most the tenant's inline limit (`inline_max_bytes`)
-/// (at most `max_inline_setting`, 1 MiB by default), which bounds a page's size.
+/// Candidate files fetched per query. Each holds at most the tenant's inline limit
+/// (`inline_max_bytes`, at most `max_inline_setting`, 1 MiB by default), which bounds a
+/// page's size.
 const GREP_PAGE: usize = 32;
 /// The longest line `grep` returns. A longer line is cut and ends with `CUT_LINE_MARK`.
 const MAX_GREP_LINE_BYTES: usize = 4 * 1024;
@@ -34,28 +35,48 @@ const SUMMARY_RESERVE_BYTES: usize = 256;
 /// The `LIKE` escape character (Postgres' default).
 const LIKE_ESCAPE: char = '\\';
 
-/// A row of `GREP_PAGE_SQL`; `content` is `NULL` for a blob-backed file.
+/// The text grep can search for a file of `nodes n`: its content when the upload rule
+/// found it to be text, else `NULL` (binary content, or content in S3), which grep counts
+/// in the summary and never reads. `convert_from` cannot fail: only the upload rule sets
+/// the flag, after checking the bytes. Text extracted from documents later plugs in here.
+macro_rules! searchable_text_sql {
+    () => {
+        "CASE WHEN n.content_is_text THEN convert_from(n.content, 'UTF8') END"
+    };
+}
+pub const SEARCHABLE_TEXT_SQL: &str = searchable_text_sql!();
+
+/// A row of `GREP_PAGE_SQL`; `text` is `NULL` for a file with no searchable text.
 #[derive(sqlx::FromRow)]
 struct GrepRow {
     path: String,
-    content: Option<String>,
+    text: Option<String>,
 }
 
-/// One page of a scope's candidate files, in path order: blob files (`content` is `NULL`,
-/// counted and never read) and inline files containing one of the `LIKE` patterns in `$5`
-/// (`NULL`: no pre-filter).
+/// One page of a scope's candidate files, in path order: files with no searchable text
+/// (`text` is `NULL`, counted and never read) and files whose text contains one of the
+/// `LIKE` patterns in `$5` (`NULL`: no pre-filter).
+///
+/// The searchable text is computed once per row in a `LATERAL` subquery; its `OFFSET 0`
+/// keeps the planner from pulling the subquery up and decompressing the content again for
+/// the filter and the select list (the same fence the scope scan uses).
 ///
 /// Case-insensitive searches compare against `lower(… COLLATE "C")`, which folds ASCII
 /// only, matching the ASCII-lowercased literals. `translate` first maps the Kelvin sign and
 /// the long s, the only non-ASCII characters Rust's case folding turns into ASCII letters
-/// (`k` and `s`). `LIKE ANY` evaluates the folded content once per row.
-pub const GREP_PAGE_SQL: &str = r#"SELECT path, content FROM nodes
-    WHERE tenant_id = $1 AND path > $2 AND path < $3 AND kind = 'file'
-      AND ($4::uuid[] IS NULL OR acl_node_id = ANY($4))
-      AND (content IS NULL OR $5::text[] IS NULL
-           OR (CASE WHEN $6 THEN lower(translate(content, U&'\212A\017F', 'ks') COLLATE "C")
-                    ELSE content COLLATE "C" END) LIKE ANY($5::text[]))
-    ORDER BY path LIMIT $7"#;
+/// (`k` and `s`). `LIKE ANY` evaluates the folded text once per row.
+pub const GREP_PAGE_SQL: &str = concat!(
+    r#"SELECT n.path, s.text
+    FROM nodes n CROSS JOIN LATERAL (SELECT "#,
+    searchable_text_sql!(),
+    r#" AS text OFFSET 0) s
+    WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = 'file'
+      AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
+      AND (s.text IS NULL OR $5::text[] IS NULL
+           OR (CASE WHEN $6 THEN lower(translate(s.text, U&'\212A\017F', 'ks') COLLATE "C")
+                    ELSE s.text COLLATE "C" END) LIKE ANY($5::text[]))
+    ORDER BY n.path LIMIT $7"#
+);
 
 /// Literals at least one of which every match contains, or `None` when no safe pre-filter
 /// exists. Prefix and suffix sets are both tried, keeping the set whose shortest literal is
@@ -365,7 +386,7 @@ async fn grep_scope(
         let full_page = page.len() == GREP_PAGE;
         for GrepRow {
             path: physical,
-            content,
+            text,
         } in page
         {
             let relative = to_relative(&physical, scope, &base)?;
@@ -376,7 +397,7 @@ async fn grep_scope(
             {
                 continue;
             }
-            let Some(content) = content else {
+            let Some(content) = text else {
                 run.skipped_blob_files += 1;
                 continue;
             };

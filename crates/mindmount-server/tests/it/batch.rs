@@ -257,8 +257,8 @@ async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
     // it, and the batch's insert then waits on the unique index until the writer commits.
     let mut racer = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_sha256, size_bytes, created_by, modified_by)
-         SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', sha256('x'::bytea), 1, 'racer', 'racer'
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_is_text, content_sha256, size_bytes, created_by, modified_by)
+         SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', true, sha256('x'::bytea), 1, 'racer', 'racer'
          FROM nodes WHERE path = '/'",
     )
     .execute(&mut *racer)
@@ -382,7 +382,8 @@ async fn snapshotted(app: &TestApp, folder: &str) -> serde_json::Value {
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query_scalar(
         "SELECT jsonb_agg(jsonb_build_array(
-                    substr(c.path, length($1) + 1), s.content, s.blob_sha256 IS NULL,
+                    substr(c.path, length($1) + 1), convert_from(s.content, 'UTF8'),
+                    s.content_is_text, s.blob_sha256 IS NULL,
                     encode(s.content_sha256, 'hex'), s.size_bytes,
                     s.node_id = c.node_id, s.acl_node_id = n.acl_node_id)
                 ORDER BY c.path)
@@ -1276,6 +1277,43 @@ async fn a_subtree_read_caps_inline_content() {
         ReadBatchLine::Item(item) => item.content.is_none() && item.meta.is_some(),
         ReadBatchLine::Summary(_) => true,
     }));
+}
+
+/// The `(path, content)` of each item line.
+fn item_contents(lines: &[ReadBatchLine]) -> Vec<(String, Option<String>)> {
+    lines
+        .iter()
+        .filter_map(|line| match line {
+            ReadBatchLine::Item(item) => {
+                assert!(item.meta.is_some(), "{} has its meta", item.path.as_str());
+                Some((item.path.as_str().to_owned(), item.content.clone()))
+            }
+            ReadBatchLine::Summary(_) => None,
+        })
+        .collect()
+}
+
+/// Read-batch content is a JSON string, so only text rows carry it; binary content kept in
+/// Postgres answers like a blob file, with its meta only.
+#[tokio::test]
+async fn read_batch_leaves_out_binary_content() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/r/t.md", "text").await;
+    app.root().seed_text("/r/b.bin", "soon binary").await;
+    app.owner_sql(
+        "UPDATE nodes SET content = '\\xff00'::bytea, content_is_text = false
+         WHERE tenant_id = $1 AND path = '/r/b.bin'",
+    )
+    .await;
+    let expected = [
+        ("/r/b.bin".to_owned(), None),
+        ("/r/t.md".to_owned(), Some("text".to_owned())),
+    ];
+
+    let by_paths = read_batch(app.root(), &paths_request(&["/r/b.bin", "/r/t.md"])).await;
+    assert_eq!(item_contents(&by_paths), expected, "by paths");
+    let by_prefix = read_batch(app.root(), &prefix_request("/r", None)).await;
+    assert_eq!(item_contents(&by_prefix), expected, "by prefix");
 }
 
 #[tokio::test]

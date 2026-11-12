@@ -158,7 +158,10 @@ async fn small_text_is_inline_and_hashed() {
     )
     .await
     .unwrap();
-    assert!(matches!(result.stored, Stored::Inline(ref text) if text == "hello ünïcode"));
+    assert!(matches!(
+        result.stored,
+        Stored::Inline { ref bytes, is_text: true } if bytes.as_ref() == data
+    ));
     assert_eq!(result.sha256, Sha256::of(data));
     assert_eq!(result.size, data.len() as u64);
 }

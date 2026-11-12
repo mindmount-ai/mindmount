@@ -43,13 +43,13 @@ const NEIGHBOUR_TENANTS: &str =
 /// five per folder under `/kb/companies`; every 500th one contains "pricing tiers".
 fn seed_files_sql(tenants: &str, files: i64) -> String {
     format!(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_sha256,
-                            size_bytes, created_by, modified_by)
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text,
+                            content_sha256, size_bytes, created_by, modified_by)
          SELECT st.t, '/kb/companies/c' || (i / 5) || '/doc' || i || '.md', 'file',
                 (SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/'),
-                repeat(md5(i::text) || ' ', 40)
-                    || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END,
-                sha256(int8send(i)), 1320, 's', 's'
+                convert_to(repeat(md5(i::text) || ' ', 40)
+                    || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END, 'UTF8'),
+                true, sha256(int8send(i)), 1320, 's', 's'
          FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
     )
 }

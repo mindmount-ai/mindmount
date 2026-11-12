@@ -89,7 +89,7 @@ apps/mindmount/
 
 ### Dependencies
 
-- **PostgreSQL 17+, no extensions.** Runs on RDS, Cloud SQL, or stock Postgres.
+- **PostgreSQL 17+ built with lz4 (the official images, RDS and Cloud SQL are), no extensions.** Runs on RDS, Cloud SQL, or stock Postgres.
 - **S3-compatible object storage** (AWS S3, R2, s3mock), accessed through the `object_store`
   crate behind a `BlobStore` trait.
 - **No other services.** No Redis, no queue.
@@ -217,7 +217,8 @@ CREATE TABLE nodes (
     traverse       BOOLEAN,           -- link: followed by tree/glob/grep (NOT NULL for links, default false)
     acl_node_id    UUID NOT NULL,     -- nearest ACL carrier; self if this node is a carrier
     external_key   TEXT,              -- optional client-assigned stable key
-    content        TEXT,              -- file: inline UTF-8 text
+    content        BYTEA COMPRESSION lz4,   -- file: content kept in Postgres
+    content_is_text BOOLEAN,          -- with content: the upload rule found it to be text
     blob_sha256    BYTEA,             -- file: blob in object storage (via blobs)
     content_sha256 BYTEA,             -- file: hash of the content, inline or blob
     size_bytes     BIGINT,            -- file: exact byte size
@@ -239,7 +240,8 @@ CREATE TABLE nodes (
     CHECK (kind <> 'link' OR (target_id IS NOT NULL AND traverse IS NOT NULL AND snapshots IS NULL
            AND content IS NULL AND blob_sha256 IS NULL)),
     CHECK (kind <> 'dir'  OR (target_id IS NULL AND traverse IS NULL
-           AND content IS NULL AND blob_sha256 IS NULL))
+           AND content IS NULL AND blob_sha256 IS NULL)),
+    CONSTRAINT nodes_content_has_text_flag CHECK ((content IS NULL) = (content_is_text IS NULL))
 ) PARTITION BY HASH (tenant_id);
 
 CREATE UNIQUE INDEX ON nodes (tenant_id, path)
@@ -334,14 +336,16 @@ CREATE TABLE snapshots (
     change_id      BIGINT NOT NULL,
     node_id        UUID NOT NULL,
     acl_node_id    UUID NOT NULL,     -- carrier at snapshot time (same as the change row)
-    content        TEXT,
+    content        BYTEA COMPRESSION lz4,
+    content_is_text BOOLEAN,
     blob_sha256    BYTEA,
     content_sha256 BYTEA NOT NULL,
     size_bytes     BIGINT NOT NULL,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, change_id),
     FOREIGN KEY (tenant_id, blob_sha256) REFERENCES blobs (tenant_id, sha256),
-    CHECK ((content IS NULL) <> (blob_sha256 IS NULL))
+    CHECK ((content IS NULL) <> (blob_sha256 IS NULL)),
+    CONSTRAINT snapshots_content_has_text_flag CHECK ((content IS NULL) = (content_is_text IS NULL))
 ) PARTITION BY HASH (tenant_id);
 
 CREATE INDEX ON snapshots (tenant_id, node_id, change_id DESC);
@@ -727,8 +731,13 @@ access to a folder also hides its history.
   ACL filter `acl_node_id = ANY((SELECT ids FROM readable)::uuid[])` inside the scan.
 - **grep:**
   - Patterns use Rust `regex` syntax, which runs in linear time.
+  - Grep reads one SQL fragment, `SEARCHABLE_TEXT_SQL`: the text it can search for a file,
+    `CASE WHEN n.content_is_text THEN convert_from(n.content, 'UTF8') END`. It is computed
+    once per row in a `CROSS JOIN LATERAL (SELECT … AS text OFFSET 0)` subquery; the
+    `OFFSET 0` keeps the planner from repeating the decompression in the filter and the
+    select list. Text extracted from documents later plugs in there.
   - `regex-syntax` extracts the literals every match must contain. SQL keeps only
-    candidate files containing them (`strpos(content, literal) > 0`, or a `lower(...)`
+    candidate files whose searchable text contains them (`LIKE ANY`, or a `lower(...)`
     comparison when case-insensitive), and Rust matches the candidates for the real
     result. The pre-filter never drops a true match, and only one regex engine decides.
   - A pattern with no required literal scans every inline file in scope, within the
@@ -743,7 +752,7 @@ access to a folder also hides its history.
   `SET LOCAL statement_timeout` set to the remaining time budget. A timeout ends the search
   with `truncated_reason: time` and the results found so far.
 - **Case-insensitive pre-filter.** Literals are lowercased in ASCII, and the SQL side
-  lowercases with `lower(translate(content, 'Kſ', 'ks'))`. The Kelvin sign and the long s
+  lowercases with `lower(translate(text, 'Kſ', 'ks'))`. The Kelvin sign and the long s
   are the only non-ASCII characters whose case folding is an ASCII letter, so the
   pre-filter never drops a match the Unicode-aware regex would find. A non-ASCII literal
   disables the pre-filter.

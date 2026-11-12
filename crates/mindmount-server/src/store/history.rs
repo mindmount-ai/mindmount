@@ -6,6 +6,7 @@ use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 
+use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -266,7 +267,10 @@ pub struct SnapshotRow {
     #[sqlx(rename = "acl_node_id")]
     pub carrier_id: CarrierId,
     pub recorded_path: FsPath,
-    pub content: Option<String>,
+    /// The bytes, for content kept in Postgres.
+    pub content: Option<Vec<u8>>,
+    /// Whether `content` is text; set exactly when `content` is.
+    pub content_is_text: Option<bool>,
     pub blob_sha256: Option<Sha256>,
     pub content_sha256: Sha256,
     pub size_bytes: i64,
@@ -282,8 +286,9 @@ impl SnapshotRow {
 }
 
 pub const SNAPSHOT_SQL: &str = "
-SELECT s.change_id, s.node_id, s.acl_node_id, c.path AS recorded_path, s.content, s.blob_sha256,
-       s.content_sha256, s.size_bytes, n.acl_node_id AS current_acl
+SELECT s.change_id, s.node_id, s.acl_node_id, c.path AS recorded_path, s.content,
+       s.content_is_text, s.blob_sha256, s.content_sha256, s.size_bytes,
+       n.acl_node_id AS current_acl
 FROM snapshots s
 JOIN changes c ON c.tenant_id = s.tenant_id AND c.id = s.change_id
 LEFT JOIN nodes n ON n.tenant_id = s.tenant_id AND n.id = s.node_id
@@ -505,10 +510,18 @@ pub async fn restore(
             (path, precondition)
         }
     };
-    let stored = match (&snapshot.content, &snapshot.blob_sha256) {
-        (Some(text), _) => Stored::Inline(text.clone()),
-        (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, op.tenant, sha).await?),
-        (None, None) => return Err(AppError::internal("snapshot has no content")),
+    let stored = match (
+        &snapshot.content,
+        snapshot.content_is_text,
+        &snapshot.blob_sha256,
+    ) {
+        (Some(bytes), Some(is_text), _) => Stored::Inline {
+            bytes: Bytes::from(bytes.clone()),
+            is_text,
+        },
+        (Some(_), None, _) => return Err(AppError::internal("snapshot content has no text flag")),
+        (None, _, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, op.tenant, sha).await?),
+        (None, _, None) => return Err(AppError::internal("snapshot has no content")),
     };
     tx.commit().await?;
 

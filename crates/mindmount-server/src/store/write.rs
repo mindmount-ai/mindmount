@@ -29,7 +29,7 @@ use crate::store::operation::Operation;
 pub struct WriteRequest<'a> {
     /// The requested path; links on the way and a link at the path are followed.
     pub path: &'a FsPath,
-    /// The new content, already ingested (inline text or an uploaded blob).
+    /// The new content, already ingested (kept in Postgres or an uploaded blob).
     pub content: &'a Ingested,
     /// Replaces the stored media type; `None` keeps it (a new file then has none).
     pub media_type: Option<String>,
@@ -274,8 +274,10 @@ async fn reject_implicit_folder(
 
 /// The write's content as the node row stores it.
 struct StoredContent<'a> {
-    /// The text, for inline content.
-    inline_text: Option<&'a str>,
+    /// The bytes, for content kept in Postgres.
+    inline_bytes: Option<&'a [u8]>,
+    /// Whether those bytes are text; `None` for blob content.
+    inline_is_text: Option<bool>,
     /// The claimed blob's digest, for blob content.
     blob_sha: Option<Sha256>,
     sha: Sha256,
@@ -294,16 +296,17 @@ async fn store_content<'a>(
     let sha = content.sha256;
     let size = i64::try_from(content.size)
         .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
-    let (inline_text, blob_sha, orphaned_upload) = match &content.stored {
-        Stored::Inline(text) => (Some(text.as_str()), None, None),
+    let (inline_bytes, inline_is_text, blob_sha, orphaned_upload) = match &content.stored {
+        Stored::Inline { bytes, is_text } => (Some(bytes.as_ref()), Some(*is_text), None, None),
         Stored::Blob(uploaded) => {
             let used = claim_blob(conn, tenant, &sha, uploaded, size).await?;
             let orphan = (used != *uploaded).then(|| uploaded.clone());
-            (None, Some(sha), orphan)
+            (None, None, Some(sha), orphan)
         }
     };
     Ok(StoredContent {
-        inline_text,
+        inline_bytes,
+        inline_is_text,
         blob_sha,
         sha,
         size,
@@ -315,7 +318,8 @@ async fn store_content<'a>(
 /// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
 /// the two agree on the values too.
 pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, external_key, \
-     content, blob_sha256, content_sha256, size_bytes, media_type, metadata, created_by, modified_by";
+     content, content_is_text, blob_sha256, content_sha256, size_bytes, media_type, metadata, \
+     created_by, modified_by";
 
 /// Updates the file `existing`, or inserts a new one at the physical path, with the write's
 /// content and attributes. Returns the node's id.
@@ -331,15 +335,17 @@ async fn upsert_node(
     let written: Result<NodeId, sqlx::Error> = match existing {
         Some(id) => {
             sqlx::query_scalar(
-                "UPDATE nodes SET content = $3, blob_sha256 = $4, content_sha256 = $5, size_bytes = $6,
-                        media_type = coalesce($7, media_type), metadata = coalesce($8, metadata),
-                        external_key = coalesce($9, external_key),
-                        version = version + 1, modified_by = $10, modified_at = now()
+                "UPDATE nodes SET content = $3, content_is_text = $4, blob_sha256 = $5,
+                        content_sha256 = $6, size_bytes = $7,
+                        media_type = coalesce($8, media_type), metadata = coalesce($9, metadata),
+                        external_key = coalesce($10, external_key),
+                        version = version + 1, modified_by = $11, modified_at = now()
                  WHERE tenant_id = $1 AND id = $2 RETURNING id",
             )
             .bind(tenant)
             .bind(id)
-            .bind(content.inline_text)
+            .bind(content.inline_bytes)
+            .bind(content.inline_is_text)
             .bind(content.blob_sha)
             .bind(content.sha)
             .bind(content.size)
@@ -353,14 +359,16 @@ async fn upsert_node(
         None => {
             sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO nodes ({NEW_FILE_COLUMNS})
-                 VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, coalesce($10, '{{}}'::jsonb), $11, $11)
+                 VALUES ($1, $2, 'file', $3, $4, $5, $6, $7, $8, $9, $10,
+                         coalesce($11, '{{}}'::jsonb), $12, $12)
                  RETURNING id"
             )))
             .bind(tenant)
             .bind(resolved.physical.as_str())
             .bind(resolved.carrier_id)
             .bind(&write.external_key)
-            .bind(content.inline_text)
+            .bind(content.inline_bytes)
+            .bind(content.inline_is_text)
             .bind(content.blob_sha)
             .bind(content.sha)
             .bind(content.size)
@@ -432,7 +440,8 @@ pub(crate) async fn write_locked(
                 change_id,
                 node_id,
                 carrier_id: node.carrier_id,
-                content: content.inline_text,
+                content: content.inline_bytes,
+                content_is_text: content.inline_is_text,
                 blob_sha256: content.blob_sha,
                 content_sha256: content.sha,
                 size_bytes: content.size,
