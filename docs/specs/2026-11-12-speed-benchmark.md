@@ -139,7 +139,7 @@ Defaults chosen in the design (the proxy saw them and did not object):
 From the spec review (a fresh reviewer against the code; the proxy saw them):
 
 23. **A fresh database for each profile and for the real-S3 run.** `run.sh` recreates
-    `postgres` (no volume), runs `migrate` again and restarts the server. Otherwise each
+    `postgres` with a new data volume, runs `migrate` again and restarts the server. Otherwise each
     profile runs against the rows, snapshots and dead rows the profiles before it left (the
     carrier index that "make it fast" adds is missing today, so deletes scan the tenant), and
     the profile order would change the numbers. It also keeps the real-S3 run from holding
@@ -210,10 +210,13 @@ The old `header.mjs`, `delta.mjs` and `check-complete.mjs` fold into the scripts
   server: for RustFS the bucket, the endpoint `http://toxiproxy:<s3 port>` and path-style; for
   real S3 the bucket and prefix only (section 7). An endpoint line is written only when there
   is an endpoint: an empty `MINDMOUNT_BLOBS__ENDPOINT` fails the server's URL parse
-  (`config.rs:736-742`). No credentials go into the file.
+  (`config.rs:736-742`). No real credentials go into the file; for RustFS it holds the public
+  development keys that mount-e2e's compose file already has. For the real-S3 run, a compose
+  override file passes the caller's `AWS_*` and `MINDMOUNT_BLOBS__REGION` by name only.
 - **A fresh database per profile** (decision 23): `run.sh` stops the server, recreates
-  `postgres` (`up -d --force-recreate --renew-anon-volumes --no-deps --wait postgres`: the
-  image declares a data volume, and a plain recreate would keep it), runs `migrate` and the
+  `postgres` (`rm --stop --force --volumes postgres`, then `up -d --no-deps --wait
+  postgres`: the image declares a data volume, which a plain recreate would keep and a
+  renewed one would leave behind), runs `migrate` and the
   role creation again (without `IF NOT EXISTS`, so a database that was not reset fails
   loudly), and starts the server again. Then it recreates the mount. Before the
   first group of a profile, `run.sh` checks that the `nodes` table is empty and stops the run
@@ -344,8 +347,11 @@ when `BENCH_S3_BUCKET` is set.
   at 2; the README says to pass keys when the role is not reached.
 - Credentials never appear in a committed file, a log, the header or the report. `run.sh` never
   uses `set -x`. The header shows the bucket, region and prefix only.
-- **The run deletes nothing in the bucket.** At exit it prints the command that removes its
-  objects, as the old harness did: `aws s3 rm --recursive s3://<bucket>/<prefix>/`.
+- **`run.sh` deletes nothing in the bucket.** Whenever it started the server with the bucket,
+  it prints at exit the command that removes the run's objects, as the old harness did:
+  `aws s3 rm --recursive s3://<bucket>/<prefix>/`. (The server itself removes the objects of
+  files the steps delete, within the run's prefix, as it does in production.) `BENCH_S3_BUCKET`
+  must be a valid bucket name, or the run stops before it starts anything.
 - The report adds one line: only files over the inline limit reach S3, with the counts from
   the fixtures step (none in grep).
 

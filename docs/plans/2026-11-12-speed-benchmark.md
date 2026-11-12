@@ -39,10 +39,15 @@ every choice made for the owner). Read both.
   `MINDMOUNT_BLOBS__REGION` and `AWS_*` passed by name).
 - No speed targets, no gate, no pass/fail on a ratio. Exit 0 = every expected step ran and
   succeeded; 1 = a step failed, was skipped or is missing, or set-up failed; 2 = usage.
-- Credentials: passed into the server container by name only; never in a file, a log, the
-  header or the report; no `set -x`. The run deletes nothing in a bucket.
+- Real credentials: passed into the server container by name only; never in a file, a log,
+  the header or the report; no `set -x`. (The public RustFS development keys, already in
+  mount-e2e's compose file, are the only keys written to a file.) `run.sh` deletes nothing in
+  a bucket; the server itself removes the objects of files the steps delete, within the run's
+  prefix. Never run `docker compose config` with real keys exported: it prints their values.
 - Words: plain English or `docs/glossary.md` terms (benchmark profile); no item codes; no
-  `agent-fs` / `AGENT_FS` anywhere (check: `grep -rnE 'agent[-_]fs|AGENT_FS|\b(B1|G1|MT[0-9]|F[0-9]|L1|P1|R1|M0|N1)\b' docker/mount-bench` prints nothing; S3 is a product name, not an item code).
+  `agent-fs` / `AGENT_FS` anywhere. Check: `grep -rnE 'agent[-_]fs|AGENT_FS' docker/mount-bench`
+  and `grep -rnwE --exclude=package-lock.json --exclude=package.json '[A-Z]{1,2}[0-9]'
+  docker/mount-bench | grep -vw S3` print nothing.
 - Docker hygiene (AGENTS.md): project `mindmount-bench`, no published ports, `down -v` in the
   `EXIT` trap, `docker/mount/cleanup-share.sh`, no global prune, nothing mounted on the host.
 - The box has 2 vCPU: one build or run at a time across you and all your subagents; no run
@@ -75,6 +80,7 @@ docker/mount-bench/
   README.md                 Task 6
   run.sh                    Task 2 (stack, resets), Task 5 (the run), Task 6 (compare mode)
   docker-compose.yaml       Task 2
+  real-s3.yaml              Task 2  (override: AWS_* by name, real-S3 run only)
   runner.Dockerfile         Task 1
   postgresql.conf           Task 2  (config_file: include stock, then the profile)
   postgres-profile.conf     Task 2  (old postgres.production.conf, wal_compression = lz4)
@@ -106,7 +112,9 @@ then rename and cut as the task says.
 
 **Folders in the runner:** `/bench` (this folder, read-only), `/fixtures` (named volume),
 `/npm-cache` (external volume `mindmount-bench-npm-cache`), `/local` (named volume),
-`/share/fs` (the mount, `rslave`), `/out` (the run folder `target/bench/<UTC time>/`, bind).
+`/share` (bind of `$MINDMOUNT_SHARE_DIR/bench`, `rslave` here and `rshared` in `mount`; the
+mount point is `/share/fs`, which `cleanup-share.sh` unmounts), `/out` (the run folder
+`target/bench/<UTC time>/`, bind). `run-suite.sh` creates its `BENCH_ROOT` folder itself.
 
 **Fixtures layout** (Task 1 writes, Task 4 reads):
 `/fixtures/npm/{v1,v2}/{package.json,package-lock.json}` (the smoke pair when smoke),
@@ -114,12 +122,13 @@ then rename and cut as the task says.
 `/fixtures/source/notes/` (the grep tree), `/fixtures/git/repo.git`, `/fixtures/git/refs.env`
 (`BENCH_GIT_REF=…`, `BENCH_GIT_REF2=…`), `/fixtures/notes.env` (`BENCH_PHRASE=…`),
 `/fixtures/facts.json`:
-`{"set":"full|smoke","npm":{"files":N,"over_inline":N},"git":{"ref":"…","ref2":"…","files":N,"objects":N,"over_inline":N},"notes":{"files":N}}`.
+`{"set":"full|smoke","npm":{"files":N,"over_inline":N},"git":{"objects":N,"refs":{"<ref>":{"files":N,"over_inline":N},"<ref2>":{…}}},"notes":{"files":N}}`.
 
 **Request channel** (Task 4 writes, Task 2/5 serve): the suite writes one word, `remount` or
 `drop-caches`, to `/out/request`, then waits up to 300 s for `/out/request.done`, whose
-content is `ok` or `failed`, and removes it. `run.sh` polls for `/out/request` every second
-while the suite runs, removes it, does the work, writes `request.done`.
+content is `ok` or `failed`, and removes it. `run.sh` polls for `$run_dir/request` every
+second while the suite runs; it removes the request and writes `request.done` through
+`runner_root` (the folder belongs to uid 1000 in the container, whatever the host user is).
 
 **Step log line** (`/out/steps.jsonl`, one JSON object per line, Task 4 writes, Task 5 reads):
 
@@ -136,11 +145,13 @@ Optional fields: `"caches_dropped": true|false` on the local `cold grep -r`. Pro
 
 **`results.json`** (Task 5 writes, Task 6 reads): `{"header":{…},"local":[{"group","step",
 "seconds":[a,b,c],"median","exit_code"}],"profiles":{"<profile>":[{"group","step","seconds",
-"settled_seconds","exit_code","skipped","settled","routes"}]}}`. `header` keys: `commit`,
+"settled_seconds","exit_code","skipped","settled","routes"}]}}`. A local step's `exit_code`
+is the first non-zero exit of its passes (0 when all succeeded), and its `median` is `null`
+unless all three passes succeeded; the report then shows the step as failed. `header` keys: `commit`,
 `dirty`, `started_utc`, `smoke`, `machine` (`instance_type`, `cpu_model`, `vcpus`, `ram_gb`),
 `os`, `kernel`, `postgres` (setting → value from `SHOW`), `database_role`, `jobs`,
-`toxics` (profile → read-back JSON), `s3` (`{"mode":"rustfs"}` or
-`{"mode":"real","bucket","region","prefix"}`; `real_s3: "not run"` when absent), `fixtures`
+`toxics` (profile → read-back JSON), `s3` (`{"profiles":"rustfs","real_s3":"not run"}` or
+`{"profiles":"rustfs","real_s3":{"bucket","region","prefix"}}`), `fixtures`
 (`facts.json`), `npm_flags`, `mount_config` (the `mount.toml` lines), `method` (the two fixed
 sentences of spec section 8: the median/one-run line and the cold-grep line).
 
@@ -166,12 +177,14 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
   `refuse_symlinks` and the `BENCH_GIT_URL/REF/REF2` overrides.
 - [ ] **Step 3: `prepare.sh [--smoke] DEST`**, from the old one: copy the chosen npm pair to
   `DEST/npm/{v1,v2}`; warm the cache at `/npm-cache` with `npm ci` of both lockfiles (with the
-  global npm flags minus `--offline`, so a warm cache downloads nothing); install
+  global npm flags with `--prefer-offline` in place of `--offline`, so a warm cache downloads
+  nothing); install
   `DEST/source/npm` from v1 offline; `gen.sh DEST/source/notes 5000` (200 with `--smoke`) and
   write `DEST/notes.env`; `fetch.sh`; write `DEST/facts.json` (constant
   `INLINE_LIMIT_BYTES=262144`; over-inline npm = `find … -type f -size +262144c | wc -l`;
-  over-inline git = blobs over the limit in `git ls-tree -r -l <ref>`). A DEST that already
-  holds a complete fixture set of the same kind is reused (check `facts.json`'s `set`).
+  over-inline git = blobs over the limit in `git ls-tree -r -l <ref>`, for each ref). The
+  fixtures volume is thrown away with the stack, so `prepare.sh` always builds from scratch;
+  only the npm cache survives.
 - [ ] **Step 4: Check.** Build the image (`docker build -f docker/mount-bench/runner.Dockerfile
   -t mindmount-bench/runner docker/mount-bench`), then in a throwaway container with two
   throwaway volumes run `prepare.sh --smoke /fixtures`. Expected: exit 0; `facts.json` has
@@ -183,7 +196,7 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
 ### Task 2: The stack and its resets
 
 **Files:**
-- Create: `docker-compose.yaml`, `postgresql.conf`, `postgres-profile.conf`, `mount.toml`,
+- Create: `docker-compose.yaml`, `real-s3.yaml`, `postgresql.conf`, `postgres-profile.conf`, `mount.toml`,
   `toxiproxy.json`, `run.sh` (the stack part).
 
 **Interfaces:**
@@ -200,22 +213,29 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
   `mount.toml`: `rejected_names = ["*.swp", "*.swo", "*~", ".#*", "4913"]` with the reason
   comment from spec decision 22. `toxiproxy.json`: the three proxies above.
 - [ ] **Step 2: `docker-compose.yaml`**, project `mindmount-bench`, per spec section 2:
-  - `postgres` (`postgres:17-alpine`, `POSTGRES_DB=mindmount`, `shm_size: 256mb`, the two config
+  - No `depends_on` anywhere except `migrate` on `postgres: service_healthy`: `run.sh` sets the
+    order (the server must not start before `migrate` and the role exist).
+  - `postgres` (`postgres:17-alpine`, `POSTGRES_PASSWORD=postgres`, `POSTGRES_DB=mindmount`,
+    `shm_size: 256mb`, the two config
     files bound read-only, health check `pg_isready -h 127.0.0.1`), `s3` (the RustFS image,
     digest, entrypoint and `tmpfs` exactly as `docker/mount-e2e/docker-compose.yaml`),
     `toxiproxy`, `migrate` (owner URL straight to `postgres:5432`, `profiles: [tools]` so `up`
     never starts it; `run.sh` runs it with `compose run --rm migrate`).
   - `mindmount`: images `mindmount-bench/server` (build target `server`), `env_file:
     ${BENCH_SERVER_ENV_FILE:?run through run.sh}`, `MINDMOUNT_AUTH_MODE=none`, `NO_COLOR=1`,
-    `MINDMOUNT_DATABASE_URL=postgres://mindmount_server:bench@toxiproxy:15432/mindmount`,
-    `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
-    `MINDMOUNT_BLOBS__REGION` by name only.
+    `MINDMOUNT_DATABASE_URL=postgres://mindmount_server:bench@toxiproxy:15432/mindmount`.
+    No `AWS_*` entry here, so a caller's exported keys never reach the RustFS stack.
+  - `real-s3.yaml` (a compose override, added with `-f` only for the real-S3 run): the
+    `mindmount` service gets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`
+    and `MINDMOUNT_BLOBS__REGION` by name only (no value), so compose copies them from the
+    caller's environment.
   - `mount`: image `mindmount-bench/mount` (target `mount`), `MINDMOUNT_TENANT=default`,
     `NO_COLOR=1`, FUSE device, `SYS_ADMIN`, `apparmor:unconfined`, `stop_grace_period: 30s`,
     share bind `rshared`, `mount.toml` bound read-only, volume `mount-cache` at
     `/var/cache/mindmount`, command `--server http://toxiproxy:17070 mount /share/fs --uid 1000
     --gid 1000 --config /bench/mount.toml`, health check `cat /share/fs/.mindmount/status`
-    with `start_period: 120s`, `start_interval: 2s`, `interval: 3600s`.
+    with `start_period: 120s`, `start_interval: 2s`, `interval: 1000h` (once healthy it never
+    runs again, so no check lands in a step's counts).
   - `runner`: `mindmount-bench/runner`, `sleep infinity`, `init: true`, not privileged, the
     folders of "Folders in the runner" (`npm-cache` as `external: true, name:
     mindmount-bench-npm-cache`), share bind `rslave`, `/out` from
@@ -227,16 +247,19 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
     held.
   - `cleanup`: save `compose logs` of `mindmount` and `mount` to the run folder, `down -v
     --remove-orphans`, `cleanup-share.sh`, `chown` the run folder back to the caller, and
-    after a real-S3 run print `aws s3 rm --recursive s3://<bucket>/<prefix>/`.
+    whenever the server was started with the bucket (even if the run then failed), print
+    `aws s3 rm --recursive s3://<bucket>/<prefix>/`.
   - `write_server_env rustfs` writes `MINDMOUNT_BLOBS__BACKEND=s3`, bucket `mindmount`,
-    endpoint `http://toxiproxy:19000`, `FORCE_PATH_STYLE=true`, and `run.sh` exports
-    `AWS_ACCESS_KEY_ID=mindmountdev`, `AWS_SECRET_ACCESS_KEY=mindmountdevsecret`,
-    `AWS_REGION=us-east-1` into its own environment (the RustFS development keys, as in
-    mount-e2e) so compose passes them by name. `write_server_env real` writes backend, bucket
-    `$BENCH_S3_BUCKET` and `MINDMOUNT_BLOBS__PREFIX=bench-<8 hex from /dev/urandom>`, no
-    endpoint line, and leaves the caller's `AWS_*` untouched.
-  - `reset_database`: stop `mindmount` and `mount`; `up -d --force-recreate
-    --renew-anon-volumes --no-deps --wait postgres`; `compose run --rm migrate`;
+    endpoint `http://toxiproxy:19000`, `FORCE_PATH_STYLE=true`, and the RustFS development
+    keys `AWS_ACCESS_KEY_ID=mindmountdev`, `AWS_SECRET_ACCESS_KEY=mindmountdevsecret`,
+    `AWS_REGION=us-east-1` (public, already in mount-e2e's compose file). `write_server_env
+    real` writes backend, bucket `$BENCH_S3_BUCKET` and
+    `MINDMOUNT_BLOBS__PREFIX=bench-<8 hex from /dev/urandom>`, no endpoint line and no key;
+    from then on the `compose` function adds `-f real-s3.yaml`. `run.sh` never exports or
+    writes an `AWS_*` value of its own.
+  - `reset_database`: stop `mindmount` and `mount`; `rm --stop --force --volumes postgres`
+    (removes the container and its anonymous data volume, so nothing is left behind), then
+    `up -d --no-deps --wait postgres`; `compose run --rm migrate`;
     `CREATE ROLE mindmount_server LOGIN PASSWORD 'bench' IN ROLE mindmount_app` through
     `psql -U postgres` in the `postgres` container (no `IF NOT EXISTS`); `up -d
     --force-recreate --no-deps mindmount`; wait for `http://mindmount:7070/ready` from the
@@ -247,12 +270,18 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
     3 > /proc/sys/vm/drop_caches'`; prints `ok` or `failed`, never fails the run.
   - `serve_requests PID`: the request channel loop.
 - [ ] **Step 4: Check by hand** with a temporary driver at the end of `run.sh` (removed before
-  commit): build, `up -d --wait postgres s3 toxiproxy runner`, `write_server_env rustfs`,
+  commit; one bring-up for the whole check): build, `up -d --wait postgres s3 toxiproxy runner`, `write_server_env rustfs`,
   `reset_database`, `recreate_mount`; write a file through `/share/fs` from the runner and read
   it back; `reset_database` again and see the `nodes` check pass (count 0); `drop_page_cache`
-  prints `ok`; the server log has no "bypasses row-level security" warning. Exit, and see
+  prints `ok`; the server log has no "bypasses row-level security" warning. Do it with a dummy
+  `AWS_ACCESS_KEY_ID=x` exported in the calling shell: the RustFS stack must still save a file
+  larger than 256 KiB (it goes to S3). Exit, and see
   `docker compose -p mindmount-bench ps -a` and `docker volume ls --filter
-  label=com.docker.compose.project=mindmount-bench` empty (the npm cache volume stays).
+  label=com.docker.compose.project=mindmount-bench` empty (the npm cache volume stays), and
+  `docker volume ls -qf dangling=true | wc -l` the same as before the check. Dry check of the
+  real-S3 path with dummy values only: `BENCH_S3_BUCKET=bench-dry-run write_server_env real`
+  writes no key and no endpoint line, and `compose -f docker-compose.yaml -f real-s3.yaml
+  config mindmount` with `AWS_ACCESS_KEY_ID=dummy` exported shows the `AWS_*` entries.
   Shellcheck `run.sh`.
 - [ ] **Step 5: Commit** `feat(bench): mount benchmark stack with a fresh database per profile`.
 
@@ -292,7 +321,8 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
 - Consumes: the fixtures layout (Task 1), `metrics.mjs` (Task 3), the request channel.
 - Produces: `steps.mjs` exports `STEPS` (the names of Global Constraints, by group, in order),
   `GROUPS = ["npm","git","grep"]`, `PROFILES_IN_ORDER = ["local","cloud-like","remote-mount"]`,
-  `REAL_S3 = "real-s3"`; CLI `node steps.mjs <group>` prints the names one per line.
+  `REAL_S3 = "real-s3"`; CLI `node steps.mjs <group>` prints the names one per line, and
+  `node steps.mjs --profiles` prints `PROFILES_IN_ORDER` one per line.
   `run-suite.sh`, run as uid 1000 from `/`, reads `BENCH_PLACE` (`local`|`mount`),
   `BENCH_PROFILE` (mount only), `BENCH_PASS` (local only, 1–3), `BENCH_ROOT` (an empty folder
   to work in), `BENCH_METRICS_URL` (mount only); fixtures at `/fixtures`, cache at
@@ -336,11 +366,16 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
   `buildResults(header, steps)` and `renderReport(results)`.
 
 - [ ] **Step 1: `run.sh` main flow** (spec "Order of a run"): parse arguments (none or
-  `--smoke`; anything else exit 2); check `BENCH_S3_BUCKET` before the lock and before any
-  docker command; lock; create the run folder and the npm cache volume (`docker volume create`
-  if missing); build `mount`, `mindmount`, `runner` images; `up -d --wait postgres s3
-  toxiproxy runner`; `chown` the volumes to uid 1000; `prepare.sh`; the local side: passes 1–3,
-  each in `/local/pass-N`; for each profile of `PROFILES_IN_ORDER`: `reset_database`, `node
+  `--smoke`; anything else exit 2); when `BENCH_S3_BUCKET` is set, check it against
+  `^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$` (exit 2 otherwise; a newline would add lines to the env
+  file) before the lock and before any docker command; lock; create the run folder, export
+  `BENCH_RUN_DIR`, `write_server_env rustfs` and export `BENCH_SERVER_ENV_FILE` before the
+  first compose call (compose reads every env file whenever it loads the project, the `EXIT`
+  trap's `down` included); create the npm cache volume (`docker volume create` if missing);
+  build `mount` first, then `mindmount` and `runner` (as mount-e2e, so both Rust images share
+  one build); `up -d --wait postgres s3 toxiproxy runner`; `chown` the volumes to uid 1000; `prepare.sh`; the local side: passes 1–3,
+  each in `/local/pass-N`; for each profile of `node steps.mjs --profiles` (run in the runner;
+  prints `PROFILES_IN_ORDER` one per line): `reset_database`, `node
   toxics.mjs … <profile>` (keep the read-back for the header), `recreate_mount`, `run-suite.sh`
   with `BENCH_ROOT=/share/fs/<profile>`, with `serve_requests` running; then the real-S3 run
   when the bucket is set (`write_server_env real`, the same sequence with profile `real-s3`);
@@ -372,19 +407,23 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
 - Consumes: `results.json` (Task 5).
 - Produces: `node compare.mjs BEFORE/results.json AFTER/results.json` prints, for each profile
   in both (and `real-s3` when in both), `Step | Before | After | After ÷ before | Requests
-  before → after` (mount times; a local table first, from the medians), preceded by a list of
-  header differences ignoring `commit`, `dirty`, `started_utc` and `s3.prefix`; exit 0, or 2
-  for a missing or unreadable file.
+  before → after` (mount times), preceded, when there are any, by a section `Header
+  differences:` listing them, ignoring `commit`, `dirty`, `started_utc` and
+  `s3.real_s3.prefix`; exit 0, or 2 for a missing or unreadable file.
 
-- [ ] **Step 1: `compare.mjs`** and `run.sh compare BEFORE_DIR AFTER_DIR`: `compose build
-  runner` (cached), then `docker run --rm` of the runner image with both folders bound
-  read-only. `run.sh --smoke` ends with a compare of its own folder against itself; the smoke
-  run fails if that compare prints any header difference.
+- [ ] **Step 1: `compare.mjs`** and `run.sh compare BEFORE_DIR AFTER_DIR`: `docker build -f
+  docker/mount-bench/runner.Dockerfile -t mindmount-bench/runner docker/mount-bench` (cached;
+  not through compose, which needs the run's env files), then `docker run --rm` of the runner
+  image with both folders bound read-only. `run.sh --smoke` ends with a compare of its own
+  folder against itself, which proves compare runs on real output; the smoke run fails if
+  compare exits non-zero.
 - [ ] **Step 2: README and `AGENTS.md`.** README sections: what it measures (link the spec);
   run, smoke, compare; the real-S3 run (`BENCH_S3_BUCKET`, region, credentials by name,
   instance role over IMDSv2 may need hop limit 2, pass keys if not reached, the printed
   removal command); output folder; that a full run is long (each remote-mount request carries
-  50 ms); never alongside a `cargo test` or another run on a small box; the npm cache volume
+  50 ms); never alongside a `cargo test` or another run on a small box; the page-cache drop
+  also empties the npm cache from memory (a small effect); the server removes objects of
+  deleted files within the real-S3 prefix while the run goes on; the npm cache volume
   and `docker volume rm mindmount-bench-npm-cache`; the page-cache drop by a throwaway
   privileged container. `AGENTS.md` "Commands": `docker/mount-bench/run.sh [--smoke] |
   compare BEFORE AFTER   # agent work through the mount against local disk, three benchmark
