@@ -277,8 +277,7 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
   `AWS_ACCESS_KEY_ID=x` exported in the calling shell: the RustFS stack must still save a file
   larger than 256 KiB (it goes to S3). Exit, and see
   `docker compose -p mindmount-bench ps -a` and `docker volume ls --filter
-  label=com.docker.compose.project=mindmount-bench` empty (the npm cache volume stays), and
-  `docker volume ls -qf dangling=true | wc -l` the same as before the check. Dry check of the
+  label=com.docker.compose.project=mindmount-bench` empty (the npm cache volume stays). Dry check of the
   real-S3 path with dummy values only: `BENCH_S3_BUCKET=bench-dry-run write_server_env real`
   writes no key and no endpoint line, and `compose -f docker-compose.yaml -f real-s3.yaml
   config mindmount` with `AWS_ACCESS_KEY_ID=dummy` exported shows the `AWS_*` entries.
@@ -367,8 +366,9 @@ sentences of spec section 8: the median/one-run line and the cold-grep line).
 
 - [ ] **Step 1: `run.sh` main flow** (spec "Order of a run"): parse arguments (none or
   `--smoke`; anything else exit 2); when `BENCH_S3_BUCKET` is set, check it against
-  `^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$` (exit 2 otherwise; a newline would add lines to the env
-  file) before the lock and before any docker command; lock; create the run folder, export
+  `^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$` (exit 2 otherwise; the comment beside the regex says
+  why: the value goes into the env file and the printed `aws s3 rm` line, where a newline or
+  a space would break or inject; AWS stays the authority on bucket names) before the lock and before any docker command; lock; create the run folder, export
   `BENCH_RUN_DIR`, `write_server_env rustfs` and export `BENCH_SERVER_ENV_FILE` before the
   first compose call (compose reads every env file whenever it loads the project, the `EXIT`
   trap's `down` included); create the npm cache volume (`docker volume create` if missing);
