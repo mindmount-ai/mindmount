@@ -10,10 +10,10 @@ the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 | Crate | Role |
 |---|---|
 | `mindmount-proto` | Shared wire types and route constants |
-| `mindmount-server` | The HTTP API: auth, ACLs, RLS, audit, snapshots, grep/glob |
+| `mindmount-server` | The HTTP API: auth, ACLs, RLS, audit, snapshots, grep/glob; also the `mindmount-server` binary: `serve`, `migrate`, `keys`, `token` |
 | `mindmount-client` | HTTP client used by the CLI and the mount |
 | `mindmount-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
-| `mindmount-cli` | The `mindmount` binary (`serve`, `migrate`, `keys`, `token`, `mount` behind the `mount` feature) |
+| `mindmount-cli` | The `mindmount` binary: API commands, and `mount` on Linux |
 | `mindmount-testkit` | Postgres and RustFS (S3) containers for tests (testcontainers) |
 
 ## Commands (from the repo root)
@@ -22,9 +22,9 @@ the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace                       # needs Docker (testcontainers)
-cargo clippy --locked --workspace --all-targets --features mindmount-cli/mount -- -D warnings   # Linux host: mount feature lint
-cargo test --locked -p mindmount-cli --features mount                                       # Linux host: CLI with the mount
-docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the two above, in a Linux container
+tree=$(cargo tree --locked -p mindmount-cli -e normal --target all --prefix none)
+if grep -E '^(mindmount-server|sqlx|aws-sdk-s3) ' <<<"$tree"; then exit 1; fi   # CLI dependency check: prints offending crates and fails
+docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the Linux-only lint and tests, in a Linux container
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min)
 cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # server benchmark
 docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # hands-on playground, see its README
@@ -47,11 +47,10 @@ database, and several worktrees can test at the same time.
 - **When SQL or a migration changes:** also `cargo test -p mindmount-server --test query_plans`.
   It loads a large data set, so skip it when no SQL changed.
 - **Before a PR, once:** `cargo test --workspace`, plus, when mount code or mount behaviour
-  changed, the Linux-only mount code check and `mount-e2e/run.sh`. On a Linux host that check is
-  the mount-feature `cargo clippy` and `cargo test -p mindmount-cli --features mount` above, run
-  natively (`cargo test --workspace` already runs the adapter and runner tests there). On a
-  non-Linux host (macOS) it is `linux-check.sh`, which compiles and tests that code in a
-  container, as CI's check job does natively.
+  changed, the Linux-only mount code check and `mount-e2e/run.sh`. On a Linux host `cargo test --workspace` and
+  `cargo clippy --all-targets` already cover the mount command (the adapter and runner tests
+  included). On a non-Linux host (macOS) it is `linux-check.sh`, which compiles and tests that
+  code in a container, as CI's check job does natively.
 - **Reviewers** read the reported test output. They run a focused test only for a specific doubt,
   never the whole suite.
 - **Test threads:** keep the default (one per CPU). On a 1-vCPU box, 4 threads cut the server `it`

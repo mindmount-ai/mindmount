@@ -86,7 +86,7 @@ apps/mindmount/crates/
 │   ├── core/          # all behaviour; async (tokio); no fuser types; builds on macOS
 │   ├── adapter/       # fuser::Filesystem → core; Linux only
 │   └── status/        # virtual /.mindmount/ folder
-└── mindmount-cli/      # `mindmount mount` behind the `mount` cargo feature (Linux)
+└── mindmount-cli/      # `mindmount mount` (Linux only)
 ```
 
 - **`core`** owns the inode table, metadata and content caches, write buffers, base-ETag
@@ -103,8 +103,11 @@ apps/mindmount/crates/
 
 ```
 mindmount mount <mountpoint> --server URL [--root /path] [--read-only]
-               [--token-file F] [--uid N --gid N] [--config F]
+               [--token-file F] [--uid N --gid N] [--config F] [-q|--quiet]
 ```
+
+`--quiet` (`MINDMOUNT_QUIET`, or `quiet = true` in `--config`) hides the mount's start, stop and
+save-report lines.
 
 - `--uid`/`--gid`: the owner shown for every entry; set to the workload's user (see
   "Permissions and modes").
@@ -639,8 +642,8 @@ The existing CLI commands keep working and gain the timeouts.
 
 ### Delivery
 
-- `docker/mount/Dockerfile`: Debian slim with `fuse3`, the `mindmount` binary built with
-  the `mount` feature.
+- The `Dockerfile`'s `mount` target: Debian slim with `fuse3`; it holds
+  the `mindmount` binary.
 - An example compose with the sidecar layout: a named volume, the mount container
   (`/dev/fuse`, `SYS_ADMIN`), and an unprivileged workload container.
 - README: Kubernetes layout — native sidecar (init container with
