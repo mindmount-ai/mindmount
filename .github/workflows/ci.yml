@@ -39,19 +39,24 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
-      # The mount end-to-end job runs this binary instead of compiling the workspace again. A
-      # debug build reuses the dependencies the tests just compiled; the e2e suite checks
-      # behaviour, and its benchmark fails only on request counts, which the build profile
-      # does not change. Building it for the CLI's integration tests (`--no-run`) keeps the
-      # dev-dependencies' features, so no dependency compiles again; a plain `cargo build`
-      # drops them and rebuilt about 50 crates.
-      - name: Build the binary for the end-to-end job
-        run: cargo test --locked -p mindmount-cli --no-run
+      # The mount end-to-end job runs these binaries instead of compiling the workspace again.
+      # The binaries `cargo test --workspace` leaves carry test hooks (the mount crate's
+      # dev-dependency on itself turns on `test-seams`, its `tokio` dev-dependency turns on
+      # `test-util`). This step's binaries have none, but their dependency features may differ
+      # from the release build: test dependencies add derives and transport features, with no
+      # behaviour change. It recompiles `tokio` and the crates above it. The e2e suite checks
+      # behaviour, and its benchmark fails only on request counts, which the build profile does
+      # not change.
+      - name: Build the binaries for the end-to-end job
+        run: cargo test --locked -p mindmount-cli -p mindmount-server --no-run
 
+      # `if-no-files-found: error` does not catch one missing file; run.sh's guard does.
       - uses: actions/upload-artifact@v7
         with:
           name: mindmount-linux-arm64
-          path: target/debug/mindmount
+          path: |
+            target/debug/mindmount
+            target/debug/mindmount-server
           retention-days: 1
           if-no-files-found: error
 
@@ -72,5 +77,5 @@ jobs:
       - name: Real-mount e2e (Docker)
         env:
           MINDMOUNT_SHARE_DIR: /tmp/mindmount-share
-          MINDMOUNT_E2E_BINARY: ${{ runner.temp }}/mindmount-bin/mindmount
+          MINDMOUNT_E2E_BINARIES: ${{ runner.temp }}/mindmount-bin
         run: docker/mount-e2e/run.sh ${{ github.ref == 'refs/heads/main' && '--bench' || '' }}
