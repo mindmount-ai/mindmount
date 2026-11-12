@@ -43,9 +43,11 @@ jobs:
       # The mount end-to-end job runs this binary instead of compiling the workspace again. A
       # debug build reuses the dependencies the tests just compiled; the e2e suite checks
       # behaviour, and its benchmark fails only on request counts, which the build profile
-      # does not change.
+      # does not change. Building it for the CLI's integration tests (`--no-run`) keeps the
+      # dev-dependencies' features, so no dependency compiles again; a plain `cargo build`
+      # drops them and rebuilt about 50 crates.
       - name: Build the binary for the end-to-end job
-        run: cargo build --locked -p mindmount-cli --features mount
+        run: cargo test --locked -p mindmount-cli --features mount --no-run
 
       - uses: actions/upload-artifact@v7
         with:
