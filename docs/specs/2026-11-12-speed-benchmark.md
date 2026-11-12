@@ -198,7 +198,7 @@ The old `header.mjs`, `delta.mjs` and `check-complete.mjs` fold into the scripts
 
 | Service | Image | Role |
 |---|---|---|
-| `postgres` | `postgres:17-alpine` | `postgres -c config_file=/etc/postgresql/postgresql.conf`, which includes the stock file in the data folder and then `postgres-profile.conf`; no volume; `shm_size: 256mb` (parallel hashes use `/dev/shm`) |
+| `postgres` | `postgres:17-alpine` | `postgres -c config_file=/etc/postgresql/postgresql.conf`, which includes the stock file in the data folder and then `postgres-profile.conf`; only the image's anonymous data volume, renewed per profile; `shm_size: 256mb` (parallel hashes use `/dev/shm`) |
 | `s3` | RustFS, the digest mount-e2e pins | In memory (`tmpfs`), bucket made before start |
 | `migrate` | `mindmount-bench/server` | `mindmount-server migrate` as the owner role `postgres`, straight to Postgres; then `run.sh` creates the login role `mindmount_server` in `mindmount_app` (one `psql` call in the `postgres` container) |
 | `mindmount` | `mindmount-bench/server` | `serve`, open mode, as `mindmount_server`; database URL and S3 endpoint point at toxiproxy; blob settings from an env file `run.sh` writes per run (below) |
@@ -212,8 +212,11 @@ The old `header.mjs`, `delta.mjs` and `check-complete.mjs` fold into the scripts
   is an endpoint: an empty `MINDMOUNT_BLOBS__ENDPOINT` fails the server's URL parse
   (`config.rs:736-742`). No credentials go into the file.
 - **A fresh database per profile** (decision 23): `run.sh` stops the server, recreates
-  `postgres` (`up -d --force-recreate --no-deps --wait postgres`), runs `migrate` and the role
-  creation again, and starts the server again. Then it recreates the mount.
+  `postgres` (`up -d --force-recreate --renew-anon-volumes --no-deps --wait postgres`: the
+  image declares a data volume, and a plain recreate would keep it), runs `migrate` and the
+  role creation again, and starts the server again. Then it recreates the mount. Before the
+  first group of a profile, `run.sh` checks that the `nodes` table is empty and stops the run
+  if not; the smoke run therefore checks it too.
 
 - **The page-cache drop** before the local cold grep goes through the same request-file channel
   as a remount: `run.sh` runs `docker run --rm --privileged <the runner image> sh -c 'sync;
@@ -358,7 +361,8 @@ mount logs. `run.sh` prints `report.md` and its folder.
   region and prefix, or "real S3: not run"); the fixtures (npm set, git tags and their file
   and object counts, notes count, files over the inline limit); the npm flags; the bench
   mount config; "local: median of 3, measured once per run; mount: one run per profile";
-  smoke or full.
+  "cold grep: an empty mount (kernel and content cache; Postgres still holds the notes in
+  memory) on the mount side, a dropped page cache on the local side"; smoke or full.
 - `local`: per group and step, the three times and their median, and the exit code.
 - `profiles`: per profile (and the real-S3 run), per group and step, the time, the time until
   settled, exit code or "skipped", requests (with 404s) and server seconds per route, and
@@ -376,17 +380,16 @@ run when it ran:
 
 with the npm, git and grep groups as blocks of rows. Under each table, a detail list: for each
 step, its requests and server time per route. A ratio rounds up, so a ratio never shows lower
-than it is. The mount column also shows the time until settled when it is more than one
-snapshot interval longer than the wall time. Notes follow where they apply: counts that did
-not settle; a local cold grep whose page cache could not be dropped; and always, in the grep
-block, that "cold" means an empty mount (kernel and content cache, while Postgres still holds
-the notes in memory) on the mount side and a dropped page cache on the local side.
+than it is. The detail list also shows each mount step's time until settled. Notes follow
+where they apply: counts that did not settle; a local cold grep whose page cache could not be
+dropped.
 
 **`run.sh compare BEFORE_DIR AFTER_DIR`** reads the two `results.json` files and prints, per
 profile and for the real-S3 run when both have it, `Step | Before | After | After ÷ before |
 Requests before → after`. If the two headers differ in anything but the commit, the time and
 the real-S3 prefix, it prints the differences at the top, then the tables. It runs in a
-throwaway container of the runner image (`docker run --rm`), so the host needs no node.
+throwaway container of the runner image (`docker run --rm`), so the host needs no node;
+`run.sh compare` builds the runner image first (cached), so it works before any full run.
 
 ### 9. The command
 
