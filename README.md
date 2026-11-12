@@ -586,6 +586,11 @@ Two assert modes:
 - **Time** (`BENCH_ASSERT_TIME=1`): a missed time target fails the run too. Times depend
   on the machine; without this flag a time miss is reported as `slow` and does not fail.
 
+`run.sh` compiles a release binary into the images. `MINDMOUNT_E2E_BINARY=<path>` uses a
+binary built elsewhere instead (a Linux build with the mount feature, for the Docker host's
+CPU). CI passes the debug binary its check job built, so CI's benchmark times are not
+comparable with the table below; only its request counts are asserted.
+
 Measured 2026-10-25 (after the final-review fixes) on an Apple M4 Pro, Docker Desktop
 29.7.2 (14 CPUs, 13.6 GiB for the VM), release builds from `docker/mount/Dockerfile` and
 the server `Dockerfile`. Two full runs on fresh stacks: `run.sh --bench` (exit 0, e2e all
