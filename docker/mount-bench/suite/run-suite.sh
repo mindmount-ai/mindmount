@@ -122,9 +122,11 @@ format_seconds() { printf '%d.%06d' "$(($1 / MICROS_PER_SECOND))" "$(($1 % MICRO
 # same counts and prints the log fields settled_seconds (from the step's start to the first of
 # the two reads), settled and routes (the step's requests). Gives up after SETTLE_MAX_MS with
 # settled false. A count below BEFORE's means the server restarted during the step: such a read
-# never counts as settled, so the report flags the step.
+# never counts as settled, so the report flags the step. A failed read exits 1 with one line: the
+# caller then fails the set-up, and the report shows the step as missing.
 settle() {
   # The path in the environment: as argv[1], metrics.mjs would take itself for the command.
+  # shellcheck disable=SC2016  # JavaScript template strings
   METRICS_MJS="$suite/metrics.mjs" node --input-type=module -e '
     const [url, beforeFile, startMicros, intervalMs, maxMs] = process.argv.slice(1);
     const { fetchMetrics, diffMetrics } = await import(process.env.METRICS_MJS);
@@ -137,7 +139,12 @@ settle() {
       Object.entries(before).some(([key, route]) => (routes[key]?.count ?? 0) < route.count);
     const read = async () => {
       const atMicros = (performance.timeOrigin + performance.now()) * 1000;
-      return { atMicros, routes: await fetchMetrics(url) };
+      try {
+        return { atMicros, routes: await fetchMetrics(url) };
+      } catch (error) {
+        console.error(`cannot read metrics from ${url}: ${error.cause?.code ?? error.message}`);
+        process.exit(1);
+      }
     };
     const round = (seconds) => Number(seconds.toFixed(6));
     const first = await read();
@@ -208,13 +215,19 @@ step() {
     echo "$place / $group / $name: skipped"
     return
   fi
-  [[ $place == local ]] || node "$suite/metrics.mjs" "$BENCH_METRICS_URL" > "$work/before.json"
+  if [[ $place == mount ]]; then
+    node "$suite/metrics.mjs" "$BENCH_METRICS_URL" > "$work/before.json" \
+      || fail "$group / $name: cannot read $BENCH_METRICS_URL before the step"
+  fi
   start=$(micros_now)
   run_limited "$dir" "$@" || exit_code=$?
   end=$(micros_now)
   seconds=$(format_seconds $((end - start)))
   fields="\"seconds\":$seconds,\"exit_code\":$exit_code$step_extra"
-  if [[ $place == mount ]]; then fields+=",$(settle "$work/before.json" "$start")"; fi
+  if [[ $place == mount ]]; then
+    fields+=",$(settle "$work/before.json" "$start")" \
+      || fail "$group / $name: cannot read $BENCH_METRICS_URL after the step"
+  fi
   log_line "$name" "$fields"
   echo "$place / $group / $name: $seconds s, exit $exit_code"
   ((exit_code == 0)) || group_failed=true

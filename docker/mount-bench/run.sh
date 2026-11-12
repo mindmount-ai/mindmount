@@ -22,6 +22,8 @@ LOCK_FILE=/tmp/mindmount-bench.lock
 # Docker commands close it, so a straggler cannot hold the lock after this script exits.
 LOCK_FD=9
 NPM_CACHE_VOLUME=mindmount-bench-npm-cache
+# Built here only: every `docker run` of it passes --pull never, so a failed build never runs an
+# image of that name from a registry (one run is privileged, one runs as root on the run folder).
 RUNNER_IMAGE=mindmount-bench/runner
 RUNNER_UID=1000
 RUNNER_HOME=/home/node
@@ -66,6 +68,12 @@ run_dir=""
 server_blobs=""
 real_s3_prefix=""
 started_utc=""
+smoke=false
+# The benchmark profile being measured, empty before the first; names the saved logs.
+current_profile=""
+# What the current server and mount containers were started for, empty once their logs are saved.
+server_started_for=""
+mount_started_for=""
 # Set once the server started with the real bucket, so the exit prints how to remove the objects.
 real_s3_used=false
 
@@ -102,12 +110,21 @@ cleanup() {
   local status=$?
   trap '' INT TERM
   echo "== tearing down"
-  compose logs --no-color --no-log-prefix mindmount > "$run_dir/server.log" 2>&1 || true
-  compose logs --no-color --no-log-prefix mount > "$run_dir/mount.log" 2>&1 || true
+  save_server_logs
+  save_mount_logs
+  # A run stopped by a set-up failure still reports the steps it measured; the ones it did not
+  # reach show as missing. The header reads the live stack, so this comes before `down`. Best
+  # effort, in a subshell: a failing collector must not end the trap early. Never exit 0 here.
+  if [[ -e $run_dir/steps.jsonl && ! -e $run_dir/results.json ]]; then
+    echo "== report of the steps measured so far"
+    (write_header "$smoke") || true
+    runner node "$SUITE/report.mjs" build /out/header.json /out/steps.jsonl /out || true
+    ((status != 0)) || status=1
+  fi
   compose down -v --remove-orphans || true
   "$repo/docker/mount/cleanup-share.sh" "$share_dir" {LOCK_FD}>&- || true
   # The runner writes as uid 1000 or root, whatever the caller's user is.
-  docker run --rm -v "$run_dir:/out" --entrypoint chown "$RUNNER_IMAGE" -R "$(id -u):$(id -g)" /out \
+  docker run --rm --pull never -v "$run_dir:/out" --entrypoint chown "$RUNNER_IMAGE" -R "$(id -u):$(id -g)" /out \
     {LOCK_FD}>&- || true
   if $real_s3_used; then
     echo "The run's objects stay in the bucket. Remove them with:"
@@ -116,6 +133,21 @@ cleanup() {
   echo "run folder: $run_dir"
   exit "$status"
 }
+
+# save_logs SERVICE FILE STARTED_FOR: appends the container's log to FILE in the run folder under
+# a line naming what it ran for. Compose keeps only the current container's log, and the server
+# is replaced per profile and the mount per profile and per cold grep, so each is saved before
+# it is replaced and at the end. Nothing to save when STARTED_FOR is empty.
+save_logs() {
+  local service=$1 file=$2 started_for=$3
+  [[ -n $started_for ]] || return 0
+  {
+    echo "== $service container: $started_for"
+    compose logs --no-color --no-log-prefix "$service" 2>&1
+  } >> "$run_dir/$file" || true
+}
+save_server_logs() { save_logs mindmount server.log "$server_started_for"; server_started_for=""; }
+save_mount_logs() { save_logs mount mount.log "$mount_started_for"; mount_started_for=""; }
 
 valid_bucket_name() { [[ $1 =~ $BUCKET_NAME_PATTERN ]]; }
 
@@ -170,12 +202,14 @@ start_stack() {
 reset_database() {
   [[ -n $server_blobs ]] || fail "reset_database needs write_server_env first"
   echo "== fresh database"
+  save_server_logs
   compose stop mindmount mount
   compose rm --stop --force --volumes postgres
   compose up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" postgres
   compose run --rm -T migrate
   psql_owner -c "CREATE ROLE mindmount_server LOGIN PASSWORD 'bench' IN ROLE mindmount_app"
   [[ $server_blobs != real ]] || real_s3_used=true
+  server_started_for="benchmark profile $current_profile"
   compose up -d --force-recreate --no-deps mindmount
   wait_until_ready
   local nodes
@@ -203,15 +237,17 @@ wait_until_ready() {
     }' "$READY_URL" "$READY_LIMIT_SECONDS" "$READY_BACKOFF_CAP_MS"
 }
 
-# A fresh mount container: empty kernel caches and content cache.
+# recreate_mount REASON: a fresh mount container, empty kernel caches and content cache.
 recreate_mount() {
+  save_mount_logs
+  mount_started_for="benchmark profile $current_profile, $1"
   compose up -d --force-recreate --no-deps --no-build --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" mount
 }
 
 # Empties the host's page cache, the only privileged action of a run. Prints ok or failed and
 # never fails the run: the local cold grep is then reported as run warm.
 drop_page_cache() {
-  if docker run --rm --privileged --entrypoint sh "$RUNNER_IMAGE" -c 'sync; echo 3 > /proc/sys/vm/drop_caches' \
+  if docker run --rm --pull never --privileged --entrypoint sh "$RUNNER_IMAGE" -c 'sync; echo 3 > /proc/sys/vm/drop_caches' \
     {LOCK_FD}>&- >&2; then
     echo ok
   else
@@ -237,7 +273,7 @@ serve_request() {
   runner_root rm -f /out/request
   echo "== request: $request"
   case $request in
-    remount) answer=ok; recreate_mount || answer=failed ;;
+    remount) answer=ok; recreate_mount "for the cold grep" || answer=failed ;;
     drop-caches) answer=$(drop_page_cache) ;;
     *) echo "run.sh: unknown request '$request'" >&2; answer=failed ;;
   esac
@@ -255,9 +291,10 @@ toxics_json=""
 # Untimed: only the cold grep is meant to be cold, and a page-cache drop before an earlier one
 # would leave the next place's steps reading from disk what they read: the fixtures, the npm
 # cache, node's compile cache, and the runner's node, npm and git. Running npm and git also
-# loads their libraries.
+# loads their libraries. Warming only helps, so a file that vanishes between find and cat (in
+# /tmp) never stops the run.
 warm_fixtures() {
-  runner_root find "${WARM_PATHS[@]}" -type f -exec cat {} + > /dev/null
+  runner_root find "${WARM_PATHS[@]}" -type f -exec cat {} + > /dev/null || true
   runner sh -c 'npm --version && git --version' > /dev/null
 }
 
@@ -277,10 +314,11 @@ run_suite() {
 measure_profile() {
   local profile=$1 toxics
   echo "== benchmark profile: $profile"
+  current_profile=$profile
   reset_database
   toxics=$(runner node "$SUITE/toxics.mjs" "$TOXICS_URL" "$profile")
   toxics_json+="${toxics_json:+,}\"$profile\":$toxics"
-  recreate_mount
+  recreate_mount "from the start"
   run_suite BENCH_PLACE=mount BENCH_PROFILE="$profile" BENCH_ROOT="/share/fs/$profile" BENCH_METRICS_URL="$METRICS_URL"
 }
 
@@ -343,12 +381,12 @@ compare_runs() {
   before="$(cd "$before" && pwd)"
   after="$(cd "$after" && pwd)"
   docker build -q -f "$here/runner.Dockerfile" -t "$RUNNER_IMAGE" "$here" > /dev/null {LOCK_FD}>&-
-  docker run --rm -v "$here:/bench:ro" -v "$before:/before:ro" -v "$after:/after:ro" \
+  docker run --rm --pull never -v "$here:/bench:ro" -v "$before:/before:ro" -v "$after:/after:ro" \
     "$RUNNER_IMAGE" node /bench/suite/compare.mjs /before/results.json /after/results.json {LOCK_FD}>&-
 }
 
 main() {
-  local smoke=false profile pass
+  local profile pass
   local prepare_args=() profiles=()
   case ${1:-} in
     compare)
