@@ -2,7 +2,8 @@
 
 **Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12;
 reviewed by the owner on 2026-11-12, who settled the four open items (see "Owner review") and
-reduced `/ready` to the shutdown flag. Not implemented yet.
+reduced `/ready` to the shutdown flag. Implemented in issue #41 (plan
+`docs/plans/2026-11-12-several-server-copies.md`).
 **Source:** initiative note `docs/product/initiatives/8-several-server-copies.md` (local, not in
 the repository). Code facts are from `main` at `33e5a99`.
 
@@ -101,7 +102,7 @@ not a tenant's. No seed rows: a job with no row is due.
 
 ```rust
 pub type JobRun = Arc<dyn Fn(AppState) -> BoxFuture<'static, AppResult<()>> + Send + Sync>;
-pub struct Job { pub name: &'static str, pub interval: Duration, pub run: JobRun }
+pub struct Job { pub name: String, pub interval: Duration, pub run: JobRun }
 ```
 
 The run owns its `AppState` clone, so it can go into its own task, and a test can pass a closure
@@ -176,8 +177,7 @@ them.
 **Removed:** the session lock (`LEADER_LOCK_KEY`, `try_lead`, `release_lead`, `lead_pass`,
 `abandon_lead`, `PassOutcome`), `OrphanSweepSchedule`, `PassPlan`, `run_pass`, and the setting
 `jobs.interval_secs`. `ConfigError::ZeroJobInterval` checks `jobs.maintenance_interval_secs`
-instead, with a new reason: a zero period would run the job at every check. `run_once` stays as
-a test helper that runs both jobs' work once without the schedule. Config files ignore unknown
+instead, with a new reason: a zero period would run the job at every check. Tests that need a tenant's work run once call `run_for_tenant` for their own tenant. Config files ignore unknown
 keys today, so an old `jobs.interval_secs` is simply ignored; there are no installs to warn.
 
 ### 2. Tenant settings without a cache
@@ -193,7 +193,7 @@ a tenant transaction can read it):
 | Append (`api/files.rs`) | in `load_for_append`'s read transaction, which returns them with what it loads |
 | Both | `ingest_and_commit` takes the settings from its caller; `ingest_limits` no longer reads |
 | Edit (`store/edit.rs`) | in the edit's write transaction, before the edit is applied |
-| Write-batch (`store/batch/write.rs`) | `validate_items` keeps its checks before any lock, using the ceiling `limits.tenant_defaults.max_inline_setting`; the exact check against the tenant's inline limit runs in the batch's write transaction |
+| Write-batch (`store/batch/write.rs`) | `validate_items` keeps its checks before any lock, using the ceiling `limits.tenant_defaults.max_inline_setting`; the exact check against the tenant's inline limit runs in the batch's write transaction, after the locks. So an item over the tenant's limit but under the ceiling is reported after the shape checks of the whole batch (a duplicate path at a later index wins); the error and item index are otherwise the same |
 | Snapshot retention (`jobs.rs`, `prune_snapshots`) | in its own transaction, once per tenant per run |
 
 So every write runs one more statement, a primary-key lookup on `tenants`, inside a transaction
@@ -207,8 +207,9 @@ and after, and the PR states both numbers.
 - **`/ready`** (new, outside `/v1`, unauthenticated, on the API port): `200 {"status":"ready"}`
   while the instance is not shutting down, `503 {"status":"shutting_down"}` once it is. It
   reads only the shutdown flag: no database call, no S3 call.
-- **Shutdown trigger.** `serve_on(listener, state, shutdown)` takes the shutdown as a future;
-  `serve` passes `shutdown_signal()` (SIGTERM or Ctrl-C), and tests pass their own, so one test
+- **Shutdown trigger.** `serve_on(listener, state, shutdown)` takes the shutdown as a `CancellationToken`;
+  `serve` cancels it on SIGTERM or Ctrl-C, and also when `serve_on` returns on its own (a
+  listener error), so the jobs stop then too. Tests cancel their own token, so one test
   server can shut down without a signal to the whole test process.
 - **Shutdown steps.** When the trigger fires: the instance marks itself as shutting down (an
   `AtomicBool` in `AppState`), so `/ready` fails; the job loops stop (section 1); every response
@@ -228,7 +229,7 @@ README next to `/metrics`.
 No code change. Doc comments in `config.rs` and the README say "per instance". The README gives
 two sizing rules for N instances:
 
-- **Connections:** N × `limits.database.db_max_connections`, plus room for
+- **Connections:** N × `limits.db_max_connections`, plus room for
   `migrate` and admin sessions, must stay at or below Postgres `max_connections`; otherwise put
   PgBouncer in front. A job run's lock connection comes from the request pool. With jobs
   enabled, `db_max_connections` must be at least 3, checked at start: each of the two jobs
@@ -316,9 +317,8 @@ returns `None` when jobs are disabled; stopping the loops ends them). The span t
 `job` span. `settings.rs` is unchanged and must still pass: on one instance a change was already
 seen by the next request.
 
-**Other:** the speed benchmark before and after (decision 4). `query_plans` gains nothing (the
-settings SQL is unchanged, `job_runs` is a primary-key table of a few rows), so it is not part
-of this work. One manual run of the server `it` settings and job tests, or the playground,
+**Other:** the speed benchmark before and after (decision 4). `query_plans` was run after the
+migration, as AGENTS.md requires. One manual run of the server `it` settings and job tests, or the playground,
 through a throwaway PgBouncer container in transaction mode, recorded in the PR (decision 1).
 
 **Mount:** behaviour unchanged; no new tests.
