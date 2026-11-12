@@ -15,6 +15,9 @@ English. A new internal term is added here first.
   limited by the token's paths.
 - **Anchor**: a stored folder row. Folders are normally implicit; an anchor exists only
   where a folder needs to carry an ACL or a snapshot setting, or to be a link target.
+- **Batch**: one `POST /v1/batch` request: an ordered list of puts and deletes of small files,
+  run in one transaction, with one result per item. A rejected item is rolled back alone; the
+  others are written.
 - **Benchmark profile**: the network delays a mount benchmark run adds with toxiproxy. Three
   exist: local (no delay), cloud-like (about 1 ms to Postgres and 20 ms to S3) and remote mount
   (cloud-like plus 50 ms between the mount and the server). The real-S3 run is the cloud-like
@@ -33,6 +36,11 @@ English. A new internal term is added here first.
   yet. Example: after `write()` and before `close()`.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
+- **Group commit**: the mount's way of saving: saves and deletes wait in a queue for up to
+  `group_commit_window_ms` (10 ms by default) and go to the server together, as one batch.
+- **Immediate-claim list**: the mount's list of name patterns (default `*.lock`) whose exclusive
+  create claims the name on the server at once, so lock files stay exclusive across machines.
+  Other exclusive creates are checked when their first save reaches the server.
 - **Implicit folder**: a folder that exists only because something is stored under it. It
   has no row of its own and disappears when its last entry goes.
 - **Inline content**: any file, text or binary, whose body ends within the tenant's inline
