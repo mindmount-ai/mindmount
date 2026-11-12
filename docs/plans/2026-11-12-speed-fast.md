@@ -182,7 +182,7 @@ No code change. Product code is still `15a2eda`'s.
 - Modify: `crates/mindmount-proto/src/api.rs`, `wire.rs` (remove `WriteBatch*`, `WRITE_BATCH`)
 - Modify: `crates/mindmount-server/src/store/batch/{mod.rs,write.rs}` (remove `write.rs`; keep shared helpers in `run.rs`), `api/batch.rs`, `api/mod.rs`, `openapi.rs`, `config.rs` (remove `write_batch_max_items`, `write_batch_max_bytes`; the default inline limit uses `DEFAULT_INLINE_MAX_BYTES`)
 - Modify: `crates/mindmount-client/Cargo.toml` (reqwest `multipart`), `crates/mindmount-client/src/endpoints/batch.rs`
-- Modify: users: `crates/mindmount-server/tests/{bench.rs,openapi.rs,it/batch.rs,it/errors.rs,it/scopes.rs,it/isolation.rs,it/client.rs,it/concurrency.rs}`, `crates/mindmount-mount/tests/it/{dirs.rs,prefetch.rs}`, `docker/mount-e2e/tests/{conftest.py,bench.py,test_behaviour.py}`, `docker/mount-bench/postgres-profile.conf` (comment), `README.md` (route list, keys, limits, lock count, performance table row), `docs/specs/2026-10-23-mindmount-server-design.md`
+- Modify: users: `crates/mindmount-server/tests/{bench.rs,openapi.rs,it/batch.rs,it/errors.rs,it/scopes.rs,it/isolation.rs,it/client.rs,it/concurrency.rs}`, `crates/mindmount-mount/tests/it/{dirs.rs,prefetch.rs}`, `docker/mount-e2e/tests/{conftest.py,bench.py,test_behaviour.py}`, `docker/mount-bench/postgres-profile.conf` (comment), `README.md` (route list, keys, limits, lock count, performance table row; deploy notes: a reverse proxy's body limit must be at least 72 MiB, `BATCH_MAX_BYTES` + `BATCH_OVERHEAD_BYTES`, e.g. nginx `client_max_body_size 72m`), `docs/specs/2026-10-23-mindmount-server-design.md`
 - Test: `crates/mindmount-server/tests/it/client.rs`
 
 **Interfaces:**
@@ -242,6 +242,7 @@ No code change. Product code is still `15a2eda`'s.
   - `a_too_large_put_is_sent_alone` (tenant limit lowered to 1 KiB through the admin API, a 2 KiB file: lands, 1 `Batch` + 1 `Put`);
   - `a_lost_answer_is_resent_with_the_same_keys` (behind the test proxy: drop the batch answer once; `fsync` gets `EIO` or `ETIMEDOUT`; the background retry lands each file once: server version 1, one audit row);
   - `a_whole_batch_refused_fails_every_item` (force a `400` through the proxy: each item `EIO`, an errors line per item, nothing resent);
+  - `a_413_names_a_proxy_body_limit` (the proxy answers `413`: each errors line contains `the request body is over a limit on the path to the server (a proxy body-size limit?)`);
   - `back_pressure_blocks_close_at_the_cap` (config with a test-only cap if needed, or 1,000 files with the proxy holding the batch answer: the 1,001st `release` waits until the answer is let through);
   - `shutdown_sends_the_queue` (queued files are on the server after `shutdown`; with the proxy refusing, they are listed unsaved);
   - `status_shows_the_queue` (`queued: 3`, `batch in flight: 0` before `settle`).

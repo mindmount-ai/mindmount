@@ -172,7 +172,8 @@ From the spec reviews (a fresh reviewer against the code, and the owner proxy):
     registers its root and before it takes locks; `unlink` takes a path pass; every wait holds
     no lock. The mount spec's Concurrency model rules 1 and 3 are amended.
 29. **Shutdown sends the queue first**; a whole batch refused with `400` or `413` (a mount bug)
-    fails its items loudly, with no fallback path; the batch caps are constants shared by
+    fails its items loudly, with no fallback path (a `413` names a proxy body-size limit as a
+    likely cause, and the README states the proxy limit; team lead); the batch caps are constants shared by
     server and mount, not settings; the batch handler applies concealment per item.
 
 ## Design
@@ -426,10 +427,14 @@ A lasting failure (the server down, or a server bug that fails every attempt) ho
 until it ends, as it would hold single requests; a statement that fails for one item is already
 isolated by the server's per-item fallback (section 4, step 4), so no client-side split exists.
 
-**A whole batch refused.** A `400` or `413` means a mount bug (the sender keeps batches valid,
-and the caps are shared constants). There is no second path: every item of that batch fails
-with `EIO`, each gets a line in `/.mindmount/errors` naming the refusal, and the server's error
-goes to the mount's log. A `401` or `403` fails every item as the single request would.
+**A whole batch refused.** A `400` means a mount bug (the sender keeps batches valid, and the
+caps are shared constants). A `413` is either a mount bug or a limit on the path to the server:
+a reverse proxy in front of it (nginx's default `client_max_body_size` is 1 MiB). There is no
+second path: every item of that batch fails with `EIO`, each gets a line in
+`/.mindmount/errors` naming the refusal, and the server's error goes to the mount's log. For a
+`413` the line and the log say "the request body is over a limit on the path to the server (a
+proxy body-size limit?)". The README's server deploy notes say that a proxy's body limit must be
+at least `BATCH_MAX_BYTES` plus `BATCH_OVERHEAD_BYTES` (72 MiB). A `401` or `403` fails every item as the single request would.
 
 **Failures of one item.** A rejected item writes a line to `/.mindmount/errors` (operation `save`
 or `delete`, path, error, detail, as today's lines). The error is kept on the file's inode and
