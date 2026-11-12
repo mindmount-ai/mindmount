@@ -2,7 +2,10 @@
 # The mount benchmark: times npm, git and grep work through the FUSE mount against local disk,
 # in a throwaway stack (Postgres, RustFS or a real bucket, the server, one mount, a runner)
 # behind one toxiproxy. Nothing is mounted on the host; the stack is always torn down.
-# Usage (from anywhere; Linux host with bash, docker and flock): docker/mount-bench/run.sh
+# Usage (from anywhere; Linux host with bash, docker and flock): docker/mount-bench/run.sh [--smoke]
+# --smoke: the small fixtures. Exit 0 when every expected step ran and succeeded; 1 when a step
+# failed, was skipped or is missing (the report is still written), or the set-up failed; 2: usage.
+# Output: target/bench/<UTC time>/ (steps.jsonl, header.json, results.json, report.md, the logs).
 # BENCH_S3_BUCKET: also run against this real bucket; the caller's AWS_ACCESS_KEY_ID,
 # AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN and MINDMOUNT_BLOBS__REGION reach the server by name only.
 set -euo pipefail
@@ -28,13 +31,24 @@ RUSTFS_ACCESS_KEY=mindmountdev
 RUSTFS_SECRET_KEY=mindmountdevsecret
 RUSTFS_REGION=us-east-1
 REAL_S3_PREFIX_BYTES=4
-# AWS's rule for a bucket name; it also keeps the env file to the lines run.sh means to write.
+# Checked before anything starts: the value goes into the env file and the printed `aws s3 rm`
+# line, where a newline or a space would break or inject. AWS stays the authority on bucket names.
 BUCKET_NAME_PATTERN='^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
 # Straight to the server from the runner: the readiness wait is not part of any step.
 READY_URL=http://mindmount:7070/ready
 READY_LIMIT_SECONDS=120
 READY_BACKOFF_CAP_MS=2000
 REQUEST_POLL_SECONDS=1
+LOCAL_PASSES=3
+SUITE=/bench/suite
+# Inside the stack: the server's metrics port (its own reads are not counted) and toxiproxy's admin API.
+METRICS_URL=http://mindmount:9464/metrics
+TOXICS_URL=http://toxiproxy:8474
+# As docker-compose.yaml and reset_database run the server; recorded in the header.
+DATABASE_ROLE="mindmount_server (LOGIN, IN ROLE mindmount_app: row-level security applies)"
+# The server's default, which the compose file keeps.
+BACKGROUND_JOBS=on
+INSTANCE_TYPE_FILE=/sys/devices/virtual/dmi/id/product_name
 # Every `up --wait`: a container that keeps running but never turns healthy (a mount that never
 # mounts) fails the set-up instead of hanging the run. A remount needs at most the mount's stop
 # grace period (30 s) plus its health check's start period (120 s), and must answer within the
@@ -46,10 +60,12 @@ run_dir=""
 # What write_server_env wrote last: rustfs or real.
 server_blobs=""
 real_s3_prefix=""
+started_utc=""
 # Set once the server started with the real bucket, so the exit prints how to remove the objects.
 real_s3_used=false
 
 fail() { echo "run.sh: $*" >&2; exit 1; }
+usage() { echo "usage: docker/mount-bench/run.sh [--smoke]" >&2; exit 2; }
 
 compose() { docker compose -p "$PROJECT" "${compose_files[@]}" "$@" {LOCK_FD}>&-; }
 runner() { compose exec -T -u "$RUNNER_UID:$RUNNER_UID" -e HOME="$RUNNER_HOME" runner "$@"; }
@@ -225,3 +241,128 @@ serve_request() {
   runner_root sh -c 'echo "$1" > /out/request.done.tmp && mv /out/request.done.tmp /out/request.done' \
     sh "$answer"
 }
+
+# --- the run ----------------------------------------------------------------------------------
+
+# Each profile's toxics as toxiproxy read them back, a JSON object by profile, for the header.
+toxics_json=""
+
+# run_suite VAR=VALUE...: the timed steps of one place, answering the suite's requests meanwhile
+# (the local cold grep asks for a page-cache drop, the mount's for a remount).
+run_suite() {
+  local pid
+  runner env "$@" "$SUITE/run-suite.sh" &
+  pid=$!
+  serve_requests "$pid"
+  wait "$pid" || fail "run-suite.sh stopped with a set-up error ($*)"
+}
+
+# measure_profile PROFILE: a fresh database and server, the profile's toxics, a fresh mount, and
+# the suite in /share/fs/PROFILE.
+measure_profile() {
+  local profile=$1 toxics
+  echo "== benchmark profile: $profile"
+  reset_database
+  toxics=$(runner node "$SUITE/toxics.mjs" "$TOXICS_URL" "$profile")
+  toxics_json+="${toxics_json:+,}\"$profile\":$toxics"
+  recreate_mount
+  run_suite BENCH_PLACE=mount BENCH_PROFILE="$profile" BENCH_ROOT="/share/fs/$profile" BENCH_METRICS_URL="$METRICS_URL"
+}
+
+# Postgres's settings for each key of postgres-profile.conf, one "setting<TAB>value" line each.
+postgres_settings() {
+  local key value
+  while read -r key; do
+    # Its own stdin, or exec would swallow the rest of the key list.
+    value=$(psql_owner -tAc "SHOW $key" < /dev/null)
+    printf '%s\t%s\n' "$key" "$value"
+  done < <(sed -n 's/^\([a-z_]*\)[[:space:]]*=.*/\1/p' "$here/postgres-profile.conf")
+}
+
+# /out/header.json, built by report.mjs from the HEADER_* variables. Plain assignments, so a
+# failing collector stops the run (set -e ignores one inside an argument).
+write_header() {
+  local smoke=$1 commit changes dirty=false instance_type cpu_model os_name postgres fixtures mount_config
+  local s3_vars=()
+  commit=$(git -C "$repo" rev-parse HEAD)
+  changes=$(git -C "$repo" status --porcelain)
+  [[ -z $changes ]] || dirty=true
+  instance_type=$(cat "$INSTANCE_TYPE_FILE" 2> /dev/null || true)
+  cpu_model=$(lscpu 2> /dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1 || true)
+  # shellcheck disable=SC1091
+  os_name=$(. /etc/os-release && echo "${PRETTY_NAME:-unknown}")
+  postgres=$(postgres_settings)
+  fixtures=$(runner cat /fixtures/facts.json)
+  mount_config=$(grep -v -e '^#' -e '^[[:space:]]*$' "$here/mount.toml")
+  if $real_s3_used; then
+    # The server's default region when the caller sets none.
+    s3_vars=(HEADER_S3_BUCKET="$BENCH_S3_BUCKET" HEADER_S3_REGION="${MINDMOUNT_BLOBS__REGION:-$RUSTFS_REGION}"
+      HEADER_S3_PREFIX="$real_s3_prefix")
+  fi
+  # shellcheck disable=SC2016  # expanded by the runner's shell
+  runner env \
+    HEADER_COMMIT="$commit" \
+    HEADER_DIRTY="$dirty" \
+    HEADER_STARTED_UTC="$started_utc" \
+    HEADER_SMOKE="$smoke" \
+    HEADER_INSTANCE_TYPE="${instance_type:-unknown}" \
+    HEADER_CPU_MODEL="$cpu_model" \
+    HEADER_OS="$os_name" \
+    HEADER_POSTGRES="$postgres" \
+    HEADER_DATABASE_ROLE="$DATABASE_ROLE" \
+    HEADER_JOBS="$BACKGROUND_JOBS" \
+    HEADER_TOXICS="{$toxics_json}" \
+    HEADER_FIXTURES="$fixtures" \
+    HEADER_MOUNT_CONFIG="$mount_config" \
+    "${s3_vars[@]}" \
+    sh -c 'node "$1/report.mjs" header > /out/header.json' sh "$SUITE"
+}
+
+main() {
+  local smoke=false profile pass
+  local prepare_args=() profiles=()
+  case $# in
+    0) ;;
+    1) [[ $1 == --smoke ]] || usage; smoke=true; prepare_args=(--smoke) ;;
+    *) usage ;;
+  esac
+  if [[ -n ${BENCH_S3_BUCKET:-} ]] && ! valid_bucket_name "$BENCH_S3_BUCKET"; then
+    echo "run.sh: BENCH_S3_BUCKET '$BENCH_S3_BUCKET' is not a valid bucket name" >&2
+    exit 2
+  fi
+
+  take_lock
+  started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  begin_run
+  # Before the first compose call: compose reads the server's env file whenever it loads the project.
+  write_server_env rustfs
+  echo "== build"
+  build_images
+  echo "== up"
+  start_stack
+  # The suite runs as uid 1000, the owner the mount shows, whatever the host user is; npm writes
+  # to its cache even offline.
+  runner_root chown "$RUNNER_UID:$RUNNER_UID" /out /fixtures /local
+  runner_root chown -R "$RUNNER_UID:$RUNNER_UID" /npm-cache
+  echo "== fixtures"
+  runner /bench/fixtures/prepare.sh "${prepare_args[@]}" /fixtures
+
+  for ((pass = 1; pass <= LOCAL_PASSES; pass++)); do
+    echo "== local disk, pass $pass"
+    run_suite BENCH_PLACE=local BENCH_PASS="$pass" BENCH_ROOT="/local/pass-$pass"
+  done
+  mapfile -t profiles < <(runner node "$SUITE/steps.mjs" --profiles)
+  ((${#profiles[@]} > 0)) || fail "steps.mjs lists no benchmark profiles"
+  for profile in "${profiles[@]}"; do measure_profile "$profile"; done
+  if [[ -n ${BENCH_S3_BUCKET:-} ]]; then
+    write_server_env real
+    echo "== real S3: bucket $BENCH_S3_BUCKET, region ${MINDMOUNT_BLOBS__REGION:-$RUSTFS_REGION}, prefix $real_s3_prefix"
+    measure_profile real-s3
+  fi
+
+  echo "== report"
+  write_header "$smoke"
+  runner node "$SUITE/report.mjs" build /out/header.json /out/steps.jsonl /out
+}
+
+main "$@"
