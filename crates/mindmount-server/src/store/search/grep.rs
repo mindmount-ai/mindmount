@@ -44,6 +44,8 @@ macro_rules! searchable_text_sql {
         "CASE WHEN n.content_is_text THEN convert_from(n.content, 'UTF8') END"
     };
 }
+/// The fragment as a `const`, for naming it elsewhere. `GREP_PAGE_SQL` is built from the same
+/// `searchable_text_sql!` macro (`concat!` needs a literal, so it cannot use this const).
 pub const SEARCHABLE_TEXT_SQL: &str = searchable_text_sql!();
 
 /// A row of `GREP_PAGE_SQL`; `text` is `NULL` for a file with no searchable text.

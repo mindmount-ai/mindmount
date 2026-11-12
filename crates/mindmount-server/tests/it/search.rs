@@ -524,11 +524,16 @@ async fn grep_follows_traversable_links_and_skips_blobs_and_hidden_files() {
     let blob = app
         .root()
         .request(Method::PUT, &Actor::file_url("/me/blob.bin"))
-        .body(vec![0xff_u8; 64])
+        .body(vec![0xff_u8; 300_000])
         .send()
         .await
         .unwrap();
     assert!(blob.status().is_success());
+    assert!(
+        common::stored_content(&app, "/me/blob.bin")
+            .await
+            .in_object_storage
+    );
     let found = grep(app.user("alice"), &grep_request("/me", "pricing")).await;
     assert_eq!(
         matches(&found),
@@ -572,7 +577,6 @@ async fn grep_summary_names_skipped_files() {
     let body = response.text().await.unwrap();
     let last: serde_json::Value = serde_json::from_str(body.lines().last().unwrap()).unwrap();
     assert_eq!(last["skipped_files"], 1);
-    assert!(last.get("skipped_blob_files").is_none());
 }
 
 #[tokio::test]

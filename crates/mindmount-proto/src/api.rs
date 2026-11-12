@@ -405,8 +405,9 @@ impl TreeResponse {
     }
 }
 
-/// Searches the inline files under `path`. Results come in search-scope order (the root
-/// folder, then each followed link), and in path order within a scope.
+/// Searches the files with searchable text (text content kept in Postgres) under `path`;
+/// binary files and files in S3 are skipped and counted. Results come in search-scope order
+/// (the root folder, then each followed link), and in path order within a scope.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

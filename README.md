@@ -223,8 +223,8 @@ Conditional and retried requests:
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
 - `POST /v1/read-batch` prefix mode pages with `cursor` (the previous response's
-  `next_cursor`), caps inline content with `inline_max_bytes` (`0`: metadata only), and with
-  `include_links_and_anchors` also returns links and readable anchors. Only text files carry
+  `next_cursor`), caps inline content with the read-batch field `inline_max_bytes` (`0`: metadata only),
+  and with `include_links_and_anchors` also returns links and readable anchors. Only text files carry
   `content`; binary files, in Postgres or S3, return metadata only. A prefix read stops at
   the search time budget (`limits.search_time_budget_ms`) with `complete: false`, or answers
   `503` if it found nothing to return yet.

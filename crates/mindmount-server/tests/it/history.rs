@@ -1101,16 +1101,15 @@ async fn a_version_of_a_small_binary_file_restores_its_bytes() {
     let app = TestApp::spawn().await;
     let binary = [0x00_u8, 0x01, 0xff];
     app.anchor("/kept", Some(true)).await;
-    let first_write: EntryMeta = app
+    let created = app
         .root()
         .request(Method::PUT, &Actor::file_url("/kept/b.bin"))
         .body(binary.to_vec())
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
+    assert_eq!(created.status(), 201);
+    let first_write: EntryMeta = created.json().await.unwrap();
     app.root().seed_text("/kept/b.bin", "text").await;
     let first = versions_at(app.root(), "/kept/b.bin")
         .await

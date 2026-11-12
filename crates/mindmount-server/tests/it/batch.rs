@@ -681,12 +681,19 @@ async fn read_batch_by_paths_reports_per_item_errors() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/a.md", "alpha").await;
     app.root().seed_text("/d/x.md", "x").await;
-    app.root()
+    let blob = app
+        .root()
         .request(Method::PUT, &Actor::file_url("/b.bin"))
-        .body(vec![0xff_u8; 10])
+        .body(vec![0xff_u8; 300_000])
         .send()
         .await
         .unwrap();
+    assert!(blob.status().is_success());
+    assert!(
+        common::stored_content(&app, "/b.bin")
+            .await
+            .in_object_storage
+    );
     let request = paths_request(&["/a.md", "/missing.md", "/b.bin", "/d"]);
     let lines = read_batch(app.root(), &request).await;
     let ReadBatchLine::Item(a) = &lines[0] else {
