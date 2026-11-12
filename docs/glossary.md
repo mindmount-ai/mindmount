@@ -37,8 +37,8 @@ English. A new internal term is added here first.
   `content_bytes`. Only text inline content is searched by server grep and returned by
   read-batch.
 - **Job lock**: the transaction-scoped advisory lock one server instance holds while it runs
-  a background job, so a job never runs on two instances at once. Each job has its own lock,
-  and its schedule is a row in `job_runs`.
+  a background job, so a job runs on one instance at a time while the lock holds. Each job
+  has its own lock, and its schedule is a row in `job_runs`.
 - **Link**: an entry that points at a file or anchor elsewhere in the tenant. Access is
   checked on the target, and search follows it only if it was made with `traverse: true`.
   The mount shows links as symlinks.

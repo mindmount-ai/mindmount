@@ -126,7 +126,8 @@ today).
 1. Begin a transaction on one pooled connection (the lock connection), then
    `SET LOCAL idle_in_transaction_session_timeout = 0` and `SET LOCAL transaction_timeout = 0`,
    so a Postgres timeout set for the role does not end a long run's lock. The `it` test for a
-   long run checks that both take effect inside the transaction.
+   long run checks that both take effect inside the transaction; if `transaction_timeout` does
+   not, the README states it as a limit next to the heartbeat rule.
 2. `SELECT pg_try_advisory_xact_lock(hashtextextended('mindmount.job:' || $1, 0))`. Not won:
    roll back; another instance is running the job.
 3. Won: `SELECT last_finished_at <= now() - make_interval(secs => $2) FROM job_runs WHERE
@@ -156,8 +157,8 @@ switch off ended the transaction), the lock is gone, so the attempt aborts the r
 it. Another instance can take the lock at its next check, so for up to one check interval the
 old run and a new one may overlap. That is safe: every job is safe to repeat and to run twice
 at once (the sweeps lock rows with `SKIP LOCKED`, deletes of rows and objects are idempotent,
-the prunes are plain `DELETE`s). An aborted run is cut between statements; each step is its own
-transaction, so nothing is left half done. If the lock keeps being lost before a run finishes,
+the prunes are plain `DELETE`s). An aborted run is cut at an await: an open transaction rolls
+back, and an object whose delete was skipped is left for the orphan sweep. If the lock keeps being lost before a run finishes,
 the job retries every check and logs each failure; the README names the settings that cause it.
 
 **The two jobs together.** They have separate locks, so they may run at the same time, on one
@@ -250,8 +251,9 @@ scrape every instance (Prometheus adds the `instance` label).
 
 ### 6. Pool and PgBouncer
 
-- `Db::connect` sets `PgConnectOptions::extra_float_digits(None)`, so the pool sends no startup
-  parameter PgBouncer would refuse. Postgres 12+ already prints floats exactly by default.
+- Every pool (the request pool, the probe pool and the test-only lazy pool) is built from one
+  `PgConnectOptions` builder in `db.rs` that sets `extra_float_digits(None)`, so no pool sends
+  a startup parameter PgBouncer would refuse. Postgres 12+ already prints floats exactly by default.
 - README: `serve` may connect through PgBouncer 1.21+ in transaction mode with
   `max_prepared_statements` set; `migrate` connects to Postgres directly (it takes a session
   advisory lock); PgBouncer's `idle_transaction_timeout`, if set, must be over 30 s (the job
@@ -260,8 +262,8 @@ scrape every instance (Prometheus adds the `instance` label).
 ### 7. Words and docs
 
 - `docs/glossary.md`: "Leader lock" becomes **Job lock**: "the transaction-scoped advisory lock
-  one server instance holds while it runs a background job, so a job never runs on two
-  instances at once". The "Lock" entry lists "Job lock" and no longer calls every lock
+  one server instance holds while it runs a background job, so a job runs on one instance at
+  a time while the lock holds". The "Lock" entry lists "Job lock" and no longer calls every lock
   short-lived. (Done in this spec's commits.)
 - `README.md`, operations: a "Several instances" item: the same config and JWT issuers on every
   instance; `migrate` once, directly, before starting new code; the two sizing rules; PgBouncer;
@@ -307,8 +309,10 @@ not race on `job_runs`, and no test runs the real `maintenance` or `orphan_sweep
 - Two instances race `run_if_due` for one due job: the job body runs once, `last_finished_at`
   is set once. A job not due is skipped by both.
 - A new instance (a restart) does not run a job that finished within its period.
-- A run longer than a role-level `idle_in_transaction_session_timeout` set for the test still
-  records its finish (the `SET LOCAL`s work).
+- A run longer than a 1 s `idle_in_transaction_session_timeout` and a 1 s `transaction_timeout`
+  still records its finish (the `SET LOCAL`s work). The timeouts are set only on that test
+  instance's pool (`PgConnectOptions::options`), never on the shared role, so other tests in
+  the binary are not affected.
 - A run whose lock connection is killed mid-run (`pg_terminate_backend` from the admin
   connection) is aborted at the next heartbeat; the row is unchanged; the other instance runs
   the job at its next attempt.
