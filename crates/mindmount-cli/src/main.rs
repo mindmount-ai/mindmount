@@ -34,40 +34,27 @@ enum Command {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Command::Api(command) = &cli.command
-        && let Err(message) = command.check_usage()
-    {
-        Cli::command()
-            .error(clap::error::ErrorKind::ArgumentConflict, message)
-            .exit();
-    }
-    #[cfg(target_os = "linux")]
-    if let Command::Mount(args) = &cli.command {
-        let settings = match mount::read_settings(args.config.as_deref()) {
-            Ok(settings) => settings,
-            Err(error) => return local_outcome(Err(error)),
-        };
-        logging::init(args.is_quiet(&settings));
-        return run_mount(cli, settings).await;
-    }
-    logging::init(false);
-    run(cli).await
-}
-
-async fn run(cli: Cli) -> ExitCode {
     match cli.command {
-        Command::Api(command) => respond(command, &cli.connection, cli.json).await,
+        Command::Api(command) => {
+            if let Err(message) = command.check_usage() {
+                Cli::command()
+                    .error(clap::error::ErrorKind::ArgumentConflict, message)
+                    .exit();
+            }
+            logging::init(false);
+            respond(command, &cli.connection, cli.json).await
+        }
         #[cfg(target_os = "linux")]
-        Command::Mount(_) => unreachable!("mount is run by run_mount"),
+        Command::Mount(args) => {
+            // Settings come first: `--quiet` can also be set in the config file.
+            let settings = match mount::read_settings(args.config.as_deref()) {
+                Ok(settings) => settings,
+                Err(error) => return local_outcome(Err(error)),
+            };
+            logging::init(args.is_quiet(&settings));
+            local_outcome(args.run(&cli.connection, settings).await)
+        }
     }
-}
-
-#[cfg(target_os = "linux")]
-async fn run_mount(cli: Cli, settings: mindmount_mount::MountSettings) -> ExitCode {
-    let Command::Mount(args) = cli.command else {
-        unreachable!("run_mount is only called for mount");
-    };
-    local_outcome(args.run(&cli.connection, settings).await)
 }
 
 /// An API command. Only this path builds a client: building one needs CA certificates, and
