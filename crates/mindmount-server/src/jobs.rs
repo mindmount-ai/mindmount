@@ -348,8 +348,13 @@ async fn attempt(state: &AppState, job: &Job) -> AppResult<JobOutcome> {
     }
 
     // Its own task, so a panic ends the run, not the loop.
-    let run = (job.run)(state.clone()).instrument(tracing::Span::current());
-    let ran = AbortOnDropHandle::new(tokio::spawn(run)).await;
+    let span = tracing::Span::current();
+    let run = job.run.clone();
+    let run_state = state.clone();
+    let ran = AbortOnDropHandle::new(tokio::spawn(
+        async move { run(run_state).await }.instrument(span),
+    ))
+    .await;
     match ran {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {

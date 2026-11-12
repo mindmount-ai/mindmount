@@ -21,6 +21,15 @@ pub enum ConfigError {
     ZeroJobInterval,
     #[error("jobs.orphan_sweep_interval_secs must be at least 1")]
     ZeroOrphanSweepInterval,
+    /// Write-batch checks items against the ceiling before it takes any lock, so a default above
+    /// it would refuse items the tenant's effective limit allows.
+    #[error(
+        "limits.inline_max_bytes ({inline_max_bytes}) must not exceed limits.max_inline_setting ({max_inline_setting})"
+    )]
+    InlineDefaultAboveCeiling {
+        inline_max_bytes: usize,
+        max_inline_setting: usize,
+    },
     #[error("limits.db_max_connections must be at least 3 when jobs.enabled is true")]
     TooFewConnectionsForJobs,
     #[error("blobs.prefix {0:?} must be one or more '/'-separated segments of [A-Za-z0-9._-]")]
@@ -566,7 +575,14 @@ impl TenantDefaults {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
-        require_positive(&self.positive_limits())
+        require_positive(&self.positive_limits())?;
+        if self.inline_max_bytes > self.max_inline_setting {
+            return Err(ConfigError::InlineDefaultAboveCeiling {
+                inline_max_bytes: self.inline_max_bytes,
+                max_inline_setting: self.max_inline_setting,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -989,6 +1005,30 @@ mod tests {
             });
         }
         assert!(Limits::default().validate().is_ok());
+    }
+
+    #[test]
+    fn an_inline_default_above_the_ceiling_is_rejected() {
+        for (inline, ceiling, accepted) in [("2000", "1000", false), ("1000", "1000", true)] {
+            Jail::expect_with(|jail| {
+                jail.create_file("mindmount.toml", MINIMAL)?;
+                jail.set_env("MINDMOUNT_LIMITS__INLINE_MAX_BYTES", inline);
+                jail.set_env("MINDMOUNT_LIMITS__MAX_INLINE_SETTING", ceiling);
+                let loaded = Config::load(Some(Path::new("mindmount.toml")));
+                if accepted {
+                    loaded?;
+                } else {
+                    let error = loaded.expect_err("a default above the ceiling is rejected");
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("limits.inline_max_bytes")
+                            && message.contains("limits.max_inline_setting"),
+                        "{message}"
+                    );
+                }
+                Ok(())
+            });
+        }
     }
 
     #[test]

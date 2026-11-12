@@ -95,7 +95,8 @@ pub async fn get_stored(
     Ok((settings, value))
 }
 
-/// Validates and stores `settings`, and logs who changed them. Nothing is cached, so the next request on any instance reads them.
+/// Validates and stores `settings`, and logs who changed them. Nothing is cached, so the next
+/// request on any instance reads them.
 /// With `swap_from`, the row is updated only while it still holds that JSON, in the same
 /// statement, so another admin's change between the caller's read and this write is never
 /// overwritten: `412 version_conflict` instead.
