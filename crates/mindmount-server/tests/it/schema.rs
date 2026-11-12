@@ -223,16 +223,29 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
     let bytes = Some(b"\xff".as_slice());
     let blob = Some(blob.as_slice());
 
+    // Postgres tests check constraints in name order, so a row breaking two names the first.
     let refused_files = [
-        ("/text-and-bytes", (text, bytes, None)),
-        ("/text-and-blob", (text, None, blob)),
-        ("/bytes-and-blob", (None, bytes, blob)),
-        ("/all-three", (text, bytes, blob)),
-        ("/none", (None, None, None)),
+        (
+            "/text-and-bytes",
+            (text, bytes, None),
+            "nodes_file_text_is_alone",
+        ),
+        (
+            "/text-and-blob",
+            (text, None, blob),
+            "nodes_file_text_is_alone",
+        ),
+        (
+            "/bytes-and-blob",
+            (None, bytes, blob),
+            "nodes_file_has_content",
+        ),
+        ("/all-three", (text, bytes, blob), "nodes_file_has_content"),
+        ("/none", (None, None, None), "nodes_file_has_content"),
     ];
-    for (path, storage) in refused_files {
+    for (path, storage, constraint) in refused_files {
         let result = insert_with_storage(&owner, tenant, root, "file", path, storage).await;
-        assert_eq!(violated_constraint(result), "nodes_file_content", "{path}");
+        assert_eq!(violated_constraint(result), constraint, "{path}");
     }
     let stored_files = [
         ("/text", (text, None, None)),
@@ -244,6 +257,17 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
             .await
             .unwrap_or_else(|error| panic!("{path}: {error}"));
     }
+    let wrong_size = sqlx::query(
+        "UPDATE nodes SET size_bytes = size_bytes + 1 WHERE tenant_id = $1 AND path = '/text'",
+    )
+    .bind(tenant)
+    .execute(&owner)
+    .await;
+    assert_eq!(
+        violated_constraint(wrong_size),
+        "nodes_text_content_matches_size",
+        "text that is the content has the file's size"
+    );
 
     let refused_others = [
         (

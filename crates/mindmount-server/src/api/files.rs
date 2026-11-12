@@ -32,7 +32,7 @@ use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
 use crate::store::blob_rows::blob_object_key;
 use crate::store::external_key::validate_external_key;
-use crate::store::files::{delete_file, read_inline_content};
+use crate::store::files::{InlineContent, delete_file, read_inline_content};
 use crate::store::history::{SnapshotRow, visible_snapshot};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::ids::{Sha256, TenantId};
@@ -160,7 +160,7 @@ where
     .await?;
     let uploaded = match &ingested.stored {
         Stored::Blob(key) => Some(key.clone()),
-        Stored::Inline { .. } => None,
+        Stored::Text(_) | Stored::Bytes(_) => None,
     };
     let write = WriteRequest {
         path,
@@ -652,13 +652,10 @@ async fn load_for_append(
         return Err(AppError::changed_since_read());
     }
     let content = match &node.blob_sha256 {
-        None => {
-            let current = read_inline_content(&mut tx, op.tenant, node.id).await?;
-            Stored::Inline {
-                is_text: current.is_text(),
-                bytes: Bytes::from(current.into_bytes()),
-            }
-        }
+        None => match read_inline_content(&mut tx, op.tenant, node.id).await? {
+            InlineContent::Text(text) => Stored::Text(text),
+            InlineContent::Bytes(bytes) => Stored::Bytes(Bytes::from(bytes)),
+        },
         Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),
     };
     tx.rollback().await?;
@@ -672,7 +669,8 @@ fn current_content_stream(
     content: Stored,
 ) -> BoxStream<'static, AppResult<Bytes>> {
     match content {
-        Stored::Inline { bytes, .. } => stream::once(async move { Ok(bytes) }).boxed(),
+        Stored::Text(text) => stream::once(async move { Ok(Bytes::from(text)) }).boxed(),
+        Stored::Bytes(bytes) => stream::once(async move { Ok(bytes) }).boxed(),
         Stored::Blob(key) => {
             let blobs = state.blobs.clone();
             stream::once(async move {

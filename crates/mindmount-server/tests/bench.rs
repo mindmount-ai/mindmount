@@ -39,7 +39,7 @@ const TENANT: &str = "(SELECT $1::uuid AS t)";
 const NEIGHBOUR_TENANTS: &str =
     "(SELECT tenant_id AS t FROM nodes WHERE tenant_id <> $1 AND path = '/')";
 
-/// `files` inline files of 1,320 bytes per tenant in `tenants` (a subquery with column `t`),
+/// `files` inline files of about 1,320 bytes per tenant in `tenants` (a subquery with column `t`),
 /// five per folder under `/kb/companies`; every 500th one contains "pricing tiers".
 fn seed_files_sql(tenants: &str, files: i64) -> String {
     format!(
@@ -47,10 +47,10 @@ fn seed_files_sql(tenants: &str, files: i64) -> String {
                             content_sha256, size_bytes, created_by, modified_by)
          SELECT st.t, '/kb/companies/c' || (i / 5) || '/doc' || i || '.md', 'file',
                 (SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/'),
-                repeat(md5(i::text) || ' ', 40)
-                    || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END,
-                sha256(int8send(i)), 1320, 's', 's'
-         FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
+                f.body, sha256(int8send(i)), octet_length(f.body), 's', 's'
+         FROM {tenants} st CROSS JOIN generate_series(1, {files}) i
+              CROSS JOIN LATERAL (SELECT repeat(md5(i::text) || ' ', 40)
+                  || CASE WHEN i % 500 = 0 THEN ' pricing tiers ' ELSE '' END AS body) f"
     )
 }
 

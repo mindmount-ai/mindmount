@@ -175,7 +175,7 @@ async fn small_utf8_is_stored_in_postgres_as_text() {
     let result = ingest_small(data).await;
     assert!(matches!(
         result.stored,
-        Stored::Inline { ref bytes, is_text: true } if bytes.as_ref() == data
+        Stored::Text(ref text) if text.as_bytes() == data
     ));
     assert_eq!(result.sha256, Sha256::of(data));
     assert_eq!(result.size, data.len() as u64);
@@ -188,7 +188,7 @@ async fn small_bytes_with_nul_are_stored_in_postgres_as_binary() {
     assert!(
         matches!(
             result.stored,
-            Stored::Inline { ref bytes, is_text: false } if bytes.as_ref() == data
+            Stored::Bytes(ref bytes) if bytes.as_ref() == data
         ),
         "{:?}",
         result.stored
@@ -204,7 +204,7 @@ async fn small_invalid_utf8_is_stored_in_postgres_as_binary() {
     assert!(
         matches!(
             result.stored,
-            Stored::Inline { ref bytes, is_text: false } if bytes.as_ref() == data
+            Stored::Bytes(ref bytes) if bytes.as_ref() == data
         ),
         "{:?}",
         result.stored
@@ -216,7 +216,7 @@ async fn small_invalid_utf8_is_stored_in_postgres_as_binary() {
 async fn an_empty_body_is_text() {
     let result = ingest_small(b"").await;
     assert!(
-        matches!(result.stored, Stored::Inline { ref bytes, is_text: true } if bytes.is_empty()),
+        matches!(result.stored, Stored::Text(ref text) if text.is_empty()),
         "{:?}",
         result.stored
     );

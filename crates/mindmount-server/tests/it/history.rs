@@ -653,6 +653,16 @@ async fn deleted_files_are_found_by_node_id_and_restored() {
         "text/markdown"
     );
     assert_eq!(back.text().await.unwrap(), "precious");
+    let stored = common::stored_content(&app, "/kept/back.md").await;
+    assert_eq!(
+        (
+            stored.text.as_deref(),
+            stored.bytes,
+            stored.in_object_storage
+        ),
+        (Some("precious"), None, false),
+        "the restore re-derives text from the bytes"
+    );
     assert!(ops(&changes(app.root(), "/kept/back.md", false).await).contains(&"restore"));
 }
 

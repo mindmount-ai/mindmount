@@ -294,16 +294,6 @@ impl StoredContent<'_> {
     }
 }
 
-/// The Postgres column for inline content: `content_text` for text, `content_bytes` for
-/// anything else. Bytes the upload rule found to be text are valid UTF-8, so the check here
-/// only turns them into a `&str`.
-fn inline_columns(bytes: &[u8], is_text: bool) -> (Option<&str>, Option<&[u8]>) {
-    match std::str::from_utf8(bytes) {
-        Ok(text) if is_text => (Some(text), None),
-        _ => (None, Some(bytes)),
-    }
-}
-
 /// Claims the blob of blob content (an identical existing blob wins); inline content needs
 /// nothing stored yet.
 async fn store_content<'a>(
@@ -315,10 +305,8 @@ async fn store_content<'a>(
     let size = i64::try_from(content.size)
         .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
     let (text, binary, blob_sha, orphaned_upload) = match &content.stored {
-        Stored::Inline { bytes, is_text } => {
-            let (text, binary) = inline_columns(bytes, *is_text);
-            (text, binary, None, None)
-        }
+        Stored::Text(text) => (Some(text.as_str()), None, None, None),
+        Stored::Bytes(bytes) => (None, Some(bytes.as_ref()), None, None),
         Stored::Blob(uploaded) => {
             let used = claim_blob(conn, tenant, &sha, uploaded, size).await?;
             let orphan = (used != *uploaded).then(|| uploaded.clone());

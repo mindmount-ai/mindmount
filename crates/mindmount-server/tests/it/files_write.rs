@@ -1,6 +1,6 @@
 use crate::common;
 
-use mindmount_proto::api::{GrepLine, GrepOutput, GrepRequest};
+use mindmount_proto::api::{GrepLine, GrepOutput, GrepRequest, TenantSettings};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::Version;
 use mindmount_proto::wire::{
@@ -252,16 +252,40 @@ async fn grep_root(app: &TestApp, pattern: &str) -> (Vec<String>, u64) {
     (paths, skipped.expect("grep ends with a summary"))
 }
 
+/// The storage column a write is expected to land in.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Column {
+    Text,
+    Bytes,
+    Blob,
+}
+
 #[tokio::test]
 async fn the_storage_column_follows_each_write() {
+    const INLINE_LIMIT: usize = 16;
     let app = TestApp::spawn().await;
+    let settings = TenantSettings {
+        inline_max_bytes: Some(INLINE_LIMIT),
+        ..Default::default()
+    };
+    let saved = app
+        .root()
+        .request(Method::PUT, "/v1/tenant/settings")
+        .json(&settings)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 200);
     let binary_needle = [0xff, b'n', b'e', b'e', b'd', b'l', b'e'];
-    let writes: [(&[u8], bool); 3] = [
-        (b"needle", true),
-        (&binary_needle, false),
-        (b"needle", true),
+    let large_needle = format!("needle{}", "x".repeat(INLINE_LIMIT));
+    let writes: [(&[u8], Column); 5] = [
+        (b"needle", Column::Text),
+        (&binary_needle, Column::Bytes),
+        (b"needle", Column::Text),
+        (large_needle.as_bytes(), Column::Blob),
+        (b"needle", Column::Text),
     ];
-    for (body, is_text) in writes {
+    for (body, column) in writes {
         let response = app
             .root()
             .request(Method::PUT, &Actor::file_url("/k.dat"))
@@ -271,20 +295,28 @@ async fn the_storage_column_follows_each_write() {
             .unwrap();
         assert!(response.status().is_success());
         let stored = common::stored_content(&app, "/k.dat").await;
-        assert!(!stored.in_object_storage);
-        if is_text {
-            assert_eq!(stored.text.as_deref().map(str::as_bytes), Some(body));
-            assert_eq!(stored.bytes, None, "a text write clears content_bytes");
-        } else {
-            assert_eq!(stored.bytes.as_deref(), Some(body));
-            assert_eq!(stored.text, None, "a binary write clears content_text");
+        let in_text = stored.text.as_deref().map(str::as_bytes);
+        let in_bytes = stored.bytes.as_deref();
+        match column {
+            Column::Text => assert_eq!(
+                (in_text, in_bytes, stored.in_object_storage),
+                (Some(body), None, false)
+            ),
+            Column::Bytes => assert_eq!(
+                (in_text, in_bytes, stored.in_object_storage),
+                (None, Some(body), false)
+            ),
+            Column::Blob => assert_eq!(
+                (in_text, in_bytes, stored.in_object_storage),
+                (None, None, true)
+            ),
         }
-        let expected = if is_text {
+        let expected = if column == Column::Text {
             (vec!["/k.dat".to_owned()], 0)
         } else {
             (vec![], 1)
         };
-        assert_eq!(grep_root(&app, "needle").await, expected);
+        assert_eq!(grep_root(&app, "needle").await, expected, "{column:?}");
     }
 }
 

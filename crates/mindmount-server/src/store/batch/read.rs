@@ -17,6 +17,7 @@ use crate::store::access::{Access, Need, Perm, check_requested_path};
 use crate::store::budget::{
     BudgetOutcome, limit_statement_time, ran_out_of_time, search_deadline, within_budget,
 };
+use crate::store::files::TEXT_CONTENT_SQL;
 use crate::store::ids::TenantId;
 use crate::store::ndjson::line_bytes;
 use crate::store::node::{NODE_COLUMNS, NODE_FROM, NodeRow};
@@ -213,17 +214,17 @@ async fn readable_file(
     Ok((file.clone(), perm))
 }
 
-/// Byte lengths of the text contents in Postgres among `ids`; a file whose content is not
-/// text in Postgres has none.
+/// Byte lengths of the text contents in Postgres among `ids` (`TEXT_CONTENT_SQL`); a file
+/// whose content is not text in Postgres has none.
 async fn inline_lengths(
     conn: &mut PgConnection,
     tenant: TenantId,
     ids: &[NodeId],
 ) -> AppResult<HashMap<NodeId, usize>> {
-    let rows: Vec<(NodeId, i32)> = sqlx::query_as(
-        "SELECT id, octet_length(content_text) FROM nodes
-         WHERE tenant_id = $1 AND id = ANY($2) AND content_text IS NOT NULL",
-    )
+    let rows: Vec<(NodeId, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT n.id, octet_length({TEXT_CONTENT_SQL}) FROM nodes n
+         WHERE n.tenant_id = $1 AND n.id = ANY($2) AND {TEXT_CONTENT_SQL} IS NOT NULL"
+    )))
     .bind(tenant)
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -235,16 +236,16 @@ async fn inline_lengths(
         .collect())
 }
 
-/// The text contents in Postgres among `ids`.
+/// The text contents in Postgres among `ids` (`TEXT_CONTENT_SQL`).
 async fn inline_contents(
     conn: &mut PgConnection,
     tenant: TenantId,
     ids: &[NodeId],
 ) -> AppResult<HashMap<NodeId, String>> {
-    let rows: Vec<(NodeId, String)> = sqlx::query_as(
-        "SELECT id, content_text FROM nodes
-         WHERE tenant_id = $1 AND id = ANY($2) AND content_text IS NOT NULL",
-    )
+    let rows: Vec<(NodeId, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT n.id, {TEXT_CONTENT_SQL} FROM nodes n
+         WHERE n.tenant_id = $1 AND n.id = ANY($2) AND {TEXT_CONTENT_SQL} IS NOT NULL"
+    )))
     .bind(tenant)
     .bind(ids)
     .fetch_all(&mut *conn)
@@ -487,7 +488,7 @@ async fn read_prefix(
         }
         let page = sqlx::query_as::<_, PrefixRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {NODE_COLUMNS},
-                    octet_length(n.content_text) AS text_length
+                    octet_length({TEXT_CONTENT_SQL}) AS text_length
              FROM {NODE_FROM}
              WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = ANY($6)
                AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))

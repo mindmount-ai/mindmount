@@ -6,7 +6,6 @@ use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 
-use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -23,7 +22,7 @@ use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
-use crate::ingest::{Ingested, Stored, is_text};
+use crate::ingest::{Ingested, Stored};
 use crate::store::ids::{Sha256, TenantId};
 use crate::store::operation::Operation;
 
@@ -510,10 +509,7 @@ pub async fn restore(
     };
     // A snapshot keeps only the bytes: the upload rule decides again whether they are text.
     let stored = match (snapshot.content.take(), &snapshot.blob_sha256) {
-        (Some(bytes), _) => Stored::Inline {
-            is_text: is_text(&bytes),
-            bytes: Bytes::from(bytes),
-        },
+        (Some(bytes), _) => Stored::inline(bytes),
         (None, Some(sha)) => Stored::Blob(touch_snapshot_blob(&mut tx, op.tenant, sha).await?),
         (None, None) => return Err(AppError::internal("snapshot has no content")),
     };

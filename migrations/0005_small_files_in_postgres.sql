@@ -10,10 +10,15 @@
 --
 -- The read rule serves content_text as the file's bytes only when content_bytes and
 -- blob_sha256 are both NULL, so content_text must be the file's content exactly in that case.
--- For now the check below is strict: a file sets exactly one of the three. The extraction work
--- will relax it to allow content_text beside content_bytes or blob_sha256, and must keep
--- "content_text is the content only when content_bytes and blob_sha256 are both NULL" true,
--- or the read rule would serve extracted text as the file.
+-- Three checks keep that true:
+--   nodes_file_has_content           a file has content_bytes or blob_sha256 (not both), or
+--                                    content_text alone. Lasting.
+--   nodes_text_content_matches_size  text that is the file's content has exactly the file's
+--                                    size, so extracted text cannot pose as content. Lasting.
+--   nodes_file_text_is_alone         content_text is never set beside content_bytes or
+--                                    blob_sha256. The extraction work drops only this one, to
+--                                    store extracted text beside the original bytes.
+-- The read rule depends on the two lasting checks.
 --
 -- Snapshots keep a version's original bytes, text or binary, in content (BYTEA); restore
 -- re-derives text or binary from the bytes with the upload rule.
@@ -39,8 +44,14 @@ ALTER TABLE nodes
         AND traverse IS NOT NULL AND snapshots IS NULL)),
     ADD CONSTRAINT nodes_dir_shape CHECK (kind <> 'dir' OR (target_id IS NULL
         AND traverse IS NULL)),
-    ADD CONSTRAINT nodes_file_content CHECK (kind <> 'file'
-        OR num_nonnulls(content_text, content_bytes, blob_sha256) = 1),
+    ADD CONSTRAINT nodes_file_has_content CHECK (kind <> 'file'
+        OR (num_nonnulls(content_bytes, blob_sha256) <= 1
+            AND num_nonnulls(content_text, content_bytes, blob_sha256) >= 1)),
+    ADD CONSTRAINT nodes_file_text_is_alone CHECK (kind <> 'file' OR content_text IS NULL
+        OR num_nonnulls(content_bytes, blob_sha256) = 0),
+    ADD CONSTRAINT nodes_text_content_matches_size CHECK (kind <> 'file'
+        OR content_bytes IS NOT NULL OR blob_sha256 IS NOT NULL
+        OR octet_length(content_text) = size_bytes),
     ADD CONSTRAINT nodes_link_has_no_content CHECK (kind <> 'link'
         OR num_nonnulls(content_text, content_bytes, blob_sha256) = 0),
     ADD CONSTRAINT nodes_dir_has_no_content CHECK (kind <> 'dir'

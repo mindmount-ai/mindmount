@@ -20,6 +20,13 @@ use crate::store::operation::Operation;
 pub const READ_CONTENT_SQL: &str =
     "SELECT content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
 
+/// The file's content when it is text, as opposed to its searchable text: by the read rule,
+/// `content_text` is the content only when `content_bytes` and `blob_sha256` are both `NULL`.
+/// `NULL` for any other row, so text extracted from a document never passes as its content.
+/// Reads `n`, the `nodes` row.
+pub const TEXT_CONTENT_SQL: &str =
+    "CASE WHEN n.content_bytes IS NULL AND n.blob_sha256 IS NULL THEN n.content_text END";
+
 /// A file's content kept in Postgres: the original bytes of a binary file, or the text of a
 /// text file.
 #[derive(Debug)]
@@ -29,10 +36,6 @@ pub enum InlineContent {
 }
 
 impl InlineContent {
-    pub fn is_text(&self) -> bool {
-        matches!(self, Self::Text(_))
-    }
-
     pub fn into_bytes(self) -> Vec<u8> {
         match self {
             Self::Bytes(bytes) => bytes,
