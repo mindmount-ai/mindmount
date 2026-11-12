@@ -1,7 +1,7 @@
 # Speed, make it fast: design
 
-**Status:** designed with the owner proxy in a brainstorming session, 2026-11-12. The owner
-said not to wait for his approval of the spec; choices that need him are listed under "Needs
+**Status:** designed in a brainstorming session with the owner proxy (an agent that answers
+as the owner would), 2026-11-12. The owner said not to wait for his approval of the spec; choices that need him are listed under "Needs
 your call" in the issue's decisions comment, each with the default this spec uses.
 **Source:** initiative note `docs/product/initiatives/3-speed-fast.md` (local, not in the
 repository). Its decisions 1–14 and "done when" were agreed with the owner on 2026-11-12 and are
@@ -49,7 +49,7 @@ What exists at `15a2eda`:
   1,000 items or 50 MB, no idempotency key, no deletes. No CLI command uses it; the client
   (`endpoints/batch.rs`), the server bench, mount tests and mount-e2e helpers do.
 - **Mount saves** (`crates/mindmount-mount/src/core/write/`): `flush` (each `close`) uploads a
-  written file under its InodeLock and returns the error to `close()`; a file only created or
+  written file under its mount file lock and returns the error to `close()`; a file only created or
   truncated is saved at its last `release`; `release` discards any other dirty buffer.
   `unlink` stats (or uses a fresh record) and sends `DELETE` with `If-Match`. Each upload,
   delete and move carries an `Idempotency-Key`; a key whose outcome is unknown is kept and
@@ -63,7 +63,7 @@ What exists at `15a2eda`:
 - **Default rejected names** (`names.rs`): `node_modules`, `.venv`, `venv`, `__pycache__`,
   `.git`, `target`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.cache`, `*.swp`, `*.swo`, `*~`,
   `.#*`, `4913`. The bench mount config allows all but the editor names.
-- **The tenant's small-file limit** (`inline_max_bytes`, 256 KiB default, ceiling
+- **The tenant's inline limit** (`inline_max_bytes`, 256 KiB default, ceiling
   `max_inline_setting` 1 MiB) is readable only by admins (`GET /v1/tenant/settings`).
 - **The mount implements no `fsyncdir`**; `fsync` and `flush` of a read handle return success
   with no request (`release.rs` `save_handle`).
@@ -146,17 +146,33 @@ Decided in the design session (owner proxy):
 23. **The gate reads the step's wall time with a sync at its end.** Every timed step, on both
     sides, ends with `sync <marker file>`: an fsync, which makes the mount send its queue and
     wait (decision 6). The marker is an empty file the suite creates untimed at the root of each
-    place, outside anything a step deletes. At `15a2eda` an fsync of a clean read handle sends
-    no request, so the same harness runs the "before". The settle time stays in the report as a
+    benchmark profile and of local disk, outside anything a step deletes. At `15a2eda` an fsync
+    of a clean read handle sends no save (only the open's lookup, if its record is stale), so the same harness runs the
+    "before". The time until the counts settled stays in the report as a
     check. The live request count is left out: "starting <step>" is the sign of life asked for.
 24. **Server per-request work is three items:** one round trip to open a tenant transaction
     (and no pool ping before each request); a single `PUT` with a declared length within the
-    small-file ceiling skips the read-only preflight; the carrier index and the folder-move fix.
+    inline-limit ceiling skips the read-only preflight; the carrier index and the folder-move fix.
     Further server work comes only where the "after" run shows the time goes, as a follow-up
     issue per missed scenario.
 25. **Order of work:** glossary; harness and the "before" run; server per-request work; the
     batch endpoint (with `write-batch` removed in the same step); the mount; docs, the "after"
     run in all three profiles, the `.git` default and the follow-up issues.
+
+From the spec reviews (a fresh reviewer against the code, and the owner proxy):
+
+26. **The queue is what this mount shows.** A queued delete hides its name from every check
+    the mount makes (lookup, `mkdir`, `create`, `rename`, `unlink`); `rmdir` of a folder whose
+    listed entries this mount all removed answers locally and sends nothing. Without this,
+    `rm -rf node_modules` fails with `ENOTEMPTY` and `rm -rf x; mkdir x` with `EEXIST`.
+27. **A merged entry keeps its first condition** (section 5 table), so `rm f; echo x > f` saves
+    a new version instead of a false `ESTALE`.
+28. **Lock order changes.** The sender holds a file's mount file lock only to copy and to apply,
+    never across the send, and takes no path pass; a rename sends the queue and waits after it
+    registers its root and before it takes locks; `unlink` takes a path pass; every wait holds
+    no lock. The mount spec's Concurrency model rules 1 and 3 are amended.
+29. **Shutdown sends the queue first**; a whole batch refused with `400` or `413` falls back to
+    single requests under the same keys; the batch handler applies concealment per item.
 
 ## Design
 
@@ -177,12 +193,12 @@ Added to `docs/glossary.md` first:
   `steps.mjs --profiles`, or `real-s3`, which still needs `BENCH_S3_BUCKET`). It combines with
   `--smoke`. An unknown name exits 2 with the list. The header records the profiles a run
   measured; `compare` shows only profiles both runs have.
-- `run-suite.sh` prints `starting <place> / <group> / <step>` before each timed command.
-- Before its groups, the suite creates an empty file `.bench-sync` at the place's root (local
-  disk and each profile), untimed. Each timed step runs its command and then `sync
+- `run-suite.sh` prints `starting <local disk or profile> / <group> / <step>` before each timed command.
+- Before its groups, the suite creates an empty file `.bench-sync` at the root of local disk and
+  of each benchmark profile, untimed. Each timed step runs its command and then `sync
   <root>/.bench-sync`; the step's time covers both. The report notes "each step ends with a
-  sync" and why. A step whose settle time exceeds its wall time by more than one settle interval
-  is flagged: work left the mount after the sync.
+  sync" and why. A step whose time until the counts settled exceeds its wall time by more than one
+  settle interval (500 ms) is flagged: work left the mount after the sync.
 - The README describes `--profile`, the sync, and that before and after come from the same
   harness.
 - Checked with `run.sh --smoke` at the harness commit (still `15a2eda`'s product code), then
@@ -193,7 +209,9 @@ Added to `docs/glossary.md` first:
 1. **Open a tenant transaction in one round trip.** `Db::tenant_tx` and `tenant_read_tx` send
    `BEGIN [ISOLATION LEVEL REPEATABLE READ, READ ONLY]; SELECT set_config('mindmount.tenant',
    '<uuid>', true)` as one statement string (`begin_with`). The tenant id is formatted into the
-   SQL, which is safe only because `TenantId` prints a hyphenated UUID. The pool stops pinging a
+   SQL, which is safe only because `TenantId` prints a hyphenated UUID: the function that builds
+   the statement takes a `TenantId`, never a string, so the rule lives in its type. The
+   connect options keep `extra_float_digits(None)` (PgBouncer, `db.rs`). The pool stops pinging a
    connection before handing it out (`test_before_acquire(false)`): a connection that died while
    idle fails the opening statement, which is sent once more on another connection, since
    nothing of the request has run yet. A second loss is the request's error.
@@ -201,7 +219,9 @@ Added to `docs/glossary.md` first:
    ceiling `max_inline_setting`, `put_file` skips `preflight_write`: it reads the body into
    memory, then the write transaction reads the tenant settings and, if the body is within the
    tenant's `inline_max_bytes`, stores it inline. A body over the tenant's limit (a tenant whose
-   limit is below the ceiling) is uploaded to S3 from memory and committed by the normal path.
+   limit is below the ceiling) rolls that transaction back; the body is then uploaded to S3
+   from memory, and `commit_write` runs again, reading the settings again: no S3 call ever runs
+   while path locks are held.
    Every check that the preflight ran still runs inside the write transaction, under the locks,
    with the same errors. A `PUT` without a length, or over the ceiling, keeps its preflight.
 3. **Carrier index**: a new migration `0007_nodes_carrier_index.sql`, `CREATE INDEX
@@ -222,7 +242,7 @@ says how), and `cargo test -p mindmount-server --test query_plans` runs because 
   | Field | `put` | `delete` | Meaning |
   |---|---|---|---|
   | `op` | `"put"` | `"delete"` | |
-  | `path` | yes | yes | requested path; links on the way are followed as by `PUT` / `DELETE` |
+  | `path` | yes | yes | requested path; links on the way are followed; a link at the path is followed by a put (as `PUT`) and refused for a delete with 400 (as `DELETE`) |
   | `body` | yes | — | the name of this put's body part |
   | `if_match` | optional | optional | an ETag, as the `If-Match` header |
   | `if_none_match` | optional | — | only `"*"`: the file must not exist; never with `if_match` |
@@ -233,9 +253,10 @@ says how), and `cargo test -p mindmount-server --test query_plans` runs because 
 - Refused whole with 400, before any database work: no `items` part or bad JSON; an empty list;
   a put whose part is missing; a part no item names; a part name used twice; `if_match` with
   `if_none_match`; the same path twice; a path at or above another item's path; the root.
-  Refused whole with 413: more than `batch_max_items` (1,000) items, or a request body over
-  `batch_max_bytes` (64 MiB); a body over the ceiling `max_inline_setting` is also refused whole.
-  A token path check (`check_requested_path`) failure is the item's own result.
+  Refused whole with 413: more than `batch_max_items` (1,000) items, or put bodies that add up
+  to more than `batch_max_bytes` (64 MiB); the request as a whole may add up to 8 MiB more for
+  the `items` part and part headers. A put body over the tenant's inline limit is that item's
+  own `too_large`, whatever its size. A token path check (`check_requested_path`) failure is the item's own result.
 
 **Response:** 200 whenever the batch was read, JSON:
 
@@ -248,19 +269,24 @@ says how), and `cargo test -p mindmount-server --test query_plans` runs because 
 
 One result per item, in request order. `status` is what the single-file route would answer
 (200 replaced, 201 created, 204 deleted, or its error status); `error` is the same error body,
-after the same concealment rule (an item the caller may not see answers as not found).
+after the same concealment rule (an item the caller may not see answers as not found). The
+handler applies that rule to each item itself, as the concealment middleware does for a single
+request (`answer_for_caller`); the batch response never carries an obstruction for the
+middleware.
 `inline_max_bytes` is the tenant's limit as read in this transaction.
 
 **Run** (one tenant transaction, opened in one round trip):
 
-1. Resolve every path, take the path locks in one sorted pass (exclusive on each physical
-   path, shared on its folders above), resolve again: the existing `LockBatch`.
+1. Resolve every path (a put follows a final link, a delete does not), take the path locks in
+   one sorted pass (exclusive on each physical path, shared on its folders above), resolve
+   again: the existing `LockBatch`, given each item's follow mode.
 2. In bulk: tenant settings, readable carriers, nodes below the new paths, write access per
    item, current versions (`FOR UPDATE`), recorded keys, external-key holders. An item that
    fails a check (access, a folder in the way, a precondition, a link where a file is
    expected, a put over the tenant's `inline_max_bytes`, a key clash, two items that reach one
    file through links) gets its error and is left out. An item whose key is recorded gets its
-   recorded result and is left out.
+   recorded result and is left out. (Unlike the single-file routes, which look a key up only after
+   a refusal, the batch looks all keys up first: one bulk read, the same result.)
 3. Under one savepoint, for the remaining items: delete the deleted nodes (and record the
    `unlink` of each link that pointed at them), update the replaced files, insert the new ones
    (each put stored by the upload rule: `content_text` or `content_bytes`), then one insert each
@@ -275,8 +301,11 @@ Each item is its own change in the audit log (`create`, `write` or `delete`), as
 A batch never touches S3: deletes leave blob removal to the sweep, as `DELETE` does today.
 
 **Limits:** the server config `limits.batch` replaces `write_batch_max_items` and
-`write_batch_max_bytes` with `batch_max_items` (1,000) and `batch_max_bytes` (64 MiB); the
-constants live in `mindmount-proto` so the mount and the server share them. The plan checks the
+`write_batch_max_bytes` with `batch_max_items` (1,000) and `batch_max_bytes` (64 MiB). Their
+defaults, and the default inline limit (256 KiB), are constants in `mindmount-proto`: the server
+config defaults to them, and the mount uses them as its caps and as its starting guess of the
+inline limit. Any `fs:write` caller now sees its tenant's inline limit in a batch answer; that is
+intended (it is no secret, and an oversized `PUT` shows it anyway). The plan checks the
 lock count of a 1,000-item batch of deep paths (about 5 advisory locks per item) against
 `max_locks_per_transaction` × `max_connections` in `postgres-profile.conf`, and times one
 1,000-item batch in the cloud-like stack.
@@ -284,7 +313,9 @@ lock count of a 1,000-item batch of deep paths (about 5 advisory locks per item)
 **Removed in the same change:** `/v1/write-batch`, `WriteBatchItem`, `WriteBatchRequest`,
 `WriteBatchResponse`, `Client::write_batch`, the route constant, its OpenAPI entries and config
 keys. Every user moves to `/v1/batch` and `Client::batch`: server tests and bench, mount tests,
-mount-e2e's `write_batch` helper. README sections that name `write-batch` are rewritten.
+mount-e2e's `write_batch` helper (`conftest.py`, `bench.py`, `test_behaviour.py`), the
+comment in `docker/mount-bench/postgres-profile.conf`. README sections that name `write-batch`
+are rewritten.
 
 **Client:** `Client::batch(items) -> BatchResponse`, items with their bodies as `Bytes`. A
 batch whose every item has a key is retried on transient failures like a keyed `PUT`; a batch
@@ -292,58 +323,120 @@ with an unkeyed item is sent again only when the server says it did not start.
 
 ### 5. Mount: group commit
 
-New settings (TOML `--config`, `MountSettings`): `group_commit_window_ms` (10) and
-`immediate_claim_names` (`["*.lock"]`). The batch caps come from `mindmount-proto`.
+New settings (TOML `--config`, `MountSettings`): `group_commit_window_ms` (10; 0 means no
+window: the sender sends as soon as no batch is in flight) and `immediate_claim_names`
+(`["*.lock"]`). The batch caps come from `mindmount-proto`.
 
-**What enters the queue** (one entry per path; a later entry for a path replaces the earlier):
+**What enters the queue.** The queue holds at most one entry per path.
 
 - A save at `flush` or `release` (today's rules for when a save happens are kept) of a
-  whole-file buffer at or under the known small-file limit, with no upload of unknown outcome
-  pending. A buffer over the limit, an append-only buffer, and a pending replay keep today's
-  direct upload.
-- An `unlink` of a server file: the mount checks it as today (a fresh record or one `stat`),
-  queues a `delete` with today's `If-Match` base, and hides the name at once (lookups answer
-  not found, listings leave it out). An `unlink` of a file whose first save is queued and not
-  yet sent drops the entry: no request at all. A delete of a file whose save is in flight is
-  queued and takes its base from that save's answer.
+  whole-file buffer within the known inline limit, with no upload of unknown outcome pending.
+  A buffer over the limit, an append-only buffer, and a pending replay keep today's direct
+  upload.
+- An `unlink` of a server file. The mount checks it as today (a fresh record or one `stat`),
+  then, at once: queues a `delete` with today's `If-Match` base, hides the name (section
+  "The queue in the mount's view"), orphans the inode (open handles keep their buffer, as
+  today) and applies its own change `Removed`. An `unlink` of a file whose first save is queued
+  and not yet sent drops that entry: no request at all.
 - An exclusive create whose name is not on the immediate-claim list (section 6).
 
-**The sender.** One task per mount. The window starts at the first entry; when it ends, or the
-queue reaches a cap, the sender takes the queue. For each put it copies the buffer under the
-file's InodeLock (a short hold per file) and notes the base and key; it sends the batch with no
-InodeLock held; then, per item, under the InodeLock, it applies the result as a direct save
-does today (new ETag, content cache, own change, `ESTALE` and a lost buffer on a conflict). A
-write made to the buffer during the send leaves the file dirty: it enters the queue again. One
-batch is in flight at a time; entries that arrive meanwhile wait for the next.
+**Merging entries.** A new entry for a path that has a queued entry replaces it and keeps the
+condition the first one was queued with:
 
-**Keys and lost answers.** Each item carries a key. After a lost answer (timeout, dropped
-connection, `5xx` after the client's retries) every item keeps its key and stays queued; the
-sender tries again with exponential backoff and a cap. Rule 4 holds item by item: a put is sent
-as its buffer is now, and an answer whose SHA-256 differs from what was sent is an older
-attempt's result, taken as the base for one more save.
+| Queued | New | Result |
+|---|---|---|
+| delete of a server file (base B) | put (the name was created again) | put with `If-Match: B`: a new version of that file |
+| put of a server file (base B) | delete | delete with `If-Match: B` |
+| put of a file not yet on the server | delete | both dropped; nothing is sent |
+| put that must not exist (exclusive create) | put | put that must not exist |
+| put | put | the newer buffer, the first condition |
+
+An entry for a path whose entry is in the batch in flight waits in the queue and takes its
+condition when the next batch is built: the in-flight result's new ETag for a put, "must not
+exist" after a delete that succeeded.
+
+**The queue in the mount's view.** Until its result is applied, a queued or in-flight entry is
+what this mount shows:
+
+- A queued delete hides its path: `lookup`, `getattr`, the "name is free" checks of `mkdir`,
+  `create` and `rename`, and `unlink` treat it as absent without a request, and listings leave
+  it out. The hide ends when the delete's result is applied: on success the server agrees; on a
+  failure the mount drops the hide and its record of the path, so the server's file shows again.
+- `rmdir` of a server folder answers locally when every entry of the folder's last listing
+  fetched by this mount (the `opendir` that `rm -r` does) is now removed by this mount (a queued or sent delete, or a folder removed this way). The folder
+  is forgotten, as `forget_vanished_folder` does, and hidden like a queued delete until the
+  deletes below it are applied. Nothing is sent: the implicit folder vanishes on the server when
+  its last file goes. Otherwise (an anchor, no such listing, or entries left), `rmdir` sends the
+  queue and waits, then runs today's check. Accepted: a file another client writes into the
+  folder meanwhile shows on the next listing.
+- A queued put's file is a pending create, or a server file with a dirty write state, as today.
+
+**The sender.** One task per mount; one batch in flight. The window starts at the first entry;
+when it ends, or the queue holds a full batch, the sender builds a batch from the queue in
+order. It ends the batch before an entry whose path is at, above or below a path already in it
+(that entry starts the next batch), so the server's nesting refusal never reaches a correct
+mount. For each put it takes the file's mount file lock, copies the buffer, reads its path and
+base, and lets go (a short hold per file). It sends the batch holding no lock. Then, per item,
+under that file's mount file lock only, it applies the result as a direct save does today (new
+ETag, content cache, own change; `ESTALE` and a lost buffer on a conflict). A write made to the
+buffer during the send leaves the file dirty, and its next `flush` queues it again. The sender
+never takes a path pass and never waits for a rename root.
+
+**Lock order** (amends the mount spec's "Lock order" and Concurrency model rules 1 and 3).
+
+- Concurrency model rule 1 changes: a file's upload is no longer one hold of its mount file
+  lock. A queued save holds it while its buffer is copied and while its result is applied, not
+  during the send. The file cannot change path in between, because of the next rule.
+- A rename registers its root, waits for the batch in flight, then sends the queue and waits
+  (holding only the root), and only then computes its lock set and takes mount file locks. While
+  the root is registered no entry at or below it can join the queue: a save takes a path pass
+  before it queues, and `unlink` now takes a path pass before its mount file lock too.
+- Every wait for the sender (`fsync`, a rename, an append, a truncate of a closed file,
+  `rmdir`, back-pressure) happens holding no mount file lock and no pass. A `flush` that finds
+  the queue full lets go of its lock and pass, waits for room, and starts again.
 
 **Waiting.** "Send the queue and wait" means: wait for the batch in flight, send what is queued
 at once, and wait for its answer. These do it before their own work: `fsync` (any handle,
 including a read handle, so `sync FILE` works), a rename or move, an append, a truncate of a
-closed file, and unmount (within `shutdown_flush_deadline`). `fsync` returns the error of its
-own file's item, if any.
+closed file, and `rmdir` when it cannot answer locally. After the wait, `fsync` saves directly
+what the queue does not take (a large or append buffer), as today, and returns its file's kept
+error, if any.
 
 **Holding the file.** A queued file's write state stays installed after its last `release`, so
 `stat`, `open` and reads on this mount see the buffer (decision 8). The sender uninstalls it once
-the result is applied and no handle is left. Its inode stays a pending create until its first
-save is applied.
+the result is applied and no handle is left. A pending create stays one until its first save is
+applied.
 
-**Back-pressure.** When the queue holds a full batch (1,000 entries or 64 MiB) while a batch is
-in flight, a `flush` or `release` that would add an entry waits for room.
+**Back-pressure.** When the queue holds a full batch (1,000 entries or 64 MiB of bodies) while a
+batch is in flight, a `flush` or `release` that would add an entry waits for room, as above.
 
-**Failures.** A rejected item writes a line to `/.mindmount/errors` (operation `save` or
-`delete`, path, error, detail, as today's lines). The error is kept for that path and returned
-once by the next `fsync` or `close` of it. A conflict (`412`) loses the buffer as today
-(`ESTALE`). A failed delete removes the local hide, so the server's file shows again; the mount
+**Keys and lost answers.** Each item carries a key, kept with its entry. After a lost answer
+(timeout, dropped connection, `5xx` after the client's retries) every item keeps its key and
+stays queued; waiters get the error (`EIO` or `ETIMEDOUT`, as a failed direct save today), and
+the sender tries again in the background with exponential backoff and a cap. Rule 4 holds item
+by item: a put is sent as its buffer is now, and an answer whose SHA-256 differs from what was
+sent is an older attempt's result, taken as the base for one more save. A key recorded by a
+batch item replays for a single `PUT` or `DELETE` with the same key and path, and the other way
+round (same operation names, same path matching).
+
+**A whole batch refused.** A `400` or `413` means a mount bug (the sender keeps batches valid):
+it is logged, and the items are sent as single-file requests under their own keys. A `401` or
+`403` fails every item as the single request would.
+
+**Failures of one item.** A rejected item writes a line to `/.mindmount/errors` (operation `save`
+or `delete`, path, error, detail, as today's lines). The error is kept on the file's inode and
+returned once by the next `fsync` or `close` of a handle opened before the failure. A conflict
+(`412`) loses the buffer as today (`ESTALE`). A failed delete ends the hide (above); the mount
 never claims the delete happened. A put rejected as `too_large` is sent at once as a single
 `PUT`, and its outcome is that `PUT`'s.
 
-**Status.** `/.mindmount/status` adds `queued: <entries>` and `batch in flight: <items or 0>`.
+**Unmount and shutdown.** `shutdown` first has the sender send the queue (one batch after
+another) within `shutdown_flush_deadline`, then saves directly, as today, the live writes the
+queue does not take. Entries it could not send are logged and counted as unsaved in its report.
+The mount spec's shutdown text says so.
+
+**Status.** `/.mindmount/status` adds `queued: <entries>` and `batch in flight: <items or 0>`;
+the README "Status folder" text names both.
 
 ### 6. Exclusive create and the immediate-claim list
 
@@ -351,8 +444,9 @@ never claims the delete happened. A put rejected as `too_large` is sent at once 
   locally, as a plain create is, and marked "must not exist". Its first save goes in the batch
   with `if_none_match: "*"`. A name that already exists elsewhere is found late: the item fails
   with `412`, the buffer is lost (`ESTALE` on the next `fsync` or `close`), and the line names
-  the exclusive create. A name the mount already knows exists is refused at once (`EEXIST`) by
-  the kernel's lookup, as today.
+  the exclusive create. The kernel looks the name up before it creates, so a name that
+  exists on the server is refused at once (`EEXIST`), as today; only a name created elsewhere
+  between that lookup and the save fails late.
 - A name on the immediate-claim list keeps today's path: an empty `PUT` with `If-None-Match:
   *` at once, `EEXIST` on `412`. Its content follows later through the queue.
 - The list is globs on the file name, like `rejected_names`. Two `git commit`s racing on
@@ -363,7 +457,10 @@ never claims the delete happened. A put rejected as `too_large` is sent at once 
 - `mkdir` on this mount notes the folder's creation time. For `negative_ttl` from then, a lookup
   of a name inside it that the mount does not know answers not found without a request, cached
   by the kernel only for the rest of that time; so does the "name is free" `stat` of a `mkdir`
-  inside it. A folder made inside such a folder gets its own note.
+  inside it. "Knows" means any inode in the mount's table at that path, whatever its origin
+  (a file saved here, or moved in by a rename, included), or a queue entry. A folder made inside
+  such a folder gets its own note. The note belongs to the folder's inode, so a rename of the
+  folder carries it.
 - The note ends when the time is up, or when a listing of the folder is fetched from the server
   (an `opendir`): from then the server's answer counts. A file another machine writes inside
   shows within about 1 s, as today.
@@ -379,6 +476,12 @@ the ratio either way. The other names stay. The mount spec's "Rejected names" an
 - The mount spec (`2026-10-24-mindmount-mount-design.md`): "Configuration", "Creating", "When
   uploads happen" (the queue), the request-count table, "Lost saves" (keys per item), "Folders"
   (new folders), "Rejected names", "Status folder"; README "Mount" the same.
+- The mount spec also loses the non-goal "queued writes", and changes "Times of a pending
+  change" (an exclusive create no longer replies with a server record), "Negative TTL … only
+  after a real `404`" (new folders, section 7), the "Lock order" text and Concurrency model rules
+  1 and 3 (section 5), and the shutdown text.
+- The glossary's **Save** and **Dirty file** entries: a save may wait in the queue after
+  `close`.
 - The server spec and README: `/v1/batch` replaces `/v1/write-batch` (route list, keys,
   limits, lock count, the performance table row).
 
@@ -400,10 +503,17 @@ the ratio either way. The other names stay. The mount spec's "Rejected names" an
   file sends nothing; a failed put and a failed delete reach the errors file and the next
   `close`; back-pressure at the cap; a lost answer is resent with the same keys; exclusive
   create through the batch and through the immediate-claim list; new-folder lookups send no
-  `stat`; the status lines. Existing tests that count requests per operation change with it.
+  `stat`; the status lines. Also: each merge rule of the queue (`rm f; echo x > f` saves a new
+  version with no false `ESTALE`; `rm a; mkdir a; echo > a/x` works and splits the batch);
+  `rm -r` of a server tree sends no request until the batch and `rmdir` answers locally; a
+  rename racing a batch in flight writes to the new path only; a whole-batch `400` or `413`
+  falls back to single requests; a key recorded by a batch item replays for a single `PUT`
+  (server `it`) and the reverse; shutdown sends the queue; a kept error reaches only handles
+  opened before the failure. Existing tests that count requests per operation change with it.
 - **mount-e2e** (`docker/mount-e2e/tests/`): two mounts racing an exclusive create of a `*.lock`
   name (one gets `EEXIST`); `sync FILE` on a read-only handle; a save seen by the other mount
-  after `sync`; request-count budgets in `bench.py` updated. pjdfstest runs; its baseline file
+  after `sync`; request-count budgets in `bench.py` updated; `rm -r` of a tree and `rm f; echo x > f` on a real
+  mount. pjdfstest runs; its baseline file
   changes only with a reason per line.
 - **Benchmark:** `run.sh --smoke` after the harness change; the "before" run (decision 17);
   the "after" run in all three profiles, one at a time with `--profile`; `run.sh compare` for
