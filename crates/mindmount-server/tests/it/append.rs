@@ -53,7 +53,7 @@ async fn appending_extends_inline_text() {
     assert_eq!(
         count(
             &app,
-            "SELECT count(*) FROM nodes WHERE path = '/log.md' AND content IS NOT NULL"
+            "SELECT count(*) FROM nodes WHERE path = '/log.md' AND content_text IS NOT NULL"
         )
         .await,
         1
@@ -95,8 +95,8 @@ async fn appending_a_nul_byte_keeps_a_small_file_in_postgres_as_binary() {
     );
     let stored = common::stored_content(&app, "/nul.md").await;
     assert!(!stored.in_object_storage);
-    assert_eq!(stored.is_text, Some(false));
-    assert_eq!(stored.content.as_deref(), Some(b"text\0".as_slice()));
+    assert_eq!(stored.text, None);
+    assert_eq!(stored.bytes.as_deref(), Some(b"text\0".as_slice()));
 }
 
 #[tokio::test]
@@ -127,16 +127,16 @@ async fn appending_to_a_small_binary_file_moves_it_to_s3_past_the_limit() {
     assert_eq!(appended.status(), 200);
     let stored = common::stored_content(&app, "/b.bin").await;
     assert!(!stored.in_object_storage);
-    assert_eq!(stored.is_text, Some(false));
-    assert_eq!(stored.content.map(|content| content.len()), Some(8));
+    assert_eq!(stored.text, None);
+    assert_eq!(stored.bytes.map(|bytes| bytes.len()), Some(8));
 
     let etag = etag_of(&appended);
     let appended = append(&app.root(), "/b.bin", Some(etag.as_str()), vec![0xfd_u8]).await;
     assert_eq!(appended.status(), 200);
     let stored = common::stored_content(&app, "/b.bin").await;
     assert!(stored.in_object_storage);
-    assert_eq!(stored.content, None);
-    assert_eq!(stored.is_text, None);
+    assert_eq!(stored.text, None);
+    assert_eq!(stored.bytes, None);
 
     let mut expected = vec![0xff_u8; 4];
     expected.extend([0xfe; 4]);

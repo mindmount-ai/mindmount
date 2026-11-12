@@ -98,8 +98,8 @@ async fn read_transactions_see_one_snapshot_and_cannot_write() {
 
     let mut write = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text, content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/late.md', 'file', $2, 'x', true, sha256('x'::bytea), 1, 't', 't')",
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_sha256, size_bytes, created_by, modified_by)
+         VALUES ($1, '/late.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
     )
     .bind(tenant)
     .bind(root)
@@ -137,8 +137,8 @@ async fn generated_name_is_the_last_segment() {
     let root = insert_root(&db, tenant).await;
     let mut tx = db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text, content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/a/b.md', 'file', $2, 'x', true, sha256('x'::bytea), 1, 't', 't')",
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_sha256, size_bytes, created_by, modified_by)
+         VALUES ($1, '/a/b.md', 'file', $2, 'x', sha256('x'::bytea), 1, 't', 't')",
     )
     .bind(tenant)
     .bind(root)
@@ -171,97 +171,180 @@ fn violated_constraint(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error
         .unwrap_or_else(|| panic!("not a constraint violation: {error}"))
 }
 
+/// Inserts a node at `path` with the given storage columns as the table owner; `blob` is the
+/// SHA-256 of an existing blob row. Links point at `target`.
+async fn insert_with_storage(
+    owner: &sqlx::PgPool,
+    tenant: TenantId,
+    root: Uuid,
+    kind: &str,
+    path: &str,
+    (text, bytes, blob): (Option<&str>, Option<&[u8]>, Option<&[u8]>),
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    let is_file = kind == "file";
+    let is_link = kind == "link";
+    sqlx::query(
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, target_id, traverse,
+                            content_text, content_bytes, blob_sha256, content_sha256,
+                            size_bytes, created_by, modified_by)
+         VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN $4 END, CASE WHEN $5 THEN true END,
+                 $6, $7, $8, CASE WHEN $9 THEN sha256('a'::bytea) END,
+                 CASE WHEN $9 THEN 1 END, 't', 't')",
+    )
+    .bind(tenant)
+    .bind(path)
+    .bind(kind)
+    .bind(root)
+    .bind(is_link)
+    .bind(text)
+    .bind(bytes)
+    .bind(blob)
+    .bind(is_file)
+    .execute(owner)
+    .await
+}
+
 #[tokio::test]
-async fn content_and_its_text_flag_are_set_together() {
+async fn each_kind_holds_only_the_storage_columns_it_may() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
     let tenant = TenantId::new_v4();
     let root = insert_root(&db, tenant).await;
     let owner = owner_pool().await;
-    let blob_sha: Vec<u8> = vec![7; 32];
+    let blob: Vec<u8> = vec![7; 32];
     sqlx::query(
         "INSERT INTO blobs (tenant_id, sha256, object_key, size_bytes) VALUES ($1, $2, 'k', 1)",
     )
     .bind(tenant)
-    .bind(&blob_sha)
+    .bind(&blob)
     .execute(&owner)
     .await
     .unwrap();
+    let text = Some("a");
+    let bytes = Some(b"\xff".as_slice());
+    let blob = Some(blob.as_slice());
 
-    let inline_without_flag = sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text,
-                            content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/inline.md', 'file', $2, '\\x61'::bytea, NULL, sha256('a'::bytea), 1,
-                 't', 't')",
-    )
-    .bind(tenant)
-    .bind(root)
-    .execute(&owner)
-    .await;
-    assert_eq!(
-        violated_constraint(inline_without_flag),
-        "nodes_content_has_text_flag"
-    );
-    let blob_with_flag = sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, blob_sha256, content_is_text,
-                            content_sha256, size_bytes, created_by, modified_by)
-         VALUES ($1, '/blob.bin', 'file', $2, $3, true, $3, 1, 't', 't')",
-    )
-    .bind(tenant)
-    .bind(root)
-    .bind(&blob_sha)
-    .execute(&owner)
-    .await;
-    assert_eq!(
-        violated_constraint(blob_with_flag),
-        "nodes_content_has_text_flag"
-    );
+    let refused_files = [
+        ("/text-and-bytes", (text, bytes, None)),
+        ("/text-and-blob", (text, None, blob)),
+        ("/bytes-and-blob", (None, bytes, blob)),
+        ("/all-three", (text, bytes, blob)),
+        ("/none", (None, None, None)),
+    ];
+    for (path, storage) in refused_files {
+        let result = insert_with_storage(&owner, tenant, root, "file", path, storage).await;
+        assert_eq!(violated_constraint(result), "nodes_file_content", "{path}");
+    }
+    let stored_files = [
+        ("/text", (text, None, None)),
+        ("/bytes", (None, bytes, None)),
+        ("/blob", (None, None, blob)),
+    ];
+    for (path, storage) in stored_files {
+        insert_with_storage(&owner, tenant, root, "file", path, storage)
+            .await
+            .unwrap_or_else(|error| panic!("{path}: {error}"));
+    }
 
-    let snapshot_without_flag = sqlx::query(
-        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
-                                content_is_text, content_sha256, size_bytes)
-         VALUES ($1, 1, $2, $2, '\\x61'::bytea, NULL, sha256('a'::bytea), 1)",
-    )
-    .bind(tenant)
-    .bind(root)
-    .execute(&owner)
-    .await;
-    assert_eq!(
-        violated_constraint(snapshot_without_flag),
-        "snapshots_content_has_text_flag"
-    );
-    let blob_snapshot_with_flag = sqlx::query(
-        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, blob_sha256,
-                                content_is_text, content_sha256, size_bytes)
-         VALUES ($1, 2, $2, $2, $3, true, $3, 1)",
-    )
-    .bind(tenant)
-    .bind(root)
-    .bind(&blob_sha)
-    .execute(&owner)
-    .await;
-    assert_eq!(
-        violated_constraint(blob_snapshot_with_flag),
-        "snapshots_content_has_text_flag"
-    );
-}
-
-/// Counts the `content` columns of `nodes`, `snapshots` and their partitions whose
-/// compression method compares to lz4 (`'l'`) with `operator`.
-async fn content_columns_compressed(owner: &sqlx::PgPool, operator: &str) -> i64 {
-    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
-         WHERE c.relkind IN ('r', 'p')
-           AND (c.relname LIKE 'nodes%' OR c.relname LIKE 'snapshots%')
-           AND a.attname = 'content' AND a.attcompression {operator} 'l'"
-    )))
-    .fetch_one(owner)
-    .await
-    .unwrap()
+    let refused_others = [
+        (
+            "link",
+            "/link-text",
+            (text, None, None),
+            "nodes_link_has_no_content",
+        ),
+        (
+            "link",
+            "/link-bytes",
+            (None, bytes, None),
+            "nodes_link_has_no_content",
+        ),
+        (
+            "dir",
+            "/dir-text",
+            (text, None, None),
+            "nodes_dir_has_no_content",
+        ),
+        (
+            "dir",
+            "/dir-bytes",
+            (None, bytes, None),
+            "nodes_dir_has_no_content",
+        ),
+    ];
+    for (kind, path, storage, constraint) in refused_others {
+        let result = insert_with_storage(&owner, tenant, root, kind, path, storage).await;
+        assert_eq!(violated_constraint(result), constraint, "{path}");
+    }
 }
 
 #[tokio::test]
-async fn content_is_lz4_compressed_in_every_partition() {
+async fn a_snapshot_keeps_its_bytes_in_postgres_or_in_object_storage() {
+    let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
+    let tenant = TenantId::new_v4();
+    let root = insert_root(&db, tenant).await;
     let owner = owner_pool().await;
-    assert_eq!(content_columns_compressed(&owner, "<>").await, 0);
-    assert!(content_columns_compressed(&owner, "=").await > 0);
+    let binary: &[u8] = &[0xff, 0x00];
+    sqlx::query(
+        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
+                                content_sha256, size_bytes)
+         VALUES ($1, 1, $2, $2, $3, sha256($3), 2)",
+    )
+    .bind(tenant)
+    .bind(root)
+    .bind(binary)
+    .execute(&owner)
+    .await
+    .expect("a snapshot holds any bytes");
+    let neither = sqlx::query(
+        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content_sha256,
+                                size_bytes)
+         VALUES ($1, 2, $2, $2, sha256(''::bytea), 0)",
+    )
+    .bind(tenant)
+    .bind(root)
+    .execute(&owner)
+    .await;
+    assert_eq!(violated_constraint(neither), "snapshots_check");
+}
+
+/// The table, partition and column of every storage column (`nodes.content_text`,
+/// `nodes.content_bytes`, `snapshots.content`) whose compression is not lz4, and the number
+/// that is.
+async fn storage_column_compression(owner: &sqlx::PgPool) -> (Vec<String>, i64) {
+    const STORAGE_COLUMNS: &str = "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+         WHERE c.relkind IN ('r', 'p')
+           AND ((c.relname ~ '^nodes(_p\\d+)?$' AND a.attname IN ('content_text', 'content_bytes'))
+             OR (c.relname ~ '^snapshots(_p\\d+)?$' AND a.attname = 'content'))";
+    let not_lz4: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT c.relname || '.' || a.attname {STORAGE_COLUMNS} AND a.attcompression <> 'l'"
+    )))
+    .fetch_all(owner)
+    .await
+    .unwrap();
+    let lz4: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT count(*) {STORAGE_COLUMNS} AND a.attcompression = 'l'"
+    )))
+    .fetch_one(owner)
+    .await
+    .unwrap();
+    (not_lz4, lz4)
+}
+
+#[tokio::test]
+async fn storage_columns_are_lz4_compressed_in_every_partition() {
+    let owner = owner_pool().await;
+    let partitions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_inherits WHERE inhparent = 'nodes'::regclass")
+            .fetch_one(&owner)
+            .await
+            .unwrap();
+    let snapshot_partitions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_inherits WHERE inhparent = 'snapshots'::regclass",
+    )
+    .fetch_one(&owner)
+    .await
+    .unwrap();
+    let (not_lz4, lz4) = storage_column_compression(&owner).await;
+    assert_eq!(not_lz4, Vec::<String>::new());
+    assert_eq!(lz4, 2 * (partitions + 1) + snapshot_partitions + 1);
 }

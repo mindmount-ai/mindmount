@@ -221,8 +221,8 @@ async fn inline_lengths(
     ids: &[NodeId],
 ) -> AppResult<HashMap<NodeId, usize>> {
     let rows: Vec<(NodeId, i32)> = sqlx::query_as(
-        "SELECT id, octet_length(content) FROM nodes
-         WHERE tenant_id = $1 AND id = ANY($2) AND content_is_text",
+        "SELECT id, octet_length(content_text) FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) AND content_text IS NOT NULL",
     )
     .bind(tenant)
     .bind(ids)
@@ -242,8 +242,8 @@ async fn inline_contents(
     ids: &[NodeId],
 ) -> AppResult<HashMap<NodeId, String>> {
     let rows: Vec<(NodeId, String)> = sqlx::query_as(
-        "SELECT id, convert_from(content, 'UTF8') FROM nodes
-         WHERE tenant_id = $1 AND id = ANY($2) AND content_is_text",
+        "SELECT id, content_text FROM nodes
+         WHERE tenant_id = $1 AND id = ANY($2) AND content_text IS NOT NULL",
     )
     .bind(tenant)
     .bind(ids)
@@ -262,7 +262,7 @@ enum Candidate<'a> {
         perm: Perm,
         /// Byte length of the content; `None` for a file whose content is not text in
         /// Postgres.
-        content_bytes: Option<usize>,
+        text_length: Option<usize>,
     },
 }
 
@@ -272,10 +272,8 @@ impl Candidate<'_> {
         match self {
             Self::Failed(path, _) => path.as_str().len(),
             Self::Entry {
-                shown,
-                content_bytes,
-                ..
-            } => shown.as_str().len() + content_bytes.unwrap_or(0),
+                shown, text_length, ..
+            } => shown.as_str().len() + text_length.unwrap_or(0),
         }
     }
 
@@ -283,12 +281,11 @@ impl Candidate<'_> {
         match self {
             Self::Entry {
                 node,
-                content_bytes: Some(_),
+                text_length: Some(_),
                 ..
             } => Some(node.id),
             Self::Entry {
-                content_bytes: None,
-                ..
+                text_length: None, ..
             }
             | Self::Failed(..) => None,
         }
@@ -408,7 +405,7 @@ async fn read_paths(
                 shown: path.clone(),
                 node,
                 perm: *perm,
-                content_bytes: lengths
+                text_length: lengths
                     .get(&node.id)
                     .copied()
                     .filter(|bytes| inline_fits(*bytes, inline_max)),
@@ -426,7 +423,7 @@ struct PrefixRow {
     node: NodeRow,
     /// Byte length of the content; `None` for a file whose content is not text in Postgres
     /// and for other nodes.
-    content_bytes: Option<i32>,
+    text_length: Option<i32>,
 }
 
 /// The node kinds a prefix walk returns: files, or with `include_links_and_anchors` also
@@ -490,7 +487,7 @@ async fn read_prefix(
         }
         let page = sqlx::query_as::<_, PrefixRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {NODE_COLUMNS},
-                    CASE WHEN n.content_is_text THEN octet_length(n.content) END AS content_bytes
+                    octet_length(n.content_text) AS text_length
              FROM {NODE_FROM}
              WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = ANY($6)
                AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
@@ -567,8 +564,8 @@ async fn prefix_page_lines(
             shown,
             node: &row.node,
             perm,
-            content_bytes: row
-                .content_bytes
+            text_length: row
+                .text_length
                 .map(|bytes| usize::try_from(bytes).unwrap_or(0))
                 .filter(|bytes| inline_fits(*bytes, request.inline_max_bytes)),
         });

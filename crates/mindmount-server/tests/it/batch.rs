@@ -257,8 +257,8 @@ async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
     // it, and the batch's insert then waits on the unique index until the writer commits.
     let mut racer = app.state.db.tenant_tx(tenant).await.unwrap();
     sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content, content_is_text, content_sha256, size_bytes, created_by, modified_by)
-         SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', true, sha256('x'::bytea), 1, 'racer', 'racer'
+        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content_text, content_sha256, size_bytes, created_by, modified_by)
+         SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', sha256('x'::bytea), 1, 'racer', 'racer'
          FROM nodes WHERE path = '/'",
     )
     .execute(&mut *racer)
@@ -383,7 +383,7 @@ async fn snapshotted(app: &TestApp, folder: &str) -> serde_json::Value {
     sqlx::query_scalar(
         "SELECT jsonb_agg(jsonb_build_array(
                     substr(c.path, length($1) + 1), convert_from(s.content, 'UTF8'),
-                    s.content_is_text, s.blob_sha256 IS NULL,
+                    s.blob_sha256 IS NULL,
                     encode(s.content_sha256, 'hex'), s.size_bytes,
                     s.node_id = c.node_id, s.acl_node_id = n.acl_node_id)
                 ORDER BY c.path)
@@ -1308,7 +1308,7 @@ async fn read_batch_leaves_out_binary_content() {
     app.root().seed_text("/r/t.md", "text").await;
     app.root().seed_text("/r/b.bin", "soon binary").await;
     app.owner_sql(
-        "UPDATE nodes SET content = '\\xff00'::bytea, content_is_text = false
+        "UPDATE nodes SET content_text = NULL, content_bytes = '\\xff00'::bytea
          WHERE tenant_id = $1 AND path = '/r/b.bin'",
     )
     .await;

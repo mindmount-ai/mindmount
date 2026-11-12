@@ -215,8 +215,8 @@ async fn an_empty_file_is_stored_as_text() {
     let response = app.root().put_text("/empty.md", "").await;
     assert_eq!(response.status(), 201);
     let stored = common::stored_content(&app, "/empty.md").await;
-    assert_eq!(stored.content.as_deref(), Some(b"".as_slice()));
-    assert_eq!(stored.is_text, Some(true));
+    assert_eq!(stored.text.as_deref(), Some(""));
+    assert_eq!(stored.bytes, None);
     assert!(!stored.in_object_storage);
 }
 
@@ -253,7 +253,7 @@ async fn grep_root(app: &TestApp, pattern: &str) -> (Vec<String>, u64) {
 }
 
 #[tokio::test]
-async fn the_text_flag_follows_each_write() {
+async fn the_storage_column_follows_each_write() {
     let app = TestApp::spawn().await;
     let binary_needle = [0xff, b'n', b'e', b'e', b'd', b'l', b'e'];
     let writes: [(&[u8], bool); 3] = [
@@ -270,10 +270,15 @@ async fn the_text_flag_follows_each_write() {
             .await
             .unwrap();
         assert!(response.status().is_success());
-        assert_eq!(
-            common::stored_content(&app, "/k.dat").await.is_text,
-            Some(is_text)
-        );
+        let stored = common::stored_content(&app, "/k.dat").await;
+        assert!(!stored.in_object_storage);
+        if is_text {
+            assert_eq!(stored.text.as_deref().map(str::as_bytes), Some(body));
+            assert_eq!(stored.bytes, None, "a text write clears content_bytes");
+        } else {
+            assert_eq!(stored.bytes.as_deref(), Some(body));
+            assert_eq!(stored.text, None, "a binary write clears content_text");
+        }
         let expected = if is_text {
             (vec!["/k.dat".to_owned()], 0)
         } else {

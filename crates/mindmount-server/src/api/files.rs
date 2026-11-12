@@ -319,6 +319,11 @@ struct ContentSource {
 }
 
 impl ContentSource {
+    /// The live file's bytes by the read rule: `content_bytes` if set, else the S3 blob if
+    /// `blob_sha256` is set, else `content_text`. A file never has both `content_bytes` and a
+    /// blob, so checking the blob first here and the two Postgres columns in
+    /// `read_inline_content` follows the same order. `content_text` is the searchable text,
+    /// served as the content only when the other two are `NULL`.
     fn from_node(node: &NodeRow) -> Self {
         Self {
             etag: ETag::current(node.id, node.version),
@@ -444,9 +449,11 @@ async fn load_payload(
     redirect: Option<Redirect>,
 ) -> AppResult<(Payload, u64)> {
     let bytes = match body {
-        StoredBody::LiveInline(node_id) => {
-            Bytes::from(read_inline_content(conn, tenant, node_id).await?.bytes)
-        }
+        StoredBody::LiveInline(node_id) => Bytes::from(
+            read_inline_content(conn, tenant, node_id)
+                .await?
+                .into_bytes(),
+        ),
         StoredBody::Inline(bytes) => bytes,
         StoredBody::Blob(sha) => {
             let payload = blob_payload(state, conn, tenant, &sha, redirect).await?;
@@ -648,8 +655,8 @@ async fn load_for_append(
         None => {
             let current = read_inline_content(&mut tx, op.tenant, node.id).await?;
             Stored::Inline {
-                bytes: Bytes::from(current.bytes),
-                is_text: current.is_text,
+                is_text: current.is_text(),
+                bytes: Bytes::from(current.into_bytes()),
             }
         }
         Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),

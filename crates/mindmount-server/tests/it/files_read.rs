@@ -188,8 +188,8 @@ async fn small_binary_files_are_served_from_postgres() {
     put_small_binary(&app, "/b.bin").await;
 
     let stored = common::stored_content(&app, "/b.bin").await;
-    assert_eq!(stored.content.as_deref(), Some(SMALL_BINARY.as_slice()));
-    assert_eq!(stored.is_text, Some(false));
+    assert_eq!(stored.bytes.as_deref(), Some(SMALL_BINARY.as_slice()));
+    assert_eq!(stored.text, None);
     assert!(!stored.in_object_storage);
     assert_eq!(common::count(&app, "SELECT count(*) FROM blobs").await, 0);
 
@@ -215,10 +215,7 @@ async fn small_binary_files_are_served_from_postgres() {
 async fn small_binary_files_serve_ranges_and_head() {
     let app = TestApp::spawn().await;
     put_small_binary(&app, "/b.bin").await;
-    assert_eq!(
-        common::stored_content(&app, "/b.bin").await.is_text,
-        Some(false)
-    );
+    assert!(common::stored_content(&app, "/b.bin").await.bytes.is_some());
 
     let middle = get_range(&app, "/b.bin", "bytes=1-2").await;
     assert_eq!(middle.status(), 206);

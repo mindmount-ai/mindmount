@@ -272,18 +272,36 @@ async fn reject_implicit_folder(
     reject_nodes_below(resolved, below.as_ref(), &readable)
 }
 
-/// The write's content as the node row stores it.
+/// The write's content as the node row stores it: exactly one of `text`, `binary` and
+/// `blob_sha` is set, and a write sets the other two to NULL in the same statement.
 struct StoredContent<'a> {
-    /// The bytes, for content kept in Postgres.
-    inline_bytes: Option<&'a [u8]>,
-    /// Whether those bytes are text; `None` for blob content.
-    inline_is_text: Option<bool>,
+    /// Text kept in Postgres (`content_text`).
+    text: Option<&'a str>,
+    /// Binary bytes kept in Postgres (`content_bytes`).
+    binary: Option<&'a [u8]>,
     /// The claimed blob's digest, for blob content.
     blob_sha: Option<Sha256>,
     sha: Sha256,
     size: i64,
     /// Our upload, when an identical blob already existed; deleted after commit.
     orphaned_upload: Option<BlobKey>,
+}
+
+impl StoredContent<'_> {
+    /// The bytes kept in Postgres, text or binary, as a snapshot stores them.
+    fn inline_bytes(&self) -> Option<&[u8]> {
+        self.text.map(str::as_bytes).or(self.binary)
+    }
+}
+
+/// The Postgres column for inline content: `content_text` for text, `content_bytes` for
+/// anything else. Bytes the upload rule found to be text are valid UTF-8, so the check here
+/// only turns them into a `&str`.
+fn inline_columns(bytes: &[u8], is_text: bool) -> (Option<&str>, Option<&[u8]>) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if is_text => (Some(text), None),
+        _ => (None, Some(bytes)),
+    }
 }
 
 /// Claims the blob of blob content (an identical existing blob wins); inline content needs
@@ -296,8 +314,11 @@ async fn store_content<'a>(
     let sha = content.sha256;
     let size = i64::try_from(content.size)
         .map_err(|_| AppError::too_large("file size does not fit in a signed 64-bit integer"))?;
-    let (inline_bytes, inline_is_text, blob_sha, orphaned_upload) = match &content.stored {
-        Stored::Inline { bytes, is_text } => (Some(bytes.as_ref()), Some(*is_text), None, None),
+    let (text, binary, blob_sha, orphaned_upload) = match &content.stored {
+        Stored::Inline { bytes, is_text } => {
+            let (text, binary) = inline_columns(bytes, *is_text);
+            (text, binary, None, None)
+        }
         Stored::Blob(uploaded) => {
             let used = claim_blob(conn, tenant, &sha, uploaded, size).await?;
             let orphan = (used != *uploaded).then(|| uploaded.clone());
@@ -305,8 +326,8 @@ async fn store_content<'a>(
         }
     };
     Ok(StoredContent {
-        inline_bytes,
-        inline_is_text,
+        text,
+        binary,
         blob_sha,
         sha,
         size,
@@ -318,7 +339,7 @@ async fn store_content<'a>(
 /// use it, so neither forgets one; `batch::a_batch_stores_the_same_rows_as_a_put` checks that
 /// the two agree on the values too.
 pub(crate) const NEW_FILE_COLUMNS: &str = "tenant_id, path, kind, acl_node_id, external_key, \
-     content, content_is_text, blob_sha256, content_sha256, size_bytes, media_type, metadata, \
+     content_text, content_bytes, blob_sha256, content_sha256, size_bytes, media_type, metadata, \
      created_by, modified_by";
 
 /// Updates the file `existing`, or inserts a new one at the physical path, with the write's
@@ -335,7 +356,7 @@ async fn upsert_node(
     let written: Result<NodeId, sqlx::Error> = match existing {
         Some(id) => {
             sqlx::query_scalar(
-                "UPDATE nodes SET content = $3, content_is_text = $4, blob_sha256 = $5,
+                "UPDATE nodes SET content_text = $3, content_bytes = $4, blob_sha256 = $5,
                         content_sha256 = $6, size_bytes = $7,
                         media_type = coalesce($8, media_type), metadata = coalesce($9, metadata),
                         external_key = coalesce($10, external_key),
@@ -344,8 +365,8 @@ async fn upsert_node(
             )
             .bind(tenant)
             .bind(id)
-            .bind(content.inline_bytes)
-            .bind(content.inline_is_text)
+            .bind(content.text)
+            .bind(content.binary)
             .bind(content.blob_sha)
             .bind(content.sha)
             .bind(content.size)
@@ -367,8 +388,8 @@ async fn upsert_node(
             .bind(resolved.physical.as_str())
             .bind(resolved.carrier_id)
             .bind(&write.external_key)
-            .bind(content.inline_bytes)
-            .bind(content.inline_is_text)
+            .bind(content.text)
+            .bind(content.binary)
             .bind(content.blob_sha)
             .bind(content.sha)
             .bind(content.size)
@@ -440,8 +461,7 @@ pub(crate) async fn write_locked(
                 change_id,
                 node_id,
                 carrier_id: node.carrier_id,
-                content: content.inline_bytes,
-                content_is_text: content.inline_is_text,
+                content: content.inline_bytes(),
                 blob_sha256: content.blob_sha,
                 content_sha256: content.sha,
                 size_bytes: content.size,

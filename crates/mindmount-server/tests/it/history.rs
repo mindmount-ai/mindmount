@@ -1120,14 +1120,14 @@ async fn a_version_of_a_small_binary_file_restores_its_bytes() {
 
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let snapshot_is_text: Option<bool> =
-        sqlx::query_scalar("SELECT content_is_text FROM snapshots WHERE change_id = $1")
+    let snapshot_bytes: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT content FROM snapshots WHERE change_id = $1")
             .bind(first.get())
             .fetch_one(&mut *tx)
             .await
             .unwrap();
     tx.rollback().await.unwrap();
-    assert_eq!(snapshot_is_text, Some(false));
+    assert_eq!(snapshot_bytes.as_deref(), Some(binary.as_slice()));
 
     let old = app
         .root()
@@ -1147,6 +1147,12 @@ async fn a_version_of_a_small_binary_file_restores_its_bytes() {
     assert_eq!(restored.status(), 200);
     let restored: EntryMeta = restored.json().await.unwrap();
     assert_eq!(restored.content_sha256, first_write.content_sha256);
+    let stored = common::stored_content(&app, "/kept/b.bin").await;
+    assert_eq!(stored.bytes.as_deref(), Some(binary.as_slice()));
+    assert_eq!(
+        stored.text, None,
+        "the restore re-derives binary from the bytes"
+    );
     assert_eq!(
         app.root()
             .get_file("/kept/b.bin")

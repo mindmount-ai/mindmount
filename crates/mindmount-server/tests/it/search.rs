@@ -598,9 +598,10 @@ async fn grep_skips_small_binary_files_and_counts_them() {
             .await
             .unwrap();
         assert_eq!(response.status(), 201);
-        assert_eq!(
-            common::stored_content(&app, path).await.is_text,
-            Some(false)
+        let stored = common::stored_content(&app, path).await;
+        assert!(
+            stored.text.is_none() && stored.bytes.is_some(),
+            "{path}: {stored:?}"
         );
     }
 
@@ -795,19 +796,4 @@ async fn a_nul_in_the_pattern_searches_without_a_prefilter() {
     let literal = grep(app.root(), &fixed).await;
     assert!(matches(&literal).is_empty());
     assert_eq!(summary(&literal), (true, None, 0));
-}
-
-/// The upload rule flags only valid UTF-8 as text; a row that breaks that is a server fault,
-/// so grep answers `500` and never panics.
-#[tokio::test]
-async fn grep_answers_500_for_a_text_row_that_is_not_utf8() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/kb/a.md", "needle").await;
-    app.owner_sql(
-        "UPDATE nodes SET content = '\\xff'::bytea WHERE tenant_id = $1 AND path = '/kb/a.md'",
-    )
-    .await;
-    let response = grep_response(app.root(), &grep_request("/kb", "needle")).await;
-    assert_eq!(response.status(), 500);
-    assert_eq!(app.root().stat("/kb/a.md").await.status(), 200);
 }

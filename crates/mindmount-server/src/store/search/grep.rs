@@ -35,13 +35,13 @@ const SUMMARY_RESERVE_BYTES: usize = 256;
 /// The `LIKE` escape character (Postgres' default).
 const LIKE_ESCAPE: char = '\\';
 
-/// The text grep can search for a file of `nodes n`: its content when the upload rule
-/// found it to be text, else `NULL` (binary content, or content in S3), which grep counts
-/// in the summary and never reads. `convert_from` cannot fail: only the upload rule sets
-/// the flag, after checking the bytes. Text extracted from documents later plugs in here.
+/// The searchable text of a file of `nodes n`: `content_text`, the content of a small text
+/// file (text extracted from documents will land in this column too). It is `NULL` for
+/// binary content in Postgres and for content in S3; grep counts those files in the summary
+/// and never reads them.
 macro_rules! searchable_text_sql {
     () => {
-        "CASE WHEN n.content_is_text THEN convert_from(n.content, 'UTF8') END"
+        "n.content_text"
     };
 }
 /// The fragment as a `const`, for naming it elsewhere. `GREP_PAGE_SQL` is built from the same
@@ -59,24 +59,25 @@ struct GrepRow {
 /// (`text` is `NULL`, counted and never read) and files whose text contains one of the
 /// `LIKE` patterns in `$5` (`NULL`: no pre-filter).
 ///
-/// The searchable text is computed once per row in a `LATERAL` subquery; its `OFFSET 0`
-/// keeps the planner from pulling the subquery up and decompressing the content again for
-/// the filter and the select list (the same fence the scope scan uses).
-///
 /// Case-insensitive searches compare against `lower(… COLLATE "C")`, which folds ASCII
 /// only, matching the ASCII-lowercased literals. `translate` first maps the Kelvin sign and
 /// the long s, the only non-ASCII characters Rust's case folding turns into ASCII letters
 /// (`k` and `s`). `LIKE ANY` evaluates the folded text once per row.
 pub const GREP_PAGE_SQL: &str = concat!(
-    r#"SELECT n.path, s.text
-    FROM nodes n CROSS JOIN LATERAL (SELECT "#,
+    "SELECT n.path, ",
     searchable_text_sql!(),
-    r#" AS text OFFSET 0) s
+    r#" AS text FROM nodes n
     WHERE n.tenant_id = $1 AND n.path > $2 AND n.path < $3 AND n.kind = 'file'
       AND ($4::uuid[] IS NULL OR n.acl_node_id = ANY($4))
-      AND (s.text IS NULL OR $5::text[] IS NULL
-           OR (CASE WHEN $6 THEN lower(translate(s.text, U&'\212A\017F', 'ks') COLLATE "C")
-                    ELSE s.text COLLATE "C" END) LIKE ANY($5::text[]))
+      AND ("#,
+    searchable_text_sql!(),
+    r#" IS NULL OR $5::text[] IS NULL
+           OR (CASE WHEN $6 THEN lower(translate("#,
+    searchable_text_sql!(),
+    r#", U&'\212A\017F', 'ks') COLLATE "C")
+                    ELSE "#,
+    searchable_text_sql!(),
+    r#" COLLATE "C" END) LIKE ANY($5::text[]))
     ORDER BY n.path LIMIT $7"#
 );
 

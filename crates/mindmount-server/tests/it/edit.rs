@@ -175,7 +175,11 @@ async fn small_binary_files_cannot_be_edited() {
     put_bytes(&app, "/b.bin", vec![0xff_u8, 0xfe, 0x00]).await;
     let stored = common::stored_content(&app, "/b.bin").await;
     assert!(!stored.in_object_storage);
-    assert_eq!(stored.is_text, Some(false));
+    assert_eq!(stored.text, None);
+    assert_eq!(
+        stored.bytes.as_deref(),
+        Some([0xff_u8, 0xfe, 0x00].as_slice())
+    );
     let refused = common::assert_refused(
         send(app.root(), &edit("/b.bin", "x", "y", false, None)).await,
         400,
@@ -484,18 +488,4 @@ async fn tokens_keep_their_paths_restriction_on_metadata_patches() {
         .await
         .unwrap();
     assert_eq!(untouched.version, Some(Version::new(1)));
-}
-
-/// The upload rule flags only valid UTF-8 as text; a row that breaks that is a server fault,
-/// so the edit answers `500` and never panics.
-#[tokio::test]
-async fn edit_answers_500_for_a_text_row_that_is_not_utf8() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/a.md", "alpha").await;
-    app.owner_sql(
-        "UPDATE nodes SET content = '\\xff'::bytea WHERE tenant_id = $1 AND path = '/a.md'",
-    )
-    .await;
-    let response = send(app.root(), &edit("/a.md", "alpha", "beta", false, None)).await;
-    assert_eq!(response.status(), 500);
 }

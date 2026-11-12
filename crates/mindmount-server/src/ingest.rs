@@ -13,8 +13,8 @@ use crate::store::ids::{Sha256, TenantId};
 
 #[derive(Debug)]
 pub enum Stored {
-    /// Content kept in Postgres, text or binary; `is_text` when it is UTF-8 without NUL,
-    /// which grep, edit and read-batch rely on.
+    /// Content kept in Postgres: `content_text` when `is_text` (UTF-8 without NUL),
+    /// `content_bytes` otherwise.
     Inline {
         bytes: Bytes,
         is_text: bool,
@@ -76,9 +76,9 @@ impl Progress {
 
 const NUL: u8 = 0;
 
-/// Text is valid UTF-8 without a NUL byte: what Postgres `convert_from` accepts, so grep,
-/// edit and read-batch can treat the stored bytes as a string.
-fn content_is_text(bytes: &[u8]) -> bool {
+/// Text is valid UTF-8 without a NUL byte: what a Postgres `TEXT` column accepts, so text
+/// goes to `content_text`, where grep, edit and read-batch read it as a string.
+pub(crate) fn is_text(bytes: &[u8]) -> bool {
     !bytes.contains(&NUL) && std::str::from_utf8(bytes).is_ok()
 }
 
@@ -137,7 +137,7 @@ where
         verify_digest(&sha256, expected_sha256)?;
         return Ok(Ingested {
             stored: Stored::Inline {
-                is_text: content_is_text(&head),
+                is_text: is_text(&head),
                 bytes: Bytes::from(head),
             },
             sha256,
@@ -212,25 +212,25 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::content_is_text;
+    use super::is_text;
 
     #[test]
     fn nul_bytes_are_not_text() {
-        assert!(!content_is_text(b"a\0b"));
+        assert!(!is_text(b"a\0b"));
     }
 
     #[test]
     fn utf8_is_text() {
-        assert!(content_is_text("héllo".as_bytes()));
+        assert!(is_text("héllo".as_bytes()));
     }
 
     #[test]
     fn invalid_utf8_without_nul_is_not_text() {
-        assert!(!content_is_text(&[0xff, 0xfe]));
+        assert!(!is_text(&[0xff, 0xfe]));
     }
 
     #[test]
     fn empty_bytes_are_text() {
-        assert!(content_is_text(b""));
+        assert!(is_text(b""));
     }
 }

@@ -74,11 +74,10 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
              WHERE i % {BLOB_FILE_EVERY} = 0 OR i > {files}"
         ),
         format!(
-            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text,
+            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text,
                                 blob_sha256, content_sha256, size_bytes, created_by, modified_by)
              SELECT st.t, '/kb/f' || (i % {FOLDERS}) || '/doc' || i || '.md', 'file', {root},
-                    CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN NULL ELSE 'x'::bytea END,
-                    CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN NULL ELSE true END,
+                    CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN NULL ELSE 'x' END,
                     CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN sha256(int8send(i)) END,
                     sha256('x'::bytea), 1, 's', 's'
              FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
@@ -107,8 +106,8 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
         ),
         format!(
             "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
-                                    content_is_text, content_sha256, size_bytes, created_at)
-             SELECT c.tenant_id, c.id, c.node_id, c.acl_node_id, 'x'::bytea, true,
+                                    content_sha256, size_bytes, created_at)
+             SELECT c.tenant_id, c.id, c.node_id, c.acl_node_id, 'x'::bytea,
                     sha256('x'::bytea), 1, now() - interval '30 days'
              FROM changes c JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
              WHERE c.tenant_id {in_set} AND c.op = 'create' AND n.kind = 'file'

@@ -292,8 +292,8 @@ impl TestApp {
     pub async fn db_insert_file(&self, path: &str) {
         let tenant = self.tenant_id().await;
         sqlx::query(
-            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content, content_is_text, content_sha256, size_bytes, created_by, modified_by)
-             SELECT $1, $2, 'file', acl_node_id, 'x', true, sha256('x'::bytea), 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
+            "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text, content_sha256, size_bytes, created_by, modified_by)
+             SELECT $1, $2, 'file', acl_node_id, 'x', sha256('x'::bytea), 1, 't', 't' FROM nodes WHERE tenant_id = $1 AND path = '/'",
         )
         .bind(tenant)
         .bind(path)
@@ -414,9 +414,10 @@ pub async fn count(app: &TestApp, sql: &'static str) -> i64 {
 /// Where a file's current content lives, read from its row.
 #[derive(Debug)]
 pub struct StoredContent {
-    /// The bytes kept in Postgres, `None` when the content is in object storage.
-    pub content: Option<Vec<u8>>,
-    pub is_text: Option<bool>,
+    /// `content_text`: the content of a text file kept in Postgres.
+    pub text: Option<String>,
+    /// `content_bytes`: the bytes of a binary file kept in Postgres.
+    pub bytes: Option<Vec<u8>>,
     pub in_object_storage: bool,
 }
 
@@ -424,16 +425,16 @@ pub struct StoredContent {
 pub async fn stored_content(app: &TestApp, path: &str) -> StoredContent {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let (content, is_text, in_object_storage) = sqlx::query_as(
-        "SELECT content, content_is_text, blob_sha256 IS NOT NULL FROM nodes WHERE path = $1",
+    let (text, bytes, in_object_storage) = sqlx::query_as(
+        "SELECT content_text, content_bytes, blob_sha256 IS NOT NULL FROM nodes WHERE path = $1",
     )
     .bind(path)
     .fetch_one(&mut *tx)
     .await
     .unwrap();
     StoredContent {
-        content,
-        is_text,
+        text,
+        bytes,
         in_object_storage,
     }
 }
