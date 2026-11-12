@@ -33,7 +33,8 @@ const APP_ROLE_PASSWORD: &str = "test";
 const AWS_TEST_ACCESS_KEY: &str = "mindmounttest";
 const AWS_TEST_SECRET_KEY: &str = "mindmounttestsecret";
 const AWS_TEST_REGION: &str = "us-east-1";
-const POSTGRES_TAG: &str = "16-alpine";
+/// The oldest Postgres mindmount supports, so tests never rely on anything newer.
+const POSTGRES_TAG: &str = "17-alpine";
 const POSTGRES_PORT: u16 = 5432;
 const POSTGRES_ADMIN_CREDENTIAL: &str = "postgres";
 const S3_IMAGE: &str = "rustfs/rustfs";
@@ -214,6 +215,11 @@ fn set_aws_credentials() {
 async fn start_postgres() -> Result<ContainerAsync<Postgres>, TestcontainersError> {
     Postgres::default()
         .with_tag(POSTGRES_TAG)
+        // No password check at login: every test server opens its own pool, and the SCRAM
+        // key derivation (4096 SHA-256 rounds, in an unoptimised build) per connection was
+        // the largest single CPU cost of the server tests. The container is local and
+        // short-lived.
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
         .with_label(OWNER_PID_LABEL, std::process::id().to_string())
         .start()
         .await

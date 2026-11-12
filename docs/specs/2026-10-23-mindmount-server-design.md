@@ -89,7 +89,7 @@ apps/mindmount/
 
 ### Dependencies
 
-- **PostgreSQL 16+, no extensions.** Runs on RDS, Cloud SQL, or stock Postgres.
+- **PostgreSQL 17+, no extensions.** Runs on RDS, Cloud SQL, or stock Postgres.
 - **S3-compatible object storage** (AWS S3, R2, s3mock), accessed through the `object_store`
   crate behind a `BlobStore` trait.
 - **No other services.** No Redis, no queue.
@@ -297,7 +297,7 @@ One row per affected node, for every change, in every folder.
 ```sql
 CREATE TABLE changes (
     tenant_id      UUID NOT NULL,
-    id             BIGINT NOT NULL DEFAULT nextval('changes_id_seq'),  -- a sequence: PG16 has no identity on partitioned tables
+    id             BIGINT GENERATED ALWAYS AS IDENTITY,
     operation_id   UUID NOT NULL,      -- groups rows of one request (e.g. a folder move)
     node_id        UUID NOT NULL,
     op             TEXT NOT NULL CHECK (op IN ('create','write','edit','move','delete',
@@ -856,7 +856,7 @@ tests can assert that presigned URLs are produced, not that they expire.
   - regex required-literal extraction;
   - ACL evaluation (nearest carrier, groups, `tenant:*`, scopes, `paths`);
   - JWT validation (issuer, audience, expiry, algorithm allow-list).
-- **Integration tests** against Postgres 16 and s3mock in containers, covering every
+- **Integration tests** against Postgres 17 and RustFS in containers, covering every
   endpoint, plus these suites:
   - **Tenant isolation:** a token for tenant A reaches nothing of tenant B through any
     endpoint, including links, lookup, changes, versions, readable-ids and presigned URLs.

@@ -86,12 +86,9 @@ CREATE TABLE acl_entries (
 
 CREATE INDEX acl_entries_principal ON acl_entries (tenant_id, principal_type, principal_id, acl_node_id);
 
--- A sequence instead of an identity column: identity columns on partitioned tables need Postgres 17.
-CREATE SEQUENCE changes_id_seq AS BIGINT;
-
 CREATE TABLE changes (
     tenant_id        UUID NOT NULL,
-    id               BIGINT NOT NULL DEFAULT nextval('changes_id_seq'),
+    id               BIGINT GENERATED ALWAYS AS IDENTITY,
     operation_id     UUID NOT NULL,
     node_id          UUID NOT NULL,
     op               TEXT NOT NULL CHECK (op IN ('create','write','edit','move','delete',
@@ -152,5 +149,4 @@ BEGIN
 END $$;
 
 GRANT SELECT, INSERT ON tenants TO mindmount_app;
-GRANT USAGE ON SEQUENCE changes_id_seq TO mindmount_app;
 GRANT EXECUTE ON FUNCTION mindmount_current_tenant() TO mindmount_app;
