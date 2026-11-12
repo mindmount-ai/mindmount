@@ -1,0 +1,414 @@
+# Separate binaries Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Split the one `mindmount` binary into `mindmount` (API commands, plus `mount` on every
+Linux build) and `mindmount-server` (`serve`, `migrate`, `keys generate`, `token mint`), so the
+CLI carries none of the server's dependencies.
+
+**Architecture:**
+- `mindmount-server` is a new `[[bin]]` in the existing `mindmount-server` crate
+  (`src/bin/mindmount-server/`); the four server-side commands move there from the CLI crate,
+  with their tests.
+- The CLI loses its dependency on the server crate, `sqlx` and the AWS SDK, gets its own stderr
+  logging (`src/logging.rs`, no OpenTelemetry) with a quiet switch for the mount, and loses the
+  `mount` cargo feature (`mount` is gated on `target_os = "linux"` only).
+- CI checks the CLI's dependency tree; the Dockerfile builds both binaries in one stage and puts
+  one in each image; the e2e stack, the playground and the docs follow.
+
+**Tech Stack:** Rust 2024 (1.99), clap 4 (derive, env), tracing-subscriber (env-filter, json),
+aws-sdk-s3, Docker / compose, GitHub Actions.
+
+**Spec:** `docs/specs/2026-11-12-separate-binaries.md` (issue #43, owner-approved). Read it
+first; this plan does not repeat its reasons.
+
+## Global Constraints
+
+- Clean break, pre-release: no alias, hint or fallback for `mindmount serve|migrate|keys|token`;
+  no `mount` feature left behind. Crate names stay.
+- `mindmount-cli` has no normal dependency on `mindmount-server`, `sqlx` or `aws-sdk-s3`, on any
+  target. Tests may link both crates.
+- The four server-side commands keep their flags, environment variables
+  (`MINDMOUNT_CONFIG`, `MINDMOUNT_MIGRATE_DATABASE_URL`), defaults, output and exit codes.
+- CLI logs: stderr; `RUST_LOG` replaces the filter whole; else `warn` for a quiet mount
+  (`--quiet`/`-q`, `MINDMOUNT_QUIET`, or `quiet = true` in the mount's `--config`); else
+  `DEFAULT_LOG_FILTER = "warn,mindmount_mount=info"`; JSON when `MINDMOUNT_LOG_FORMAT=json`
+  (case-insensitive). No OpenTelemetry in the CLI.
+- The server binary keeps `mindmount_server::telemetry::init_tracing()` unchanged.
+- `[workspace.dependencies]` holds versions only; features stay in each crate
+  (`Cargo.toml:10`).
+- Integration tests stay one `tests/it` binary per crate; new tests are modules there.
+- Box: 2 vCPU. One `cargo` or Docker build at a time across you and every subagent. Never wait
+  with a `pgrep -f` loop. Stage files by explicit path; never `git add -A`, never bare
+  `git stash`. Do not push.
+- Commit messages: `type(scope): what changed`, ending with the `Co-Authored-By` line.
+
+## Review Focus
+
+1. **An unreadable or invalid mount `--config` file** now is read before logging starts: it must
+   still fail with `Error: reading <path>` / `parsing <path>` and exit 1, not panic or start a
+   quiet mount. (Task 3, `read_settings` tests.)
+2. **An invalid `RUST_LOG`** (for example `RUST_LOG='==bad'`) must not stop the CLI: the filter
+   falls back to the quiet-aware default. (Task 3, `log_filter` test.)
+3. **`MINDMOUNT_QUIET=false`** must leave the mount loud: clap reads `false`/`0`/`no`/`off` in
+   the `env` of a `bool` (`SetTrue`) flag as false. A unit test cannot set the variable safely
+   (`set_var` is `unsafe` in edition 2024 and races other tests), so Task 3 pins the `env` name
+   and the task reviewer checks the flag is a plain `bool` with clap's default action.
+4. **The dependency check must fail on today's tree** before it can be trusted to pass later.
+   (Task 2, Step 1.)
+5. **A prebuilt context missing one of the two binaries** must stop `run.sh` with a clear
+   message before any image builds. (Task 4, Step 4.)
+
+---
+
+### Task 1: The `mindmount-server` binary
+
+**Files:**
+- Modify: `Cargo.toml` (`[workspace.dependencies]`: `tracing-subscriber = "0.3.23"`)
+- Modify: `crates/mindmount-server/Cargo.toml`
+- Create: `crates/mindmount-server/src/bin/mindmount-server/main.rs`
+- Create (copied, then edited): `.../bin/mindmount-server/{keys,token,migrate,lifecycle}.rs` from
+  `crates/mindmount-cli/src/commands/{keys,token,migrate}.rs` and `crates/mindmount-cli/src/lifecycle.rs`
+- Create: `crates/mindmount-server/tests/it/commands.rs` (from `crates/mindmount-cli/tests/it/local.rs`)
+- Modify: `crates/mindmount-server/tests/it/main.rs` (add `mod commands;`)
+
+The CLI keeps its copies until Task 2, so both binaries build after this task.
+
+**Interfaces:**
+- Produces: binary `mindmount-server` with subcommands `serve [--config]`, `migrate`,
+  `keys generate`, `token mint`; `env!("CARGO_BIN_EXE_mindmount-server")` in server tests.
+
+- [ ] **Step 1: Manifests.** In `crates/mindmount-server/Cargo.toml` add the `[[bin]]`
+  (`name = "mindmount-server"`, `path = "src/bin/mindmount-server/main.rs"`); dependencies
+  `clap = { version = "4.6.7", features = ["derive", "env"] }`, `aws-config = "1.13.0"`,
+  `aws-sdk-s3` with the exact features and comment from `crates/mindmount-cli/Cargo.toml`;
+  `tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }` (replacing its
+  own version line); dev-dependency `tempfile.workspace = true`. Add the `tracing-subscriber`
+  version line to `[workspace.dependencies]` in alphabetical order.
+
+- [ ] **Step 2: Move the tests first.** Create `tests/it/commands.rs` from `local.rs`: module doc
+  "`mindmount-server`'s commands that need no API server: `keys`, `migrate`."; rename the helper
+  `mindmount` to `mindmount_server` and run `env!("CARGO_BIN_EXE_mindmount-server")`; rename
+  `LIFECYCLE_PREFIX` to `"server-lifecycle-test"`. Test bodies otherwise unchanged. Add
+  `mod commands;` to `tests/it/main.rs`.
+
+- [ ] **Step 3: Run them to see them fail.**
+  Run: `cargo test -p mindmount-server --test it commands::`
+  Expected: compile error, `CARGO_BIN_EXE_mindmount-server` not defined.
+
+- [ ] **Step 4: The binary.** `main.rs`:
+  - `#![expect(clippy::print_stdout, reason = "the commands print their one-line result")]`
+  - `mod keys; mod lifecycle; mod migrate; mod token;` and the `DEV_*` constants moved from
+    `crates/mindmount-cli/src/commands/mod.rs:29-33` (`DEV_KEYS_DIR` beside `keys`, the others
+    beside `token`; keep them `const`, private to their module).
+  - `#[derive(Parser)] #[command(name = "mindmount-server", about = "The mindmount server: run it and administer it")] struct Cli { #[command(subcommand)] command: Command }`
+  - `enum Command { Serve { #[arg(long, env = "MINDMOUNT_CONFIG")] config: Option<PathBuf> }, Migrate(migrate::MigrateArgs), Keys { #[command(subcommand)] command: keys::KeysCommand }, Token { #[command(subcommand)] command: token::TokenCommand } }`
+    with the doc comments from the CLI's `Command` (`main.rs:31-54`).
+  - `#[tokio::main] async fn main() -> ExitCode`: `init_tracing()` first (an error prints
+    `Error: {error:?}` and exits 1), then `Cli::parse()`, run, shut the provider down with the
+    same `warn!` as `crates/mindmount-cli/src/main.rs:76-80`.
+  - `fn outcome(result: anyhow::Result<()>) -> ExitCode`, the body of the CLI's `local_outcome`.
+  - Unit test `cli_definition_is_valid` (`Cli::command().debug_assert()`).
+  In the copied files: `use mindmount_server::…` paths stay (the bin is a separate crate);
+  `migrate.rs` uses `crate::lifecycle`; `token.rs` tests use `crate::{Cli, Command}` and parse
+  from `"mindmount-server"`. Delete `mint_keeps_its_own_tenant` and its doc comment; keep the
+  other three token tests, the `keys` Linux-only test and the lifecycle test unchanged.
+
+- [ ] **Step 5: Run the tests.**
+  Run: `cargo test -p mindmount-server --bin mindmount-server` then
+  `cargo test -p mindmount-server --test it commands::`
+  Expected: 6 unit tests (5 on non-Linux) and 4 integration tests pass.
+
+- [ ] **Step 6: Lint.** `cargo clippy -p mindmount-server --all-targets -- -D warnings`: clean.
+
+- [ ] **Step 7: Commit.**
+  ```bash
+  git add Cargo.toml Cargo.lock crates/mindmount-server/Cargo.toml crates/mindmount-server/src/bin crates/mindmount-server/tests/it/commands.rs crates/mindmount-server/tests/it/main.rs
+  git commit -m "feat(server): a mindmount-server binary with serve, migrate, keys and token"
+  ```
+
+### Task 2: A CLI without the server
+
+**Files:**
+- Modify: `crates/mindmount-cli/Cargo.toml`, `crates/mindmount-cli/src/main.rs`,
+  `crates/mindmount-cli/src/commands/mod.rs`, `crates/mindmount-cli/src/mount.rs`,
+  `crates/mindmount-cli/tests/it/main.rs`, `Cargo.toml:56` (the `print_stdout` comment)
+- Create: `crates/mindmount-cli/src/logging.rs`
+- Delete: `crates/mindmount-cli/src/commands/{keys,token,migrate}.rs`,
+  `crates/mindmount-cli/src/lifecycle.rs`, `crates/mindmount-cli/tests/it/local.rs`
+- Modify: `.github/workflows/ci.yml` (the dependency check step only; the rest is Task 4)
+
+**Interfaces:**
+- Consumes: Task 1 (the commands now live in the server).
+- Produces: `logging::init(quiet_mount: bool)`, `logging::DEFAULT_LOG_FILTER`; in Task 3 the
+  quiet logic fills in what `quiet_mount` is.
+
+- [ ] **Step 1: The dependency check, failing on today's tree.** Add a CI step "CLI dependency
+  check" right after "Clippy" in the check job:
+  ```yaml
+      # The CLI talks to the server over HTTP only; none of the server's code or its database
+      # and S3 clients may reach its normal dependency tree, on any target.
+      - name: CLI dependency check
+        run: |
+          tree=$(cargo tree --locked -p mindmount-cli -e normal --target all --prefix none)
+          if grep -E '^(mindmount-server|sqlx|aws-sdk-s3) ' <<<"$tree"; then exit 1; fi
+  ```
+  Run the two lines locally in bash.
+  Expected: prints `mindmount-server v0.1.0 (…)`, `sqlx v…`, `aws-sdk-s3 v…` lines, exit 1.
+  (`tree=$(…)` under the step's `bash -e` fails the step when `cargo tree` fails.)
+
+- [ ] **Step 2: Manifest.** Remove `mindmount-server`, `aws-config`, `aws-sdk-s3`, `sqlx`,
+  `tracing` (re-add only if `logging.rs` uses it), the `[features]` section and the optional
+  flags; move `chrono` to `[dev-dependencies]`; add
+  `[target.'cfg(target_os = "linux")'.dependencies]` with `mindmount-mount` (path and version
+  as today) and `toml.workspace = true`; add
+  `tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }`.
+
+- [ ] **Step 3: Source.**
+  - `main.rs`: drop `Serve`, `Migrate`, `Keys`, `Token` and their `run` arms, the
+    `mindmount_server` import, the crate-level `#![expect(clippy::print_stdout)]` and the tracer
+    shutdown. `Cli::parse()` and `check_usage` first, then `logging::init(false)` (Task 3
+    replaces `false`). Every `#[cfg(all(feature = "mount", target_os = "linux"))]` becomes
+    `#[cfg(target_os = "linux")]`, in `main.rs` and its tests. `local_outcome` gets
+    `#[cfg(target_os = "linux")]` and its doc says it is `mount`'s outcome. The `respond` doc
+    comment (`main.rs:99-100`): "Only this path builds a client: building one needs CA
+    certificates, and `mount` builds its own."
+  - `commands/mod.rs`: drop `mod keys; mod migrate; mod token;`, their `pub use` lines and the
+    `DEV_*` constants.
+  - `logging.rs`: `pub const DEFAULT_LOG_FILTER: &str = "warn,mindmount_mount=info";` and
+    `pub fn init(quiet_mount: bool)`: `tracing_subscriber::registry()` with an `EnvFilter`
+    (from `RUST_LOG` when it parses, else `DEFAULT_LOG_FILTER`), `fmt::layer().with_writer(std::io::stderr)`
+    (`.json()` when `MINDMOUNT_LOG_FORMAT` equals `json` ignoring case), `try_init()` with the
+    error ignored. Doc comment states the rule and why stderr (log lines never mix into command
+    output).
+  - `Cargo.toml:56` comment: "Output goes through each command's writer; the server binary
+    allows it for its one-line results."
+  - Delete the moved files and `tests/it/local.rs`; drop `mod local;` from `tests/it/main.rs`.
+
+- [ ] **Step 4: Run the CLI's tests and lints.**
+  Run: `cargo test -p mindmount-cli` then `cargo clippy -p mindmount-cli --all-targets -- -D warnings`
+  Expected: all pass, including the mount parse tests in `main.rs` and `mount.rs` (Linux box);
+  clippy clean.
+
+- [ ] **Step 5: The dependency check passes.** Run the Step 1 lines again.
+  Expected: no output, exit 0.
+
+- [ ] **Step 6: Commit.**
+  ```bash
+  git add .github/workflows/ci.yml Cargo.toml Cargo.lock crates/mindmount-cli
+  git commit -m "refactor(cli): drop the server commands, the server dependency and the mount feature"
+  ```
+  (`git add crates/mindmount-cli` stages the deletions in that folder only.)
+
+### Task 3: Turning the mount's info lines off
+
+**Files:**
+- Modify: `crates/mindmount-mount/src/config.rs` (`MountSettings`)
+- Modify: `crates/mindmount-cli/src/logging.rs`, `crates/mindmount-cli/src/mount.rs`,
+  `crates/mindmount-cli/src/main.rs`
+
+**Interfaces:**
+- Consumes: `logging::init`, `DEFAULT_LOG_FILTER` (Task 2).
+- Produces:
+  - `MountSettings.quiet: Option<bool>` (doc: "Hides the mount's start, stop and save-report
+    lines. Read by the CLI's logging setup, not by the mount.")
+  - `logging::QUIET_MOUNT_FILTER: &str = "warn"`
+  - `logging::log_filter(rust_log: Option<&str>, quiet_mount: bool) -> EnvFilter`
+  - `logging::init(quiet_mount: bool)` now calls `log_filter(std::env::var("RUST_LOG").ok().as_deref(), quiet_mount)`
+  - `mount::read_settings(path: Option<&Path>) -> anyhow::Result<MountSettings>`
+  - `MountArgs.quiet: bool` with `#[arg(short, long, env = "MINDMOUNT_QUIET")]`, doc
+    "Hide the mount's start, stop and save-report log lines (also `quiet = true` in --config)."
+  - `MountArgs::is_quiet(&self, settings: &MountSettings) -> bool` (`self.quiet || settings.quiet == Some(true)`)
+  - `MountArgs::run(self, connection: &Connection, settings: MountSettings)` and
+    `mount_config(connection, args, settings: MountSettings)`; the file is read once.
+
+- [ ] **Step 1: Failing tests.**
+  In `logging.rs`:
+  ```rust
+  #[test]
+  fn rust_log_replaces_the_filter_whole() {
+      assert_eq!(log_filter(Some("debug"), true).to_string(), "debug");
+  }
+  #[test]
+  fn a_quiet_mount_logs_warnings_only() {
+      assert_eq!(log_filter(None, true).to_string(), QUIET_MOUNT_FILTER);
+  }
+  #[test]
+  fn otherwise_the_default_keeps_the_mounts_info_lines() {
+      assert_eq!(log_filter(None, false).to_string(), DEFAULT_LOG_FILTER);
+  }
+  #[test]
+  fn an_invalid_rust_log_falls_back_to_the_default() {
+      assert_eq!(log_filter(Some("=="), true).to_string(), QUIET_MOUNT_FILTER);
+      assert_eq!(log_filter(Some("=="), false).to_string(), DEFAULT_LOG_FILTER);
+  }
+  ```
+  (If `EnvFilter`'s `Display` orders directives differently from the input, compare against
+  `EnvFilter::new(<expected>).to_string()` instead.)
+  In `mount.rs`: `a_settings_file_tunes_the_config_and_rejects_unknown_keys` uses
+  `read_settings` for both files; new `quiet_comes_from_the_flag_or_the_settings_file` (flag
+  off + `quiet = true` file → quiet; flag on + empty settings → quiet; neither → not quiet);
+  new `an_unreadable_settings_file_is_named` (`read_settings(Some("/no/such/mount.toml"))` error
+  contains the path). In `main.rs`: `mount_takes_quiet_by_flag_and_by_env` parses
+  `["mindmount","mount","/mnt/fs","-q"]` → `args.quiet`, and asserts
+  `Cli::command().find_subcommand("mount").unwrap().get_arguments().find(|a| a.get_id() == "quiet").unwrap().get_env() == Some(OsStr::new("MINDMOUNT_QUIET"))`.
+
+- [ ] **Step 2: Run them to see them fail.**
+  Run: `cargo test -p mindmount-cli --bin mindmount`
+  Expected: compile errors for `log_filter`, `QUIET_MOUNT_FILTER`, `read_settings`, `quiet`.
+
+- [ ] **Step 3: Implement** the interfaces above. `main` after parsing and `check_usage`:
+  for `Command::Mount(args)` (Linux), `read_settings(args.config.as_deref())`; on error print
+  `Error: {error:?}` and exit 1 (through `local_outcome`); else
+  `logging::init(args.is_quiet(&settings))` and run with the settings. Every other command:
+  `logging::init(false)`.
+
+- [ ] **Step 4: Run the tests.** `cargo test -p mindmount-cli --bin mindmount` and
+  `cargo test -p mindmount-mount --lib config::`: pass. Clippy on both crates: clean.
+
+- [ ] **Step 5: Commit.**
+  ```bash
+  git add crates/mindmount-mount/src/config.rs crates/mindmount-cli/src
+  git commit -m "feat(cli): mount --quiet, MINDMOUNT_QUIET and quiet = true hide the mount's info lines"
+  ```
+
+### Task 4: CI, Dockerfile, e2e and linux-check
+
+**Files:**
+- Modify: `.github/workflows/ci.yml`, `Dockerfile`, `docker/mount-e2e/run.sh`,
+  `docker/dev/linux-check.sh`
+
+- [ ] **Step 1: CI.** Remove "Clippy (mount feature)" and "Test (mount feature)". The e2e build
+  step runs `cargo test --locked -p mindmount-cli -p mindmount-server --no-run`; replace its
+  comment with: the binaries `cargo test --workspace` leaves are not shipped builds (the mount
+  crate's dev-dependency on itself turns on `test-seams`, and its `tokio` dev-dependency turns on
+  `test-util`), so this step builds both binaries with only the two crates' own dev-dependencies;
+  it recompiles `tokio` and the crates above it. Artifact `name: mindmount-linux-arm64`, `path:`
+  both `target/debug/mindmount` and `target/debug/mindmount-server`. The e2e job sets
+  `MINDMOUNT_E2E_BINARIES: ${{ runner.temp }}/mindmount-bin`.
+
+- [ ] **Step 2: Dockerfile.** Build stage:
+  `cargo build --locked --release -p mindmount-server -p mindmount-cli` then
+  `cp target/release/mindmount target/release/mindmount-server /`. `prebuilt`: two `COPY
+  --from=mindmount-binary --chmod=0755` lines (`mindmount`, `mindmount-server`). `mount`:
+  copies only `/mindmount`. `server`: copies only `/mindmount-server` to
+  `/usr/local/bin/mindmount-server`, `ENTRYPOINT ["mindmount-server"]`, `CMD ["serve"]`. Header:
+  one build makes both binaries; each image holds one; `BINARY_SOURCE=prebuilt` takes both from
+  the `mindmount-binary` context.
+
+- [ ] **Step 3: run.sh.** `MINDMOUNT_E2E_BINARIES=<folder>` replaces `MINDMOUNT_E2E_BINARY`;
+  check `mindmount` and `mindmount-server` both exist there (`fail "no <name> in MINDMOUNT_E2E_BINARIES=<dir>"`),
+  copy both into the temporary context. Header comment follows.
+
+- [ ] **Step 4: Check run.sh's guard.** `MINDMOUNT_E2E_BINARIES=$(mktemp -d) docker/mount-e2e/run.sh`
+  Expected: `FAIL: no mindmount in MINDMOUNT_E2E_BINARIES=…`, exit 1, before any build.
+
+- [ ] **Step 5: linux-check.sh.** Commands: `cargo clippy --locked --workspace --all-targets -- -D warnings`,
+  `cargo test --locked -p mindmount-mount --lib -- adapter:: runner::`,
+  `cargo test --locked -p mindmount-cli --bin mindmount`,
+  `cargo test --locked -p mindmount-server --bin mindmount-server`. Header: drop the feature.
+
+- [ ] **Step 6: The real-mount suite with the two binaries.** Build them as CI does
+  (`cargo test --locked -p mindmount-cli -p mindmount-server --no-run`), copy
+  `target/debug/mindmount` and `target/debug/mindmount-server` into a fresh folder, then
+  `MINDMOUNT_E2E_BINARIES=<folder> docker/mount-e2e/run.sh`.
+  Expected: ends with `e2e: all green`. (Alone on the box: no cargo run at the same time.)
+
+- [ ] **Step 7: Commit.**
+  ```bash
+  git add .github/workflows/ci.yml Dockerfile docker/mount-e2e/run.sh docker/dev/linux-check.sh
+  git commit -m "ci: build and ship the two binaries, one per image"
+  ```
+
+### Task 5: Playground tokens from the host
+
+**Files:**
+- Modify: `docker/playground/docker-compose.yaml`, `docker/playground/scripts/mint-token.sh`,
+  `docker/playground/scripts/as.sh`, `docker/playground/server.toml`, `docker/playground/README.md`
+
+- [ ] **Step 1: Compose.** `keys`: entrypoint `["sh", "-c", "[ -f /keys/issuer.pub ] || mindmount-server keys generate --out /keys"]`
+  (guard kept). New `token` service: `<<: *server-build`, `user: "0:0"`,
+  `profiles: ["tools"]`, `entrypoint: ["/playground/scripts/mint-token.sh"]`, `command: []`,
+  `environment: { PLAYGROUND_TENANT: "${PLAYGROUND_TENANT:-demo}" }`, volumes
+  `./.data/keys:/keys:ro`, `./.data/tokens:/tokens`, `./scripts:/playground/scripts:ro`; a
+  comment says it mints from the host and only the issuer holds the key. `box`: drop the
+  `.data/keys` mount and its comment, add `./.data/tokens:/root/tokens:ro`. Header comment:
+  minting line.
+
+- [ ] **Step 2: Scripts.** `mint-token.sh`: usage
+  `docker compose -f docker/playground/docker-compose.yaml run --rm token <user> [scope] [extra mindmount-server token mint flags...]`,
+  writes `/tokens/<user>.jwt` via `.tmp` and `mv`, runs `mindmount-server token mint`; it
+  prints the host path `docker/playground/.data/tokens/<user>.jwt`. `as.sh`: the missing-token
+  hint names the host command. `server.toml:6`: `mindmount-server token mint`.
+
+- [ ] **Step 3: README.** File table (the box reads `.data/tokens`; the `token` service reads
+  the private key), the `.data` paragraph, "In the box" (mint from the host first, in a
+  "From the host" block), the `--paths` tip, the re-mint tip, troubleshooting rows 91–92, and
+  "The box already has … `mindmount`".
+
+- [ ] **Step 4: Manual run** (alone on the box; Docker builds a release image): remove
+  `docker/playground/.data`, `up -d --build --wait`, `run --rm token admin "fs:read fs:write fs:admin"`,
+  `run --rm token bob`, then in the box `mount.sh admin`, `mount.sh bob`, the README
+  walkthrough. A second `up -d --wait` succeeds (the `keys` guard). `down -v` at the end.
+  Expected: every step as the README says; record the outcome for the PR.
+
+- [ ] **Step 5: Commit.**
+  ```bash
+  git add docker/playground/docker-compose.yaml docker/playground/scripts/mint-token.sh docker/playground/scripts/as.sh docker/playground/server.toml docker/playground/README.md
+  git commit -m "chore(playground): mint tokens from the host with a token service"
+  ```
+
+### Task 6: Docs
+
+**Files:**
+- Modify: `README.md`, `AGENTS.md`, `mindmount.example.toml`,
+  `docs/specs/2026-10-24-mindmount-mount-design.md`, `docs/specs/2026-11-12-separate-binaries.md`
+  (status line)
+
+- [ ] **Step 1: README.** As spec section 9: development tokens block (`mindmount-server
+  migrate|keys generate|serve|token mint`; `cargo run -p mindmount-cli --` and
+  `cargo run -p mindmount-server --`), CLI intro line ("`mount` ignores the global `--json`"),
+  a CLI logging paragraph (stderr, `RUST_LOG`, `warn,mindmount_mount=info`, `--quiet`,
+  `MINDMOUNT_LOG_FORMAT`), Configuration (`mindmount-server serve --config`, the
+  `MINDMOUNT_MIGRATE_DATABASE_URL` row), Production setup steps 1, 3 and 5,
+  Mount section (Linux builds include it; the synopsis and a `--quiet` bullet with
+  `MINDMOUNT_QUIET`), Mount settings table row `quiet` (`false`), the e2e paragraph
+  (`MINDMOUNT_E2E_BINARIES`, "a Linux build of both binaries"), the dated benchmark line gains
+  "(now the `Dockerfile`'s `mount` target)".
+
+- [ ] **Step 2: AGENTS.md.** Crates table rows for `mindmount-server` ("…; also the
+  `mindmount-server` binary: `serve`, `migrate`, `keys`, `token`") and `mindmount-cli` ("The
+  `mindmount` binary: API commands, and `mount` on Linux"). Commands: drop the two mount-feature
+  lines, `linux-check.sh` comment says "the Linux-only lint and tests", add the dependency check
+  one-liner. How to test, "Before a PR": on a Linux host `cargo test --workspace` and clippy
+  already cover the mount command; on macOS `linux-check.sh`.
+
+- [ ] **Step 3: Others.** `mindmount.example.toml:9-10`; mount design spec line 89
+  (`mindmount mount`, Linux only), lines 643–644 (the `Dockerfile`'s `mount` target holds the
+  `mindmount` binary), and its mount options list gains `--quiet`/`MINDMOUNT_QUIET` and the
+  `quiet` setting; this spec's status line: "Approved by the owner on 2026-11-12. Implemented in
+  issue #43 (plan `docs/plans/2026-11-12-separate-binaries.md`)."
+
+- [ ] **Step 4: Check for old names.**
+  Run: `git grep -nE 'mindmount (serve|migrate|keys|token)|features mount|mindmount-cli/mount|MINDMOUNT_E2E_BINARY\b|mount. cargo feature' -- ':!docs/plans' ':!docs/specs' docs/specs/2026-10-24-mindmount-mount-design.md`
+  Expected: no output. (Plans and the other specs are a record and keep the old names.)
+
+- [ ] **Step 5: Commit.**
+  ```bash
+  git add README.md AGENTS.md mindmount.example.toml docs/specs/2026-10-24-mindmount-mount-design.md docs/specs/2026-11-12-separate-binaries.md
+  git commit -m "docs: the two binaries, the CLI's logging and the quiet mount"
+  ```
+
+### Task 7: Final checks and the numbers
+
+- [ ] **Step 1:** `cargo fmt --all --check`; `cargo clippy --locked --all-targets -- -D warnings`;
+  the dependency check lines from Task 2. All clean.
+- [ ] **Step 2:** `cargo test --locked --workspace` (alone on the box). All pass.
+- [ ] **Step 3: After numbers.** `cargo build --locked --release -p mindmount-cli`;
+  `ls -l target/release/mindmount`;
+  `cargo tree --locked -p mindmount-cli -e normal --prefix none --no-dedupe | sort -u | wc -l`.
+  Put them next to the before numbers from the handoff note in the PR body, as evidence, not a
+  gate.
+- [ ] **Step 4:** The PR (after the owner's go-ahead to push) states: the before/after numbers,
+  the e2e result from Task 4, the playground run from Task 5, the CI e2e build step's time, and
+  that logs moved from stdout to stderr.
