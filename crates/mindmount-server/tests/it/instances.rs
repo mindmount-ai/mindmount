@@ -181,6 +181,11 @@ async fn a_run_whose_lock_connection_is_killed_still_records_its_finish() {
         let job = job.clone();
         async move { run_if_due(&state, &job).await }
     });
+    // The run has started, so the due check is past and a is not about to return early.
+    common::wait_until("a's run to start", async || {
+        (calls.load(Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
     let pid = common::wait_until("a to hold the job lock", async || {
         job_lock_holder(&a, &name).await
     })
@@ -267,8 +272,8 @@ async fn ready_turns_503_when_shutdown_starts_and_health_stays_200() {
     );
 
     a.server.shut_down();
-    common::wait_until("A's /ready to answer 503", async || {
-        (a.state.is_shutting_down()).then_some(())
+    common::wait_until("A's shutdown flag", async || {
+        a.state.is_shutting_down().then_some(())
     })
     .await;
 
