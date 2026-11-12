@@ -52,6 +52,14 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default)]
     pub jobs: JobsConfig,
+    /// How long the server keeps serving after a shutdown signal. `/ready` answers 503 from the
+    /// signal on, so a load balancer stops sending new requests before the listener closes.
+    #[serde(
+        rename = "shutdown_drain_secs",
+        default = "default_shutdown_drain",
+        deserialize_with = "duration_from_secs"
+    )]
+    pub shutdown_drain: Duration,
 }
 
 impl fmt::Debug for Config {
@@ -65,6 +73,7 @@ impl fmt::Debug for Config {
             .field("blobs", &self.blobs)
             .field("limits", &self.limits)
             .field("jobs", &self.jobs)
+            .field("shutdown_drain", &self.shutdown_drain)
             .finish()
     }
 }
@@ -650,6 +659,10 @@ impl JobsConfig {
     }
 }
 
+fn default_shutdown_drain() -> Duration {
+    Duration::from_secs(5)
+}
+
 fn default_listen_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 7070))
 }
@@ -785,6 +798,19 @@ mod tests {
             assert_eq!(config.blobs.prefix, "mindmount");
             assert_eq!(config.listen_addr.port(), 7070);
             assert_eq!(config.metrics_listen_addr.port(), 9464);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn shutdown_drain_secs_defaults_to_5_and_reads_its_env_var() {
+        Jail::expect_with(|jail| {
+            jail.create_file("mindmount.toml", MINIMAL)?;
+            let config = Config::load(Some(Path::new("mindmount.toml")))?;
+            assert_eq!(config.shutdown_drain, Duration::from_secs(5));
+            jail.set_env("MINDMOUNT_SHUTDOWN_DRAIN_SECS", "0");
+            let config = Config::load(Some(Path::new("mindmount.toml")))?;
+            assert_eq!(config.shutdown_drain, Duration::ZERO);
             Ok(())
         });
     }

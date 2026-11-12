@@ -2903,6 +2903,7 @@ dependencies = [
  "sqlx",
  "testcontainers-modules",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

@@ -243,3 +243,61 @@ async fn a_failed_or_panicking_run_leaves_the_job_due_and_frees_the_lock() {
     );
     assert!(finish_recorded(&a, &name).await);
 }
+
+/// Long enough that the instance still listens when the test ends; nothing waits for it.
+const LONG_DRAIN: Duration = Duration::from_secs(60);
+
+async fn ready(app: &TestApp) -> reqwest::Response {
+    app.root()
+        .request(Method::GET, "/ready")
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn ready_turns_503_when_shutdown_starts_and_health_stays_200() {
+    let a = TestApp::spawn_with(|config| config.shutdown_drain = LONG_DRAIN).await;
+    let b = a.spawn_instance().await;
+    let response = ready(&a).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        json!({ "status": "ready" })
+    );
+
+    a.server.shut_down();
+    common::wait_until("A's /ready to answer 503", async || {
+        (a.state.is_shutting_down()).then_some(())
+    })
+    .await;
+
+    let response = ready(&a).await;
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        json!({ "status": "shutting_down" })
+    );
+    let health = a
+        .root()
+        .request(Method::GET, "/health")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+    assert_eq!(ready(&b).await.status(), 200);
+}
+
+#[tokio::test]
+async fn a_request_during_the_drain_succeeds_and_closes_the_connection() {
+    let a = TestApp::spawn_with(|config| config.shutdown_drain = LONG_DRAIN).await;
+    a.server.shut_down();
+    common::wait_until("the shutdown flag", async || {
+        a.state.is_shutting_down().then_some(())
+    })
+    .await;
+
+    let response = a.root().put_text("/drain.md", "still served").await;
+    assert!(response.status().is_success(), "{}", response.status());
+    assert_eq!(response.headers()["connection"], "close");
+}

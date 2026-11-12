@@ -1,9 +1,11 @@
 use anyhow::Context as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::{FromRequestParts, MatchedPath, Request, State};
+use axum::http::header::HeaderName;
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, header::HeaderName};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -11,6 +13,7 @@ use axum::{Json, Router};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tower_http::timeout::RequestBodyTimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::Span;
@@ -38,9 +41,15 @@ pub struct AppState {
     pub blobs: Arc<dyn BlobStore>,
     pub upload_slots: Arc<Semaphore>,
     pub buffered_bodies: Arc<Semaphore>,
+    /// Set when shutdown starts; `/ready` and `Connection: close` read it.
+    pub shutting_down: Arc<AtomicBool>,
 }
 
 impl AppState {
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
     pub async fn tenant_id(&self, external_id: &str) -> AppResult<TenantId> {
         self.tenants.resolve(&self.db, external_id).await
     }
@@ -95,11 +104,40 @@ pub async fn build_state(config: Config) -> anyhow::Result<AppState> {
         blobs,
         upload_slots,
         buffered_bodies,
+        shutting_down: Arc::new(AtomicBool::new(false)),
     })
 }
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({ "status": "ok", "auth_mode": state.auth.mode().as_str() }))
+}
+
+/// Reads only the shutdown flag, never the database: a database outage must not take every
+/// instance out of the load balancer, and `/health` already reports a running process.
+async fn ready(State(state): State<AppState>) -> (StatusCode, Json<serde_json::Value>) {
+    if state.is_shutting_down() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "shutting_down" })),
+        );
+    }
+    (StatusCode::OK, Json(json!({ "status": "ready" })))
+}
+
+/// During the drain every response asks its client to close the connection, so keep-alive
+/// connections move to another instance instead of staying on one that is about to stop.
+async fn close_when_shutting_down(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if state.is_shutting_down() {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 /// Reuses an incoming `x-request-id` of at most `MAX_REQUEST_ID_BYTES` or makes one; error
@@ -227,6 +265,7 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn(record_route));
     let operations = Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route_layer(conceal)
         .route_layer(middleware::from_fn(record_route));
     Router::new()
@@ -238,6 +277,10 @@ pub fn router(state: AppState) -> Router {
             state.config.limits.upload.body_idle_timeout,
         ))
         .layer(TraceLayer::new_for_http().make_span_with(request_span))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            close_when_shutting_down,
+        ))
         .layer(middleware::from_fn(request_id))
         .with_state(state)
 }
@@ -255,9 +298,22 @@ pub async fn serve_metrics_on(listener: TcpListener) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn serve_on(listener: TcpListener, state: AppState) -> anyhow::Result<()> {
+/// Serves until `shutdown` is cancelled, then keeps serving for `shutdown_drain` with `/ready`
+/// answering 503, so a load balancer stops routing here before the listener closes. axum needs
+/// a `'static` future and runs it in its own task, so the flag is set the moment the token fires.
+pub async fn serve_on(
+    listener: TcpListener,
+    state: AppState,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    let flag = state.shutting_down.clone();
+    let drain = state.config.shutdown_drain;
     axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown.cancelled_owned().await;
+            flag.store(true, Ordering::Relaxed);
+            tokio::time::sleep(drain).await;
+        })
         .await?;
     Ok(())
 }
@@ -273,15 +329,32 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let state = build_state(config).await?;
     warn_if_isolation_is_bypassed(&state.db).await;
     let jobs = crate::jobs::spawn(state.clone());
+    let shutdown = CancellationToken::new();
+    let signalled = shutdown.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        signalled.cancel();
+    });
+    let jobs_stopped = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            shutdown.cancelled().await;
+            if let Some(jobs) = jobs {
+                jobs.stop().await;
+            }
+        }
+    });
     let metrics = tokio::spawn(async move {
         if let Err(error) = serve_metrics_on(metrics_listener).await {
             tracing::error!(%error, "the metrics listener stopped");
         }
     });
-    let served = serve_on(listener, state).await;
+    let served = serve_on(listener, state, shutdown.clone()).await;
+    // A listener failure ends `serve_on` without a signal; the jobs must stop then too.
+    shutdown.cancel();
     metrics.abort();
-    if let Some(jobs) = jobs {
-        jobs.stop().await;
+    if let Err(error) = jobs_stopped.await {
+        tracing::error!(%error, "stopping the jobs failed");
     }
     served
 }

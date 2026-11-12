@@ -1,6 +1,7 @@
 listen_addr = "0.0.0.0:7070"
 metrics_listen_addr = "0.0.0.0:9464"
 database_url = "postgres://mindmount_server:change-me@localhost:5433/mindmount"
+shutdown_drain_secs = 5   # keep serving this long after SIGTERM while /ready answers 503
 
 [auth]
 mode = "jwt"            # or "none" (open mode; also MINDMOUNT_AUTH_MODE=none)
