@@ -40,14 +40,38 @@ jobs:
       - name: Test (mount feature)
         run: cargo test --locked -p mindmount-cli --features mount --bin mindmount
 
+      # The mount end-to-end job runs this binary instead of compiling the workspace again. A
+      # debug build reuses the dependencies the tests just compiled; the e2e suite checks
+      # behaviour, and its benchmark fails only on request counts, which the build profile
+      # does not change. Building it for the CLI's integration tests (`--no-run`) keeps the
+      # dev-dependencies' features, so no dependency compiles again; a plain `cargo build`
+      # drops them and rebuilt about 50 crates.
+      - name: Build the binary for the end-to-end job
+        run: cargo test --locked -p mindmount-cli --features mount --no-run
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mindmount-linux-arm64
+          path: target/debug/mindmount
+          retention-days: 1
+          if-no-files-found: error
+
   mount-e2e:
-    runs-on: ubuntu-24.04
+    # The same CPU as `check`, so the binary it built runs here.
+    runs-on: ubuntu-24.04-arm
     needs: check
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: mindmount-linux-arm64
+          path: ${{ runner.temp }}/mindmount-bin
+
       # The benchmark adds minutes, so it runs only on main.
       - name: Real-mount e2e (Docker)
         env:
           MINDMOUNT_SHARE_DIR: /tmp/mindmount-share
+          MINDMOUNT_E2E_BINARY: ${{ runner.temp }}/mindmount-bin/mindmount
         run: docker/mount-e2e/run.sh ${{ github.ref == 'refs/heads/main' && '--bench' || '' }}

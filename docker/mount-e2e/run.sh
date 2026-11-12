@@ -4,6 +4,8 @@
 # --bench runs the smoothness benchmark first. It fails on a missed request-count or
 # request-kind target (BENCH_ASSERT=0: report only). Time targets depend on the machine and
 # fail the run only with BENCH_ASSERT_TIME=1; otherwise a time miss is reported as `slow`.
+# MINDMOUNT_E2E_BINARY=<path> puts that Linux `mindmount` binary (built with the mount feature,
+# for the Docker host's CPU) in the images instead of compiling one; CI passes its check job's.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 export MINDMOUNT_SHARE_DIR="${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}"
@@ -13,18 +15,28 @@ compose=(docker compose -f "$here/docker-compose.yaml")
 # at most 25 s and must be gone before the 30 s stop grace period.
 SHUTDOWN_LIMIT_SECONDS=27
 
+binary_dir=""
 cleanup() {
   "${compose[@]}" down -v --remove-orphans || true
   "$here/../mount/cleanup-share.sh" "$MINDMOUNT_SHARE_DIR/e2e" || true
+  [ -z "$binary_dir" ] || rm -rf "$binary_dir"
 }
 trap cleanup EXIT
 
 runner() { "${compose[@]}" exec -T runner "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# Several services share each image, so each image is built through one service. The server
-# and mount images share one Rust build: the mount image builds it, and the server image
-# then reuses its cached layer.
+if [[ -n "${MINDMOUNT_E2E_BINARY:-}" ]]; then
+  [ -f "$MINDMOUNT_E2E_BINARY" ] || fail "no binary at MINDMOUNT_E2E_BINARY=$MINDMOUNT_E2E_BINARY"
+  # The build context holds only the binary, so nothing else is sent to the builder.
+  binary_dir="$(mktemp -d)"
+  cp "$MINDMOUNT_E2E_BINARY" "$binary_dir/mindmount"
+  export MINDMOUNT_BINARY_SOURCE=prebuilt MINDMOUNT_BINARY_DIR="$binary_dir"
+fi
+
+# Several services share each image, so each image is built through one service. Without a
+# prebuilt binary the server and mount images share one Rust build: the mount image builds
+# it, and the server image then reuses its cached layer.
 "${compose[@]}" build mount-a runner
 "${compose[@]}" build migrate
 "${compose[@]}" up -d --no-build --wait

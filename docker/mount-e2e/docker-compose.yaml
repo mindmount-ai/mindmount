@@ -3,9 +3,13 @@
 name: mindmount-mount-e2e
 
 x-share: &share ${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}/e2e
+# run.sh sets these when it is given a prebuilt binary; by default the images compile it.
+x-build-args: &build-args
+  args: { BINARY_SOURCE: "${MINDMOUNT_BINARY_SOURCE:-build}" }
+  additional_contexts: { mindmount-binary: "${MINDMOUNT_BINARY_DIR:-.}" }
 x-mount: &mount
   image: mindmount-mount-e2e/mount
-  build: { context: ../.., dockerfile: Dockerfile, target: mount }
+  build: { context: ../.., dockerfile: Dockerfile, target: mount, <<: *build-args }
   environment: { MINDMOUNT_TENANT: default }
   devices: ["/dev/fuse"]
   cap_add: ["SYS_ADMIN"]
@@ -33,13 +37,13 @@ services:
       RUSTFS_SECRET_KEY: mindmountdevsecret
   migrate:
     image: mindmount-mount-e2e/server
-    build: { context: ../.., dockerfile: Dockerfile, target: server }
+    build: { context: ../.., dockerfile: Dockerfile, target: server, <<: *build-args }
     command: ["migrate"]
     environment: { MINDMOUNT_MIGRATE_DATABASE_URL: "postgres://postgres:postgres@postgres:5432/mindmount" }
     depends_on: { postgres: { condition: service_healthy } }
   mindmount:
     image: mindmount-mount-e2e/server
-    build: { context: ../.., dockerfile: Dockerfile, target: server }
+    build: { context: ../.., dockerfile: Dockerfile, target: server, <<: *build-args }
     environment:
       MINDMOUNT_AUTH_MODE: none
       MINDMOUNT_DATABASE_URL: postgres://postgres:postgres@postgres:5432/mindmount
