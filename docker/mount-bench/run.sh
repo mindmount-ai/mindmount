@@ -2,7 +2,9 @@
 # The mount benchmark: times npm, git and grep work through the FUSE mount against local disk,
 # in a throwaway stack (Postgres, RustFS or a real bucket, the server, one mount, a runner)
 # behind one toxiproxy. Nothing is mounted on the host; the stack is always torn down.
-# Usage (from anywhere; Linux host with bash, docker and flock): docker/mount-bench/run.sh [--smoke]
+# Usage (from anywhere; Linux host with bash, docker and flock):
+#   docker/mount-bench/run.sh [--smoke]
+#   docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR   two run folders, side by side
 # --smoke: the small fixtures. Exit 0 when every expected step ran and succeeded; 1 when a step
 # failed, was skipped or is missing (the report is still written), or the set-up failed; 2: usage.
 # Output: target/bench/<UTC time>/ (steps.jsonl, header.json, results.json, report.md, the logs).
@@ -68,7 +70,7 @@ started_utc=""
 real_s3_used=false
 
 fail() { echo "run.sh: $*" >&2; exit 1; }
-usage() { echo "usage: docker/mount-bench/run.sh [--smoke]" >&2; exit 2; }
+usage() { echo "usage: docker/mount-bench/run.sh [--smoke | compare BEFORE_DIR AFTER_DIR]" >&2; exit 2; }
 
 compose() { docker compose -p "$PROJECT" "${compose_files[@]}" "$@" {LOCK_FD}>&-; }
 runner() { compose exec -T -u "$RUNNER_UID:$RUNNER_UID" -e HOME="$RUNNER_HOME" runner "$@"; }
@@ -331,9 +333,30 @@ write_header() {
     sh -c 'node "$1/report.mjs" header > /out/header.json' sh "$SUITE"
 }
 
+# Prints what two run folders measured, side by side, in a throwaway runner container: the host
+# needs no node, and the stack is not involved. Prints to stdout; exits 2 on a missing file.
+compare_runs() {
+  local before=$1 after=$2 dir
+  for dir in "$before" "$after"; do
+    [[ -f $dir/results.json ]] || { echo "run.sh: $dir/results.json is missing" >&2; exit 2; }
+  done
+  before="$(cd "$before" && pwd)"
+  after="$(cd "$after" && pwd)"
+  docker build -q -f "$here/runner.Dockerfile" -t "$RUNNER_IMAGE" "$here" > /dev/null {LOCK_FD}>&-
+  docker run --rm -v "$here:/bench:ro" -v "$before:/before:ro" -v "$after:/after:ro" \
+    "$RUNNER_IMAGE" node /bench/suite/compare.mjs /before/results.json /after/results.json {LOCK_FD}>&-
+}
+
 main() {
   local smoke=false profile pass
   local prepare_args=() profiles=()
+  case ${1:-} in
+    compare)
+      (($# == 3)) || usage
+      compare_runs "$2" "$3"
+      return
+      ;;
+  esac
   case $# in
     0) ;;
     1) [[ $1 == --smoke ]] || usage; smoke=true; prepare_args=(--smoke) ;;
@@ -376,6 +399,11 @@ main() {
   echo "== report"
   write_header "$smoke"
   runner node "$SUITE/report.mjs" build /out/header.json /out/steps.jsonl /out
+  if $smoke; then
+    # Proves compare runs on real output: a run against itself has no difference and ratios of 1.
+    echo "== compare (the smoke run against itself)"
+    compare_runs "$run_dir" "$run_dir"
+  fi
 }
 
 main "$@"

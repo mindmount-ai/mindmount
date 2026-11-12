@@ -1,0 +1,93 @@
+# Mount benchmark
+
+Times the work an agent does in a folder (npm, git and grep) through the FUSE mount, against the
+same work on local disk, and writes a report. It runs a throwaway stack in containers (Postgres,
+RustFS as the S3 store, the server, one mount, a runner), all behind one toxiproxy, so each
+benchmark profile adds its own network delays. Nothing is mounted on the host. Design and
+reasons: [`docs/specs/2026-11-12-speed-benchmark.md`](../../docs/specs/2026-11-12-speed-benchmark.md).
+
+The three benchmark profiles (see `docs/glossary.md`): local (no delay), cloud-like (1 ms to
+Postgres, 20 ms to S3) and remote mount (cloud-like plus 50 ms between the mount and the
+server). The local side is the median of 3 passes, measured once per run; the mount side is one
+run per profile. There are no speed targets: the report shows times, ratios and request counts,
+and nothing passes or fails on them.
+
+## Run
+
+From the repo root, on a Linux host with bash, docker and flock:
+
+```bash
+docker/mount-bench/run.sh            # every group, every benchmark profile
+docker/mount-bench/run.sh --smoke    # the small fixtures; ends with a compare of the run against itself
+docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR
+```
+
+Exit 0 means every expected step ran and succeeded. Exit 1 means a step failed, was skipped or
+is missing (the report is still written), or the set-up failed. Exit 2 is a usage error, or, for
+`compare`, a missing or unreadable `results.json`.
+
+A full run is long: each request through the remote-mount profile carries 50 ms, and a step
+makes thousands of them. Use `--smoke` to check that everything works first. Do not run it
+alongside a `cargo test`, another benchmark run or any other heavy work on a small box: the
+numbers would measure the contention. A second run on the same machine stops with a message
+(the compose project and the share folder are machine-wide).
+
+## Compare two runs
+
+```bash
+docker/mount-bench/run.sh compare target/bench/<before> target/bench/<after>
+```
+
+Prints, for each benchmark profile both runs have (and the real-S3 run when both have it), a
+table of `Step | Before | After | After ÷ before | Requests before → after` for the mount.
+When the two headers differ in anything but the commit, the dirty flag, the start time and the
+real-S3 prefix, a `Header differences:` section comes first: a comparison across different
+machines or settings is not a comparison of the code. It runs in a throwaway runner container,
+so the host needs no node, and it works before any full run. A later change's "before" is a run
+at its base commit.
+
+## Real S3
+
+By default every profile uses the RustFS container. To also run one more profile against a
+real bucket (1 ms to Postgres, no added delay to S3, which is real):
+
+```bash
+BENCH_S3_BUCKET=my-bucket [MINDMOUNT_BLOBS__REGION=eu-west-1] docker/mount-bench/run.sh
+```
+
+`BENCH_S3_BUCKET` is the only switch; the region defaults to `us-east-1`. The server writes under
+a prefix `run.sh` makes itself (`bench-<random>`). Credentials reach the server container by
+name only, from your environment: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_SESSION_TOKEN` (when set). They are never written to a file, a log, the header or the
+report. With none of them set, the server looks for an instance role over IMDSv2; from inside a
+container that often needs the instance's metadata hop limit set to 2. When the role is not
+reached, pass the keys.
+
+`run.sh` deletes nothing in the bucket. At exit it prints the command that removes the run's
+objects, which you run yourself:
+
+```text
+aws s3 rm --recursive s3://<bucket>/<prefix>/
+```
+
+While the run goes on, the server itself removes the objects of the files the steps delete,
+within the run's prefix. Only files over the inline limit (256 KiB) reach S3; the report says how
+many that is for each group.
+
+## Output
+
+Each run writes `target/bench/<UTC time>/`: `results.json` (what `compare` reads), `report.md`
+(the header as a list, then one table per benchmark profile with times, ratios, requests and
+server time, and a detail list per route), `steps.jsonl`, `header.json`, and the server and mount
+logs. `run.sh` prints `report.md` and the folder when it ends.
+
+## Things to know
+
+- **The npm cache** is a docker volume, `mindmount-bench-npm-cache`, kept between runs so the
+  steps run offline. Remove it with `docker volume rm mindmount-bench-npm-cache` (the next run
+  fills it again).
+- **The page cache.** The local cold grep needs an empty page cache.
+  A throwaway privileged container drops the host's page cache for it. This also empties the
+  npm cache's files from memory, a small effect on the next npm step.
+- **Teardown.** The stack, its volumes and the share folder are removed when the run ends, even
+  when it fails or is interrupted; only the run folder stays.
