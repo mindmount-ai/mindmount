@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: mount.sh <user> [extra `mindmount mount` flags, e.g. --root /notes or --read-only]
-# Mounts as <user> at /mnt/<user>, with the token from mint-token.sh. In open mode
+# Mounts as <user> at /mnt/<user>, with the token minted on the host (README, "From the host"). In open mode
 # (PLAYGROUND_AUTH=none) no token is needed: the mount runs as root of the `default` tenant.
 # The mount runs in the background and logs to /var/log/mindmount-<user>.log.
 set -euo pipefail

@@ -31,7 +31,7 @@ docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U po
 
 ## From the host
 
-Mint a token for each user. The one-shot `token` service writes it to `.data/tokens/<user>.jwt`,
+Mint a token for each user, after `up` has started the stack (it creates the keys). The one-shot `token` service writes it to `.data/tokens/<user>.jwt`,
 which the box sees as `/root/tokens/<user>.jwt`. The tenant is `demo`; set another with
 `-e PLAYGROUND_TENANT=<tenant>` after `run --rm`:
 
@@ -64,7 +64,7 @@ unmount.sh bob               # SIGTERM: saves pending writes, then detaches
   `acl set <path>` with no entries takes a folder away from them; with entries
   (`user:<id>=r|rw`, `group:<id>=r|rw`, `tenant:*=r|rw`) it replaces the path's entries.
 - A token limited with `--paths` cannot read the tenant root, so mount its subtree:
-  from the host `... run --rm token bob "fs:read fs:write" --paths /notes`, then in the box
+  from the host `docker compose -f docker/playground/docker-compose.yaml run --rm token bob "fs:read fs:write" --paths /notes`, then in the box
   `mount.sh bob --root /notes`.
 - Re-minting a token (the same `run --rm token` command) takes effect without remounting.
 - Saves happen on `close`, and `bash` ignores close errors: a refused save shows in

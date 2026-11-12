@@ -22,8 +22,7 @@ the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace                       # needs Docker (testcontainers)
-tree=$(cargo tree --locked -p mindmount-cli -e normal --target all --prefix none)
-if grep -E '^(mindmount-server|sqlx|aws-sdk-s3) ' <<<"$tree"; then exit 1; fi   # CLI dependency check: prints offending crates and fails
+( set -e; tree=$(cargo tree --locked -p mindmount-cli -e normal --target all --prefix none); ! grep -E '^(mindmount-server|sqlx|aws-sdk-s3) ' <<<"$tree" )   # CLI dependency check: prints offending crates and fails
 docker/dev/linux-check.sh                    # non-Linux hosts (macOS) only: the Linux-only lint and tests, in a Linux container
 docker/mount-e2e/run.sh [--bench] [pytest args]   # real mount in containers: pytest, fsx, pjdfstest, toxiproxy (~8 min)
 cargo test --release -p mindmount-server --test bench -- --ignored --nocapture   # server benchmark

@@ -37,8 +37,8 @@ if [[ -n "${MINDMOUNT_E2E_BINARIES:-}" ]]; then
   export MINDMOUNT_BINARY_SOURCE=prebuilt MINDMOUNT_BINARY_DIR="$binary_dir"
 fi
 
-# Several services share each image, so each image is built through one service. Without a
-# prebuilt binary the server and mount images share one Rust build: the mount image builds
+# Several services share each image, so each image is built through one service. Without
+# prebuilt binaries the server and mount images share one Rust build: the mount image builds
 # it, and the server image then reuses its cached layer.
 "${compose[@]}" build mount-a runner
 "${compose[@]}" build migrate

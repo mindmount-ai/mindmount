@@ -7,6 +7,12 @@
 # for an admin. Extra flags: --groups, --paths, --ttl.
 set -euo pipefail
 
+if ! command -v mindmount-server >/dev/null; then
+  echo "mint-token.sh runs only in the token service. Mint tokens from the host with:" >&2
+  echo "  docker compose -f docker/playground/docker-compose.yaml run --rm token <user> [scope]" >&2
+  exit 1
+fi
+
 user="${1:?usage: mint-token.sh <user> [scope] [extra flags...]}"
 scope="${2:-fs:read fs:write}"
 shift $(( $# >= 2 ? 2 : 1 ))
