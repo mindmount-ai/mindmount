@@ -37,17 +37,26 @@ What exists today (`main`):
   targets `server` (holds `mindmount-server`) and `mount` (holds `mindmount`).
 - **The server's `/metrics`** (own listener, port 9464, `crates/mindmount-server/src/telemetry.rs`)
   has `mindmount_http_requests_total` and the histogram `mindmount_http_request_duration_seconds`,
-  both labelled by method and route template.
+  both labelled by method, route template and status (`telemetry.rs:52-56`). The histogram has
+  buckets, so the exporter writes `_bucket`, `_sum` and `_count` per label set. The clock stops
+  when the handler returns, before a streamed response body is sent. `/health`, `/ready` and
+  `/metrics` are not counted.
+- **Database roles.** README "Production setup" runs migrations as an owner role and the
+  server as a login role in `mindmount_app` that does not own the tables, so row-level
+  security applies. mount-e2e connects the server as `postgres`, which bypasses it.
+- **Background jobs** (maintenance, sweeps) are on by default and run every few minutes on
+  their own schedule; their database work is not in the HTTP metrics.
 - **The mount's default rejected names** (`crates/mindmount-mount/src/names.rs`) include
   `node_modules`, `.git`, `target` and `.cache`. The mount's `--config` TOML file replaces the
   list with `rejected_names` (`MountSettings`, `crates/mindmount-mount/src/config.rs`), so a
   bench-only list needs no code change.
 - **The mount cannot create symbolic links** (by design for now), so npm runs with
-  `--no-bin-links` (decision 6). The mount's content cache lives under `--cache-dir`
-  (default `/var/cache/mindmount`) inside the mount container.
+  `--no-bin-links` (decision 6). The mount's content cache and write buffers live under
+  `--cache-dir` (default `/var/cache/mindmount`, not a volume in the `mount` image); each mount
+  start makes a new work folder there, so a new mount starts with an empty content cache.
 - **Small files live in Postgres.** A file whose body ends within the tenant's inline limit
-  (256 KiB by default) is inline content; only larger files reach S3. In the npm fixture that
-  is a few hundred of 10,145 files, in git the pack file, in grep none.
+  (256 KiB by default) is inline content; only larger files reach S3. In the grep tree no file
+  reaches S3; for npm and git the fixtures step counts them (section 4).
 
 ## Decisions
 
@@ -94,10 +103,11 @@ Decided in the design session (owner proxy):
 13. **The grep tree is generated**: the old notes generator (5,000 markdown notes of about
     1.3 KB, a fixed seed), so the three scenario groups stay independent.
 14. **Real S3 is the cloud-like profile with real S3 in place of the S3 container** (and so
-    without the 20 ms delay), one extra report column "real S3", run only when
-    `BENCH_S3_BUCKET` is set. Without it the header says "real S3: not run". The old safety
-    rules come along. If the developer has no credentials, the PR says so and gives the owner
-    the command.
+    without the 20 ms delay), one extra report table "real S3", run only when
+    `BENCH_S3_BUCKET` is set. Without it the header says "real S3: not run". If the developer
+    has no credentials, the PR says so and gives the owner the command. In the spec review the
+    proxy cut the old harness's own S3 settings: the bucket is the only switch, the server's
+    own settings and checks do the rest, and the run deletes nothing (section 7).
 15. **Self-check: `run.sh --smoke` only.** Small fixtures, all profiles, every step must be
     present, then a compare of the smoke run with itself. No unit tests of the scripts, no
     test mode, no CI workflow. Kept: the machine-wide lock. Dropped: every switch the owner
@@ -113,17 +123,40 @@ Defaults chosen in the design (the proxy saw them and did not object):
 18. **Every profile uses the same network path.** The server reaches Postgres and S3, and the
     mount reaches the server, always through one toxiproxy; the local profile has no toxics.
 19. **Delay on the response direction only** (toxiproxy's `downstream` stream), so one round
-    trip carries the stated delay once. Toxiproxy delays each chunk from its arrival time, so
-    throughput is not cut.
+    trip carries the stated delay once. Toxiproxy's latency toxic (`toxics/latency.go`) holds
+    each chunk until the delay has passed since that chunk arrived, so a large transfer is
+    delayed once, not once per chunk. The smoke run's cloud-like numbers against local show it.
 20. **A fresh mount container for each profile and for each cold grep** (`up -d
-    --force-recreate`), so the content cache is empty and nothing from a profile before
-    carries over.
+    --force-recreate --no-deps --no-build --wait mount`), so the kernel caches and the content
+    cache are empty and nothing from a profile before carries over.
 21. **The npm cache is one named Docker volume, `mindmount-bench-npm-cache`**, created by
     `run.sh` outside the compose project, so `down -v` keeps it and repeat runs download
     nothing. The README says how to remove it.
 22. **The bench mount config rejects only editor scratch names** (`*.swp`, `*.swo`, `*~`,
     `.#*`, `4913`). Packages ship folders such as `target` and `.cache`; a default list with
     only two names taken out could reject a folder inside a package and fail `npm ci`.
+
+From the spec review (a fresh reviewer against the code; the proxy saw them):
+
+23. **A fresh database for each profile and for the real-S3 run.** `run.sh` recreates
+    `postgres` (no volume), runs `migrate` again and restarts the server. Otherwise each
+    profile runs against the rows, snapshots and dead rows the profiles before it left (the
+    carrier index that "make it fast" adds is missing today, so deletes scan the tenant), and
+    the profile order would change the numbers. It also keeps the real-S3 run from holding
+    blob keys of the S3 container.
+24. **The server connects as a non-owner role, as in production.** After `migrate`, `run.sh`
+    creates `mindmount_server` (`LOGIN … IN ROLE mindmount_app`, README "Production setup"),
+    and the server connects as it, so the cost of row-level security is in the numbers. The
+    header records the role.
+25. **The time until the counts settle is recorded too.** Each mount step also records the time
+    from its start to the first of the two equal `/metrics` snapshots. Today it is close to the
+    wall time; after "make it fast" sends saves after `close()` returns, it is the number that
+    shows the queued work, so the "before" run must already have it.
+26. **Background jobs stay on**, as in production; the header records it. With a fresh database
+    per profile their work is small.
+27. **The step watchdog limit is 3 hours** (a named constant). Nothing has measured a
+    remote-mount step yet; `cp -r` sends tens of thousands of requests in sequence, each with
+    50 ms added, and the old 30 minutes would log it failed and skip the rest of its group.
 
 ## Design
 
@@ -134,14 +167,16 @@ docker/mount-bench/
   README.md               how to run, real S3, output, the npm cache volume, the page-cache drop
   run.sh                  the one command: run, --smoke, compare
   docker-compose.yaml     project mindmount-bench
-  runner.Dockerfile       node 24 + git + procps + sudo (page-cache drop)
-  postgres.conf           the production-like Postgres profile
+  runner.Dockerfile       node 24 + git
+  postgresql.conf         Postgres's config_file: includes the stock file, then the profile
+  postgres-profile.conf   the production-like Postgres profile
   mount.toml              the bench mount config
   toxiproxy.json          three proxies
   suite/
     run-suite.sh          timed steps of one place (local, or the mount in one profile)
     steps.mjs             the step names: the contract between the suite and the report
-    metrics.mjs           /metrics -> {route: {count, seconds}}
+    metrics.mjs           /metrics -> {route: {count, not_found, seconds}}
+    toxics.mjs            sets a profile's toxics and reads them back
     report.mjs            results.json -> report.md
     compare.mjs           two results.json -> before/after tables
   fixtures/
@@ -163,24 +198,41 @@ The old `header.mjs`, `delta.mjs` and `check-complete.mjs` fold into the scripts
 
 | Service | Image | Role |
 |---|---|---|
-| `postgres` | `postgres:17-alpine` | `postgres -c config_file=…`: the stock config, then `postgres.conf`; `shm_size: 256mb` (parallel hashes use `/dev/shm`) |
+| `postgres` | `postgres:17-alpine` | `postgres -c config_file=/etc/postgresql/postgresql.conf`, which includes the stock file in the data folder and then `postgres-profile.conf`; no volume; `shm_size: 256mb` (parallel hashes use `/dev/shm`) |
 | `s3` | RustFS, the digest mount-e2e pins | In memory (`tmpfs`), bucket made before start |
-| `migrate` | `mindmount-bench/server` | `mindmount-server migrate`, straight to Postgres |
-| `mindmount` | `mindmount-bench/server` | `serve`, open mode; database URL and S3 endpoint point at toxiproxy |
-| `toxiproxy` | `ghcr.io/shopify/toxiproxy:2.9.0` | Proxies `postgres`, `s3`, `api` (`toxiproxy.json`) |
-| `mount` | `mindmount-bench/mount` | `mindmount --server http://toxiproxy:<api port> mount /share/fs --uid 1000 --gid 1000 --config /bench/mount.toml` |
-| `runner` | `runner.Dockerfile` | Runs the suite as uid 1000; `privileged` only for the page-cache drop |
+| `migrate` | `mindmount-bench/server` | `mindmount-server migrate` as the owner role `postgres`, straight to Postgres; then `run.sh` creates the login role `mindmount_server` in `mindmount_app` (one `psql` call in the `postgres` container) |
+| `mindmount` | `mindmount-bench/server` | `serve`, open mode, as `mindmount_server`; database URL and S3 endpoint point at toxiproxy; blob settings from an env file `run.sh` writes per run (below) |
+| `toxiproxy` | `ghcr.io/shopify/toxiproxy:2.9.0` | Proxies `postgres`, `s3`, `api` (`toxiproxy.json`); toxics live in its memory only |
+| `mount` | `mindmount-bench/mount` | `MINDMOUNT_TENANT=default`; `mindmount --server http://toxiproxy:<api port> mount /share/fs --uid 1000 --gid 1000 --config /bench/mount.toml`; `--cache-dir` on a named volume `mount-cache`, as a production mount's cache sits on local disk, not in a container's writable layer |
+| `runner` | `runner.Dockerfile` | Runs the suite as uid 1000, not privileged; `run.sh` gives uid 1000 the `local`, fixtures, npm cache and run folders (`chown`, as the old harness did) |
+
+- **The server's blob settings** come from an env file `run.sh` writes before it starts the
+  server: for RustFS the bucket, the endpoint `http://toxiproxy:<s3 port>` and path-style; for
+  real S3 the bucket and prefix only (section 7). An endpoint line is written only when there
+  is an endpoint: an empty `MINDMOUNT_BLOBS__ENDPOINT` fails the server's URL parse
+  (`config.rs:736-742`). No credentials go into the file.
+- **A fresh database per profile** (decision 23): `run.sh` stops the server, recreates
+  `postgres` (`up -d --force-recreate --no-deps --wait postgres`), runs `migrate` and the role
+  creation again, and starts the server again. Then it recreates the mount.
+
+- **The page-cache drop** before the local cold grep goes through the same request-file channel
+  as a remount: `run.sh` runs `docker run --rm --privileged <the runner image> sh -c 'sync;
+  echo 3 > /proc/sys/vm/drop_caches'` and answers. It empties the host's page cache, the only
+  privileged action of a run. If it fails, the step is still timed and the report says the
+  local cold grep ran warm.
 
 - The share folder is `$MINDMOUNT_SHARE_DIR/bench` (same default root as mount-e2e), bound
   `rshared` in `mount` and `rslave` in `runner`. Local disk is a named volume `local` in the
   runner. The fixtures are a named volume; the npm cache is the external volume of decision 21.
 - The mount's health check reads `/share/fs/.mindmount/status`, with a long interval once
   healthy, as mount-e2e's `mount-b`: each check costs a `stat` that would land in a step's count.
+- **The Postgres profile** is the old file as it was, with one change: `wal_compression = lz4`,
+  the value README "Production setup" suggests (the old file had `on`).
 - The server keeps its default limits. `max_subtree_nodes` is not raised: the mount deletes a
   tree file by file and the folder moves npm makes are small.
 - `run.sh` traps `EXIT`: `docker compose down -v --remove-orphans`, then
-  `docker/mount/cleanup-share.sh` on the share folder, then the real-S3 prefix cleanup (section
-  7). Nothing is mounted on the host. No global prune.
+  `docker/mount/cleanup-share.sh` on the share folder, then, after a real-S3 run, it prints the
+  command that removes the run's objects (section 7). Nothing is mounted on the host. No global prune.
 
 ### 3. Benchmark profiles
 
@@ -189,13 +241,17 @@ The old `header.mjs`, `delta.mjs` and `check-complete.mjs` fold into the scripts
 | local | — | — | — |
 | cloud-like | 1 ms | 20 ms | — |
 | remote mount | 1 ms | 20 ms | 50 ms |
-| real S3 (only with `BENCH_S3_BUCKET`) | 1 ms | not used: the server talks to the bucket | — |
+| the real-S3 run (only with `BENCH_S3_BUCKET`) | 1 ms | not used: the server talks to the bucket | — |
 
 Each delay is a toxiproxy `latency` toxic on the `downstream` stream with no jitter. The delays
-are named constants in one place, printed in the header. `run.sh` sets a profile's toxics
-through toxiproxy's HTTP API (port 8474, inside the stack) after removing the previous
-profile's toxics. For real S3, `run.sh` recreates the `mindmount` service with the bucket
-settings (section 7) after the three profiles.
+are named constants in one place. `run.sh` sets a profile's toxics with a small node script in
+the runner (node `fetch` to `http://toxiproxy:8474`, inside the stack; no port is published):
+it removes every toxic, adds the profile's, then reads `GET /proxies` back and fails the run if
+the toxics are not exactly the profile's. What it read back goes into the header, so a wrong
+proxy or stream name cannot make "cloud-like" silently equal to "local". Toxics apply to
+connections already open, so the server's database pool and the mount's connections need no
+reconnect. The real-S3 run comes after the three profiles, with its own fresh database and the
+server restarted with the bucket settings (section 7).
 
 ### 4. Fixtures
 
@@ -207,10 +263,14 @@ the network:
   folders without `.bin`) and v2, the bump (598 files differ). `npm ci` of both lockfiles
   fills the cache volume; when the cache already holds them, it downloads nothing.
 - **git:** a bare repository with two tags of fastapi (`0.162.4` and `0.150.0`, commit SHAs
-  pinned and checked), fetched into the fixtures volume. A tag that tracks a symbolic link is
-  refused, since the mount cannot create one.
+  pinned and checked), fetched into the fixtures volume. Checked by hand on 2026-11-12: neither
+  tag tracks a symbolic link (the mount cannot create one); they track 3,240 and 3,192 files.
+  The pinned SHAs keep that true, so the old code check is not ported.
 - **notes:** `notes/gen.sh DEST FILES` writes 5,000 notes of about 1.3 KB in 500 folders, every
   100th with a fixed phrase, with its own random generator: the same bytes on every run.
+
+`prepare.sh` also counts, for the npm v1 tree and each git tag, the files over the inline limit
+(256 KiB), the ones that reach S3, and the header records the counts.
 
 `--smoke` uses the small npm pair, a generated 50-file git repository with two tags, and 200
 notes.
@@ -238,15 +298,17 @@ notes.
 - The grep tree is copied into the place untimed before the group. The `cp -r` source is a
   local tree installed untimed from v1.
 - A failed step makes the later steps of its group at that place "skipped", since they would
-  measure a broken tree. A watchdog kills a step that runs longer than a named limit, set well
-  above the slowest remote-mount step, and logs it failed.
+  measure a broken tree. A watchdog kills a step that runs longer than 3 hours (decision 27)
+  and logs it failed. The README warns that a full run is long: in the remote-mount profile
+  every request carries 50 ms.
 - The suite works from `/` and holds nothing open under the mount, so a remount can stop the
   mount cleanly. It asks `run.sh` for a remount through a request file in the run folder, as
   the old harness did, and waits for the answer.
 
 **Order of a run:** prepare the fixtures; the local side (each group three times, from an empty
-folder each time); then for each profile: set the toxics, fresh mount, each group in a new
-folder `/share/fs/<profile>/<group>`.
+folder each time); then for each profile: a fresh database and server, set the toxics, a
+fresh mount, each group in a new folder `/share/fs/<profile>/<group>`; last, the real-S3 run
+when `BENCH_S3_BUCKET` is set.
 
 ### 6. Measuring
 
@@ -254,28 +316,32 @@ folder `/share/fs/<profile>/<group>`.
 - **Requests and server time (mount side only):** before a step, a snapshot of `/metrics`;
   after it, snapshots every 500 ms until two in a row are equal (the mount saves some files at
   release, after the command exits), at most 10 s. The step's numbers are the differences:
-  `mindmount_http_requests_total` per method and route, and the `_sum` of
+  `mindmount_http_requests_total` per method and route (all statuses added up; the 404s kept
+  as their own number, since most lookups of new names are "not found"), and the `_sum` of
   `mindmount_http_request_duration_seconds` per method and route. A step whose counts did not
   settle is marked, and the report says so.
+- **Time until settled** (decision 25): from the step's start to the first of the two equal
+  snapshots, at the 500 ms resolution of the snapshots.
+- **Server time** stops when a handler returns, so it leaves out sending a streamed body (a
+  large file's content); the report's column note says so.
 - **Local side:** each step's median of three runs.
 
 ### 7. Real S3
 
-Set by the caller's environment only:
-
-| Variable | Meaning |
-|---|---|
-| `BENCH_S3_BUCKET` | The bucket; turns the real-S3 column on |
-| `BENCH_S3_REGION` | Default `us-east-1` |
-| `BENCH_S3_ENDPOINT` | Optional, for an S3-compatible service (path-style) |
-| `BENCH_S3_PREFIX` | Default `bench-<random>`; never empty or `/`, segments of `[A-Za-z0-9._-]`, no `.` or `..` |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Passed into the server container by name only |
-
+- **`BENCH_S3_BUCKET` is the only switch.** With it, `run.sh` recreates the `mindmount`
+  service with `MINDMOUNT_BLOBS__BUCKET` set to it, no endpoint (real S3), and
+  `MINDMOUNT_BLOBS__PREFIX=bench-<random>`, which `run.sh` always makes itself (no override).
+  The server's own config checks the prefix (`config.rs`, `non_canonical_blob_prefixes_are_rejected`)
+  and defaults the region to `us-east-1`.
+- **Passed by name only** from the caller's environment: `MINDMOUNT_BLOBS__REGION` (when set),
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`. With none of the keys set,
+  the server uses the AWS SDK's other sources, such as an instance role.
 - Credentials never appear in a committed file, a log, the header or the report. `run.sh` never
   uses `set -x`. The header shows the bucket, region and prefix only.
-- At exit, the run deletes the objects under its own prefix and nothing else.
-- The report adds one line: only files over the inline limit reach S3 (few in npm, the pack in
-  git, none in grep).
+- **The run deletes nothing in the bucket.** At exit it prints the command that removes its
+  objects, as the old harness did: `aws s3 rm --recursive s3://<bucket>/<prefix>/`.
+- The report adds one line: only files over the inline limit reach S3, with the counts from
+  the fixtures step (none in grep).
 
 ### 8. Output
 
@@ -284,20 +350,25 @@ mount logs. `run.sh` prints `report.md` and its folder.
 
 **`results.json`** holds:
 
-- `header`: commit and whether the tree had uncommitted changes; machine (instance type, CPU
-  model, vCPUs, RAM), OS and kernel; the Postgres settings of `postgres.conf` as the server
-  reports them (`SHOW`); the delays of each profile; S3 (the container, or bucket, region and
-  prefix, or "real S3: not run"); the fixtures (npm set, git tags and their file and object
-  counts, notes count); the npm flags; the bench mount config; "local: median of 3, measured
-  once per run; mount: one run per profile"; smoke or full.
+- `header`: commit and whether the tree had uncommitted changes; machine (instance type from
+  `/sys/devices/virtual/dmi/id/product_name`, or "unknown"; CPU model, vCPUs, RAM; no call to a
+  metadata service), OS and kernel; the Postgres settings of `postgres-profile.conf` as the
+  server reports them (`SHOW`); the server's database role and whether background jobs run;
+  the toxics of each profile as read back from toxiproxy; S3 (the container, or bucket,
+  region and prefix, or "real S3: not run"); the fixtures (npm set, git tags and their file
+  and object counts, notes count, files over the inline limit); the npm flags; the bench
+  mount config; "local: median of 3, measured once per run; mount: one run per profile";
+  smoke or full.
 - `local`: per group and step, the three times and their median, and the exit code.
-- `profiles`: per profile, per group and step, the time, exit code or "skipped", requests and
-  server seconds per route, and whether the counts settled.
+- `profiles`: per profile (and the real-S3 run), per group and step, the time, the time until
+  settled, exit code or "skipped", requests (with 404s) and server seconds per route, and
+  whether the counts settled.
 
 Its shape only has to stay readable across one before/after: a later PR's "before" is a run at
 its base commit.
 
-**`report.md`:** the header as a list, then one table per profile:
+**`report.md`:** the header as a list, then one table per profile, and one for the real-S3
+run when it ran:
 
 | Step | Local disk | Mount | Ratio | Requests | Server time, summed over requests |
 |---|---|---|---|---|---|
@@ -305,13 +376,17 @@ its base commit.
 
 with the npm, git and grep groups as blocks of rows. Under each table, a detail list: for each
 step, its requests and server time per route. A ratio rounds up, so a ratio never shows lower
-than it is. Notes follow where they apply: counts that did not settle; a local cold grep whose
-page cache could not be dropped.
+than it is. The mount column also shows the time until settled when it is more than one
+snapshot interval longer than the wall time. Notes follow where they apply: counts that did
+not settle; a local cold grep whose page cache could not be dropped; and always, in the grep
+block, that "cold" means an empty mount (kernel and content cache, while Postgres still holds
+the notes in memory) on the mount side and a dropped page cache on the local side.
 
 **`run.sh compare BEFORE_DIR AFTER_DIR`** reads the two `results.json` files and prints, per
-profile, `Step | Before | After | After ÷ before | Requests before → after`. If the two headers
-differ in anything but the commit and the time, it prints the differences at the top, then the
-tables.
+profile and for the real-S3 run when both have it, `Step | Before | After | After ÷ before |
+Requests before → after`. If the two headers differ in anything but the commit, the time and
+the real-S3 prefix, it prints the differences at the top, then the tables. It runs in a
+throwaway container of the runner image (`docker run --rm`), so the host needs no node.
 
 ### 9. The command
 
@@ -334,7 +409,7 @@ docker/mount-bench/run.sh compare BEFORE AFTER
   README notes that a run must not overlap a `cargo test` or another benchmark on this box.
 - `docker/mount-bench/README.md`: how to run, the real-S3 variables, the output folder, the
   npm cache volume and how to remove it, and that the local cold grep drops the host's page
-  cache through a privileged runner.
+  cache with a throwaway privileged container.
 
 ## What the next initiative uses
 

@@ -18,7 +18,7 @@ English. A new internal term is added here first.
 - **Benchmark profile**: the network delays a mount benchmark run adds with toxiproxy. Three
   exist: local (no delay), cloud-like (about 1 ms to Postgres and 20 ms to S3) and remote mount
   (cloud-like plus 50 ms between the mount and the server). The real-S3 run is the cloud-like
-  profile with a real bucket in place of the S3 container.
+  profile with a real bucket in place of the S3 container and its 20 ms delay.
 - **Blob**: file content stored in S3 storage instead of in Postgres. A blob is named by the
   SHA-256 of its bytes, so files with the same content in one tenant share one blob. A blob
   no file or snapshot uses is removed by a sweep.
