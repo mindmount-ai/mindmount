@@ -13,7 +13,7 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::{Layer, Registry};
 
 /// Every `/v1` path routed in `api::routes`.
-const EXPECTED_PATHS: [&str; 21] = [
+const EXPECTED_PATHS: [&str; 22] = [
     "/v1/files/{path}",
     "/v1/stat",
     "/v1/list",
@@ -32,6 +32,7 @@ const EXPECTED_PATHS: [&str; 21] = [
     "/v1/metadata",
     "/v1/move",
     "/v1/delete-folder",
+    "/v1/batch",
     "/v1/write-batch",
     "/v1/read-batch",
     "/v1/lookup",
@@ -39,8 +40,8 @@ const EXPECTED_PATHS: [&str; 21] = [
 
 /// The method routes in `api::routes`: files GET/HEAD/PUT/DELETE/POST (5), settings GET/PUT (2),
 /// acl GET/PUT/DELETE (3), anchors PUT/DELETE (2), links POST/DELETE (2), and one each for
-/// the other 16 paths.
-const EXPECTED_OPERATIONS: usize = 30;
+/// the other 17 paths.
+const EXPECTED_OPERATIONS: usize = 31;
 
 const OPENAPI_METHODS: [&str; 5] = ["get", "head", "put", "post", "delete"];
 const OPENAPI_PATCH: &str = "patch";
@@ -480,7 +481,15 @@ async fn every_operation_with_a_body_or_query_documents_400() {
 async fn request_body_schemas_forbid_unknown_fields() {
     let app = common::TestApp::spawn().await;
     let document = openapi_document(&app).await;
-    for name in ["EditRequest", "WriteBatchItem", "MoveRequest"] {
+    let names = [
+        "EditRequest",
+        "WriteBatchItem",
+        "MoveRequest",
+        "BatchItems",
+        "BatchPut",
+        "BatchDelete",
+    ];
+    for name in names {
         assert_eq!(
             document["components"]["schemas"][name]["additionalProperties"], false,
             "{name}"
@@ -527,12 +536,12 @@ async fn tenant_settings_document_their_etag_and_if_match() {
 }
 
 /// The buffered-body cap's 503 says the request did not start, so a client may send an edit
-/// or a write-batch again.
+/// or a batch again.
 #[tokio::test]
 async fn the_buffered_body_cap_documents_its_not_started_header() {
     let app = common::TestApp::spawn().await;
     let document = openapi_document(&app).await;
-    for path in ["/v1/edit", "/v1/write-batch"] {
+    for path in ["/v1/edit", "/v1/batch", "/v1/write-batch"] {
         let unavailable = &document["paths"][path]["post"]["responses"]["503"];
         assert!(
             unavailable["headers"].get(NOT_STARTED_HEADER).is_some(),

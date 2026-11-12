@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
+use mindmount_proto::limits::DEFAULT_INLINE_MAX_BYTES;
 use reqwest::Url;
 use serde::{Deserialize, Deserializer};
 
@@ -341,8 +342,8 @@ impl UploadLimits {
     }
 }
 
-/// A buffered body costs about twice its size in memory (up to 50 MB for a `write-batch`), so
-/// only a few run at once.
+/// A buffered body costs about twice its size in memory (up to 72 MiB for a batch: its put
+/// bodies and the `items` part), so only a few run at once.
 const BUFFERED_BODY_CONCURRENCY: usize = 8;
 /// Long enough to ride out a few large batches; a client queued for longer is better told to
 /// retry than left hanging.
@@ -558,7 +559,7 @@ pub struct TenantDefaults {
 impl Default for TenantDefaults {
     fn default() -> Self {
         Self {
-            inline_max_bytes: 256 * KIB,
+            inline_max_bytes: DEFAULT_INLINE_MAX_BYTES,
             snapshot_retention_days: 90,
             snapshot_keep_last: 20,
             max_inline_setting: MIB,

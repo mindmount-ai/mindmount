@@ -1,20 +1,155 @@
+use std::collections::HashMap;
+
 use axum::Json;
-use axum::extract::State;
+use axum::extract::multipart::{Field, MultipartError, MultipartRejection};
+use axum::extract::{Multipart, State};
+use axum::http::StatusCode;
 use axum::response::Response;
+use bytes::{Bytes, BytesMut};
 use mindmount_proto::api::{
-    LookupRequest, LookupResponse, ReadBatchRequest, WriteBatchRequest, WriteBatchResponse,
+    BatchItem, BatchItemResult, BatchItems, BatchResponse, LookupRequest, LookupResponse,
+    ReadBatchRequest, WriteBatchRequest, WriteBatchResponse,
 };
+use mindmount_proto::limits::BATCH_MAX_BYTES;
 
 use super::extract::{ApiJson, Mutation, ReadScope, Tenant};
 use super::responses::ndjson;
 use crate::app::AppState;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{
     BadRequest, Conflict, PayloadTooLarge, Unavailable, UnavailableNotStarted,
 };
 use crate::openapi::params::ContextHeader;
 use crate::store::access::check_requested_path;
-use crate::store::batch::{lookup, read_batch, write_batch};
+use crate::store::batch::{
+    ItemDone, check_batch_shape, lookup, read_batch, run_batch, write_batch,
+};
+
+/// The name of the part that holds the batch's item list, sent first.
+const ITEMS_PART: &str = "items";
+
+/// Puts and deletes, each answered as its single-file route would answer it, in one
+/// transaction. Shape problems refuse the whole batch before any database work; anything
+/// else is the item's own result.
+#[utoipa::path(
+    post, path = "/v1/batch",
+    params(ContextHeader),
+    request_body(content = BatchRequestForm, content_type = "multipart/form-data", description = "Part `items` first (JSON, `BatchItems`), then one `application/octet-stream` part per put body, named as its item's `body`"),
+    responses((status = 200, body = mindmount_proto::api::BatchResponse), BadRequest, PayloadTooLarge, UnavailableNotStarted),
+    tag = "batch"
+)]
+pub async fn batch_handler(
+    State(state): State<AppState>,
+    Mutation(op): Mutation,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> AppResult<Json<BatchResponse>> {
+    let multipart =
+        multipart.map_err(|rejection| request_error(rejection.status(), rejection.body_text()))?;
+    let (items, bodies) = read_batch_request(multipart).await?;
+    check_batch_shape(&items, &bodies)?;
+    let run = run_batch(&state, &op, &items, &bodies).await?;
+    Ok(Json(BatchResponse {
+        inline_max_bytes: run.inline_max_bytes,
+        items: run.results.into_iter().map(item_result).collect(),
+    }))
+}
+
+/// The multipart body of a batch, as the OpenAPI document shows it.
+#[derive(utoipa::ToSchema)]
+#[allow(dead_code)]
+pub struct BatchRequestForm {
+    #[schema(content_media_type = "application/json")]
+    items: BatchItems,
+    /// One part per put body, named as its item's `body`.
+    #[schema(value_type = Option<Vec<u8>>, format = Binary, content_media_type = "application/octet-stream")]
+    body: Option<Vec<u8>>,
+}
+
+/// The item list and the body parts by name. The `items` part comes first; the put bodies
+/// are summed while they are read, and reading stops at `BATCH_MAX_BYTES`.
+async fn read_batch_request(
+    mut multipart: Multipart,
+) -> AppResult<(Vec<BatchItem>, HashMap<String, Bytes>)> {
+    let items = match multipart.next_field().await.map_err(multipart_error)? {
+        Some(field) if field.name() == Some(ITEMS_PART) => {
+            let raw = field.bytes().await.map_err(multipart_error)?;
+            serde_json::from_slice::<BatchItems>(&raw)
+                .map_err(|error| AppError::invalid_request(format!("bad items part: {error}")))?
+                .items
+        }
+        _ => {
+            return Err(AppError::invalid_request(
+                "the first part must be named items",
+            ));
+        }
+    };
+    let mut bodies = HashMap::new();
+    let mut total = 0usize;
+    while let Some(mut field) = multipart.next_field().await.map_err(multipart_error)? {
+        let name = field
+            .name()
+            .ok_or_else(|| AppError::invalid_request("a part has no name"))?
+            .to_owned();
+        if name == ITEMS_PART || bodies.contains_key(&name) {
+            return Err(AppError::invalid_request(format!(
+                "the part name {name:?} is used twice"
+            )));
+        }
+        let body = read_body_part(&mut field, &mut total).await?;
+        bodies.insert(name, body);
+    }
+    Ok((items, bodies))
+}
+
+/// One body part, adding its size to `total`; `too_large` once `total` passes the cap.
+async fn read_body_part(field: &mut Field<'_>, total: &mut usize) -> AppResult<Bytes> {
+    let mut body = BytesMut::new();
+    while let Some(chunk) = field.chunk().await.map_err(multipart_error)? {
+        *total = total.saturating_add(chunk.len());
+        if *total > BATCH_MAX_BYTES {
+            return Err(AppError::too_large(format!(
+                "the put bodies of a batch add up to more than {BATCH_MAX_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+fn multipart_error(error: MultipartError) -> AppError {
+    request_error(error.status(), error.body_text())
+}
+
+/// A malformed or oversized request body as the API's JSON error.
+fn request_error(status: StatusCode, message: String) -> AppError {
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        return AppError::too_large(message);
+    }
+    AppError::invalid_request(message)
+}
+
+/// One item's answer. Until per-item concealment lands, an error that a hidden node caused
+/// answers `not_found` at the requested path, whoever asks: the batch response never
+/// carries an obstruction for the middleware.
+fn item_result(result: AppResult<ItemDone>) -> BatchItemResult {
+    let (status, entry, error) = match result {
+        Ok(ItemDone::Created(entry)) => (StatusCode::CREATED, Some(entry), None),
+        Ok(ItemDone::Replaced(entry)) => (StatusCode::OK, Some(entry), None),
+        Ok(ItemDone::Deleted) => (StatusCode::NO_CONTENT, None, None),
+        Err(error) => {
+            let error = match error.obstruction.as_deref() {
+                Some(obstruction) => obstruction.concealed(),
+                None => error,
+            };
+            (error.status(), None, Some(error.into_item_error()))
+        }
+    };
+    BatchItemResult {
+        status: status.as_u16(),
+        entry,
+        error,
+    }
+}
 
 #[utoipa::path(
     post, path = "/v1/write-batch",

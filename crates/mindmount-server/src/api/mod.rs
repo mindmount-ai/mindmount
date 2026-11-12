@@ -15,6 +15,7 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::{get, patch, post, put};
+use mindmount_proto::limits::{BATCH_MAX_BYTES, BATCH_OVERHEAD_BYTES};
 use mindmount_proto::path::MAX_PATH_BYTES;
 use mindmount_proto::wire::routes;
 
@@ -97,6 +98,14 @@ pub fn routes(state: &AppState) -> Router<AppState> {
             routes::WRITE_BATCH,
             post(batch::write_batch_handler)
                 .layer(DefaultBodyLimit::max(limits.batch.write_batch_max_bytes))
+                .layer(buffered()),
+        )
+        .route(
+            routes::BATCH,
+            post(batch::batch_handler)
+                .layer(DefaultBodyLimit::max(
+                    BATCH_MAX_BYTES + BATCH_OVERHEAD_BYTES,
+                ))
                 .layer(buffered()),
         )
         .route(

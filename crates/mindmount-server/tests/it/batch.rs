@@ -1763,3 +1763,236 @@ async fn a_prefix_read_out_of_time_answers_unavailable() {
     assert!(response.headers().contains_key("retry-after"));
     common::assert_refused(response, 503, ErrorCode::Unavailable).await;
 }
+
+// `POST /v1/batch`: multipart in (an `items` part, then one part per put body), JSON out.
+
+const BATCH_ROUTE: &str = "/v1/batch";
+
+/// A batch request: the raw `items` part (`None` leaves it out) and the body parts, in order.
+struct BatchForm {
+    items: Option<String>,
+    parts: Vec<(String, Vec<u8>)>,
+}
+
+impl BatchForm {
+    fn new(items: serde_json::Value) -> Self {
+        Self {
+            items: Some(items.to_string()),
+            parts: Vec::new(),
+        }
+    }
+
+    fn part(mut self, name: &str, body: impl Into<Vec<u8>>) -> Self {
+        self.parts.push((name.to_owned(), body.into()));
+        self
+    }
+
+    fn into_form(self) -> reqwest::multipart::Form {
+        let mut form = reqwest::multipart::Form::new();
+        if let Some(items) = self.items {
+            let part = reqwest::multipart::Part::text(items)
+                .mime_str("application/json")
+                .unwrap();
+            form = form.part("items", part);
+        }
+        for (name, body) in self.parts {
+            let part = reqwest::multipart::Part::bytes(body)
+                .mime_str("application/octet-stream")
+                .unwrap();
+            form = form.part(name, part);
+        }
+        form
+    }
+}
+
+async fn send_batch(actor: Actor<'_>, form: BatchForm) -> reqwest::Response {
+    actor
+        .request(Method::POST, BATCH_ROUTE)
+        .multipart(form.into_form())
+        .send()
+        .await
+        .unwrap()
+}
+
+/// A shape refusal: what is wrong, the request, and the answer it gets.
+struct ShapeCase {
+    what: &'static str,
+    form: BatchForm,
+    status: u16,
+    code: ErrorCode,
+}
+
+fn put_json(path: &str, body: &str) -> serde_json::Value {
+    serde_json::json!({"op": "put", "path": path, "body": body})
+}
+
+fn delete_json(path: &str) -> serde_json::Value {
+    serde_json::json!({"op": "delete", "path": path})
+}
+
+fn items_json(items: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({ "items": items })
+}
+
+fn shape_cases() -> Vec<ShapeCase> {
+    use serde_json::json;
+    let invalid = |what, form| ShapeCase {
+        what,
+        form,
+        status: 400,
+        code: ErrorCode::InvalidRequest,
+    };
+    let too_large = |what, form| ShapeCase {
+        what,
+        form,
+        status: 413,
+        code: ErrorCode::TooLarge,
+    };
+    let half = mindmount_proto::BATCH_MAX_BYTES / 2;
+    vec![
+        invalid(
+            "no items part",
+            BatchForm {
+                items: None,
+                parts: vec![("a".into(), b"a".to_vec())],
+            },
+        ),
+        invalid(
+            "items not JSON",
+            BatchForm {
+                items: Some("not json".into()),
+                parts: Vec::new(),
+            },
+        ),
+        invalid("an empty list", BatchForm::new(items_json(vec![]))),
+        invalid(
+            "a put without its part",
+            BatchForm::new(items_json(vec![put_json("/a.md", "a")])),
+        ),
+        invalid(
+            "a part no item names",
+            BatchForm::new(items_json(vec![put_json("/a.md", "a")]))
+                .part("a", "a")
+                .part("b", "b"),
+        ),
+        invalid(
+            "a part name used twice",
+            BatchForm::new(items_json(vec![put_json("/a.md", "a")]))
+                .part("a", "a")
+                .part("a", "again"),
+        ),
+        invalid(
+            "if_match with if_none_match",
+            BatchForm::new(items_json(vec![json!({
+                "op": "put", "path": "/a.md", "body": "a",
+                "if_match": "\"00000000-0000-0000-0000-000000000000:1\"",
+                "if_none_match": "*",
+            })]))
+            .part("a", "a"),
+        ),
+        invalid(
+            "if_none_match other than *",
+            BatchForm::new(items_json(vec![json!({
+                "op": "put", "path": "/a.md", "body": "a", "if_none_match": "\"x\"",
+            })]))
+            .part("a", "a"),
+        ),
+        invalid(
+            "the same path twice",
+            BatchForm::new(items_json(vec![delete_json("/a.md"), delete_json("/a.md")])),
+        ),
+        invalid(
+            "a path above another item",
+            BatchForm::new(items_json(vec![
+                delete_json("/a"),
+                put_json("/a/b.md", "b"),
+            ]))
+            .part("b", "b"),
+        ),
+        invalid(
+            "the root",
+            BatchForm::new(items_json(vec![delete_json("/")])),
+        ),
+        too_large(
+            "one item over the item cap",
+            BatchForm::new(items_json(
+                (0..=mindmount_proto::BATCH_MAX_ITEMS)
+                    .map(|i| delete_json(&format!("/f{i}.md")))
+                    .collect(),
+            )),
+        ),
+        too_large(
+            "bodies one byte over the byte cap",
+            BatchForm::new(items_json(vec![
+                put_json("/a.md", "a"),
+                put_json("/b.md", "b"),
+            ]))
+            .part("a", vec![b'a'; half])
+            .part("b", vec![b'b'; half + 1]),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn the_request_shape_is_refused_before_any_work() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/keep.md", "k").await;
+    let changes_before = count(&app, "SELECT count(*) FROM changes").await;
+    for case in shape_cases() {
+        let response = send_batch(app.root(), case.form).await;
+        let actual = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        assert_eq!(actual, case.status, "{}: {text}", case.what);
+        let error: mindmount_proto::error::ApiError = serde_json::from_str(&text)
+            .unwrap_or_else(|parse| panic!("{}: not an error body ({parse}): {text}", case.what));
+        assert_eq!(error.code, case.code, "{}: {text}", case.what);
+    }
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM changes").await,
+        changes_before,
+        "a refused batch changes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_token_without_fs_write_is_forbidden() {
+    let app = TestApp::spawn().await;
+    let form = BatchForm::new(items_json(vec![put_json("/a.md", "a")])).part("a", "a");
+    let response = send_batch(app.user("agent").scope("fs:read"), form).await;
+    common::assert_refused(response, 403, ErrorCode::Forbidden).await;
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM nodes WHERE kind = 'file'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_valid_batch_is_accepted() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/old.md", "old").await;
+    let form = BatchForm::new(items_json(vec![
+        put_json("/new.md", "n"),
+        delete_json("/old.md"),
+    ]))
+    .part("n", "new content");
+    let response = send_batch(app.root(), form).await;
+    assert_eq!(response.status(), 200);
+    let answer: mindmount_proto::api::BatchResponse = response.json().await.unwrap();
+    let statuses: Vec<u16> = answer.items.iter().map(|item| item.status).collect();
+    assert_eq!(statuses, [201, 204]);
+    let entry = answer.items[0]
+        .entry
+        .as_ref()
+        .expect("a put answers its entry");
+    assert_eq!(entry.path, FsPath::parse("/new.md").unwrap());
+    assert!(answer.items[1].entry.is_none() && answer.items[1].error.is_none());
+    assert_eq!(
+        answer.inline_max_bytes,
+        mindmount_proto::DEFAULT_INLINE_MAX_BYTES as u64
+    );
+    assert_eq!(
+        app.root().get_file("/new.md").await.text().await.unwrap(),
+        "new content"
+    );
+    assert_eq!(app.root().get_file("/old.md").await.status(), 404);
+}

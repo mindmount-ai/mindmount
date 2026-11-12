@@ -6,6 +6,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use sqlx::{Connection, PgConnection};
 
+use super::first_nesting_ancestor;
 use crate::app::AppState;
 use crate::config::Limits;
 use crate::error::{AppError, AppResult, DbContext};
@@ -27,13 +28,6 @@ use crate::store::write::{NEW_FILE_COLUMNS, WriteKind, nodes_below, reject_nodes
 
 fn at(index: usize) -> impl Fn(AppError) -> AppError {
     move |error| error.with_item_index(index)
-}
-
-/// The lowest index whose path is an ancestor of another path in `paths`: writing a file
-/// there would put a file above another node.
-fn first_nesting_ancestor<'a>(paths: impl Iterator<Item = &'a FsPath> + Clone) -> Option<usize> {
-    let ancestors: HashSet<FsPath> = paths.clone().flat_map(FsPath::ancestors).collect();
-    paths.into_iter().position(|path| ancestors.contains(path))
 }
 
 /// Batch content is stored inline, so it is capped like any inline content.
@@ -537,26 +531,4 @@ async fn record_batch(
         });
     }
     record_snapshots(conn, tenant, &snapshots).await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn first_nesting_ancestor_is_the_lowest_index_above_another_path() {
-        let cases: [(&[&str], Option<usize>); 4] = [
-            (&["/a.md", "/b.md"], None),
-            (&["/a/b.md", "/a"], Some(1)),
-            (&["/x", "/a", "/a/b/c.md"], Some(1)),
-            (&["/ab.md", "/a"], None),
-        ];
-        for (raw, expected) in cases {
-            let paths: Vec<FsPath> = raw
-                .iter()
-                .map(|path| FsPath::parse(path).unwrap())
-                .collect();
-            assert_eq!(first_nesting_ancestor(paths.iter()), expected, "{raw:?}");
-        }
-    }
 }

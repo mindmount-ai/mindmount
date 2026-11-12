@@ -10,9 +10,9 @@ use std::collections::BTreeSet;
 
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use mindmount_proto::api::{
-    AclEntry, AclResponse, ChangesResponse, CreateLinkRequest, DeleteFolderRequest, EditRequest,
-    GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest, LookupRequest, LookupResponse,
-    MoveRequest, PrincipalType, PutAnchorRequest, ReadBatchLine, ReadBatchRequest,
+    AclEntry, AclResponse, BatchResponse, ChangesResponse, CreateLinkRequest, DeleteFolderRequest,
+    EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest, LookupRequest,
+    LookupResponse, MoveRequest, PrincipalType, PutAnchorRequest, ReadBatchLine, ReadBatchRequest,
     ReadableIdsResponse, RestoreRequest, SetAclRequest, SetMetadataRequest, TenantSettings,
     TreeResponse, VersionsResponse, WriteBatchItem, WriteBatchRequest,
 };
@@ -519,6 +519,14 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     let settings: TenantSettings =
         json_of(b.request(Method::GET, "/v1/tenant/settings", "/v1/tenant/settings")).await;
     assert_eq!(settings, TenantSettings::default());
+    let items = serde_json::json!({"items": [{"op": "delete", "path": SECRET_PATH}]});
+    let form = reqwest::multipart::Form::new().text("items", items.to_string());
+    let answer: BatchResponse = json_of(
+        b.request(Method::POST, "/v1/batch", "/v1/batch")
+            .multipart(form),
+    )
+    .await;
+    assert_eq!(answer.items[0].status, 404, "B cannot delete A's file");
 }
 
 /// Tenant B writes at the same paths and keys as A. Each write lands in B's tenant; an
@@ -780,7 +788,7 @@ async fn the_route_list_is_read_from_the_router() {
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 30, "{operations:?}");
+    assert_eq!(operations.len(), 31, "{operations:?}");
 }
 
 #[tokio::test]

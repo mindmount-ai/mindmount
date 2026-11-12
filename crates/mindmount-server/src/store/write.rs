@@ -318,8 +318,9 @@ async fn over_inline_limit(
     Ok((content.size > limit as u64).then_some(limit))
 }
 
-/// Writes under the locks and records the answer under the request's idempotency key.
-async fn write_and_remember(
+/// Writes under the locks and records the answer under the request's idempotency key. The
+/// caller has checked the caller's access to `resolved`.
+pub(crate) async fn write_and_remember(
     conn: &mut PgConnection,
     op: &Operation,
     write: &WriteRequest<'_>,

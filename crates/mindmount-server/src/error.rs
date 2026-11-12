@@ -250,6 +250,25 @@ impl AppError {
 }
 
 impl AppError {
+    /// The API's error body for this error, with the request's id.
+    fn api_error(&self) -> ApiError {
+        ApiError {
+            code: self.code,
+            message: self.public_message(),
+            path: self.path.clone(),
+            request_id: REQUEST_ID.try_with(Clone::clone).unwrap_or_default(),
+            item_index: self.item_index,
+        }
+    }
+
+    /// The error body of one batch item, which is rendered inside a `200` rather than as a
+    /// response; a system failure is logged here, as `into_response` logs it. The caller
+    /// settles concealment first: an obstruction is not carried.
+    pub fn into_item_error(self) -> ApiError {
+        self.log_system_failure();
+        self.api_error()
+    }
+
     /// A system failure is logged here, once, with its cause chain; conversions into
     /// `AppError` never log, so a failure is not logged twice or, when it ends in a 503, not
     /// at all. An internal error is a bug (`error`); a 503 is expected under load (`warn`).
@@ -270,16 +289,9 @@ const WWW_AUTHENTICATE_CHALLENGE: &str = "Bearer";
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         self.log_system_failure();
-        let request_id = REQUEST_ID.try_with(Clone::clone).unwrap_or_default();
         let status = self.status();
         let retry_after = self.retry_after_secs;
-        let body = ApiError {
-            code: self.code,
-            message: self.public_message(),
-            path: self.path,
-            request_id,
-            item_index: self.item_index,
-        };
+        let body = self.api_error();
         let mut response = (status, Json(body)).into_response();
         if let Some(seconds) = retry_after {
             response
