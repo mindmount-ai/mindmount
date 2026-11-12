@@ -245,9 +245,7 @@ async fn grep_root(app: &TestApp, pattern: &str) -> (Vec<String>, u64) {
     for line in response.text().await.unwrap().lines() {
         match serde_json::from_str(line).unwrap() {
             GrepLine::File { path, .. } => paths.push(path.to_string()),
-            GrepLine::Summary {
-                skipped_blob_files, ..
-            } => skipped = Some(skipped_blob_files),
+            GrepLine::Summary { skipped_files, .. } => skipped = Some(skipped_files),
             other => panic!("unexpected grep line {other:?}"),
         }
     }

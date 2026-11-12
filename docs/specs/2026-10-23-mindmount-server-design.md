@@ -429,7 +429,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 |---|---|
 | `GET /v1/tree?path=&depth=&per_dir=&limit=` | Tree view. Defaults: depth 3, 20 entries per folder plus a "more" marker, 500 total. |
 | `POST /v1/glob` | `{path, pattern, limit}`: sorted virtual paths. |
-| `POST /v1/grep` | `{path, pattern, fixed, case_insensitive, include_glob, output: files\|lines\|count, context_lines, limit}`: streamed results with a final summary (`complete`, `truncated_reason`, `skipped_blob_files`). |
+| `POST /v1/grep` | `{path, pattern, fixed, case_insensitive, include_glob, output: files\|lines\|count, context_lines, limit}`: streamed results with a final summary (`complete`, `truncated_reason`, `skipped_files`). |
 
 ### History (`fs:read`; `restore` needs `fs:write`)
 
@@ -745,8 +745,8 @@ access to a folder also hides its history.
     result. The pre-filter never drops a true match, and only one regex engine decides.
   - A pattern with no required literal scans every file in scope with searchable text,
     within the time and byte limits.
-  - Files without searchable text (binary content in Postgres, and blobs) are counted in
-    `skipped_blob_files` and never read.
+  - Files without searchable text (binary files and files in S3) are counted in
+    `skipped_files` and never read.
 - **glob:**
   - The pattern's literal prefix becomes a path range.
   - `**/name.ext` patterns use the `(tenant_id, name, path)` index.

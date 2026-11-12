@@ -150,7 +150,7 @@ mod tests {
         GrepLine::Summary {
             complete: true,
             truncated_reason: None,
-            skipped_blob_files: 0,
+            skipped_files: 0,
             files_scanned: 2,
         }
     }
@@ -257,7 +257,7 @@ mod tests {
             {"type": "file", "path": "/w/a.md", "count": 2},
             {"type": "file", "path": "/w/b.md", "count": null},
             {"type": "summary", "complete": true, "truncated_reason": null,
-             "skipped_blob_files": 1, "files_scanned": 4}
+             "skipped_files": 1, "files_scanned": 4}
         ]);
         let lines: Vec<GrepLine> = serde_json::from_value(grep_wire.clone()).unwrap();
         assert_eq!(printed_json(&GrepResults(lines)), grep_wire, "grep");

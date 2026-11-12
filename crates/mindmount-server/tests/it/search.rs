@@ -430,9 +430,9 @@ fn summary(lines: &[GrepLine]) -> (bool, Option<TruncatedReason>, u64) {
         GrepLine::Summary {
             complete,
             truncated_reason,
-            skipped_blob_files,
+            skipped_files,
             ..
-        } => (*complete, *truncated_reason, *skipped_blob_files),
+        } => (*complete, *truncated_reason, *skipped_files),
         other => panic!("last line must be the summary, got {other:?}"),
     }
 }
@@ -553,6 +553,26 @@ fn listed_files(lines: &[GrepLine]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[tokio::test]
+async fn grep_summary_names_skipped_files() {
+    let app = TestApp::spawn().await;
+    let response = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/kb/b.bin"))
+        .body(b"pricing\0tiers".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+
+    let response = grep_response(app.root(), &grep_request("/kb", "pricing")).await;
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    let last: serde_json::Value = serde_json::from_str(body.lines().last().unwrap()).unwrap();
+    assert_eq!(last["skipped_files"], 1);
+    assert!(last.get("skipped_blob_files").is_none());
 }
 
 #[tokio::test]

@@ -449,7 +449,7 @@ pub enum GrepLine {
     Summary {
         complete: bool,
         truncated_reason: Option<TruncatedReason>,
-        skipped_blob_files: u64,
+        skipped_files: u64,
         files_scanned: u64,
     },
 }
@@ -458,13 +458,13 @@ impl GrepLine {
     /// The last line; `complete` is derived from `truncated_reason`, so build it here.
     pub fn summary(
         truncated_reason: Option<TruncatedReason>,
-        skipped_blob_files: u64,
+        skipped_files: u64,
         files_scanned: u64,
     ) -> Self {
         Self::Summary {
             complete: truncated_reason.is_none(),
             truncated_reason,
-            skipped_blob_files,
+            skipped_files,
             files_scanned,
         }
     }
@@ -683,7 +683,7 @@ mod tests {
                 "type": "summary",
                 "complete": true,
                 "truncated_reason": null,
-                "skipped_blob_files": 2,
+                "skipped_files": 2,
                 "files_scanned": 7
             })
         );

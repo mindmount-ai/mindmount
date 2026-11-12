@@ -253,7 +253,7 @@ struct GrepRun {
     hits: usize,
     response_bytes_left: usize,
     files_scanned: u64,
-    skipped_blob_files: u64,
+    skipped_files: u64,
     bytes_scanned: u64,
     reason: Option<TruncatedReason>,
 }
@@ -280,7 +280,7 @@ impl GrepRun {
     fn finish(mut self) -> Vec<GrepLine> {
         self.lines.push(GrepLine::summary(
             self.reason,
-            self.skipped_blob_files,
+            self.skipped_files,
             self.files_scanned,
         ));
         self.lines
@@ -398,7 +398,7 @@ async fn grep_scope(
                 continue;
             }
             let Some(text) = text else {
-                run.skipped_blob_files += 1;
+                run.skipped_files += 1;
                 continue;
             };
             // A virtual path past the length limit cannot be named.
@@ -480,7 +480,7 @@ pub async fn grep(
             .read_batch_max_bytes
             .saturating_sub(SUMMARY_RESERVE_BYTES),
         files_scanned: 0,
-        skipped_blob_files: 0,
+        skipped_files: 0,
         bytes_scanned: 0,
         reason,
     };
