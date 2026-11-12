@@ -37,9 +37,10 @@ What the code does today (`main`):
   "linux"))]`. `fuser` 0.18 has no default features and needs no libfuse to build.
 - **Test-only links:** `mindmount-testkit` depends on the server and the client; the CLI, mount
   and server crates take the testkit as a dev-dependency. The mount crate's dev-dependency on
-  itself turns on its `test-seams` feature, so a `cargo test --workspace` build of `mindmount`
-  links the mount's test hooks; CI's separate `-p mindmount-cli --features mount --no-run` build
-  (the e2e artifact) does not.
+  itself turns on its `test-seams` feature in a workspace test build. Today that build of
+  `mindmount` has the `mount` feature off, so this does not show; once the feature is gone, a
+  `cargo test --workspace` build of `mindmount` would link the mount's test hooks. CI's separate
+  `-p mindmount-cli --features mount --no-run` build (the e2e artifact) does not.
 - **CI, Docker, e2e and the playground** each assume one binary built with `--features mount`:
   two extra CI steps, one `Dockerfile` binary in both images, `MINDMOUNT_E2E_BINARY` in
   `run.sh`, and a playground box (the mount image) that holds the private key and runs
@@ -187,8 +188,11 @@ same one-liner goes into `AGENTS.md`'s command list.
   `cargo test --locked -p mindmount-cli -p mindmount-server --no-run` (decision 12). The
   binaries `cargo test --workspace` leaves behind are not used: the workspace build turns on the
   mount crate's `test-seams` feature (its dev-dependency on itself), which no production build
-  has. This build keeps the dev-dependencies of the two crates, so it recompiles only the mount
-  crate and the crates above it, as today's step does. Its comment says why it exists.
+  has. Like today's step, it recompiles `tokio` and the crates above it (hyper, reqwest, sqlx,
+  axum, …), because the mount crate's dev-dependency turns on `tokio`'s `test-util` in the
+  workspace build; that is the price of a build with no test-only features. The step's comment
+  says this (today's "no dependency compiles again" is wrong), and the PR records the step's
+  time.
 - The artifact uploads `target/debug/mindmount` and `target/debug/mindmount-server`; the mount
   e2e job downloads them into one folder and passes that folder to `run.sh` (section 6).
 
