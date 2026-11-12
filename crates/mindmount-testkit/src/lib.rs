@@ -338,6 +338,17 @@ impl TestServer {
     pub async fn spawn_with(customize: impl FnOnce(&mut Config)) -> Self {
         let mut config = test_config();
         customize(&mut config);
+        Self::start(config, format!("t-{}", Uuid::new_v4())).await
+    }
+
+    /// Another instance of this server: its own state, pool and listeners over the same
+    /// database and tenant. Not for a server from `spawn_jwt`: its public-key file is gone
+    /// once `spawn_jwt` returns.
+    pub async fn spawn_instance(&self) -> Self {
+        Self::start(Config::clone(&self.state.config), self.tenant.clone()).await
+    }
+
+    async fn start(config: Config, tenant: String) -> Self {
         let state = build_state(config).await.expect("state");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -348,7 +359,7 @@ impl TestServer {
         Self {
             metrics_base_url,
             base_url,
-            tenant: format!("t-{}", Uuid::new_v4()),
+            tenant,
             state,
         }
     }

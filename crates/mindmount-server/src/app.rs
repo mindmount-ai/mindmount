@@ -23,7 +23,7 @@ use crate::db::Db;
 use crate::error::{AppError, AppResult, Obstruction, REQUEST_ID};
 use crate::store::access::Access;
 use crate::store::ids::TenantId;
-use crate::tenancy::{EffectiveSettings, TenantRegistry};
+use crate::tenancy::TenantRegistry;
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
 /// Longer incoming ids are replaced: they are copied into every log line and error body.
@@ -43,12 +43,6 @@ pub struct AppState {
 impl AppState {
     pub async fn tenant_id(&self, external_id: &str) -> AppResult<TenantId> {
         self.tenants.resolve(&self.db, external_id).await
-    }
-
-    pub async fn settings(&self, tenant: TenantId) -> AppResult<EffectiveSettings> {
-        self.tenants
-            .settings(&self.db, tenant, &self.config.limits.tenant_defaults)
-            .await
     }
 }
 

@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
 
 use mindmount_proto::api::TenantSettings;
 use mindmount_proto::ids::NodeId;
@@ -9,10 +8,8 @@ use crate::config::TenantDefaults;
 use crate::db::{Db, scope_to_tenant};
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
-use crate::store::settings;
 
 pub const SYSTEM_ACTOR: &str = "system";
-const SETTINGS_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveSettings {
@@ -39,7 +36,6 @@ impl EffectiveSettings {
 #[derive(Default)]
 pub struct TenantRegistry {
     cache: RwLock<HashMap<String, TenantId>>,
-    settings: RwLock<HashMap<TenantId, (EffectiveSettings, Instant)>>,
 }
 
 impl TenantRegistry {
@@ -60,33 +56,6 @@ impl TenantRegistry {
             .expect("tenant cache")
             .insert(external_id.to_owned(), id);
         Ok(id)
-    }
-
-    pub async fn settings(
-        &self,
-        db: &Db,
-        tenant: TenantId,
-        defaults: &TenantDefaults,
-    ) -> AppResult<EffectiveSettings> {
-        if let Some((settings, loaded)) = self.settings.read().expect("settings cache").get(&tenant)
-            && loaded.elapsed() < SETTINGS_TTL
-        {
-            return Ok(*settings);
-        }
-        let stored = settings::get(db, tenant).await?;
-        let effective = EffectiveSettings::from_stored(&stored, defaults);
-        self.settings
-            .write()
-            .expect("settings cache")
-            .insert(tenant, (effective, Instant::now()));
-        Ok(effective)
-    }
-
-    pub fn invalidate_settings(&self, tenant: TenantId) {
-        self.settings
-            .write()
-            .expect("settings cache")
-            .remove(&tenant);
     }
 }
 

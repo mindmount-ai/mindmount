@@ -19,6 +19,7 @@ use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::db::Db;
 use crate::error::{AppResult, DbContext, error_chain};
 use crate::store::ids::{Sha256, TenantId};
+use crate::store::settings;
 use crate::store::sql_count;
 
 /// "mindmnt1" (ASCII bytes): the session advisory lock that elects the job runner.
@@ -240,9 +241,10 @@ async fn sweep_orphan_chunk(
 
 /// `snapshot_retention_days = 0` keeps only the last `snapshot_keep_last` per file.
 pub async fn prune_snapshots(state: &AppState, tenant: TenantId) -> AppResult<u64> {
-    let settings = state.settings(tenant).await?;
-    let retention = Duration::from_secs(u64::from(settings.snapshot_retention_days) * SECS_PER_DAY);
     let mut tx = state.db.tenant_tx(tenant).await?;
+    let settings =
+        settings::effective(&mut tx, tenant, &state.config.limits.tenant_defaults).await?;
+    let retention = Duration::from_secs(u64::from(settings.snapshot_retention_days) * SECS_PER_DAY);
     let cutoff = database_cutoff(&mut tx, retention).await?;
     let pruned = sqlx::query(PRUNE_SNAPSHOTS_SQL)
         .bind(tenant)

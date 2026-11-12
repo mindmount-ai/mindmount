@@ -26,6 +26,7 @@ mod health;
 mod history;
 mod idempotency;
 mod ingest;
+mod instances;
 mod isolation;
 mod jobs;
 mod links;

@@ -22,6 +22,7 @@ use crate::store::node::{NodeRow, fetch_nodes};
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{Resolved, resolve_batch};
+use crate::store::settings;
 use crate::store::write::{NEW_FILE_COLUMNS, WriteKind, nodes_below, reject_nodes_below};
 
 fn at(index: usize) -> impl Fn(AppError) -> AppError {
@@ -35,15 +36,21 @@ fn first_nesting_ancestor<'a>(paths: impl Iterator<Item = &'a FsPath> + Clone) -
     paths.into_iter().position(|path| ancestors.contains(path))
 }
 
-fn validate_item(item: &WriteBatchItem, limits: &Limits, inline_max: usize) -> AppResult<()> {
-    if item.path.is_root() {
-        return Err(AppError::is_a_directory(&item.path));
-    }
+/// Batch content is stored inline, so it is capped like any inline content.
+fn check_inline_size(item: &WriteBatchItem, inline_max: usize) -> AppResult<()> {
     if item.content.len() > inline_max {
         return Err(AppError::too_large(format!(
             "item content exceeds {inline_max} bytes; use PUT"
         )));
     }
+    Ok(())
+}
+
+fn validate_item(item: &WriteBatchItem, limits: &Limits, inline_max: usize) -> AppResult<()> {
+    if item.path.is_root() {
+        return Err(AppError::is_a_directory(&item.path));
+    }
+    check_inline_size(item, inline_max)?;
     // Batch items are stored as text in `content_text`, and a Postgres `TEXT` value never
     // holds NUL; content with NUL is binary and goes through `PUT`.
     if item.content.contains('\0') {
@@ -61,7 +68,8 @@ fn validate_item(item: &WriteBatchItem, limits: &Limits, inline_max: usize) -> A
 }
 
 /// Request-shape checks that need no database: limits, duplicates, and nesting inside the
-/// batch.
+/// batch. `inline_max` is the ceiling a tenant may set; the tenant's own limit is checked
+/// under the locks, in `write_locked_batch`.
 fn validate_items(items: &[WriteBatchItem], limits: &Limits, inline_max: usize) -> AppResult<()> {
     if items.is_empty() {
         return Err(AppError::invalid_request("items must not be empty"));
@@ -101,8 +109,7 @@ pub async fn write_batch(
     items: &[WriteBatchItem],
 ) -> AppResult<Vec<EntryMeta>> {
     let limits = &state.config.limits;
-    let inline_max = state.settings(op.tenant).await?.inline_max_bytes;
-    validate_items(items, limits, inline_max)?;
+    validate_items(items, limits, limits.tenant_defaults.max_inline_setting)?;
     let paths: Vec<FsPath> = items.iter().map(|item| item.path.clone()).collect();
 
     let lock = LockBatch { paths: &paths };
@@ -111,7 +118,7 @@ pub async fn write_batch(
         op.tenant,
         lock,
         "the batch",
-        |Locked { tx, resolved, .. }| Box::pin(write_locked_batch(tx, op, items, resolved)),
+        |Locked { tx, resolved, .. }| Box::pin(write_locked_batch(state, tx, op, items, resolved)),
     )
     .await
 }
@@ -247,11 +254,17 @@ fn key_conflict(
 }
 
 async fn write_locked_batch(
+    state: &AppState,
     conn: &mut PgConnection,
     op: &Operation,
     items: &[WriteBatchItem],
     resolved: &[Resolved],
 ) -> AppResult<Vec<EntryMeta>> {
+    let settings =
+        settings::effective(conn, op.tenant, &state.config.limits.tenant_defaults).await?;
+    for (index, item) in items.iter().enumerate() {
+        check_inline_size(item, settings.inline_max_bytes).map_err(at(index))?;
+    }
     let mut access = op.access();
     let readable = access.readable(conn).await?;
     let new_paths: Vec<&FsPath> = resolved

@@ -3,12 +3,14 @@
 use mindmount_proto::api::TenantSettings;
 use mindmount_proto::ids::ETag;
 use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
 
 use crate::app::AppState;
 use crate::config::TenantDefaults;
 use crate::db::Db;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
+use crate::tenancy::EffectiveSettings;
 
 use super::idempotency::to_json;
 
@@ -61,6 +63,23 @@ pub async fn get(db: &Db, tenant: TenantId) -> AppResult<TenantSettings> {
     Ok(get_stored(db, tenant).await?.0)
 }
 
+/// The tenant's settings with the operator defaults filled in, read on the caller's
+/// connection so a request sees the change another instance committed before it began.
+pub async fn effective(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    defaults: &TenantDefaults,
+) -> AppResult<EffectiveSettings> {
+    let value: serde_json::Value = sqlx::query_scalar("SELECT settings FROM tenants WHERE id = $1")
+        .bind(tenant)
+        .fetch_one(conn)
+        .await
+        .db("effective")?;
+    let stored: TenantSettings = serde_json::from_value(value)
+        .map_err(|error| AppError::internal_from("decoding the stored settings", error))?;
+    Ok(EffectiveSettings::from_stored(&stored, defaults))
+}
+
 /// The settings and the JSON they were decoded from, which a compare-and-swap `put` takes.
 pub async fn get_stored(
     db: &Db,
@@ -76,7 +95,7 @@ pub async fn get_stored(
     Ok((settings, value))
 }
 
-/// Validates and stores `settings`, logs who changed them, then drops the cached copy so the next request sees them.
+/// Validates and stores `settings`, and logs who changed them. Nothing is cached, so the next request on any instance reads them.
 /// With `swap_from`, the row is updated only while it still holds that JSON, in the same
 /// statement, so another admin's change between the caller's read and this write is never
 /// overwritten: `412 version_conflict` instead.
@@ -103,6 +122,5 @@ pub async fn put(
         return Err(AppError::settings_changed_since_read());
     }
     tracing::info!(%tenant, actor, settings = ?settings, "tenant settings changed");
-    state.tenants.invalidate_settings(tenant);
     Ok(())
 }

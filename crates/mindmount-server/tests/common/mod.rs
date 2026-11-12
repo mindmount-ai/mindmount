@@ -56,6 +56,11 @@ impl TestApp {
         Self::from_server(TestServer::spawn_with(customize).await)
     }
 
+    /// A second instance on the same database and tenant, as a scaled-out deployment has.
+    pub async fn spawn_instance(&self) -> Self {
+        Self::from_server(self.server.spawn_instance().await)
+    }
+
     /// A TestApp in JWT mode with a fresh signing key. The open-mode `root()` and `user()`
     /// actors do not authenticate here: set data up through an admin token or the `db_*`
     /// helpers.
