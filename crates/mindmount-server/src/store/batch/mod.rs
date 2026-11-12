@@ -6,7 +6,6 @@ mod bulk;
 mod lookup;
 mod read;
 mod run;
-mod write;
 
 pub use bulk::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
@@ -14,7 +13,6 @@ pub use bulk::{
 pub use lookup::lookup;
 pub use read::read_batch;
 pub use run::{BatchRun, ItemDone, check_batch_shape, check_item_count, run_batch};
-pub use write::write_batch;
 
 /// The lowest index whose path is an ancestor of another path in `paths`: writing a file
 /// there would put a file above another node.

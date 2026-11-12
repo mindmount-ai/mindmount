@@ -242,8 +242,8 @@ fn retry_after<T: Answer>(outcome: &Result<T>) -> Option<Duration> {
 /// dropped connection, a timeout, a `5xx`) as `ClientConfig::retry` allows. A write is retried
 /// only when it carries an idempotency key and its body can be sent again: a streamed body is
 /// sent once. A write without a key is sent once: after a lost success, its retry would answer
-/// with a false `404`, `409` or `412`. The exception is `edit` and `write_batch`, sent again
-/// when the server says the request did not start. A non-success status is
+/// with a false `404`, `409` or `412`. The exceptions are `edit` and an unkeyed `batch`, sent
+/// again when the server says the request did not start. A non-success status is
 /// `ClientError::Api`, with the server's `ApiError` body when it sent one.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -351,17 +351,37 @@ impl Client {
         call: Call,
     ) -> Result<Buffered> {
         let stall_timeout = self.config.stall_timeout;
-        self.attempts(builder, call, |response: Response| async move {
-            let status = response.status();
-            let headers = response.headers().clone();
-            let body = read_body(response, stall_timeout).await?;
-            Ok(Buffered {
-                status,
-                headers,
-                body,
-            })
+        self.attempts(builder, call, |response| buffered(response, stall_timeout))
+            .await
+    }
+
+    /// `send`, for a body that cannot be cloned but can be built again (a multipart form of
+    /// `Bytes`): `build` gives a fresh request for each attempt, which otherwise follows the
+    /// same retry rules as a body that can be cloned.
+    pub(crate) async fn send_rebuilt(
+        &self,
+        build: impl Fn() -> RequestBuilder,
+        call: Call,
+    ) -> Result<Buffered> {
+        let stall_timeout = self.config.stall_timeout;
+        let next = || {
+            self.with_deadline(build(), call.deadline)
+                .build()
+                .map_err(Into::into)
+        };
+        self.attempt_loop(next, true, call, |response| {
+            buffered(response, stall_timeout)
         })
-        .await
+        .await?
+        .checked()
+    }
+
+    /// `builder` with the total deadline `deadline` sets on each attempt, if any.
+    fn with_deadline(&self, builder: RequestBuilder, deadline: Deadline) -> RequestBuilder {
+        match self.total_timeout(deadline) {
+            Some(timeout) => builder.timeout(timeout),
+            None => builder,
+        }
     }
 
     /// The attempt loop: `finish` turns a response into the caller's answer within the
@@ -379,15 +399,32 @@ impl Client {
         F: Fn(Response) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let builder = match self.total_timeout(call.deadline) {
-            Some(timeout) => builder.timeout(timeout),
-            None => builder,
-        };
+        let original = self.with_deadline(builder, call.deadline).build()?;
+        if original.try_clone().is_some() {
+            let next = || Ok(original.try_clone().expect("checked as replayable"));
+            return self.attempt_loop(next, true, call, finish).await;
+        }
+        // A body that cannot be cloned is sent exactly once.
+        let mut once = Some(original);
+        let next = || Ok(once.take().expect("a one-shot request is sent once"));
+        self.attempt_loop(next, false, call, finish).await
+    }
+
+    /// The attempts themselves: `next` gives each attempt's request, and `replayable` says
+    /// whether it can give more than one.
+    async fn attempt_loop<T, F, Fut>(
+        &self,
+        mut next: impl FnMut() -> Result<reqwest::Request>,
+        replayable: bool,
+        call: Call,
+        finish: F,
+    ) -> Result<T>
+    where
+        T: Answer,
+        F: Fn(Response) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
         let header_deadline = self.header_deadline(call.deadline);
-        let mut pending = Some(builder.build()?);
-        let replayable = pending
-            .as_ref()
-            .is_some_and(|request| request.try_clone().is_some());
         let retries = match (call.retry, replayable) {
             (Retry::Yes | Retry::NotStarted, true) => self.config.retry.attempts.saturating_sub(1),
             _ => 0,
@@ -399,11 +436,7 @@ impl Client {
             .take(usize::try_from(retries).unwrap_or(usize::MAX));
         let mut auth = AuthState::new(self.token_file.as_deref());
         loop {
-            let mut request = match (replayable, pending.as_ref()) {
-                (true, Some(original)) => original.try_clone().expect("checked as replayable"),
-                // A body that cannot be cloned is sent exactly once.
-                _ => pending.take().expect("a one-shot request is sent once"),
-            };
+            let mut request = next()?;
             auth.apply(&mut request)?;
             let outcome = match self.execute(request, header_deadline).await {
                 Ok(response)
@@ -514,6 +547,18 @@ impl Client {
         let answer = self.send(builder, call).await?;
         parse_ndjson(&String::from_utf8_lossy(&answer.body))
     }
+}
+
+/// `response` read whole, every chunk within `stall_timeout`.
+async fn buffered(response: Response, stall_timeout: Duration) -> Result<Buffered> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = read_body(response, stall_timeout).await?;
+    Ok(Buffered {
+        status,
+        headers,
+        body,
+    })
 }
 
 /// The whole body, where every chunk must arrive within `stall_timeout`.

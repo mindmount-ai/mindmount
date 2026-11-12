@@ -204,7 +204,7 @@ sends nothing for 10 s (the client's stall timeout) and reports a timeout.
 The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` operation:
 
 - files: `GET`/`PUT`/`DELETE /v1/files/{path}`, `/v1/stat`, `/v1/list`, `/v1/lookup`,
-  `/v1/edit`, `/v1/write-batch`, `/v1/read-batch`;
+  `/v1/edit`, `/v1/batch`, `/v1/read-batch`;
 - structure: `/v1/move`, `/v1/delete-folder`, `/v1/metadata`, `/v1/links`, `/v1/anchors`;
 - permissions and settings: `/v1/acl`, `/v1/acl/readable-ids`, `/v1/tenant/settings`;
 - search: `/v1/glob`, `/v1/grep`, `/v1/tree`;
@@ -221,10 +221,22 @@ Conditional and retried requests:
 - `PUT`, `DELETE`, `POST /v1/move` and appends accept `Idempotency-Key: <uuid>`. A retry
   with the same key after a lost response gets the first attempt's result (kept 24 h,
   `jobs.idempotency_retention_secs`; after that the key is free for a new operation).
-- `POST /v1/edit` and `POST /v1/write-batch` take no key. A `503` with
-  `x-mindmount-not-started: true` (the buffered-body cap) means the request did nothing, so the
-  client sends it again after its `Retry-After` (at most 5 s); any other failure of these two
-  is final. Other retries keep their backoff and do not read `Retry-After`.
+- `POST /v1/batch` takes a key per item (`key`, as `Idempotency-Key`), and the client retries
+  a batch whose every item has one like a keyed `PUT`. `POST /v1/edit` takes no key. A `503`
+  with `x-mindmount-not-started: true` (the buffered-body cap) means the request did nothing,
+  so the client sends an edit, or a batch with an unkeyed item, again after its `Retry-After`
+  (at most 5 s); any other failure of these is final. Other retries keep their backoff and do
+  not read `Retry-After`.
+- `POST /v1/batch` writes and deletes many files in one request (`multipart/form-data`): a
+  first part `items`, JSON `{"items": [...]}` with `{"op": "put", "path", "body"}` or
+  `{"op": "delete", "path"}` and the optional `if_match`, `if_none_match` (`"*"`), `key`,
+  `media_type`, `metadata` and `external_key`, then one `application/octet-stream` part per
+  put, named as its item's `body`. It answers `200` with one result per item, in order, each
+  the status and entry or error its single-file route would give, plus the tenant's
+  `inline_max_bytes`. At most 1,000 items, and put bodies of at most 64 MiB in all (the
+  request may be 8 MiB larger for the item list and part headers): `413` beyond that. A
+  malformed request (a missing part, the same path twice, a path above another item's) is
+  refused whole with `400`.
 - `POST /v1/files/{path}?append` with `If-Match` adds the body to the end of that version.
 - `POST /v1/move` with `overwrite: true` and `target_if_match` replaces the destination only
   while it is still that version.
@@ -368,14 +380,20 @@ compresses full-page images in the write-ahead log.
 6. **Slow clients.** A request body that sends nothing for `limits.body_idle_timeout_secs`
    (60) fails with 400; a long upload that keeps sending is never cut. A large upload waits
    at most `limits.upload_slot_wait_secs` (30) for one of `limits.large_upload_concurrency`
-   slots, then gets 503 with `Retry-After`. `write-batch` and `edit` read their whole body
+   slots, then gets 503 with `Retry-After`. `batch` and `edit` read their whole body
    before they run; at most `limits.buffered_body_concurrency` (8) of them run at once per
    server, and the next waits up to `limits.buffered_body_wait_secs` (10) for its turn, then
    gets 503 with `Retry-After` and `x-mindmount-not-started: true`. The client sends such a
    request again after at least its `Retry-After` (up to 5 s), and waits up to 60 s for an
-   `edit` or `write-batch` answer.
+   `edit` or `batch` answer.
 
-7. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
+7. **Reverse proxy.** A proxy in front of the server must let a request body of at least
+   72 MiB through: a `POST /v1/batch` carries up to 64 MiB of put bodies (`BATCH_MAX_BYTES`)
+   plus up to 8 MiB for its item list and part headers (`BATCH_OVERHEAD_BYTES`). nginx allows
+   1 MiB by default; set at least `client_max_body_size 72m;` (a `PUT` of a large file needs
+   up to `limits.max_file_bytes`). A smaller limit refuses large batches with `413`.
+
+8. **Observability.** Prometheus metrics at `/metrics` on `metrics_listen_addr` (default
    `0.0.0.0:9464`), not on the API port. The endpoint is unauthenticated: expose that port only
    to your scraper. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to export traces.
 
@@ -395,8 +413,8 @@ with Postgres in Docker Desktop (database round trip ≈ 0.28 ms), release build
 | inline read | p99 < 10 ms | 1.0 ms | 3.2 ms | yes |
 | list, first page of 22k children | p50 < 5 ms | 3.1 ms | 6.0 ms | yes |
 | literal grep over 110k files | p50 < 500 ms | 170 ms | 190 ms | yes |
-| `write-batch`, 1,000 files | p50 < 300 ms | 139 ms | 149 ms | yes |
-| `write-batch`, 1,000 files, deep paths | — | 146 ms | 152 ms | — |
+| `batch`, 1,000 files | p50 < 300 ms | not measured yet | — | — |
+| `batch`, 1,000 files, deep paths | — | not measured yet | — | — |
 
 The first request on a fresh connection pool is slower and is not held to the targets:
 stat about 6 ms, inline read 4–5 ms, list about 39 ms. A batch takes all its advisory locks in

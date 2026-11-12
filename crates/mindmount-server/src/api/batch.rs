@@ -8,7 +8,7 @@ use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use mindmount_proto::api::{
     BatchItem, BatchItemResult, BatchItems, BatchResponse, LookupRequest, LookupResponse,
-    ReadBatchRequest, WriteBatchRequest, WriteBatchResponse,
+    ReadBatchRequest,
 };
 use mindmount_proto::limits::BATCH_MAX_BYTES;
 
@@ -17,12 +17,11 @@ use super::responses::ndjson;
 use crate::app::{AppState, answers_for_caller};
 use crate::error::{AppError, AppResult, Obstruction};
 use crate::openapi::error_responses::{
-    BadRequest, Conflict, PayloadTooLarge, Unavailable, UnavailableNotStarted,
+    BadRequest, PayloadTooLarge, Unavailable, UnavailableNotStarted,
 };
 use crate::openapi::params::ContextHeader;
-use crate::store::access::check_requested_path;
 use crate::store::batch::{
-    ItemDone, check_batch_shape, check_item_count, lookup, read_batch, run_batch, write_batch,
+    ItemDone, check_batch_shape, check_item_count, lookup, read_batch, run_batch,
 };
 use crate::store::operation::Operation;
 
@@ -196,26 +195,6 @@ fn item_result(result: AppResult<ItemDone>) -> BatchItemResult {
         entry,
         error,
     }
-}
-
-#[utoipa::path(
-    post, path = "/v1/write-batch",
-    params(ContextHeader),
-    request_body = mindmount_proto::api::WriteBatchRequest,
-    responses((status = 200, body = mindmount_proto::api::WriteBatchResponse), BadRequest, Conflict, PayloadTooLarge, UnavailableNotStarted),
-    tag = "batch"
-)]
-pub async fn write_batch_handler(
-    State(state): State<AppState>,
-    Mutation(op): Mutation,
-    ApiJson(body): ApiJson<WriteBatchRequest>,
-) -> AppResult<Json<WriteBatchResponse>> {
-    for (index, item) in body.items.iter().enumerate() {
-        check_requested_path(&op.caller, &item.path)
-            .map_err(|error| error.with_item_index(index))?;
-    }
-    let items = write_batch(&state, &op, &body.items).await?;
-    Ok(Json(WriteBatchResponse { items }))
 }
 
 /// One JSON line per item, then the summary, within the response budget.

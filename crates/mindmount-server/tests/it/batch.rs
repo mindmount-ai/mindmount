@@ -7,7 +7,7 @@ use futures::TryStreamExt;
 use mindmount_proto::api::BatchResponse;
 use mindmount_proto::api::{
     CreateLinkRequest, LookupRequest, LookupResponse, ReadBatchLine, ReadBatchRequest,
-    TenantSettings, WriteBatchItem, WriteBatchRequest, WriteBatchResponse,
+    TenantSettings,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{NodeId, Version};
@@ -19,204 +19,51 @@ use reqwest::Method;
 use std::time::Duration;
 use uuid::Uuid;
 
-fn item(path: &str, content: &str) -> WriteBatchItem {
-    WriteBatchItem {
-        path: FsPath::parse(path).unwrap(),
-        content: content.into(),
-        media_type: None,
-        external_key: None,
-        metadata: None,
-        if_version: None,
-    }
-}
-
-async fn batch_as(actor: Actor<'_>, items: Vec<WriteBatchItem>) -> reqwest::Response {
-    actor
-        .request(Method::POST, "/v1/write-batch")
-        .json(&WriteBatchRequest { items })
-        .send()
-        .await
-        .unwrap()
-}
-
-async fn batch(app: &TestApp, items: Vec<WriteBatchItem>) -> reqwest::Response {
-    batch_as(app.root(), items).await
-}
-
 async fn stat(app: &TestApp, path: &str) -> EntryMeta {
     app.root().stat(path).await.json().await.unwrap()
 }
 
 #[tokio::test]
-async fn creates_and_updates_in_one_transaction() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/kb/existing.md", "old").await;
-    let response = batch(
-        &app,
-        vec![
-            item("/kb/a.md", "a"),
-            item("/kb/existing.md", "new"),
-            item("/kb/deep/b.md", "b"),
-        ],
-    )
-    .await;
-    assert_eq!(response.status(), 200);
-    let written: WriteBatchResponse = response.json().await.unwrap();
-    assert_eq!(written.items.len(), 3);
-    assert_eq!(written.items[0].path, FsPath::parse("/kb/a.md").unwrap());
-    assert_eq!(written.items[1].version, Some(Version::new(2)));
-    assert_eq!(
-        app.root()
-            .get_file("/kb/existing.md")
-            .await
-            .text()
-            .await
-            .unwrap(),
-        "new"
-    );
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM changes WHERE path LIKE '/kb/%'").await,
-        4
-    );
-    assert_eq!(
-        count(
-            &app,
-            "SELECT count(DISTINCT operation_id) FROM changes
-             WHERE path IN ('/kb/a.md', '/kb/deep/b.md') OR (path = '/kb/existing.md' AND op = 'write')"
-        )
-        .await,
-        1,
-        "the batch's audit rows share one operation"
-    );
-}
-
-#[tokio::test]
-async fn any_failing_item_rolls_back_everything() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/x.md", "x").await;
-    let mut stale = item("/x.md", "y");
-    stale.if_version = Some(Version::new(9));
-    let response = batch(&app, vec![item("/new.md", "n"), stale]).await;
-    let error = common::assert_refused(response, 412, ErrorCode::VersionConflict).await;
-    assert_eq!(error.item_index, Some(1));
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE path = '/new.md'").await,
-        0
-    );
-}
-
-#[tokio::test]
-async fn validation_errors_name_the_item() {
-    let app = TestApp::spawn().await;
-    let response = batch(&app, vec![item("/a.md", "x"), item("/a.md/b.md", "y")]).await;
-    let error = common::assert_refused(response, 409, ErrorCode::IsADirectory).await;
-    assert_eq!(error.item_index, Some(0));
-    let response = batch(&app, vec![item("/d.md", "x"), item("/d.md", "y")]).await;
-    let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-    assert_eq!(error.item_index, Some(1));
-    let huge = "x".repeat(300 * 1024);
-    let response = batch(&app, vec![item("/big.md", &huge)]).await;
-    let error = common::assert_refused(response, 413, ErrorCode::TooLarge).await;
-    assert_eq!(error.item_index, Some(0));
-    let response = batch(&app, vec![item("/ok.md", "x"), item("/nul.md", "a\0b")]).await;
-    let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-    assert_eq!(error.item_index, Some(1));
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE kind = 'file'").await,
-        0
-    );
-}
-
-#[tokio::test]
-async fn an_item_over_the_tenant_inline_limit_is_refused_with_its_index() {
-    let app = TestApp::spawn().await;
-    let settings = TenantSettings {
-        inline_max_bytes: Some(8),
-        ..Default::default()
-    };
-    let saved = app
-        .root()
-        .request(Method::PUT, "/v1/tenant/settings")
-        .json(&settings)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(saved.status(), 200);
-
-    let response = batch(
-        &app,
-        vec![item("/ok.md", "ok"), item("/big.md", &"x".repeat(9))],
-    )
-    .await;
-    let error = common::assert_refused(response, 413, ErrorCode::TooLarge).await;
-    assert_eq!(error.item_index, Some(1));
-    assert_eq!(error.message, "item content exceeds 8 bytes; use PUT");
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE kind = 'file'").await,
-        0
-    );
-}
-
-#[tokio::test]
 async fn external_keys_and_metadata_are_validated_per_item() {
     let app = TestApp::spawn().await;
-    let mut empty_key = item("/k.md", "x");
-    empty_key.external_key = Some(String::new());
-    let mut long_key = item("/k.md", "x");
-    long_key.external_key = Some("k".repeat(513));
-    let mut array_metadata = item("/k.md", "x");
-    array_metadata.metadata = Some(serde_json::json!([1, 2]));
-    for invalid in [empty_key, long_key, array_metadata] {
-        let response = batch(&app, vec![item("/ok.md", "x"), invalid]).await;
-        let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-        assert_eq!(error.item_index, Some(1));
+    let with = |field: &str, value: serde_json::Value| {
+        let mut put = put_json("/k.md", "k");
+        put[field] = value;
+        put
+    };
+    let cases = [
+        (
+            with("external_key", "".into()),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            with("external_key", "k".repeat(513).into()),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            with("metadata", serde_json::json!([1, 2])),
+            400,
+            ErrorCode::InvalidRequest,
+        ),
+        (
+            with("metadata", serde_json::json!({"k": "v".repeat(8 * 1024)})),
+            413,
+            ErrorCode::TooLarge,
+        ),
+    ];
+    for (invalid, status, code) in cases {
+        let form = BatchForm::new(items_json(vec![put_json("/ok.md", "ok"), invalid.clone()]))
+            .part("ok", "ok")
+            .part("k", "k");
+        let outcomes = item_outcomes(send_batch(app.root(), form).await).await;
+        assert_eq!(outcomes[1], (status, Some(code)), "{invalid}");
     }
-    let mut big_metadata = item("/k.md", "x");
-    big_metadata.metadata = Some(serde_json::json!({"k": "v".repeat(8 * 1024)}));
-    let response = batch(&app, vec![big_metadata]).await;
-    let error = common::assert_refused(response, 413, ErrorCode::TooLarge).await;
-    assert_eq!(error.item_index, Some(0));
-}
-
-#[tokio::test]
-async fn resolution_errors_name_the_item() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/f.md", "x").await;
-    let response = batch(&app, vec![item("/ok.md", "x"), item("/f.md/x.md", "y")]).await;
-    let error = common::assert_refused(response, 409, ErrorCode::NotADirectory).await;
-    assert_eq!(error.item_index, Some(1));
-}
-
-#[tokio::test]
-async fn a_hidden_file_ancestor_is_not_found_at_the_item() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/p/f.md", "x").await;
-    app.db_make_carrier("/p/f.md", &[("user", "bob", true, true)])
-        .await;
-    let response = batch_as(
-        app.user("alice"),
-        vec![item("/ok.md", "x"), item("/p/f.md/x", "y")],
-    )
-    .await;
-    let error = common::assert_refused(response, 404, ErrorCode::NotFound).await;
-    assert_eq!(error.item_index, Some(1));
-}
-
-#[tokio::test]
-async fn hidden_content_below_a_new_path_is_not_found_at_the_item() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/d.md/x", "x").await;
-    app.db_make_carrier("/d.md/x", &[("user", "bob", true, true)])
-        .await;
-    let response = batch_as(
-        app.user("alice"),
-        vec![item("/ok.md", "x"), item("/d.md", "y")],
-    )
-    .await;
-    let error = common::assert_refused(response, 404, ErrorCode::NotFound).await;
-    assert_eq!(error.item_index, Some(1));
-    let response = batch_as(app.user("bob"), vec![item("/d.md", "y")]).await;
-    common::assert_refused(response, 409, ErrorCode::IsADirectory).await;
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM nodes WHERE path = '/k.md'").await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -231,110 +78,10 @@ async fn folders_answer_like_a_put_does() {
         ("/vault", app.user("bob"), 409, ErrorCode::IsADirectory),
         ("/vault", app.user("alice"), 404, ErrorCode::NotFound),
     ] {
-        let response = batch_as(actor, vec![item(folder, "x")]).await;
-        let error = common::assert_refused(response, status, code).await;
-        assert_eq!(error.item_index, Some(0), "{folder}");
+        let form = BatchForm::new(items_json(vec![put_json(folder, "f")])).part("f", "x");
+        let outcomes = item_outcomes(send_batch(actor, form).await).await;
+        assert_eq!(outcomes, [(status, Some(code))], "{folder}");
     }
-}
-
-#[tokio::test]
-async fn items_that_nest_through_a_link_are_rejected() {
-    let app = TestApp::spawn().await;
-    app.db_insert_anchor("/target").await;
-    app.root().seed_text("/target/existing.md", "x").await;
-    let link = CreateLinkRequest {
-        path: FsPath::parse("/alias").unwrap(),
-        target: FsPath::parse("/target").unwrap(),
-        traverse: false,
-    };
-    let created = app
-        .root()
-        .request(Method::POST, "/v1/links")
-        .json(&link)
-        .send()
-        .await
-        .unwrap();
-    assert!(created.status().is_success());
-
-    let response = batch(
-        &app,
-        vec![item("/alias/new", "a"), item("/target/new/child", "b")],
-    )
-    .await;
-    let error = common::assert_refused(response, 409, ErrorCode::IsADirectory).await;
-    assert_eq!(error.item_index, Some(0));
-    assert_eq!(
-        count(
-            &app,
-            "SELECT count(*) FROM nodes WHERE path LIKE '/target/new%'"
-        )
-        .await,
-        0
-    );
-
-    let response = batch(
-        &app,
-        vec![item("/alias/same.md", "a"), item("/target/same.md", "b")],
-    )
-    .await;
-    let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
-    assert_eq!(error.item_index, Some(1));
-}
-
-#[tokio::test]
-async fn a_key_claimed_by_a_concurrent_write_is_an_external_key_conflict() {
-    let app = TestApp::spawn().await;
-    app.root().seed_text("/seed.md", "x").await;
-    let tenant = app.tenant_id().await;
-
-    // A concurrent writer inserts the key without committing: the batch's precheck cannot see
-    // it, and the batch's insert then waits on the unique index until the writer commits.
-    let mut racer = app.state.db.tenant_tx(tenant).await.unwrap();
-    sqlx::query(
-        "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, external_key, content_text, content_sha256, size_bytes, created_by, modified_by)
-         SELECT tenant_id, '/other.md', 'file', id, 'src:race', 'x', sha256('x'::bytea), 1, 'racer', 'racer'
-         FROM nodes WHERE path = '/'",
-    )
-    .execute(&mut *racer)
-    .await
-    .unwrap();
-    let racer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *racer)
-        .await
-        .unwrap();
-    let app_ref = &app;
-    let commit_later = async move {
-        common::wait_until_blocked_by(app_ref, racer_pid).await;
-        racer.commit().await.unwrap();
-    };
-    let mut keyed = item("/kb/x.md", "x");
-    keyed.external_key = Some("src:race".into());
-    let (response, ()) = tokio::join!(
-        batch(&app, vec![item("/kb/plain.md", "p"), keyed]),
-        commit_later
-    );
-
-    let error = common::assert_refused(response, 409, ErrorCode::ExternalKeyConflict).await;
-    assert_eq!(error.item_index, Some(1));
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE path LIKE '/kb/%'").await,
-        0
-    );
-}
-
-#[tokio::test]
-async fn external_keys_upsert_only_at_the_same_path() {
-    let app = TestApp::spawn().await;
-    let mut first = item("/kb/doc.md", "v1");
-    first.external_key = Some("src:1".into());
-    assert_eq!(batch(&app, vec![first.clone()]).await.status(), 200);
-    first.content = "v2".into();
-    assert_eq!(batch(&app, vec![first]).await.status(), 200);
-    let mut moved = item("/kb/renamed.md", "v3");
-    moved.external_key = Some("src:1".into());
-    let response = batch(&app, vec![moved]).await;
-    let error = common::assert_refused(response, 409, ErrorCode::ExternalKeyConflict).await;
-    assert_eq!(error.item_index, Some(0));
 }
 
 const PARITY_MEDIA_TYPE: &str = "text/markdown";
@@ -477,16 +224,18 @@ async fn a_batch_stores_the_same_snapshots_as_puts() {
     app.anchor("/batch", Some(true)).await;
     app.root().seed_text("/put/a.md", "alpha").await;
     app.root().seed_text("/put/b.md", "beta").await;
-    let response = batch(
-        &app,
-        vec![
-            item("/batch/a.md", "alpha"),
-            item("/plain.md", "no snapshot"),
-            item("/batch/b.md", "beta"),
-        ],
-    )
-    .await;
-    assert_eq!(response.status(), 200);
+    let form = BatchForm::new(items_json(vec![
+        put_json("/batch/a.md", "a"),
+        put_json("/plain.md", "plain"),
+        put_json("/batch/b.md", "b"),
+    ]))
+    .part("a", "alpha")
+    .part("plain", "no snapshot")
+    .part("b", "beta");
+    assert_eq!(
+        item_statuses(send_batch(app.root(), form).await).await,
+        [201, 201, 201]
+    );
     let batched = snapshotted(&app, "/batch/").await;
     assert_eq!(batched.as_array().map(Vec::len), Some(2), "{batched}");
     assert_eq!(snapshotted(&app, "/put/").await, batched);
@@ -513,20 +262,15 @@ async fn acl_links_and_snapshots_apply_per_item() {
     assert!(created.status().is_success());
     app.anchor("/kept", Some(true)).await;
 
-    let response = batch(
-        &app,
-        vec![
-            item("/team-root/p-1/new.md", "via link"),
-            item("/kept/s.md", "snap"),
-        ],
-    )
-    .await;
-    assert_eq!(response.status(), 200);
-    let written: WriteBatchResponse = response.json().await.unwrap();
-    assert_eq!(
-        written.items[0].path,
-        FsPath::parse("/team-root/p-1/new.md").unwrap()
-    );
+    let form = BatchForm::new(items_json(vec![
+        put_json("/team-root/p-1/new.md", "link"),
+        put_json("/kept/s.md", "snap"),
+    ]))
+    .part("link", "via link")
+    .part("snap", "snap");
+    let answer = batch_answer(send_batch(app.root(), form).await).await;
+    let shown = answer.items[0].entry.as_ref().expect("a put has its entry");
+    assert_eq!(shown.path, FsPath::parse("/team-root/p-1/new.md").unwrap());
     assert_eq!(
         count(
             &app,
@@ -550,87 +294,13 @@ async fn a_hidden_link_does_not_write_or_reveal_its_target() {
         .await;
 
     for path in ["/private/alias/f.md", "/private/file-alias.md"] {
-        let response = batch_as(
-            app.user("alice"),
-            vec![item("/ok.md", "x"), item(path, "overwritten")],
-        )
-        .await;
-        let error = common::assert_refused(response, 404, ErrorCode::NotFound).await;
-        assert_eq!(error.item_index, Some(1), "{path}");
+        let form = BatchForm::new(items_json(vec![put_json(path, "w")])).part("w", "overwritten");
+        let outcomes = item_outcomes(send_batch(app.user("alice"), form).await).await;
+        assert_eq!(outcomes, [(404, Some(ErrorCode::NotFound))], "{path}");
     }
     assert_eq!(
         stat(&app, "/shared/f.md").await.version,
         Some(Version::new(1))
-    );
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE path = '/ok.md'").await,
-        0
-    );
-}
-
-#[tokio::test]
-async fn tokens_keep_their_paths_restriction_on_batches() {
-    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
-    let unrestricted = issuer.token(&app.tenant, "boss", READ_WRITE_SCOPES, None);
-    let scoped = issuer.token(&app.tenant, "scoped", READ_WRITE_SCOPES, Some(&["/a"]));
-    for file in ["/a/f.md", "/b.md", "/outside/t.md"] {
-        let written = app
-            .client
-            .put(app.url(&Actor::file_url(file)))
-            .bearer_auth(&unrestricted)
-            .body("x")
-            .send()
-            .await
-            .unwrap();
-        assert!(written.status().is_success(), "{file}");
-    }
-    app.db_insert_anchor("/outside").await;
-    app.db_insert_link("/a/out", "/outside", true).await;
-
-    let attempt = |path: &str| {
-        app.client
-            .post(app.url("/v1/write-batch"))
-            .bearer_auth(&scoped)
-            .json(&WriteBatchRequest {
-                items: vec![item("/a/new.md", "x"), item(path, "y")],
-            })
-            .send()
-    };
-    for refused in ["/b.md", "/a/out/t.md", "/b.md/x"] {
-        let response = attempt(refused).await.unwrap();
-        let error = common::assert_refused(response, 403, ErrorCode::Forbidden).await;
-        assert_eq!(error.item_index, Some(1), "{refused}");
-    }
-    assert_eq!(attempt("/a/f.md").await.unwrap().status(), 200);
-    let untouched: EntryMeta = app
-        .client
-        .get(app.url("/v1/stat"))
-        .query(&[("path", "/outside/t.md")])
-        .bearer_auth(&unrestricted)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(untouched.version, Some(Version::new(1)));
-}
-
-#[tokio::test]
-async fn handles_a_large_batch() {
-    let app = TestApp::spawn().await;
-    let items: Vec<_> = (0..500)
-        .map(|i| item(&format!("/bulk/f{}/doc{i}.md", i % 37), "content"))
-        .collect();
-    let response = batch(&app, items).await;
-    assert_eq!(response.status(), 200);
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM nodes WHERE kind = 'file'").await,
-        500
-    );
-    assert_eq!(
-        count(&app, "SELECT count(*) FROM changes WHERE op = 'create'").await,
-        500
     );
 }
 
@@ -827,10 +497,15 @@ async fn read_batch_by_prefix_hides_unreadable_files_and_respects_the_budget() {
 #[tokio::test]
 async fn read_batch_charges_each_line_at_its_serialized_size() {
     let app = TestApp::spawn().await;
-    let mut annotated = item("/m/a.md", "x");
-    annotated.metadata = Some(serde_json::json!({ "note": "n".repeat(3_000) }));
-    let quoted = item("/m/b.md", &"\"".repeat(1_000));
-    assert_eq!(batch(&app, vec![annotated, quoted]).await.status(), 200);
+    let mut annotated = put_json("/m/a.md", "a");
+    annotated["metadata"] = serde_json::json!({ "note": "n".repeat(3_000) });
+    let form = BatchForm::new(items_json(vec![annotated, put_json("/m/b.md", "b")]))
+        .part("a", "x")
+        .part("b", "\"".repeat(1_000));
+    assert_eq!(
+        item_statuses(send_batch(app.root(), form).await).await,
+        [201, 201]
+    );
     let by_paths = paths_request(&["/m/a.md", "/m/b.md"]);
     let sizes = item_line_bytes(app.root(), &by_paths).await;
     assert!(sizes[0] > 3_000, "the metadata counts");
@@ -857,10 +532,18 @@ async fn read_batch_charges_each_line_at_its_serialized_size() {
 #[tokio::test]
 async fn empty_files_still_consume_the_budget_and_the_entry_cap() {
     let app = TestApp::spawn_with(|config| config.limits.batch.batch_max_paths = 10).await;
-    let items: Vec<_> = (0..20)
-        .map(|i| item(&format!("/empty/e{i:02}.md"), ""))
-        .collect();
-    assert_eq!(batch(&app, items).await.status(), 200);
+    let mut form = BatchForm::new(items_json(
+        (0..20)
+            .map(|i| put_json(&format!("/empty/e{i:02}.md"), &i.to_string()))
+            .collect(),
+    ));
+    for i in 0..20 {
+        form = form.part(&i.to_string(), "");
+    }
+    assert_eq!(
+        item_statuses(send_batch(app.root(), form).await).await,
+        [201; 20]
+    );
 
     let lines = read_batch(app.root(), &prefix_request("/empty", None)).await;
     assert_eq!(lines.len(), 11, "10 entries (the cap) + summary");
@@ -1109,13 +792,13 @@ fn by_ids(ids: Vec<NodeId>) -> LookupRequest {
 #[tokio::test]
 async fn lookup_by_id_and_external_key_filters_unreadable() {
     let app = TestApp::spawn().await;
-    let mut keyed = item("/kb/k.md", "x");
-    keyed.external_key = Some("src:9".into());
-    let written: WriteBatchResponse = batch(&app, vec![keyed, item("/private/p.md", "y")])
-        .await
-        .json()
-        .await
-        .unwrap();
+    let form = BatchForm::new(items_json(vec![
+        with_key(put_json("/kb/k.md", "k"), "src:9"),
+        put_json("/private/p.md", "p"),
+    ]))
+    .part("k", "x")
+    .part("p", "y");
+    let written = batch_answer(send_batch(app.root(), form).await).await;
     app.db_make_carrier("/private", &[("user", "bob", true, true)])
         .await;
 
@@ -1124,7 +807,7 @@ async fn lookup_by_id_and_external_key_filters_unreadable() {
             written
                 .items
                 .iter()
-                .map(|entry| entry.node_id.unwrap())
+                .map(|item| item.entry.as_ref().unwrap().node_id.unwrap())
                 .collect(),
         ),
         external_keys: Some(vec!["src:9".into()]),
@@ -1657,8 +1340,18 @@ async fn paging_a_subtree_under_concurrent_writes_stays_ordered_without_duplicat
 const BUFFERED_BODY_WAIT: Duration = Duration::from_secs(2);
 /// How long the waiting request waits before the slot frees, well inside the wait.
 const HOLD_BEFORE_RELEASE: Duration = Duration::from_millis(300);
+/// The start of a multipart batch whose `items` part never ends while the sender is held.
+const HELD_BATCH_START: &[u8] =
+    b"--held\r\ncontent-disposition: form-data; name=\"items\"\r\n\r\n{\"items\":[";
+const HELD_BATCH_CONTENT_TYPE: &str = "multipart/form-data; boundary=held";
 
-/// With the cap at one, a write-batch whose body is still arriving holds the only slot.
+fn small_batch() -> reqwest::multipart::Form {
+    BatchForm::new(items_json(vec![put_json("/small.md", "s")]))
+        .part("s", "x")
+        .into_form()
+}
+
+/// With the cap at one, a batch whose body is still arriving holds the only slot.
 /// Another buffered-body request waits for it: it runs when the slot frees within the wait,
 /// and is told to retry when the wait runs out.
 #[tokio::test]
@@ -1671,19 +1364,18 @@ async fn buffered_body_requests_wait_for_a_slot_then_are_unavailable() {
     let (sender, body) =
         futures::channel::mpsc::unbounded::<Result<bytes::Bytes, std::io::Error>>();
     sender
-        .unbounded_send(Ok(bytes::Bytes::from_static(br#"{"items":["#)))
+        .unbounded_send(Ok(bytes::Bytes::from_static(HELD_BATCH_START)))
         .unwrap();
     let holding = tokio::spawn(
         app.root()
-            .request(Method::POST, "/v1/write-batch")
-            .header("content-type", "application/json")
+            .request(Method::POST, BATCH_ROUTE)
+            .header("content-type", HELD_BATCH_CONTENT_TYPE)
             .body(reqwest::Body::wrap_stream(body))
             .send(),
     );
-    let small_batch = serde_json::json!({"items": [{"path": "/small.md", "content": "x"}]});
 
-    // The wait runs out (an edit shares the cap with write-batch): 503 with Retry-After (this also proves the holder has the slot).
-    let refused = common::wait_until("a second write-batch is refused", async || {
+    // The wait runs out (an edit shares the cap with the batch): 503 with Retry-After (this also proves the holder has the slot).
+    let refused = common::wait_until("an edit is refused", async || {
         let response = app
             .root()
             .request(Method::POST, "/v1/edit")
@@ -1700,8 +1392,8 @@ async fn buffered_body_requests_wait_for_a_slot_then_are_unavailable() {
     // The slot frees within the wait: the waiting request runs.
     let waiting = tokio::spawn(
         app.root()
-            .request(Method::POST, "/v1/write-batch")
-            .json(&small_batch)
+            .request(Method::POST, BATCH_ROUTE)
+            .multipart(small_batch())
             .send(),
     );
     tokio::time::sleep(HOLD_BEFORE_RELEASE).await;
@@ -1722,12 +1414,12 @@ async fn the_buffered_body_cap_says_the_request_did_not_start() {
     let (sender, body) =
         futures::channel::mpsc::unbounded::<Result<bytes::Bytes, std::io::Error>>();
     sender
-        .unbounded_send(Ok(bytes::Bytes::from_static(br#"{"items":["#)))
+        .unbounded_send(Ok(bytes::Bytes::from_static(HELD_BATCH_START)))
         .unwrap();
     let holding = tokio::spawn(
         app.root()
-            .request(Method::POST, "/v1/write-batch")
-            .header("content-type", "application/json")
+            .request(Method::POST, BATCH_ROUTE)
+            .header("content-type", HELD_BATCH_CONTENT_TYPE)
             .body(reqwest::Body::wrap_stream(body))
             .send(),
     );
@@ -1752,8 +1444,8 @@ async fn the_buffered_body_cap_says_the_request_did_not_start() {
 
     let waiting = tokio::spawn(
         app.root()
-            .request(Method::POST, "/v1/write-batch")
-            .json(&serde_json::json!({"items": [{"path": "/small.md", "content": "x"}]}))
+            .request(Method::POST, BATCH_ROUTE)
+            .multipart(small_batch())
             .send(),
     );
     tokio::time::sleep(HOLD_BEFORE_RELEASE).await;

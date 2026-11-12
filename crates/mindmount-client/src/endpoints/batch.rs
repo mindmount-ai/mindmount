@@ -1,12 +1,27 @@
+use bytes::Bytes;
 use mindmount_proto::api::{
-    LookupRequest, LookupResponse, ReadBatchItem, ReadBatchLine, ReadBatchRequest, WriteBatchItem,
-    WriteBatchRequest, WriteBatchResponse,
+    BatchItem, BatchItems, BatchResponse, LookupRequest, LookupResponse, ReadBatchItem,
+    ReadBatchLine, ReadBatchRequest,
 };
 use mindmount_proto::wire::routes;
-use reqwest::Method;
+use reqwest::multipart::{Form, Part};
+use reqwest::{Body, Method};
 
 use crate::error::Result;
-use crate::transport::{Call, Client, Retry};
+use crate::transport::{Call, Client, Retry, decode_error};
+
+/// The part that carries a batch's item list, sent first.
+const ITEMS_PART: &str = "items";
+const JSON_MEDIA_TYPE: &str = "application/json";
+const BODY_MEDIA_TYPE: &str = "application/octet-stream";
+
+/// A `POST /v1/batch`: the items, and the body of each put under the part name its item
+/// gives in `BatchPut::body`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchRequest {
+    pub items: Vec<BatchItem>,
+    pub bodies: Vec<(String, Bytes)>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadBatchPage {
@@ -43,13 +58,41 @@ impl Client {
         Ok(page)
     }
 
-    /// Writes every item or none, in one transaction. It carries no idempotency key, so it is
-    /// sent again only when the server says it did not start. The server may hold it until a
-    /// slot frees, so it waits up to `queued_timeout`.
-    pub async fn write_batch(&self, items: Vec<WriteBatchItem>) -> Result<WriteBatchResponse> {
-        let builder = self
-            .request(Method::POST, routes::WRITE_BATCH)
-            .json(&WriteBatchRequest { items });
-        self.json(builder, Call::queued(Retry::NotStarted)).await
+    /// Puts and deletes in one request, each answered as its single-file route would answer
+    /// it, in request order. A batch whose every item has a key is retried on transient
+    /// failures, like a keyed `PUT`; one with an unkeyed item is sent again only when the
+    /// server says it did not start. The multipart body is a stream that cannot be cloned, so
+    /// each attempt builds it again from the bodies' `Bytes`. The server may hold the batch
+    /// until a slot frees, so it waits up to `queued_timeout`.
+    pub async fn batch(&self, request: BatchRequest) -> Result<BatchResponse> {
+        let retry = if request.items.iter().all(|item| item.key().is_some()) {
+            Retry::Yes
+        } else {
+            Retry::NotStarted
+        };
+        let items = Bytes::from(
+            serde_json::to_vec(&BatchItems {
+                items: request.items,
+            })
+            .expect("batch items always serialize to JSON"),
+        );
+        let bodies = request.bodies;
+        let build = || {
+            let mut form = Form::new().part(ITEMS_PART, bytes_part(&items, JSON_MEDIA_TYPE));
+            for (name, body) in &bodies {
+                form = form.part(name.clone(), bytes_part(body, BODY_MEDIA_TYPE));
+            }
+            self.request(Method::POST, routes::BATCH).multipart(form)
+        };
+        let answer = self.send_rebuilt(build, Call::queued(retry)).await?;
+        serde_json::from_slice(&answer.body).map_err(decode_error::<BatchResponse>)
     }
+}
+
+/// A part that shares `bytes` instead of copying them, with its length known so the form
+/// keeps a `Content-Length`.
+fn bytes_part(bytes: &Bytes, media_type: &str) -> Part {
+    Part::stream_with_length(Body::from(bytes.clone()), bytes.len() as u64)
+        .mime_str(media_type)
+        .expect("a constant, valid media type")
 }

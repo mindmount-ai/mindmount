@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 sys.path.insert(0, "/tests")
 from conftest import (  # noqa: E402
-    MOUNT_B, PAST_FRESHNESS_SECONDS, delta, editor_save, put, request_counts, write_batch,
+    MOUNT_B, PAST_FRESHNESS_SECONDS, delta, editor_save, put, request_counts, batch_put,
 )
 
 ASSERT = os.environ.get("BENCH_ASSERT", "1") == "1"
@@ -104,9 +104,9 @@ def run(command):
 
 
 def seed():
-    write_batch([{"path": f"{ROOT}/big/f{i:05}.txt", "content": "x" * 200} for i in range(20000)])
-    write_batch([
-        {"path": f"{ROOT}/tree/{a}/{b}/{c}/f{n}.txt", "content": ("NEEDLE\n" if n == 0 else "") + "y" * 2000}
+    batch_put([(f"{ROOT}/big/f{i:05}.txt", "x" * 200) for i in range(20000)])
+    batch_put([
+        (f"{ROOT}/tree/{a}/{b}/{c}/f{n}.txt", ("NEEDLE\n" if n == 0 else "") + "y" * 2000)
         for a in range(8) for b in range(8) for c in range(8) for n in range(10)
     ])
     put(f"{ROOT}/mixed/50mb.bin", os.urandom(50 * 1024 * 1024))

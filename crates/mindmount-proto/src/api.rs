@@ -159,34 +159,6 @@ pub struct DeleteFolderResponse {
     pub deleted: u64,
 }
 
-/// One file of a `write-batch`: inline UTF-8 text, written like a `PUT`.
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WriteBatchItem {
-    pub path: FsPath,
-    pub content: String,
-    pub media_type: Option<String>,
-    pub external_key: Option<String>,
-    pub metadata: Option<serde_json::Value>,
-    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
-    pub if_version: Option<Version>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WriteBatchRequest {
-    pub items: Vec<WriteBatchItem>,
-}
-
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WriteBatchResponse {
-    /// One entry per item, in request order, shown at the requested path.
-    pub items: Vec<EntryMeta>,
-}
-
 /// One item of a `POST /v1/batch`: a put or a delete, answered as the single-file route
 /// would answer it.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -693,14 +665,6 @@ mod tests {
             (
                 "DeleteFolderRequest",
                 misspelled_field_error::<DeleteFolderRequest>(json!({"path": "/a"})),
-            ),
-            (
-                "WriteBatchItem",
-                misspelled_field_error::<WriteBatchItem>(json!({"path": "/a", "content": "x"})),
-            ),
-            (
-                "WriteBatchRequest",
-                misspelled_field_error::<WriteBatchRequest>(json!({"items": []})),
             ),
             (
                 "BatchItem put",

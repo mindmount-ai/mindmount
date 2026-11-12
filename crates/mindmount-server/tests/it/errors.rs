@@ -126,7 +126,6 @@ async fn an_invalid_query_path_answers_invalid_path() {
 #[tokio::test]
 async fn rejected_bodies_and_queries_are_json_errors() {
     let app = TestApp::spawn_with(|config| {
-        config.limits.batch.write_batch_max_bytes = 1_000;
         // The edit route's body limit is twice this plus 64 KiB of JSON room (`api::edit_body_limit`).
         config.limits.upload.edit_blob_max_bytes = 1_000;
     })
@@ -155,14 +154,6 @@ async fn rejected_bodies_and_queries_are_json_errors() {
             400,
             ErrorCode::InvalidRequest,
         ),
-        // a body over the route's limit (axum: plain-text 413)
-        (
-            app.root().request(Method::POST, "/v1/write-batch").json(
-                &serde_json::json!({"items": [{"path": "/a", "content": "x".repeat(2_000)}]}),
-            ),
-            413,
-            ErrorCode::TooLarge,
-        ),
         // an edit body over the edit route's limit (axum: plain-text 413)
         (
             app.root()
@@ -190,7 +181,6 @@ async fn unknown_fields_in_request_bodies_are_rejected() {
         body["if_verison"] = serde_json::json!(1);
         body
     };
-    let item = misspelled(serde_json::json!({"path": "/a.md", "content": "x"}));
     let cases = [
         (
             Method::POST,
@@ -216,16 +206,6 @@ async fn unknown_fields_in_request_bodies_are_rejected() {
             Method::POST,
             "/v1/restore",
             misspelled(serde_json::json!({"change_id": 1})),
-        ),
-        (
-            Method::POST,
-            "/v1/write-batch",
-            misspelled(serde_json::json!({"items": [{"path": "/a.md", "content": "x"}]})),
-        ),
-        (
-            Method::POST,
-            "/v1/write-batch",
-            serde_json::json!({"items": [item]}),
         ),
         (
             Method::POST,
@@ -277,6 +257,23 @@ async fn unknown_fields_in_request_bodies_are_rejected() {
             "{method} {route}: {error:?}"
         );
     }
+    // A batch's item list is a multipart part, held to the same rule.
+    let items = serde_json::json!({"items": [misspelled(serde_json::json!({"op": "delete", "path": "/a.md"}))]});
+    let form = reqwest::multipart::Form::new().part(
+        "items",
+        reqwest::multipart::Part::text(items.to_string())
+            .mime_str("application/json")
+            .unwrap(),
+    );
+    let response = app
+        .root()
+        .request(Method::POST, "/v1/batch")
+        .multipart(form)
+        .send()
+        .await
+        .unwrap();
+    let error = common::assert_refused(response, 400, ErrorCode::InvalidRequest).await;
+    assert!(error.message.contains("if_verison"), "/v1/batch: {error:?}");
     assert_eq!(
         app.root().get_file("/a.md").await.text().await.unwrap(),
         "x",

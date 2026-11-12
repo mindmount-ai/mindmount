@@ -5,24 +5,14 @@ use mindmount_mount::Lookup;
 use mindmount_mount::attr::{Fh, Kind, ROOT_INO, STATUS_DIR_INO};
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
-use mindmount_proto::api::WriteBatchItem;
 
 #[tokio::test]
 async fn lists_every_entry_in_name_order_across_pages_and_fills_their_records() {
     let h = Harness::new().await;
-    let items: Vec<WriteBatchItem> = (0..2500)
-        .map(|i| WriteBatchItem {
-            path: p(&format!("/big/f{i:05}.txt")),
-            content: "x".into(),
-            media_type: None,
-            external_key: None,
-            metadata: None,
-            if_version: None,
-        })
+    let files = (0..2500)
+        .map(|i| (p(&format!("/big/f{i:05}.txt")), "x".to_owned()))
         .collect();
-    for chunk in items.chunks(1000) {
-        h.api().write_batch(chunk.to_vec()).await.unwrap();
-    }
+    h.put_many(files).await;
     let big = h.ino("/big").await;
     let before = h.counts();
     let listed = h.names_in(big).await;

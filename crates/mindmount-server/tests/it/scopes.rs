@@ -109,8 +109,6 @@ fn write_cases() -> Vec<ScopeCase> {
             .json(json!({"from": FILE_PATH, "to": "/a/g.md"})),
         ScopeCase::new(Method::POST, "/v1/delete-folder", READ_ONLY).json(json!({"path": "/a"})),
         ScopeCase::new(Method::POST, "/v1/batch", READ_ONLY),
-        ScopeCase::new(Method::POST, "/v1/write-batch", READ_ONLY)
-            .json(json!({"items": [{"path": FILE_PATH, "content": "x"}]})),
     ]
 }
 

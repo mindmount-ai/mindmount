@@ -12,7 +12,7 @@ import urllib.error
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      delta, editor_save, errors_of, get, put, requests_of, wait_until, write_batch)
+                      delta, editor_save, errors_of, get, put, requests_of, wait_until, batch_put)
 
 MIB = 1024 * 1024
 
@@ -158,7 +158,7 @@ def test_reopening_a_large_file_after_its_record_expired_reads_ranges(folder):
 
 
 def test_twenty_thousand_entries_are_all_listed(folder):
-    write_batch([{"path": f"{folder}/f{i:05}", "content": "x"} for i in range(20000)])
+    batch_put([(f"{folder}/f{i:05}", "x") for i in range(20000)])
     assert len(os.listdir(f"{MOUNT_A}{folder}")) == 20000
 
 
@@ -174,8 +174,8 @@ def count_files(root):
 
 
 def test_a_recursive_walk_reads_a_subtree_and_a_local_change_relists_only_its_folders(folder):
-    write_batch([
-        {"path": f"{folder}/d{d:02}/f{f}", "content": "x"}
+    batch_put([
+        (f"{folder}/d{d:02}/f{f}", "x")
         for d in range(WALK_FOLDERS) for f in range(FILES_PER_FOLDER)
     ])
     root = f"{MOUNT_A}{folder}"

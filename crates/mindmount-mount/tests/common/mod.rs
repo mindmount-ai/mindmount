@@ -3,13 +3,18 @@ pub mod proxy;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mindmount_client::{Auth, Client, ClientConfig, ClientError, RetryPolicy, reqwest};
+use bytes::Bytes;
+use mindmount_client::{
+    Auth, BatchRequest, Client, ClientConfig, ClientError, RetryPolicy, reqwest,
+};
 use mindmount_mount::attr::{Ino, ROOT_INO};
 use mindmount_mount::core::MountCore;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::notify::RecordingNotifier;
 use mindmount_mount::remote::{RequestCounts, RequestKind};
 use mindmount_mount::{EntryOwner, Lookup, MountConfig, OpenMode};
+use mindmount_proto::BATCH_MAX_ITEMS;
+use mindmount_proto::api::{BatchItem, BatchPut};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use mindmount_testkit::TestServer;
@@ -163,6 +168,37 @@ impl Harness {
 
     pub async fn put(&self, path: &str, content: impl Into<reqwest::Body>) -> EntryMeta {
         self.api().put(&p(path), content, None).await.unwrap()
+    }
+
+    /// Writes many small files through `POST /v1/batch`, `BATCH_MAX_ITEMS` per batch, and
+    /// fails unless each one is created.
+    pub async fn put_many(&self, files: Vec<(FsPath, String)>) {
+        for chunk in files.chunks(BATCH_MAX_ITEMS) {
+            let mut request = BatchRequest {
+                items: Vec::with_capacity(chunk.len()),
+                bodies: Vec::with_capacity(chunk.len()),
+            };
+            for (index, (path, content)) in chunk.iter().enumerate() {
+                let part = index.to_string();
+                request.items.push(BatchItem::Put(BatchPut {
+                    path: path.clone(),
+                    body: part.clone(),
+                    if_match: None,
+                    if_none_match: None,
+                    key: None,
+                    media_type: None,
+                    metadata: None,
+                    external_key: None,
+                }));
+                request.bodies.push((part, Bytes::from(content.clone())));
+            }
+            let answer = self.api().batch(request).await.unwrap();
+            assert!(
+                answer.items.iter().all(|item| item.status == 201),
+                "every put creates its file: {:?}",
+                answer.items.iter().find(|item| item.status != 201)
+            );
+        }
     }
 
     pub async fn server_bytes(&self, path: &str) -> Vec<u8> {

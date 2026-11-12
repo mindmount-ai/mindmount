@@ -1,6 +1,6 @@
 //! Server-side latency targets from the spec, over loopback HTTP, against one tenant with
 //! 110k files and neighbour tenants in its hash partition. Also reports the advisory-lock
-//! volume of 1,000-item write batches, which sizes `max_locks_per_transaction`.
+//! volume of 1,000-item batches, which sizes `max_locks_per_transaction`.
 
 #![expect(clippy::print_stdout, reason = "the benchmark prints its report")]
 
@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 use common::{Actor, TestApp, env, neighbour_roots_sql, p};
 use futures::future::join_all;
-use mindmount_proto::api::{GrepOutput, GrepRequest, WriteBatchItem, WriteBatchRequest};
+use mindmount_proto::api::{BatchResponse, GrepOutput, GrepRequest};
 use mindmount_proto::path::FsPath;
+use reqwest::multipart::{Form, Part};
 use reqwest::{Method, Request, RequestBuilder};
 
 const SEEDED_FILES: i64 = 110_000;
@@ -126,20 +127,26 @@ fn batch_paths(round: usize, path_of: fn(usize, usize) -> String) -> Vec<FsPath>
     (0..BATCH_ITEMS).map(|i| p(&path_of(round, i))).collect()
 }
 
-fn batch_request(paths: Vec<FsPath>) -> WriteBatchRequest {
-    let items = paths
-        .into_iter()
+/// A `POST /v1/batch` form of one small put per path, each body part named by its index.
+fn batch_form(paths: Vec<FsPath>) -> Form {
+    let items: Vec<serde_json::Value> = paths
+        .iter()
         .enumerate()
-        .map(|(i, path)| WriteBatchItem {
-            path,
-            content: format!("batch doc {i}"),
-            media_type: None,
-            external_key: None,
-            metadata: None,
-            if_version: None,
-        })
+        .map(|(i, path)| serde_json::json!({"op": "put", "path": path, "body": i.to_string()}))
         .collect();
-    WriteBatchRequest { items }
+    let mut form = Form::new().part(
+        "items",
+        Part::text(serde_json::json!({ "items": items }).to_string())
+            .mime_str("application/json")
+            .expect("a valid media type"),
+    );
+    for i in 0..paths.len() {
+        let body = Part::bytes(format!("batch doc {i}").into_bytes())
+            .mime_str("application/octet-stream")
+            .expect("a valid media type");
+        form = form.part(i.to_string(), body);
+    }
+    form
 }
 
 /// `lock_paths` takes one advisory lock per distinct path, all in one statement: every
@@ -233,11 +240,16 @@ async fn measure_batch_locks(
     let locks_taken = advisory_locks_taken(&paths);
     let request = app
         .root()
-        .request(Method::POST, "/v1/write-batch")
-        .json(&batch_request(paths));
+        .request(Method::POST, "/v1/batch")
+        .multipart(batch_form(paths));
     let (response, peak) = with_lock_peak(request.send()).await;
     let response = response.unwrap();
     assert!(response.status().is_success(), "{}", response.status());
+    let answer: BatchResponse = response.json().await.unwrap();
+    assert!(
+        answer.items.iter().all(|item| item.status == 201),
+        "every put creates its file"
+    );
     BatchLocks {
         name,
         locks_taken,
@@ -295,8 +307,8 @@ async fn server_side_targets() {
     let grep_request = |_: usize| app.root().request(Method::POST, "/v1/grep").json(&grep);
     let batch = |round: usize, path_of: fn(usize, usize) -> String| {
         app.root()
-            .request(Method::POST, "/v1/write-batch")
-            .json(&batch_request(batch_paths(round, path_of)))
+            .request(Method::POST, "/v1/batch")
+            .multipart(batch_form(batch_paths(round, path_of)))
     };
 
     // The first request of each kind, on a fresh pool: reported, not held to the targets.
@@ -337,8 +349,8 @@ async fn server_side_targets() {
     )
     .await;
     let lock_rows = [
-        measure_batch_locks(&app, "write-batch 1000", BATCH_ROUNDS, shallow_batch_path).await,
-        measure_batch_locks(&app, "write-batch 1000 deep", BATCH_ROUNDS, deep_batch_path).await,
+        measure_batch_locks(&app, "batch 1000", BATCH_ROUNDS, shallow_batch_path).await,
+        measure_batch_locks(&app, "batch 1000 deep", BATCH_ROUNDS, deep_batch_path).await,
     ];
 
     let rows = [
@@ -363,12 +375,12 @@ async fn server_side_targets() {
             percentile(&mut grep_runs, 0.99),
         ),
         (
-            "write-batch 1000",
+            "batch 1000",
             percentile(&mut shallow_batches, 0.5),
             percentile(&mut shallow_batches, 0.99),
         ),
         (
-            "write-batch 1000 deep",
+            "batch 1000 deep",
             percentile(&mut deep_batches, 0.5),
             percentile(&mut deep_batches, 0.99),
         ),
@@ -413,7 +425,7 @@ async fn server_side_targets() {
         ("inline read p99", rows[1].2, Duration::from_millis(10)),
         ("list p50", rows[2].1, Duration::from_millis(5)),
         ("grep p50", rows[3].1, Duration::from_millis(500)),
-        ("write-batch p50", rows[4].1, Duration::from_millis(300)),
+        ("batch p50", rows[4].1, Duration::from_millis(300)),
     ];
     let missed: Vec<String> = targets
         .iter()

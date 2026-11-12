@@ -95,12 +95,6 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .route(routes::MOVE, post(tree_ops::move_handler))
         .route(routes::DELETE_FOLDER, post(tree_ops::delete_folder_handler))
         .route(
-            routes::WRITE_BATCH,
-            post(batch::write_batch_handler)
-                .layer(DefaultBodyLimit::max(limits.batch.write_batch_max_bytes))
-                .layer(buffered()),
-        )
-        .route(
             routes::BATCH,
             post(batch::batch_handler)
                 .layer(DefaultBodyLimit::max(

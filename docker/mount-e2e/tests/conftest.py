@@ -42,9 +42,34 @@ def get(path):
     return api("GET", f"/v1/files{path}")[1]
 
 
-def write_batch(items):
-    for start in range(0, len(items), 1000):
-        api("POST", "/v1/write-batch", {"items": items[start:start + 1000]})
+# The server's cap on items per batch (`BATCH_MAX_ITEMS`).
+BATCH_MAX_ITEMS = 1000
+
+
+def multipart(parts):
+    """A multipart/form-data body of (name, content type, bytes) parts, and its content type."""
+    boundary = uuid.uuid4().hex
+    body = b""
+    for name, content_type, data in parts:
+        body += (f"--{boundary}\r\ncontent-disposition: form-data; name=\"{name}\"\r\n"
+                 f"content-type: {content_type}\r\n\r\n").encode() + data + b"\r\n"
+    return body + f"--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
+
+
+def batch_put(files):
+    """Writes (path, content) pairs through POST /v1/batch, BATCH_MAX_ITEMS per request; every
+    put must succeed."""
+    for start in range(0, len(files), BATCH_MAX_ITEMS):
+        chunk = files[start:start + BATCH_MAX_ITEMS]
+        items = [{"op": "put", "path": path, "body": str(i)} for i, (path, _) in enumerate(chunk)]
+        parts = [("items", "application/json", json.dumps({"items": items}).encode())]
+        parts += [(str(i), "application/octet-stream",
+                   content if isinstance(content, bytes) else content.encode())
+                  for i, (_, content) in enumerate(chunk)]
+        body, content_type = multipart(parts)
+        _, answer = api("POST", "/v1/batch", body, {"content-type": content_type})
+        failed = [item for item in json.loads(answer)["items"] if item["status"] not in (200, 201)]
+        assert not failed, failed[:3]
 
 
 def request_counts(status_text):

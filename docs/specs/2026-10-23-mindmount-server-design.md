@@ -441,7 +441,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. |
 | `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
 | `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Only text carries `content`: binary files and blob files return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
-| `POST /v1/write-batch` | `{items: [{path, content, media_type, external_key, metadata, if_version}]}`: one transaction for up to 1,000 items. `content` is UTF-8 text without NUL characters, within the inline limit; larger or binary files go through `PUT`. |
+| `POST /v1/batch` | `multipart/form-data`: a first part `items`, `{items: [{op: put, path, body, if_match, if_none_match, key, media_type, metadata, external_key} or {op: delete, path, if_match, key}]}`, then one `application/octet-stream` part per put, named as its item's `body`. One transaction for up to 1,000 items and 64 MiB of put bodies. Answers 200 with one result per item, in order, each what the single-file route would answer, and the tenant's `inline_max_bytes`. A put body over the inline limit is that item's `too_large`. |
 | `POST /v1/lookup` | `{node_ids[]}` or `{external_keys[]}`: paths and metadata for the nodes the caller can read. |
 
 ### Search (`fs:read`)
@@ -578,7 +578,7 @@ blob and collecting it are therefore serialized through the `blobs` row lock:
 Downloads stream from S3 chunk by chunk, with `Range` support, and are never buffered in
 full.
 
-### Writes (`PUT`, `write-batch`)
+### Writes (`PUT`, `batch`)
 
 1. Content is stored first, outside any transaction: inline buffer or S3. The transaction
    only touches metadata.
@@ -604,11 +604,16 @@ full.
    the access check both live at the physical path, and a link removed after resolution
    does not change where the write lands.
 4. **Parents are implicit.** No rows are created for parent folders.
-5. **`write-batch`** does the same for all items in one transaction: one grouped resolver
-   query, locks for every item's physical path in one sorted pass, one `UPDATE` for
-   existing files and one `INSERT` for new ones, one audit insert.
-   - **All or nothing.** If any item fails, nothing is written and the error names the
-     failing item's index, so a sync job can drop or fix it and retry.
+5. **`batch`** does the same for all its puts and deletes in one transaction: one grouped
+   resolver query, locks for every item's physical path in one sorted pass, then bulk
+   statements (one delete, one `UPDATE` for existing files, one `INSERT` for new ones, one
+   audit insert).
+   - **Each item answers for itself.** A malformed request is refused whole before any
+     database work; otherwise an item that fails a check gets its own error and the others
+     are written. If a bulk statement fails, the remaining items run one by one, each under
+     its own savepoint.
+   - **`key`** per item works as the `Idempotency-Key` header: a recorded key answers with
+     its recorded result.
    - **`external_key`** upserts at the same path only. If the key already belongs to a
      node at a different path, the item fails with `external_key_conflict`; the client
      moves the node with `/v1/move` first. Moving by key inside a batch is future work.
@@ -811,9 +816,10 @@ access to a folder also hides its history.
 | 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-mindmount-not-started: true` |
 
 - Logs carry the `request_id` and never include tokens, content, or metadata values.
-- A failed `write-batch` adds `item_index` to the error body, including for resolution
-  errors (`link_loop`, `not_a_directory`) and for two items whose physical paths would
-  make one file the ancestor of another (`is_a_directory`).
+- A batch refused whole because of one item (the same path twice, a path above another
+  item's, a put without its part) adds that `item_index` to the error body. Any other
+  failure of an item, such as `link_loop`, `not_a_directory` or two items whose physical
+  paths would make one file the ancestor of another, is that item's own result.
 - Search returns partial results flagged `complete: false`, with `truncated_reason` set to
   `time`, `bytes`, `scopes` or `limit`, instead of failing.
 - A failure partway through never leaves a partial file:
@@ -823,14 +829,14 @@ access to a folder also hides its history.
 
 ## Limits
 
-All limits are configurable and apply per instance. Defaults:
+All limits except the batch caps are configurable, and all apply per instance. Defaults:
 
 | Limit | Default |
 |---|---|
 | Max file size | 5 GiB |
 | Inline content, text or binary (tenant setting `inline_max_bytes`) | 256 KB |
 | `edit` on a blob-stored text file | 5 MB |
-| `write-batch` | 1,000 items, 50 MB, each item ≤ the inline limit |
+| `batch` (fixed constants, not settings) | 1,000 items, 64 MiB of put bodies plus 8 MiB for the item list and part headers |
 | `read-batch` | 32 MB per response |
 | `list` page | 1,000 |
 | `tree` | depth ≤ 10, 20 per folder, 500 total |
@@ -944,7 +950,7 @@ tests can assert that presigned URLs are produced, not that they expire.
   | stat, inline read | p99 < 10 ms |
   | list, first page | < 5 ms |
   | literal grep over 110k files | < 500 ms |
-  | 1,000-file `write-batch` | < 300 ms |
+  | 1,000-file `batch` | < 300 ms |
 
 - **CI:** a GitHub workflow filtered to `apps/mindmount/**` that runs
   `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, and a Docker image build.
@@ -972,8 +978,8 @@ tests can assert that presigned URLs are produced, not that they expire.
 - GCS and Azure `BlobStore` implementations.
 - Undo built on the audit log and snapshots.
 - Source ACLs (for example, mirrored Drive permissions) intersected with the native ACL.
-- Moving nodes by `external_key` inside `write-batch` (a `moves[]` section reusing the
-  move implementation), and per-item partial success for batches.
+- Moving nodes by `external_key` inside a batch (a `moves[]` section reusing the move
+  implementation).
 - Listing in name order straight from the index: index a sort key in which `/` sorts
   lowest (for example `translate(path, '/', E'\x01')`, with control characters banned
   from names). It would replace the missed-folder probe, at the cost of changing the path
