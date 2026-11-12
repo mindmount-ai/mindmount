@@ -24,7 +24,7 @@ use crate::store::sql_count;
 const MAX_PREFILTER_LITERALS: usize = 16;
 const MIN_PREFILTER_LITERAL_BYTES: usize = 2;
 /// Candidate files fetched per query. Each holds at most the tenant's inline text limit
-/// (at most `max_inline_text_setting`, 1 MiB by default), which bounds a page's size.
+/// (at most `max_inline_setting`, 1 MiB by default), which bounds a page's size.
 const GREP_PAGE: usize = 32;
 /// The longest line `grep` returns. A longer line is cut and ends with `CUT_LINE_MARK`.
 const MAX_GREP_LINE_BYTES: usize = 4 * 1024;

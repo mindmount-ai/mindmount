@@ -16,7 +16,7 @@ const SETTINGS_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectiveSettings {
-    pub inline_text_max_bytes: usize,
+    pub inline_max_bytes: usize,
     pub snapshot_retention_days: u32,
     pub snapshot_keep_last: u32,
 }
@@ -24,9 +24,7 @@ pub struct EffectiveSettings {
 impl EffectiveSettings {
     pub fn from_stored(stored: &TenantSettings, defaults: &TenantDefaults) -> Self {
         Self {
-            inline_text_max_bytes: stored
-                .inline_text_max_bytes
-                .unwrap_or(defaults.inline_text_max_bytes),
+            inline_max_bytes: stored.inline_max_bytes.unwrap_or(defaults.inline_max_bytes),
             snapshot_retention_days: stored
                 .snapshot_retention_days
                 .unwrap_or(defaults.snapshot_retention_days),

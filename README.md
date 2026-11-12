@@ -145,6 +145,14 @@ another admin changed the settings in between, it reads them again and re-applie
 (up to 3 times), so neither change is lost. Tenant settings need an `fs:admin` token without
 `paths`, or with `/` among them.
 
+The tenant settings:
+
+- `inline_max_bytes`: files whose body ends within this many bytes are stored in Postgres.
+  Default 256 KiB, at most the server's `max_inline_setting` (1 MiB). A change applies to new
+  writes only.
+- `snapshot_retention_days`: how many days snapshots are kept.
+- `snapshot_keep_last`: how many of the latest snapshots are kept per file.
+
 An ACL entry is `<principal>=<access>`: the principal is `user:<id>`, `group:<id>` or
 `tenant:*`, the access is `r` or `rw`. For example `user:bob=rw`, `group:eng=r`,
 `tenant:*=rw`. Anything else is a usage error before any request.

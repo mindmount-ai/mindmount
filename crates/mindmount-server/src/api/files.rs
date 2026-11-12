@@ -223,7 +223,7 @@ pub async fn put_file(
 }
 
 async fn ingest_limits(state: &AppState, tenant: TenantId) -> AppResult<IngestLimits> {
-    let inline_max = state.settings(tenant).await?.inline_text_max_bytes;
+    let inline_max = state.settings(tenant).await?.inline_max_bytes;
     Ok(IngestLimits::new(&state.config, inline_max))
 }
 

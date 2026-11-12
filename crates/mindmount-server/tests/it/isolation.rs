@@ -35,7 +35,7 @@ const EXTERNAL_KEY: &str = "src:shared";
 const LINK_PATH: &str = "/me/kept";
 const NEVER_EXISTED: &str = "/never-existed";
 const SETTINGS_A: TenantSettings = TenantSettings {
-    inline_text_max_bytes: None,
+    inline_max_bytes: None,
     snapshot_retention_days: None,
     snapshot_keep_last: Some(7),
 };

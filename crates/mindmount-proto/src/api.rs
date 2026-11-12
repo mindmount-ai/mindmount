@@ -17,7 +17,7 @@ use crate::types::{ChangeOp, EntryMeta, NodeKind};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantSettings {
-    pub inline_text_max_bytes: Option<usize>,
+    pub inline_max_bytes: Option<usize>,
     pub snapshot_retention_days: Option<u32>,
     pub snapshot_keep_last: Option<u32>,
 }

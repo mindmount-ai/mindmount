@@ -25,3 +25,7 @@ region = "us-east-1"
 endpoint = "http://localhost:9090"
 force_path_style = true
 # Credentials come from the standard AWS chain (AWS_ACCESS_KEY_ID, IAM role, ...), never this file.
+
+# [limits]
+# inline_max_bytes = 262144     # tenant default: files up to this size are stored in Postgres
+# max_inline_setting = 1048576  # the highest inline_max_bytes a tenant may set

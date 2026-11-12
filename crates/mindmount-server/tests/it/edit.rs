@@ -101,7 +101,7 @@ async fn new_text_may_not_contain_nul() {
 async fn edits_blob_stored_text_and_audits_with_snapshot() {
     let app = TestApp::spawn().await;
     let settings = TenantSettings {
-        inline_text_max_bytes: Some(8),
+        inline_max_bytes: Some(8),
         ..Default::default()
     };
     app.root()

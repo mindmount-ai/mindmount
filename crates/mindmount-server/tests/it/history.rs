@@ -1043,7 +1043,7 @@ async fn versions_whose_recorded_carrier_is_gone_are_admin_only() {
 async fn blob_snapshots_are_served_and_restored_from_their_blob() {
     let app = TestApp::spawn().await;
     let settings = TenantSettings {
-        inline_text_max_bytes: Some(8),
+        inline_max_bytes: Some(8),
         ..Default::default()
     };
     let saved = app

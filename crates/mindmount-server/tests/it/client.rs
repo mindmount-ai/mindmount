@@ -1300,7 +1300,7 @@ async fn update_tenant_settings_reapplies_its_change_after_a_conflict() {
     assert_eq!(
         settings,
         mindmount_proto::api::TenantSettings {
-            inline_text_max_bytes: None,
+            inline_max_bytes: None,
             snapshot_retention_days: Some(30),
             snapshot_keep_last: Some(7),
         }

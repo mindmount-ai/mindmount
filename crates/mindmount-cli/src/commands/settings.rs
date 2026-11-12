@@ -10,21 +10,21 @@ pub const DEFAULT_VALUE: &str = "default";
 /// The tenant settings a client can set. The names are the JSON keys of `TenantSettings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKey {
-    InlineTextMaxBytes,
+    InlineMaxBytes,
     SnapshotRetentionDays,
     SnapshotKeepLast,
 }
 
 impl SettingKey {
     pub const ALL: [Self; 3] = [
-        Self::InlineTextMaxBytes,
+        Self::InlineMaxBytes,
         Self::SnapshotRetentionDays,
         Self::SnapshotKeepLast,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::InlineTextMaxBytes => "inline_text_max_bytes",
+            Self::InlineMaxBytes => "inline_max_bytes",
             Self::SnapshotRetentionDays => "snapshot_retention_days",
             Self::SnapshotKeepLast => "snapshot_keep_last",
         }
@@ -37,7 +37,7 @@ impl SettingKey {
     /// The override's value, or `None` when the server default applies.
     pub fn read(self, settings: &TenantSettings) -> Option<String> {
         match self {
-            Self::InlineTextMaxBytes => settings.inline_text_max_bytes.map(|v| v.to_string()),
+            Self::InlineMaxBytes => settings.inline_max_bytes.map(|v| v.to_string()),
             Self::SnapshotRetentionDays => settings.snapshot_retention_days.map(|v| v.to_string()),
             Self::SnapshotKeepLast => settings.snapshot_keep_last.map(|v| v.to_string()),
         }
@@ -47,7 +47,7 @@ impl SettingKey {
 /// One `key=value` of `settings set`, parsed before any request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingAssignment {
-    InlineTextMaxBytes(Option<usize>),
+    InlineMaxBytes(Option<usize>),
     SnapshotRetentionDays(Option<u32>),
     SnapshotKeepLast(Option<u32>),
 }
@@ -55,7 +55,7 @@ pub enum SettingAssignment {
 impl SettingAssignment {
     pub fn apply(&self, settings: &mut TenantSettings) {
         match *self {
-            Self::InlineTextMaxBytes(value) => settings.inline_text_max_bytes = value,
+            Self::InlineMaxBytes(value) => settings.inline_max_bytes = value,
             Self::SnapshotRetentionDays(value) => settings.snapshot_retention_days = value,
             Self::SnapshotKeepLast(value) => settings.snapshot_keep_last = value,
         }
@@ -83,7 +83,7 @@ impl FromStr for SettingAssignment {
             format!("unknown setting {key:?}; known: {known}")
         })?;
         match setting {
-            SettingKey::InlineTextMaxBytes => Ok(Self::InlineTextMaxBytes(value(key, raw_value)?)),
+            SettingKey::InlineMaxBytes => Ok(Self::InlineMaxBytes(value(key, raw_value)?)),
             SettingKey::SnapshotRetentionDays => {
                 Ok(Self::SnapshotRetentionDays(value(key, raw_value)?))
             }
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn a_set_changes_only_its_key() {
         let mut settings = TenantSettings {
-            inline_text_max_bytes: None,
+            inline_max_bytes: None,
             snapshot_retention_days: Some(365),
             snapshot_keep_last: Some(50),
         };
@@ -129,7 +129,7 @@ mod tests {
         let cases = [
             (
                 "snapshot_keep=1",
-                "unknown setting \"snapshot_keep\"; known: inline_text_max_bytes, \
+                "unknown setting \"snapshot_keep\"; known: inline_max_bytes, \
                  snapshot_retention_days, snapshot_keep_last",
             ),
             (
@@ -141,8 +141,8 @@ mod tests {
                 "expected key=value, got \"snapshot_keep_last\"",
             ),
             (
-                "inline_text_max_bytes=lots",
-                "inline_text_max_bytes: expected a non-negative number or default, got \"lots\"",
+                "inline_max_bytes=lots",
+                "inline_max_bytes: expected a non-negative number or default, got \"lots\"",
             ),
         ];
         for (raw, reason) in cases {

@@ -99,7 +99,7 @@ pub async fn write_batch(
     items: &[WriteBatchItem],
 ) -> AppResult<Vec<EntryMeta>> {
     let limits = &state.config.limits;
-    let inline_max = state.settings(op.tenant).await?.inline_text_max_bytes;
+    let inline_max = state.settings(op.tenant).await?.inline_max_bytes;
     validate_items(items, limits, inline_max)?;
     let paths: Vec<FsPath> = items.iter().map(|item| item.path.clone()).collect();
 
