@@ -19,8 +19,22 @@ From the repo root, on a Linux host with bash, docker and flock:
 ```bash
 docker/mount-bench/run.sh            # every group, every benchmark profile
 docker/mount-bench/run.sh --smoke    # the small fixtures; ends with a compare of the run against itself
+docker/mount-bench/run.sh --profile cloud-like   # the local-disk passes, then only that profile
 docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR
 ```
+
+`--profile NAME` and `--smoke` combine in any order. `NAME` is one of `local`, `cloud-like`,
+`remote-mount`, or `real-s3` (which needs `BENCH_S3_BUCKET`); another name exits 2 and prints the
+list. The header's `profiles_measured` says what the run measured, and the report and `compare`
+cover only those.
+
+Each step ends with `sync` on a marker file (`.bench-sync` at the root of the place), inside the
+timing. On the mount that returns once the server holds the step's work, so a step is not cut
+short by uploads still queued behind it; on local disk it is a cheap flush. The marker is a file
+because the mount has no folder sync. A mount step whose request counts settle more than 0.5 s
+after it ended is marked "(work after the sync)". The suite also prints `starting <place> /
+<group> / <step>` before each step. Before and after come from the same harness: a "before" run
+is made with this harness at the base commit, never with an older copy of it.
 
 Exit 0 means every expected step ran and succeeded. Exit 1 means a step failed, was skipped or
 is missing (the report is still written), or the set-up failed. Exit 2 is a usage error, or, for

@@ -81,7 +81,13 @@ export function renderComparison(before, after) {
   const lines = ["# Mount benchmark: before and after", ""];
   const differences = headerDifferences(before.header ?? {}, after.header ?? {});
   if (differences.length) lines.push("Header differences:", "", ...differences, "");
-  const shared = Object.keys(before.profiles ?? {}).filter((profile) => profile in (after.profiles ?? {}));
+  const beforeProfiles = Object.keys(before.profiles ?? {});
+  const afterProfiles = Object.keys(after.profiles ?? {});
+  const shared = beforeProfiles.filter((profile) => afterProfiles.includes(profile));
+  const skipped = [...new Set([...beforeProfiles, ...afterProfiles])].filter((profile) => !shared.includes(profile));
+  for (const profile of skipped) {
+    lines.push(`Skipped profile \`${profile}\`: only the ${beforeProfiles.includes(profile) ? "before" : "after"} run has it.`, "");
+  }
   for (const profile of shared) lines.push(...profileTable(profile, before.profiles[profile], after.profiles[profile]));
   return lines.join("\n");
 }

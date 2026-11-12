@@ -3,9 +3,11 @@
 # in a throwaway stack (Postgres, RustFS or a real bucket, the server, one mount, a runner)
 # behind one toxiproxy. Nothing is mounted on the host; the stack is always torn down.
 # Usage (from anywhere; Linux host with bash, docker and flock):
-#   docker/mount-bench/run.sh [--smoke]
+#   docker/mount-bench/run.sh [--smoke] [--profile NAME]
 #   docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR   two run folders, side by side
-# --smoke: the small fixtures. Exit 0 when every expected step ran and succeeded; 1 when a step
+# --smoke: the small fixtures. --profile NAME: after the local-disk passes, measure only that
+# benchmark profile (one of `node suite/steps.mjs --profiles`, or real-s3, which needs BENCH_S3_BUCKET).
+# Exit 0 when every expected step ran and succeeded; 1 when a step
 # failed, was skipped or is missing (the report is still written), or the set-up failed; 2: usage.
 # Output: target/bench/<UTC time>/ (steps.jsonl, header.json, results.json, report.md, the logs).
 # BENCH_S3_BUCKET: also run against this real bucket; the caller's AWS_ACCESS_KEY_ID,
@@ -69,6 +71,8 @@ server_blobs=""
 real_s3_prefix=""
 started_utc=""
 smoke=false
+# The profiles this run measures, comma-separated; set by main, recorded in the header.
+measured_profiles=""
 # The benchmark profile being measured, empty before the first; names the saved logs.
 current_profile=""
 # What the current server and mount containers were started for, empty once their logs are saved.
@@ -78,7 +82,14 @@ mount_started_for=""
 real_s3_used=false
 
 fail() { echo "run.sh: $*" >&2; exit 1; }
-usage() { echo "usage: docker/mount-bench/run.sh [--smoke | compare BEFORE_DIR AFTER_DIR]" >&2; exit 2; }
+usage() {
+  echo "usage: docker/mount-bench/run.sh [--smoke] [--profile NAME] | compare BEFORE_DIR AFTER_DIR" >&2
+  exit 2
+}
+
+# The benchmark profiles steps.mjs lists, one per line. Read with sed, not node: the runner image
+# may not exist yet when the arguments are checked.
+profile_names() { sed -n 's/^export const PROFILES_IN_ORDER = \[\(.*\)\];$/\1/p' "$here/suite/steps.mjs" | tr -d '" ' | tr ',' '\n'; }
 
 compose() { docker compose -p "$PROJECT" "${compose_files[@]}" "$@" {LOCK_FD}>&-; }
 runner() { compose exec -T -u "$RUNNER_UID:$RUNNER_UID" -e HOME="$RUNNER_HOME" runner "$@"; }
@@ -358,6 +369,7 @@ write_header() {
     HEADER_DIRTY="$dirty" \
     HEADER_STARTED_UTC="$started_utc" \
     HEADER_SMOKE="$smoke" \
+    HEADER_PROFILES="$measured_profiles" \
     HEADER_INSTANCE_TYPE="${instance_type:-unknown}" \
     HEADER_CPU_MODEL="$cpu_model" \
     HEADER_OS="$os_name" \
@@ -386,7 +398,7 @@ compare_runs() {
 }
 
 main() {
-  local profile pass
+  local profile pass only_profile="" known
   local prepare_args=() profiles=()
   case ${1:-} in
     compare)
@@ -395,11 +407,35 @@ main() {
       return
       ;;
   esac
-  case $# in
-    0) ;;
-    1) [[ $1 == --smoke ]] || usage; smoke=true; prepare_args=(--smoke) ;;
-    *) usage ;;
-  esac
+  while (($# > 0)); do
+    case $1 in
+      --smoke) smoke=true; prepare_args=(--smoke); shift ;;
+      --profile)
+        (($# >= 2)) || usage
+        only_profile=$2
+        shift 2
+        ;;
+      *) usage ;;
+    esac
+  done
+  mapfile -t profiles < <(profile_names)
+  ((${#profiles[@]} > 0)) || fail "steps.mjs lists no benchmark profiles"
+  known=("${profiles[@]}" real-s3)
+  if [[ -n $only_profile ]]; then
+    if ! printf '%s\n' "${known[@]}" | grep -qxF -- "$only_profile"; then
+      echo "run.sh: unknown profile '$only_profile'; the profiles are:" >&2
+      printf '  %s\n' "${known[@]}" >&2
+      exit 2
+    fi
+    profiles=("$only_profile")
+    if [[ $only_profile == real-s3 && -z ${BENCH_S3_BUCKET:-} ]]; then
+      echo "run.sh: --profile real-s3 needs BENCH_S3_BUCKET" >&2
+      exit 2
+    fi
+  elif [[ -n ${BENCH_S3_BUCKET:-} ]]; then
+    profiles+=(real-s3)
+  fi
+  measured_profiles=$(IFS=,; echo "${profiles[*]}")
   if [[ -n ${BENCH_S3_BUCKET:-} ]] && ! valid_bucket_name "$BENCH_S3_BUCKET"; then
     echo "run.sh: BENCH_S3_BUCKET '$BENCH_S3_BUCKET' is not a valid bucket name" >&2
     exit 2
@@ -425,14 +461,13 @@ main() {
     echo "== local disk, pass $pass"
     run_suite BENCH_PLACE=local BENCH_PASS="$pass" BENCH_ROOT="/local/pass-$pass"
   done
-  mapfile -t profiles < <(runner node "$SUITE/steps.mjs" --profiles)
-  ((${#profiles[@]} > 0)) || fail "steps.mjs lists no benchmark profiles"
-  for profile in "${profiles[@]}"; do measure_profile "$profile"; done
-  if [[ -n ${BENCH_S3_BUCKET:-} ]]; then
-    write_server_env real
-    echo "== real S3: bucket $BENCH_S3_BUCKET, region ${MINDMOUNT_BLOBS__REGION:-$RUSTFS_REGION}, prefix $real_s3_prefix"
-    measure_profile real-s3
-  fi
+  for profile in "${profiles[@]}"; do
+    if [[ $profile == real-s3 ]]; then
+      write_server_env real
+      echo "== real S3: bucket $BENCH_S3_BUCKET, region ${MINDMOUNT_BLOBS__REGION:-$RUSTFS_REGION}, prefix $real_s3_prefix"
+    fi
+    measure_profile "$profile"
+  done
 
   echo "== report"
   write_header "$smoke"
