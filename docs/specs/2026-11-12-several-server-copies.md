@@ -1,7 +1,8 @@
 # Several server copies: design
 
 **Status:** design pre-reviewed by the owner proxy in a brainstorming session, 2026-11-12;
-awaiting the owner's review. Not implemented yet.
+reviewed by the owner on 2026-11-12, who settled the four open items (see "Owner review") and
+reduced `/ready` to the shutdown flag. Not implemented yet.
 **Source:** initiative note `docs/product/initiatives/8-several-server-copies.md` (local, not in
 the repository). Code facts are from `main` at `33e5a99`.
 
@@ -11,8 +12,8 @@ Run two or more copies of `mindmount serve` behind a load balancer, on one Postg
 one bucket. No instance keeps state another instance needs, and a settings change reaches every
 instance at once. A background job runs on one instance at a time while that instance holds the
 job's lock; if the lock is lost early, two runs may overlap, which every job allows (see "Lost
-lock"). A
-load balancer can tell when an instance is ready for traffic and when it is going away.
+lock"). A load balancer can tell when an instance is going away, so it stops sending traffic
+there before the instance stops.
 
 This spec says "copies" in plain English; code, settings and docs say "instance", the word they
 already use.
@@ -42,8 +43,8 @@ What already works with several instances (`main`):
 What breaks:
 
 1. **No readiness check.** `/health` (`app.rs`, `health`) returns
-   `{"status":"ok","auth_mode":…}` without touching the database, so a load balancer cannot use
-   it to route traffic.
+   `{"status":"ok","auth_mode":…}` until the process exits, so a load balancer cannot learn that
+   an instance is shutting down and keeps sending it requests until its listener closes.
 2. **Settings are cached per instance.** `TenantRegistry::settings` keeps each tenant's
    effective settings for 30 s (`SETTINGS_TTL`); `PUT /v1/tenant/settings` drops only the local
    copy (`invalidate_settings`). Another instance uses the old inline limit or retention for up
@@ -71,7 +72,7 @@ sqlx's own session advisory lock.
 | 2 | Each background job has its own transaction-scoped advisory lock and a row in a new `job_runs` table, written while the lock is held. | Keeps today's advisory-lock pattern (Postgres job runners such as GoodJob use advisory locks too) and puts the schedule in Postgres, so it is shared and survives restarts. A lease row without a held lock (rejected) lets a long run overlap the next one. A row lock held for the run (rejected) takes a transaction id and holds back vacuum for the whole run. |
 | 3 | Both jobs (maintenance and orphan sweep) use the same mechanism, one row each. | No special case for the 5-minute pass. The delete queue of the file-history work will be a third job on the same path. A job is two values and a function, with no registry or trait. |
 | 4 | Remove the tenant settings cache; read the row where it is used, inside a transaction the request already has. | Deleting the mechanism beats tuning it: a change is seen by every instance at once. The read is one primary-key statement in a transaction that is open anyway. A shorter TTL (rejected) keeps a window; `LISTEN/NOTIFY` (rejected) needs a session connection, which breaks decision 1. |
-| 5 | `/health` stays liveness; a new `/ready` checks the database and shutdown. S3 is not checked. | Readiness fails only when the instance can serve nothing. Without the database every request fails; without S3 only large-file content fails, while metadata, search and small files (in Postgres) still work. A database outage must not make an orchestrator restart every instance, so liveness does not check it. |
+| 5 | `/health` stays liveness; a new `/ready` checks only the shutdown flag. It checks neither Postgres nor S3. *Changed by the owner on 2026-11-12 (a database ping on a separate probe pool, replaced).* | `/ready` exists for the shutdown drain. If Postgres is down, every instance fails together and the load balancer gains nothing (some load balancers then route to all targets anyway). A Postgres blip would take every instance out at once. A single instance that cannot reach Postgres is rare and shows in request errors. S3 is shared too, and without it only large-file content fails. Liveness checks no dependency, so an outage never makes an orchestrator restart every instance. |
 | 6 | On shutdown, `/ready` fails first, the instance keeps serving for `shutdown_drain_secs` (default 5), then stops as today. | The usual Kubernetes pattern: the load balancer needs one probe interval to stop sending traffic. Probe intervals differ by deployment, so it is a setting. |
 | 7 | Limits stay per instance; the README gives the sizing rules. | Each limit guards a resource of one instance (memory, its pool, its S3 parts). A cluster-wide count needs a shared counter and a round trip per request. |
 | 8 | No new metrics; every instance is scraped. | Request metrics already add up. Logs and `job_runs.last_finished_at` show which job ran. A job-run counter is a named follow-up (non-goals). |
@@ -203,17 +204,9 @@ and after, and the PR states both numbers.
 ### 3. Readiness and shutdown
 
 - **`/health`** is unchanged: liveness. It answers while the process runs.
-- **`/ready`** (new, outside `/v1`, unauthenticated, on the API port):
-  - `200 {"status":"ready"}` when the database check passes and the instance is not shutting
-    down.
-  - Otherwise `503 {"status":"not_ready","failed":"database"}` or
-    `{"status":"not_ready","failed":"shutting_down"}`. When both apply, it reports
-    `shutting_down`, which is checked first and needs no database call.
-  - **The database check** runs `SELECT 1` on a probe pool of one connection
-    (`READY_POOL_CONNECTIONS = 1`), separate from the request pool, with
-    `tokio::time::timeout(READY_DB_TIMEOUT)` (2 s) around both the acquire and the query. A
-    request pool that is fully in use under load therefore does not make every instance
-    not-ready at once; the probe still answers whether this instance reaches Postgres.
+- **`/ready`** (new, outside `/v1`, unauthenticated, on the API port): `200 {"status":"ready"}`
+  while the instance is not shutting down, `503 {"status":"shutting_down"}` once it is. It
+  reads only the shutdown flag: no database call, no S3 call.
 - **Shutdown trigger.** `serve_on(listener, state, shutdown)` takes the shutdown as a future;
   `serve` passes `shutdown_signal()` (SIGTERM or Ctrl-C), and tests pass their own, so one test
   server can shut down without a signal to the whole test process.
@@ -235,7 +228,7 @@ README next to `/metrics`.
 No code change. Doc comments in `config.rs` and the README say "per instance". The README gives
 two sizing rules for N instances:
 
-- **Connections:** N × (`limits.database.db_max_connections` + 1 probe connection), plus room for
+- **Connections:** N × `limits.database.db_max_connections`, plus room for
   `migrate` and admin sessions, must stay at or below Postgres `max_connections`; otherwise put
   PgBouncer in front. A job run's lock connection comes from the request pool.
 - **Lock table:** the existing `max_locks_per_transaction` rule (README, deep write-batches) is
@@ -249,9 +242,9 @@ scrape every instance (Prometheus adds the `instance` label).
 
 ### 6. Pool and PgBouncer
 
-- Every pool (the request pool, the probe pool and the test-only lazy pool) is built from one
-  `PgConnectOptions` builder in `db.rs` that sets `extra_float_digits(None)`, so no pool sends
-  a startup parameter PgBouncer would refuse. Postgres 12+ already prints floats exactly by default.
+- `Db::connect` builds its `PgConnectOptions` with `extra_float_digits(None)`, so the pool sends
+  no startup parameter PgBouncer would refuse. Postgres 12+ already prints floats exactly by
+  default.
 - README: `serve` may connect through PgBouncer 1.21+ in transaction mode with
   `max_prepared_statements` set; `migrate` connects to Postgres directly (it takes a session
   advisory lock); PgBouncer's `idle_transaction_timeout` and the Postgres timeouts on idle or
@@ -279,8 +272,7 @@ scrape every instance (Prometheus adds the `instance` label).
 
 | Case | Result |
 |---|---|
-| Database unreachable | `/ready` 503 `database`; `/health` 200; job attempts fail to begin and are logged; the next check tries again |
-| Request pool fully in use | `/ready` still 200 (separate probe connection) |
+| Database unreachable | Requests fail with today's errors; `/ready` and `/health` stay 200; job attempts fail to begin and are logged; the next check tries again |
 | Instance shutting down | `/ready` 503 `shutting_down` and `Connection: close` for `shutdown_drain_secs`, then the listener closes |
 | Job run fails as a whole or panics | Logged; the lock transaction rolls back; the job is due again at the next check |
 | Some tenants fail in a run | Logged per tenant; the run counts as finished |
@@ -291,12 +283,11 @@ scrape every instance (Prometheus adds the `instance` label).
 
 **Unit (no Docker):** config defaults and validation for `jobs.maintenance_interval_secs`,
 `jobs.orphan_sweep_interval_secs` and `shutdown_drain_secs` (top-level, and its environment
-variable); the `/ready` answer for each state (ready, database failed, shutting down, both).
+variable).
 
 **Test kit:** `TestServer::spawn_instance(&self)` starts a second instance (its own `AppState`,
 pool and listener) on the same `TestEnv` and the **same tenant**, and every test server gets its
-own shutdown trigger (`TestServer::shut_down`). An unreachable-database instance is built with a
-lazy pool (`Db::connect_lazy`, test use only), since `Db::connect` fails at once on a bad URL.
+own shutdown trigger (`TestServer::shut_down`).
 
 **Integration (`mindmount-server` `tests/it`):** a new module `instances.rs` with two instances.
 Each test uses its own job names (through `spawn_jobs` / `run_if_due`), so tests in the binary do
@@ -312,9 +303,9 @@ not race on `job_runs`, and no test runs the real `maintenance` or `orphan_sweep
   runs, the other instance may take the lock and start the job.
 - A run that fails leaves the row unchanged and releases the lock; the other instance runs the
   job at its next attempt.
-- `/ready` is 200; 200 while the request pool is fully held; 503 `database` on the
-  unreachable-database instance; 503 `shutting_down` after `shut_down`; `/health` is 200 in
-  every case. A response during the drain carries `Connection: close`.
+- `/ready` is 200, then 503 `shutting_down` after `shut_down`; `/health` is 200 in both. A
+  response during the drain carries `Connection: close`, and the other instance keeps
+  answering.
 
 `jobs.rs` (existing module): the tests of `lead_pass`, `try_lead` and the session lock move to
 the new scheduler (a failed or panicking run leaves the job due and releases the lock; `spawn`
@@ -329,17 +320,17 @@ through a throwaway PgBouncer container in transaction mode, recorded in the PR 
 
 **Mount:** behaviour unchanged; no new tests.
 
-## Open for the owner
+## Owner review
 
-The owner proxy marked these as the owner's call. The spec uses the default shown.
+The owner reviewed the spec on 2026-11-12. He agreed with every decision and settled the items
+the owner proxy had left open:
 
-- **Drain delay:** a setting, `shutdown_drain_secs` (default), or a fixed constant.
-- **Words:** "instance" in code and docs with "Job lock" in the glossary (default), or "copy".
-- **Lost lock:** accept a possible overlap and document the timeouts (default), or keep the lock
-  with a heartbeat and `SET LOCAL` timeouts of 0 in the lock transaction, which bounds the
-  overlap to one check but overrides the operator's timeouts.
-- **Probe pool:** `/ready` on its own one-connection pool (default), or on the request pool, so
-  an instance with a fully used pool counts as not ready.
+- **Drain delay:** a setting, `shutdown_drain_secs`, default 5.
+- **Words:** "instance" in code and docs, "Job lock" in the glossary.
+- **Lost lock:** accept a possible overlap and document the timeouts; no heartbeat and no
+  `SET LOCAL` timeouts.
+- **Readiness:** `/ready` checks only the shutdown flag (decision 5). This removes the probe
+  pool, the database check and its failure state.
 
 ## Non-goals
 
@@ -347,7 +338,7 @@ The owner proxy marked these as the owner's call. The spec uses the default show
 - A job metric. Named follow-up: `mindmount_job_runs_total{job, outcome}`, when someone wants to
   alert on job failures.
 - `LISTEN/NOTIFY` or any other push between instances.
-- S3 in the readiness check.
+- Postgres or S3 in the readiness check.
 - A PgBouncer container in the test kit, or a mount e2e run with several servers.
 - Leader election for anything other than background jobs.
 - The delete queue of the file-history work (it will be a third job on this mechanism).
@@ -356,7 +347,7 @@ The owner proxy marked these as the owner's call. The spec uses the default show
 
 - Two instances on one database pass `instances.rs`: settings are seen at once, a job runs once
   per period whatever the number of instances, a restart does not re-run a finished job, a lost
-  lock still records the finish, and `/ready` reports each state.
+  lock still records the finish, and `/ready` turns 503 when shutdown starts.
 - No code or current doc mentions the leader lock, `jobs.interval_secs` or a settings TTL
   (`docs/plans/` and older specs' revision records excepted).
 - The PR states the speed benchmark numbers before and after removing the settings cache, and
