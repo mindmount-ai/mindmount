@@ -47,12 +47,17 @@ export function diffMetrics(before, after) {
   return diff;
 }
 
+// One snapshot of the server's /metrics, parsed.
+export async function fetchMetrics(url) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return parseMetrics(await response.text());
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const url = process.argv[2];
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    console.log(JSON.stringify(parseMetrics(await response.text())));
+    console.log(JSON.stringify(await fetchMetrics(url)));
   } catch (error) {
     console.error(`cannot read metrics from ${url}: ${error.cause?.code ?? error.message}`);
     process.exit(1);
