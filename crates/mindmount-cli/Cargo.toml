@@ -17,7 +17,7 @@ aws-config = "1.13.0"
 aws-sdk-s3 = { version = "1.155.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
 base64.workspace = true
 chrono.workspace = true
-clap = { version = "4.6.7", features = ["derive", "env"] }
+clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
