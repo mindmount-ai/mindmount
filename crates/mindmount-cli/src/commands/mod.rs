@@ -10,27 +10,15 @@ mod admin;
 mod cat;
 mod files;
 mod history;
-mod keys;
-mod migrate;
 mod search;
 mod settings;
-mod token;
 
 pub use admin::AdminCommand;
 pub use files::FileCommand;
 pub use history::HistoryCommand;
-pub use keys::KeysCommand;
-pub use migrate::MigrateArgs;
 pub use search::SearchCommand;
-pub use token::TokenCommand;
 
 const STDIN_MARKER: &str = "-";
-
-const DEV_KEYS_DIR: &str = "./dev-keys";
-const DEV_ISSUER: &str = "mindmount-dev";
-const DEV_AUDIENCE: &str = "mindmount";
-const DEV_SCOPE: &str = "fs:read fs:write";
-const DEV_TOKEN_TTL_SECONDS: u32 = 3600;
 
 /// An API command: sends its requests with `client` and hands its result to `printer`.
 pub trait Respond {

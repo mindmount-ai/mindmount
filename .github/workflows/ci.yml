@@ -27,18 +27,17 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Clippy (mount feature)
-        run: cargo clippy --locked --all-targets --features mindmount-cli/mount -- -D warnings
+      # The CLI talks to the server over HTTP only; none of the server's code or its database
+      # and S3 clients may reach its normal dependency tree, on any target.
+      - name: CLI dependency check
+        run: |
+          tree=$(cargo tree --locked -p mindmount-cli -e normal --target all --prefix none)
+          if grep -E '^(mindmount-server|sqlx|aws-sdk-s3) ' <<<"$tree"; then exit 1; fi
 
       # Integration tests start Postgres and S3 containers through testcontainers, using the
       # runner's Docker daemon.
       - name: Test
         run: cargo test --locked --workspace
-
-      # `cargo test --workspace` builds the CLI without the mount feature, so the mount
-      # command's own tests run only here.
-      - name: Test (mount feature)
-        run: cargo test --locked -p mindmount-cli --features mount --bin mindmount
 
       # The mount end-to-end job runs this binary instead of compiling the workspace again. A
       # debug build reuses the dependencies the tests just compiled; the e2e suite checks
@@ -47,7 +46,7 @@ jobs:
       # dev-dependencies' features, so no dependency compiles again; a plain `cargo build`
       # drops them and rebuilt about 50 crates.
       - name: Build the binary for the end-to-end job
-        run: cargo test --locked -p mindmount-cli --features mount --no-run
+        run: cargo test --locked -p mindmount-cli --no-run
 
       - uses: actions/upload-artifact@v7
         with:

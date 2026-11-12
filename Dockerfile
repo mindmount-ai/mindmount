@@ -14,7 +14,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,id=mindmount-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=mindmount-target,target=/src/target,sharing=locked \
-    cargo build --locked --release -p mindmount-cli --features mount \
+    cargo build --locked --release -p mindmount-cli \
  && cp target/release/mindmount /mindmount
 
 FROM scratch AS prebuilt
