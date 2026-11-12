@@ -101,6 +101,38 @@ async fn folder_move_keeps_inner_carriers_and_rehomes_inherited_acls() {
     assert_carrier_invariant(&app).await;
 }
 
+/// A folder move inside one ACL area leaves every row's carrier alone: rewriting it would
+/// write each row, and all its index entries, a second time.
+#[tokio::test]
+async fn a_move_inside_one_acl_area_does_not_rewrite_carriers() {
+    let app = TestApp::spawn().await;
+    for file in ["/src/a.md", "/src/sub/b.md"] {
+        app.root().seed_text(file, "x").await;
+    }
+    app.owner_raw(
+        "CREATE TABLE carrier_writes (node UUID);
+         GRANT INSERT ON carrier_writes TO PUBLIC;
+         CREATE FUNCTION log_carrier_write() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN INSERT INTO carrier_writes VALUES (NEW.id); RETURN NEW; END $$;
+         CREATE TRIGGER log_carrier_write AFTER UPDATE OF acl_node_id ON nodes
+           FOR EACH ROW EXECUTE FUNCTION log_carrier_write();",
+    )
+    .await;
+    let response = mv(&app, "/src", "/dst", false).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.json::<MoveResponse>().await.unwrap().moved,
+        2,
+        "the two files"
+    );
+    let rewritten: i64 = sqlx::query_scalar("SELECT count(*) FROM carrier_writes")
+        .fetch_one(app.owner_pool().await)
+        .await
+        .unwrap();
+    assert_eq!(rewritten, 0, "no row names a new carrier");
+    assert_carrier_invariant(&app).await;
+}
+
 #[tokio::test]
 async fn rejects_bad_moves() {
     let app = TestApp::spawn().await;

@@ -123,7 +123,7 @@ impl TestApp {
             .unwrap()
     }
 
-    async fn owner_pool(&self) -> &PgPool {
+    pub async fn owner_pool(&self) -> &PgPool {
         self.owner_pool
             .get_or_init(|| async {
                 PgPoolOptions::new()

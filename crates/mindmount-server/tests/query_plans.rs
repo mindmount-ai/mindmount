@@ -45,6 +45,11 @@ const GUARDED_TABLES: [&str; 4] = ["nodes", "changes", "snapshots", "idempotency
 const PAGE: i64 = 101;
 /// Partition indexes are named after their columns: `changes_pN_tenant_id_old_path_id_idx`.
 const OLD_PATH_INDEX_COLUMN: &str = "old_path";
+/// The carrier index on a partition is named after its columns: `nodes_p2_acl_node_id_tenant_id_idx`.
+const CARRIER_INDEX: &str = "acl_node_id_tenant_id_idx";
+/// What the foreign key on `(tenant_id, acl_node_id)` runs when a node is deleted.
+const CARRIER_REFERENCES_SQL: &str =
+    "SELECT 1 FROM nodes x WHERE acl_node_id = $1 AND tenant_id = $2 FOR KEY SHARE OF x";
 
 /// The tenant under test, as a seeding set.
 const TENANT: &str = "(SELECT $1::uuid AS t)";
@@ -575,6 +580,20 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
             q.bind(tenant).bind(long_ago)
         })
         .await;
+
+    // The foreign-key check a node delete makes: no node may name the deleted one as its
+    // carrier. It must go through the carrier index, not read the tenant's partition.
+    let [custom, generic] = planner
+        .check("carrier foreign-key check", CARRIER_REFERENCES_SQL, |q| {
+            q.bind(doc).bind(tenant)
+        })
+        .await;
+    for plan in [&custom, &generic] {
+        assert!(
+            uses_index(plan, CARRIER_INDEX),
+            "the carrier check does not use {CARRIER_INDEX}:\n{plan:#}"
+        );
+    }
 
     planner.assert_indexed();
 }
