@@ -69,20 +69,6 @@ jobs:
           name: mindmount-linux-arm64
           path: ${{ runner.temp }}/mindmount-bin
 
-      # The test-runner image compiles pjdfstest and fuse-xfstests. Building it here through
-      # the GitHub Actions cache fills the builder's cache, so run.sh's build of the same
-      # image is a cache hit and the compile happens only when runner.Dockerfile changes.
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Test-runner image (cached)
-        uses: docker/build-push-action@v7
-        with:
-          context: docker/mount-e2e
-          file: docker/mount-e2e/runner.Dockerfile
-          outputs: type=cacheonly
-          cache-from: type=gha,scope=mount-e2e-runner
-          cache-to: type=gha,scope=mount-e2e-runner,mode=max
-
       # The benchmark adds minutes, so it runs only on main.
       - name: Real-mount e2e (Docker)
         env:
