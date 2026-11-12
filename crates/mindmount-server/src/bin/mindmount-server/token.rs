@@ -5,7 +5,10 @@ use clap::{Args, Subcommand};
 use mindmount_proto::path::FsPath;
 use mindmount_server::auth::dev::{TokenRequest, mint_token};
 
-use super::{DEV_AUDIENCE, DEV_ISSUER, DEV_SCOPE, DEV_TOKEN_TTL_SECONDS};
+const DEV_ISSUER: &str = "mindmount-dev";
+const DEV_AUDIENCE: &str = "mindmount";
+const DEV_SCOPE: &str = "fs:read fs:write";
+const DEV_TOKEN_TTL_SECONDS: u32 = 3600;
 
 #[derive(Subcommand)]
 pub enum TokenCommand {
@@ -64,38 +67,12 @@ impl TokenCommand {
 mod tests {
     use clap::Parser;
 
-    use super::TokenCommand;
     use crate::{Cli, Command};
-
-    /// `token mint --tenant` shares its id with the global `--tenant`: clap keeps the
-    /// subcommand's own argument (and copies the value up to the unused connection).
-    #[test]
-    fn mint_keeps_its_own_tenant() {
-        let cli = Cli::try_parse_from([
-            "mindmount",
-            "token",
-            "mint",
-            "--key",
-            "k",
-            "--tenant",
-            "acme",
-            "--sub",
-            "s",
-        ])
-        .unwrap();
-        let Command::Token {
-            command: TokenCommand::Mint { args },
-        } = cli.command
-        else {
-            panic!("parsed as another command");
-        };
-        assert_eq!(args.tenant, "acme");
-    }
 
     #[test]
     fn mint_refuses_a_relative_path_at_parse_time() {
         let refused = Cli::try_parse_from([
-            "mindmount",
+            "mindmount-server",
             "token",
             "mint",
             "--key",
@@ -115,7 +92,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_key_file_is_named_in_the_error() {
         let cli = Cli::try_parse_from([
-            "mindmount",
+            "mindmount-server",
             "token",
             "mint",
             "--key",
@@ -141,7 +118,7 @@ mod tests {
         let too_long = format!("--ttl={}", u64::from(u32::MAX) + 1);
         for ttl in [too_long.as_str(), "--ttl=-1"] {
             let refused = Cli::try_parse_from([
-                "mindmount",
+                "mindmount-server",
                 "token",
                 "mint",
                 "--key",

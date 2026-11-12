@@ -27,32 +27,36 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Clippy (mount feature)
-        run: cargo clippy --locked --all-targets --features mindmount-cli/mount -- -D warnings
+      # The CLI talks to the server over HTTP only; none of the server's code or its database
+      # and S3 clients may reach its normal dependency tree, on any target.
+      - name: CLI dependency check
+        run: |
+          tree=$(cargo tree --locked -p mindmount-cli -e normal --target all --prefix none)
+          if grep -E '^(mindmount-server|sqlx|aws-sdk-s3) ' <<<"$tree"; then exit 1; fi
 
       # Integration tests start Postgres and S3 containers through testcontainers, using the
       # runner's Docker daemon.
       - name: Test
         run: cargo test --locked --workspace
 
-      # `cargo test --workspace` builds the CLI without the mount feature, so the mount
-      # command's own tests run only here.
-      - name: Test (mount feature)
-        run: cargo test --locked -p mindmount-cli --features mount --bin mindmount
+      # The mount end-to-end job runs these binaries instead of compiling the workspace again.
+      # The binaries `cargo test --workspace` leaves carry test hooks (the mount crate's
+      # dev-dependency on itself turns on `test-seams`, its `tokio` dev-dependency turns on
+      # `test-util`). This step's binaries have none, but their dependency features may differ
+      # from the release build: test dependencies add derives and transport features, with no
+      # behaviour change. It recompiles `tokio` and the crates above it. The e2e suite checks
+      # behaviour, and its benchmark fails only on request counts, which the build profile does
+      # not change.
+      - name: Build the binaries for the end-to-end job
+        run: cargo test --locked -p mindmount-cli -p mindmount-server --no-run
 
-      # The mount end-to-end job runs this binary instead of compiling the workspace again. A
-      # debug build reuses the dependencies the tests just compiled; the e2e suite checks
-      # behaviour, and its benchmark fails only on request counts, which the build profile
-      # does not change. Building it for the CLI's integration tests (`--no-run`) keeps the
-      # dev-dependencies' features, so no dependency compiles again; a plain `cargo build`
-      # drops them and rebuilt about 50 crates.
-      - name: Build the binary for the end-to-end job
-        run: cargo test --locked -p mindmount-cli --features mount --no-run
-
+      # `if-no-files-found: error` does not catch one missing file; run.sh's guard does.
       - uses: actions/upload-artifact@v7
         with:
           name: mindmount-linux-arm64
-          path: target/debug/mindmount
+          path: |
+            target/debug/mindmount
+            target/debug/mindmount-server
           retention-days: 1
           if-no-files-found: error
 
@@ -73,5 +77,5 @@ jobs:
       - name: Real-mount e2e (Docker)
         env:
           MINDMOUNT_SHARE_DIR: /tmp/mindmount-share
-          MINDMOUNT_E2E_BINARY: ${{ runner.temp }}/mindmount-bin/mindmount
+          MINDMOUNT_E2E_BINARIES: ${{ runner.temp }}/mindmount-bin
         run: docker/mount-e2e/run.sh ${{ github.ref == 'refs/heads/main' && '--bench' || '' }}

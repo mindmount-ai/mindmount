@@ -6,8 +6,8 @@ shutdown_drain_secs = 5   # keep serving this long after SIGTERM while /ready an
 [auth]
 mode = "jwt"            # or "none" (open mode; also MINDMOUNT_AUTH_MODE=none)
 
-# The development issuer: `mindmount keys generate` writes ./dev-keys, and
-# `mindmount token mint` signs tokens with this issuer and audience by default.
+# The development issuer: `mindmount-server keys generate` writes ./dev-keys, and
+# `mindmount-server token mint` signs tokens with this issuer and audience by default.
 [[auth.issuers]]
 issuer = "mindmount-dev"
 audience = "mindmount"

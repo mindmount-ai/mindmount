@@ -13,6 +13,7 @@ anyhow = "1.0.104"
 base64 = "0.23.1"
 bytes = "1.12.1"
 chrono = "0.4.45"
+clap = "4.6.7"
 futures = "0.3.34"
 globset = "0.4.20"
 hex = "0.4.3"
@@ -28,6 +29,7 @@ tokio = "1.54.1"
 tokio-util = "0.7.20"
 toml = "1.1.8"
 tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
 utoipa = "6.0.0"
 uuid = "1.29.0"
 
@@ -53,7 +55,8 @@ undocumented_unsafe_blocks = "warn"
 unchecked_time_subtraction = "warn"
 dbg_macro = "deny"
 todo = "deny"
-# Output goes through each command's writer; the CLI crate allows it.
+# Output goes through each command's writer; the server binary
+# allows it for its one-line results.
 print_stdout = "warn"
 # `as` between integer types truncates or wraps silently; use `try_from`.
 cast_possible_truncation = "warn"

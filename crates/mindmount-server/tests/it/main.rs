@@ -14,6 +14,7 @@ mod blobs;
 mod browse;
 mod client;
 mod client_routes;
+mod commands;
 mod concealment;
 mod concurrency;
 mod edit;

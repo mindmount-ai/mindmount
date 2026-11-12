@@ -213,6 +213,9 @@ pub struct MountSettings {
     /// 0: dirty buffers get no time to upload when the mount stops.
     pub shutdown_flush_deadline_secs: Option<u64>,
     pub rejected_names: Option<Vec<String>>,
+    /// Hides the mount's start, stop and save-report lines. Read by the CLI's logging setup,
+    /// not by the mount.
+    pub quiet: Option<bool>,
 }
 
 #[cfg(test)]

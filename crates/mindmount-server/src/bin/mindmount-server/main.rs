@@ -1,0 +1,99 @@
+#![expect(
+    clippy::print_stdout,
+    reason = "the commands print their one-line result"
+)]
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use mindmount_server::config::Config;
+
+mod keys;
+mod lifecycle;
+mod migrate;
+mod token;
+
+#[derive(Parser)]
+#[command(
+    name = "mindmount-server",
+    about = "The mindmount server: run it and administer it"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the API server.
+    Serve {
+        #[arg(long, env = "MINDMOUNT_CONFIG")]
+        config: Option<PathBuf>,
+    },
+    /// Apply database migrations. Use an owner role, not the server's role.
+    Migrate(migrate::MigrateArgs),
+    /// Development key pairs.
+    Keys {
+        #[command(subcommand)]
+        command: keys::KeysCommand,
+    },
+    /// Development tokens.
+    Token {
+        #[command(subcommand)]
+        command: token::TokenCommand,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let tracer_provider = match mindmount_server::telemetry::init_tracing() {
+        Ok(provider) => provider,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cli = Cli::parse();
+    let code = outcome(run(cli).await);
+    if let Some(provider) = tracer_provider
+        && let Err(error) = provider.shutdown()
+    {
+        tracing::warn!(%error, "could not flush traces on exit");
+    }
+    code
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    match cli.command {
+        Command::Serve { config } => {
+            mindmount_server::app::serve(Config::load(config.as_deref())?).await
+        }
+        Command::Migrate(args) => args.run().await,
+        Command::Keys { command } => command.run().await,
+        Command::Token { command } => command.run().await,
+    }
+}
+
+/// Errors print as `Error: ...` and exit 1.
+fn outcome(result: anyhow::Result<()>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+}

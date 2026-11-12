@@ -2,6 +2,7 @@
 # the production mount image to mount and play in (walkthrough: README.md). From the repo root:
 #   docker compose -f docker/playground/docker-compose.yaml up -d --build --wait   # first time
 #   docker compose -f docker/playground/docker-compose.yaml up -d --wait           # later, offline
+#   docker compose -f docker/playground/docker-compose.yaml run --rm token admin "fs:read fs:write fs:admin"   # mint a token on the host
 #   docker compose -f docker/playground/docker-compose.yaml exec box bash
 #   docker compose -f docker/playground/docker-compose.yaml exec postgres psql -U postgres -d mindmount
 #   docker compose -f docker/playground/docker-compose.yaml down -v
@@ -44,9 +45,22 @@ services:
   keys:
     <<: *server-build
     user: "0:0"
-    entrypoint: ["sh", "-c", "[ -f /keys/issuer.pub ] || mindmount keys generate --out /keys"]
+    entrypoint: ["sh", "-c", "[ -f /keys/issuer.pub ] || mindmount-server keys generate --out /keys"]
     command: []
     volumes: ["./.data/keys:/keys"]
+
+  # Mints a token into .data/tokens, read by the box. It runs from the host, so only the issuer
+  # side holds the private key. Set the tenant with `run -e PLAYGROUND_TENANT=<tenant>`.
+  token:
+    <<: *server-build
+    user: "0:0"
+    profiles: ["tools"]
+    entrypoint: ["/playground/scripts/mint-token.sh"]
+    command: []
+    volumes:
+      - ./.data/keys:/keys:ro
+      - ./.data/tokens:/tokens
+      - ./scripts:/playground/scripts:ro
 
   mindmount:
     <<: *server-build
@@ -85,7 +99,6 @@ services:
     security_opt: ["apparmor:unconfined"]
     volumes:
       - ./scripts:/playground/scripts:ro
-      # The private key, so this box can mint tokens. Only the issuer would hold it in real use.
-      - ./.data/keys:/keys:ro
+      - ./.data/tokens:/root/tokens:ro
     depends_on:
       mindmount: { condition: service_started }

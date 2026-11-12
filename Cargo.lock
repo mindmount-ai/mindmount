@@ -2769,24 +2769,20 @@ name = "mindmount-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "aws-config",
- "aws-sdk-s3",
  "base64 0.23.1",
  "chrono",
  "clap",
  "mindmount-client",
  "mindmount-mount",
  "mindmount-proto",
- "mindmount-server",
  "mindmount-testkit",
  "serde",
  "serde_json",
- "sqlx",
  "tempfile",
  "tokio",
  "tokio-util",
  "toml 1.1.8+spec-1.1.0",
- "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2851,10 +2847,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-config",
+ "aws-sdk-s3",
  "axum",
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "clap",
  "ed25519-dalek 3.0.0",
  "figment",
  "futures",
@@ -2881,6 +2880,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",

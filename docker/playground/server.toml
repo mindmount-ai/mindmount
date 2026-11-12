@@ -3,7 +3,7 @@
 [auth]
 mode = "jwt"
 
-# The key pair the `keys` service generates; `mindmount token mint` uses this issuer and
+# The key pair the `keys` service generates; `mindmount-server token mint` uses this issuer and
 # audience by default.
 [[auth.issuers]]
 issuer = "mindmount-dev"

@@ -16,6 +16,7 @@ docker run --rm \
   -w /src \
   rust:1.99.1-bookworm \
   bash -c 'rustup component add clippy >/dev/null &&
-    cargo clippy --locked --workspace --all-targets --features mindmount-cli/mount -- -D warnings &&
+    cargo clippy --locked --workspace --all-targets -- -D warnings &&
     cargo test --locked -p mindmount-mount --lib -- adapter:: runner:: &&
-    cargo test --locked -p mindmount-cli --features mount --bin mindmount'
+    cargo test --locked -p mindmount-cli --bin mindmount &&
+    cargo test --locked -p mindmount-server --bin mindmount-server'

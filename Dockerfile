@@ -1,24 +1,29 @@
 # syntax=docker/dockerfile:1.7
-# One build serves both images: the server image (the default, last stage) and the FUSE mount
-# sidecar (`--target mount`). The mount feature only adds the `mount` subcommand.
+# One build stage compiles both binaries; each image holds one: the server image (the default,
+# last stage) holds `mindmount-server`, the FUSE mount sidecar (`--target mount`) holds `mindmount`.
 #
-# BINARY_SOURCE picks where the binary comes from: `build` compiles it here (release), and
-# `prebuilt` copies a binary built elsewhere from the `mindmount-binary` build context. CI's
-# mount end-to-end job uses `prebuilt` with the binary its check job already built, so the
-# workspace compiles once per run. A prebuilt binary must be linked against glibc no newer
-# than the runtime images' (Debian trixie, 2.41); GitHub's Ubuntu 24.04 runners have 2.39.
+# BINARY_SOURCE picks where the binaries come from: `build` compiles them here (release), and
+# `prebuilt` copies both from the `mindmount-binary` build context. CI's mount end-to-end job uses
+# `prebuilt` with the binaries its check job already built, so the workspace compiles once per
+# run. Prebuilt binaries must be linked against glibc no newer than the runtime images' (Debian
+# trixie, 2.41); GitHub's Ubuntu 24.04 runners have 2.39.
 ARG BINARY_SOURCE=build
 
 FROM rust:1.99.1-trixie AS build
 WORKDIR /src
 COPY . .
+# Two cargo commands, not one `cargo build -p A -p B`: one command merges features across both
+# packages, which would give the CLI the server's `mindmount-proto` features (`sqlx` among them).
+# Crates with the same features compile once, since the target directory is shared.
 RUN --mount=type=cache,id=mindmount-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=mindmount-target,target=/src/target,sharing=locked \
-    cargo build --locked --release -p mindmount-cli --features mount \
- && cp target/release/mindmount /mindmount
+    cargo build --locked --release -p mindmount-server \
+ && cargo build --locked --release -p mindmount-cli \
+ && cp target/release/mindmount target/release/mindmount-server /
 
 FROM scratch AS prebuilt
 COPY --from=mindmount-binary --chmod=0755 mindmount /mindmount
+COPY --from=mindmount-binary --chmod=0755 mindmount-server /mindmount-server
 
 # BuildKit builds only the stages the target needs, so the other source is never touched.
 FROM ${BINARY_SOURCE} AS binary
@@ -35,11 +40,11 @@ CMD ["mount", "/shared/fs"]
 FROM debian:trixie-slim AS server
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 10001 --user-group --no-create-home mindmount
-COPY --from=binary /mindmount /usr/local/bin/mindmount
+COPY --from=binary /mindmount-server /usr/local/bin/mindmount-server
 # `serve` needs no privileges. The mount stage stays root: FUSE needs SYS_ADMIN.
 # Numeric, so a runtime (Kubernetes `runAsNonRoot`) can check it is not root.
 USER 10001:10001
 EXPOSE 7070
 EXPOSE 9464
-ENTRYPOINT ["mindmount"]
+ENTRYPOINT ["mindmount-server"]
 CMD ["serve"]

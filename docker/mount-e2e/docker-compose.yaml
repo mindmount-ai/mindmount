@@ -3,7 +3,7 @@
 name: mindmount-mount-e2e
 
 x-share: &share ${MINDMOUNT_SHARE_DIR:-/var/lib/docker/mindmount-share}/e2e
-# run.sh sets these when it is given a prebuilt binary; by default the images compile it.
+# run.sh sets these when it is given prebuilt binaries; by default the images compile them.
 x-build-args: &build-args
   args: { BINARY_SOURCE: "${MINDMOUNT_BINARY_SOURCE:-build}" }
   additional_contexts: { mindmount-binary: "${MINDMOUNT_BINARY_DIR:-.}" }

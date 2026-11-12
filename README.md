@@ -64,20 +64,20 @@ so the server logs that row-level security is bypassed; production does not (see
 ### Development tokens
 
 `mindmount.example.toml` trusts the development issuer `mindmount-dev` with the key in
-`./dev-keys`, which is what `mindmount token mint` signs for by default (issuer
+`./dev-keys`, which is what `mindmount-server token mint` signs for by default (issuer
 `mindmount-dev`, audience `mindmount`; override with `--issuer` and `--audience`). From
 the repo root:
 
 ```bash
 docker compose up -d postgres s3
-mindmount migrate --database-url postgres://postgres:postgres@localhost:5433/mindmount
+mindmount-server migrate --database-url postgres://postgres:postgres@localhost:5433/mindmount
 docker compose exec postgres psql -U postgres -d mindmount \
   -c "CREATE ROLE mindmount_server LOGIN PASSWORD 'change-me' IN ROLE mindmount_app"
-mindmount keys generate --out ./dev-keys   # refuses to replace an existing pair without --force;
-                                          # issuer.key is readable by its owner only
-AWS_ACCESS_KEY_ID=mindmountdev AWS_SECRET_ACCESS_KEY=mindmountdevsecret mindmount serve --config mindmount.example.toml &
+mindmount-server keys generate --out ./dev-keys   # refuses to replace an existing pair without --force;
+                                                  # issuer.key is readable by its owner only
+AWS_ACCESS_KEY_ID=mindmountdev AWS_SECRET_ACCESS_KEY=mindmountdevsecret mindmount-server serve --config mindmount.example.toml &
 
-export MINDMOUNT_TOKEN=$(mindmount token mint --key ./dev-keys/issuer.key \
+export MINDMOUNT_TOKEN=$(mindmount-server token mint --key ./dev-keys/issuer.key \
   --tenant demo --sub alice --scope "fs:read fs:write fs:admin")
 curl -H "Authorization: Bearer $MINDMOUNT_TOKEN" -T Cargo.toml localhost:7070/v1/files/docs/cargo.toml
 mindmount ls /docs                      # the CLI reads MINDMOUNT_TOKEN
@@ -85,7 +85,8 @@ mindmount ls /docs                      # the CLI reads MINDMOUNT_TOKEN
 
 A new tenant's root grants `tenant:*` read and write, so every token of the tenant with
 `fs:read` and `fs:write` can use it. To restrict a folder, set its ACL (`mindmount acl set`,
-or `PUT /v1/acl`). Run `cargo run -p mindmount-cli --` where `mindmount` is not installed.
+or `PUT /v1/acl`). Run `cargo run -p mindmount-server --` where `mindmount-server` is not installed, and
+`cargo run -p mindmount-cli --` where `mindmount` is not installed.
 
 ## CLI
 
@@ -94,8 +95,13 @@ The `mindmount` binary talks to the server at `--server` / `MINDMOUNT_SERVER` (d
 file) or `--token` / `MINDMOUNT_TOKEN`; the two conflict, and `--token` shows in process
 listings. Against a
 server in open mode (no token), `--tenant` / `MINDMOUNT_TENANT` names the tenant. It covers
-the whole `/v1` API; paths are absolute mindmount paths. `serve`, `migrate`, `keys`,
-`token` and `mount` are separate and ignore the global `--json`.
+the whole `/v1` API; paths are absolute mindmount paths. `mount` ignores the global
+`--json`.
+
+The CLI logs to stderr, so log lines never mix into a command's output. `RUST_LOG` replaces the
+filter whole; without it the filter is `warn,mindmount_mount=info` (only warnings, plus the
+mount's own progress lines), or `warn` for a mount started with `--quiet`.
+`MINDMOUNT_LOG_FORMAT=json` switches to JSON lines.
 
 **Files and folders**
 
@@ -246,7 +252,7 @@ listener (`metrics_listen_addr`). `/ready` answers `200 {"status":"ready"}`, and
 
 ## Configuration
 
-`mindmount serve --config mindmount.toml` (or `MINDMOUNT_CONFIG`). Every key can be overridden
+`mindmount-server serve --config mindmount.toml` (or `MINDMOUNT_CONFIG`). Every key can be overridden
 with `MINDMOUNT_*` env vars, `__` separating nested keys:
 
 | Variable | Key | Notes |
@@ -259,7 +265,7 @@ with `MINDMOUNT_*` env vars, `__` separating nested keys:
 | `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. All are per instance, `db_max_connections` (32) included. |
 | `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `MAINTENANCE_INTERVAL_SECS` (300), `ORPHAN_SWEEP_INTERVAL_SECS` (21600), grace periods, `IDEMPOTENCY_RETENTION_SECS` (86400). |
 | `MINDMOUNT_SHUTDOWN_DRAIN_SECS` | `shutdown_drain_secs` | Default 5, may be 0. After SIGTERM the instance keeps serving this long with `/ready` at 503, then stops. |
-| `MINDMOUNT_MIGRATE_DATABASE_URL` | — | Owner role for `mindmount migrate`. |
+| `MINDMOUNT_MIGRATE_DATABASE_URL` | — | Owner role for `mindmount-server migrate`. |
 | `MINDMOUNT_LOG_FORMAT` | — | `json` for JSON logs. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Exports traces over OTLP when set. |
 
@@ -275,7 +281,7 @@ Postgres is compressed with lz4. Suggested: `wal_compression = lz4`, a Postgres 
 compresses full-page images in the write-ahead log.
 
 1. **Database roles.** Run migrations as an owner role:
-   `mindmount migrate --database-url postgres://owner@…`. The migration creates the
+   `mindmount-server migrate --database-url postgres://owner@…`. The migration creates the
    `mindmount_app` group role. The server connects as a separate login role that is a member
    of it and does *not* own the tables. Row-level security is enabled but not forced, so a
    table owner (or a `BYPASSRLS` role, or a superuser) bypasses it, and tenant isolation then
@@ -307,7 +313,7 @@ compresses full-page images in the write-ahead log.
 
 3. **Object storage.** S3-compatible bucket; credentials come from the standard AWS chain
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
-   `mindmount migrate --database-url … --s3-lifecycle --config mindmount.toml`.
+   `mindmount-server migrate --database-url … --s3-lifecycle --config mindmount.toml`.
 
 4. **Background jobs** (blob sweeps, snapshot retention) run inside `serve`. There are two:
    `maintenance` (snapshot retention, unreferenced-blob sweep, idempotency-key prune, every
@@ -327,11 +333,11 @@ compresses full-page images in the write-ahead log.
    runs overlap until the first ends. Every job is safe to run twice at once. Set those
    timeouts longer than the longest job run, or accept the overlap.
 
-5. **Several instances.** Run two or more `mindmount serve` behind a load balancer on one
+5. **Several instances.** Run two or more `mindmount-server serve` behind a load balancer on one
    Postgres database and one bucket; no instance keeps state another needs, and a tenant
    settings change is seen by every instance at once.
    - Use the same config and the same JWT issuers on every instance.
-   - Run `mindmount migrate` once, connected directly to Postgres, before starting new code.
+   - Run `mindmount-server migrate` once, connected directly to Postgres, before starting new code.
      `serve` never migrates.
    - Limits are per instance. **Connections:** N × `limits.db_max_connections`, plus room for
      `migrate` and admin sessions, must stay at or below Postgres `max_connections`;
@@ -395,15 +401,15 @@ flip between runs from about 3 ms to about 12.5 ms.
 
 `mindmount mount` shows a tenant's files (or one subtree of them) as a folder, so programs
 that only know how to read and write files can work on mindmount. It is Linux only (FUSE)
-and is built with `--features mount` (the `Dockerfile`'s `mount` target does this). It
-needs `/dev/fuse` and `fusermount3` (the `fuse3` package: `fuser` always mounts through
+and part of every Linux build of `mindmount` (the `Dockerfile`'s `mount` target holds that
+binary). It needs `/dev/fuse` and `fusermount3` (the `fuse3` package: `fuser` always mounts through
 `fusermount3`, even as root). Never run it on a macOS or Windows host; use a Linux
 container.
 
 ```
 mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only]
                [--token-file F | --token JWT] [--tenant T]
-               [--uid N --gid N] [--cache-dir D] [--config F]
+               [--uid N --gid N] [--cache-dir D] [--config F] [-q|--quiet]
 ```
 
 - `<mountpoint>`: where to mount; created if missing. A stale mount left there by a dead
@@ -428,6 +434,9 @@ mindmount mount <mountpoint> [--server URL] [--root /path] [--read-only]
   locked `mount-<random>/` folder and removes only the marked folders that crashed mounts
   left behind, never anything else.
 - `--config`: a TOML file with tuning settings (see [Mount settings](#mount-settings)).
+- `-q` / `--quiet` (`MINDMOUNT_QUIET`, which takes true/false, 1/0, yes/no or on/off): hide the
+  mount's start, stop and save-report lines. The `quiet` setting in `--config` does the same;
+  `RUST_LOG` wins over all three.
 
 The mount runs in the foreground.
 
@@ -525,6 +534,7 @@ Unknown keys are an error.
 | `max_in_flight` | `64` | Requests to the server at the same time |
 | `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |
 | `rejected_names` | the list above | Name patterns (globs) refused with `EPERM` |
+| `quiet` | `false` | Hide the mount's start, stop and save-report lines |
 
 A TTL of 0 is refused: it turned `ls -l` on 20,000 entries into 100,000 requests.
 
@@ -638,13 +648,13 @@ Two assert modes:
 - **Time** (`BENCH_ASSERT_TIME=1`): a missed time target fails the run too. Times depend
   on the machine; without this flag a time miss is reported as `slow` and does not fail.
 
-`run.sh` compiles a release binary into the images. `MINDMOUNT_E2E_BINARY=<path>` uses a
-binary built elsewhere instead (a Linux build with the mount feature, for the Docker host's
-CPU). CI passes the debug binary its check job built, so CI's benchmark times are not
+`run.sh` compiles release binaries into the images. `MINDMOUNT_E2E_BINARIES=<folder>` uses the
+`mindmount` and `mindmount-server` binaries in that folder instead (a Linux build of both
+binaries, for the Docker host's CPU). CI passes the debug binaries its check job built, so CI's benchmark times are not
 comparable with the table below; only its request counts are asserted.
 
 Measured 2026-10-25 (after the final-review fixes) on an Apple M4 Pro, Docker Desktop
-29.7.2 (14 CPUs, 13.6 GiB for the VM), release builds from `docker/mount/Dockerfile` and
+29.7.2 (14 CPUs, 13.6 GiB for the VM), release builds from `docker/mount/Dockerfile` (now the `Dockerfile`'s `mount` target) and
 the server `Dockerfile`. Two full runs on fresh stacks: `run.sh --bench` (exit 0, e2e all
 green) and `BENCH_ASSERT_TIME=1 run.sh --bench` (exit 1 on the `find` and cold 50 MB
 read times). The same machine was slower that day than in earlier runs: the tree before

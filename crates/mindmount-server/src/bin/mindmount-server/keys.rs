@@ -7,8 +7,7 @@ use anyhow::{Context, bail};
 use clap::Subcommand;
 use mindmount_server::auth::dev::generate_keypair;
 
-use super::DEV_KEYS_DIR;
-
+const DEV_KEYS_DIR: &str = "./dev-keys";
 const PRIVATE_KEY_FILE: &str = "issuer.key";
 const PUBLIC_KEY_FILE: &str = "issuer.pub";
 /// The private key signs tokens for any tenant: readable by its owner only.
