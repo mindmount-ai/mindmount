@@ -42,8 +42,8 @@ English. A new internal term is added here first.
 - **Link**: an entry that points at a file or anchor elsewhere in the tenant. Access is
   checked on the target, and search follows it only if it was made with `traverse: true`.
   The mount shows links as symlinks.
-- **Lock**: mindmount has three kinds, all short-lived; it has no leases and no locks a
-  client holds across requests.
+- **Lock**: mindmount has three kinds; it has no leases and no locks a client holds across
+  requests. Path locks and mount file locks are short-lived; a job lock lasts one job run.
   - **Path lock**: each write takes a Postgres advisory lock on its path (exclusive) and on
     every folder above it (shared) for the length of its transaction, so writes, moves and
     ACL changes on the same paths happen one after another.
