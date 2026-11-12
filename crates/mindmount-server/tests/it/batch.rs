@@ -2497,6 +2497,14 @@ async fn a_clash_found_late_falls_back_per_item() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/seed.md", "x").await;
     let tenant = app.tenant_id().await;
+    let recorded_key = Uuid::new_v4();
+    let form = BatchForm::new(items_json(vec![keyed(
+        put_json("/kb/keyed.md", "keyed"),
+        recorded_key,
+    )]))
+    .part("keyed", "k");
+    let recorded = batch_answer(send_batch(app.root(), form).await).await;
+    assert_eq!(recorded.items[0].status, 201);
 
     // A concurrent writer inserts the key without committing: the batch's checks cannot see
     // it, and the batch's insert then waits on the unique index until the writer commits.
@@ -2524,19 +2532,43 @@ async fn a_clash_found_late_falls_back_per_item() {
         put_json("/kb/plain.md", "plain"),
         claimed,
         put_json("/kb/after.md", "after"),
+        delete_json("/kb/missing.md"),
+        keyed(put_json("/kb/keyed.md", "keyed"), recorded_key),
     ]))
     .part("plain", "p")
     .part("x", "x")
-    .part("after", "a");
+    .part("after", "a")
+    .part("keyed", "k");
     let (response, ()) = tokio::join!(send_batch(app.root(), form), commit_later);
 
+    let answer = batch_answer(response).await;
+    let outcomes: Vec<(u16, Option<ErrorCode>)> = answer
+        .items
+        .iter()
+        .map(|item| (item.status, item.error.as_ref().map(|error| error.code)))
+        .collect();
     assert_eq!(
-        item_outcomes(response).await,
+        outcomes,
         [
             (201, None),
             (409, Some(ErrorCode::ExternalKeyConflict)),
             (201, None),
-        ]
+            (404, Some(ErrorCode::NotFound)),
+            (201, None),
+        ],
+        "an item refused at check time and a replayed one keep their answers"
+    );
+    assert_eq!(
+        answer.items[4], recorded.items[0],
+        "replayed as first answered"
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM changes WHERE path = '/kb/keyed.md'"
+        )
+        .await,
+        1
     );
     assert_eq!(
         count(
@@ -2687,8 +2719,9 @@ fn many_puts(paths: &[String], key: Uuid) -> BatchForm {
         })
 }
 
-/// What Postgres's shared lock table holds, as `max_locks_per_transaction ×
-/// (max_connections + max_prepared_transactions)`.
+/// A lower bound of what Postgres's shared lock table holds: `max_locks_per_transaction ×
+/// (max_connections + max_prepared_transactions)`. Postgres also counts the autovacuum and
+/// background workers and the WAL senders, so the real table is somewhat larger.
 async fn lock_table_size(admin: &sqlx::PgPool) -> i64 {
     sqlx::query_scalar(
         "SELECT current_setting('max_locks_per_transaction')::bigint
@@ -2778,4 +2811,212 @@ async fn two_npm_like_batches_fit_stock_postgres() {
         "{advisory} advisory locks in a lock table of {table}"
     );
     admin.close().await;
+}
+
+/// A batch of puts, each `(path, external key)`, with one-byte bodies.
+fn keyed_puts(items: &[(&str, Option<&str>)]) -> BatchForm {
+    let json = items
+        .iter()
+        .enumerate()
+        .map(|(index, (path, external_key))| {
+            let mut put = put_json(path, &index.to_string());
+            if let Some(external_key) = external_key {
+                put["external_key"] = (*external_key).into();
+            }
+            put
+        })
+        .collect();
+    items
+        .iter()
+        .enumerate()
+        .fold(BatchForm::new(items_json(json)), |form, (index, _)| {
+            form.part(&index.to_string(), "x")
+        })
+}
+
+/// The path holding each external key, by key.
+async fn key_paths(app: &TestApp) -> Vec<(String, String)> {
+    let tenant = app.tenant_id().await;
+    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
+    sqlx::query_as(
+        "SELECT external_key, path FROM nodes WHERE external_key IS NOT NULL ORDER BY external_key",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn an_external_key_belongs_to_one_path() {
+    let app = TestApp::spawn().await;
+    let first = keyed_puts(&[("/a.md", Some("src:1"))]);
+    assert_eq!(
+        item_statuses(send_batch(app.root(), first).await).await,
+        [201]
+    );
+
+    let elsewhere = keyed_puts(&[("/b.md", Some("src:1")), ("/c.md", None)]);
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), elsewhere).await).await,
+        [(409, Some(ErrorCode::ExternalKeyConflict)), (201, None)]
+    );
+    let again = keyed_puts(&[("/a.md", Some("src:1"))]);
+    assert_eq!(
+        item_statuses(send_batch(app.root(), again).await).await,
+        [200]
+    );
+    assert_eq!(
+        key_paths(&app).await,
+        [("src:1".to_owned(), "/a.md".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn earlier_items_free_external_keys_for_later_ones() {
+    let app = TestApp::spawn().await;
+    let seeded = keyed_puts(&[
+        ("/old.md", Some("src:old")),
+        ("/renamed.md", Some("src:before")),
+        ("/x.md", Some("src:x")),
+    ]);
+    assert_eq!(
+        item_statuses(send_batch(app.root(), seeded).await).await,
+        [201, 201, 201]
+    );
+
+    // A delete frees its file's key for a later put; a put that changes a file's key frees
+    // the old one. A put before the delete that frees its key is refused, as if sent alone.
+    let json = vec![
+        delete_json("/old.md"),
+        with_key(put_json("/new.md", "new"), "src:old"),
+        with_key(put_json("/renamed.md", "renamed"), "src:after"),
+        with_key(put_json("/took.md", "took"), "src:before"),
+        with_key(put_json("/y.md", "y"), "src:x"),
+        delete_json("/x.md"),
+    ];
+    let form = BatchForm::new(items_json(json))
+        .part("new", "n")
+        .part("renamed", "r")
+        .part("took", "t")
+        .part("y", "y");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), form).await).await,
+        [
+            (204, None),
+            (201, None),
+            (200, None),
+            (201, None),
+            (409, Some(ErrorCode::ExternalKeyConflict)),
+            (204, None),
+        ]
+    );
+    let expected: Vec<(String, String)> = [
+        ("src:after", "/renamed.md"),
+        ("src:before", "/took.md"),
+        ("src:old", "/new.md"),
+    ]
+    .iter()
+    .map(|(key, path)| ((*key).to_owned(), (*path).to_owned()))
+    .collect();
+    assert_eq!(key_paths(&app).await, expected);
+}
+
+fn with_key(mut put: serde_json::Value, external_key: &str) -> serde_json::Value {
+    put["external_key"] = external_key.into();
+    put
+}
+
+#[tokio::test]
+async fn two_items_with_one_key_refuse_the_later() {
+    let app = TestApp::spawn().await;
+    let key = Uuid::new_v4();
+    let form = BatchForm::new(items_json(vec![
+        keyed(put_json("/a.md", "a"), key),
+        keyed(put_json("/b.md", "b"), key),
+    ]))
+    .part("a", "a")
+    .part("b", "b");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), form).await).await,
+        [(201, None), (412, Some(ErrorCode::VersionConflict))]
+    );
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM nodes WHERE path = '/b.md'").await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_key_used_for_another_operation_or_path_is_refused() {
+    let app = TestApp::spawn().await;
+    let (batch_key, put_key) = (Uuid::new_v4(), Uuid::new_v4());
+    let form =
+        BatchForm::new(items_json(vec![keyed(put_json("/a.md", "a"), batch_key)])).part("a", "a");
+    assert_eq!(
+        item_statuses(send_batch(app.root(), form).await).await,
+        [201]
+    );
+    let put = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/p.md"))
+        .header(IDEMPOTENCY_KEY_HEADER, put_key.to_string())
+        .body("p")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 201);
+
+    let form = BatchForm::new(items_json(vec![
+        keyed(put_json("/b.md", "b"), batch_key),
+        keyed(delete_json("/a.md"), batch_key),
+        keyed(put_json("/q.md", "q"), put_key),
+        keyed(delete_json("/p.md"), put_key),
+    ]))
+    .part("b", "b")
+    .part("q", "q");
+    let refused = (412, Some(ErrorCode::VersionConflict));
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), form).await).await,
+        [refused, refused, refused, refused]
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM nodes WHERE path IN ('/a.md', '/p.md', '/b.md', '/q.md')"
+        )
+        .await,
+        2
+    );
+}
+
+/// As `PUT` does, a put checks its precondition before the nodes below a new path: an
+/// `if_match` on a free path is 412 even when an unreadable node sits below it.
+#[tokio::test]
+async fn a_precondition_answers_before_hidden_nodes_below() {
+    let app = TestApp::spawn().await;
+    let other = app.root().seed_text("/other.md", "o").await;
+    app.root().seed_text("/d.md/hidden-below", "x").await;
+    app.db_make_carrier("/d.md/hidden-below", &[("user", "bob", true, true)])
+        .await;
+    let mut conditional = put_json("/d.md", "d");
+    conditional["if_match"] = serde_json::to_value(other.etag.unwrap()).unwrap();
+    let form = BatchForm::new(items_json(vec![conditional])).part("d", "d");
+    assert_eq!(
+        item_outcomes(send_batch(app.user("alice"), form).await).await,
+        [(412, Some(ErrorCode::VersionConflict))]
+    );
+    let single = app
+        .user("alice")
+        .request(Method::PUT, &Actor::file_url("/d.md"))
+        .header("if-match", other_etag_header(&app).await)
+        .body("d")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(single.status(), 412, "the single PUT answers the same");
+}
+
+async fn other_etag_header(app: &TestApp) -> String {
+    let entry: EntryMeta = app.root().stat("/other.md").await.json().await.unwrap();
+    entry.etag.unwrap().as_str().to_owned()
 }

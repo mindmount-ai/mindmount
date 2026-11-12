@@ -430,9 +430,9 @@ impl ItemCheck<'_, '_, '_> {
         }
     }
 
-    /// `PUT`'s checks: the headers, the route and write access, the folder in the way, the
-    /// inline limit (a batch never touches object storage), then the recorded key, the
-    /// precondition and the keys.
+    /// `PUT`'s checks in its order: the headers, the route and write access, the inline limit
+    /// (a batch never touches object storage), then the recorded key, the precondition, the
+    /// nodes below a new path and the keys.
     async fn put<'a>(
         &mut self,
         conn: &mut PgConnection,
@@ -450,7 +450,6 @@ impl ItemCheck<'_, '_, '_> {
         }
         let below = self.prefetched.below.get(resolved.physical.as_str());
         self.access.check_file_write(conn, resolved, below).await?;
-        reject_nodes_below(resolved, below, &self.prefetched.readable)?;
         let inline_max_bytes = self.rules.inline_max_bytes;
         if body.len() > inline_max_bytes {
             return Err(AppError::too_large(format!(
@@ -462,7 +461,9 @@ impl ItemCheck<'_, '_, '_> {
             return Ok(Checking::Answered(Ok(done)));
         }
         let existing = self.existing_file(resolved)?;
+        // As `write_locked`: the precondition before the nodes below a new path.
         precondition.check(existing)?;
+        reject_nodes_below(resolved, below, &self.prefetched.readable)?;
         let external_key = put.external_key.as_deref();
         self.ledger.check(
             &self.prefetched.recorded,
