@@ -31,16 +31,22 @@ use crate::store::write::{WriteKind, WriteRequest, write_and_remember};
 /// The only `if_none_match` a put takes: the file must not exist.
 const ANY_ETAG: &str = "*";
 
-/// Refuses a batch whose shape is wrong, before any database work: the item count, the body
-/// parts against the puts that name them, the preconditions, and the paths (the root, the
-/// same path twice, a path at or above another item's). The byte cap is checked while the
-/// parts are read.
-pub fn check_batch_shape(items: &[BatchItem], bodies: &HashMap<String, Bytes>) -> AppResult<()> {
-    if items.len() > BATCH_MAX_ITEMS {
+/// `too_large` for more items than one batch may carry; checked as soon as the item list is
+/// read, before any body part.
+pub fn check_item_count(count: usize) -> AppResult<()> {
+    if count > BATCH_MAX_ITEMS {
         return Err(AppError::too_large(format!(
             "at most {BATCH_MAX_ITEMS} items per batch"
         )));
     }
+    Ok(())
+}
+
+/// Refuses a batch whose shape is wrong, before any database work: the body parts against
+/// the puts that name them, the preconditions, and the paths (the root, the same path twice,
+/// a path at or above another item's). The item count (`check_item_count`) and the byte cap
+/// are checked while the request is read.
+pub fn check_batch_shape(items: &[BatchItem], bodies: &HashMap<String, Bytes>) -> AppResult<()> {
     if items.is_empty() {
         return Err(AppError::invalid_request("items must not be empty"));
     }
@@ -381,9 +387,45 @@ impl LockTarget for LockItems<'_> {
             .collect();
         let shared: Vec<FsPath> = exclusive.iter().flat_map(FsPath::ancestors).collect();
         lock_paths(conn, tenant, &exclusive, &shared).await?;
-        let locked = self.resolve_all(conn, tenant, max_hops).await?;
+        let mut locked = self.resolve_all(conn, tenant, max_hops).await?;
         let unchanged = physical_paths(&locked) == physical_paths(&first);
-        Ok(unchanged.then_some(locked))
+        if !unchanged {
+            return Ok(None);
+        }
+        refuse_link_clashes(&mut locked);
+        Ok(Some(locked))
+    }
+}
+
+/// Links can make two items reach one file, or nest physically, although their requested
+/// paths do not (`/l` and `/a.md` with `/l -> /a.md`; `/a/x` and `/l/x/y.md` with
+/// `/l -> /a`). Each item runs from the resolve made before any item ran, so the later item
+/// of such a pair gets its own error and the earlier one runs alone.
+fn refuse_link_clashes(resolved: &mut [AppResult<Resolved>]) {
+    let mut reached: HashSet<FsPath> = HashSet::new();
+    let mut above_reached: HashSet<FsPath> = HashSet::new();
+    for item in resolved.iter_mut() {
+        let Ok(r) = item else {
+            continue;
+        };
+        let clash = if reached.contains(&r.physical) {
+            Some(AppError::invalid_request(
+                "two items resolve to the same file",
+            ))
+        } else if above_reached.contains(&r.physical)
+            || r.physical.ancestors().iter().any(|a| reached.contains(a))
+        {
+            Some(AppError::is_a_directory(&r.requested))
+        } else {
+            None
+        };
+        match clash {
+            Some(error) => *item = Err(error),
+            None => {
+                above_reached.extend(r.physical.ancestors());
+                reached.insert(r.physical.clone());
+            }
+        }
     }
 }
 

@@ -1996,3 +1996,77 @@ async fn a_valid_batch_is_accepted() {
     );
     assert_eq!(app.root().get_file("/old.md").await.status(), 404);
 }
+
+/// The statuses and error codes a batch answered, item by item.
+async fn item_outcomes(response: reqwest::Response) -> Vec<(u16, Option<ErrorCode>)> {
+    assert_eq!(response.status(), 200);
+    let answer: mindmount_proto::api::BatchResponse = response.json().await.unwrap();
+    answer
+        .items
+        .iter()
+        .map(|item| (item.status, item.error.as_ref().map(|error| error.code)))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_delete_and_a_put_through_a_link_to_the_same_file_refuse_the_later() {
+    let app = TestApp::spawn().await;
+    app.root().seed_text("/a.md", "a").await;
+    app.db_insert_link("/l", "/a.md", true).await;
+    let form = BatchForm::new(items_json(vec![delete_json("/a.md"), put_json("/l", "n")]))
+        .part("n", "new");
+    let outcomes = item_outcomes(send_batch(app.root(), form).await).await;
+    assert_eq!(
+        outcomes,
+        [(204, None), (400, Some(ErrorCode::InvalidRequest))]
+    );
+    assert_eq!(app.root().get_file("/a.md").await.status(), 404);
+}
+
+#[tokio::test]
+async fn two_puts_that_reach_one_new_file_refuse_the_later() {
+    let app = TestApp::spawn().await;
+    app.db_insert_anchor("/dir").await;
+    app.db_insert_link("/l", "/dir", true).await;
+    let form = BatchForm::new(items_json(vec![
+        put_json("/dir/x.md", "first"),
+        put_json("/l/x.md", "second"),
+    ]))
+    .part("first", "first")
+    .part("second", "second");
+    let outcomes = item_outcomes(send_batch(app.root(), form).await).await;
+    assert_eq!(
+        outcomes,
+        [(201, None), (400, Some(ErrorCode::InvalidRequest))]
+    );
+    assert_eq!(
+        app.root().get_file("/dir/x.md").await.text().await.unwrap(),
+        "first"
+    );
+}
+
+#[tokio::test]
+async fn two_puts_that_nest_through_a_link_refuse_the_later() {
+    let app = TestApp::spawn().await;
+    app.db_insert_anchor("/dir").await;
+    app.db_insert_link("/l", "/dir", true).await;
+    let form = BatchForm::new(items_json(vec![
+        put_json("/dir/x", "file"),
+        put_json("/l/x/y.md", "below"),
+    ]))
+    .part("file", "file")
+    .part("below", "below");
+    let outcomes = item_outcomes(send_batch(app.root(), form).await).await;
+    assert_eq!(
+        outcomes,
+        [(201, None), (409, Some(ErrorCode::IsADirectory))]
+    );
+    assert_eq!(
+        count(
+            &app,
+            "SELECT count(*) FROM nodes WHERE path LIKE '/dir/x/%'"
+        )
+        .await,
+        0
+    );
+}

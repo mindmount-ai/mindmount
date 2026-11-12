@@ -22,7 +22,7 @@ use crate::openapi::error_responses::{
 use crate::openapi::params::ContextHeader;
 use crate::store::access::check_requested_path;
 use crate::store::batch::{
-    ItemDone, check_batch_shape, lookup, read_batch, run_batch, write_batch,
+    ItemDone, check_batch_shape, check_item_count, lookup, read_batch, run_batch, write_batch,
 };
 
 /// The name of the part that holds the batch's item list, sent first.
@@ -65,8 +65,10 @@ pub struct BatchRequestForm {
     body: Option<Vec<u8>>,
 }
 
-/// The item list and the body parts by name. The `items` part comes first; the put bodies
-/// are summed while they are read, and reading stops at `BATCH_MAX_BYTES`.
+/// The item list and the body parts by name. The `items` part comes first, and a list over
+/// the item cap is refused before any body part is read; the put bodies are summed while
+/// they are read, and reading stops at `BATCH_MAX_BYTES`. A part's content type and file
+/// name are not checked: a part is known by its name alone.
 async fn read_batch_request(
     mut multipart: Multipart,
 ) -> AppResult<(Vec<BatchItem>, HashMap<String, Bytes>)> {
@@ -83,6 +85,7 @@ async fn read_batch_request(
             ));
         }
     };
+    check_item_count(items.len())?;
     let mut bodies = HashMap::new();
     let mut total = 0usize;
     while let Some(mut field) = multipart.next_field().await.map_err(multipart_error)? {

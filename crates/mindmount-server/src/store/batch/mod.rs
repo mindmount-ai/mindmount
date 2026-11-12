@@ -9,7 +9,7 @@ mod write;
 
 pub use lookup::lookup;
 pub use read::read_batch;
-pub use run::{BatchRun, ItemDone, check_batch_shape, run_batch};
+pub use run::{BatchRun, ItemDone, check_batch_shape, check_item_count, run_batch};
 pub use write::write_batch;
 
 /// The lowest index whose path is an ancestor of another path in `paths`: writing a file

@@ -263,7 +263,9 @@ pub struct BatchItems {
 }
 
 /// One item's answer: the status the single-file route would give, with its entry (a put)
-/// or its error body.
+/// or its error body. Unlike the rule above for responses, an empty `entry` or `error` is
+/// left out rather than sent as `null`, as the batch's documented answer shows
+/// (`{"status": 204}`).
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BatchItemResult {
