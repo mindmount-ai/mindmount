@@ -35,6 +35,11 @@ READY_URL=http://mindmount:7070/ready
 READY_LIMIT_SECONDS=120
 READY_BACKOFF_CAP_MS=2000
 REQUEST_POLL_SECONDS=1
+# Every `up --wait`: a container that keeps running but never turns healthy (a mount that never
+# mounts) fails the set-up instead of hanging the run. A remount needs at most the mount's stop
+# grace period (30 s) plus its health check's start period (120 s), and must answer within the
+# 300 s the suite waits, so the suite reads "failed" rather than timing out itself.
+WAIT_TIMEOUT_SECONDS=240
 
 compose_files=(-f "$here/docker-compose.yaml")
 run_dir=""
@@ -135,7 +140,7 @@ build_images() {
 # Everything but the server and the mount, which reset_database and recreate_mount start.
 start_stack() {
   docker volume create "$NPM_CACHE_VOLUME" > /dev/null {LOCK_FD}>&-
-  compose up -d --no-build --wait postgres s3 toxiproxy runner
+  compose up -d --no-build --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" postgres s3 toxiproxy runner
 }
 
 # A new Postgres with a new data volume, migrated, the server's login role, and the server
@@ -146,7 +151,7 @@ reset_database() {
   echo "== fresh database"
   compose stop mindmount mount
   compose rm --stop --force --volumes postgres
-  compose up -d --no-deps --wait postgres
+  compose up -d --no-deps --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" postgres
   compose run --rm -T migrate
   psql_owner -c "CREATE ROLE mindmount_server LOGIN PASSWORD 'bench' IN ROLE mindmount_app"
   [[ $server_blobs != real ]] || real_s3_used=true
@@ -179,7 +184,7 @@ wait_until_ready() {
 
 # A fresh mount container: empty kernel caches and content cache.
 recreate_mount() {
-  compose up -d --force-recreate --no-deps --no-build --wait mount
+  compose up -d --force-recreate --no-deps --no-build --wait --wait-timeout "$WAIT_TIMEOUT_SECONDS" mount
 }
 
 # Empties the host's page cache, the only privileged action of a run. Prints ok or failed and
