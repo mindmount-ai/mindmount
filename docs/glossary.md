@@ -32,8 +32,9 @@ English. A new internal term is added here first.
 - **Implicit folder**: a folder that exists only because something is stored under it. It
   has no row of its own and disappears when its last entry goes.
 - **Inline content**: any file, text or binary, whose body ends within the tenant's inline
-  limit (256 KB by default), stored directly in Postgres instead of as a blob: text (valid
-  UTF-8 without NUL) in the `content_text` column, anything else in `content_bytes`. Only
+  limit (256 KB by default), stored directly in Postgres instead of as a blob, by the upload
+  rule: text (valid UTF-8 without NUL) in the `content_text` column, anything else in
+  `content_bytes`. Only
   text inline content is searched by server grep and returned by read-batch.
 - **Leader lock**: the advisory lock that picks which server instance runs the background
   jobs. Only the instance holding it runs sweeps and snapshot retention.
@@ -59,6 +60,9 @@ English. A new internal term is added here first.
   runs as root (an admin that ACLs do not limit).
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
+- **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
+  blob, else `content_text`. So `content_text` is the file's content only when the other
+  two are empty; otherwise it is searchable text only.
 - **Restore**: making an old snapshot of a file its current content again, as a new
   version. It needs read access to the snapshot and write access at the destination.
 - **Retention**: how long snapshots are kept, a tenant setting: keep snapshots for N days,
@@ -68,8 +72,9 @@ English. A new internal term is added here first.
   released. A save succeeds only if the file is still the version the mount last saw.
 - **Searchable text**: the text server grep searches for a file, kept in the file's
   `content_text` column. Today it is the content of a small text file; later it will also
-  be text extracted from a binary document (a docx turned into markdown). It is served as
-  the file's content only when the file has neither `content_bytes` nor a blob.
+  be text extracted from a binary document (a docx turned into markdown). By the read rule
+  it is served as the file's content only when the file has neither `content_bytes` nor a
+  blob.
 - **Snapshot**: a stored copy of a file's content at one change. Snapshots are taken only
   under anchors whose snapshot setting is on, and they are what `/v1/versions` lists and
   `restore` uses.
@@ -81,6 +86,10 @@ English. A new internal term is added here first.
   removes S3 objects left by uploads that never finished saving.
 - **Tenant settings**: per-tenant options set by an admin through `/v1/tenant/settings`,
   such as the inline limit and snapshot retention.
+- **Upload rule**: where a written body is stored. A body that ends within the tenant's
+  inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
+  `content_bytes`. A larger body goes to S3 as a blob. Restore applies it again to a
+  snapshot's bytes.
 - **Version**: a file's state after one change. The version number goes up on every write,
   edit or metadata change of the file, and the ETag names it. Example: a conditional save
   with `If-Match` on version 3 fails if someone already wrote version 4.

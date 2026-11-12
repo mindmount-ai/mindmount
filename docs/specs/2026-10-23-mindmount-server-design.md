@@ -241,9 +241,16 @@ CREATE TABLE nodes (
     CONSTRAINT nodes_link_shape CHECK (kind <> 'link' OR (target_id IS NOT NULL
            AND traverse IS NOT NULL AND snapshots IS NULL)),
     CONSTRAINT nodes_dir_shape CHECK (kind <> 'dir' OR (target_id IS NULL AND traverse IS NULL)),
-    -- strict for now; text extraction will allow content_text beside the other two
-    CONSTRAINT nodes_file_content CHECK (kind <> 'file'
-           OR num_nonnulls(content_text, content_bytes, blob_sha256) = 1),
+    CONSTRAINT nodes_file_has_content CHECK (kind <> 'file'
+           OR (num_nonnulls(content_bytes, blob_sha256) <= 1
+               AND num_nonnulls(content_text, content_bytes, blob_sha256) >= 1)),
+    -- the one check text extraction drops, to keep extracted text beside the original bytes
+    CONSTRAINT nodes_file_text_is_alone CHECK (kind <> 'file' OR content_text IS NULL
+           OR num_nonnulls(content_bytes, blob_sha256) = 0),
+    -- text that is the content has the file's size, so extracted text cannot pose as content
+    CONSTRAINT nodes_text_content_matches_size CHECK (kind <> 'file'
+           OR content_bytes IS NOT NULL OR blob_sha256 IS NOT NULL
+           OR octet_length(content_text) = size_bytes),
     CONSTRAINT nodes_link_has_no_content CHECK (kind <> 'link'
            OR num_nonnulls(content_text, content_bytes, blob_sha256) = 0),
     CONSTRAINT nodes_dir_has_no_content CHECK (kind <> 'dir'
@@ -261,7 +268,8 @@ CREATE UNIQUE INDEX ON nodes (tenant_id, external_key) WHERE external_key IS NOT
 **Read rule.** A file's bytes are `content_bytes` if set, else the blob if `blob_sha256` is
 set, else `content_text`. `content_text` is the file's searchable text: today the content of a
 small text file, later also text extracted from a binary document. It is the content only
-when `content_bytes` and `blob_sha256` are both `NULL`, and the checks must keep it so.
+when `content_bytes` and `blob_sha256` are both `NULL`, and the checks
+`nodes_file_has_content` and `nodes_text_content_matches_size` keep it so.
 
 There is deliberately no `(tenant_id, acl_node_id)` index. The VFS benchmarks showed it
 leads the planner into slow plans.
@@ -603,8 +611,9 @@ full.
 ### Edit
 
 1. Lock the row and check `if_version`.
-2. The file must be text: content in `content_text`, or a text blob of at most 5 MB, which is fetched, edited and stored again. Binary content, in Postgres or
-   S3, gives `invalid_request` ("file is not UTF-8 text").
+2. The file must be text: content in `content_text`, or a text blob of at most 5 MB, which
+   is fetched, edited and stored again. Binary content, in Postgres or S3, gives
+   `invalid_request` ("file is not UTF-8 text").
 3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
    several without `replace_all`, gives `invalid_request`.
    - The result's size is computed before replacing anything; above the edit limit (5 MB, the

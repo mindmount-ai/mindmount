@@ -74,13 +74,20 @@ ALTER TABLE snapshots
   existing check stays: exactly one of `content` or `blob_sha256`.
 - **Read rule:** a file's bytes are `content_bytes` if set, else the S3 blob if `blob_sha256` is
   set, else `content_text`.
-- **Checks on `nodes`**, named (the unnamed checks of `0001` are replaced):
-  `nodes_file_content` (a file has exactly one of `content_text`, `content_bytes`,
-  `blob_sha256`), `nodes_link_has_no_content` and `nodes_dir_has_no_content` (none of the
-  three), plus `nodes_file_shape`, `nodes_link_shape`, `nodes_dir_shape` for the other rules
-  each kind had. The content rule is strict for now; the extraction work relaxes it to allow
-  `content_text` beside the other two, and must keep "`content_text` is the content only when
-  `content_bytes` and `blob_sha256` are both `NULL`" true, since the read rule depends on it.
+- **Checks on `nodes`**, named (the unnamed checks of `0001` are replaced). The storage of a
+  file is split so the extraction work drops one narrow check and the lasting guarantees
+  stay:
+  - `nodes_file_has_content` (lasting): a file has `content_bytes` or `blob_sha256`, not
+    both, or `content_text` alone.
+  - `nodes_text_content_matches_size` (lasting): when `content_text` is the content (neither
+    `content_bytes` nor `blob_sha256`), its byte length equals `size_bytes`, so extracted
+    text cannot pose as the content.
+  - `nodes_file_text_is_alone` (dropped by the extraction work): `content_text` is never set
+    beside `content_bytes` or `blob_sha256`.
+
+  The read rule depends on the two lasting checks. `nodes_link_has_no_content` and
+  `nodes_dir_has_no_content` (none of the three) and `nodes_file_shape`, `nodes_link_shape`,
+  `nodes_dir_shape` keep the other rules each kind had.
 - Existing rows are all text, so no data changes. No index changes (`nodes_path` does not
   include the content).
 
@@ -93,8 +100,10 @@ The server design spec states the requirement.
 - Text (valid UTF-8 and no NUL byte, tested once on the buffered bytes) goes to
   `content_text`; anything else to `content_bytes`. An empty body is text.
 - A body over the limit goes to S3, as today.
-- `Stored::Inline(String)` becomes `Stored::Inline { bytes: Bytes, is_text: bool }`; the writer
-  maps it to the right column.
+- `Stored::Inline(String)` becomes two variants, `Stored::Text(String)` and
+  `Stored::Bytes(Bytes)`, built once by `Stored::inline` (the upload rule); the writer maps
+  each to its column without checking again. Restore builds its variant with the same
+  helper.
 - A write that changes the file sets the other two storage columns to `NULL` in the same
   statement (text to binary clears `content_text`, binary to text clears `content_bytes`,
   either to S3 clears both). This also keeps future extracted text from going stale.
@@ -122,7 +131,7 @@ column and clears the other two.
 | Append | Current bytes plus new bytes go through the upload rule. Past the limit the file moves to S3, as text does today. |
 | Edit | Text only. `read_text` reads `content_bytes, content_text`; a row with `content_bytes` gets the error a binary S3 file gets today, "file is not UTF-8 text". |
 | Batch write (`POST /v1/write-batch`) | Stays text-only (its JSON `content` is a string). Rows are saved in `content_text`, with `content_bytes` and `blob_sha256` `NULL`. Binary batch items belong to the batch-write work in the speed initiative. |
-| Batch read (`POST /v1/read-batch`) | Returns `content` for rows with `content_text` only; a small binary file answers like a file in S3, with its meta only. |
+| Batch read (`POST /v1/read-batch`) | Returns `content` only for a file whose content is text by the read rule (`TEXT_CONTENT_SQL`: `content_text` when `content_bytes` and `blob_sha256` are both `NULL`), never searchable text beside other content; a small binary file answers like a file in S3, with its meta only. |
 | Versions (`snapshots`, `store/audit.rs`, `store/history.rs`) | A version stores the bytes in `snapshots.content` (a text version stores its UTF-8 bytes); restore decides again with the upload rule whether they are text and writes `content_text` or `content_bytes`; reading a version serves bytes. |
 | Audit log (`changes`) | Unchanged: hash and size only. |
 | Clients (CLI, mount, HTTP client) | No change; the wire format is the same, apart from the grep field below. |
@@ -143,9 +152,10 @@ column and clears the other two.
 **Future extraction (not built here).** Text extracted from documents must not depend on where
 the document's bytes are stored (a 3 MB docx is in S3, a 40 KB one in Postgres). A background
 job writes it into `nodes.content_text`, only `WHERE content_sha256` still matches the content
-it was extracted from, so a newer write is never overwritten with stale text. The strict
-`nodes_file_content` check is relaxed then to allow `content_text` beside `content_bytes` or
-`blob_sha256`; the read rule keeps serving the original bytes. `SEARCHABLE_TEXT_SQL` does not
+it was extracted from, so a newer write is never overwritten with stale text. It drops
+`nodes_file_text_is_alone` then, to allow `content_text` beside `content_bytes` or
+`blob_sha256`; `nodes_file_has_content` and `nodes_text_content_matches_size` stay, and the
+read rule keeps serving the original bytes. `SEARCHABLE_TEXT_SQL` does not
 change. A match in `report.docx` returns that path with lines of the extracted text.
 
 ## Error handling
@@ -176,8 +186,9 @@ body one byte over the limit goes to S3.
   time.
 - Read-batch leaves out binary content; an empty file is text.
 - Settings validation uses the new names and the 1 MiB ceiling.
-- The checks refuse a file with two of the three storage columns set (each pair) or none, and
-  a link or anchor with `content_text` or `content_bytes`. `nodes.content_text`,
+- The checks refuse a file with two of the three storage columns set (each pair) or none, a
+  text-only file whose `size_bytes` differs from its text's byte length, and a link or anchor
+  with `content_text` or `content_bytes`. `nodes.content_text`,
   `nodes.content_bytes` and `snapshots.content` are lz4 in every partition.
 
 **Other binaries:** `cargo test -p mindmount-server --test query_plans` (the grep query still
@@ -192,7 +203,7 @@ before the PR.
 - `docs/specs/2026-10-23-mindmount-server-design.md`: storage section (small files of any
   content in Postgres, lz4, the two columns and the read rule) and the Postgres requirement
   (17+, built with lz4).
-- `docs/glossary.md`: "Inline content" and "Searchable text".
+- `docs/glossary.md`: "Inline content", "Read rule", "Searchable text" and "Upload rule".
 - `README.md`: tenant settings names and meaning.
 - `mindmount.example.toml`: the renamed settings.
 - Operator note: suggest `wal_compression = lz4` (compresses full-page images in the
