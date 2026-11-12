@@ -505,6 +505,7 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
    Postgres with lz4), whatever its content; `content_is_text` records whether it is valid
    UTF-8 without a NUL byte. Otherwise it starts an S3 multipart upload, sends the
    buffered prefix, and keeps streaming.
+   Design: `docs/specs/2026-11-12-small-files-in-postgres.md`.
 2. **Hash while uploading.** Every chunk updates an incremental SHA-256 and fills an
    8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two parts
    are in flight.

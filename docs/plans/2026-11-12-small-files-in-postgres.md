@@ -12,7 +12,7 @@
 
 **Tech Stack:** Rust 2024, axum, sqlx (Postgres 17), testcontainers via `mindmount-testkit` (Postgres `17-alpine`, RustFS), utoipa.
 
-**Spec:** GitHub issue #37, "Small files in Postgres, whatever their content" (`gh issue view 37`). Read it with this plan. Repo rules: `AGENTS.md`. Terms: `docs/glossary.md`.
+**Spec:** GitHub issue #37, "Small files in Postgres, whatever their content" (`gh issue view 37`), copied to `docs/specs/2026-11-12-small-files-in-postgres.md`. Read it with this plan. Repo rules: `AGENTS.md`. Terms: `docs/glossary.md`.
 
 ## Adaptations to the spec
 
