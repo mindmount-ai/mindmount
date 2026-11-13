@@ -166,10 +166,12 @@ async fn a_file_replaced_by_a_folder_gets_a_new_inode_and_its_handle_keeps_readi
 }
 
 const SHORT_NEGATIVE_TTL: Duration = Duration::from_millis(300);
+/// Far longer than the lookups take, even on a slow box: the note never ends mid-test.
+const LONG_NEGATIVE_TTL: Duration = Duration::from_secs(60);
 
 #[tokio::test]
 async fn lookups_in_a_new_folder_send_no_stat() {
-    let h = Harness::new().await;
+    let h = Harness::with_config(|c| c.negative_ttl = LONG_NEGATIVE_TTL).await;
     let dir = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
     let made = Instant::now();
     let before = h.counts();
@@ -180,7 +182,7 @@ async fn lookups_in_a_new_folder_send_no_stat() {
             panic!("a name nobody has must be not found");
         };
         assert!(!cache_for.is_zero());
-        assert!(cache_for <= Duration::from_secs(1).saturating_sub(since_mkdir));
+        assert!(cache_for <= LONG_NEGATIVE_TTL.saturating_sub(since_mkdir));
     }
     assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
 }
