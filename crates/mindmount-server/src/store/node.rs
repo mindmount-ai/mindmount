@@ -182,6 +182,37 @@ impl NodeRow {
     }
 }
 
+/// A node row for unit tests, with placeholder values for everything a test does not set.
+#[cfg(test)]
+pub(crate) fn test_node(
+    path: &str,
+    kind: NodeKind,
+    carrier_id: CarrierId,
+    snapshots: SnapshotPolicy,
+) -> NodeRow {
+    NodeRow {
+        id: NodeId::new_v4(),
+        path: FsPath::parse(path).unwrap(),
+        kind,
+        target_id: None,
+        target: None,
+        traverse: None,
+        carrier_id,
+        external_key: None,
+        blob_sha256: None,
+        content_sha256: None,
+        size_bytes: None,
+        media_type: None,
+        version: Version::new(1),
+        snapshots,
+        metadata: serde_json::Value::Null,
+        created_by: "t".into(),
+        modified_by: "t".into(),
+        created_at: Utc::now(),
+        modified_at: Utc::now(),
+    }
+}
+
 /// A `SELECT` of `NODE_COLUMNS` over the tenant's (`$1`) nodes. `condition` follows the tenant
 /// filter and may end with `ORDER BY` or `LIMIT`.
 pub(crate) fn select_nodes(condition: &str) -> String {

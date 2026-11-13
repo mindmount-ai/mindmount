@@ -82,7 +82,7 @@ impl From<Vec<CarrierId>> for CarrierIds {
 pub const OUTSIDE_PATHS: &str = "path is outside the token's allowed paths";
 
 /// Entries that apply to the caller: their user, any of their groups, or the whole tenant.
-fn principal_match(user_param: usize, groups_param: usize) -> String {
+pub(crate) fn principal_match(user_param: usize, groups_param: usize) -> String {
     format!(
         "((principal_type = 'user' AND principal_id = ${user_param}) \
          OR (principal_type = 'group' AND principal_id = ANY(${groups_param})) \
@@ -367,12 +367,7 @@ impl<'a> Access<'a> {
         need: Need,
     ) -> AppResult<Perm> {
         let perm = self.perm(conn, resolved.carrier_id).await?;
-        if !perm.read {
-            return Err(AppError::not_found(&resolved.requested));
-        }
-        if need == Need::Write && !perm.write {
-            return Err(AppError::forbidden("no write access"));
-        }
+        carrier_allows(resolved, perm, need)?;
         Ok(perm)
     }
 
@@ -392,18 +387,25 @@ impl<'a> Access<'a> {
     ) -> AppResult<Option<Perm>> {
         self.check_route(conn, resolved).await?;
         let perm = self.perm(conn, resolved.carrier_id).await?;
-        if resolved.node.is_some() && perm.read {
-            return Ok(Some(perm));
-        }
-        let readable = self.readable(conn).await?;
-        let physical = &resolved.physical;
-        if !has_readable_descendant(conn, self.tenant, physical, &readable).await? {
+        let readable_below = self.readable_below_if_needed(conn, resolved, perm).await?;
+        folder_perm(resolved, perm, readable_below)
+    }
+
+    /// Whether something readable lies below the path, looked up only when the folder rule
+    /// needs it (`folder_needs_look_below`).
+    async fn readable_below_if_needed(
+        &mut self,
+        conn: &mut PgConnection,
+        resolved: &Resolved,
+        perm: Perm,
+    ) -> AppResult<Option<bool>> {
+        if !folder_needs_look_below(resolved, perm) {
             return Ok(None);
         }
-        Ok(Some(Perm {
-            read: perm.read,
-            write: perm.read && perm.write,
-        }))
+        let readable = self.readable(conn).await?;
+        let below =
+            has_readable_descendant(conn, self.tenant, &resolved.physical, &readable).await?;
+        Ok(Some(below))
     }
 
     /// The shared rule for a path that may hold a file, a link or a folder: a file or link
@@ -415,18 +417,13 @@ impl<'a> Access<'a> {
         resolved: &'r Resolved,
         need: Need,
     ) -> AppResult<Target<'r>> {
-        if let Some(node) = resolved
-            .node
-            .as_ref()
-            .filter(|node| node.kind != NodeKind::Dir)
-        {
-            let perm = self.check(conn, resolved, need).await?;
-            return Ok(Target::Entry(node, perm));
-        }
-        Ok(match self.folder_visibility(conn, resolved).await? {
-            Some(perm) => Target::Folder(perm),
-            None => Target::Hidden,
-        })
+        self.check_route(conn, resolved).await?;
+        let perm = self.perm(conn, resolved.carrier_id).await?;
+        let readable_below = match entry_node(resolved) {
+            Some(_) => None,
+            None => self.readable_below_if_needed(conn, resolved, perm).await?,
+        };
+        decide_target(resolved, perm, readable_below, need)
     }
 
     /// The answer for a structural error caused by `obstruction`, decided in `check_route`'s
@@ -609,6 +606,69 @@ impl<'a> Access<'a> {
     }
 }
 
+/// The file or link at the path, which `classify_target` answers as an entry.
+fn entry_node(resolved: &Resolved) -> Option<&NodeRow> {
+    resolved
+        .node
+        .as_ref()
+        .filter(|node| node.kind != NodeKind::Dir)
+}
+
+/// The caller's permission on the path's carrier must allow `need`: no read is `not_found`
+/// (the node stays hidden), read without the write a write needs is `forbidden`.
+fn carrier_allows(resolved: &Resolved, perm: Perm, need: Need) -> AppResult<()> {
+    if !perm.read {
+        return Err(AppError::not_found(&resolved.requested));
+    }
+    if need == Need::Write && !perm.write {
+        return Err(AppError::forbidden("no write access"));
+    }
+    Ok(())
+}
+
+/// Only a folder without a row the caller can read depends on what lies below it.
+fn folder_needs_look_below(resolved: &Resolved, perm: Perm) -> bool {
+    resolved.node.is_none() || !perm.read
+}
+
+/// The folder rule of `Access::folder_visibility`, on what was already looked up.
+/// `readable_below` may be `None` only when `folder_needs_look_below` is false.
+fn folder_perm(
+    resolved: &Resolved,
+    perm: Perm,
+    readable_below: Option<bool>,
+) -> AppResult<Option<Perm>> {
+    if !folder_needs_look_below(resolved, perm) {
+        return Ok(Some(perm));
+    }
+    let readable_below = readable_below
+        .ok_or_else(|| AppError::internal("folder visibility decided without looking below"))?;
+    Ok(readable_below.then_some(Perm {
+        read: perm.read,
+        write: perm.read && perm.write,
+    }))
+}
+
+/// `Access::classify_target`'s decision, once the route is checked and the caller's
+/// permission on the carrier (`perm`) and, where the folder rule needs it, whether something
+/// readable lies below the path (`readable_below`) are known. Pure, so that a caller that
+/// loaded them in one query decides exactly as `classify_target` does.
+pub(crate) fn decide_target<'r>(
+    resolved: &'r Resolved,
+    perm: Perm,
+    readable_below: Option<bool>,
+    need: Need,
+) -> AppResult<Target<'r>> {
+    if let Some(node) = entry_node(resolved) {
+        carrier_allows(resolved, perm, need)?;
+        return Ok(Target::Entry(node, perm));
+    }
+    Ok(match folder_perm(resolved, perm, readable_below)? {
+        Some(perm) => Target::Folder(perm),
+        None => Target::Hidden,
+    })
+}
+
 /// What a caller who named a path directly may learn is there.
 pub enum Target<'a> {
     /// A file or link, with the needed access on its carrier.
@@ -647,9 +707,98 @@ pub async fn readable_carrier_ids(
 
 #[cfg(test)]
 mod tests {
+    use mindmount_proto::error::ErrorCode;
     use uuid::Uuid;
 
     use super::*;
+    use crate::store::node::{SnapshotPolicy, test_node};
+
+    const READ_WRITE: Perm = Perm {
+        read: true,
+        write: true,
+    };
+    const NONE: Perm = Perm {
+        read: false,
+        write: false,
+    };
+
+    fn resolved(path: &str, node: Option<NodeKind>) -> Resolved {
+        let carrier_id = CarrierId::new_v4();
+        Resolved {
+            requested: FsPath::parse(path).unwrap(),
+            physical: FsPath::parse(path).unwrap(),
+            node: node.map(|kind| test_node(path, kind, carrier_id, SnapshotPolicy::Inherit)),
+            carrier_id,
+            keeps_snapshots: false,
+            traversed_links: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_file_needs_read_on_its_carrier() {
+        let file = resolved("/f.md", Some(NodeKind::File));
+        assert!(matches!(
+            decide_target(&file, READ_WRITE, None, Need::Read),
+            Ok(Target::Entry(_, READ_WRITE))
+        ));
+        let Err(hidden) = decide_target(&file, NONE, Some(true), Need::Read) else {
+            panic!("an unreadable file is not found");
+        };
+        assert_eq!(hidden.code, ErrorCode::NotFound);
+        let read_only = Perm {
+            read: true,
+            write: false,
+        };
+        let Err(refused) = decide_target(&file, read_only, None, Need::Write) else {
+            panic!("a write needs write access");
+        };
+        assert_eq!(refused.code, ErrorCode::Forbidden);
+    }
+
+    #[test]
+    fn a_readable_folder_row_needs_no_look_below() {
+        let anchor = resolved("/team", Some(NodeKind::Dir));
+        assert!(!folder_needs_look_below(&anchor, READ_WRITE));
+        assert!(matches!(
+            decide_target(&anchor, READ_WRITE, None, Need::Read),
+            Ok(Target::Folder(READ_WRITE))
+        ));
+    }
+
+    #[test]
+    fn a_missing_path_is_a_folder_only_with_something_readable_below() {
+        let missing = resolved("/docs/x", None);
+        assert!(folder_needs_look_below(&missing, READ_WRITE));
+        assert!(matches!(
+            decide_target(&missing, READ_WRITE, Some(true), Need::Read),
+            Ok(Target::Folder(READ_WRITE))
+        ));
+        assert!(matches!(
+            decide_target(&missing, READ_WRITE, Some(false), Need::Read),
+            Ok(Target::Hidden)
+        ));
+        assert!(
+            decide_target(&missing, READ_WRITE, None, Need::Read).is_err(),
+            "never decided without the look below"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_anchor_shows_as_an_implicit_folder_without_write() {
+        let anchor = resolved("/locked", Some(NodeKind::Dir));
+        let write_only = Perm {
+            read: false,
+            write: true,
+        };
+        assert!(matches!(
+            decide_target(&anchor, write_only, Some(true), Need::Read),
+            Ok(Target::Folder(NONE))
+        ));
+        assert!(matches!(
+            decide_target(&anchor, write_only, Some(false), Need::Read),
+            Ok(Target::Hidden)
+        ));
+    }
 
     /// The ids come from `SELECT DISTINCT` in no particular order; membership must not depend
     /// on it.

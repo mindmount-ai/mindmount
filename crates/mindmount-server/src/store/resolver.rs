@@ -178,6 +178,30 @@ fn evaluate_chain(
     })
 }
 
+/// `resolve`'s first hop over the already-loaded rows of `requested`'s chain, for callers
+/// that loaded them with more in one query. `None` when a link on the way must be followed:
+/// the caller then runs `resolve`, which loads each hop.
+pub fn resolve_loaded(
+    requested: &FsPath,
+    mut rows: HashMap<FsPath, NodeRow>,
+    follow_final: FollowFinal,
+) -> AppResult<Option<Resolved>> {
+    match evaluate_chain(requested, requested, &[], &rows, follow_final)? {
+        ChainOutcome::Follow { .. } => Ok(None),
+        ChainOutcome::Done {
+            carrier_id,
+            keeps_snapshots,
+        } => Ok(Some(Resolved {
+            requested: requested.clone(),
+            physical: requested.clone(),
+            node: rows.remove(requested),
+            carrier_id,
+            keeps_snapshots,
+            traversed_links: Vec::new(),
+        })),
+    }
+}
+
 /// One query per hop: load every ancestor row, follow the first link on the way down,
 /// reject file ancestors, and pick the nearest carrier and snapshot policy.
 pub async fn resolve(
@@ -289,44 +313,13 @@ pub async fn resolve_targets(
 
 #[cfg(test)]
 mod tests {
-    use chrono::Utc;
     use mindmount_proto::error::ErrorCode;
-    use mindmount_proto::ids::{NodeId, Version};
 
     use super::*;
-    use crate::store::node::LinkTarget;
+    use crate::store::node::{LinkTarget, test_node as node};
 
     fn p(raw: &str) -> FsPath {
         FsPath::parse(raw).unwrap()
-    }
-
-    fn node(
-        path: &str,
-        kind: NodeKind,
-        carrier_id: CarrierId,
-        snapshots: SnapshotPolicy,
-    ) -> NodeRow {
-        NodeRow {
-            id: NodeId::new_v4(),
-            path: p(path),
-            kind,
-            target_id: None,
-            target: None,
-            traverse: None,
-            carrier_id,
-            external_key: None,
-            blob_sha256: None,
-            content_sha256: None,
-            size_bytes: None,
-            media_type: None,
-            version: Version::new(1),
-            snapshots,
-            metadata: serde_json::Value::Null,
-            created_by: "t".into(),
-            modified_by: "t".into(),
-            created_at: Utc::now(),
-            modified_at: Utc::now(),
-        }
     }
 
     fn rows(nodes: Vec<NodeRow>) -> HashMap<FsPath, NodeRow> {
@@ -410,5 +403,65 @@ mod tests {
             panic!("no link, no file: done");
         };
         assert!(!keeps_snapshots, "the nearest set policy is Off");
+    }
+
+    #[test]
+    fn loaded_rows_with_a_link_on_the_way_are_left_to_resolve() {
+        let root = CarrierId::new_v4();
+        let mut link = node("/l", NodeKind::Link, root, SnapshotPolicy::Inherit);
+        link.target = Some(LinkTarget {
+            path: p("/t"),
+            carrier_id: root,
+            kind: NodeKind::Dir,
+        });
+        let rows = rows(vec![
+            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
+            link,
+        ]);
+        assert!(matches!(
+            resolve_loaded(&p("/l/x"), rows, FollowFinal::No),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn loaded_rows_give_the_same_resolved_as_one_hop() {
+        let (root, team) = (CarrierId::new_v4(), CarrierId::new_v4());
+        let rows = rows(vec![
+            node("/", NodeKind::Dir, root, SnapshotPolicy::Inherit),
+            node("/team", NodeKind::Dir, team, SnapshotPolicy::On),
+            node("/team/f.md", NodeKind::File, team, SnapshotPolicy::Inherit),
+        ]);
+        let file = rows[&p("/team/f.md")].id;
+
+        let resolved = resolve_loaded(&p("/team/f.md"), rows.clone(), FollowFinal::No)
+            .unwrap()
+            .expect("no link: resolved");
+        assert_eq!(resolved.physical, p("/team/f.md"));
+        assert_eq!(resolved.node.map(|node| node.id), Some(file));
+        assert_eq!(
+            (resolved.carrier_id, resolved.keeps_snapshots),
+            (team, true)
+        );
+
+        let missing = resolve_loaded(&p("/team/new.md"), rows.clone(), FollowFinal::No)
+            .unwrap()
+            .expect("no link: resolved");
+        assert_eq!(missing.physical, p("/team/new.md"));
+        assert!(missing.node.is_none());
+        assert_eq!((missing.carrier_id, missing.keeps_snapshots), (team, true));
+
+        let Err(error) = resolve_loaded(&p("/team/f.md/x"), rows.clone(), FollowFinal::No) else {
+            panic!("a file on the way is refused");
+        };
+        let Err(one_hop) = evaluate("/team/f.md/x", &rows, FollowFinal::No) else {
+            panic!("a file on the way is refused");
+        };
+        assert_eq!(error.code, one_hop.code);
+        assert_eq!(
+            format!("{:?}", error.obstruction),
+            format!("{:?}", one_hop.obstruction),
+            "the same obstruction"
+        );
     }
 }

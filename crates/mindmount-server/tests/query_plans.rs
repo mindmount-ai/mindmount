@@ -29,6 +29,7 @@ use mindmount_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
+use mindmount_server::store::stat::STAT_SQL;
 use serde_json::Value;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
@@ -53,6 +54,13 @@ const CARRIER_INDEX: &str = "acl_node_id_tenant_id_idx";
 /// What the foreign key on `(tenant_id, acl_node_id)` runs when a node is deleted.
 const CARRIER_REFERENCES_SQL: &str =
     "SELECT 1 FROM nodes x WHERE acl_node_id = $1 AND tenant_id = $2 FOR KEY SHARE OF x";
+
+/// The path index of `nodes` on a partition: `nodes_p2_tenant_id_path_acl_node_id_kind_...`.
+const NODES_PATH_INDEX: &str = "tenant_id_path";
+/// Every index of `acl_entries` on a partition starts with the partition's name.
+const ACL_ENTRIES_INDEX: &str = "acl_entries_p";
+/// The caller of the planned stats: no ACL bypass, so the ACL part is planned.
+const STAT_PRINCIPAL: &str = "alice";
 
 /// The tenant under test, as a seeding set.
 const TENANT: &str = "(SELECT $1::uuid AS t)";
@@ -263,6 +271,21 @@ fn only_narrows_tenant(index_cond: &str) -> bool {
     }) && narrowed
 }
 
+/// Whether some node of `plan` reads `relation_prefix` (a table or one of its partitions)
+/// without an index.
+fn seq_scans(plan: &Value, relation_prefix: &str) -> bool {
+    match plan {
+        Value::Object(node) => {
+            let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
+            (field("Node Type") == "Seq Scan"
+                && field("Relation Name").starts_with(relation_prefix))
+                || node.values().any(|value| seq_scans(value, relation_prefix))
+        }
+        Value::Array(items) => items.iter().any(|value| seq_scans(value, relation_prefix)),
+        _ => false,
+    }
+}
+
 /// Whether some node of `plan` scans an index whose name contains `fragment`.
 fn uses_index(plan: &Value, fragment: &str) -> bool {
     match plan {
@@ -411,6 +434,40 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
                 .bind(readable.clone())
         })
         .await;
+    let deep_file = folder.join("doc1507.md").unwrap();
+    let missing_name = folder.join("missing.md").unwrap();
+    for (label, path) in [
+        ("stat: a deep file", deep_file),
+        ("stat: a missing name", missing_name),
+    ] {
+        let chain: Vec<String> = path
+            .ancestors_and_self()
+            .iter()
+            .map(|step| step.as_str().to_owned())
+            .collect();
+        let (below_lo, below_hi) = path.descendant_bounds();
+        let plans = planner
+            .check(label, &STAT_SQL, |q| {
+                q.bind(tenant)
+                    .bind(chain)
+                    .bind(STAT_PRINCIPAL)
+                    .bind(Vec::<String>::new())
+                    .bind(below_lo)
+                    .bind(below_hi)
+                    .bind(false)
+            })
+            .await;
+        for plan in &plans {
+            assert!(
+                uses_index(plan, NODES_PATH_INDEX) && uses_index(plan, ACL_ENTRIES_INDEX),
+                "{label} does not use the nodes path index and an acl_entries index:\n{plan:#}"
+            );
+            assert!(
+                !seq_scans(plan, "acl_entries"),
+                "{label} reads acl_entries without an index:\n{plan:#}"
+            );
+        }
+    }
     planner
         .check("list children", LIST_CHILDREN_SQL, |q| {
             q.bind(tenant)
