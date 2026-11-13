@@ -18,8 +18,7 @@ use crate::remote::Fresh;
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
 
 const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
-const EXCLUSIVE_CREATE_LOST: &str =
-    "exclusive create lost: the name was taken elsewhere before its first save";
+const EXCLUSIVE_CREATE_LOST: &str = "exclusive create lost: before its first save, the name was taken (or the file it replaces changed) elsewhere";
 
 /// The response never arrived, so the server may or may not have applied the upload: keep
 /// its key for the next commit (Concurrency model rule 4).

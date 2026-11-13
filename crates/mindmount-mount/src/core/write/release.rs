@@ -56,7 +56,7 @@ enum AfterQueue {
     /// Saved, queued, left to release, or nothing to save.
     Done,
     /// A save the queue does not take: uploaded directly (`save_now`), after the queue is
-    /// sent when `wait_first` (an append goes after the saves queued before it).
+    /// sent when `wait_first` (an append, or a file over a name a queued delete hides).
     Direct { wait_first: bool },
     /// The queue is full: wait for room at this path, holding nothing, and start again
     /// (spec "Back-pressure").
@@ -211,8 +211,14 @@ impl MountCore {
         if self.queue_save(&inode, &mut state) {
             return Ok(AfterQueue::Done);
         }
+        // An append goes after the saves queued before it; a file over a name this mount's
+        // queued delete hides goes after that delete, or its save meets the old file.
+        let hidden = matches!(
+            self.binding(ino),
+            Binding::Live { path, .. } if self.inner.group_commit.hides(&path)
+        );
         Ok(AfterQueue::Direct {
-            wait_first: state.is_appending(),
+            wait_first: state.is_appending() || hidden,
         })
     }
 

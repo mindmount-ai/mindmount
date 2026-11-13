@@ -1462,3 +1462,52 @@ async fn a_lock_file_hidden_by_a_queued_delete_is_claimed_after_the_queue() {
     h.settle().await;
     assert_eq!(h.core.error_log_text(), "");
 }
+
+/// A file created over a name this mount's queued delete hides, saved directly (too large
+/// for the queue): the delete goes first, so the save does not meet the old file.
+#[tokio::test]
+async fn a_large_create_over_a_name_hidden_by_a_queued_delete_is_saved() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f", "old").await;
+    h.ino("/f").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    let (_, opened) = h.core.create(root, "f", write_mode()).await.unwrap();
+    let body = vec![b'n'; DEFAULT_INLINE_MAX_BYTES + 1];
+    h.core
+        .write(opened.fh, 0, Bytes::from(body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(h.core.flush(opened.fh).await, Ok(()));
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    assert_eq!(h.server_bytes("/f").await, body);
+    assert_eq!(h.core.error_log_text(), "");
+}
+
+/// pjdfstest's `create` uses `O_EXCL` (AGENTS.md): an immediate claim answers with the
+/// server's record, whose times `getattr` reports later too (`ctime` is `mtime`).
+#[tokio::test]
+async fn an_immediate_claim_replies_with_the_times_getattr_reports_later() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let (entry, opened) = h
+        .core
+        .create(root, "made.lock", exclusive_mode())
+        .await
+        .unwrap();
+    let ino = entry.attr.ino;
+    let before = h.core.getattr(ino).await.unwrap().attr;
+    assert_eq!(entry.attr.mtime, before.mtime, "while open");
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    let after = h.core.getattr(ino).await.unwrap().attr;
+    assert_eq!(entry.attr.mtime, after.mtime, "after the close");
+}
