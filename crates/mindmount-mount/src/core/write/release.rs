@@ -58,9 +58,9 @@ enum AfterQueue {
     /// A save the queue does not take: uploaded directly (`save_now`), after the queue is
     /// sent when `wait_first` (an append, or a file over a name a queued delete hides).
     Direct { wait_first: bool },
-    /// The queue is full: wait for room at this path, holding nothing, and start again
-    /// (spec "Back-pressure").
-    WaitForRoom(FsPath),
+    /// The queue is full: wait for room for a body this large at this path, holding
+    /// nothing, and start again (spec "Back-pressure").
+    WaitForRoom(FsPath, u64),
 }
 
 impl MountCore {
@@ -96,8 +96,8 @@ impl MountCore {
         loop {
             match self.queue_or_defer(ino, state, true).await? {
                 AfterQueue::Done => return Ok(()),
-                AfterQueue::WaitForRoom(path) => {
-                    self.inner.group_commit.wait_for_room(&path).await;
+                AfterQueue::WaitForRoom(path, body_len) => {
+                    self.inner.group_commit.wait_for_room(&path, body_len).await;
                 }
                 AfterQueue::Direct { wait_first } => {
                     if wait_first {
@@ -138,8 +138,8 @@ impl MountCore {
     ) -> Result<(), Errno> {
         let queued = loop {
             match self.queue_or_defer(ino, state, false).await {
-                Ok(AfterQueue::WaitForRoom(path)) => {
-                    self.inner.group_commit.wait_for_room(&path).await;
+                Ok(AfterQueue::WaitForRoom(path, body_len)) => {
+                    self.inner.group_commit.wait_for_room(&path, body_len).await;
                 }
                 queued => break queued,
             }
@@ -199,14 +199,15 @@ impl MountCore {
             return Ok(AfterQueue::Done);
         }
         // Already queued or in flight: done only while the queue may still take the file
-        // (it may have grown past the inline limit since it was queued).
-        if !state.has_unqueued_changes() && self.may_queue(&state) {
+        // (it may have grown past the inline limit since it was queued), and counts all of
+        // it (else it is queued again below, so the byte cap counts what it grew by).
+        if !state.has_unqueued_changes() && self.may_queue(&state) && !self.grew_in_queue(&state) {
             return Ok(AfterQueue::Done);
         }
         if self.may_queue(&state)
             && let Some(path) = self.room_needed(&state)
         {
-            return Ok(AfterQueue::WaitForRoom(path));
+            return Ok(AfterQueue::WaitForRoom(path, state.size()));
         }
         if self.queue_save(&inode, &mut state) {
             return Ok(AfterQueue::Done);
@@ -257,7 +258,11 @@ impl MountCore {
         let Binding::Live { path, .. } = self.binding(state.ino()) else {
             return None;
         };
-        self.inner.group_commit.is_full_for(&path).then_some(path)
+        let body_len = state.size();
+        self.inner
+            .group_commit
+            .is_full_for(&path, body_len)
+            .then_some(path)
     }
 
     /// The queue may take this buffer: whole-file, within the known inline limit, with no
@@ -354,9 +359,10 @@ impl MountCore {
             {
                 if guard.saves_at_release() {
                     let queues = self.may_queue(&guard) || guard.in_group_commit();
-                    if queues && self.inner.group_commit.is_full_for(&path) {
+                    let body_len = guard.size();
+                    if queues && self.inner.group_commit.is_full_for(&path, body_len) {
                         drop((guard, inode, _pass));
-                        self.inner.group_commit.wait_for_room(&path).await;
+                        self.inner.group_commit.wait_for_room(&path, body_len).await;
                         continue;
                     }
                     self.save_at_release(&inode, &mut guard, &path).await;
@@ -371,12 +377,39 @@ impl MountCore {
                 }
             }
             if guard.in_group_commit() {
+                self.hold_queued_in_memory(&mut guard);
                 return;
             }
             drop(guard);
             self.let_go_of_write(ino, &state);
             return;
         }
+    }
+
+    /// Spec "Holding the file": a queued file with no handle left keeps its content in
+    /// memory, not an open temp file, so the files the queue holds cost no open files. Only a
+    /// whole file the batch may carry, of no more bytes than the queue counts for it: the
+    /// byte cap bounds that memory.
+    fn hold_queued_in_memory(&self, state: &mut WriteState) {
+        if state.is_appending()
+            || state.size() > self.inner.group_commit.inline_limit()
+            || self.grew_in_queue(state)
+        {
+            return;
+        }
+        if let Err(error) = state.hold_in_memory() {
+            tracing::debug!(%error, ino = ?state.ino(), "a queued file keeps its temp file open");
+        }
+    }
+
+    /// The file is larger than its queued entry counts: written after it was queued.
+    fn grew_in_queue(&self, state: &WriteState) -> bool {
+        let Binding::Live { path, .. } = self.binding(state.ino()) else {
+            return false;
+        };
+        self.inner
+            .group_commit
+            .queued_smaller_than(&path, state.size())
     }
 
     /// Drops a write state no handle and no queued save needs any more.

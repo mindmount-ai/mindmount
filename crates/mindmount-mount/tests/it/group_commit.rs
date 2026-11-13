@@ -1705,6 +1705,134 @@ async fn a_listing_in_a_moved_folder_keeps_its_names_while_a_file_beside_it_is_r
     assert_eq!(h.core.error_log_text(), "");
 }
 
+/// Files closed while a batch is held in `queued_closed_files_hold_no_open_file`.
+const FILES_HELD: usize = 50;
+
+/// Open files of this test process in the mount's buffers folder under `work_dir`: the write
+/// buffers that core holds.
+fn open_buffers(work_dir: &std::path::Path) -> usize {
+    let buffers = work_dir.join("buffers");
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter(|target| target.starts_with(&buffers))
+        .count()
+}
+
+/// A queued file's write state outlives its last close (spec "Holding the file"), but not
+/// its open temp file: up to two full batches are held, and one open file each would pass
+/// the usual limit of 1,024 open files per process (`EMFILE` on every later create).
+#[tokio::test]
+async fn queued_closed_files_hold_no_open_file() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    let work_dir = h.core.work_dir().to_owned();
+    for i in 0..FILES_HELD {
+        h.write_file(&format!("/in-flight-{i}"), b"held")
+            .await
+            .unwrap();
+    }
+    let core = h.core.clone();
+    let sent = tokio::spawn(async move { core.send_queue_and_wait().await });
+    hold.entered().await;
+    for i in 0..FILES_HELD {
+        h.write_file(&format!("/queued-{i}"), b"held")
+            .await
+            .unwrap();
+    }
+    assert_eq!(h.read_file("/queued-0").await.unwrap(), b"held");
+    assert_eq!(h.read_file("/in-flight-0").await.unwrap(), b"held");
+    assert_eq!(open_buffers(&work_dir), 0, "closed files hold no open file");
+    hold.release();
+    sent.await.unwrap().unwrap();
+    h.settle().await;
+    assert_eq!(h.server_bytes("/queued-0").await, b"held");
+    assert_eq!(
+        h.server_bytes(&format!("/in-flight-{}", FILES_HELD - 1))
+            .await,
+        b"held"
+    );
+    assert_eq!(open_buffers(&work_dir), 0);
+}
+
+/// Spec "Holding the file": the files held in memory are bounded by bytes, not only by
+/// count. A batch of inline-limit files is in flight (64 MiB) and the queue holds 64 MiB
+/// more: every one of them holds its content in memory (no open file), and neither a new
+/// file nor a queued file growing may add bytes until the batch in flight is through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_files_held_in_memory_stay_within_two_batches_of_bytes() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let large = vec![b'l'; DEFAULT_INLINE_MAX_BYTES];
+    let half = vec![b'h'; DEFAULT_INLINE_MAX_BYTES / 2];
+    let files_per_batch = mindmount_proto::BATCH_MAX_BYTES / DEFAULT_INLINE_MAX_BYTES;
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    let work_dir = h.core.work_dir().to_owned();
+    for i in 0..files_per_batch {
+        h.write_file(&format!("/in-flight-{i}"), &large)
+            .await
+            .unwrap();
+    }
+    hold.entered().await;
+    // The queue's 64 MiB: all but one large file, and two halves in its place.
+    for i in 0..files_per_batch - 1 {
+        h.write_file(&format!("/queued-{i}"), &large).await.unwrap();
+    }
+    for name in ["/half-0", "/half-1"] {
+        h.write_file(name, &half).await.unwrap();
+    }
+    assert_eq!(open_buffers(&work_dir), 0, "the 128 MiB held are in memory");
+    let core = h.core.clone();
+    let grow = h.core.clone();
+    let grown = large.clone();
+    let new_file = tokio::spawn(async move {
+        let (_, opened) = core
+            .create(mindmount_mount::attr::ROOT_INO, "next", write_mode())
+            .await
+            .unwrap();
+        core.write(opened.fh, 0, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        let closed = core.flush(opened.fh).await;
+        core.release(opened.fh).await;
+        closed
+    });
+    let half_0 = h.try_ino("/half-0").await.unwrap().unwrap();
+    let growing = tokio::spawn(async move {
+        let opened = grow.open(half_0, write_mode()).await.unwrap();
+        grow.write(opened.fh, 0, Bytes::from(grown)).await.unwrap();
+        let closed = grow.flush(opened.fh).await;
+        grow.release(opened.fh).await;
+        closed
+    });
+    tokio::time::sleep(PAST_FIRST_RETRY).await;
+    assert!(!new_file.is_finished(), "a new file waits for room");
+    assert!(
+        !growing.is_finished(),
+        "a queued file growing waits for room"
+    );
+    hold.release();
+    for close in [new_file, growing] {
+        tokio::time::timeout(Duration::from_secs(60), close)
+            .await
+            .expect("the close goes on once the held batch is through")
+            .unwrap()
+            .unwrap();
+    }
+    h.settle().await;
+    assert_eq!(h.server_bytes("/next").await, b"x");
+    assert_eq!(h.server_bytes("/half-0").await, large);
+    assert_eq!(h.server_bytes("/half-1").await, half);
+    assert_eq!(open_buffers(&work_dir), 0);
+    assert_eq!(h.core.error_log_text(), "");
+}
+
 /// `rm -r` goes back up to a folder with `..`: the kernel opens it (a fresh listing here) and
 /// `fstat`s it, and GNU `rm` stops with `fts_read failed: No such file or directory` unless it
 /// is still there. Listed while the deletes below it were queued, it still holds `lib` on the

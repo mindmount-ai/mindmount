@@ -345,6 +345,16 @@ impl GroupCommit {
             || state.hidden_folders.contains(path)
     }
 
+    /// See `Queue::queued_smaller_than`.
+    pub fn queued_smaller_than(&self, path: &FsPath, size: u64) -> bool {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .queue
+            .queued_smaller_than(path, size)
+    }
+
     /// An entry is queued at `path` or below it.
     pub fn holds_at_or_below(&self, path: &FsPath) -> bool {
         self.shared
@@ -508,21 +518,21 @@ impl GroupCommit {
         self.shared.is_closed()
     }
 
-    /// A save for `path` would add an entry to a full queue (spec "Back-pressure"). Never
-    /// once the sender is closed: nothing would make room.
-    pub fn is_full_for(&self, path: &FsPath) -> bool {
+    /// A save of `body_len` bytes for `path` would add an entry, or bytes, to a full queue
+    /// (spec "Back-pressure"). Never once the sender is closed: nothing would make room.
+    pub fn is_full_for(&self, path: &FsPath, body_len: u64) -> bool {
         let state = self.shared.state.lock().unwrap();
-        !state.closed && state.queue.is_full_for(path)
+        !state.closed && state.queue.is_full_for(path, body_len)
     }
 
-    /// Waits until a save for `path` finds room in the queue. The caller holds no mount file
+    /// Waits until a save of `body_len` bytes for `path` finds room in the queue. The caller holds no mount file
     /// lock and no pass: the sender needs them to take and apply the batch that makes room.
-    pub async fn wait_for_room(&self, path: &FsPath) {
+    pub async fn wait_for_room(&self, path: &FsPath, body_len: u64) {
         loop {
             let room = self.shared.room.notified();
             tokio::pin!(room);
             room.as_mut().enable();
-            if !self.is_full_for(path) {
+            if !self.is_full_for(path, body_len) {
                 return;
             }
             room.await;
@@ -1396,14 +1406,14 @@ mod tests {
                 state.queue.push(delete_entry(&format!("/f{i}")));
             }
         }
-        assert!(group.is_full_for(&p("/new")));
+        assert!(group.is_full_for(&p("/new"), 0));
         let waiting = tokio::spawn({
             let group = group.clone();
-            async move { group.wait_for_room(&p("/new")).await }
+            async move { group.wait_for_room(&p("/new"), 0).await }
         });
         tokio::task::yield_now().await;
         group.close();
-        assert!(!group.is_full_for(&p("/new")), "closed: nothing waits");
+        assert!(!group.is_full_for(&p("/new"), 0), "closed: nothing waits");
         let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await;
         assert!(ended.is_ok(), "the wait for room ended at close");
     }

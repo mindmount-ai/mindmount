@@ -8,10 +8,14 @@ import time
 
 import pytest
 
-from conftest import MOUNT_A, PAST_FRESHNESS_SECONDS, put, toxiproxy
+from conftest import (MOUNT_A, PAST_FRESHNESS_SECONDS, deadline, get, put, sync_mount,
+                      toxiproxy)
 
 LATENCY_MS = 300
-
+# Batches slow enough that closed files wait in the queue behind the one in flight.
+SLOW_BATCH_LATENCY_MS = 200
+FILES_HELD = 60
+HELD_DEADLINE_SECONDS = 50
 
 def remove_all_toxics():
     for toxic in json.loads(toxiproxy("GET", "/proxies/mindmount/toxics")):
@@ -82,3 +86,29 @@ def test_a_hung_server_times_out_and_ctrl_c_ends_at_the_timeout(folder, proxy):
     toxiproxy("DELETE", "/proxies/mindmount/toxics/hang")
     time.sleep(PAST_FRESHNESS_SECONDS)
     assert open(f"{MOUNT_A}{folder}/f").read() == "x"
+
+
+def test_files_held_by_a_slow_queue_read_and_change_from_memory(folder, proxy):
+    """Closed files waiting in the queue hold their content in memory (the open-file bound
+    itself is the core test `queued_closed_files_hold_no_open_file`): on the real mount they
+    read back, and a change to one moves it back into a temp file and is saved."""
+    notes = f"{MOUNT_A}{folder}/notes"
+    os.makedirs(notes)
+    with deadline(HELD_DEADLINE_SECONDS):
+        try:
+            toxiproxy("POST", "/proxies/mindmount/toxics",
+                      {"name": "slow", "type": "latency",
+                       "attributes": {"latency": SLOW_BATCH_LATENCY_MS}})
+            for i in range(FILES_HELD):
+                with open(f"{notes}/note-{i:03}.md", "w") as note:
+                    note.write(f"note {i}\n")
+            for i in range(FILES_HELD):
+                assert open(f"{notes}/note-{i:03}.md").read() == f"note {i}\n"
+            with open(f"{notes}/note-000.md", "r+") as note:
+                note.write("NOTE 0, longer\n")
+        finally:
+            remove_all_toxics()
+        sync_mount(MOUNT_A)
+    assert get(f"{folder}/notes/note-000.md") == b"NOTE 0, longer\n"
+    for i in (1, FILES_HELD // 2, FILES_HELD - 1):
+        assert get(f"{folder}/notes/note-{i:03}.md") == f"note {i}\n".encode()

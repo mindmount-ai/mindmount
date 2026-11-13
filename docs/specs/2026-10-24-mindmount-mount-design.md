@@ -373,7 +373,12 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     without a request, and listings leave it out. On a failed delete the hide ends and the
     server's file shows again. A queued file's write state stays installed after its last
     `release`, so `stat`, `open` and reads on this mount see the buffer; the sender removes
-    it once the result is applied and no handle is left.
+    it once the result is applied and no handle is left. Meanwhile, with no handle left, a
+    queued whole file within the inline limit holds its content in memory, not an open temp
+    file: the held files cost no open files, and the next change moves the content back into
+    a temp file. The memory is bounded by bytes: at most two full batches, about 128 MiB of
+    queued file content (the batch in flight and a full queue). A file larger than its
+    queued entry counts keeps its temp file until it is queued again.
   - **Ordering.** The sender ends a batch before an entry whose path is at, above or below a
     path already in it. For each put it takes the file's lock only to copy the buffer, and
     again to apply the result (new ETag, content cache, own change; `ESTALE` and a lost
@@ -385,7 +390,8 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     for the answer, holding no lock. After the wait, `fsync` saves directly what the queue
     does not take and returns its file's kept error, if any.
   - **Back-pressure.** When the queue holds a full batch while one is in flight, a `flush` or
-    `release` that would add an entry waits for room.
+    `release` that would add an entry, or add bytes to a queued one (a file grown since it was
+    queued), waits for room.
   - **Errors.** A rejected item writes a line to `/.mindmount/errors`, with operation `save`,
     `delete` or `create` (a lost exclusive create). The error is kept per inode and returned
     once, by `close` of a handle opened before the failure; otherwise the next `fsync` of the

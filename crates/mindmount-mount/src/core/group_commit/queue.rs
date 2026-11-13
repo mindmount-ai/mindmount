@@ -78,6 +78,8 @@ pub(crate) struct Queue {
     entries: BTreeMap<u64, Entry>,
     by_path: HashMap<FsPath, u64>,
     body_bytes: u64,
+    /// Body bytes of the puts in `waiting`: counted against the byte cap like queued ones.
+    waiting_bytes: u64,
     /// Queued deletes: lookups check for hides only while there are some.
     delete_count: usize,
     /// Puts that met a delete sent once already (its answer lost), with their order numbers:
@@ -115,7 +117,7 @@ impl Queue {
             // The delete is still queued: a new delete merges into it below, and supersedes
             // the put waiting there (whatever the queued delete's answer, that put plus this
             // delete leaves the queued delete's outcome).
-            self.waiting.remove(&entry.path);
+            self.take_waiting(&entry.path);
         }
         let Some(&seq) = self.by_path.get(&entry.path) else {
             self.insert_new(entry);
@@ -162,13 +164,21 @@ impl Queue {
             if std::mem::discriminant(&waiting.kind) != std::mem::discriminant(&entry.kind) {
                 waiting.key = entry.key;
             }
+            self.waiting_bytes = self.waiting_bytes - waiting.body_len + entry.body_len;
             waiting.body_len = entry.body_len;
             waiting.kind = entry.kind;
             return;
         }
         let seq = self.next_seq;
         self.next_seq += 1;
+        self.waiting_bytes += entry.body_len;
         self.waiting.insert(entry.path.clone(), (seq, entry));
+    }
+
+    fn take_waiting(&mut self, path: &FsPath) -> Option<(u64, Entry)> {
+        let taken = self.waiting.remove(path)?;
+        self.waiting_bytes -= taken.1.body_len;
+        Some(taken)
     }
 
     /// The delete of `path` sent once has its answer (spec "Merging entries", the in-flight
@@ -178,7 +188,7 @@ impl Queue {
     /// applied delete that put was a first save never sent, so neither is left; else it is
     /// a delete on the failed delete's base.
     pub fn delete_ended(&mut self, path: &FsPath, end: DeleteEnd) {
-        let Some((seq, mut waiting)) = self.waiting.remove(path) else {
+        let Some((seq, mut waiting)) = self.take_waiting(path) else {
             return;
         };
         debug_assert!(
@@ -205,9 +215,10 @@ impl Queue {
     }
 
     /// A full batch is waiting: the sender need not wait out its window, and a save that
-    /// would add an entry waits for room (spec "Back-pressure").
+    /// would add an entry or bytes waits for room (spec "Back-pressure").
     pub fn is_full(&self) -> bool {
-        self.entries.len() >= BATCH_MAX_ITEMS || self.body_bytes >= BATCH_MAX_BYTES as u64
+        self.entries.len() >= BATCH_MAX_ITEMS
+            || self.body_bytes + self.waiting_bytes >= BATCH_MAX_BYTES as u64
     }
 
     /// Removes and returns the next batch, in queue order. It ends before an entry whose
@@ -268,10 +279,24 @@ impl Queue {
         }
     }
 
-    /// A save for `path` would add an entry to a full queue: it waits for room (spec
-    /// "Back-pressure"). One merging into a queued entry adds nothing.
-    pub fn is_full_for(&self, path: &FsPath) -> bool {
-        self.is_full() && !self.by_path.contains_key(path)
+    /// A save of `body_len` bytes for `path` would add an entry, or bytes, to a full queue:
+    /// it waits for room (spec "Back-pressure"). One merging into a queued entry at most as
+    /// large adds nothing. Bytes count too because a queued file with no handle left holds
+    /// its content in memory (spec "Holding the file"): files growing in their queued
+    /// entries must not take that memory past the byte cap.
+    pub fn is_full_for(&self, path: &FsPath, body_len: u64) -> bool {
+        let queued = self
+            .entry_for(path)
+            .or_else(|| self.waiting.get(path).map(|(_, waiting)| waiting));
+        self.is_full() && queued.is_none_or(|queued| body_len > queued.body_len)
+    }
+
+    /// A put for `path` is queued (or waiting) with a body smaller than `size`: the file grew
+    /// after it was queued, and the queue does not count those bytes yet.
+    pub fn queued_smaller_than(&self, path: &FsPath, size: u64) -> bool {
+        self.entry_for(path)
+            .or_else(|| self.waiting.get(path).map(|(_, waiting)| waiting))
+            .is_some_and(|queued| !queued.is_delete() && queued.body_len < size)
     }
 
     /// A queued delete hides its path from lookups until its result is applied.
@@ -572,8 +597,52 @@ mod tests {
         for i in 0..BATCH_MAX_ITEMS {
             q.push(put(&format!("/f{i}"), Condition::None, false, 1));
         }
-        assert!(q.is_full_for(&p("/new")));
-        assert!(!q.is_full_for(&p("/f0")));
+        assert!(q.is_full_for(&p("/new"), 1));
+        assert!(!q.is_full_for(&p("/f0"), 1));
+    }
+
+    /// A queued file with no handle left holds its content in memory (spec "Holding the
+    /// file"), so the byte cap bounds that memory only if a file growing in its queued entry
+    /// waits too.
+    #[test]
+    fn a_queue_full_of_bytes_has_room_only_for_a_merge_that_does_not_grow() {
+        let mut q = Queue::default();
+        let half = BATCH_MAX_BYTES as u64 / 2;
+        q.push(put("/a", Condition::None, false, half));
+        q.push(put("/b", Condition::None, false, half));
+        assert!(q.is_full());
+        assert!(q.is_full_for(&p("/new"), 0));
+        assert!(!q.is_full_for(&p("/a"), half), "the same size adds nothing");
+        assert!(!q.is_full_for(&p("/a"), 1), "a smaller body adds nothing");
+        assert!(
+            q.is_full_for(&p("/a"), half + 1),
+            "a larger body adds bytes"
+        );
+    }
+
+    #[test]
+    fn a_put_waiting_behind_a_resent_delete_counts_against_the_byte_cap() {
+        let mut q = Queue::default();
+        let cap = BATCH_MAX_BYTES as u64;
+        q.push(delete("/a", "\"b\""));
+        let (seq, entry) = q.take_batch().remove(0);
+        q.put_back(seq, entry);
+        q.push(put("/a", Condition::MustNotExist, true, cap));
+        let resend = q.take_batch();
+        assert_eq!(
+            resend.len(),
+            1,
+            "the delete's resend; the put waits behind it"
+        );
+        assert!(q.is_full(), "the waiting put's bytes count");
+        assert!(q.is_full_for(&p("/a"), cap + 1));
+        assert!(!q.is_full_for(&p("/a"), cap));
+        q.push(put("/a", Condition::MustNotExist, true, 1));
+        assert!(!q.is_full(), "the merged put's bytes replace the old ones");
+        q.delete_ended(&p("/a"), DeleteEnd::Done);
+        assert!(!q.is_full());
+        assert_eq!(q.take_batch()[0].1.body_len, 1);
+        assert!(q.is_empty());
     }
 
     #[test]

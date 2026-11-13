@@ -311,7 +311,7 @@ impl MountCore {
         if !fits {
             return;
         }
-        let source = match state.buffer().file().try_clone() {
+        let source = match state.buffer().try_clone() {
             Ok(source) => source,
             Err(error) => {
                 tracing::debug!(%error, ?key, "caching a saved file failed");
@@ -322,7 +322,15 @@ impl MountCore {
         let saved = facts.changes();
         tokio::task::spawn_blocking(move || {
             let unchanged = || facts.changes() == saved;
-            match core.inner.content.insert_from(key, &source, len, unchanged) {
+            let content = &core.inner.content;
+            let cached = match source.file() {
+                Some(file) => content.insert_from(key, file, len, unchanged),
+                // Bytes held in memory never change: a change moves them to a new temp file.
+                None => source
+                    .read_all()
+                    .and_then(|bytes| content.insert(key, &bytes)),
+            };
+            match cached {
                 Ok(_) => core.inner.files.set_cached(ino, key, etag),
                 Err(error) => tracing::debug!(%error, ?key, "caching a saved file failed"),
             }

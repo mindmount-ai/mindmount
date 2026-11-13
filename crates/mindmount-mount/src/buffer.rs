@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,18 +20,29 @@ use crate::errno::Errno;
 const COPY_CHUNK_BYTES_U32: u32 = 1 << 20;
 const COPY_CHUNK_BYTES: usize = COPY_CHUNK_BYTES_U32 as usize;
 
-/// A file being written, held in an unnamed temp file in the mount's storage.
+/// A file being written, held in an unnamed temp file in the mount's storage. A queued file
+/// with no handle left holds its content in memory instead (`hold_in_memory`): up to two full
+/// batches of files are held after their last close (spec "Holding the file"), and an open
+/// temp file each would pass the usual limit of 1,024 open files per process.
 pub struct WriteBuffer {
-    file: File,
+    content: Content,
     len: u64,
+    /// Where a buffer held in memory gets a temp file again at its next change.
+    dir: PathBuf,
+}
+
+enum Content {
+    File(File),
+    /// Never changed in place: a change moves the content back into a temp file first.
+    Memory(Bytes),
 }
 
 impl WriteBuffer {
     pub fn new(dir: &Path) -> io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
         Ok(Self {
-            file: tempfile::tempfile_in(dir)?,
+            content: Content::File(temp_file_in(dir)?),
             len: 0,
+            dir: dir.to_owned(),
         })
     }
 
@@ -43,12 +54,38 @@ impl WriteBuffer {
         self.len == 0
     }
 
-    pub fn file(&self) -> &File {
-        &self.file
+    /// The temp file; none while the content is held in memory.
+    pub fn file(&self) -> Option<&File> {
+        match &self.content {
+            Content::File(file) => Some(file),
+            Content::Memory(_) => None,
+        }
+    }
+
+    /// Reads the content into memory and closes the temp file. For a small buffer no handle
+    /// writes to (a queued file after its last close).
+    pub fn hold_in_memory(&mut self) -> io::Result<()> {
+        if let Content::File(_) = self.content {
+            self.content = Content::Memory(self.read_all()?);
+        }
+        Ok(())
+    }
+
+    /// The temp file to change, made again from the content held in memory if need be.
+    fn writable(&mut self) -> io::Result<&File> {
+        if let Content::Memory(bytes) = &self.content {
+            let file = temp_file_in(&self.dir)?;
+            file.write_all_at(bytes, 0)?;
+            self.content = Content::File(file);
+        }
+        match &self.content {
+            Content::File(file) => Ok(file),
+            Content::Memory(_) => unreachable!("moved into a temp file above"),
+        }
     }
 
     pub fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.file.write_all_at(data, offset)?;
+        self.writable()?.write_all_at(data, offset)?;
         self.len = self.len.max(offset + data.len() as u64);
         Ok(())
     }
@@ -58,13 +95,21 @@ impl WriteBuffer {
         if offset >= end {
             return Ok(Bytes::new());
         }
+        let file = match &self.content {
+            Content::File(file) => file,
+            Content::Memory(bytes) => {
+                let range = usize::try_from(offset).map_err(io::Error::other)?
+                    ..usize::try_from(end).map_err(io::Error::other)?;
+                return Ok(bytes.slice(range));
+            }
+        };
         let mut out = vec![0u8; usize::try_from(end - offset).map_err(io::Error::other)?];
-        self.file.read_exact_at(&mut out, offset)?;
+        file.read_exact_at(&mut out, offset)?;
         Ok(Bytes::from(out))
     }
 
     pub fn set_len(&mut self, len: u64) -> io::Result<()> {
-        self.file.set_len(len)?;
+        self.writable()?.set_len(len)?;
         self.len = len;
         Ok(())
     }
@@ -115,6 +160,7 @@ impl WriteBuffer {
     /// Appends another buffer's content, 1 MiB at a time (turning an append-only buffer into
     /// a whole-file buffer without holding either in memory).
     pub async fn append_from(&mut self, other: &WriteBuffer) -> io::Result<()> {
+        self.writable()?;
         let mut target = self.try_clone()?;
         let source = other.try_clone()?;
         off_runtime(move || target.append_chunks(&source)).await?;
@@ -124,17 +170,23 @@ impl WriteBuffer {
 
     /// Appends the first `len` bytes of `source` (a cached version), 1 MiB at a time.
     pub async fn append_file(&mut self, source: File, len: u64) -> io::Result<()> {
+        self.writable()?;
         let mut target = self.try_clone()?;
         off_runtime(move || target.copy_prefix_of(&source, len)).await?;
         self.len += len;
         Ok(())
     }
 
-    /// The same temp file and length: a copy that blocking work can own.
-    fn try_clone(&self) -> io::Result<Self> {
+    /// The same temp file (or bytes in memory) and length: a copy that blocking work can own.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        let content = match &self.content {
+            Content::File(file) => Content::File(file.try_clone()?),
+            Content::Memory(bytes) => Content::Memory(bytes.clone()),
+        };
         Ok(Self {
-            file: self.file.try_clone()?,
+            content,
             len: self.len,
+            dir: self.dir.clone(),
         })
     }
 
@@ -150,10 +202,17 @@ impl WriteBuffer {
     /// saved), shifting the rest down 1 MiB at a time.
     pub fn drop_front(&mut self, count: u64) -> io::Result<()> {
         let count = count.min(self.len);
+        if let Content::Memory(bytes) = &self.content {
+            let kept = bytes.slice(usize::try_from(count).map_err(io::Error::other)?..);
+            self.content = Content::Memory(kept);
+            self.len -= count;
+            return Ok(());
+        }
+        let file = self.writable()?.try_clone()?;
         let mut moved = 0;
         for chunk in self.chunks_from(count) {
             let chunk = chunk?;
-            self.file.write_all_at(&chunk, moved)?;
+            file.write_all_at(&chunk, moved)?;
             moved += chunk.len() as u64;
         }
         self.set_len(self.len - count)
@@ -215,6 +274,11 @@ impl WriteBuffer {
         }
         Ok(hex::encode(hasher.finalize()))
     }
+}
+
+fn temp_file_in(dir: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    tempfile::tempfile_in(dir)
 }
 
 /// Runs blocking file work on tokio's blocking pool. FUSE requests are answered from the
@@ -545,6 +609,11 @@ impl WriteState {
 
     pub fn buffer(&self) -> &WriteBuffer {
         &self.buffer
+    }
+
+    /// See `WriteBuffer::hold_in_memory`: not a change to the content.
+    pub fn hold_in_memory(&mut self) -> io::Result<()> {
+        self.buffer.hold_in_memory()
     }
 
     pub fn mode(&self) -> &BufferMode {
@@ -948,6 +1017,30 @@ mod tests {
     }
 
     #[test]
+    fn a_buffer_held_in_memory_reads_the_same_and_changes_in_a_new_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut buffer = WriteBuffer::new(dir.path()).unwrap();
+        buffer.write_at(0, b"hello world").unwrap();
+        buffer.hold_in_memory().unwrap();
+        assert!(buffer.file().is_none(), "no temp file is held");
+        assert_eq!(&buffer.read_at(6, 5).unwrap()[..], b"world");
+        let copy = buffer.try_clone().unwrap();
+        buffer.write_at(0, b"HELLO").unwrap();
+        assert!(buffer.file().is_some());
+        assert_eq!(&buffer.read_all().unwrap()[..], b"HELLO world");
+        assert_eq!(
+            &copy.read_all().unwrap()[..],
+            b"hello world",
+            "a copy keeps its bytes"
+        );
+        buffer.hold_in_memory().unwrap();
+        buffer.drop_front(6).unwrap();
+        assert_eq!(&buffer.read_all().unwrap()[..], b"world");
+        buffer.set_len(2).unwrap();
+        assert_eq!(&buffer.read_all().unwrap()[..], b"wo");
+    }
+
+    #[test]
     fn an_empty_buffer_has_no_chunks() {
         let dir = tempfile::tempdir().unwrap();
         let (buffer, _) = buffer_holding(&dir, 0);
@@ -1025,7 +1118,7 @@ mod tests {
         buffer.write_at(0, &data).unwrap();
         let mut stream = std::pin::pin!(buffer.streamed_chunks().unwrap());
         let mut sent = stream.try_next().await.unwrap().unwrap().to_vec();
-        let mut shared = buffer.file();
+        let mut shared = buffer.file().unwrap();
         shared.seek(SeekFrom::Start(5)).unwrap();
         while let Some(chunk) = stream.try_next().await.unwrap() {
             sent.extend_from_slice(&chunk);
