@@ -11,7 +11,9 @@ use super::invariant;
 use super::policy::{history_off, history_on};
 use super::write::{contents, delete, kinds, large, pointer, seed, touch_metadata, versions_at};
 use crate::blobs::{object_key, queued};
-use crate::common::{TestApp, p};
+use mindmount_proto::error::ErrorCode;
+
+use crate::common::{TestApp, assert_refused, p};
 use crate::folders::delete_folder;
 
 /// Moves `from` to `to` as root (replacing a file there when `overwrite`), then checks the
@@ -253,4 +255,78 @@ async fn a_folder_delete_writes_delete_versions_and_ends_its_folders() {
             [true]
         );
     }
+}
+
+#[tokio::test]
+async fn a_folder_delete_ends_the_newest_version_of_a_file_no_longer_versioned() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/f/off/x.md", "x").await;
+    history_off(&app, "/docs/f/off").await;
+    let response = delete_folder(app.root(), "/docs/f").await;
+    assert_eq!(response.status(), 200);
+    invariant::check(&app, None).await;
+
+    let tenant = app.tenant_id().await;
+    let deleted: i64 = sqlx::query_scalar(
+        "SELECT id FROM changes WHERE tenant_id = $1 AND path = '/docs/f/off/x.md' AND op = 'delete'",
+    )
+    .bind(tenant)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+    let versions = versions_at(&app, "/docs/f/off/x.md").await;
+    assert_eq!(
+        kinds(&versions),
+        ["create"],
+        "no delete version outside history"
+    );
+    assert_eq!(
+        versions[0].superseded_by,
+        Some(deleted),
+        "ended by the delete"
+    );
+}
+
+#[tokio::test]
+async fn a_move_whose_key_was_queued_meanwhile_is_unavailable_and_changes_nothing() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    large(&app, "/plain/big.bin", 1).await;
+    let key = object_key(&app, "/plain/big.bin").await;
+    let tenant = app.tenant_id().await;
+    sqlx::query(
+        "INSERT INTO object_deletes (tenant_id, object_key, next_attempt_at)
+         VALUES ($1, $2, now() + interval '1 hour')",
+    )
+    .bind(tenant)
+    .bind(&key)
+    .execute(app.owner_pool().await)
+    .await
+    .unwrap();
+
+    let request = MoveRequest {
+        from: p("/plain/big.bin"),
+        to: p("/docs/big.bin"),
+        overwrite: false,
+        target_if_match: None,
+    };
+    let response = app.root().move_path(&request).await;
+    assert_refused(response, 503, ErrorCode::Unavailable).await;
+    assert_eq!(
+        object_key(&app, "/plain/big.bin").await,
+        key,
+        "the file did not move"
+    );
+    assert!(versions_at(&app, "/docs/big.bin").await.is_empty());
+
+    // The queue row stands in for a race the test lost on purpose; without it the state is
+    // as before the move.
+    sqlx::query("DELETE FROM object_deletes WHERE tenant_id = $1 AND object_key = $2")
+        .bind(tenant)
+        .bind(&key)
+        .execute(app.owner_pool().await)
+        .await
+        .unwrap();
+    invariant::check(&app, None).await;
 }

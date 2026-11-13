@@ -2723,6 +2723,7 @@ async fn a_batch_in_an_unversioned_folder_writes_no_versions() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     app.root().seed_text("/plain/over.md", "v0").await;
+    invariant::check(&app, None).await;
     app.root().seed_text("/plain/g/gone.md", "g").await;
     invariant::check(&app, None).await;
     let form = BatchForm::new(items_json(vec![
@@ -2743,4 +2744,94 @@ async fn a_batch_in_an_unversioned_folder_writes_no_versions() {
             .await
             .is_empty()
     );
+}
+
+/// The newest change at `path`, and the versions there: (change id, superseded by).
+async fn ended_by(app: &TestApp, path: &str) -> (i64, Vec<(i64, Option<i64>)>) {
+    let tenant = app.tenant_id().await;
+    let newest: i64 =
+        sqlx::query_scalar("SELECT max(id) FROM changes WHERE tenant_id = $1 AND path = $2")
+            .bind(tenant)
+            .bind(path)
+            .fetch_one(app.owner_pool().await)
+            .await
+            .unwrap();
+    let versions = crate::history::write::versions_at(app, path)
+        .await
+        .into_iter()
+        .map(|version| (version.change_id, version.superseded_by))
+        .collect();
+    (newest, versions)
+}
+
+#[tokio::test]
+async fn a_batch_outside_history_ends_the_newest_versions_like_single_requests() {
+    use crate::history::invariant;
+    use crate::history::policy::{history_off, history_on};
+    use crate::history::write::pointer;
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    for root in ["/docs/b", "/docs/s"] {
+        for name in ["saved.md", "gone.md", "out.md"] {
+            app.root().seed_text(&format!("{root}/{name}"), "v0").await;
+            invariant::check(&app, None).await;
+        }
+        let request = mindmount_proto::api::MoveRequest {
+            from: common::p(&format!("{root}/out.md")),
+            to: common::p(&format!("/plain{root}/out.md")),
+            overwrite: false,
+            target_if_match: None,
+        };
+        assert_eq!(app.root().move_path(&request).await.status(), 200);
+        invariant::check(&app, None).await;
+    }
+    history_off(&app, "/docs").await;
+
+    let form = BatchForm::new(items_json(vec![
+        put_json("/docs/b/saved.md", "s"),
+        delete_json("/docs/b/gone.md"),
+        put_json("/plain/docs/b/out.md", "o"),
+    ]))
+    .part("s", "v1")
+    .part("o", "v1");
+    assert_eq!(
+        item_outcomes(send_batch(app.root(), form).await).await,
+        [(200, None), (204, None), (200, None)]
+    );
+    invariant::check(&app, None).await;
+    app.root().seed_text("/docs/s/saved.md", "v1").await;
+    invariant::check(&app, None).await;
+    assert_eq!(
+        app.root().delete_file("/docs/s/gone.md").await.status(),
+        204
+    );
+    invariant::check(&app, None).await;
+    app.root().seed_text("/plain/docs/s/out.md", "v1").await;
+    invariant::check(&app, None).await;
+
+    for root in ["/docs/b", "/docs/s"] {
+        for name in ["saved.md", "gone.md"] {
+            let path = format!("{root}/{name}");
+            let (newest, versions) = ended_by(&app, &path).await;
+            assert_eq!(versions.len(), 1, "{path}: no new version outside history");
+            assert_eq!(
+                versions[0].1,
+                Some(newest),
+                "{path}: ended by the item's change"
+            );
+        }
+        assert_eq!(pointer(&app, &format!("{root}/saved.md")).await, None);
+        let moved = format!("/plain{root}/out.md");
+        let (_, versions) = ended_by(&app, &moved).await;
+        assert_eq!(
+            versions[0].1,
+            Some(versions[0].0),
+            "{moved}: the move out stays ended by its own change"
+        );
+        assert_eq!(
+            pointer(&app, &moved).await,
+            None,
+            "{moved}: the pointer is cleared"
+        );
+    }
 }
