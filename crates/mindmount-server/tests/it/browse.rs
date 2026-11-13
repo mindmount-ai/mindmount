@@ -388,7 +388,7 @@ async fn stat_answers_for_each_kind_of_path() {
     let docs_only_token = issuer.token(&app.tenant, "alice", READ_WRITE_SCOPES, Some(&["/docs"]));
     let alice = app.with_token(&alice_token);
     let docs_only = app.with_token(&docs_only_token);
-    let cases: [(&str, &Actor<'_>, &str, StatAnswer); 13] = [
+    let cases: [(&str, &Actor<'_>, &str, StatAnswer); 15] = [
         (
             "a file",
             &alice,
@@ -432,6 +432,18 @@ async fn stat_answers_for_each_kind_of_path() {
             refused(404),
         ),
         ("a name below a file", &alice, "/docs/a.md/x", refused(409)),
+        (
+            "a name below a file the caller cannot read",
+            &alice,
+            "/secret.md/x",
+            refused(404),
+        ),
+        (
+            "an ancestor of the token's paths",
+            &docs_only,
+            "/",
+            refused(403),
+        ),
         (
             "a path outside the token's paths",
             &docs_only,

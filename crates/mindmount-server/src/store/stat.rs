@@ -86,6 +86,11 @@ async fn fetch_stat_rows(
         perms: HashMap::with_capacity(rows.len()),
         readable_below: None,
     };
+    // Every row carries the same value: the statement computes it once for the whole chain.
+    if let Some(first) = rows.first() {
+        let readable_below: Option<bool> = first.try_get("readable_below").db("fetch_stat_rows")?;
+        loaded.readable_below = readable_below.map(|below| below && (bypass || caller.scopes.read));
+    }
     for row in rows {
         let node = NodeRow::from_row(&row).db("fetch_stat_rows")?;
         let (read, write): (bool, bool) = (
@@ -96,8 +101,6 @@ async fn fetch_stat_rows(
             read: bypass || (read && caller.scopes.read),
             write: bypass || (write && caller.scopes.write),
         };
-        let readable_below: Option<bool> = row.try_get("readable_below").db("fetch_stat_rows")?;
-        loaded.readable_below = readable_below.map(|below| below && (bypass || caller.scopes.read));
         loaded.perms.insert(node.carrier_id, perm);
         loaded.nodes.insert(node.path.clone(), node);
     }
@@ -116,25 +119,36 @@ pub async fn stat(
     path: &FsPath,
 ) -> AppResult<EntryMeta> {
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let loaded = fetch_stat_rows(&mut tx, tenant, caller, path).await?;
-    let answer = match resolve_loaded(path, loaded.nodes, FollowFinal::No)? {
-        Some(resolved) if !resolved.node.as_ref().is_some_and(is_link) => {
-            // No link on the way, so the route check asks the database nothing.
-            Access::new(tenant, caller)
-                .check_route(&mut tx, &resolved)
-                .await?;
-            let perm = *loaded
-                .perms
-                .get(&resolved.carrier_id)
-                .ok_or_else(|| AppError::internal("the carrier is not on the chain"))?;
-            decide_target(&resolved, perm, loaded.readable_below, Need::Read)
-                .and_then(|target| shown_entry(path, &resolved, target))
-        }
-        _ => Ok(stat_through_links(state, &mut tx, tenant, caller, path).await?),
-    };
-    // A read-only transaction: ending it the same way whatever the answer costs nothing.
+    let answer = stat_in(state, &mut tx, tenant, caller, path).await;
+    // A read-only transaction: every answer, an error included, ends it with a commit.
     tx.commit().await?;
     answer
+}
+
+/// The stat's answer, read inside the caller's transaction.
+async fn stat_in(
+    state: &AppState,
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    caller: &Caller,
+    path: &FsPath,
+) -> AppResult<EntryMeta> {
+    let loaded = fetch_stat_rows(conn, tenant, caller, path).await?;
+    let Some(resolved) = resolve_loaded(path, loaded.nodes, FollowFinal::No)?
+        .filter(|resolved| !resolved.node.as_ref().is_some_and(is_link))
+    else {
+        return stat_through_links(state, conn, tenant, caller, path).await;
+    };
+    // No link on the way, so the route check asks the database nothing.
+    Access::new(tenant, caller)
+        .check_route(conn, &resolved)
+        .await?;
+    let perm = *loaded
+        .perms
+        .get(&resolved.carrier_id)
+        .ok_or_else(|| AppError::internal("the carrier is not on the chain"))?;
+    let target = decide_target(&resolved, perm, loaded.readable_below, Need::Read)?;
+    shown_entry(path, &resolved, target)
 }
 
 fn is_link(node: &NodeRow) -> bool {
