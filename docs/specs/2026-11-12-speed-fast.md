@@ -489,9 +489,9 @@ the README "Status folder" text names both.
 
 ### 8. Default rejected names
 
-`node_modules`, `.venv`, `venv` and `target` leave `DEFAULT_REJECTED_NAMES`. `.git` leaves only
-if the "after" run's cloud-like `git clone` is within 5×; otherwise it stays, and the PR shows
-the ratio either way. The other names stay. The mount spec's "Rejected names" and README follow.
+`node_modules`, `.venv`, `venv` and `target` leave `DEFAULT_REJECTED_NAMES`. `.git` left too: the "after"
+run's cloud-like `git clone` was 2.5× local disk (≤ 5×). It would have stayed had the ratio been
+above 5×; the PR shows the ratio. The other names stay. The mount spec's "Rejected names" and README follow.
 
 ### 9. Docs
 

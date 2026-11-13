@@ -547,8 +547,8 @@ How it behaves:
   which never resolves, so it can never reach a file on the host.
 - There are no executable bits: run scripts with their interpreter.
 - Some names are rejected when creating a path below the mount root and return `EPERM`:
-  `__pycache__`, `.git`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.cache`, `*.swp`, `*.swo`,
-  `*~`, `.#*` and `4913`. `node_modules`, `.venv`, `venv` and `target` are allowed. Replace
+  `__pycache__`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.cache`, `*.swp`, `*.swo`,
+  `*~`, `.#*` and `4913`. `node_modules`, `.venv`, `venv`, `target` and `.git` are allowed. Replace
   the list with `rejected_names`.
 - A reverse proxy in front of the server must let a request body of at least 72 MiB through
   (nginx: `client_max_body_size 72m;`, its default is 1 MiB), or large batches fail with `413`

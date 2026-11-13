@@ -405,8 +405,7 @@ def test_a_file_replaced_by_a_folder_shows_as_a_folder_and_its_handle_keeps_work
 
 def test_two_mounts_race_for_a_lock_file(folder):
     # A name on the immediate-claim list (`*.lock`) is claimed on the server at the create,
-    # so two `git commit`s on two machines cannot both take the git index lock. `.git` is a
-    # default rejected name, so the race runs in another folder.
+    # so two `git commit`s on two machines cannot both take the git index lock.
     put(f"{folder}/repo/HEAD", "ref: refs/heads/main\n")
     barrier = threading.Barrier(2)
     outcomes = {}

@@ -1,11 +1,10 @@
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use mindmount_proto::path::FsPath;
 
-/// Cache folders, `.git` and editor scratch files. Matched against each name of a new
+/// Cache folders and editor scratch files. Matched against each name of a new
 /// path below the mount root (spec "Rejected names").
 pub const DEFAULT_REJECTED_NAMES: &[&str] = &[
     "__pycache__",
-    ".git",
     ".tox",
     ".mypy_cache",
     ".pytest_cache",
@@ -132,15 +131,14 @@ mod tests {
             check("/", "/tools/__pycache__/x", "index.pyc"),
             NameCheck::Rejected
         );
-        assert_eq!(check("/", "/a", ".git"), NameCheck::Rejected);
     }
 
     #[test]
     fn dependency_folders_are_allowed_by_default() {
-        for name in ["node_modules", ".venv", "venv", "target"] {
+        for name in ["node_modules", ".venv", "venv", "target", ".git"] {
             assert_eq!(check("/", "/a", name), NameCheck::Allowed, "{name}");
         }
-        for name in [".git", "__pycache__", "x.swp"] {
+        for name in ["__pycache__", "x.swp"] {
             assert_eq!(check("/", "/a", name), NameCheck::Rejected, "{name}");
         }
     }

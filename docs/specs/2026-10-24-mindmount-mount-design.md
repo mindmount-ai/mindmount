@@ -623,8 +623,8 @@ uploads happen").
 
 A configurable pattern list; the defaults:
 
-- Dependency and build folders: `__pycache__`, `.git`, `.tox`, `.mypy_cache`,
-  `.pytest_cache`, `.cache`. (`node_modules`, `.venv`, `venv` and `target` are allowed: with
+- Dependency and build folders: `__pycache__`, `.tox`, `.mypy_cache`,
+  `.pytest_cache`, `.cache`. (`node_modules`, `.venv`, `venv`, `target` and `.git` are allowed: with
   group commit, installing into the mount works.)
 - Editor scratch files: `*.swp`, `*.swo`, `*~`, `.#*`, `4913`.
 
