@@ -10,8 +10,8 @@ decisions 1–13 and the defaults accepted with them). Stacked on the speed-fast
 Undo an agent's mistake, first; browse history like git, second. Only folders whose history
 policy turns it on keep history; nothing else does, and nothing else gets slower.
 
-At the same time, every stored content gets exactly one owner, and objects in S3 are deleted
-only through a delete queue that the owner's transaction writes. No content is shared by hash,
+At the same time, an object in S3 is deleted only through a delete queue, written by the
+transaction that removes the last row that references its key. No content is shared by hash,
 and no sweep deletes by inference.
 
 ## Done when
@@ -20,8 +20,8 @@ and no sweep deletes by inference.
   restore) is a version, with the one-minute merge of decision 4. A file or a folder can be
   read, listed, compared and restored as it was at any moment inside its history window.
 - `blobs`, `snapshots`, both sweeps and the tenant settings `snapshot_retention_days` and
-  `snapshot_keep_last` are gone. Uploads that never commit and content that loses its last
-  owner are deleted through the delete queue.
+  `snapshot_keep_last` are gone. Uploads that never commit and objects whose key loses its last
+  reference are deleted through the delete queue.
 - The invariant (see "The content invariant") holds after every step of the randomized test.
 - In the **cloud-like** benchmark profile, unversioned folders are not slower than the
   speed-fast numbers: compared step by step with the speed-fast run, a step more than 10%
@@ -64,15 +64,19 @@ and no sweep deletes by inference.
 
 Decisions 1–13 of the initiative note are the scope and are not repeated in full. The design
 decisions below were answered by the owner proxy or set as defaults by the tech lead or the
-team lead; the issue's decisions comment lists each with its implications and reversibility.
+team lead, except 1 and 10, which the owner decided on 2026-11-13; the issue's decisions
+comment lists each with its implications and reversibility.
 
-1. **The newest version borrows the file's content** (proxy, Q1). `nodes` keeps the live content
-   and owns it. A version that has no content of its own has the same content as the version
-   after it, or, if it is the newest, as the live file. When a file's content is replaced or the
-   file is deleted, and a version borrows that content, the content is handed over to that
-   version (inline bytes copied inside SQL, or the object key moved; never an S3 copy).
-   Otherwise inline content is dropped and an object gets a delete-queue row. This is one rule
-   in one function (the hand-over).
+1. **Every version holds its own content; S3 keys are shared** (owner, 2026-11-13; issue #49,
+   Q1). The owner's words: "for the inline row (content columns) - copy the content, for the
+   s3. have the same s3 reference key." Every version except a delete version stores, when it
+   is made, its own copy of inline bytes in `versions.content`, or the same S3 key as the live
+   file in `versions.object_key` (never an S3 copy). One key can be referenced by a node and
+   any number of versions, and by more than one node after a restore to another path. An
+   object is queued for deletion only when the last row that references its key goes, through
+   one function (`object_queue::release_keys`). Cost: a versioned inline save writes its bytes
+   twice (node and version), and storage grows by one inline copy per version; S3 content is
+   never copied.
 2. **A version's key is the change that started it** (proxy, Q2). A merge never moves it. Op,
    actor, carrier and start time come from that `changes` row by a join. The path is copied
    onto the version (it never changes: a move makes a new version), so a point-in-time view
@@ -81,7 +85,7 @@ team lead; the issue's decisions comment lists each with its implications and re
    made (proxy, Q2). A policy change on an anchor updates the versions it made.
 4. **One expiry rule:** a version goes once `expires_at` (the time its state ended plus its
    window) has passed (proxy, Q2; `expires_at` stored so the pass reads an index, spec review).
-5. **Every new version becomes the file's newest owner**: `nodes.history_change_id` is set to
+5. **Every new version becomes the file's newest version**: `nodes.history_change_id` is set to
    it, whatever its kind (spec review).
 6. **A save merges only into the newest version, when a save started it**, by the same actor in
    the same clock minute, and only while the file's folder is versioned now (proxy, Q3).
@@ -95,11 +99,12 @@ team lead; the issue's decisions comment lists each with its implications and re
    than the history start is refused.
 9. **A folder restore never replaces or deletes content that has no version** (proxy, Q6). It
    has no `overwrite`.
-10. **Old content is shown only to callers who may read both the path now and the version's
-    recorded carrier** (tech lead, spec review). Decision 10 of the scope says "by the path's
-    current ACL"; checking the recorded carrier as well keeps today's rule (`visible_snapshot`)
-    and never shows content that its own ACL hid when it was written. Listed under "Needs your
-    call".
+10. **Old content is shown to callers who may read the path now** (owner, 2026-11-13; issue
+    #49, Q11). Reading old content needs the scope and read access on the current carrier of
+    the path only; the carrier recorded when the version was written is not checked. The
+    owner's reason: the usual model, as in Google Drive: whoever has access to a document now
+    sees its history. `GET /v1/changes` is the audit log, not old content, and keeps its
+    row rule (recorded and current carrier).
 11. **Deletes wait a grace period** (proxy, Q7): the larger of 1 h and `limits.upload.presign_ttl_secs`.
 12. **Purge removes the past, never the present version** (proxy, Q8).
 13. **History size per versioned folder is on `GET /v1/anchors?path=`** (proxy, Q8). The two
@@ -113,31 +118,41 @@ team lead; the issue's decisions comment lists each with its implications and re
     live file's columns. From this work, a **version** is a stored state of a file in its
     history, and the counter is the **version number**. "Snapshot" goes. New glossary terms are
     written with the code that introduces them (owner, 2026-11-12): version, version number,
-    history policy, history window, history start, point-in-time view, baseline, hand-over (and
-    "borrow"), delete queue, pending upload.
+    history policy, history window, history start, point-in-time view, baseline, folder
+    version, delete queue, pending upload.
+
+17. **Folders have their own history rows** (team lead, after an owner question, "how is
+    `ls docs --at 14:00` efficient?"). As first designed, `list?at=` scanned every version under
+    the folder (the whole subtree, the whole window) and built implicit folders from deeper
+    rows, so its cost grew with the subtree's history. Folders stay implicit (no folder nodes);
+    in versioned areas a new table `folder_versions` records when each folder started (the first
+    file under it) and ended (the last file left), and versions store `parent_path`. A
+    point-in-time view reads only the folder's direct children. Cost: one statement per
+    versioned write that adds or removes a file at a path, under per-folder locks (section 5,
+    "Folder versions"); unversioned writes are unchanged.
 
 ## Design
 
 ### 1. The content invariant
 
-Every stored content (an inline value or an S3 object) has exactly one owner at any moment: one
-`nodes` row, or one `versions` row, or, for an object only, one `object_uploads` or
-`object_deletes` row.
+> **Invariant.** Every version inside its window (except a delete version) and every live file
+> has its content: inline bytes, or a key whose object exists in the bucket and is not in the
+> delete queue. An S3 object is deleted (queued) only when no node and no version references
+> its key.
 
-> **Invariant.** Every version inside its window resolves to content that exists, and no content
-> is deleted while any version or the live file resolves to it.
-
-A version **resolves** to: its own content; else the content the next version of the same node
-(by start) resolves to; else, if it is its node's newest version and the node is live, the live
-file's content. A delete version has no content and resolves to nothing. Because a version
-reads only from newer versions and the live file, removing versions oldest first never breaks
-the rest; the one exception (a moved file's versions can carry different windows, so a newer
-version can expire first) is handled by the hand-over (section 6).
+Every version except a delete version holds its own content: a copy of the inline bytes, or an
+S3 key (decision 1). A version never reads from another version or from the live file, so
+removing versions in any order never breaks the rest. An S3 object under the tenant prefix is,
+at any moment, referenced by at least one `nodes` or `versions` row, or is exactly one
+`object_uploads` row or one `object_deletes` row (a pending upload or a queued delete), never
+both kinds.
 
 A second rule follows from decision 8: **every live file in a folder versioned now has a version
-that is not ended**, and `nodes.history_change_id` names it.
+that is not ended**, and `nodes.history_change_id` names it. A third covers folders (decision
+17): **every live implicit folder in a versioned area has an open `folder_versions` row, and no
+ended folder row has a live file under it** (unless a newer open row for that path exists).
 
-Both are checked by one test function (see "Testing") after every step of every history test.
+All three are checked by one test function (see "Testing") after every step of every history test.
 
 ### 2. Schema (one new migration, `0008_file_history.sql`)
 
@@ -149,17 +164,17 @@ Clean break, no data migration (note 4 default; no live installs). The migration
   - `object_key TEXT`: the file's own object in S3, for content over the inline limit. The
     storage checks of migration 0005 are recreated with `object_key` in place of `blob_sha256`
     (`nodes_file_has_content`, `nodes_file_text_is_alone`, `nodes_text_content_matches_size`,
-    `nodes_link_has_no_content`, `nodes_dir_has_no_content`). A unique index
-    `(tenant_id, object_key) WHERE object_key IS NOT NULL`.
-  - `history_change_id BIGINT`: the file's newest version, which borrows its content, or NULL.
-    Not a foreign key.
+    `nodes_link_has_no_content`, `nodes_dir_has_no_content`). A plain (not unique) index
+    `nodes_object_key` on `(tenant_id, object_key) WHERE object_key IS NOT NULL`: a key can be
+    shared (section 3, "Shared keys").
+  - `history_change_id BIGINT`: the file's newest version, or NULL. Not a foreign key.
   - replaces `snapshots BOOLEAN` with `history BOOLEAN` (anchor only; NULL inherit, true on,
     false off), `history_window_days INTEGER`, `history_since TIMESTAMPTZ` and `history_until TIMESTAMPTZ` (see
     4). The shape
     checks name `history` where they named `snapshots`, and add
     `CHECK (history IS NOT TRUE OR (history_window_days BETWEEN 1 AND 365 AND history_since IS NOT NULL))`.
 - adds `purge` to the `changes.op` check;
-- creates three tenant tables, hash-partitioned by `tenant_id` (32 partitions), with row-level
+- creates four tenant tables, hash-partitioned by `tenant_id` (32 partitions), with row-level
   security and grants like `idempotency_keys`:
 
 ```sql
@@ -168,10 +183,11 @@ CREATE TABLE versions (
     change_id       BIGINT NOT NULL,        -- the change that started it; stable
     node_id         UUID NOT NULL,          -- not a foreign key: versions outlive nodes
     path            TEXT COLLATE "C" NOT NULL,   -- the start change's path; never changes
+    parent_path     TEXT COLLATE "C" NOT NULL,   -- the folder that path is in; copied like path
     kind            TEXT NOT NULL CHECK (kind IN ('save', 'create', 'restore', 'move',
                                                   'delete', 'baseline')),
-    content         BYTEA COMPRESSION lz4,  -- own inline bytes, text or binary
-    object_key      TEXT,                   -- own object
+    content         BYTEA COMPRESSION lz4,  -- its own copy of the inline bytes, text or binary
+    object_key      TEXT,                   -- its S3 key, shared with the node and other versions
     content_sha256  BYTEA,                  -- after merges; NULL on a delete version
     size_bytes      BIGINT,                 -- after merges; NULL on a delete version
     window_days     INTEGER NOT NULL CHECK (window_days BETWEEN 1 AND 365),
@@ -182,14 +198,34 @@ CREATE TABLE versions (
     PRIMARY KEY (tenant_id, change_id),
     CHECK (content IS NULL OR object_key IS NULL),
     CHECK (kind <> 'delete' OR (content IS NULL AND object_key IS NULL AND content_sha256 IS NULL)),
+    CHECK (kind = 'delete' OR content IS NOT NULL OR object_key IS NOT NULL),
     CHECK ((superseded_by IS NULL) = (expires_at IS NULL))
 ) PARTITION BY HASH (tenant_id);
 CREATE INDEX versions_node ON versions (tenant_id, node_id, change_id DESC);
 CREATE INDEX versions_path ON versions (tenant_id, path, change_id DESC);
+CREATE INDEX versions_parent ON versions (tenant_id, parent_path, path, change_id DESC);
 CREATE INDEX versions_policy ON versions (tenant_id, policy_node_id);
 CREATE INDEX versions_expiry ON versions (tenant_id, expires_at) WHERE expires_at IS NOT NULL;
-CREATE UNIQUE INDEX versions_object_key ON versions (tenant_id, object_key)
+CREATE INDEX versions_object_key ON versions (tenant_id, object_key)
     WHERE object_key IS NOT NULL;
+
+CREATE TABLE folder_versions (          -- when a folder existed, in versioned areas
+    tenant_id       UUID NOT NULL,
+    path            TEXT COLLATE "C" NOT NULL,
+    parent_path     TEXT COLLATE "C" NOT NULL,
+    change_id       BIGINT NOT NULL,        -- the change that started it (first file under it)
+    superseded_by   BIGINT,                 -- the change that ended it (last file left)
+    expires_at      TIMESTAMPTZ,            -- that change's time + window_days
+    window_days     INTEGER NOT NULL CHECK (window_days BETWEEN 1 AND 365),
+    policy_node_id  UUID NOT NULL,
+    PRIMARY KEY (tenant_id, change_id, path),
+    CHECK ((superseded_by IS NULL) = (expires_at IS NULL))
+) PARTITION BY HASH (tenant_id);
+CREATE INDEX folder_versions_parent ON folder_versions (tenant_id, parent_path, path, change_id DESC);
+CREATE INDEX folder_versions_open ON folder_versions (tenant_id, path) WHERE superseded_by IS NULL;
+CREATE INDEX folder_versions_policy ON folder_versions (tenant_id, policy_node_id);
+CREATE INDEX folder_versions_expiry ON folder_versions (tenant_id, expires_at)
+    WHERE expires_at IS NOT NULL;
 
 CREATE TABLE object_uploads (           -- pending uploads
     tenant_id     UUID NOT NULL,
@@ -216,14 +252,14 @@ A version's op, actor, carrier and start time are those of its `changes` row (`c
 
 `object_key` of a new object stays `{prefix}/tenants/{tenant}/blobs/{uuid}`
 (`BlobKey::for_new_blob`); `tenant_blob_prefix` and `list_older_than` go with the orphan sweep.
-`BlobStore` gains `copy(from, to)` (one S3 CopyObject; `max_file_bytes` is 5 GiB, the
-CopyObject limit) and `delete_many` (S3 DeleteObjects, up to 1,000 keys).
+`BlobStore` gains `delete_many` (S3 DeleteObjects, up to 1,000 keys). Nothing copies an S3
+object: a version or a restored file reuses the key.
 
-### 3. Content ownership without history
+### 3. Content storage without history
 
 This part works in every folder, with history on or off.
 
-- **Pending upload.** Before the first byte of a large body (or a server-side copy) goes to S3,
+- **Pending upload.** Before the first byte of a large body goes to S3,
   an `object_uploads` row is inserted for the new key in its own short transaction, on a
   connection taken before any locked transaction of the request. From then until the request's
   write transaction ends, a task refreshes `heartbeat_at` every minute (`UPLOAD_HEARTBEAT`),
@@ -241,16 +277,48 @@ This part works in every folder, with history on or off.
   transaction open, and it is committed with the version read first as an `If-Match`
   precondition (a lost race answers `version_conflict`, as a concurrent edit does today). So no
   edit holds a connection while it uploads, and every attempt's upload is registered.
-- **Overwrite and delete.** Writing new content to a file, or deleting it, calls the hand-over
-  (5) for its old content. With no borrowing version, inline content is simply overwritten or
-  deleted with the row, and an old object gets an `object_deletes` row in the same transaction.
-  A save with the live file's hash is no exception: its old object is queued (see 5). The write path reads `object_key` and `history_change_id` in the `FOR UPDATE`
-  statement it already runs (`locked_version`), so an unversioned save of an inline file runs no
-  extra statement, and a delete or overwrite of an S3 file runs one insert. In a batch, the
-  deletes and updates add their queue rows in one insert.
-- **Identical uploads** are no longer deduplicated: each upload is its own object, owned by the
-  node that stores it. `claim_blob`, `blob_object_key`, `touch_snapshot_blob` and
-  `delete_orphaned_upload` go.
+- **Overwrite and delete.** Inline content is overwritten or deleted with the row. When a write
+  replaces or deletes a file whose content is in S3, it calls `release_keys` (below) for the old
+  key after its node write, in the same transaction; the key is queued only if no other node
+  and no version references it. Only new uploads create keys (every upload is a new key), so an
+  overwrite gives the live file a new key, and a version keeps the old one. The write path reads
+  `object_key` and `history_change_id` in the `FOR UPDATE` statement it already runs
+  (`locked_version`), so an unversioned save of an inline file runs no extra statement, and a
+  delete or overwrite of an S3 file runs two (`release_keys`). In a batch, the deletes and
+  updates release their keys in one call.
+- **Shared keys.** One key can be referenced by one node and any number of versions, and by more
+  than one node after a restore to another path. `object_queue::release_keys(conn, tenant,
+  keys, grace)` is the only code that queues a key a node or a version referenced, whatever
+  removed the reference: an unversioned overwrite or delete, a merge (the version's old key),
+  expiry, purge. The caller has already removed or changed its own reference in this
+  transaction. It runs two statements: `object_queue::lock_keys` (below), then one
+  `INSERT INTO object_deletes ... SELECT ... WHERE NOT EXISTS (a node with that key) AND NOT
+  EXISTS (a version with that key) ON CONFLICT DO NOTHING`. Inline writes never call it.
+- **Concurrency on shared keys.** Under READ COMMITTED, two transactions that remove the last two
+  references to one key at the same time would each still see the other's row and both skip
+  the queue (a leak); and a remover could queue a key while an adder that read the key just
+  before commits a new reference (the content is deleted after the grace: silent loss). So
+  removers and adders of a key reference take the same transaction-scoped advisory lock per key
+  (`pg_advisory_xact_lock` on a hash of tenant and key), keys sorted, in one statement, through
+  one function `object_queue::lock_keys(conn, tenant, keys)`; `release_keys` calls it first.
+  The second transaction runs its check after the first commits and sees the truth. The adders
+  are a new version that copies the node's key (save, create, move, baseline), a merge that
+  sets the version's key to the node's new key, and a restore that reuses a version's key (a
+  resume adds nothing). After the lock, an adder re-checks in the same transaction, in the
+  statement that adds the reference, that a referencing row still exists and the key is not in
+  `object_deletes`; if not, the add fails cleanly (`unavailable`, retry; a restore whose source
+  version went answers `not_found`). Row locks stay as a second guard: a new version copies the
+  key from the node it holds `FOR UPDATE`; a restore locks its source version `FOR SHARE` in its
+  write transaction and re-reads it. Expiry's `SKIP LOCKED` skips such a version; purge waits
+  for it. **Lock order:** node rows, then version rows, then folder locks (section 5, "Folder
+  versions"), then key locks. A transaction takes
+  every key it adds or releases in one `lock_keys` call (sorted), before its first add;
+  `release_keys` taking a lock the transaction already holds returns at once. The version rows
+  a writer changes are its node's newest version, which nothing else changes without the node
+  lock, so a writer runs those statements after its key locks without breaking the order.
+- **Identical uploads** are no longer deduplicated: each upload is its own object, referenced by
+  the node that stores it and later by its versions. `claim_blob`, `blob_object_key`,
+  `touch_snapshot_blob` and `delete_orphaned_upload` go.
 - **Delete worker.** A new job `object_deletes` in `job_runs` (interval
   `jobs.object_delete_interval_secs`, default 60). Per tenant, in batches of 1,000: a short
   transaction claims due rows (`next_attempt_at <= now()`, `FOR UPDATE SKIP LOCKED`) by moving
@@ -295,12 +363,11 @@ This part works in every folder, with history on or off.
     `superseded_by` and `expires_at` cleared, its window and policy set);
   - otherwise a **baseline** is inserted: keyed by the node's newest `changes` row (which
     carries its current path: any later move would have a newer row), with that row's path,
-    kind `baseline` (never a merge target, like a create or a restore), borrowing the node's
-    content, with the
-    anchor's window. `nodes.history_change_id` is set to it. An ended version the pointer named
-    before has no own content (no content change happened since, or the pointer would be NULL)
-    and now reads from the baseline, which has the same content.
-  One statement each for the resumes, the inserts and the pointer update. Over
+    kind `baseline` (never a merge target, like a create or a restore), with a copy of the
+    node's inline bytes or its key, with the anchor's window. `nodes.history_change_id` is set
+    to it. An ended version the pointer named before keeps its own content.
+  One statement each for the resumes, the inserts and the pointer update; one more for the
+  folder rows (section 5, "Folder versions"). Over
   `limits.max_subtree_nodes` files the request is `too_large`, and the message says to turn
   history on per subfolder.
 - **Changing the window** runs one `UPDATE versions SET window_days = $new, expires_at =
@@ -324,7 +391,8 @@ This part works in every folder, with history on or off.
   folder-view refusal still finds them.
 - `GET /v1/anchors?path=` (`fs:admin`, new): each anchor at or below `path` with its policy,
   window, `history_since`, and, for an anchor that made versions, its version count and
-  own-content bytes in Postgres and in S3 (computed by query when asked). Paged with `cursor`
+  content bytes in Postgres and in S3 (computed by query when asked; a key that several
+  versions share counts once per version). Paged with `cursor`
   and `limit` like `list`.
 
 ### 5. Versions on the write path
@@ -334,19 +402,17 @@ for its path) makes a version, except as listed. All of it runs in the write's t
 under the path locks and the node row lock the write path already holds. A file in a folder not
 versioned now never gets a new version.
 
-**The hand-over** (`store/versions.rs`, one function, every caller uses it). Input: the node row
-(locked, with its `object_key` and `history_change_id`), why its current content is leaving
-(replaced, merged away, deleted) and the change that ends it. If `history_change_id` is NULL:
-drop the content (an object goes to the queue). If it names a version: copy the node's inline
-bytes into that version's `content`, or move `object_key` to it, set its `superseded_by` (the
-ending change) and `expires_at` (now plus its window) unless already set, and set
-`nodes.history_change_id = NULL`. Because it needs the ending change's id, a write that hands
-over records its `changes` row before it changes the node's content (for an existing file the
-node id, carrier, hash and size are all known up front); a batch records the change rows of the
-items that hand over in a first statement, only when it has such items.
-The hand-over checks that it updated one versions row; if none (the version is gone), the
-content is dropped as with NULL. The same function hands content back when a version expires
-(section 6).
+**How a version holds content.** A version copies the live file's content when it is made, in
+SQL from the node row it holds (`INSERT ... SELECT` from `nodes`, after the node write): inline
+bytes into `versions.content`, or the node's S3 key into `versions.object_key` (the same key; no
+S3 copy). A delete version has none. A copied key is a new reference, taken under the key lock
+(section 3, "Concurrency on shared keys").
+
+**Ending the newest version** (`versions::end_newest`). A content change or a delete of a file
+whose `history_change_id` names a version that is not ended, while the file is not versioned
+now, ends that version: `superseded_by` is the change, `expires_at` is now plus its window, and
+the pointer is cleared. One statement, run only when the pointer is set. This keeps the read
+rule of section 8 (a version answers only while its state still held).
 
 **Every new version** (any kind) sets `superseded_by` (its own change) and
 `expires_at` on the node's previous newest version if not set, and sets
@@ -356,19 +422,19 @@ policy.
 
 | Change | In a folder versioned now | Not versioned now, `history_change_id` set |
 |---|---|---|
-| save (`write`, `edit`, append) | merge (below), or hand over, then a new version that borrows the new content | hand over; no version |
-| `create` | a new version that borrows | – |
-| `restore` | a new version that borrows (never a merge target) | – |
-| `delete` | hand over, then a delete version (kind `delete`; ended by its own change) | hand over |
-| move within versioned folders | a move version, no own content; nothing handed over | – |
-| move in (from a folder not versioned) | a move version that borrows | – |
-| move out (to a folder not versioned) | a move version, no own content, ended by its own change; it stays the newest and borrows until the next content change hands over | – |
+| save (`write`, `edit`, append) | merge (below), or a new version with a copy of the new content | end the newest version; no version |
+| `create` | a new version with a copy of the content | – |
+| `restore` | a new version with a copy of the content (never a merge target) | – |
+| `delete` | a delete version (kind `delete`; ended by its own change) | end the newest version |
+| move within versioned folders | a move version with a copy of the content | – |
+| move in (from a folder not versioned) | a move version with a copy of the content | – |
+| move out (to a folder not versioned) | a move version with a copy of the content, ended by its own change; it stays the newest (the pointer names it, for a resume) until the next content change clears the pointer | – |
 | move within unversioned folders | – | nothing; the ended version keeps its path then |
 | `metadata`, `acl`, `link` | no version | no version |
 
-A save whose hash equals the live file's makes no version and merges nothing. Its old content is
-dropped, never handed over (an object goes to the queue): the borrowing version, if any, keeps
-borrowing the new content, which is the same.
+A save whose hash equals the live file's makes no version and merges nothing. The live file
+gets the new content (an upload is a new key) and its old key is released; the newest version
+still references the old key, so it stays and nothing is queued.
 
 "Move in" and "move out" are decided per file by the policy at the source and at the
 destination; for a folder move the destination policy is evaluated with the anchors that move
@@ -379,22 +445,65 @@ statement, inside the existing `limits.max_subtree_nodes` cap.
 ended, of kind `save` (a `write` or `edit` made under history; never a create, restore, move
 or baseline), by the same actor, with
 `date_trunc('minute', updated_at) = date_trunc('minute', now())` (database clock, transaction
-start), and the folder is versioned now. A merge drops the node's old content (inline: gone;
-object: queue row), then sets the version's `updated_at`, `content_sha256` and `size_bytes`. No
-versions row is added. The `changes` row is written as today, so the audit log keeps every save
-(who, when, size, hash); merged-away saves have no content to restore.
+start), and the folder is versioned now. A merge replaces the version's content copy (the new
+inline bytes, or the node's new key) and sets its `content_sha256`, `size_bytes` and
+`updated_at`, after the node write; the version's old key, if any, is released. No versions row
+is added. The `changes` row is written as today, so the audit log keeps every save (who, when,
+size, hash); merged-away saves have no content to restore.
 
-**Statements and their order.** For an existing file, a write that hands over or merges
-records its `changes` row first (node id, carrier, hash and size are known up front), then runs
-the hand-over or merge `UPDATE versions` while the node still holds its old content (so the old
-bytes or key move, and `superseded_by` gets the change id), then updates the node. A versioned
-single write thus adds one hand-over or merge `UPDATE versions`, one `INSERT versions` (with the previous version's supersede in the same
-statement through a CTE), and one `UPDATE nodes SET history_change_id`. **Batch:** each
-`/v1/batch` item follows the same rules as a single save or delete; the bulk path adds, only
-when an item needs them, the change rows of the items that hand over or merge in a first
-statement, one `UPDATE versions` for the hand-overs and merges (before the node writes), one `INSERT versions`, one `UPDATE nodes` for the pointers and one `INSERT` into
-`object_deletes`. A batch in an unversioned folder whose files have no `history_change_id`
-runs none of them.
+**Statements and their order.** A write runs today's statements in today's order (node write,
+then its `changes` row); the history statements come after both, so a version copies the new
+content and knows its change id; then `release_keys` for the keys that lost a reference (the
+node's old key, a merged version's old key). A versioned single write thus adds one merge
+`UPDATE versions` or one `INSERT versions` (with the previous version's supersede in the same
+statement through a CTE) and one `UPDATE nodes SET history_change_id`; with S3 content, one
+`lock_keys` before its first add (the key it adds and the keys it releases, sorted) and the
+`release_keys` insert. A write not versioned now runs `end_newest` only when the pointer is set.
+Unversioned inline writes keep today's statements exactly; an unversioned S3 overwrite or delete
+runs the two `release_keys` statements. **Batch:** each `/v1/batch` item follows the same rules
+as a single save or delete; after today's node writes and change rows the bulk path adds, only
+when an item needs them, one `UPDATE versions` for the merges, one `INSERT versions`, one
+`end_newest` for the items not versioned now, one `UPDATE nodes` for the pointers, and one
+`release_keys` (with its `lock_keys`). A batch in an unversioned folder whose files have no
+`history_change_id` and no S3 content runs none of them.
+
+#### Folder versions
+
+Folders stay implicit (no folder nodes). In versioned areas, `folder_versions` records when
+each folder existed, so a point-in-time view reads only direct children (decision 17).
+
+- **Start and end.** A folder **starts** (a row inserted, `change_id` = the change) when the
+  first file lands under it, and **ends** (`superseded_by` = the change, `expires_at` = its time
+  plus the window) when the last file leaves. Each row takes `window_days` and
+  `policy_node_id` from the policy at the folder's path. No content, no keys. A folder counts
+  only files: links and anchors do not start one; an anchor shows as a folder while files are
+  under it.
+- **Which writes.** Only versioned changes that add a file at a path or remove one (create,
+  delete, move, a restore that returns a file) touch folder rows; a save of an existing file
+  does not. The affected folders are the ancestors of the path (both paths for a move) whose
+  effective policy is on now, computed in Rust from the resolver's anchors.
+- **One statement per request.** A CTE over the affected ancestors starts each one with no open
+  row and ends each open one with no live file left under it. The existence probe is an index
+  probe with `LIMIT 1` over the folder's range in live `nodes` (`path >= 'folder/' AND path <
+  'folder0'`, the existing range idiom), run after the node writes; never a count. A folder
+  move or delete starts and ends every affected folder (the moved folders at their old and new
+  paths, and the ancestors on both sides) in one statement, inside the existing
+  `limits.max_subtree_nodes` cap.
+- **Per-folder locks.** "Last file leaves" races: two sessions that delete the last two files
+  at once each still see the other's file, and the folder never ends; a create racing the last
+  delete likewise. So before the folder statement a writer takes a transaction-scoped advisory
+  lock per affected folder, sorted, in one statement, in its own lock class (the same helper as
+  the key locks, a different class). These locks are not path locks: they do not interact with
+  the shared and exclusive path locks; they are held from the folder statement to commit, and
+  only in versioned areas. Lock order: node rows, version
+  rows, folder locks, key locks.
+- **Turn-on, window, expiry, purge.** A policy change that turns history on starts a row for
+  each folder under the anchor that has a live file and no open row, and ends each open row of
+  a folder there that has no live file (rows left open from an earlier on-period), inside the
+  same `limits.max_subtree_nodes` cap. A window change updates the anchor's folder rows as it
+  does its versions. Expiry and purge remove ended folder rows like versions (no content, no
+  keys). Turning off changes no row, as for versions.
+- Unversioned writes run none of this, so the pinned statement counts hold.
 
 ### 6. Expiry
 
@@ -402,19 +511,24 @@ The `maintenance` job, per tenant, in batches of 1,000, removes versions with
 `expires_at < now()` (database clock), oldest first. **Lock order**, the same as writers: it
 first locks the node rows of the batch (`SELECT ... FROM nodes ... FOR UPDATE SKIP LOCKED`; a
 skipped node's versions wait for the next pass), then the versions rows. For each removed
-version:
+batch (`versions::release`):
 
-- its own content: if the version before it (same node) still exists and has no own content,
-  the content is handed to it (it reads from this one); otherwise an object goes to the queue
-  and inline bytes go with the row;
-- if `nodes.history_change_id` names it (a moved-out file whose window passed), the pointer
-  moves to the version before it if that one has no own content, else NULL.
+- the version rows are deleted; inline bytes go with the rows;
+- a `nodes.history_change_id` that names a removed version (a moved-out file whose window
+  passed) is set to NULL;
+- `release_keys` runs for their keys (key locks last): a key the live file or another version
+  still references stays.
+
+Every version holds its own content, so the order in which versions go never matters.
 
 The pass also prunes idempotency keys, as today, and sets the gauges
 `mindmount_history_versions{tenant}` and `mindmount_history_bytes{tenant}`.
 
 This keeps every version from the window plus each file's version as of the window start
 (scope decision 3): the version current at the window start ends inside the window.
+
+The same pass removes `folder_versions` rows with `expires_at < now()` (no locks beyond the
+rows; they hold no content).
 
 ### 7. Access
 
@@ -426,16 +540,17 @@ This keeps every version from the window plus each file's version as of the wind
   README examples name the new scopes where they show history.
 - `GET /v1/changes` moves to `fs:history` and keeps its row visibility rule (recorded carrier
   and current carrier), its redaction of moves, and admin-only `acl`, `policy` and now `purge`
-  rows.
+  rows. It is the audit log, not old content, so decision 10 does not change it.
 - `GET /v1/versions` needs `fs:history`. On `GET /v1/files`, `GET /v1/stat` and `GET /v1/list`,
   a request with `at` needs `fs:versions`; without `at` it is unchanged.
 - Restore needs `fs:versions` and `fs:write`; the policy, `GET /v1/anchors` and purge need
   `fs:admin`.
-- **Path ACLs on top.** A version is shown when the caller can read the **current carrier of its
-  path** (the carrier of the deepest existing node on the path's chain, as the resolver computes
-  it; for a deleted file, the folder it was in), **and** the carrier recorded on its start
-  change (decision 10). In `list?at=` and the version list, both are computed and filtered in
-  the query against the caller's readable carriers, as `store/history.rs` binds
+- **Path ACLs on top.** A version (or a folder in a point-in-time view) is shown when the caller
+  can read the **current carrier of its path** (the carrier of the deepest existing node on the
+  path's chain, as the resolver computes it; for a deleted file, the folder it was in). The
+  carrier recorded on its start change is not checked (decision 10): whoever may read the path
+  now sees its history. In `list?at=` and the version list, the carrier is computed and filtered
+  in the query against the caller's readable carriers, as `store/history.rs` binds
   `readable.sql_filter()` today, so a page never comes back short because of a filter after
   the query. A version list shows each version's path then; a version whose path the caller may
   not see is left out, as `/v1/versions` leaves out hidden snapshots today. A file restore also
@@ -462,21 +577,25 @@ was there at `at`; `history <path>` follows the file now at `path` through its o
   the path and that is not a delete version. None: `not_found` ("no history for <path> at that
   moment"). A file read needs no `history_since` check: versions from an earlier on-period stay
   readable (scope decision 7).
-- `GET /v1/files/{path}?at=` serves that version's content (it resolves as in section 1), with
+- `GET /v1/files/{path}?at=` serves that version's own content (its inline bytes or its key), with
   `ETag "{node_id}:c{change_id}:{first 8 hex of content_sha256}"`, so a merge into the version
   changes its tag and a `Range` read with `If-Range` never joins two contents. `Range` and
   `redirect=presigned` work as for live files.
 - `GET /v1/stat?path=&at=` answers the entry as it was: path, size, hash, the version's start
   change, its `updated_at`, actor and op.
 - `GET /v1/list?path=&at=&cursor=&limit=` is the **point-in-time view** of a folder, one level:
-  the files and implicit folders under `path` at that moment (from `versions_path` over the
-  folder's range), each with its version's start change, size and hash. It is refused with
+  the files directly in `path` at that moment (their answering versions, read from `versions` by
+  `parent_path` through `versions_parent`), each with its version's start change, size and
+  hash, and the folders directly in `path` at that moment (rows of `folder_versions` by
+  `parent_path` that started at or before N and had not ended at N; section 5, "Folder
+  versions"). It reads only the folder's direct children and their versions, never the
+  subtree, and derives no folder from deeper rows. It is refused with
   "history starts at <time> under <folder>" if N is earlier than the `history_since` of the
   anchor that governs `path` now, or of any anchor below `path` whose history is on now, and
   with "history was off from <time>" if N is later than the `history_until` of the anchor that
   governs `path` (history is off there now), or if the governing anchor is not on now and has
-  no `history_until`. So a view is never partial. Links
-  and anchors are not shown (they have no versions).
+  no `history_until`. So a view is never partial. Links are not shown (they have no versions);
+  an anchor shows as a folder while files were under it.
 - `GET /v1/versions?path=` (the file now at `path`) or `?node_id=` (a deleted file): one file's
   versions, newest first, following renames: start change, start time, `updated_at`, actor, op,
   path then, size, hash, and whether it has content. Paged as today.
@@ -495,10 +614,12 @@ inserted again with its old id, so its versions continue and `history` follows i
 undelete. Its own ACL entries are not revived (they went with the row); it inherits its folder's
 carrier. A restore to `to` while the source file is live is a copy and gets a new node, whose
 `restore` change's context names its source. A taken path is a `conflict` unless `to` names another path or `overwrite` is set. `if_match`
-makes it conditional on the live file at the destination. Content in S3 is copied to a new
-object first (`BlobStore::copy`, registered as a pending upload), because the version keeps
-its own; inline content is copied in the transaction. A restore with the live file's hash makes
-no version.
+makes it conditional on the live file at the destination. The restored file reuses the
+version's content: its S3 key (a new reference to the same object, no copy and no pending
+upload) or its inline bytes, copied in the write transaction. That transaction locks the source
+version `FOR SHARE` and re-reads it (gone: `not_found`), and takes the key lock before it adds
+the reference (section 3, "Concurrency on shared keys"). So no S3 call runs for a restore. A
+restore with the live file's hash makes no version.
 
 **Folder.** One transaction, all or nothing, under an exclusive path lock on the folder and
 shared locks on its ancestors (as a folder move). The restore compares the view at `at` with
@@ -523,24 +644,23 @@ the folder now:
   races, not a serial order (stated in the API docs).
 - The answer lists the paths written, returned and deleted.
 
-S3 content for a folder restore is copied before the transaction, each copy registered as a
-pending upload, from the view computed in a read-only transaction. Under the locks the view and
-the folder are computed again; if what needs copying differs, the transaction rolls back, the
-copies are queued, and the answer is `version_conflict` ("the folder changed while restoring;
-run it again"). Copies not used by the commit are queued. So no S3 call runs under the
-locks.
+A folder restore has no copy step: under its locks it computes the view and the folder now,
+locks the source versions `FOR SHARE`, takes the key locks of the keys it reuses, and writes
+everything in the one transaction, each file as a file restore does. No S3 call runs.
 
 ### 10. Purge
 
 `POST /v1/history/purge {path, before?, dry_run?}` (`fs:admin`). It removes the versions whose
 `path` is at or below `path`, or whose node's current path is (so a file's own past follows it),
-that started before `before` (a change id or a timestamp; default: all). It never removes the
-version a live file's content is borrowed by (`nodes.history_change_id`): a purge removes the
-past, never the present. It locks node rows before version rows, as expiry does. A path filter
-can remove versions from the middle of a file's history (a file that moved through the folder),
-so a removed version's own content goes through the same hand-back as expiry: to the nearest
-earlier kept version of the node if that one has no own content and so resolved to it;
-otherwise its object goes to the queue (from `DELETE ... RETURNING`, in the same transaction). Over
+that started before `before` (a change id or a timestamp; default: all), and the ended
+`folder_versions` rows at or below `path` that started before `before`. It never removes the
+version `nodes.history_change_id` names (the file's newest version) or a folder row that has not
+ended: a purge removes the past, never the present. It locks node rows, then version rows, then
+key locks, as expiry does, and waits rather than skips. A path filter can remove versions from
+the middle of a file's history (a file that moved through the folder); every version holds its
+own content, so the others are not affected. Removal is the same `versions::release` as
+expiry: delete the rows, clear pointers that named them, `release_keys` for their keys, in the
+same transaction. Over
 `limits.max_subtree_nodes` versions it refuses with `too_large`, and the message suggests a
 subfolder or `before`. One `purge` audit row on `path` (admin-only), its context with the count
 and the bytes; its `node_id` is the node at `path` if there is one, else the nearest anchor
@@ -575,7 +695,7 @@ work. The unversioned "before" is the speed-fast run above; it is not rerun. No 
 
 - Server spec (`docs/specs/2026-10-23-mindmount-server-design.md`): data model (`versions`,
   `object_uploads`, `object_deletes`, `nodes` columns; `blobs` and `snapshots` gone), "Blob
-  lifecycle" rewritten as "Content ownership", "History access", the API tables, "Background
+  lifecycle" rewritten as "Content storage", "History access", the API tables, "Background
   jobs", invariants 5 and 7.
 - README: history, the CLI commands, the scopes, the config keys.
 - CLI spec command tables.
@@ -592,13 +712,14 @@ work. The unversioned "before" is the speed-fast run above; it is not rerun. No 
 - `conflict`: a file restore onto a taken path without `to`/`overwrite`; a folder restore that
   needs a path a link, an anchor, a folder or an unversioned file takes (the message names the
   visible paths).
-- `version_conflict` (412): `if_match` or `if_unchanged_since` fails; a folder changed under a
-  folder restore between its copies and its commit.
-- `not_found`: nothing at that path at that moment, or the caller may not see it.
+- `version_conflict` (412): `if_match` or `if_unchanged_since` fails.
+- `not_found`: nothing at that path at that moment, or the caller may not see it; a restore
+  whose source version went (expired or purged) before its write transaction locked it.
 - `invalid_request`: `at` is neither a change id nor a timestamp; `window_days` out of range or
   given without `"on"`; a folder view or folder restore at a moment before a history start
   under it (message "history starts at <time> under <folder>").
-- `unavailable`: a write whose pending upload was already queued (retry).
+- `unavailable`: a write whose pending upload was already queued, or an add of a key reference
+  whose key lost its last reference or was queued first (retry).
 - A failed object delete is retried with backoff and never surfaces to a client.
 
 ## Testing
@@ -606,39 +727,55 @@ work. The unversioned "before" is the speed-fast run above; it is not rerun. No 
 All server tests are modules of `crates/mindmount-server/tests/it/`.
 
 - **The invariant checker** (`tests/it/history/invariant.rs`), written with the first version
-  code: every version in its window resolves (inline bytes, or an object that exists in
-  RustFS); no `object_deletes` key and no deleted object is resolved by any version or live
-  file; every key has exactly one owner row; every live file in a versioned folder has a
-  version that is not ended and that `history_change_id` names; every read `?at=` that the
-  test's model knows returns the model's bytes, and a moment the model marks as ended answers
-  `not_found`. Every hand-written history test calls it after each step.
+  code: every version in its window except a delete version has its own content (inline bytes,
+  or a key); each object under the tenant prefix (listed in RustFS) is referenced by at least
+  one node or version, or is exactly one `object_uploads` or one `object_deletes` row, never
+  both kinds; every key a node or a version references exists in the bucket and is neither
+  pending nor queued; every live file whose resolved policy is on has a pointer naming a version
+  that is not ended; every live implicit folder in a versioned area has an open
+  `folder_versions` row and no ended folder row has a live file under it; and, from the
+  read-past code on, every read `?at=` that the test's model knows returns the model's bytes,
+  and a moment the model marks as ended answers `not_found`. Every hand-written history test
+  calls it after each step.
 - **The random driver** (`tests/it/history/random.rs`), seeded with `rand`: sequences of save,
   same-minute save by the same and another actor, move in, out and within (versioned and
   unversioned), folder move, delete, file and folder restore, policy on, off, inherit, removal
-  and window change (nested anchors included), expiry pass, purge, and delete-worker pass,
-  against a model; the checker after every step. A fixed list of seeds runs on every
+  and window change (nested anchors included), folder create (the first file in a new folder),
+  folder move and folder delete, expiry pass, purge, delete-worker pass, and a two-session step
+  (an adder and the last remover of one key; two last deletes in one folder; a create racing
+  the last delete), against a model; the checker after every step. A fixed list of seeds runs on every
   `cargo test` (about one existing module's cost); `MINDMOUNT_HISTORY_SEEDS=<n>` runs more by
   hand. A failure prints the seed and its steps. Time moves by a test-only SQL helper that
   shifts stored timestamps back, run in the test crate as the container's owner role; nothing
   test-only goes into the server.
-- **One or two hand-written tests per rule**, each covering its rule fully: the hand-over
-  (replace, delete, move out then save, a version gone before the hand-over); every new version
+- **One or two hand-written tests per rule**, each covering its rule fully: content per version
+  (an inline save copies its bytes; a large save shares the key and the old key stays with the
+  previous version; a key is queued only when its last reference goes; a delete leaves the key
+  on the version); ending the newest version (a save or delete after history is turned off,
+  move out then save); the races on a shared key with two sessions (two last removals queue
+  the key once; an adder and the last remover: the object survives or the add fails cleanly,
+  also for restore); folder versions (start and end, a folder move, the two "last file
+  leaves" races with two sessions); every new version
   takes the pointer (save, rename, save: a read after the rename returns the content then); the
   merge (same actor and minute; another actor; next minute; into a create, a restore or a
   baseline from an earlier minute: never; after the policy is turned off: never); same-hash
   save; baseline at turn-on and its cap; newly versioned files from `inherit` or removal of an
   `off` anchor; history start of an override under an `on` ancestor; a moved-out file whose new
   folder is turned on (resumed, and with a change since: baseline); a read at a moment after a
-  state ended (no history, never the older content); window change; expiry including the
-  hand-back of a moved file with a shorter window, and a writer holding the node during the
-  pass; the pending upload (heartbeat until commit; a row the worker queued before the commit
+  state ended (no history, never the older content); window change; expiry (a moved file's
+  newer versions with a shorter window expire first and the older ones keep their content; a
+  key the live file still uses is not queued; a writer holding the node during the pass); the pending upload (heartbeat until commit; a row the worker queued before the commit
   makes the write fail); edit of a large text file; the delete worker (grace, lease, backoff,
-  not found); scopes and both carrier checks on every history route; file and folder restore
-  (conflicts, cap, `if_unchanged_since`, unversioned subfolder, a race that changes the copies);
+  not found); scopes and the current-carrier check on every history route (a version written
+  under a hidden carrier shows once the file moves to a readable folder); file and folder
+  restore (key reuse, conflicts, cap, `if_unchanged_since`, unversioned subfolder);
   purge (keeps the present, `dry_run`, objects queued, a file that moved through the purged
   folder keeps its earlier content); batch items in versioned folders.
 - `query_plans`: the expiry pass, the point-in-time file lookup, `list?at=` with its carrier
-  filter, the version list and the delete worker's claim, on the large data set.
+  filter (with about 50,000 versions under `docs/sub/`, `list?at=` of `docs` reads only direct
+  children through `versions_parent` and `folder_versions_parent`, with a bounded row count), a
+  deep write's ancestor folder statement (index only), the version list and the delete
+  worker's claim, on the large data set.
 - CLI tests: the new commands' output and the `diff` exit codes; the purge confirmation.
 - Unit tests: `at` parsing, the merge condition, the policy resolution, and the function that
   sets history start and history end (on, off, inherit under an off or unset parent, removal).
