@@ -825,6 +825,69 @@ async fn nothing_lands_after_shutdown_reported_it_unsaved() {
     );
 }
 
+/// A batch applies a put and its answer is lost; then the tenant's inline limit drops, so the
+/// retry is refused as too large. The direct save that follows replays the batch's key: a
+/// new key on the old base would meet the version the lost batch made, a false `ESTALE`.
+#[tokio::test]
+async fn a_lost_put_retried_as_too_large_replays_its_key() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.bin", "v1").await;
+    let body = vec![b'x'; OVER_LOWERED_LIMIT];
+    h.write_file("/f.bin", &body).await.unwrap();
+    let lose = h.core.lose_answers(RequestKind::Batch);
+    assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::ETIMEDOUT));
+    h.api()
+        .update_tenant_settings(|settings| {
+            settings.inline_max_bytes = Some(LOWERED_INLINE_LIMIT);
+        })
+        .await
+        .unwrap();
+    lose.release();
+    settle_after_failures(&h).await;
+    assert_eq!(h.server_bytes("/f.bin").await, body);
+    let record = h.api().stat(&p("/f.bin")).await.unwrap();
+    assert_eq!(record.version, Some(Version::new(2)), "saved once");
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "{}",
+        h.core.error_log_text()
+    );
+}
+
+/// A put whose answer was lost, then grown past the inline limit, is saved directly: with the
+/// lost batch's key, as above.
+#[tokio::test]
+async fn a_lost_put_grown_past_the_limit_replays_its_key() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.bin", "v1").await;
+    h.write_file("/f.bin", b"small").await.unwrap();
+    let lose = h.core.lose_answers(RequestKind::Batch);
+    assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::ETIMEDOUT));
+    let ino = h.ino("/f.bin").await;
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    let large = vec![b'x'; DEFAULT_INLINE_MAX_BYTES + 1];
+    h.core
+        .write(opened.fh, 0, Bytes::from(large.clone()))
+        .await
+        .unwrap();
+    lose.release();
+    let _ = h.core.flush(opened.fh).await;
+    h.core.release(opened.fh).await;
+    settle_after_failures(&h).await;
+    assert_eq!(h.server_bytes("/f.bin").await, large);
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "{}",
+        h.core.error_log_text()
+    );
+}
+
 /// The direct save of a file refused as too large runs in its own task; an fsync waiting on
 /// the queue gets its error and never sends the file a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

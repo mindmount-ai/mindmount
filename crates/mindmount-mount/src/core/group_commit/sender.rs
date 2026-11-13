@@ -832,6 +832,8 @@ impl MountCore {
             return Copied::Nothing;
         }
         if !self.may_queue(&state) {
+            let size = state.size();
+            replay_lost_key(&mut state, &entry, size);
             drop(state);
             return Copied::Direct(LeftOver {
                 inode,
@@ -1090,6 +1092,7 @@ impl MountCore {
                 return;
             }
             Err(error) if is_too_large(&error) => {
+                replay_lost_key(&mut state, &put.entry, put.send.sent_len);
                 drop(state);
                 self.spawn_direct_save(inode, put.state);
                 return;
@@ -1186,6 +1189,19 @@ impl MountCore {
             return;
         }
         self.let_go_of_write(state.ino(), shared);
+    }
+}
+
+/// Spec "Keys and lost answers": an entry sent once, its answer lost, may be applied under its
+/// key already, so the direct save it gets instead replays that key (the server replays a
+/// batch's key for a single `PUT` of the same path). A new key on the old base would meet the
+/// version that attempt made: a false `ESTALE`, and the buffer lost.
+fn replay_lost_key(state: &mut WriteState, entry: &Entry, sent_len: u64) {
+    if entry.sent && state.pending().is_none() && !state.is_appending() {
+        state.start_upload(PendingUpload {
+            key: entry.key,
+            sent_len,
+        });
     }
 }
 
