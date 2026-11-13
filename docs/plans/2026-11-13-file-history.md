@@ -45,7 +45,7 @@ below means its design section N. Scope: `docs/product/initiatives/4-file-histor
 - Window 1–365 days, default 30. Turn-on cap and purge cap: `limits.max_subtree_nodes`.
 - Scopes: `fs:history`; `fs:versions` implies `fs:history`; `fs:admin` implies both.
 - **Lock order** for every transaction that touches both: node rows first, then version rows.
-  Expiry and purge lock both `SKIP LOCKED`.
+  Expiry locks both `SKIP LOCKED`; purge waits, in the same order.
 - Every history test calls `invariant::check` (Task 5) after every step that changes state.
 - Words: plain English or `docs/glossary.md` terms; never item codes. Glossary terms are added in
   the task that introduces their code (named in each task), not before.
@@ -152,7 +152,7 @@ used for real in Task 16.
   assert the count equals the number measured now, written as a named constant
   `INLINE_OVERWRITE_STATEMENTS` with a comment "measured on speed-fast, a39f3e2") and
   `an_inline_batch_runs_the_pinned_statements` (a batch of 3 creates and 2 overwrites,
-  `BATCH_STATEMENTS`). Run them on the unchanged code under `timeout 2400` → PASS; these numbers
+  `BATCH_STATEMENTS`) and `an_inline_delete_runs_the_pinned_statements` (`DELETE_STATEMENTS`). Run them on the unchanged code under `timeout 2400` → PASS; these numbers
   never change in this plan, and both tests also assert that no statement names `versions` or
   `object_deletes`.
 - [ ] **Step 2: Remove** every snapshot item (spec 2, 4): `record_snapshot(s)`, `SnapshotRecord`,
@@ -244,7 +244,9 @@ used for real in Task 16.
 **Files:**
 - Modify: `store/object_queue.rs`, `ingest.rs`, `store/{write,edit}.rs`, `api/files.rs`,
   `jobs.rs`, `config.rs`, `blobs/{mod,s3}.rs`, `telemetry.rs`; testkit `src/lib.rs`
-- Tests: `tests/it/{object_queue,edit,jobs}.rs`
+- Tests: `tests/it/{object_queue,edit,jobs,files_write}.rs` (`the_upload_of_a_refused_write_is_deleted`
+  becomes "queued once, never the node's", or is deleted in favour of
+  `a_refused_large_put_queues_its_upload`)
 - Glossary: add "Pending upload", "Delete queue".
 
 **Interfaces:**
@@ -311,7 +313,9 @@ used for real in Task 16.
 - Create: `src/store/versions.rs`, `src/store/history_policy.rs`; tests
   `tests/it/history/{mod,invariant,policy,write}.rs` (`history.rs` moves to `history/mod.rs`
   unchanged)
-- Modify: `store/{write,files,edit,resolver,anchors,node}.rs`, `api/admin.rs`, proto `api.rs`
+- Modify: `store/{write,files,edit,resolver,anchors,node}.rs`, `api/admin.rs`, proto `api.rs`,
+  `types.rs`; testkit `src/lib.rs` (`anchor(path)` builds the new `PutAnchorRequest` with
+  `history: None, window_days: None`)
 - Glossary: "Version" rewritten (a stored state of a file in its history, made by each change in
   a folder whose history is on); "Version number" (the old "Version" text); "History policy",
   "History window", "History start", "Baseline", "Hand-over" (with "borrow").
@@ -329,11 +333,13 @@ used for real in Task 16.
     baselines (cap → `too_large` "turn history on per subfolder") and the pointer update, and
     the window change (`window_days` and `expires_at` = the superseding change's `created_at`
     plus the new window).
+- Produces in proto `types.rs`: `enum VersionKind { Save, Create, Restore, Move, Delete, Baseline }`,
+  with the same `cfg_attr(sqlx::Type)` and `wire_names!` pattern as `ChangeOp`; the server uses it.
 - Produces in `store/versions.rs`:
-  - `enum VersionKind { Save, Create, Restore, Move, Delete, Baseline }` (text `sqlx::Type`).
   - `enum Leaving { Replaced, MergedAway, Deleted }`.
   - `hand_over(conn, tenant, node: NodeId, locked: &LockedFile, leaving: Leaving, ending: ChangeId, settings: &WriteSettings) -> AppResult<()>` —
     spec 5: `MergedAway`, a NULL pointer, or zero rows updated → drop (an object to the queue);
+    with a NULL pointer and no `object_key` it runs no statement at all;
     else move the node's inline bytes (`coalesce(content_bytes, convert_to(content_text, 'UTF8'))`)
     or key to the version, set `superseded_by = ending`, `expires_at = now() + window` if unset,
     and `nodes.history_change_id = NULL`.
@@ -349,8 +355,9 @@ used for real in Task 16.
   `history` and `window_days`.
 - Produces (test): `history::invariant::check(app: &TestApp, model: Option<&Model>)`,
   `history::policy::history_on(app, path, days)`, `history::write::same_minute(app)` (when the
-  database clock's second is 55 or more, sleeps past the minute; call before every same-minute
-  pair).
+  database clock's second is 55 or more, sleeps past the minute: at most 5 s, never a whole
+  minute; call before every same-minute pair). A test that needs "the next minute" uses
+  `clock::age`, never a wait.
 
 - [ ] **Step 1: The invariant checker** (`history/invariant.rs`), per spec "Testing": every
   version not expired resolves (own `content`; own `object_key` in `bucket::objects`; else the
@@ -389,8 +396,8 @@ used for real in Task 16.
   stays, so the pinned counts hold. `delete_file_locked(conn, tenant, request, node: &NodeRow, locked: &LockedFile, physical, settings)`:
   record the change, `hand_over(Deleted)`, `record_version(Delete, ends_at_start)` when
   versioned, then delete the node (also from the move-overwrite path).
-- [ ] **Step 5:** Run the history module, then under `timeout 2400` the server `it` binary →
-  PASS (statement-count tests unchanged). fmt, clippy, `openapi`.
+- [ ] **Step 5:** Run the history module, then under `timeout 2400` the server `it` binary and
+  the mount `it` binary → PASS (statement-count tests unchanged). fmt, clippy, `openapi`.
 - [ ] **Step 6: Commit** `feat(server): history policy and versions on single-file writes`.
 
 ---
@@ -521,7 +528,7 @@ callers `fs:history`.
 **Interfaces:**
 - Produces proto: `enum At { Change(ChangeId), Time(DateTime<Utc>) }` with `FromStr` (all digits
   → change id; else RFC 3339; else error → `invalid_request`); `at: Option<At>` on `StatQuery`,
-  `ListQuery` and the file read query; `ETag::version(node_id, change_id, sha: &Sha256)` →
+  `ListQuery` and the file read query; `ETag::version(node_id, change_id, sha_hex: &str)` →
   `"{node}:c{change}:{first 8 hex of sha}"`.
 - Produces proto responses: `PastEntry { path, kind: NodeKind, node_id, change_id, version_kind: VersionKind, updated_at, actor, op: ChangeOp, size_bytes: Option<i64>, content_sha256: Option<String> }`
   for `stat?at=`; `PastListResponse { entries: Vec<PastEntry>, next_cursor: Option<String> }`
@@ -681,7 +688,8 @@ Tests `tests/it/history/purge.rs`.
 
 ### Task 14: Client and CLI
 
-**Files:** Modify client `endpoints/{files,history,admin}.rs`; CLI `commands/{history,admin,cat,mod}.rs`,
+**Files:** Modify client `endpoints/{files,history,admin}.rs`; testkit `src/lib.rs` (its
+`anchor` helper follows the new `put_anchor`); CLI `commands/{history,admin,cat,mod}.rs`,
 `output.rs`, `main.rs` (exit code of `diff`), `Cargo.toml` (`similar`), CLI `tests/it/` modules.
 
 **Interfaces:**
@@ -702,7 +710,7 @@ Tests `tests/it/history/purge.rs`.
 - [ ] **Step 2:** Run `cargo test -p mindmount-cli --test it` → FAIL.
 - [ ] **Step 3: Implement.** `diff`: `similar::TextDiff::from_lines(..).unified_diff()` with headers
   `a/<path>@<rev>` and `b/<path>@<rev or now>`; binary = not UTF-8 or contains NUL (the upload rule).
-- [ ] **Step 4:** Under `timeout 2400` the CLI `it` binary; the CLI dependency check from
+- [ ] **Step 4:** Under `timeout 2400` the CLI `it` binary and the mount `it` binary; the CLI dependency check from
   AGENTS.md; fmt; clippy.
 - [ ] **Step 5: Commit** `feat(cli): history, show, diff, restore and anchor history commands`.
 
