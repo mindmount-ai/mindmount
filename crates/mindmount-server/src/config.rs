@@ -232,6 +232,8 @@ pub struct Limits {
     pub tenant_defaults: TenantDefaults,
     #[serde(flatten)]
     pub database: DatabaseLimits,
+    #[serde(flatten)]
+    pub history: HistoryLimits,
 }
 
 impl Limits {
@@ -243,7 +245,8 @@ impl Limits {
         self.links.validate()?;
         self.metadata.validate()?;
         self.tenant_defaults.validate()?;
-        self.database.validate()
+        self.database.validate()?;
+        self.history.validate()
     }
 }
 
@@ -479,6 +482,36 @@ impl SearchLimits {
             ("regex_size_limit", widen(self.regex_size_limit)),
             ("grep_max_scan_bytes", self.grep_max_scan_bytes),
         ]
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        require_positive(&self.positive_limits())
+    }
+}
+
+/// Restoring the past.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HistoryLimits {
+    /// Files one folder restore may write, return and delete in its one transaction.
+    pub max_restore_files: usize,
+}
+
+/// Every file a folder restore touches is written in one transaction, with its row and key
+/// locks held to the end; a larger folder is restored a subfolder at a time.
+const MAX_RESTORE_FILES: usize = 1_000;
+
+impl Default for HistoryLimits {
+    fn default() -> Self {
+        Self {
+            max_restore_files: MAX_RESTORE_FILES,
+        }
+    }
+}
+
+impl HistoryLimits {
+    fn positive_limits(&self) -> [NamedLimit; 1] {
+        [("max_restore_files", widen(self.max_restore_files))]
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -791,6 +824,7 @@ mod tests {
             assert_eq!(config.auth.mode, AuthMode::Jwt);
             assert_eq!(config.limits.tenant_defaults.inline_max_bytes, 262_144);
             assert_eq!(config.limits.upload.max_file_bytes, 5 * 1024 * 1024 * 1024);
+            assert_eq!(config.limits.history.max_restore_files, 1_000);
             assert_eq!(config.blobs.prefix, "mindmount");
             assert_eq!(config.listen_addr.port(), 7070);
             assert_eq!(config.metrics_listen_addr.port(), 9464);
@@ -831,7 +865,7 @@ mod tests {
     /// Every `limits.*` key, each set to a distinct value, lands in its own field.
     #[test]
     fn every_limits_env_key_sets_its_field() {
-        const KEYS: [&str; 35] = [
+        const KEYS: [&str; 36] = [
             "max_file_bytes",
             "inline_max_bytes",
             "edit_blob_max_bytes",
@@ -867,6 +901,7 @@ mod tests {
             "buffered_body_concurrency",
             "buffered_body_wait_secs",
             "max_subtree_nodes",
+            "max_restore_files",
         ];
         const FIRST_VALUE: usize = 101;
         Jail::expect_with(|jail| {
@@ -911,6 +946,7 @@ mod tests {
             assert_eq!(limits.batch.buffered_body_concurrency, 133);
             assert_eq!(limits.batch.buffered_body_wait, Duration::from_secs(134));
             assert_eq!(limits.listing.max_subtree_nodes, 135);
+            assert_eq!(limits.history.max_restore_files, 136);
             Ok(())
         });
     }
@@ -938,7 +974,7 @@ mod tests {
     fn limits_that_must_be_positive_are_validated() {
         // A literal list, not the groups' own `positive_limits()`: a limit left out of its
         // group's list must fail here.
-        const POSITIVE: [&str; 23] = [
+        const POSITIVE: [&str; 24] = [
             "max_file_bytes",
             "upload_part_bytes",
             "upload_parts_in_flight",
@@ -962,6 +998,7 @@ mod tests {
             "metadata_max_bytes",
             "max_inline_setting",
             "db_max_connections",
+            "max_restore_files",
         ];
         for limit in POSITIVE {
             Jail::expect_with(|jail| {

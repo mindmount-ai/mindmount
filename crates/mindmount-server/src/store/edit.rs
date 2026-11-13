@@ -12,7 +12,7 @@ use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use super::settings;
 use super::write::{
-    WriteContent, WriteKind, WriteOutcome, WriteRequest, commit_write, write_locked,
+    Locks, WriteContent, WriteKind, WriteOutcome, WriteRequest, commit_write, write_locked,
 };
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
@@ -130,7 +130,7 @@ pub async fn edit_file(
                 }
                 let ingested = ingest_edited(state, op, edited, settings.inline_max_bytes).await?;
                 let write = edited_write(edit, &ingested, precondition);
-                write_locked(tx, op, &write, resolved, delete_grace)
+                write_locked(tx, op, &write, resolved, delete_grace, Locks::Own)
                     .await
                     .map(|outcome| EditStep::Written(Box::new(outcome)))
             })

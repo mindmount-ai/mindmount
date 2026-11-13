@@ -12,11 +12,11 @@ use super::folder_versions::{AffectedFolders, lock_folders, update_folders};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{LinkRow, LockedFile, NodeRow, delete_node, locked_file};
-use super::object_queue::release_keys;
+use super::object_queue::{release_keys, release_keys_locked};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use super::versions::{NewVersion, end_newest, record_version};
-use super::write::WriteSettings;
+use super::write::{Locks, WriteSettings};
 use crate::app::AppState;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
@@ -164,7 +164,15 @@ pub(crate) async fn delete_and_remember(
         resolved,
         locked: &locked,
     };
-    delete_file_locked(conn, op.tenant, &op.ctx, &deleted, settings.delete_grace).await?;
+    delete_file_locked(
+        conn,
+        op.tenant,
+        &op.ctx,
+        &deleted,
+        settings.delete_grace,
+        Locks::Own,
+    )
+    .await?;
     remember(
         conn,
         op.tenant,
@@ -244,24 +252,30 @@ pub(crate) async fn delete_file_rows(
 /// link was the last entry of end. Content in S3 is released last, queued after
 /// `delete_grace` once nothing references it: the delete adds no reference, so it takes no
 /// key lock up front. The caller holds the path locks and the row lock, and has checked
-/// access and preconditions.
-pub async fn delete_file_locked(
+/// access and preconditions. Under `Locks::Held` (a folder restore) the caller holds the
+/// folder and key locks too and updates the folder rows itself, those of removed links
+/// included. Returns the file's `delete` change.
+pub(crate) async fn delete_file_locked(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
     deleted: &DeletedFile<'_>,
     delete_grace: Duration,
-) -> AppResult<()> {
+    locks: Locks,
+) -> AppResult<ChangeId> {
     let DeletedFile {
         node,
         resolved,
         locked,
     } = *deleted;
     let rows = delete_file_rows(conn, tenant, request, node, &resolved.physical).await?;
-    record_delete_history(conn, tenant, deleted, &rows).await?;
+    record_delete_history(conn, tenant, deleted, &rows, locks).await?;
     let released: Vec<&BlobKey> = locked.object_key.iter().collect();
-    release_keys(conn, tenant, &released, delete_grace).await?;
-    Ok(())
+    match locks {
+        Locks::Own => release_keys(conn, tenant, &released, delete_grace).await?,
+        Locks::Held => release_keys_locked(conn, tenant, &released, delete_grace).await?,
+    };
+    Ok(rows.change_id)
 }
 
 /// The history statements of a file delete, after its change rows: a delete version in a
@@ -272,6 +286,7 @@ async fn record_delete_history(
     tenant: TenantId,
     deleted: &DeletedFile<'_>,
     rows: &DeletedRows,
+    locks: Locks,
 ) -> AppResult<()> {
     let DeletedFile {
         node,
@@ -279,10 +294,12 @@ async fn record_delete_history(
         locked,
     } = *deleted;
     let mut folders = AffectedFolders::default();
-    folders.add(&resolved.policies, &[&resolved.physical]);
-    folders
-        .add_removed_links(conn, tenant, &rows.link_paths())
-        .await?;
+    if locks == Locks::Own {
+        folders.add(&resolved.policies, &[&resolved.physical]);
+        folders
+            .add_removed_links(conn, tenant, &rows.link_paths())
+            .await?;
+    }
     let folders = folders.into_vec();
     let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
     lock_folders(conn, tenant, &folder_paths).await?;

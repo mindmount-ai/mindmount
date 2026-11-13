@@ -18,7 +18,8 @@ use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
 use mindmount_server::store::anchors::LIST_ANCHORS_SQL;
 use mindmount_server::store::at::{
     CHAIN_ANCHORS_SQL, CHANGE_AT_TIME_SQL, FILE_AT_SQL, FOLDER_AT_SQL, FOLDER_CARRIERS_SQL,
-    LATER_START_BELOW_SQL, MOMENT_TIME_SQL, PAST_FILES_SQL, PAST_FOLDERS_SQL,
+    FOLDERS_CARRIERS_SQL, LATER_START_BELOW_SQL, MOMENT_TIME_SQL, PAST_FILES_SQL, PAST_FOLDERS_SQL,
+    VIEW_ALL_SQL,
 };
 use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
@@ -1107,6 +1108,32 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
                 .bind("/docs/sub")
                 .bind("/docs/sub/")
                 .bind("/docs/sub0")
+        })
+        .await;
+    // A folder restore's whole view reads the subtree's versions (one of the deep folders
+    // here) by path, and each node's newest version by node.
+    let deep = FsPath::parse("/docs/sub/d1").unwrap();
+    let (deep_lower, deep_upper) = deep.descendant_bounds();
+    let whole_view = planner
+        .check("whole view of a folder", VIEW_ALL_SQL, |q| {
+            q.bind(tenant)
+                .bind(deep_lower.clone())
+                .bind(deep_upper.clone())
+                .bind(moment)
+                .bind(1_001_i64)
+        })
+        .await;
+    for plan in &whole_view {
+        assert_scans("whole view", plan, "versions", PATH_INDEX, None);
+        assert_scans("whole view", plan, "versions", NODE_INDEX, None);
+    }
+    planner
+        .check("carriers of folders", FOLDERS_CARRIERS_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec!["/docs/sub".to_owned()])
+                .bind(vec!["/docs".to_owned()])
+                .bind(vec!["/docs/sub/".to_owned()])
+                .bind(vec!["/docs/sub0".to_owned()])
         })
         .await;
     planner

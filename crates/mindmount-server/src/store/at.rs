@@ -4,6 +4,8 @@
 //! held at N (not ended, or ended by a later change). An ended state answers nothing: never
 //! an older state shown as current.
 
+use std::collections::{BTreeSet, HashSet};
+
 use chrono::{DateTime, SecondsFormat, Utc};
 use mindmount_proto::api::{PastEntry, PastListResponse};
 use mindmount_proto::error::ErrorCode;
@@ -176,19 +178,169 @@ pub async fn entry_at(
     if let Some(version) = answering_version(conn, tenant, physical, shown, n, readable).await? {
         return Ok(version.to_entry(shown.clone()));
     }
-    let was_folder = physical.is_root()
-        || sqlx::query_scalar(FOLDER_AT_SQL)
-            .bind(tenant)
-            .bind(parent_path(physical))
-            .bind(physical.as_str())
-            .bind(n)
-            .fetch_one(&mut *conn)
-            .await
-            .db("folder_at")?;
-    if !was_folder || !folder_shown(conn, tenant, resolved, readable).await? {
+    if !folder_at(conn, tenant, physical, n).await?
+        || !folder_shown(conn, tenant, resolved, readable).await?
+    {
         return Err(no_history(shown));
     }
     Ok(PastEntry::folder(shown.clone()))
+}
+
+/// Whether the folder `physical` was there at moment `n` by its folder rows (the root always
+/// is). A folder whose parent was not versioned has no rows.
+pub async fn folder_at(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    physical: &FsPath,
+    n: ChangeId,
+) -> AppResult<bool> {
+    if physical.is_root() {
+        return Ok(true);
+    }
+    sqlx::query_scalar(FOLDER_AT_SQL)
+        .bind(tenant)
+        .bind(parent_path(physical))
+        .bind(physical.as_str())
+        .bind(n)
+        .fetch_one(&mut *conn)
+        .await
+        .db("folder_at")
+}
+
+/// A file of a folder's whole point-in-time view (`view_all`): its answering version.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ViewFile {
+    pub change_id: ChangeId,
+    pub node_id: NodeId,
+    pub path: FsPath,
+    pub content_sha256: Option<Sha256>,
+}
+
+/// Every file under the folder bounds `$2`..`$3` at moment `$4`, at most `$5`: the nodes
+/// with a version there that started by then (`versions_path`, a range over the subtree),
+/// each node's newest version by then (`versions_node`), kept when its state still held, it
+/// is under the folder, and it is not a delete. It reads the subtree's versions up to the
+/// moment, so only a restore (bounded by its caps) runs it.
+pub const VIEW_ALL_SQL: &str = r#"
+SELECT a.change_id, a.node_id, a.path, a.content_sha256
+FROM (SELECT DISTINCT node_id FROM versions
+      WHERE tenant_id = $1 AND path > $2 AND path < $3 AND change_id <= $4) candidate
+CROSS JOIN LATERAL (
+    SELECT v.change_id, v.node_id, v.path, v.kind, v.content_sha256, v.superseded_by
+    FROM versions v
+    WHERE v.tenant_id = $1 AND v.node_id = candidate.node_id AND v.change_id <= $4
+    ORDER BY v.change_id DESC LIMIT 1
+) a
+WHERE a.path > $2 AND a.path < $3 AND a.kind <> 'delete'
+  AND (a.superseded_by IS NULL OR a.superseded_by > $4)
+ORDER BY a.path
+LIMIT $5
+"#;
+
+/// For each folder in `$2` (parents `$3`, descendant bounds `$4`, `$5`): whether it has live
+/// entries now, and its own carrier recorded when its newest folder row ended, while that
+/// carrier's node exists (as `FOLDER_CARRIERS_SQL`, for many folders).
+pub const FOLDERS_CARRIERS_SQL: &str = r#"
+SELECT f.path,
+       EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.path > f.lo AND n.path < f.hi)
+           AS live,
+       (SELECT newest.ended_carrier
+        FROM (SELECT e.ended_carrier FROM folder_versions e
+              WHERE e.tenant_id = $1 AND e.parent_path = f.parent AND e.path = f.path
+              ORDER BY e.change_id DESC LIMIT 1) newest
+        WHERE EXISTS (SELECT 1 FROM nodes z
+                      WHERE z.tenant_id = $1 AND z.id = newest.ended_carrier))
+           AS ended_carrier
+FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS f(path, parent, lo, hi)
+"#;
+
+/// The point-in-time view of `folder` at moment `n`, its whole subtree (spec 9: a folder
+/// restore), with the files the caller sees: each by `file_visibility` (its current access),
+/// and none under a folder that is gone now unless the caller reads that folder's own
+/// carrier recorded when it ended (fail closed: no row or a gone carrier hides it from all
+/// but admins), as a one-level view shows a gone folder. A folder live now hides nothing
+/// itself: its files are decided by their own access. More than `max_files` files is
+/// `too_large`.
+pub async fn view_all(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    folder: &FsPath,
+    n: ChangeId,
+    readable: &Readable,
+    max_files: usize,
+) -> AppResult<Vec<ViewFile>> {
+    let (lower, upper) = folder.descendant_bounds();
+    let files: Vec<ViewFile> = sqlx::query_as(VIEW_ALL_SQL)
+        .bind(tenant)
+        .bind(&lower)
+        .bind(&upper)
+        .bind(n)
+        .bind(sql_count(max_files.saturating_add(1)))
+        .fetch_all(&mut *conn)
+        .await
+        .db("view_all")?;
+    if files.len() > max_files {
+        return Err(AppError::too_large(format!(
+            "{folder} held more than {max_files} files then; restore each subfolder on its own"
+        )));
+    }
+    let ids: Vec<NodeId> = files.iter().map(|file| file.node_id).collect();
+    let visible = file_visibility(conn, tenant, readable, &ids).await?;
+    let files: Vec<ViewFile> = files
+        .into_iter()
+        .filter(|file| visible.allows(file.node_id))
+        .collect();
+    if matches!(readable, Readable::All) {
+        return Ok(files);
+    }
+    let hidden = hidden_gone_folders(conn, tenant, folder, &files, readable).await?;
+    Ok(files
+        .into_iter()
+        .filter(|file| {
+            !file
+                .path
+                .ancestors()
+                .iter()
+                .any(|above| hidden.contains(above))
+        })
+        .collect())
+}
+
+/// The folders strictly between `folder` and `files` that are gone now and that the caller
+/// may not see (`folder_shown` for a gone folder).
+async fn hidden_gone_folders(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    folder: &FsPath,
+    files: &[ViewFile],
+    readable: &Readable,
+) -> AppResult<HashSet<FsPath>> {
+    let between: BTreeSet<FsPath> = files
+        .iter()
+        .flat_map(|file| file.path.ancestors())
+        .filter(|above| above != folder && above.is_same_or_descendant_of(folder))
+        .collect();
+    if between.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let paths: Vec<&str> = between.iter().map(FsPath::as_str).collect();
+    let parents: Vec<&str> = between.iter().map(parent_path).collect();
+    let (lowers, uppers): (Vec<String>, Vec<String>) =
+        between.iter().map(FsPath::descendant_bounds).unzip();
+    let rows: Vec<(FsPath, bool, Option<CarrierId>)> = sqlx::query_as(FOLDERS_CARRIERS_SQL)
+        .bind(tenant)
+        .bind(&paths)
+        .bind(&parents)
+        .bind(&lowers)
+        .bind(&uppers)
+        .fetch_all(&mut *conn)
+        .await
+        .db("folders_carriers")?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, live, carrier)| !live && !carrier.is_some_and(|c| readable.allows(c)))
+        .map(|(path, _, _)| path)
+        .collect())
 }
 
 /// For a folder of `$2` at `$3` (`$4`, `$5`: its descendant bounds): whether it has live

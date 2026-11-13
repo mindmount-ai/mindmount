@@ -103,6 +103,20 @@ impl WriteKind {
 pub struct WriteOutcome {
     pub node: NodeRow,
     pub created: bool,
+    /// The write's change.
+    pub change_id: ChangeId,
+}
+
+/// Who takes a write's folder and key locks and starts or ends its folders' rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Locks {
+    /// The write itself, in the lock order.
+    Own,
+    /// A folder restore, which took every node row, version, folder and key lock its files
+    /// need before the first of them and updates the folder rows once after the last: the
+    /// write takes none again, releases with `release_keys_locked` and leaves the folder rows
+    /// to it.
+    Held,
 }
 
 impl WriteOutcome {
@@ -367,7 +381,8 @@ pub(crate) async fn write_and_remember(
     resolved: &Resolved,
     settings: &WriteSettings,
 ) -> AppResult<WriteOutcome> {
-    let outcome = write_locked(conn, op, write, resolved, settings.delete_grace).await?;
+    let outcome =
+        write_locked(conn, op, write, resolved, settings.delete_grace, Locks::Own).await?;
     remember_write(
         conn,
         op.tenant,
@@ -651,15 +666,16 @@ async fn insert_restored(
 /// pending upload, adopted before the node write, or, for a restore, the key of its source
 /// version, which the write locks `FOR SHARE` after the node row and, when it reuses a key,
 /// takes the folder and key locks for before the node write adds the reference (the lock
-/// order: node row, version rows, folder locks, key locks). Content it replaces that is in S3
-/// is released in the same transaction, queued after `delete_grace` once nothing references
-/// it.
+/// order: node row, version rows, folder locks, key locks), unless the caller holds them
+/// (`Locks::Held`). Content it replaces that is in S3 is released in the same transaction,
+/// queued after `delete_grace` once nothing references it.
 pub(crate) async fn write_locked(
     conn: &mut PgConnection,
     op: &Operation,
     write: &WriteRequest<'_>,
     resolved: &Resolved,
     delete_grace: Duration,
+    locks: Locks,
 ) -> AppResult<WriteOutcome> {
     let existing = match &resolved.node {
         Some(node) if node.kind != NodeKind::File => {
@@ -685,8 +701,9 @@ pub(crate) async fn write_locked(
         }
     };
     let content = source.columns()?;
-    let keys_locked = match source.reused_key() {
-        Some(key) => {
+    let keys_locked = match (locks, source.reused_key()) {
+        (Locks::Held, _) => true,
+        (Locks::Own, Some(key)) => {
             let old_key = existing
                 .as_ref()
                 .and_then(|(_, locked)| locked.object_key.as_ref());
@@ -694,7 +711,7 @@ pub(crate) async fn write_locked(
                 .await?;
             true
         }
-        None => false,
+        (Locks::Own, None) => false,
     };
     if let (Content::Ingested(ingested), Some(key)) = (&source, content.object_key) {
         let adopted = adopt_upload(conn, op.tenant, key).await;
@@ -744,11 +761,13 @@ pub(crate) async fn write_locked(
         size: content.size,
         kind: write.kind,
         keys_locked,
+        locks,
     };
     record_history(conn, op, resolved, &written, delete_grace).await?;
     Ok(WriteOutcome {
         node,
         created: existing.is_none(),
+        change_id,
     })
 }
 
@@ -765,8 +784,10 @@ struct WrittenFile<'a> {
     sha: Sha256,
     size: i64,
     kind: WriteKind,
-    /// The folder and key locks were taken before the node write (`lock_ahead_of_reuse`).
+    /// The folder and key locks were taken before the node write (`lock_ahead_of_reuse`),
+    /// or by the caller.
     keys_locked: bool,
+    locks: Locks,
 }
 
 /// A restore that reuses a key adds a reference with its node write, so it takes, before it,
@@ -805,7 +826,7 @@ async fn record_history(
 ) -> AppResult<()> {
     let tenant = op.tenant;
     let created = written.previous.is_none();
-    let folders = if created {
+    let folders = if created && written.locks == Locks::Own {
         affected_folders(resolved, &[&resolved.physical])
     } else {
         Vec::new()

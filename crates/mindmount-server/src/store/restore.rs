@@ -10,8 +10,12 @@ use mindmount_proto::types::NodeKind;
 use serde::Serialize;
 use sqlx::PgConnection;
 
+mod folder;
+
+pub use folder::restore_folder;
+
 use super::access::{Access, check_requested_path};
-use super::at::{self, VersionRow, no_history};
+use super::at::{self, VersionRow};
 use super::audit::AuditFields;
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::media::guess_media_type;
@@ -48,17 +52,24 @@ pub async fn restore(
         ));
     }
     check_requested_path(&op.caller, &req.path)?;
-    let source = answering_file(state, op, req).await?;
-    let destination = req.to.as_ref().unwrap_or(&req.path);
-    restore_file(state, op, &source, destination, req).await
+    let (source, n) = answering_file(state, op, req).await?;
+    match source {
+        Some(source) => {
+            let destination = req.to.as_ref().unwrap_or(&req.path);
+            restore_file(state, op, &source, destination, req).await
+        }
+        None => restore_folder(state, op, &req.path, n, req).await,
+    }
 }
 
-/// The file version that answers at `req.path` at `req.at`, for this caller.
+/// The moment `req.at` names, and the file version that answers at `req.path` then for this
+/// caller; none when no file does (then the path is restored as a folder). A hidden file is
+/// `not_found`.
 async fn answering_file(
     state: &AppState,
     op: &Operation,
     req: &RestoreRequest,
-) -> AppResult<VersionRow> {
+) -> AppResult<(Option<VersionRow>, ChangeId)> {
     let tenant = op.tenant;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let max_hops = state.config.limits.links.max_link_hops;
@@ -71,7 +82,7 @@ async fn answering_file(
     let version =
         at::answering_version(&mut tx, tenant, &resolved.physical, shown, n, &readable).await?;
     tx.rollback().await?;
-    version.ok_or_else(|| no_history(shown))
+    Ok((version, n))
 }
 
 /// Writes `source`'s content to `destination` as a `restore` change, through the write path
