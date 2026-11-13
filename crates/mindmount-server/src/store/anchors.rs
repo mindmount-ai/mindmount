@@ -218,7 +218,10 @@ pub async fn put_anchor(
 }
 
 /// Removes the anchor at `path`; a carrier anchor's nodes fall back to the parent carrier
-/// first. The caller must hold `fs:admin` and have passed `check_requested_path`.
+/// first. An anchor with a history start or end keeps its row as an inherit anchor with those
+/// stamps (its ACL and policy cleared), so a later point-in-time view still finds the period
+/// its history did not cover. The caller must hold `fs:admin` and have passed
+/// `check_requested_path`.
 pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> AppResult<()> {
     let max_hops = state.config.limits.links.max_link_hops;
     let cap = state.config.limits.listing.max_subtree_nodes;
@@ -263,7 +266,11 @@ pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> A
                     )
                     .await?;
                 }
-                delete_node(tx, op.tenant, anchor.id).await?;
+                let (since, until) = anchor.history.stamps();
+                let keeps_stamps = since.is_some() || until.is_some();
+                if !keeps_stamps {
+                    delete_node(tx, op.tenant, anchor.id).await?;
+                }
                 let change_id = audit_policy(
                     tx,
                     op.tenant,
@@ -277,11 +284,20 @@ pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> A
                     AnchorChange::Deleted,
                 )
                 .await?;
-                let applied = AppliedPolicyChange {
-                    change: PolicyChange::Remove,
-                    change_id,
-                    entry_folders: affected_folders(resolved, &[&resolved.physical]),
-                    cap,
+                let applied = if keeps_stamps {
+                    AppliedPolicyChange {
+                        change: PolicyChange::Set(PolicySetting::Inherit),
+                        change_id,
+                        entry_folders: Vec::new(),
+                        cap,
+                    }
+                } else {
+                    AppliedPolicyChange {
+                        change: PolicyChange::Remove,
+                        change_id,
+                        entry_folders: affected_folders(resolved, &[&resolved.physical]),
+                        cap,
+                    }
                 };
                 apply_policy_change(tx, op.tenant, resolved, anchor, applied).await
             })

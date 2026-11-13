@@ -440,8 +440,8 @@ pub(crate) async fn audit_carrier_removed(
 }
 
 /// An anchor exists only to carry an ACL, be a link target, or set a history policy (whose
-/// removal is `DELETE /v1/anchors`, which versions or ends what it governs). Returns whether
-/// it was removed.
+/// removal is `DELETE /v1/anchors`, which versions or ends what it governs), or to keep the
+/// history start and end a point-in-time view checks. Returns whether it was removed.
 async fn remove_anchor_if_unused(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -452,6 +452,7 @@ async fn remove_anchor_if_unused(
     }
     let removed = sqlx::query(
         "DELETE FROM nodes WHERE tenant_id = $1 AND id = $2 AND history IS NULL
+           AND history_since IS NULL AND history_until IS NULL
            AND NOT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND target_id = $2)",
     )
     .bind(tenant)

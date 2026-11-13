@@ -233,7 +233,9 @@ impl Stamp {
 /// The history start (`since`) and end (`until`) the changed anchor gets, from the effective
 /// policy of its paths before and after the change (spec 4). History starts now when it
 /// was not on; an override of a policy that was already on copies the start it inherited;
-/// history ends now when it was on and is not any more. `until` is cleared at the next start,
+/// history ends now when it was on and is not any more, and the anchor records the start it
+/// had, so a view of an off folder under an on one before that start is refused rather than
+/// answered in part. `until` is cleared at the next start,
 /// and whenever the anchor itself is set on: an end left from an earlier off period of its
 /// own would otherwise refuse views of a folder whose history is on.
 pub(crate) fn anchor_stamps(
@@ -243,7 +245,7 @@ pub(crate) fn anchor_stamps(
 ) -> (Stamp, Stamp) {
     match (before, after_on) {
         (None, true) => (Stamp::Now, Stamp::Set(None)),
-        (Some(_), false) => (Stamp::Keep, Stamp::Now),
+        (Some(before), false) => (Stamp::Set(Some(before.since)), Stamp::Now),
         (Some(before), true) if matches!(setting, PolicySetting::On { .. }) => {
             (Stamp::Set(Some(before.since)), Stamp::Set(None))
         }
@@ -808,12 +810,12 @@ mod tests {
         );
         assert_eq!(
             anchor_stamps(Some(&policy(3)), false, PolicySetting::Off),
-            (Stamp::Keep, Stamp::Now),
-            "off ends history now and keeps the start"
+            (Stamp::Set(Some(at(3))), Stamp::Now),
+            "off ends history now and records the start it had, its own or inherited"
         );
         assert_eq!(
             anchor_stamps(Some(&policy(3)), false, PolicySetting::Inherit),
-            (Stamp::Keep, Stamp::Now),
+            (Stamp::Set(Some(at(3))), Stamp::Now),
             "inherit under an off or unset parent counts as off"
         );
         assert_eq!(

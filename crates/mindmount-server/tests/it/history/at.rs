@@ -12,7 +12,7 @@ use mindmount_proto::wire::routes::{ANCHORS, LIST, STAT};
 use reqwest::Method;
 
 use super::invariant::{self, Model};
-use super::policy::{history_off, history_on};
+use super::policy::{history_inherit, history_off, history_on};
 use super::write::{delete, large, same_minute, seed};
 use crate::common::{self, Actor, TestApp, assert_refused, clock, p};
 use crate::folders::delete_folder;
@@ -323,25 +323,156 @@ async fn a_view_before_the_history_start_is_refused_including_the_governing_anch
     );
 }
 
+async fn remove_anchor(app: &TestApp, path: &str) {
+    let removed = app
+        .root()
+        .request(Method::DELETE, ANCHORS)
+        .query(&[("path", path)])
+        .send()
+        .await
+        .unwrap();
+    assert!(removed.status().is_success(), "{}", removed.status());
+}
+
+/// The kept anchor row at `path`: (its own policy, history start set, history end set).
+async fn anchor_row(app: &TestApp, path: &str) -> Option<(Option<bool>, bool, bool)> {
+    let tenant = app.tenant_id().await;
+    sqlx::query_as(
+        "SELECT history, history_since IS NOT NULL, history_until IS NOT NULL
+         FROM nodes WHERE tenant_id = $1 AND path = $2",
+    )
+    .bind(tenant)
+    .bind(path)
+    .fetch_optional(app.owner_pool().await)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
-async fn a_folder_whose_anchor_was_removed_has_no_view_but_files_read() {
+async fn a_folder_whose_anchor_was_removed_keeps_its_view_until_the_removal() {
     let app = TestApp::spawn().await;
     let mut model = Model::default();
     history_on(&app, "/docs", 30).await;
     seed(&app, "/docs/a.md", "a").await;
     let then = latest(&app).await;
-    let removed = app
+    remove_anchor(&app, "/docs").await;
+    model.holds("/docs/a.md", then, "a");
+    invariant::check(&app, Some(&model)).await;
+    seed(&app, "/docs/b.md", "b").await;
+    let after = latest(&app).await;
+
+    assert_eq!(
+        anchor_row(&app, "/docs").await,
+        Some((None, true, true)),
+        "a removed anchor with history stamps stays as an inherit anchor"
+    );
+    assert_eq!(
+        names(&view(&app.root(), "/docs", then, None, None).await),
+        ["a.md"]
+    );
+    let refused = refused_view(&app.root(), "/docs", after).await;
+    assert!(
+        refused.message.starts_with("history was off from ") && refused.message.contains("/docs"),
+        "{}",
+        refused.message
+    );
+    seed(&app, "/notes/n.md", "n").await;
+    let never = refused_view(&app.root(), "/notes", latest(&app).await).await;
+    assert_eq!(never.message, "no history is kept for /notes");
+}
+
+/// An off folder under an on one has had history since its parent's start, and records it:
+/// a view before that start is refused, not answered with the files versioned since.
+#[tokio::test]
+async fn an_off_folder_under_an_on_one_keeps_the_start_it_inherited() {
+    let app = TestApp::spawn().await;
+    seed(&app, "/docs/sub/early.md", "before history").await;
+    let early = latest(&app).await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/sub/on.md", "on").await;
+    let on = latest(&app).await;
+    history_off(&app, "/docs/sub").await;
+
+    let refused = refused_view(&app.root(), "/docs/sub", early).await;
+    assert!(
+        refused.message.starts_with("history starts at ")
+            && refused.message.ends_with(" under /docs/sub"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        names(&view(&app.root(), "/docs/sub", on, None, None).await),
+        ["early.md", "on.md"]
+    );
+}
+
+/// A folder off for a while under an on parent, then back to inherit (`inherit`) or with
+/// its anchor removed (`remove`): a view inside the off period is refused, since files
+/// changed then have no versions; a view after it answers.
+async fn an_off_period_ended_by(end: impl AsyncFnOnce(&TestApp)) {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/sub/a.md", "a").await;
+    history_off(&app, "/docs/sub").await;
+    seed(&app, "/docs/sub/b.md", "b").await;
+    let off = latest(&app).await;
+    end(&app).await;
+    invariant::check(&app, None).await;
+    seed(&app, "/docs/sub/c.md", "c").await;
+    let back = latest(&app).await;
+
+    let refused = refused_view(&app.root(), "/docs/sub", off).await;
+    assert!(
+        refused.message.starts_with("history starts at ")
+            && refused.message.ends_with(" under /docs/sub"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(
+        names(&view(&app.root(), "/docs/sub", back, None, None).await),
+        ["a.md", "b.md", "c.md"]
+    );
+}
+
+#[tokio::test]
+async fn an_off_period_ended_by_inherit_is_refused() {
+    an_off_period_ended_by(async |app: &TestApp| history_inherit(app, "/docs/sub").await).await;
+}
+
+#[tokio::test]
+async fn an_off_period_ended_by_removing_the_anchor_is_refused() {
+    an_off_period_ended_by(async |app: &TestApp| {
+        app.restrict("/docs/sub", "bob").await;
+        invariant::check(app, None).await;
+        remove_anchor(app, "/docs/sub").await;
+        assert_eq!(
+            anchor_row(app, "/docs/sub").await,
+            Some((None, true, false)),
+            "kept as an inherit anchor: history restarted, so its end is cleared"
+        );
+    })
+    .await;
+}
+
+/// Removing the ACL of an anchor that has history stamps keeps the anchor, as its removal
+/// does: a later view still finds the off period.
+#[tokio::test]
+async fn an_acl_removal_keeps_an_anchor_with_history_stamps() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    history_inherit(&app, "/docs").await;
+    app.restrict("/docs", "bob").await;
+    invariant::check(&app, None).await;
+    let response = app
         .root()
-        .request(Method::DELETE, ANCHORS)
+        .request(Method::DELETE, "/v1/acl")
         .query(&[("path", "/docs")])
         .send()
         .await
         .unwrap();
-    assert!(removed.status().is_success(), "{}", removed.status());
-    model.holds("/docs/a.md", then, "a");
-    invariant::check(&app, Some(&model)).await;
-    let refused = refused_view(&app.root(), "/docs", then).await;
-    assert!(refused.message.contains("/docs"), "{}", refused.message);
+    assert_eq!(response.status(), 204);
+    invariant::check(&app, None).await;
+    assert_eq!(anchor_row(&app, "/docs").await, Some((None, true, true)));
 }
 
 #[tokio::test]

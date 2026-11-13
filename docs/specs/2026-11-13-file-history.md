@@ -371,7 +371,9 @@ This part works in every folder, with history on or off.
 - **History start** (`history_since`). When an anchor is set to on and the path's effective
   policy was not on, `history_since = now()`. When it was already on through an ancestor (an
   override, say to change the window), the anchor copies the inherited `history_since`. Turning
-  off keeps the value until the next start.
+  off records the start the path had, the anchor's own or the one it inherited (team lead,
+  2026-11-13: an off anchor under an on one would otherwise have no start, and a view of it
+  before the parent's start would answer in part), and keeps it until the next start.
 - **Files that become versioned** get a version in the same transaction as the policy change
   that makes them versioned: `PUT /v1/anchors` with on, and also `null` or `DELETE /v1/anchors`
   on an `off` anchor under an `on` one. The affected files are the files below the anchor
@@ -400,14 +402,17 @@ This part works in every folder, with history on or off.
   and `history_until = now()` (on → not on) on the anchor that changed; `history_until` is
   cleared at the next start. A folder view after it is refused, since files changed while off
   have no versions. A folder whose governing anchor is not on now and has no `history_until`
-  (for example, its anchor was removed) has no folder view at all; file reads and `history`
+  (history was never on there) has no folder view at all; file reads and `history`
   still work. Turning off
   (or removing the anchor) changes no version: versions age out under their own
   window and stay readable meanwhile.
 - Each change writes one `policy` audit row as today; its context records `history` and
   `window_days`.
 - An anchor set to inherit keeps its `history_until` (and `history_since`) columns, so the
-  folder-view refusal still finds them.
+  folder-view refusal still finds them. So does a removed one (team lead, 2026-11-13):
+  `DELETE /v1/anchors` of an anchor with either stamp set clears its ACL and policy and keeps
+  the row as an inherit anchor with its stamps (the policy change is then that of `null`), and
+  removing the ACL of such an anchor keeps it too. Only an anchor with no stamps is deleted.
 - `GET /v1/anchors?path=` (`fs:admin`, new): each anchor at or below `path` with its policy,
   window, `history_since`, and, for an anchor that made versions, its version count and
   content bytes in Postgres and in S3 (computed by query when asked; a key that several
@@ -623,10 +628,13 @@ was there at `at`; `history <path>` follows the file now at `path` through its o
   versions"). It reads only the folder's direct children and their versions, never the
   subtree, and derives no folder from deeper rows. It is refused with
   "history starts at <time> under <folder>" if N is earlier than the `history_since` of the
-  anchor that governs `path` now, or of any anchor below `path` whose history is on now, and
-  with "history was off from <time>" if N is later than the `history_until` of the anchor that
-  governs `path` (history is off there now), or if the governing anchor is not on now and has
-  no `history_until`. So a view is never partial. Links are not shown (they have no versions);
+  anchor that governs `path` now, of any anchor between it and `path` (`path` included), or
+  of any anchor below `path` whose history is on now; with "history was off from <time>" if
+  N is later than the `history_until` of an anchor between the governing one and `path` that
+  no later start on that chain (by N) followed (team lead, 2026-11-13: an inherit anchor keeps
+  the stamps of its own off period), or than the `history_until` of the anchor that governs
+  `path` when history is off there now; and with "no history is kept for <folder>" if the
+  governing anchor is not on now and has no `history_until`. So a view is never partial. Links are not shown (they have no versions);
   an anchor shows as a folder while entries were under it.
 - `GET /v1/versions?path=` (the file now at `path`) or `?node_id=` (a deleted file): one file's
   versions, newest first, following renames: start change, start time, `updated_at`, actor, op,

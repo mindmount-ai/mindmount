@@ -52,6 +52,14 @@ impl HistoryFlag {
     pub fn is_set(&self) -> bool {
         !matches!(self, Self::Inherit { .. })
     }
+
+    /// The history start and end the anchor keeps (an `on` anchor has no end).
+    pub fn stamps(&self) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+        match *self {
+            Self::Inherit { since, until } | Self::Off { since, until } => (since, until),
+            Self::On { since, .. } => (Some(since), None),
+        }
+    }
 }
 
 /// Read from the four history columns of `NODE_COLUMNS`, so a query that reads only those can

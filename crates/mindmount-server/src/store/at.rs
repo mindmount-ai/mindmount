@@ -459,11 +459,20 @@ fn starts_later(since: DateTime<Utc>, folder: &str) -> AppError {
     AppError::invalid_request(format!("history starts at {} under {folder}", stamp(since)))
 }
 
+fn off_from(until: DateTime<Utc>, folder: &str) -> AppError {
+    AppError::invalid_request(format!(
+        "history was off from {} under {folder}",
+        stamp(until)
+    ))
+}
+
 /// Refuses a point-in-time view of `resolved` at `n` that history did not cover (spec 8), so
 /// a view is never partial: before the history start of the anchor that governs the folder
-/// now or of any anchor below it whose history is on now; after the history end of the
-/// governing anchor when history is off there now; or at all when the governing anchor is not
-/// on now and has no history end (its anchor was removed). Run after the access check. A
+/// now, of an anchor between it and the folder, or of any anchor below the folder whose
+/// history is on now; inside an off period an anchor between them kept; after the history
+/// end of the governing anchor when history is off there now; or at all when the governing
+/// anchor is not on now and has no history end (history was never on). Run after the access
+/// check. A
 /// folder is named only when the caller can read its anchor; otherwise the message names the
 /// requested folder.
 pub async fn check_view_period(
@@ -519,11 +528,7 @@ pub async fn check_view_period(
             )));
         };
         if moment.is_some_and(|moment| moment > until) {
-            return Err(AppError::invalid_request(format!(
-                "history was off from {} under {}",
-                stamp(until),
-                named(anchor)
-            )));
+            return Err(off_from(until, &named(anchor)));
         }
         if let Some(since) = since.filter(|since| before(*since)) {
             return Err(starts_later(since, &named(anchor)));
@@ -531,12 +536,33 @@ pub async fn check_view_period(
         return Ok(());
     };
 
+    let governing = anchors
+        .iter()
+        .position(|anchor| anchor.id == policy.anchor_id);
     if before(policy.since) {
-        let folder = anchors
-            .iter()
-            .find(|anchor| anchor.id == policy.anchor_id)
-            .map_or_else(|| requested.to_owned(), named);
+        let folder = governing.map_or_else(|| requested.to_owned(), |at| named(&anchors[at]));
         return Err(starts_later(policy.since, &folder));
+    }
+    // The anchors between the governing one and the folder inherit its policy now, but each
+    // keeps the stamps of its own past: a start after the moment, or an end before it that no
+    // start on the way down (by the moment) followed, means history did not cover the folder
+    // then.
+    let chain = governing.map_or(&anchors[..0], |at| &anchors[..=at]);
+    for (index, anchor) in chain.iter().enumerate().take(chain.len().saturating_sub(1)) {
+        let (since, until) = anchor.flag.stamps();
+        if let Some(since) = since.filter(|since| before(*since)) {
+            return Err(starts_later(since, &named(anchor)));
+        }
+        let Some(until) = until.filter(|until| moment.is_some_and(|moment| moment > *until)) else {
+            continue;
+        };
+        let restarted = chain[index..]
+            .iter()
+            .filter_map(|above| above.flag.stamps().0)
+            .any(|since| since > until && !before(since));
+        if !restarted {
+            return Err(off_from(until, &named(anchor)));
+        }
     }
     let (lower, upper) = resolved.physical.descendant_bounds();
     let later: Option<(FsPath, CarrierId, DateTime<Utc>)> = sqlx::query_as(LATER_START_BELOW_SQL)

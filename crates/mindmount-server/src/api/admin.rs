@@ -177,7 +177,7 @@ pub async fn put_anchor_handler(
 #[utoipa::path(
     delete, path = "/v1/anchors",
     params(QueryPath, ContextHeader),
-    responses((status = 204, description = "Anchor removed"), BadRequest, Forbidden, NotFound),
+    responses((status = 204, description = "Anchor removed; one with a history start or end stays as an inherit anchor, its ACL and policy cleared"), BadRequest, Forbidden, NotFound),
     tag = "admin"
 )]
 pub async fn delete_anchor_handler(
