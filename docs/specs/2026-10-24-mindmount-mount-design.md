@@ -376,8 +376,10 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     it once the result is applied and no handle is left. Meanwhile, with no handle left, a
     queued whole file within the inline limit holds its content in memory, not an open temp
     file: the held files cost no open files, and the next change moves the content back into
-    a temp file. The memory is bounded by bytes: at most two full batches, about 128 MiB of
-    queued file content (the batch in flight and a full queue). A file larger than its
+    a temp file. The memory is bounded by bytes: at most about three full batches, about 192 MiB of
+    queued and in-flight file content (a full queue, the batch in flight, and the request
+    body of a file that is both in flight and already held). Direct saves of files over the
+    inline limit are not counted; each holds its own upload body. A file larger than its
     queued entry counts keeps its temp file until it is queued again.
   - **Ordering.** The sender ends a batch before an entry whose path is at, above or below a
     path already in it. For each put it takes the file's lock only to copy the buffer, and

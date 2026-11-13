@@ -1,9 +1,8 @@
 """Helpers for the real-mount suite. Runs inside the runner container only."""
-import contextlib
 import json
 import os
 import re
-import signal
+import subprocess
 import time
 import urllib.request
 import uuid
@@ -138,18 +137,17 @@ def folder():
     return f"/e2e-{uuid.uuid4().hex[:12]}"
 
 
-@contextlib.contextmanager
-def deadline(seconds):
-    """Fails the test with TimeoutError after `seconds` instead of letting a slow run hang."""
-    def expired(_signum, _frame):
-        raise TimeoutError(f"the test passed its {seconds} s deadline")
-    previous = signal.signal(signal.SIGALRM, expired)
-    signal.alarm(seconds)
+def run_bounded(seconds, argv):
+    """Runs a command that touches the mount and fails the test if it passes `seconds`.
+
+    The call runs in a child process that is killed at the deadline: an alarm in the test
+    process cannot interrupt a syscall stuck in a FUSE request, a timeout on a child can."""
     try:
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, previous)
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"{argv[0]} passed its {seconds} s deadline") from None
+    assert (done.returncode, done.stderr) == (0, ""), f"{argv}: {done.stderr}"
+    return done.stdout
 
 
 def wait_until(check, timeout=5.0, interval=0.02):

@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from conftest import (MOUNT_A, PAST_FRESHNESS_SECONDS, deadline, get, put, sync_mount,
+from conftest import (MOUNT_A, PAST_FRESHNESS_SECONDS, get, put, run_bounded, sync_mount,
                       toxiproxy)
 
 LATENCY_MS = 300
@@ -89,26 +89,32 @@ def test_a_hung_server_times_out_and_ctrl_c_ends_at_the_timeout(folder, proxy):
 
 
 def test_files_held_by_a_slow_queue_read_and_change_from_memory(folder, proxy):
-    """Closed files waiting in the queue hold their content in memory (the open-file bound
-    itself is the core test `queued_closed_files_hold_no_open_file`): on the real mount they
-    read back, and a change to one moves it back into a temp file and is saved."""
+    """With a slow server, many closed files are written, read back, and one of them changed
+    through the mount; every call ends within its deadline and the server ends with the
+    changed and the unchanged content. It does not show where a file was held while it was
+    read (the memory holding itself is covered by the core tests)."""
     notes = f"{MOUNT_A}{folder}/notes"
-    os.makedirs(notes)
-    with deadline(HELD_DEADLINE_SECONDS):
-        try:
-            toxiproxy("POST", "/proxies/mindmount/toxics",
-                      {"name": "slow", "type": "latency",
-                       "attributes": {"latency": SLOW_BATCH_LATENCY_MS}})
-            for i in range(FILES_HELD):
-                with open(f"{notes}/note-{i:03}.md", "w") as note:
-                    note.write(f"note {i}\n")
-            for i in range(FILES_HELD):
-                assert open(f"{notes}/note-{i:03}.md").read() == f"note {i}\n"
-            with open(f"{notes}/note-000.md", "r+") as note:
-                note.write("NOTE 0, longer\n")
-        finally:
-            remove_all_toxics()
-        sync_mount(MOUNT_A)
+    run_bounded(HELD_DEADLINE_SECONDS, ["mkdir", "-p", notes])
+    # The file calls run in a child process, so a call stuck in the mount is killed at the deadline.
+    script = f"""
+import sys
+notes, count = sys.argv[1], int(sys.argv[2])
+for i in range(count):
+    with open(f"{{notes}}/note-{{i:03}}.md", "w") as note:
+        note.write(f"note {{i}}\\n")
+for i in range(count):
+    assert open(f"{{notes}}/note-{{i:03}}.md").read() == f"note {{i}}\\n", i
+with open(f"{{notes}}/note-000.md", "r+") as note:
+    note.write("NOTE 0, longer\\n")
+"""
+    try:
+        toxiproxy("POST", "/proxies/mindmount/toxics",
+                  {"name": "slow", "type": "latency",
+                   "attributes": {"latency": SLOW_BATCH_LATENCY_MS}})
+        run_bounded(HELD_DEADLINE_SECONDS, ["python3", "-c", script, notes, str(FILES_HELD)])
+    finally:
+        remove_all_toxics()
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/notes/note-000.md") == b"NOTE 0, longer\n"
     for i in (1, FILES_HELD // 2, FILES_HELD - 1):
         assert get(f"{folder}/notes/note-{i:03}.md") == f"note {i}\n".encode()

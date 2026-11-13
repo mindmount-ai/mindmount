@@ -485,8 +485,9 @@ How it behaves:
   before the save; a file saved directly (see below: over the inline limit, `O_APPEND`, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see
   below). A closed file waiting in the queue keeps its content in memory, so the files the
-  queue holds use no open files in the mount process; that memory is at most two full batches,
-  about 128 MiB. The mount sends the queue as one batch request (`POST /v1/batch`) once
+  queue holds use no open files in the mount process; that memory is at most about three full
+  batches, about 192 MiB (direct saves of files over the inline limit are not counted; each
+  holds its own upload body). The mount sends the queue as one batch request (`POST /v1/batch`) once
   `group_commit_window_ms` (10 ms) has passed since the first entry, or when 1,000 entries or
   64 MiB are waiting, with one batch in flight at a time. `unlink` of a file is queued the
   same way and hides the name at once, so `rm -r` of a large tree sends a few batches, not a

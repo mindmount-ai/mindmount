@@ -13,7 +13,7 @@ import urllib.error
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      deadline, delta, editor_save, errors_of, get, put, requests_of, sync_mount,
+                      delta, editor_save, errors_of, get, put, requests_of, run_bounded, sync_mount,
                       toxiproxy, wait_until, batch_put)
 
 MIB = 1024 * 1024
@@ -494,12 +494,11 @@ def make_package_tree(root):
 
 
 def test_rm_rf_right_after_cp_r_removes_the_whole_copy(folder):
-    with tempfile.TemporaryDirectory() as source, deadline(COPY_DEADLINE_SECONDS):
+    with tempfile.TemporaryDirectory() as source:
         make_package_tree(f"{source}/node_modules")
         copy = f"{MOUNT_A}{folder}/node_modules"
-        os.makedirs(f"{MOUNT_A}{folder}")
+        run_bounded(COPY_DEADLINE_SECONDS, ["mkdir", "-p", f"{MOUNT_A}{folder}"])
         for _ in range(2):
-            sh(f"cp -r {source}/node_modules {copy}")
-            removed = subprocess.run(["rm", "-rf", copy], capture_output=True, text=True)
-            assert (removed.returncode, removed.stderr) == (0, "")
-            assert not os.path.exists(copy)
+            run_bounded(COPY_DEADLINE_SECONDS, ["cp", "-r", f"{source}/node_modules", copy])
+            run_bounded(COPY_DEADLINE_SECONDS, ["rm", "-rf", copy])
+            run_bounded(COPY_DEADLINE_SECONDS, ["test", "!", "-e", copy])

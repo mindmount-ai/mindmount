@@ -412,18 +412,21 @@ error, if any.
 `stat`, `open` and reads on this mount see the buffer (decision 8). The sender uninstalls it once
 the result is applied and no handle is left. A pending create stays one until its first save is
 applied. Once no handle is left, a queued whole file within the inline limit keeps its content in
-memory and closes its temp file: about two full batches of files are held, and an open file each
+memory and closes its temp file: many files are held, and an open file each
 would pass the usual limit of 1,024 open files per process (`EMFILE` on every later create). The
-memory is bounded by bytes: at most two full batches, about 128 MiB of queued file content (the
-batch in flight and a full queue, see Back-pressure). A file larger than its queued entry counts
+memory is bounded by bytes: at most about three full batches, about 192 MiB of queued and in-flight
+file content (a full queue, the batch in flight, and the request body of a file that is both in
+flight and already held; see Back-pressure). Direct saves of files over the inline limit are not
+counted; each holds its own upload body (up to 64 MiB). A file larger than its queued entry counts
 (written after it was queued) keeps its temp file until it is queued again. The next change to a
 file held in memory moves it back into a temp file.
 
 **Back-pressure.** When the queue holds a full batch (1,000 entries or 64 MiB of bodies) while a
 batch is in flight, a `flush` or `release` that would add an entry, or add bytes to a queued one
 (a file that grew since it was queued), waits for room, as above. Puts waiting behind a resent
-delete count against the 64 MiB too. So at most two full batches, about 128 MiB of queued file
-content, are held in memory (see "Holding the file").
+delete count against the 64 MiB too. So at most about three full batches, about 192 MiB of queued
+and in-flight file content, are held in memory (see "Holding the file"); direct saves of files
+over the inline limit are not counted.
 
 **Keys and lost answers.** Each item carries a key, kept with its entry. After a lost answer
 (timeout, dropped connection, `5xx` after the client's retries) every item keeps its key and
