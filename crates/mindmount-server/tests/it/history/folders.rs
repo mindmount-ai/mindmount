@@ -77,14 +77,14 @@ async fn the_first_file_starts_a_folder_and_the_last_delete_ends_it() {
     );
 }
 
-/// An owner session that does its half of a race in `/docs/f` and holds its locks.
-struct Racer {
-    owner: sqlx::Transaction<'static, sqlx::Postgres>,
-    pid: i32,
+/// An owner session that does its half of a race in a folder and holds its locks.
+pub(crate) struct Racer {
+    pub(crate) owner: sqlx::Transaction<'static, sqlx::Postgres>,
+    pub(crate) pid: i32,
 }
 
 impl Racer {
-    async fn start(app: &TestApp) -> Self {
+    pub(crate) async fn start(app: &TestApp) -> Self {
         let mut owner = app.owner_pool().await.begin().await.unwrap();
         let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *owner)
@@ -95,7 +95,13 @@ impl Racer {
 
     /// Deletes the node at `path` as of the change `change`, as a delete does: the row, then
     /// the lock of its folder, then the end of its current version.
-    async fn delete_and_lock(&mut self, app: &TestApp, path: &str, folder: &str, change: i64) {
+    pub(crate) async fn delete_and_lock(
+        &mut self,
+        app: &TestApp,
+        path: &str,
+        folder: &str,
+        change: i64,
+    ) {
         let tenant = app.tenant_id().await;
         let node: NodeId =
             sqlx::query_scalar("DELETE FROM nodes WHERE tenant_id = $1 AND path = $2 RETURNING id")

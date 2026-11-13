@@ -4,7 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mindmount_proto::api::PastListResponse;
 use mindmount_proto::path::FsPath;
+use mindmount_proto::types::NodeKind;
+use mindmount_proto::wire::routes::LIST;
 use uuid::Uuid;
 
 use reqwest::Method;
@@ -12,11 +15,16 @@ use reqwest::Method;
 use crate::common::{self, Actor, TestApp};
 
 /// What a test knows the past held: for a path and a moment (a change id), the bytes a read
-/// `?at=` returns, or nothing (a moment the model marks as ended answers `not_found`).
+/// `?at=` returns, or nothing (a moment the model marks as ended answers `not_found`); and for
+/// a folder and a moment, the entries its point-in-time view lists.
 #[derive(Debug, Default)]
 pub(crate) struct Model {
     reads: Vec<(String, i64, Option<Vec<u8>>)>,
+    views: Vec<(String, i64, BTreeSet<ViewEntry>)>,
 }
+
+/// An entry of a point-in-time view: its name, and whether it is a folder.
+pub(crate) type ViewEntry = (String, bool);
 
 impl Model {
     /// A read of `path` at `change` returns `bytes`.
@@ -28,6 +36,11 @@ impl Model {
     /// A read of `path` at `change` answers `not_found`: nothing was there, or its state ended.
     pub(crate) fn ended(&mut self, path: &str, change: i64) {
         self.reads.push((path.to_owned(), change, None));
+    }
+
+    /// The view of `folder` at `change` (`list?at=`, every page) lists exactly `entries`.
+    pub(crate) fn lists(&mut self, folder: &str, change: i64, entries: BTreeSet<ViewEntry>) {
+        self.views.push((folder.to_owned(), change, entries));
     }
 }
 
@@ -41,7 +54,7 @@ impl Model {
 ///   (a delete or a later change always ends it);
 /// - every live folder whose parent is versioned now has one open folder row, newer than any
 ///   ended row of its path, and a folder with no entry left there has no open row;
-/// - every read `?at=` the model knows answers as the model says.
+/// - every read `?at=` and every view `list?at=` the model knows answers as the model says.
 pub(crate) async fn check(app: &TestApp, model: Option<&Model>) {
     every_version_in_its_window_has_content(app).await;
     common::bucket::assert_every_object_has_one_owner(app).await;
@@ -51,6 +64,40 @@ pub(crate) async fn check(app: &TestApp, model: Option<&Model>) {
     every_folder_with_a_versioned_parent_has_its_rows(&state);
     if let Some(model) = model {
         every_known_read_answers_as_the_model_says(app, model).await;
+        every_known_view_lists_as_the_model_says(app, model).await;
+    }
+}
+
+/// Each view the model knows, as root, page by page: exactly the model's entries.
+async fn every_known_view_lists_as_the_model_says(app: &TestApp, model: &Model) {
+    for (folder, change, expected) in &model.views {
+        let mut listed = BTreeSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut query = vec![("path", folder.clone()), ("at", change.to_string())];
+            query.extend(cursor.take().map(|cursor| ("cursor", cursor)));
+            let response = app
+                .root()
+                .request(Method::GET, LIST)
+                .query(&query)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let text = response.text().await.unwrap();
+            assert_eq!(status, 200, "{folder} at {change}: {text}");
+            let page: PastListResponse = serde_json::from_str(&text).unwrap();
+            listed.extend(
+                page.entries
+                    .iter()
+                    .map(|entry| (entry.path.name().to_owned(), entry.kind == NodeKind::Dir)),
+            );
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(&listed, expected, "{folder} at {change}");
     }
 }
 

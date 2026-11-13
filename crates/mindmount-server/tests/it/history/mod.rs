@@ -9,6 +9,7 @@ pub(crate) mod invariant;
 mod moves;
 pub(crate) mod policy;
 mod purge;
+mod random;
 mod restore;
 pub(crate) mod write;
 
