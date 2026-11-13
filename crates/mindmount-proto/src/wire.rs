@@ -41,6 +41,7 @@ pub mod routes {
     pub const CHANGES: &str = "/v1/changes";
     pub const VERSIONS: &str = "/v1/versions";
     pub const RESTORE: &str = "/v1/restore";
+    pub const HISTORY_PURGE: &str = "/v1/history/purge";
     pub const TENANT_SETTINGS: &str = "/v1/tenant/settings";
     pub const ACL: &str = "/v1/acl";
     pub const READABLE_IDS: &str = "/v1/acl/readable-ids";

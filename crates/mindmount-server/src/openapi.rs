@@ -40,6 +40,7 @@ use crate::api::{admin, batch, browse, files, history, search, tree_ops};
         history::changes_handler,
         history::versions_handler,
         history::restore_handler,
+        history::purge_handler,
     )
 )]
 pub struct ApiDoc;

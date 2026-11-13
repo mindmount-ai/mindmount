@@ -41,6 +41,10 @@ use mindmount_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
 use mindmount_server::store::object_queue::{
     CLAIM_DUE_DELETES_SQL, DELETE_BATCH, RELEASE_KEYS_SQL, TAKE_STALE_UPLOADS_SQL,
 };
+use mindmount_server::store::purge::{
+    LOCK_NODES_SQL as PURGE_LOCK_NODES_SQL, LOCK_VERSIONS_SQL as PURGE_LOCK_VERSIONS_SQL,
+    PURGE_CANDIDATES_SQL, PURGE_FOLDER_ROWS_SQL,
+};
 use mindmount_server::store::restore::FOLDER_CHANGED_SINCE_SQL;
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
@@ -916,6 +920,36 @@ async fn expiry_pass_uses_the_expiry_index(seeded: &Seeded) {
                 .bind("/kb/f70")
                 .bind("")
                 .bind(101_i64)
+        })
+        .await;
+    planner
+        .check("purge: candidates", PURGE_CANDIDATES_SQL, |q| {
+            q.bind(tenant)
+                .bind("/kb/f7")
+                .bind("/kb/f7/")
+                .bind("/kb/f70")
+                .bind(None::<i64>)
+                .bind(1_001_i64)
+        })
+        .await;
+    planner
+        .check("purge: lock nodes", PURGE_LOCK_NODES_SQL, |q| {
+            q.bind(tenant).bind(vec![seeded.doc])
+        })
+        .await;
+    planner
+        .check("purge: lock versions", PURGE_LOCK_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(vec![1_i64, 2]).bind(vec![seeded.doc])
+        })
+        .await;
+    planner
+        .check("purge: folder rows", PURGE_FOLDER_ROWS_SQL, |q| {
+            q.bind(tenant)
+                .bind("/kb/gone7")
+                .bind("/kb/gone7/")
+                .bind("/kb/gone70")
+                .bind(None::<i64>)
+                .bind(Some("/kb"))
         })
         .await;
     planner.assert_indexed();

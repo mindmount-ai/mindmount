@@ -687,6 +687,31 @@ pub struct RestoreResponse {
     pub deleted: Vec<FsPath>,
 }
 
+/// `POST /v1/history/purge`: removes the past versions at or below `path` (and those of the
+/// files now there), and its ended folder rows; `before`, a change id or an RFC 3339 time,
+/// keeps what started at or after it. The present version of a file is never removed.
+/// `dry_run` answers what would go and removes nothing.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeRequest {
+    pub path: FsPath,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<At>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// What a purge removed, or with `dry_run` would remove: the versions and the content they
+/// held (inline bytes, plus each S3 version's size).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeResponse {
+    pub versions: u64,
+    pub bytes: u64,
+}
+
 /// An entry as it was at a moment (`stat` and `list` with `at`): a file through the version
 /// that answers for that moment (its start change, op, actor, size and hash), or a folder,
 /// whose version fields are `null`.

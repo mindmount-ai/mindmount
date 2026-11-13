@@ -1,22 +1,27 @@
 use axum::Json;
 use axum::extract::State;
-use mindmount_proto::api::{ChangesResponse, RestoreRequest, RestoreResponse, VersionsResponse};
+use mindmount_proto::api::{
+    ChangesResponse, PurgeRequest, PurgeResponse, RestoreRequest, RestoreResponse, VersionsResponse,
+};
 use mindmount_proto::types::ChangeOp;
 use mindmount_proto::wire::{ChangesQuery, VersionsQuery};
 
 use super::extract::{
-    ApiJson, ApiQuery, HistoryScope, Mutation, RestoreMutation, Tenant, parse_query_path,
+    AdminMutation, ApiJson, ApiQuery, HistoryScope, Mutation, RestoreMutation, Tenant,
+    parse_query_path,
 };
 use crate::app::AppState;
 use crate::config::bounded;
 use crate::error::{AppError, AppResult};
 use crate::openapi::error_responses::{
-    BadRequest, Conflict, Forbidden, NotFound, PreconditionFailed, Unavailable,
+    BadRequest, Conflict, Forbidden, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
 };
 use crate::openapi::params::{ContextHeader, QueryPath};
+use crate::store::access::check_requested_path;
 use crate::store::history::{
     ChangesFilter, VersionsFilter, VersionsOf, list_changes, list_versions,
 };
+use crate::store::purge::purge;
 use crate::store::restore::restore;
 
 const DEFAULT_CHANGES_LIMIT: usize = 100;
@@ -85,4 +90,21 @@ pub async fn restore_handler(
     ApiJson(body): ApiJson<RestoreRequest>,
 ) -> AppResult<Json<RestoreResponse>> {
     Ok(Json(restore(&state, &op, &body).await?))
+}
+
+/// Removes the past under a path: never a file's present version, never an open folder row.
+#[utoipa::path(
+    post, path = "/v1/history/purge",
+    params(ContextHeader),
+    request_body = mindmount_proto::api::PurgeRequest,
+    responses((status = 200, body = mindmount_proto::api::PurgeResponse), BadRequest, Forbidden, NotFound, PayloadTooLarge),
+    tag = "history"
+)]
+pub async fn purge_handler(
+    State(state): State<AppState>,
+    AdminMutation(Mutation(op)): AdminMutation,
+    ApiJson(body): ApiJson<PurgeRequest>,
+) -> AppResult<Json<PurgeResponse>> {
+    check_requested_path(&op.caller, &body.path)?;
+    Ok(Json(purge(&state, &op, &body).await?))
 }

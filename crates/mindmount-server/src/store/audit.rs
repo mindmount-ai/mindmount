@@ -184,6 +184,12 @@ impl<'a> ChangeRecord<'a> {
     pub fn metadata(node_id: NodeId, path: &'a FsPath, carrier_id: CarrierId) -> Self {
         Self::plain(ChangeOp::Metadata, node_id, path, carrier_id)
     }
+
+    /// A purge of the past under `path`: `node_id` is the node at the path, or the nearest
+    /// anchor above it; `carrier_id` is the path's current carrier.
+    pub fn purge(node_id: NodeId, path: &'a FsPath, carrier_id: CarrierId) -> Self {
+        Self::plain(ChangeOp::Purge, node_id, path, carrier_id)
+    }
 }
 
 /// Writes one audit row in the request's operation. Returns the row's change id.

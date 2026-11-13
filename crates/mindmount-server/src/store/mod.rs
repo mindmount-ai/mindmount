@@ -25,6 +25,7 @@ pub mod node;
 pub mod object_queue;
 pub mod operation;
 pub mod preconditions;
+pub mod purge;
 pub mod resolver;
 pub mod restore;
 pub mod search;

@@ -12,9 +12,9 @@ use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use mindmount_proto::api::{
     AclEntry, AclResponse, AnchorsResponse, BatchResponse, ChangesResponse, CreateLinkRequest,
     DeleteFolderRequest, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
-    HistorySetting, LookupRequest, LookupResponse, MoveRequest, PrincipalType, PutAnchorRequest,
-    ReadBatchLine, ReadBatchRequest, ReadableIdsResponse, SetAclRequest, SetMetadataRequest,
-    TenantSettings, TreeResponse, VersionsResponse,
+    HistorySetting, LookupRequest, LookupResponse, MoveRequest, PrincipalType, PurgeResponse,
+    PutAnchorRequest, ReadBatchLine, ReadBatchRequest, ReadableIdsResponse, SetAclRequest,
+    SetMetadataRequest, TenantSettings, TreeResponse, VersionsResponse,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::CarrierId;
@@ -533,6 +533,17 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     let paths: Vec<&str> = anchors.anchors.iter().map(|a| a.path.as_str()).collect();
     assert_eq!(paths, ["/"], "B lists only its own root, never A's /kept");
 
+    let purged: PurgeResponse = json_of(
+        b.request(Method::POST, "/v1/history/purge", "/v1/history/purge")
+            .json(&serde_json::json!({"path": "/"})),
+    )
+    .await;
+    assert_eq!(
+        purged,
+        PurgeResponse::default(),
+        "B's purge of its own root removes none of A's versions"
+    );
+
     let settings: TenantSettings =
         json_of(b.request(Method::GET, "/v1/tenant/settings", "/v1/tenant/settings")).await;
     assert_eq!(settings, TenantSettings::default());
@@ -775,7 +786,7 @@ async fn the_route_list_is_read_from_the_router() {
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 31, "{operations:?}");
+    assert_eq!(operations.len(), 32, "{operations:?}");
 }
 
 #[tokio::test]

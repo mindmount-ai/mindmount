@@ -157,6 +157,12 @@ fn admin_cases() -> Vec<ScopeCase> {
         ScopeCase::new(Method::GET, "/v1/anchors", READ_WRITE_SCOPES).query(PATH_QUERY),
         ScopeCase::new(Method::PUT, "/v1/anchors", READ_WRITE_SCOPES).json(json!({"path": "/a"})),
         ScopeCase::new(Method::DELETE, "/v1/anchors", READ_WRITE_SCOPES).query(PATH_QUERY),
+        ScopeCase::new(
+            Method::POST,
+            "/v1/history/purge",
+            "fs:read fs:write fs:versions",
+        )
+        .json(json!({"path": "/a"})),
         ScopeCase::new(Method::POST, "/v1/links", READ_WRITE_SCOPES)
             .json(json!({"path": "/l", "target": "/a"})),
         ScopeCase::new(Method::DELETE, "/v1/links", READ_WRITE_SCOPES).query(&[("path", "/l")]),
