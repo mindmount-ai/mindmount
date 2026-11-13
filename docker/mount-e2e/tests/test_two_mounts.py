@@ -7,7 +7,7 @@ import time
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, PAST_FRESHNESS_SECONDS, errors_of, get, put,
-                      sync_mount, wait_until)
+                      run_bounded, sync_mount, wait_until)
 
 MIB = 1024 * 1024
 # The mount's negative_ttl (1 s) with room for a loaded box.
@@ -168,3 +168,55 @@ def test_a_local_folder_shows_another_mounts_files_once_one_is_looked_up(folder)
     with pytest.raises(OSError) as raised:
         os.rmdir(f"{MOUNT_A}{folder}/d")
     assert raised.value.errno == errno.ENOTEMPTY
+
+
+# A kernel call that never returns fails the test at this deadline instead of hanging it.
+PROBE_DEADLINE_SECONDS = 10
+# A name another mount creates shows within 1 s (spec "Freshness across mounts"), with room
+# for a loaded box.
+PREFETCHED_NAME_SHOWS_SECONDS = 3
+
+
+def shows_on(mount, path):
+    """Whether the name exists on the mount, asked through a bounded child process."""
+    return run_bounded(PROBE_DEADLINE_SECONDS, ["sh", "-c", f"if test -e {mount}{path}; then echo yes; fi"]) == "yes\n"
+
+
+def test_a_name_created_elsewhere_shows_within_a_second_in_a_prefetched_folder(folder):
+    put(f"{folder}/existing", "x")
+    # Two misses within 1 s: the second lists the folder, so a third name is asked of it.
+    assert not shows_on(MOUNT_A, f"{folder}/absent-1")
+    assert not shows_on(MOUNT_A, f"{folder}/absent-2")
+    with open(f"{MOUNT_B}{folder}/late", "w") as late:
+        late.write("x")
+    sync_mount(MOUNT_B)
+    took = wait_until(lambda: shows_on(MOUNT_A, f"{folder}/late"), timeout=PREFETCHED_NAME_SHOWS_SECONDS)
+    assert took <= NEW_FOLDER_SHOWS_SECONDS, took
+
+
+# The unlink must reach mount A while its kernel still trusts the name (1 s), or the kernel
+# looks it up again and the mount asks the server for the new version first.
+UNLINK_ATTEMPTS = 5
+UNLINK_WINDOW_SECONDS = 0.7
+
+
+def test_rm_of_a_file_rewritten_elsewhere_shows_it_again(folder):
+    path = f"{MOUNT_A}{folder}/f"
+    for attempt in range(UNLINK_ATTEMPTS):
+        put(f"{folder}/f", "original")
+        time.sleep(PAST_FRESHNESS_SECONDS)
+        started = time.monotonic()
+        os.listdir(f"{MOUNT_A}{folder}")
+        os.stat(path)
+        with open(f"{MOUNT_B}{folder}/f", "w") as rewritten:
+            rewritten.write(f"rewritten on b {attempt}")
+        sync_mount(MOUNT_B)
+        run_bounded(PROBE_DEADLINE_SECONDS, ["rm", path])
+        if time.monotonic() - started > UNLINK_WINDOW_SECONDS:
+            continue
+        sync_mount(MOUNT_A)
+        wait_until(lambda: "f" in os.listdir(f"{MOUNT_A}{folder}"), timeout=PREFETCHED_NAME_SHOWS_SECONDS)
+        assert open(path).read() == f"rewritten on b {attempt}"
+        assert f"{folder}/f" in errors_of(MOUNT_A)
+        return
+    pytest.fail("the rm never ran inside the kernel's trust of the name")

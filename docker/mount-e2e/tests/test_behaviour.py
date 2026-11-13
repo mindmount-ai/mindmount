@@ -502,3 +502,17 @@ def test_rm_rf_right_after_cp_r_removes_the_whole_copy(folder):
             run_bounded(COPY_DEADLINE_SECONDS, ["cp", "-r", f"{source}/node_modules", copy])
             run_bounded(COPY_DEADLINE_SECONDS, ["rm", "-rf", copy])
             run_bounded(COPY_DEADLINE_SECONDS, ["test", "!", "-e", copy])
+
+
+ABSENT_NAMES = 30
+
+
+def test_probing_absent_names_lists_the_folder_once(folder):
+    put(f"{folder}/existing", "x")
+    os.stat(f"{MOUNT_A}{folder}")
+    probes = "; ".join(f"test -e {MOUNT_A}{folder}/absent-{i} || true" for i in range(ABSENT_NAMES))
+    before = requests_of(MOUNT_A)
+    run_bounded(10, ["sh", "-c", probes])
+    used = delta(before, requests_of(MOUNT_A))
+    # The first miss stats, the second lists the folder, the rest answer from the listing.
+    assert used["list"] == 1 and used["stat"] <= 1, used
