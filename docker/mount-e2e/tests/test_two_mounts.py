@@ -10,6 +10,21 @@ from conftest import (MOUNT_A, MOUNT_B, PAST_FRESHNESS_SECONDS, errors_of, get, 
                       sync_mount, wait_until)
 
 MIB = 1024 * 1024
+# The mount's negative_ttl (1 s) with room for a loaded box.
+NEW_FOLDER_SHOWS_SECONDS = 2
+
+
+def assert_fsync_and_close_are_estale(fd):
+    """A close only queues a small save, so the fsync sends it and reports the conflict.
+    The handle's buffer is lost then, and its close fails the same way (spec "Lost saves")."""
+    try:
+        with pytest.raises(OSError) as raised:
+            os.fsync(fd)
+        assert raised.value.errno == errno.ESTALE
+    finally:
+        with pytest.raises(OSError) as raised:
+            os.close(fd)
+        assert raised.value.errno == errno.ESTALE
 
 
 def test_changes_from_one_mount_reach_the_other_within_a_second(folder):
@@ -51,15 +66,9 @@ def test_a_lost_save_is_estale_logged_and_its_buffer_discarded(folder):
     sync_mount(MOUNT_A)
     wait_until(lambda: get(f"{folder}/f") == b"v2 from mount a")
     time.sleep(PAST_FRESHNESS_SECONDS)
-    # A close only queues the save; the fsync sends it and reports the conflict.
     fd = os.open(f"{MOUNT_B}{folder}/f", os.O_WRONLY | os.O_TRUNC)
-    try:
-        os.write(fd, b"b's edit of v1")
-        with pytest.raises(OSError) as raised:
-            os.fsync(fd)
-        assert raised.value.errno == errno.ESTALE
-    finally:
-        os.close(fd)
+    os.write(fd, b"b's edit of v1")
+    assert_fsync_and_close_are_estale(fd)
     assert get(f"{folder}/f") == b"v2 from mount a"
     assert f"{folder}/f" in errors_of(MOUNT_B)
     # The rejected buffer is gone: the mount shows the server's version again.
@@ -116,13 +125,7 @@ def test_a_write_only_partial_overwrite_after_an_unseen_remote_change_is_estale(
     time.sleep(PAST_FRESHNESS_SECONDS)
     fd = os.open(path, os.O_WRONLY)
     os.pwrite(fd, b"XY", 1)
-    # A close only queues the save; the fsync sends it and reports the conflict.
-    try:
-        with pytest.raises(OSError) as raised:
-            os.fsync(fd)
-        assert raised.value.errno == errno.ESTALE
-    finally:
-        os.close(fd)
+    assert_fsync_and_close_are_estale(fd)
     assert get(f"{folder}/f") == b"v2-new"
     assert f"{folder}/f" in errors_of(MOUNT_A)
 
@@ -157,6 +160,9 @@ def test_a_local_folder_shows_another_mounts_files_once_one_is_looked_up(folder)
         f.write("x")
     sync_mount(MOUNT_B)
     wait_until(lambda: get(f"{folder}/d/f") == b"x")
+    # Mount A made `d` itself, so for a moment it answers "not found" in it without asking
+    # (spec "New folders answer not found locally"): another mount's file shows within 1 s.
+    wait_until(lambda: os.path.exists(f"{MOUNT_A}{folder}/d/f"), timeout=NEW_FOLDER_SHOWS_SECONDS)
     assert open(f"{MOUNT_A}{folder}/d/f").read() == "x"
     assert os.listdir(f"{MOUNT_A}{folder}/d") == ["f"]
     with pytest.raises(OSError) as raised:
