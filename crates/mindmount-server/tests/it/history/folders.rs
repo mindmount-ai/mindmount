@@ -198,9 +198,15 @@ async fn a_create_racing_the_last_delete_keeps_the_folder_open() {
             since,
         },
     };
-    folder_versions::update_folders(&mut racer.owner, tenant, ChangeId::new(ending), &[folder])
-        .await
-        .unwrap();
+    folder_versions::update_folders(
+        &mut racer.owner,
+        tenant,
+        ChangeId::new(ending),
+        &[folder],
+        folder_versions::FolderEnds::NONE_REMOVED,
+    )
+    .await
+    .unwrap();
     let create = spawn_request(
         app.root()
             .request(Method::PUT, &Actor::file_url("/docs/f/b.md"))

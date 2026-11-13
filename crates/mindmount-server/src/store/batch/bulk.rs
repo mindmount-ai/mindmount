@@ -25,7 +25,7 @@ use crate::store::audit::{ChangeRecord, record_changes};
 use crate::store::edit::validate_metadata;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::LINK_AT_PATH_MESSAGE;
-use crate::store::folder_versions::{AffectedFolders, lock_folders, update_folders};
+use crate::store::folder_versions::{AffectedFolders, FolderEnds, lock_folders, update_folders};
 use crate::store::history_policy::HistoryPolicy;
 use crate::store::idempotency::{
     KeyRecord, KeyState, KeyedOperation, KeyedOutcome, RecordedKeys, Remembered, recall_keys,
@@ -933,7 +933,7 @@ async fn record_batch_history(
     record_versions(conn, tenant, &versions).await?;
     end_newest_many(conn, tenant, &endings).await?;
     if let Some(last) = changes.values().copied().max() {
-        update_folders(conn, tenant, last, &folders).await?;
+        update_folders(conn, tenant, last, &folders, FolderEnds::NONE_REMOVED).await?;
     }
 
     let mut released: Vec<&BlobKey> = deletes

@@ -9,7 +9,9 @@ use sqlx::PgConnection;
 
 use super::access::{Access, Need, Target};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
-use super::folder_versions::{AffectedFolders, lock_folders, update_folders};
+use super::folder_versions::{
+    AffectedFolders, FolderEnds, lock_folders, removed_anchors, update_folders,
+};
 use super::history_policy::{HistoryPolicy, subtree_anchors};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::LinkRow;
@@ -213,8 +215,9 @@ async fn record_folder_delete_history(
     lock_folders(conn, tenant, &folder_paths).await?;
     record_versions(conn, tenant, &versions).await?;
     end_newest_many(conn, tenant, &endings).await?;
+    let removed = removed_anchors(rows);
     if let Some(last) = changes.values().copied().max() {
-        update_folders(conn, tenant, last, &folders).await?;
+        update_folders(conn, tenant, last, &folders, FolderEnds::Chain(&removed)).await?;
     }
     let keys: Vec<&BlobKey> = deleted
         .values()

@@ -6,13 +6,15 @@
 
 use std::collections::BTreeSet;
 
-use mindmount_proto::ids::ChangeId;
+use mindmount_proto::ids::{CarrierId, ChangeId};
 use mindmount_proto::path::FsPath;
+use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
 use super::advisory_locks::{LockClass, lock_class};
 use super::history_policy::{ChainPolicies, HistoryPolicy, parent_path, policies_above};
 use super::resolver::Resolved;
+use super::subtree::SubtreeRow;
 use crate::error::{AppResult, DbContext};
 use crate::store::ids::TenantId;
 
@@ -85,6 +87,44 @@ impl AffectedFolders {
     }
 }
 
+/// An anchor a request removes from its old path (deleted, or moved away), with its carrier
+/// before the request.
+#[derive(Debug, Clone, Copy)]
+pub struct RemovedAnchor<'a> {
+    pub path: &'a FsPath,
+    pub carrier: CarrierId,
+}
+
+/// The anchors among `rows` (a subtree a request deletes or moves away), at their old paths.
+pub fn removed_anchors(rows: &[SubtreeRow]) -> Vec<RemovedAnchor<'_>> {
+    rows.iter()
+        .filter(|row| row.kind == NodeKind::Dir)
+        .map(|row| RemovedAnchor {
+            path: &row.path,
+            carrier: row.carrier_id,
+        })
+        .collect()
+}
+
+/// How the folders a change ends get their own carrier (`ended_carrier`).
+#[derive(Debug, Clone, Copy)]
+pub enum FolderEnds<'a> {
+    /// From the folder's chain as it was before the request: the nodes there now and these
+    /// anchors the request removed.
+    Chain(&'a [RemovedAnchor<'a>]),
+    /// Not known: rows left open from an earlier period, ended at a turn-on.
+    Unknown,
+}
+
+impl FolderEnds<'_> {
+    /// A request that removes no anchor.
+    pub const NONE_REMOVED: Self = Self::Chain(&[]);
+}
+
+/// The `ended_carrier` of a row whose carrier is not known: no node has it, so only admins
+/// see the folder.
+const UNKNOWN_CARRIER: uuid::Uuid = uuid::Uuid::nil();
+
 /// Locks `folders`, then starts and ends their rows as of `change`: for a change that adds
 /// or removes an entry and takes no key lock (a link, an anchor). Nothing to do runs nothing.
 pub async fn lock_and_update_folders(
@@ -95,7 +135,7 @@ pub async fn lock_and_update_folders(
 ) -> AppResult<()> {
     let paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
     lock_folders(conn, tenant, &paths).await?;
-    update_folders(conn, tenant, change, folders).await
+    update_folders(conn, tenant, change, folders, FolderEnds::NONE_REMOVED).await
 }
 
 /// Locks `folders` until the transaction ends, so two changes that each remove one of a
@@ -116,12 +156,16 @@ pub async fn lock_folders(
 /// under the folders' locks. The probe is an index range probe that stops at the first
 /// entry, never a count. Also reconciles, at turn-on, rows left open from an earlier period.
 /// An ended row records the folder's own carrier then (`ended_carrier`), which decides who
-/// sees the folder in the past once it is gone.
+/// sees the folder in the past once it is gone: from its chain and the anchors the request
+/// removed (`FolderEnds::Chain`), or, for rows left open from an earlier period that a
+/// turn-on ends, a carrier no node has (`FolderEnds::Unknown`), since who could read the
+/// folder when it emptied is not known: those rows are for admins only.
 pub async fn update_folders(
     conn: &mut PgConnection,
     tenant: TenantId,
     change: ChangeId,
     folders: &[FolderPolicy],
+    ends: FolderEnds<'_>,
 ) -> AppResult<()> {
     if folders.is_empty() {
         return Ok(());
@@ -141,6 +185,12 @@ pub async fn update_folders(
         windows.push(i32::from(folder.policy.window_days));
         policies.push(folder.policy.anchor_id);
     }
+    let (removed, fixed_carrier) = match ends {
+        FolderEnds::Chain(removed) => (removed, None),
+        FolderEnds::Unknown => (&[][..], Some(UNKNOWN_CARRIER)),
+    };
+    let removed_paths: Vec<&str> = removed.iter().map(|anchor| anchor.path.as_str()).collect();
+    let removed_carriers: Vec<CarrierId> = removed.iter().map(|anchor| anchor.carrier).collect();
     sqlx::query(UPDATE_FOLDERS_SQL)
         .bind(tenant)
         .bind(change)
@@ -150,6 +200,9 @@ pub async fn update_folders(
         .bind(&uppers)
         .bind(&windows)
         .bind(&policies)
+        .bind(removed_paths)
+        .bind(removed_carriers)
+        .bind(fixed_carrier)
         .execute(&mut *conn)
         .await
         .db("update_folders")?;
@@ -158,11 +211,10 @@ pub async fn update_folders(
 
 /// Bounds are passed as columns: under row-level security an index condition must compare
 /// with a parameter or a column (see `write::nodes_below`). An ending folder's own carrier
-/// is that of the deepest node on its chain (the folder and the folders above it) as it was
-/// before the request: a node there now, or one this request's operation deleted (its
-/// recorded carrier) or moved away (its carrier before the move). The anchors a request
-/// removes still count, so a restricted folder deleted with its open parent keeps its own
-/// carrier; it is computed only for the rows that end.
+/// is `$11` when given (`FolderEnds::Unknown`), else that of the deepest node on its chain
+/// (the folder and the folders above it) as it was before the request: a node there now, or
+/// an anchor the request removed (`$9`, `$10`: its old path and carrier before), which wins
+/// at the same path. It is computed only for the rows that end, and reads no `changes`.
 pub const UPDATE_FOLDERS_SQL: &str = "WITH f AS (
          SELECT f.path, f.parent_path, f.window_days, f.policy_node_id,
                 EXISTS (SELECT 1 FROM nodes n
@@ -181,7 +233,7 @@ pub const UPDATE_FOLDERS_SQL: &str = "WITH f AS (
      )
      UPDATE folder_versions o
      SET superseded_by = $2, expires_at = now() + make_interval(days => o.window_days),
-         ended_carrier = (
+         ended_carrier = coalesce($11::uuid, (
              WITH chain AS (
                  SELECT '/' AS path
                  UNION ALL
@@ -189,22 +241,16 @@ pub const UPDATE_FOLDERS_SQL: &str = "WITH f AS (
                  WHERE substr(f.path, s.i, 1) = '/'
                  UNION ALL
                  SELECT f.path
-             ), operation AS (
-                 SELECT operation_id FROM changes WHERE tenant_id = $1 AND id = $2
              )
              SELECT x.carrier FROM (
-                 SELECT n.path, n.acl_node_id AS carrier FROM nodes n
+                 SELECT n.path, n.acl_node_id AS carrier, false AS removed FROM nodes n
                  WHERE n.tenant_id = $1 AND n.path IN (SELECT path FROM chain)
                  UNION ALL
-                 SELECT c.path, c.acl_node_id FROM changes c
-                 WHERE c.tenant_id = $1 AND c.path IN (SELECT path FROM chain)
-                   AND c.op = 'delete' AND c.operation_id = (SELECT operation_id FROM operation)
-                 UNION ALL
-                 SELECT c.old_path, c.old_acl_node_id FROM changes c
-                 WHERE c.tenant_id = $1 AND c.old_path IN (SELECT path FROM chain)
-                   AND c.op = 'move' AND c.operation_id = (SELECT operation_id FROM operation)
+                 SELECT r.path, r.carrier, true
+                 FROM unnest($9::text[], $10::uuid[]) AS r(path, carrier)
+                 WHERE r.path IN (SELECT path FROM chain)
              ) x
-             ORDER BY length(x.path) DESC LIMIT 1)
+             ORDER BY length(x.path) DESC, x.removed DESC LIMIT 1))
      FROM f
      WHERE o.tenant_id = $1 AND o.path = f.path AND o.change_id = f.open_change
        AND NOT f.live";

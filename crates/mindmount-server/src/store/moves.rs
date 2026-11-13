@@ -12,7 +12,9 @@ use super::acl::parent_carrier;
 use super::advisory_locks::lock_paths;
 use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_changes};
 use super::files::{DeletedRows, delete_file_rows};
-use super::folder_versions::{AffectedFolders, lock_folders, update_folders};
+use super::folder_versions::{
+    AffectedFolders, FolderEnds, lock_folders, removed_anchors, update_folders,
+};
 use super::history_policy::{HistoryPolicy, subtree_anchors};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
@@ -612,13 +614,14 @@ async fn record_move_history(
         )
         .await?;
     }
+    let removed = removed_anchors(rows);
     if let Some(last) = changes
         .values()
         .copied()
         .chain(replaced.map(|replaced| replaced.deleted.change_id))
         .max()
     {
-        update_folders(conn, tenant, last, &folders).await?;
+        update_folders(conn, tenant, last, &folders, FolderEnds::Chain(&removed)).await?;
     }
     if adds_key {
         release_keys_locked(conn, tenant, &released, delete_grace).await?;

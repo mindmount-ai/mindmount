@@ -25,7 +25,7 @@ use crate::error::{AppError, AppResult, DbContext};
 use crate::store::access::{Access, Readable, check_requested_path, paths_allow};
 use crate::store::at::{self, ViewFile, no_history};
 use crate::store::files::{DeletedFile, delete_file_locked};
-use crate::store::folder_versions::{AffectedFolders, lock_folders, update_folders};
+use crate::store::folder_versions::{AffectedFolders, FolderEnds, lock_folders, update_folders};
 use crate::store::history_policy::{ChainPolicies, PolicyAnchor};
 use crate::store::ids::TenantId;
 use crate::store::locking::{LockPath, Locked, with_locked_retry};
@@ -397,7 +397,7 @@ impl<'a> Plan<'a> {
             answer.returned.push(resolved.requested);
         }
         if let Some(change) = last_change {
-            update_folders(conn, tenant, change, &folders).await?;
+            update_folders(conn, tenant, change, &folders, FolderEnds::NONE_REMOVED).await?;
         }
         answer.written.sort();
         answer.returned.sort();

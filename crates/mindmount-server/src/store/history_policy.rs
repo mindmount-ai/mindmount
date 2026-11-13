@@ -10,7 +10,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
-use super::folder_versions::{FolderPolicy, lock_folders, update_folders};
+use super::folder_versions::{FolderEnds, FolderPolicy, lock_folders, update_folders};
 use super::node::{HistoryFlag, NodeRow};
 use super::object_queue::lock_keys;
 use super::resolver::Resolved;
@@ -349,16 +349,29 @@ pub async fn apply_policy_change(
         }
         _ => None,
     };
-    let mut folders = entry_folders;
-    if let Some(region) = &newly_versioned {
-        folders.extend(region.folders.iter().cloned());
-    }
-    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
+    let region_folders: &[FolderPolicy] = newly_versioned
+        .as_ref()
+        .map_or(&[], |region| region.folders.as_slice());
+    let folder_paths: Vec<&FsPath> = entry_folders
+        .iter()
+        .chain(region_folders)
+        .map(|folder| &folder.path)
+        .collect();
     lock_folders(conn, tenant, &folder_paths).await?;
     if let Some(region) = &newly_versioned {
         version_files(conn, tenant, region).await?;
     }
-    update_folders(conn, tenant, change_id, &folders).await?;
+    update_folders(
+        conn,
+        tenant,
+        change_id,
+        &entry_folders,
+        FolderEnds::NONE_REMOVED,
+    )
+    .await?;
+    // The newly governed folders: rows left open from an earlier period end here, with no
+    // record of who could read the folder when it emptied.
+    update_folders(conn, tenant, change_id, region_folders, FolderEnds::Unknown).await?;
     match (before, after) {
         (Some(before), Some(after))
             if before.anchor_id == anchor.id

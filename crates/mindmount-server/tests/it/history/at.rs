@@ -331,7 +331,7 @@ async fn remove_anchor(app: &TestApp, path: &str) {
         .send()
         .await
         .unwrap();
-    assert!(removed.status().is_success(), "{}", removed.status());
+    assert_eq!(removed.status(), 204);
 }
 
 /// The kept anchor row at `path`: (its own policy, history start set, history end set).
@@ -747,6 +747,51 @@ async fn a_link_folder_ended_by_a_delete_elsewhere_keeps_its_own_carrier() {
             PastEntry::folder(p("/area/secret/links"))
         );
     }
+}
+
+/// A restricted folder deleted while history was off: turning history on again ends its
+/// left-open row without knowing its carrier then, so only admins see it (team lead,
+/// 2026-11-13, fail closed).
+#[tokio::test]
+async fn a_folder_row_ended_at_turn_on_is_admins_only() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/area", 30).await;
+    app.restrict("/area/docs/team", "bob").await;
+    invariant::check(&app, None).await;
+    seed(&app, "/area/docs/team/plan.md", "plan").await;
+    seed(&app, "/area/docs/pub.md", "pub").await;
+    let then = latest(&app).await;
+    history_off(&app, "/area").await;
+    let removed = delete_folder(app.root(), "/area/docs/team").await;
+    assert_eq!(removed.status(), 200);
+    invariant::check(&app, None).await;
+    history_on(&app, "/area", 30).await;
+    let at = then.to_string();
+
+    // The restart refuses a view at that moment for everyone; `stat` of the folder needs no
+    // history start, so it is where the folder's carrier decides.
+    refused_view(&app.root(), "/area/docs", then).await;
+    let alice = reader(&app, "alice");
+    assert_refused(
+        stat_at(&alice, "/area/docs/team", &at).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    assert_refused(
+        stat_at(&reader(&app, "bob"), "/area/docs/team", &at).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    assert_eq!(
+        past_entry(&alice, "/area/docs", then).await,
+        PastEntry::folder(p("/area/docs"))
+    );
+    assert_eq!(
+        past_entry(&app.root(), "/area/docs/team", then).await,
+        PastEntry::folder(p("/area/docs/team"))
+    );
 }
 
 async fn past_entry(actor: &Actor<'_>, path: &str, at: i64) -> PastEntry {

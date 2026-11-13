@@ -513,10 +513,12 @@ while its parent was versioned, so a point-in-time view reads only direct childr
   entry lands under it, and **ends** (`superseded_by` = the change, `expires_at` = its time
   plus the window) when the last entry leaves. An ending row records the folder's own
   carrier then (`ended_carrier`, team lead, 2026-11-13): that of the deepest node on the
-  folder's chain as it was before the request, counting the anchors the request's operation
-  deleted (their recorded carrier) or moved away (their carrier before the move). It is
-  computed in the same statement, only for the rows that end, and decides who sees the
-  folder in the past once it is gone (section 7).
+  folder's chain as it was before the request, counting the anchors the request deleted or
+  moved away (passed in by the folder delete and the move, with their carrier before; one
+  of them wins over a node now at the same path). It is computed in the same statement,
+  only for the rows that end, reads no `changes`, and decides who sees the folder in the past
+  once it is gone (section 7). A row left open from an earlier period that a turn-on ends
+  gets a carrier no node has, since who could read the folder when it emptied is not known.
 - **Which writes.** Only changes that add an entry at a path or remove one (create, delete,
   move, a restore that returns a file) touch folder rows; a save of an existing file does not.
   The affected folders are the ancestors of the path (both paths for a move, and the moved
@@ -601,7 +603,8 @@ rows; they hold no content).
   admins only after that. Each folder keeps its own carrier, whatever request ended it: a
   restricted folder deleted with its files, or with the open folder above it, hides its name
   as well as its files, and a folder emptied by a delete elsewhere (a link that went with its
-  target) is shown by its own carrier, not the deleted folder's. The folder filter is in the page query,
+  target) is shown by its own carrier, not the deleted folder's. A folder whose row a turn-on
+  ended (it emptied while history was off) is for admins only. The folder filter is in the page query,
   with the same batches and scan cap as files.
   `list?at=` keeps its pages full without collecting every candidate: the page query joins
   `nodes` and filters live files by their carrier in SQL; the deleted files of each scanned

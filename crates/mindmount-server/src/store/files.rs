@@ -8,7 +8,7 @@ use sqlx::PgConnection;
 
 use super::access::{Access, Need};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
-use super::folder_versions::{AffectedFolders, lock_folders, update_folders};
+use super::folder_versions::{AffectedFolders, FolderEnds, lock_folders, update_folders};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{LinkRow, LockedFile, NodeRow, delete_node, locked_file};
@@ -320,5 +320,12 @@ async fn record_delete_history(
         }
         None => end_newest(conn, tenant, node.id, locked, rows.change_id).await?,
     }
-    update_folders(conn, tenant, rows.change_id, &folders).await
+    update_folders(
+        conn,
+        tenant,
+        rows.change_id,
+        &folders,
+        FolderEnds::NONE_REMOVED,
+    )
+    .await
 }

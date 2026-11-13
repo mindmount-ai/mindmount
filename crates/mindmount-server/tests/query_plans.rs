@@ -794,9 +794,16 @@ async fn a_deep_writes_folder_statement_is_index_only(seeded: &Seeded) {
                 .bind(uppers.clone())
                 .bind(windows.clone())
                 .bind(policies.clone())
+                .bind(vec!["/kb/f7/sub".to_owned()])
+                .bind(vec![Uuid::new_v4()])
+                .bind(Option::<Uuid>::None)
         })
         .await;
     for plan in &plans {
+        assert!(
+            !plan.to_string().contains("\"Relation Name\":\"changes"),
+            "a folder's own carrier reads no changes:\n{plan:#}"
+        );
         assert!(
             narrows_by_index(plan, NODES_PATH_INDEX, "path"),
             "the probe does not narrow the nodes path index by path:\n{plan:#}"

@@ -10,7 +10,7 @@ use sqlx::PgConnection;
 use super::access::{Readable, readable_carrier_ids};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::external_key::{UNIQUE_VIOLATION, ensure_external_key_free, external_key_violation};
-use super::folder_versions::{affected_folders, lock_folders, update_folders};
+use super::folder_versions::{FolderEnds, affected_folders, lock_folders, update_folders};
 use super::history_policy::HistoryPolicy;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
@@ -870,7 +870,14 @@ async fn record_history(
             None
         }
     };
-    update_folders(conn, tenant, written.change_id, &folders).await?;
+    update_folders(
+        conn,
+        tenant,
+        written.change_id,
+        &folders,
+        FolderEnds::NONE_REMOVED,
+    )
+    .await?;
 
     let mut released: Vec<&BlobKey> = old_key.into_iter().collect();
     if let Some(key) = &replaced_key
