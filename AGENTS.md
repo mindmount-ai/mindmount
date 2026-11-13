@@ -10,7 +10,7 @@ the repo root): `docs/plans/`. Terms: `docs/glossary.md`.
 | Crate | Role |
 |---|---|
 | `mindmount-proto` | Shared wire types and route constants |
-| `mindmount-server` | The HTTP API: auth, ACLs, RLS, audit, snapshots, grep/glob; also the `mindmount-server` binary: `serve`, `migrate`, `keys`, `token` |
+| `mindmount-server` | The HTTP API: auth, ACLs, RLS, audit, file history, grep/glob; also the `mindmount-server` binary: `serve`, `migrate`, `keys`, `token` |
 | `mindmount-client` | HTTP client used by the CLI and the mount |
 | `mindmount-mount` | The FUSE mount. `src/core/` is kernel-free and tested in-process; `adapter.rs` and `runner.rs` are Linux-only |
 | `mindmount-cli` | The `mindmount` binary: API commands, and `mount` on Linux |

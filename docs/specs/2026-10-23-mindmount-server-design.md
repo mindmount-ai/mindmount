@@ -31,12 +31,12 @@ and enforces every rule behind one HTTP API.
 - A multi-tenant file service. Tenants are fully isolated from each other.
 - Files, implicit folders, and admin-managed links to files and folders.
 - Small files, text or binary, stored in Postgres up to a size limit; larger files in
-  S3-compatible object storage, deduplicated by content hash.
+  S3-compatible object storage. Each upload is its own object; no content is shared by hash.
 - Streaming upload and download with bounded server memory, whatever the file size.
 - Per-folder and per-file ACLs for users, groups, and the whole tenant, enforced inside
   every query (read, list, tree, glob, grep, history).
-- A full audit log of every change in every folder. Content snapshots only in folders
-  configured for them.
+- A full audit log of every change in every folder. File history (versions of a file's
+  content, readable and restorable) only in folders whose history policy is on.
 - Agent-shaped operations: server-side atomic edit, optimistic concurrency with
   version tags, batch read and batch write, glob, grep, tree.
 - Standalone: no knowledge of any calling platform, its auth, its backend, or Kubernetes. Usable as an
@@ -111,10 +111,10 @@ apps/mindmount/
 
 ```
 HTTP → auth layer (JWT | open mode) → Caller{tenant, principal, groups, scopes, paths}
-     → handler → Resolver (path + links → physical node, ACL carrier, snapshot policy)
+     → handler → Resolver (path + links → physical node, ACL carrier, history policy)
      → AccessCheck (ACL ∩ scopes ∩ paths)
      → Store (Postgres transaction, SET LOCAL mindmount.tenant) + BlobStore (S3)
-     → AuditLog (+ snapshot if the subtree has snapshots on), same transaction
+     → AuditLog (+ a version if the subtree's history is on), same transaction
 ```
 
 A committed change always has its audit row: both are written in the same transaction.
@@ -157,7 +157,9 @@ jwks_url = "https://app.example.com/.well-known/jwks.json"   # refreshed periodi
 |---|---|
 | `fs:read` | Read operations, subject to the ACL |
 | `fs:write` | Write operations, subject to the ACL. Use it together with `fs:read`: writes resolve and check the path first, so a token without `fs:read` gets `not_found` on every path. |
-| `fs:admin` | Manage links, anchors, ACL entries, snapshot settings and tenant settings. Bypasses the ACL, but not the token's `paths` restriction. Tenant settings apply to every path, so they need a token whose `paths` cover `/` (or no `paths`). |
+| `fs:history` | The change log and version lists: who, when, what, path, size, hash; no content. Subject to the ACL. |
+| `fs:versions` | Old content: `?at=` reads and listings, and restore (with `fs:write`). Implies `fs:history`. |
+| `fs:admin` | Manage links, anchors, history policy, purge, ACL entries and tenant settings. Implies `fs:history` and `fs:versions`. Bypasses the ACL, but not the token's `paths` restriction. Tenant settings apply to every path, so they need a token whose `paths` cover `/` (or no `paths`). |
 
 **Validation rules:**
 
@@ -202,7 +204,7 @@ that does not own the tables, so row-level security applies to it.
 CREATE TABLE tenants (
     id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     external_id  TEXT NOT NULL UNIQUE,
-    settings     JSONB NOT NULL DEFAULT '{}',   -- inline_max_bytes, snapshot retention
+    settings     JSONB NOT NULL DEFAULT '{}',   -- inline_max_bytes
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
@@ -211,7 +213,7 @@ CREATE TABLE tenants (
 
 One row per file, link, or anchor. Folders are implicit: a folder exists while a path
 under it exists. Explicit `dir` rows, called **anchors**, exist only to carry ACL
-entries, snapshot settings, or to be link targets.
+entries, a history policy, or to be link targets.
 
 ```sql
 CREATE TABLE nodes (
@@ -226,12 +228,16 @@ CREATE TABLE nodes (
     external_key   TEXT,              -- optional client-assigned stable key
     content_text   TEXT COMPRESSION lz4,    -- file: searchable text; the content of a small text file
     content_bytes  BYTEA COMPRESSION lz4,   -- file: original bytes of a small binary file
-    blob_sha256    BYTEA,             -- file: blob in object storage (via blobs)
-    content_sha256 BYTEA,             -- file: hash of the content, inline or blob
+    object_key     TEXT,              -- file: its own S3 object, for content over the inline limit
+    content_sha256 BYTEA,             -- file: hash of the content, inline or in S3
     size_bytes     BIGINT,            -- file: exact byte size
     media_type     TEXT,
     version        BIGINT NOT NULL DEFAULT 1,
-    snapshots      BOOLEAN,           -- anchor: snapshot policy for the subtree; NULL = inherit
+    history_change_id BIGINT,         -- file: its newest version (a change id), or NULL
+    history        BOOLEAN,           -- anchor: history policy for the subtree; NULL = inherit
+    history_window_days INTEGER,      -- anchor, history on: 1 to 365
+    history_since  TIMESTAMPTZ,       -- anchor: when history last turned on under it
+    history_until  TIMESTAMPTZ,       -- anchor: when history last turned off under it
     metadata       JSONB NOT NULL DEFAULT '{}',   -- opaque to mindmount
     created_by     TEXT NOT NULL,
     modified_by    TEXT NOT NULL,
@@ -240,26 +246,25 @@ CREATE TABLE nodes (
     PRIMARY KEY (tenant_id, id),
     FOREIGN KEY (tenant_id, target_id)   REFERENCES nodes (tenant_id, id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id, acl_node_id) REFERENCES nodes (tenant_id, id),
-    FOREIGN KEY (tenant_id, blob_sha256) REFERENCES blobs (tenant_id, sha256),
     CONSTRAINT nodes_file_shape CHECK (kind <> 'file' OR (target_id IS NULL AND traverse IS NULL
-           AND snapshots IS NULL AND content_sha256 IS NOT NULL AND size_bytes IS NOT NULL)),
+           AND history IS NULL AND content_sha256 IS NOT NULL AND size_bytes IS NOT NULL)),
     CONSTRAINT nodes_link_shape CHECK (kind <> 'link' OR (target_id IS NOT NULL
-           AND traverse IS NOT NULL AND snapshots IS NULL)),
+           AND traverse IS NOT NULL AND history IS NULL)),
     CONSTRAINT nodes_dir_shape CHECK (kind <> 'dir' OR (target_id IS NULL AND traverse IS NULL)),
     CONSTRAINT nodes_file_has_content CHECK (kind <> 'file'
-           OR (num_nonnulls(content_bytes, blob_sha256) <= 1
-               AND num_nonnulls(content_text, content_bytes, blob_sha256) >= 1)),
+           OR (num_nonnulls(content_bytes, object_key) <= 1
+               AND num_nonnulls(content_text, content_bytes, object_key) >= 1)),
     -- the one check text extraction drops, to keep extracted text beside the original bytes
     CONSTRAINT nodes_file_text_is_alone CHECK (kind <> 'file' OR content_text IS NULL
-           OR num_nonnulls(content_bytes, blob_sha256) = 0),
+           OR num_nonnulls(content_bytes, object_key) = 0),
     -- text that is the content has the file's size, so extracted text cannot pose as content
     CONSTRAINT nodes_text_content_matches_size CHECK (kind <> 'file'
-           OR content_bytes IS NOT NULL OR blob_sha256 IS NOT NULL
+           OR content_bytes IS NOT NULL OR object_key IS NOT NULL
            OR octet_length(content_text) = size_bytes),
     CONSTRAINT nodes_link_has_no_content CHECK (kind <> 'link'
-           OR num_nonnulls(content_text, content_bytes, blob_sha256) = 0),
+           OR num_nonnulls(content_text, content_bytes, object_key) = 0),
     CONSTRAINT nodes_dir_has_no_content CHECK (kind <> 'dir'
-           OR num_nonnulls(content_text, content_bytes, blob_sha256) = 0)
+           OR num_nonnulls(content_text, content_bytes, object_key) = 0)
 ) PARTITION BY HASH (tenant_id);
 
 CREATE UNIQUE INDEX ON nodes (tenant_id, path)
@@ -268,34 +273,78 @@ CREATE INDEX ON nodes (tenant_id, path) WHERE kind = 'link';
 CREATE INDEX ON nodes (tenant_id, name, path);                       -- basename glob
 CREATE INDEX ON nodes (tenant_id, target_id) WHERE target_id IS NOT NULL;
 CREATE UNIQUE INDEX ON nodes (tenant_id, external_key) WHERE external_key IS NOT NULL;
+CREATE INDEX nodes_object_key ON nodes (tenant_id, object_key) WHERE object_key IS NOT NULL;
 ```
 
-**Read rule.** A file's bytes are `content_bytes` if set, else the blob if `blob_sha256` is
+`history` is also constrained: `history IS NOT TRUE` or the window is 1 to 365 and `history_since`
+is set. `nodes_object_key` is not unique: one key can be referenced by a node and any number of
+versions, and by more than one node after a restore to another path.
+
+**Read rule.** A file's bytes are `content_bytes` if set, else the object at `object_key` if
 set, else `content_text`. `content_text` is the file's searchable text: today the content of a
 small text file, later also text extracted from a binary document. It is the content only
-when `content_bytes` and `blob_sha256` are both `NULL`, and the checks
+when `content_bytes` and `object_key` are both `NULL`, and the checks
 `nodes_file_has_content` and `nodes_text_content_matches_size` keep it so.
 
 There is deliberately no `(tenant_id, acl_node_id)` index. The VFS benchmarks showed it
 leads the planner into slow plans.
 
-### `blobs`
+### `versions` and `folder_versions`
+
+A **version** is a stored state of a file in its history. Only files in a folder whose history
+is on get versions (see "History policy" and "Versions on the write path").
 
 ```sql
-CREATE TABLE blobs (
-    tenant_id   UUID NOT NULL,
-    sha256      BYTEA NOT NULL,
-    object_key  TEXT NOT NULL,       -- {prefix}/tenants/{tenant_id}/blobs/{blob_uuid}
-    size_bytes  BIGINT NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (tenant_id, sha256)
+CREATE TABLE versions (
+    tenant_id       UUID NOT NULL,
+    change_id       BIGINT NOT NULL,        -- the change that started it; never changes
+    node_id         UUID NOT NULL,          -- not a foreign key: versions outlive nodes
+    path            TEXT COLLATE "C" NOT NULL,   -- the start change's path; never changes
+    parent_path     TEXT COLLATE "C" NOT NULL,   -- the folder that path is in
+    kind            TEXT NOT NULL CHECK (kind IN ('save', 'create', 'restore', 'move',
+                                                  'delete', 'baseline')),
+    content         BYTEA COMPRESSION lz4,  -- its own copy of the inline bytes
+    object_key      TEXT,                   -- its S3 key, shared with the node and other versions
+    content_sha256  BYTEA,                  -- after merges; NULL on a delete version
+    size_bytes      BIGINT,
+    window_days     INTEGER NOT NULL,       -- copied from the policy when it is made
+    policy_node_id  UUID NOT NULL,          -- the anchor whose policy made it
+    updated_at      TIMESTAMPTZ NOT NULL,   -- its last merged save
+    superseded_by   BIGINT,                 -- the change that ended its state
+    expires_at      TIMESTAMPTZ,            -- that change's time + window_days
+    PRIMARY KEY (tenant_id, change_id)
 ) PARTITION BY HASH (tenant_id);
+CREATE INDEX versions_node ON versions (tenant_id, node_id, change_id DESC);
+CREATE INDEX versions_path ON versions (tenant_id, path, change_id DESC);
+CREATE INDEX versions_parent ON versions (tenant_id, parent_path, path, change_id DESC);
+CREATE INDEX versions_policy ON versions (tenant_id, policy_node_id);
+CREATE INDEX versions_expiry ON versions (tenant_id, expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX versions_object_key ON versions (tenant_id, object_key) WHERE object_key IS NOT NULL;
 ```
 
-The object key is a random UUID chosen before the upload starts, because the hash is
-only known once the upload ends. Deduplication happens inside the write transaction,
-under the protocol in "Blob lifecycle".
+Constraints (migration `0008_file_history.sql`): `content` and `object_key` are never both set;
+a delete version has none of `content`, `object_key` and `content_sha256`; every other version
+has one of `content` and `object_key`; `superseded_by` and `expires_at` are both set or both
+null. A version's op, actor, carrier and start time are those of its `changes` row; `changes` is
+never pruned, so the join always finds it.
+
+`folder_versions` records when a folder existed while its parent's history was on, so a
+point-in-time view of a folder reads only its direct children. Columns: `path`, `parent_path`,
+`change_id` (the first entry under it), `superseded_by` and `expires_at` (the last entry left),
+`ended_carrier` (the folder's own carrier when it ended), `window_days`, `policy_node_id`;
+primary key `(tenant_id, change_id, path)`. Folders stay implicit; these rows hold no content.
+
+### `object_uploads` and `object_deletes`
+
+- `object_uploads (tenant_id, object_key, started_at, heartbeat_at)`: a **pending upload**, one
+  row per S3 key an in-flight request may still store. Primary key `(tenant_id, object_key)`.
+- `object_deletes (tenant_id, object_key, queued_at, attempts, next_attempt_at)`: the **delete
+  queue**: keys whose object is to be deleted once `next_attempt_at` passes. Primary key
+  `(tenant_id, object_key)`.
+
+An object under the tenant prefix is at any moment referenced by a `nodes` or `versions` row, or
+is exactly one `object_uploads` row or one `object_deletes` row, never both kinds. "Content
+storage" defines how rows move between them.
 
 ### `acl_entries`
 
@@ -328,7 +377,7 @@ CREATE TABLE changes (
     node_id        UUID NOT NULL,
     op             TEXT NOT NULL CHECK (op IN ('create','write','edit','move','delete',
                                                'link','unlink','acl','policy','restore',
-                                               'metadata')),
+                                               'metadata','purge')),
     path           TEXT COLLATE "C" NOT NULL,
     old_path       TEXT COLLATE "C",
     acl_node_id     UUID NOT NULL,     -- carrier of `path` at the time of the change
@@ -344,6 +393,7 @@ CREATE TABLE changes (
 CREATE INDEX ON changes (tenant_id, path, id DESC);
 CREATE INDEX ON changes (tenant_id, old_path, id DESC) WHERE old_path IS NOT NULL;
 CREATE INDEX ON changes (tenant_id, node_id, id DESC);
+CREATE INDEX changes_created ON changes (tenant_id, created_at, id);   -- `at=<time>` in one probe
 ```
 
 `operation_id` is for display only. Every row stands alone, so a future undo never
@@ -351,31 +401,6 @@ depends on grouping. TigerFS (ADR-017) dropped batch grouping for exactly this r
 
 The recorded carriers are not foreign keys: history outlives the nodes and anchors it
 describes. "History access" defines how they are used.
-
-### `snapshots`
-
-```sql
-CREATE TABLE snapshots (
-    tenant_id      UUID NOT NULL,
-    change_id      BIGINT NOT NULL,
-    node_id        UUID NOT NULL,
-    acl_node_id    UUID NOT NULL,     -- carrier at snapshot time (same as the change row)
-    content        BYTEA COMPRESSION lz4,   -- original bytes, text or binary
-    blob_sha256    BYTEA,
-    content_sha256 BYTEA NOT NULL,
-    size_bytes     BIGINT NOT NULL,
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (tenant_id, change_id),
-    FOREIGN KEY (tenant_id, blob_sha256) REFERENCES blobs (tenant_id, sha256),
-    CHECK ((content IS NULL) <> (blob_sha256 IS NULL))
-) PARTITION BY HASH (tenant_id);
-
-CREATE INDEX ON snapshots (tenant_id, node_id, change_id DESC);
-```
-
-A snapshot is written for `create`, `write`, `edit` and `restore` when the nearest
-anchor with a non-null `snapshots` value has it set to `true`. Retention is a tenant
-setting: keep N days, and always keep the last M snapshots per file.
 
 ### Invariants
 
@@ -385,17 +410,23 @@ tests cover each one:
 1. No link targets another link. Creating a link to a link resolves to the final target.
 2. No file is an ancestor of another node.
 3. A link cannot target one of its own ancestors.
-4. Creating or removing links and anchors, and changing ACL entries or snapshot settings,
+4. Creating or removing links and anchors, and changing ACL entries or history policy,
    require `fs:admin`. A writer may still move or delete a folder that contains links or
    anchors when it can write every carrier in it: those operations never widen access,
    because a link grants nothing beyond its target's ACL and a moved carrier keeps its
    entries.
-5. Every file has exactly one of `content` or `blob_sha256`, plus `content_sha256` and `size_bytes`.
+5. Every file has exactly one of inline content (`content_text` or `content_bytes`) or
+   `object_key`, plus `content_sha256` and `size_bytes`.
 6. Every node's `acl_node_id` is its nearest carrier: itself if it is a carrier, otherwise
    the deepest carrier among its ancestors. Creation, moves, and ACL changes keep this
    true (see "Writes", "Move", "ACL changes").
-7. A blob referenced by a committed node or snapshot always has its object in storage
-   (see "Blob lifecycle").
+7. The content invariant: every version inside its window (a delete version excepted) and every
+   live file has its content, inline bytes or a key whose object exists and is not in the
+   delete queue. An S3 object is queued for deletion only when no node and no version references
+   its key (see "Content storage"). Every version holds its own content, so versions can be
+   removed in any order.
+8. Every live file in a folder whose history is on has a version that is not ended, and
+   `nodes.history_change_id` names it (see "Versions on the write path").
 
 ## API
 
@@ -411,7 +442,9 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
     from the raw request URI. An encoded `/` (`%2F`) inside a segment is `invalid_path`.
     The client library and CLI encode automatically.
 - **Version tags:**
-  - `ETag: "{node_id}:{version}"` on every file response.
+  - `ETag: "{node_id}:{version}"` on every file response. A read at a moment (`?at=`) answers
+    `"{node_id}:c{change_id}:{first 8 hex of content_sha256}"`: a merge into the version
+    changes it.
   - Writes accept `If-Match` (reject if the file changed since it was read) or
     `If-None-Match: *` (create only), never both; any other `If-None-Match` is `400`.
   - Reads accept `If-None-Match` with one tag, a list, weak tags or `*`, and return `304` when
@@ -430,7 +463,7 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 
 | Endpoint | Behaviour |
 |---|---|
-| `GET /v1/files/{*path}` | Stream the content. Supports `Range`. `?at_change={id}` reads a snapshot. `?redirect=presigned` returns `302` to a short-lived S3 URL (blob files only). |
+| `GET /v1/files/{*path}` | Stream the content. Supports `Range`. `?at=<change id or RFC 3339 time>` reads the file that was at the path at that moment (`fs:versions`; `404` when no version answers). `?redirect=presigned` returns `302` to a short-lived S3 URL (files stored in S3 only). |
 | `HEAD /v1/files/{*path}` | Metadata in headers only. |
 | `PUT /v1/files/{*path}` | The raw request body is the file content (not form-encoded). `Content-Type` sets `media_type`. Optional `Content-Length` (early `too_large`) and `Content-Digest: sha-256=…` (integrity check). Returns metadata and the new ETag. |
 | `DELETE /v1/files/{*path}` | Delete one file. Accepts `If-Match`. |
@@ -438,10 +471,10 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/move` | `{from, to, overwrite}` for a file or a whole folder. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
 | `POST /v1/delete-folder` | `{path}`: delete every node under the path. All or nothing. Answers `too_large` when the subtree has more than `limits.max_subtree_nodes` nodes. |
 | `PATCH /v1/metadata` | `{path, metadata, if_version}`: replace `nodes.metadata` of the file at `path`, following links like a write. Bumps the version and writes a `metadata` audit row. |
-| `GET /v1/stat?path=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. |
-| `GET /v1/list?path=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. |
-| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Only text carries `content`: binary files and blob files return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
-| `POST /v1/batch` | `multipart/form-data`: a first part `items`, `{items: [{op: put, path, body, if_match, if_none_match, key, media_type, metadata, external_key} or {op: delete, path, if_match, key}]}`, then one `application/octet-stream` part per put, named as its item's `body`. One transaction for up to 1,000 items and 64 MiB of put bodies. Answers 200 with one result per item, in order, each what the single-file route would answer, and the tenant's `inline_max_bytes`. A put body over the inline limit is that item's `too_large`. |
+| `GET /v1/stat?path=&at=` | JSON metadata: kind, size, media type, version, `created_*`/`modified_*`, `can_write`, `acl_id`, link target and `traverse`. When the last segment is a link, it describes the link itself (like `lstat`); stat the target path for the target. With `at` (`fs:versions`): the entry as it was (path, size, hash, the version's start change, `updated_at`, actor, op). |
+| `GET /v1/list?path=&at=&cursor=&limit=` | Folder children with full metadata, one level, sorted by name, cursor-paged. With `at` (`fs:versions`): the point-in-time view of the folder, its direct files and folders as they were (see "History access"). |
+| `POST /v1/read-batch` | `{paths[]}` or `{prefix, max_bytes}`: streams newline-delimited JSON of `{path, meta, content}`. Only text carries `content`: binary files and files stored in S3 return metadata only. A folder among `paths` gives that item `is_a_directory`. The budget counts each line's serialized size (content, path and a fixed per-entry overhead), and prefix mode also stops at the batch path limit; either ends the response with `complete: false`. |
+| `POST /v1/batch` | `multipart/form-data`: a first part `items`, `{items: [{op: put, path, body, if_match, if_none_match, key, media_type, metadata, external_key} or {op: delete, path, if_match, key}]}`, then one `application/octet-stream` part per put, named as its item's `body`. One transaction for up to 1,000 items and 64 MiB of put bodies. Answers 200 with one result per item, in order, each what the single-file route would answer, and the tenant's `inline_max_bytes`. A put body over the inline limit is that item's `too_large`. Each item makes versions as a single save or delete does. |
 | `POST /v1/lookup` | `{node_ids[]}` or `{external_keys[]}`: paths and metadata for the nodes the caller can read. |
 
 ### Search (`fs:read`)
@@ -452,15 +485,17 @@ All endpoints are under `/v1`. The tenant always comes from the caller, never fr
 | `POST /v1/glob` | `{path, pattern, limit}`: sorted virtual paths. |
 | `POST /v1/grep` | `{path, pattern, fixed, case_insensitive, include_glob, output: files\|lines\|count, context_lines, limit}`: streamed results with a final summary (`complete`, `truncated_reason`, `skipped_files`). |
 
-### History (`fs:read`; `restore` needs `fs:write`)
+### History (`fs:history`, `fs:versions`)
 
-Every endpoint here follows "History access".
+Every endpoint here follows "History access". Without `fs:history`, `fs:read` alone shows no
+history. A change id or an RFC 3339 timestamp is accepted wherever a moment (`at`) is.
 
 | Endpoint | Behaviour |
 |---|---|
-| `GET /v1/changes?path=&recursive=&since=&until=&actor=&op=&cursor=&limit=` | Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. |
-| `GET /v1/versions?path=` or `?node_id=` | The snapshots of a file. `node_id` reaches the versions of a deleted file. Snapshots whose recorded path is outside the token's `paths` are never returned; by `node_id` a page scans past them, so a node with none visible answers like an unknown id (404, or an empty last page when a `cursor` is given). Paged: `limit` (default 100, at most 1000) and `cursor` (versions older than that change id); the answer's `next_cursor` continues. |
-| `POST /v1/restore` | `{change_id, path, if_version}` (`fs:write`): writes a snapshot's content to `path` as a new change (`op = restore`). `path` defaults to the file's current path; it is required when the file was deleted. |
+| `GET /v1/changes?path=&recursive=&since=&until=&actor=&op=&cursor=&limit=` | `fs:history`. Audit rows for a file, or a folder and everything under it. Matches `path` and `old_path`, so moves into and out of the folder appear. Newest first. It is the audit log, not old content: `purge` rows are admin-only like `acl` and `policy`. |
+| `GET /v1/versions?path=` or `?node_id=` | `fs:history`. One file's versions, newest first, following renames: start change, start time, `updated_at`, actor, op, path then, size, hash, whether it has content. `path` is the file now there; `node_id` reaches a deleted file. Versions of a file whose current access the caller lacks are never returned: by `node_id` the answer is the same as for an unknown id (404). Paged: `limit` (default 100, at most 1000) and `cursor` (versions older than that change id); `next_cursor` continues. |
+| `GET /v1/files`, `/v1/stat`, `/v1/list` with `at` | `fs:versions`. See "Files" above. |
+| `POST /v1/restore` | `{path, at, to?, overwrite?, if_match? \| if_unchanged_since?}` (`fs:versions` and `fs:write`): writes what was at `path` at `at` back, as new versions (`op = restore`). A file, or a whole folder (see "Restore"). |
 
 ### Admin (`fs:admin`)
 
@@ -468,13 +503,15 @@ Every endpoint here follows "History access".
 |---|---|
 | `POST /v1/links` | `{path, target, traverse}`: create a file or folder link. Missing folder targets become anchors. |
 | `DELETE /v1/links?path=` | Remove a link. The target is unaffected. |
-| `PUT /v1/anchors` | `{path, snapshots}`: create an anchor, or set its snapshot policy. |
-| `DELETE /v1/anchors?path=` | Remove an anchor. Its ACL entries are removed and its inheriting nodes fall back to the parent's carrier (see "ACL changes"). Rejected while links target it. |
+| `PUT /v1/anchors` | `{path, history: "on" \| "off" \| null, window_days?}`: create an anchor, or set its history policy (see "History policy"). `window_days` is 1 to 365 (default 30) and only with `"on"`; `null` inherits. |
+| `GET /v1/anchors?path=&cursor=&limit=` | Each anchor at or below `path` with its policy, window, `history_since`, and, for an anchor that made versions, its version count and content bytes in Postgres and in S3. Paged. |
+| `DELETE /v1/anchors?path=` | Remove an anchor. Its ACL entries are removed and its inheriting nodes fall back to the parent's carrier (see "ACL changes"). Rejected while links target it. An anchor that carries a history stamp (`history_since` or `history_until`) is kept as an inherit anchor, so the refusal of folder views before or after its history still finds it; a repeated `DELETE` answers 204 and changes nothing else. |
+| `POST /v1/history/purge` | `{path, before?, dry_run?}`: remove versions and ended folder rows at or below `path` that started before `before` (default: all); never the newest version of a file. `dry_run` answers the count and bytes only. See "Purge". |
 | `PUT /v1/acl` | `{path, entries[]}`: replace the explicit entries at a path, creating the carrier if needed (see "ACL changes"). A file path makes the file its own carrier. |
-| `DELETE /v1/acl?path=` | Stop the path being a carrier: its nodes inherit again. An anchor that has no snapshot policy and no link pointing at it is removed. |
+| `DELETE /v1/acl?path=` | Stop the path being a carrier: its nodes inherit again. An anchor that has no history policy or stamp and no link pointing at it is removed; one with a history stamp stays as an inherit anchor. |
 | `GET /v1/acl?path=` | The explicit and effective entries. |
 | `GET /v1/acl/readable-ids` | The caller's readable ACL carrier IDs, for integrators that filter their own derived data. Available with `fs:read`. `all: true` only for an ACL-bypassing token without a `paths` restriction. A restricted token gets only carriers on the way to or inside its prefixes, plus its `paths`, which integrators must also apply. |
-| `PUT /v1/tenant/settings` | Inline limit and snapshot retention. `GET` and `PUT` answer with an `ETag` (`"settings-<16 hex>"`, from a hash of the settings); a `PUT` with `If-Match` stores only while the settings still have that tag, compared and swapped in one `UPDATE`, `412 version_conflict` otherwise. Without `If-Match` it replaces them. |
+| `PUT /v1/tenant/settings` | The inline limit. `GET` and `PUT` answer with an `ETag` (`"settings-<16 hex>"`, from a hash of the settings); a `PUT` with `If-Match` stores only while the settings still have that tag, compared and swapped in one `UPDATE`, `412 version_conflict` otherwise. Without `If-Match` it replaces them. |
 
 ## Behaviour
 
@@ -492,7 +529,8 @@ There is one resolver for every request:
    - the virtual path and the physical path;
    - the node, if it exists;
    - the nearest ACL carrier;
-   - the nearest anchor with a snapshot policy.
+   - the nearest anchor with a history policy, when it is on: its node id, window and
+     `history_since`.
 
 Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
 
@@ -524,9 +562,10 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
 1. **Inline or blob.** The server reads up to the tenant's inline limit (default 256 KB).
    If the stream ends there, the file is stored in Postgres (compressed by Postgres with
    lz4), whatever its content: valid UTF-8 without a NUL byte in `content_text`, anything
-   else in `content_bytes`. Otherwise it starts an S3 multipart upload, sends the
-   buffered prefix, and keeps streaming. Every write sets one of `content_text`,
-   `content_bytes` and `blob_sha256` and clears the other two in the same statement.
+   else in `content_bytes`. Otherwise it registers a pending upload for a new object key (see
+   "Content storage"), starts an S3 multipart upload, sends the buffered prefix, and keeps
+   streaming. Every write sets one of `content_text`, `content_bytes` and `object_key` and
+   clears the other two in the same statement.
    Design: `docs/specs/2026-11-12-small-files-in-postgres.md`.
 2. **Hash while uploading.** Every chunk updates an incremental SHA-256 and fills an
    8 MiB part buffer, which is sent to S3 and freed once S3 accepts it. At most two parts
@@ -536,44 +575,57 @@ Usually this is one query of 0.1–0.5 ms, plus one more per link followed.
    arrive.
 4. **Complete.** Complete the multipart upload, finalize the hash, and check
    `Content-Digest` if it was sent (on mismatch: abort with `invalid_request`).
-5. **Deduplicate inside the write transaction**, as defined in "Blob lifecycle". The
-   object just uploaded is deleted only after that transaction commits, and only if an
-   existing blob was used.
-6. **Failure or disconnect.** Abort the multipart upload. As a safety net, a bucket
-   lifecycle rule aborts incomplete uploads after one day, and the orphan-object sweep
-   removes completed objects that never got a `blobs` row.
+5. **Store the key inside the write transaction**, as defined in "Content storage": the
+   transaction removes the pending upload row, and fails with `unavailable` if the delete worker
+   already queued the key. Identical uploads are not deduplicated: each is its own object.
+6. **Failure or disconnect.** Abort the multipart upload. A refused or failed write moves its key
+   from the pending uploads to the delete queue; a pending upload whose heartbeat stopped is
+   moved there by the delete worker. As a safety net, a bucket lifecycle rule aborts incomplete
+   multipart uploads after one day.
 
-### Blob lifecycle
+### Content storage
 
-A database foreign key protects `blobs` rows, not the objects they point to. Reusing a
-blob and collecting it are therefore serialized through the `blobs` row lock:
+An object in S3 is deleted only through the delete queue, written by the transaction that
+removes the last row that references its key. No content is shared by hash, and no sweep
+deletes by inference. This part works in every folder, with history on or off.
 
-- **Writer** (inside the write transaction, before inserting or updating the node):
-
-  ```sql
-  INSERT INTO blobs (tenant_id, sha256, object_key, size_bytes)
-  VALUES (:tenant, :sha, :new_object_key, :size)
-  ON CONFLICT (tenant_id, sha256) DO UPDATE SET last_used_at = now()
-  RETURNING object_key;
-  ```
-
-  The upsert locks the row until commit. The node references the returned `object_key`'s
-  blob. After commit, if the returned key differs from the key just uploaded, the new
-  object is deleted. On a rollback the write was refused for (any 4xx), the new object is
-  deleted at once; after a system failure (5xx), whose commit may have succeeded, it is left
-  for the orphan-object sweep.
-- **Unreferenced-blob sweep** (background):
-  1. In one transaction, delete the `blobs` rows with no referencing node or snapshot
-     and `last_used_at` older than one hour, locking with `FOR UPDATE SKIP LOCKED` and
-     returning their object keys. Commit.
-  2. Only then delete those objects from storage.
-
-  A row a writer has locked is skipped. If the sweep commits first, the writer's upsert
-  inserts a fresh row that points at the writer's own object, which still exists because
-  the writer has not deleted it.
-- **Orphan-object sweep** (background): list objects under the tenant prefixes older
-  than 24 hours that have no `blobs` row, and delete them. These come from uploads whose
-  transaction never committed. This is the only place the 24-hour grace period applies.
+- **Keys.** Every upload is a new object `{prefix}/tenants/{tenant}/blobs/{uuid}`, named by the
+  node's `object_key`. One key can be referenced by one node and any number of versions, and by
+  more than one node after a restore to another path. Nothing copies an S3 object.
+- **Pending upload.** Before the first byte of a large body goes to S3, an `object_uploads` row
+  is inserted for the new key in its own short transaction. Until the request's write
+  transaction ends, a task refreshes `heartbeat_at` every minute. The write transaction that
+  stores the key runs `DELETE FROM object_uploads ... RETURNING`: no row returned means the
+  worker already queued the key, and the write fails with `unavailable` (retry); its request
+  queues the key again, since a slow upload may have created the object after the worker deleted
+  it. A refused or failed write moves the key from `object_uploads` to `object_deletes`. The
+  worker moves rows whose heartbeat is older than 15 minutes to the queue. Nothing lists the
+  bucket.
+- **Overwrite and delete.** Inline content goes with its row. When a write replaces or deletes
+  a file whose content is in S3, it calls `release_keys` for the old key after its node write, in
+  the same transaction: the key is queued only if no other node and no version references it.
+  An unversioned save of an inline file runs no extra statement.
+- **Shared keys and their locks.** Two transactions that remove the last two references to one
+  key at once would each still see the other's row and both skip the queue (a leak); a remover
+  could also queue a key while another transaction commits a new reference to it (the content
+  lost after the grace). So everything that adds or removes a key reference takes the same
+  transaction-scoped advisory lock per key (keys sorted, one statement), and an adder re-checks,
+  in the statement that adds the reference, that a referencing row still exists and the key is
+  not queued; otherwise the add fails cleanly (`unavailable`; a restore whose source version
+  went answers `not_found`). The lock order everywhere: path locks, node rows, version rows,
+  folder locks, key locks.
+- **Delete worker.** The job `object_deletes` (`jobs.object_delete_interval_secs`, default 60).
+  Per tenant, in batches of 1,000: a short transaction claims due rows (`FOR UPDATE SKIP
+  LOCKED`) by moving their `next_attempt_at` 5 minutes ahead and commits; the objects are
+  deleted with `delete_many`; a second transaction deletes the rows done. No transaction stays
+  open across S3 calls. "Not found" counts as done, so the job is safe to run twice. A failed key
+  increments `attempts` and moves `next_attempt_at` by exponential backoff (from 1 minute,
+  capped at 1 hour); failures are logged with the tenant and counted in
+  `mindmount_object_delete_failures_total`.
+- **Grace.** A queued key's first `next_attempt_at` is `now()` plus the larger of 1 hour and
+  `limits.presign_ttl_secs`, so a read that started or a presigned URL handed out before
+  the drop works until it ends or expires. An upload that never committed waits one hour only:
+  no read and no presigned URL can name it.
 
 Downloads stream from S3 chunk by chunk, with `Range` support, and are never buffered in
 full.
@@ -591,11 +643,13 @@ full.
    - locks the node row (`SELECT … FOR UPDATE`) or confirms it is absent;
    - checks `If-Match` / `If-None-Match`;
    - rejects writing a file at a path that has nodes under it (`is_a_directory`);
-   - upserts the blob row if the content is a blob (see "Blob lifecycle");
+   - for content in S3, removes the pending upload row (see "Content storage");
    - inserts the node with the inherited `acl_node_id`, or updates it **keeping its
      existing `acl_node_id`** (a file that is its own carrier stays one); `version + 1`;
    - writes the audit row (`create` or `write`) with the node's carrier;
-   - writes a snapshot if the policy says so;
+   - writes or merges the version if the folder's history is on, and ends the file's newest
+     version if it is not (see "Versions on the write path");
+   - queues the keys that lost their last reference (`release_keys`);
    - commits.
 3. **Locks.** Shared locks on every ancestor of the physical path, an exclusive lock on
    the physical path itself, taken in sorted order. They serialize "create file `/a`"
@@ -622,16 +676,18 @@ full.
 ### Edit
 
 1. Lock the row and check `if_version`.
-2. The file must be text: content in `content_text`, or a text blob of at most 5 MB, which
-   is fetched, edited and stored again. Binary content, in Postgres or S3, gives
+2. The file must be text: content in `content_text`, or a text object in S3 of at most 5 MB,
+   which is fetched, edited and stored again. Binary content, in Postgres or S3, gives
    `invalid_request` ("file is not UTF-8 text").
 3. `old` must occur exactly once unless `replace_all` is set. Zero occurrences, or
    several without `replace_all`, gives `invalid_request`.
    - The result's size is computed before replacing anything; above the edit limit (5 MB, the
-     same as for blob-stored text) the error is `too_large`, so a `replace_all` cannot exhaust memory.
+     same as for text stored in S3) the error is `too_large`, so a `replace_all` cannot exhaust memory.
    - `new` must not contain NUL.
-4. Bump the version, write the `edit` audit row and a snapshot if the policy says so,
-   all in one transaction.
+4. Bump the version, write the `edit` audit row and the version rules of "Versions on the
+   write path", all in one transaction. A result over the inline limit is uploaded after the
+   locked transaction rolls back, with no transaction open, and committed with the version read
+   first as an `If-Match`: a lost race answers `version_conflict`.
 
 ### Move
 
@@ -659,11 +715,13 @@ full.
   folder hold a shared lock on it as an ancestor, so a move and a concurrent write to the
   same folder are serialized.
 - **Audit:** one `move` row per moved node, sharing an `operation_id`, recording both the
-  new carrier (`acl_node_id`) and the old one (`old_acl_node_id`). No snapshots.
+  new carrier (`acl_node_id`) and the old one (`old_acl_node_id`). In a folder whose history is
+  on, a move also makes a move version per moved file.
 
 ### Delete
 
-- **File:** delete the row and write a `delete` audit row with the last content hash.
+- **File:** delete the row and write a `delete` audit row with the last content hash. In a
+  folder whose history is on, also a delete version.
 - **Folder:** all or nothing, like a move. It needs write access on every carrier in the
   subtree, including anchors (see invariant 4). It takes an exclusive advisory lock on the
   folder path and shared locks on its ancestors.
@@ -702,36 +760,125 @@ rewrite the inheriting nodes in the same transaction (invariant 6).
 The root anchor `/` is always a carrier. Its entries can be replaced but it cannot be
 removed.
 
+### History policy
+
+- `PUT /v1/anchors {path, history: "on" | "off" | null, window_days?}` sets the policy; it is
+  inherited from the nearest anchor that sets one, and a subfolder can override it. The root sets
+  nothing by default. Each change writes one `policy` audit row recording `history` and
+  `window_days`.
+- **History window.** Days a version is kept after its state ended (1 to 365, default 30),
+  copied onto each version when it is made. Changing it updates the anchor's versions and folder
+  rows; shrinking takes effect at the next expiry pass.
+- **History start** (`history_since`): when history last turned on for the folder. **History
+  end** (`history_until`): when it last turned off. A folder view before the start, or after the
+  end, is refused (see "History access"), since changes made while it was off have no versions.
+- **Turn-on.** A policy change that makes files versioned (on, or `null`/removal of an `off`
+  anchor under an `on` one) writes, in the same transaction, a **baseline** version for each such
+  file (or resumes its ended version when nothing happened to it since), and the folder rows. Over
+  `limits.max_subtree_nodes` files the request is `too_large`: turn history on per subfolder.
+- **Turn-off** changes no version: versions age out under their own window and stay readable
+  meanwhile.
+
+### Versions on the write path
+
+Every committed change of a file whose folder is versioned now makes a version, under the path
+locks and the node row lock the write already holds; a file in a folder not versioned now never
+gets a new version.
+
+- **Content.** A version holds its own content, copied when it is made: the inline bytes, or the
+  same S3 key as the live file (never an S3 copy). A delete version has none.
+- **Kinds.** `save` (write, edit, append), `create`, `restore`, `move`, `delete`, `baseline`.
+  Metadata, ACL and link changes make none. A save whose hash equals the live file's makes none.
+- **Newest version.** Every new version supersedes the file's previous newest version and becomes
+  the newest: `nodes.history_change_id` names it. A content change, a delete, or a move that
+  leaves the file in unversioned folders, while its folder is not versioned now, ends the newest
+  version instead and clears the pointer, so a read at a moment never shows an older state as
+  current.
+- **Merge.** A save merges into the newest version, when a save started it, by the same actor in
+  the same clock minute and while the folder is versioned now, instead of adding a version. The
+  audit log still records every save; a merged-away save has no content to restore.
+- **Folder versions.** While a folder's parent is versioned, `folder_versions` rows record when
+  the folder started (its first entry) and ended (its last entry left), under per-folder advisory
+  locks, so a point-in-time view reads only direct children.
+
+### Expiry
+
+The `maintenance` job removes, per tenant, versions and folder versions whose `expires_at` has
+passed, oldest first, locking node rows (skipping locked ones), then version rows. Rows are
+deleted, a `history_change_id` naming a removed version is cleared, and `release_keys` queues the
+keys nothing else references. It sets the gauges `mindmount_history_versions{tenant}` and
+`mindmount_history_bytes{tenant}`. Every version holds its own content, so the order never
+matters.
+
+### Purge
+
+`POST /v1/history/purge {path, before?, dry_run?}` (`fs:admin`) removes versions whose path is at
+or below `path`, or whose node's current path is, that started before `before`, and the ended
+folder rows likewise. It never removes a file's newest version or an open folder row: it removes
+the past, never the present. Removal is the same as expiry's, in one transaction; over
+`limits.max_subtree_nodes` versions it refuses with `too_large`. A purge of `/` holds the path
+lock and blocks writes in the tenant while it runs (bounded by that cap). One admin-only `purge`
+audit row records the count and bytes. A purge that removes only folder rows answers `versions:
+0`.
+
 ### History access
 
-Audit rows and snapshots outlive the nodes they describe, so they are authorized by the
-carrier recorded on the row, checked against that carrier's **current** entries. Revoking
-access to a folder also hides its history.
+The audit log and old content follow different rules. Old content follows the file's current
+access, as in Google Drive: whoever may read a file now sees its history.
 
-- **A row is visible** when the caller can read its `acl_node_id` **and**, if the node
-  still exists, the node's current carrier. The second condition makes a folder restricted
-  later (by becoming a new carrier) also hide history written before the restriction. If
-  the recorded carrier no longer exists, the row is visible to `fs:admin` only.
+- **Old content and version lists** (`?at=`, `GET /v1/versions`, point-in-time views, restore
+  sources): every version of a file is shown to whoever may read the file now, wherever the
+  version was written; the carrier recorded when it was written is not checked. A version
+  written under a hidden folder shows once the file moves to a readable folder; a file moved
+  under a restricted folder hides all its versions. For a deleted file, the callers who may
+  read the carrier recorded on its delete change see it while that carrier's node exists; once
+  it is gone, only admins. A past folder follows the same rule: while it is live (it has live
+  entries), the caller must read the current carrier of its path; once it is gone, its own
+  carrier when it ended (`ended_carrier`) while that node exists, and admins only after that. So
+  a restricted folder deleted with its files hides its name too, and a past folder may list
+  with all its files hidden. Not found and forbidden both answer `not_found`.
+- **`GET /v1/changes`** is the audit log, not old content, and keeps its row rule: a row is
+  visible when the caller can read its recorded `acl_node_id` and, if the node still exists, the
+  node's current carrier. If the recorded carrier no longer exists, only `fs:admin` sees it.
 - **Move rows** are visible when the caller can read either side. The side the caller
-  cannot read is redacted: the path is returned as `null` with `"redacted": true`. A
-  move into a restricted folder therefore shows that a file left, not where it went.
-- **`acl` and `policy` rows** are visible to `fs:admin` only.
-  A `policy` row's context says what happened to the anchor: `snapshots` for a set,
-  `created_for_link` or `created_for_acl` for an anchor created by a link or an ACL,
-  `deleted` for a removal.
-- **Snapshots** are bound to a node, not a path:
-  - `GET /v1/files/{path}?at_change={id}` succeeds only if `id` is a snapshot of the node
-    currently at `path`. Otherwise the answer is `not_found`, even if the path once held a
-    different file.
-  - The versions of a deleted file are reached by `node_id` (`/v1/versions?node_id=`) and
-    authorized by each snapshot's recorded carrier.
-- **Restore** needs read access to the snapshot (by its recorded carrier) and write access
-  at the destination path. Restoring a deleted file creates a new node there.
-  - Restore refreshes the blob's `last_used_at` in the transaction that reads the
-    snapshot, so the unreferenced-blob sweep's one-hour grace protects the object until
-    the destination write commits, even if the snapshot is pruned in between.
-- **`paths` applies to history too.** A snapshot, version, or restore source whose
-  recorded path is outside the token's `paths` is `not_found`, for `fs:admin` as well.
+  cannot read is redacted: the path is returned as `null` with `"redacted": true`.
+- **`acl`, `policy` and `purge` rows** are visible to `fs:admin` only. A `policy` row's context
+  says what happened to the anchor: `history` and `window_days` for a set, `created_for_link` or
+  `created_for_acl` for an anchor created by a link or an ACL, `deleted` for a removal.
+- **A moment** (`at`) is a change id or an RFC 3339 timestamp. A timestamp means the last change
+  whose `created_at` is at or before it, found with one probe of `changes_created`; from there
+  change ids order everything. The rule is what was at this path at this moment: a path reused
+  by another file reads the file that was there at `at`. A version answers for a moment only
+  while its state still held; a delete, a move out of versioned folders, or a save after history
+  was turned off answers nothing (`not_found`), never an older state.
+- **Point-in-time view** (`GET /v1/list?at=`): the files directly in the folder at that moment
+  and the folders directly in it (`folder_versions`), read through `versions_parent` and
+  `folder_versions_parent`, never the whole subtree. It is refused ("history starts at <time>
+  under <folder>", "history was off from <time>", or "no history is kept for <folder>") where
+  history did not cover the moment, so a view is never partial. The folder is named only when
+  the caller can read it. `stat?at=` of the folder whose anchor turns history on, when its parent
+  is not versioned, answers `not_found` (no folder row is kept for it); `list?at=` of it works.
+  Pages are filled by scanning batches up to a cap and answering `next_cursor`, so a short page
+  means more may follow.
+- **Restore** needs `fs:versions` and `fs:write`: read access to the source (as above) and write
+  access on every touched path, checked up front. It writes new versions and never rewrites
+  history, so it can be undone. A file comes back to `to` (default `path`) as a `restore`
+  change, reusing the version's S3 key or inline bytes (no S3 call); a deleted file restored to
+  a free path returns as itself, with its old node id, and its history continues. A taken path is
+  `already_exists` unless `to` names another path or `overwrite` is set. A folder restore is all
+  or nothing in one transaction under an exclusive path lock: inside folders versioned now it
+  writes back changed files, returns deleted and moved-out files, and deletes files that did not
+  exist at `at` (as delete versions, so recoverable); in an unversioned folder a file returns only
+  where the path is free, and nothing is deleted or overwritten. A link, an anchor or a taken
+  path the view needs refuses the whole restore (`already_exists`, naming the visible paths).
+  Links and anchors are never touched. It has no `overwrite`, at most
+  `limits.history.max_restore_files` (1,000) files, and `if_unchanged_since: <change id>` refuses
+  with `version_conflict` if anything under the folder changed after it.
+- **`paths` applies to history too.** A version, listing entry or restore source whose path is
+  outside the token's `paths` is left out, for `fs:admin` as well; a requested path outside them
+  keeps its `403 forbidden`.
+
+Design and rules of every step: `docs/specs/2026-11-13-file-history.md`.
 
 ### Listing and tree
 
@@ -797,10 +944,11 @@ access to a folder also hides its history.
 - Read endpoints run in a `REPEATABLE READ READ ONLY` transaction, so the metadata, ETag
   and content of a response all come from one snapshot. Readers never take locks.
 - Content in Postgres, text or binary, is returned directly by the read rule, with `Range`
-  support and no presigned redirect. A blob is streamed from S3, with `Range` support.
-- Every response carries an `ETag`; `If-None-Match` returns `304`. A snapshot read's ETag
-  is `"{node_id}:c{change_id}"` and honours `If-None-Match` the same way.
-- Snapshot reads (`?at_change=`) follow "History access".
+  support and no presigned redirect. Content in S3 is streamed from there, with `Range` support.
+- Every response carries an `ETag`; `If-None-Match` returns `304`. A read at a moment's ETag
+  is `"{node_id}:c{change_id}:{first 8 hex of content_sha256}"` and honours `If-None-Match` and
+  `If-Match` the same way.
+- Reads at a moment (`?at=`) follow "History access".
 
 ## Errors
 
@@ -811,7 +959,7 @@ access to a folder also hides its history.
 | 403 | `forbidden` | Readable but not writable; missing scope; `paths` restriction; admin action without `fs:admin` |
 | 404 | `not_found` | Missing, or not readable by the caller |
 | 409 | `already_exists`, `not_a_directory`, `is_a_directory`, `link_loop`, `external_key_conflict` | Structural conflicts on readable paths; a batch item's `external_key` belongs to a node at another path, including when a concurrent batch claimed it first |
-| 412 | `version_conflict` | `If-Match` or `if_version` mismatch |
+| 412 | `version_conflict` | `If-Match`, `if_version` or `if_unchanged_since` mismatch |
 | 413 | `too_large` | A size limit was exceeded, including a request body over its route's limit |
 | 503 | `unavailable` | Postgres or S3 unreachable, no upload slot within `limits.upload_slot_wait_secs`, no buffered-body slot within `limits.buffered_body_wait_secs`; includes `Retry-After`; the buffered-body cap's 503 also carries `x-mindmount-not-started: true` |
 
@@ -824,8 +972,9 @@ access to a folder also hides its history.
   `time`, `bytes`, `scopes` or `limit`, instead of failing.
 - A failure partway through never leaves a partial file:
   - an S3 error aborts the upload before any database change;
-  - a database error after the upload leaves an object with no `blobs` row, which the
-    orphan-object sweep removes.
+  - a database error after the upload leaves its key in the pending uploads or the delete
+    queue, and the delete worker removes the object. A write whose pending upload was already
+    queued, or whose key reference lost its last reference first, answers `unavailable` (retry).
 
 ## Limits
 
@@ -835,12 +984,14 @@ All limits except the batch caps are configurable, and all apply per instance. D
 |---|---|
 | Max file size | 5 GiB |
 | Inline content, text or binary (tenant setting `inline_max_bytes`) | 256 KB |
-| `edit` on a blob-stored text file | 5 MB |
+| `edit` on a text file stored in S3 | 5 MB |
 | `batch` (fixed constants, not settings) | 1,000 items, 64 MiB of put bodies plus 8 MiB for the item list and part headers |
 | `read-batch` | 32 MB per response |
 | `list` page | 1,000 |
 | `tree` | depth ≤ 10, 20 per folder, 500 total |
-| Nodes in a folder delete or move | 100,000 |
+| Nodes in a folder delete or move; files a policy change makes versioned; versions a purge removes | 100,000 |
+| Files a folder restore writes, returns and deletes (`limits.history.max_restore_files`) | 1,000 |
+| History window (per folder, days) | 1 to 365, default 30 |
 | `glob` results | 1,000 |
 | `grep` | 1,000 matches; 50 scopes; 10 s; 200 MB scanned without a literal |
 | Link hops when resolving / link depth when searching | 8 / 4 |
@@ -850,34 +1001,32 @@ All limits except the batch caps are configurable, and all apply per instance. D
 
 ## Background jobs
 
-`serve` runs two jobs, `maintenance` (snapshot retention, unreferenced-blob sweep, idempotency-key
-prune; `jobs.maintenance_interval_secs`, default 300) and `orphan_sweep`
-(`jobs.orphan_sweep_interval_secs`, default 6 h). Every instance checks every 30 s whether a job is
+`serve` runs two jobs, `maintenance` (history expiry, idempotency-key prune;
+`jobs.maintenance_interval_secs`, default 300) and `object_deletes` (the delete worker;
+`jobs.object_delete_interval_secs`, default 60). Every instance checks every 30 s whether a job is
 due. The time of each job's last finish is a row in `job_runs`, so the schedule is shared by all
 instances and survives restarts. A job runs on one instance at a time, the one holding its Job lock
 (a transaction-scoped Postgres advisory lock, held for the run). If the lock transaction ends early,
 the run goes on and another instance may start the same job; every job is safe to run twice at once.
 The work of each job:
 
-- **Unreferenced-blob sweep** and **orphan-object sweep**, as defined in "Blob lifecycle".
-  The orphan-object sweep lists the whole tenant prefix, so it runs on its own interval,
-  at most every `jobs.orphan_sweep_interval_secs` (default 6 h), and checks the listing in
-  chunks as it arrives instead of holding it in memory.
-- **Snapshot retention:** prune per tenant settings, always keeping the last M per file.
-  Blobs freed by pruning are collected by the next unreferenced-blob sweep.
+- **Expiry** (`maintenance`), as defined in "Expiry".
+- **Idempotency-key prune** (`maintenance`): keys older than `jobs.idempotency_retention_secs`.
+- **Delete worker** (`object_deletes`), as defined in "Content storage": deletes queued objects
+  after their grace, and moves pending uploads whose heartbeat stopped to the queue.
 
 ## Object storage
 
 ```rust
 #[async_trait]
 pub trait BlobStore: Send + Sync {
-    async fn put(&self, key: &BlobKey, body: ByteStream) -> Result<PutResult>;
+    async fn start_upload(&self, key: &BlobKey) -> Result<Box<dyn BlobUpload>>;
     async fn get(&self, key: &BlobKey, range: Option<ByteRange>) -> Result<ByteStream>;
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>>;
     async fn delete(&self, key: &BlobKey) -> Result<()>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<Url>;
-    /// Keys under `prefix` last modified before `older_than`, as a stream.
-    fn list_older_than(&self, prefix: &str, older_than: SystemTime) -> BlobKeyStream;
+    /// Deletes up to 1,000 keys in one call (S3 DeleteObjects); a missing key counts as done.
+    async fn delete_many(&self, keys: &[BlobKey]) -> Vec<(BlobKey, Result<()>)>;
 }
 ```
 
@@ -924,22 +1073,26 @@ tests can assert that presigned URLs are produced, not that they expire.
   - **Concurrency:** the file-versus-folder race, `If-Match` conflicts, concurrent edits,
     a folder move during writes, a write through a link while the link's target moves,
     an ACL change during writes.
-  - **Streaming:** peak RSS stays bounded while uploading 1 GiB; deduplication; abort on
-    disconnect.
-  - **Blob lifecycle:** a write or restore reusing a blob while the unreferenced-blob sweep
-    runs never leaves a committed node without its object; the orphan-object sweep removes
-    only objects without a `blobs` row.
+  - **Streaming:** peak RSS stays bounded while uploading 1 GiB; abort on disconnect.
+  - **Content storage:** a key is queued only when its last reference goes; two last removals
+    queue it once; an adder racing the last remover never loses content; a pending upload's
+    heartbeat, and a write whose pending upload the worker queued first fails; the delete worker's
+    grace, lease, backoff and "not found".
   - **Batch writes:** all or nothing with `item_index`; `external_key_conflict`; two items
     nesting through a link are rejected.
   - **Resource bounds:** `replace_all` growth, prefix read-batch over many empty files,
     grep over a file with many matching lines, and a search hitting its time budget all
     stay within their limits.
-  - **Audit and snapshots:** an audit row for every change everywhere; snapshots only
-    where configured; moves visible through `old_path`; restore.
-  - **History access:** revoked access hides history; move rows redact the unreadable
-    side; `at_change` rejects snapshots of a previous file at the same path; deleted
-    files' versions by `node_id`; `acl` rows admin only; a `paths`-restricted token
-    (also `fs:admin`) cannot read, list or restore snapshots from outside its paths.
+  - **Audit and history:** an audit row for every change everywhere; versions only where
+    history is on; moves visible through `old_path`; restore.
+  - **File history:** the content invariant, checked after every step of hand-written tests and
+    of seeded random sequences (save, merge, move, delete, restore, policy changes, expiry,
+    purge, the delete worker, two-session races) against a model.
+  - **History access:** a file's history follows its current access; move rows redact the
+    unreadable side; a path reused by another file reads the file there at that moment; deleted
+    files' versions by `node_id`; `acl`, `policy` and `purge` rows admin only; the scopes
+    `fs:history` and `fs:versions`; a `paths`-restricted token (also `fs:admin`) cannot read,
+    list or restore history from outside its paths.
 - **Query-plan tests:** `EXPLAIN` as the row-level-security role. Fail if stat, read,
   list, resolve or the change-log queries plan a full scan of `nodes` or `changes`.
 - **Benchmark harness** (manual or scheduled, not CI): one tenant with 110k nodes plus
@@ -976,7 +1129,7 @@ tests can assert that presigned URLs are produced, not that they expire.
 - Grep inside blob-stored text, with a size cap.
 - Presigned and resumable (tus) uploads.
 - GCS and Azure `BlobStore` implementations.
-- Undo built on the audit log and snapshots.
+- A history view in the mount; `at` on `/v1/tree`; search over old versions.
 - Source ACLs (for example, mirrored Drive permissions) intersected with the native ACL.
 - Moving nodes by `external_key` inside a batch (a `moves[]` section reusing the move
   implementation).
@@ -990,4 +1143,4 @@ tests can assert that presigned URLs are produced, not that they expire.
   guarding writes on the base tables. This is safe only because the server writes every
   SQL statement itself.
 - Richer history semantics: whether a reader keeps seeing history they could read at the
-  time after losing access, and "as of a date" queries.
+  time after losing access.

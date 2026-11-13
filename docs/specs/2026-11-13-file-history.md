@@ -110,7 +110,7 @@ comment lists each with its implications and reversibility.
     when the file moves to a readable folder, and a file moved under a restricted folder hides
     all its versions, those written at an open path too. `GET /v1/changes` is the audit log,
     not old content, and keeps its row rule (recorded and current carrier).
-11. **Deletes wait a grace period** (proxy, question on the delete grace): the larger of 1 h and `limits.upload.presign_ttl_secs`.
+11. **Deletes wait a grace period** (proxy, question on the delete grace): the larger of 1 h and `limits.presign_ttl_secs`.
 12. **Purge removes the past, never the present version** (proxy, question on purge).
 13. **History size per versioned folder is on `GET /v1/anchors?path=`** (proxy, question on history size). The two
     gauges are labelled by tenant only (team lead: per-folder labels give unbounded series).
@@ -278,8 +278,9 @@ This part works in every folder, with history on or off.
   `DELETE FROM object_uploads ... RETURNING`: no row returned means the worker already queued
   the key, and the write fails with `unavailable` (retry), so a live file never names a queued
   key; its request then queues the key again (a no-op while the row is still queued), because
-  a slow `finish` may have created the object after the worker deleted it. A refused or failed write moves the key from `object_uploads` to `object_deletes` in one
-  small transaction (the multipart abort stays as today). The worker moves rows whose
+  a slow `finish` may have created the object after the worker deleted it. A refused or failed
+  write moves the key from `object_uploads` to `object_deletes` in one small transaction (the
+  multipart abort stays as today). The worker moves rows whose
   `heartbeat_at` is older than 15 minutes (`UPLOAD_STALE_AFTER`) to the queue. This replaces the
   orphan sweep; nothing lists the bucket. Cost, per S3-sized upload only (in `npm ci`, 32 of
   10,145 files): the registration is its own short transaction of three round trips (begin
@@ -352,7 +353,7 @@ This part works in every folder, with history on or off.
   `mindmount_object_delete_failures_total`. The same job moves stale pending uploads to the
   queue.
 - **Grace.** A queued row's first `next_attempt_at` is `now()` plus the larger of 1 h
-  (`OBJECT_DELETE_GRACE`) and `limits.upload.presign_ttl_secs`. A read that started, or a presigned URL
+  (`OBJECT_DELETE_GRACE`) and `limits.presign_ttl_secs`. A read that started, or a presigned URL
   handed out, before the drop works until it ends or expires. An upload that never committed
   (a refused or failed write, a stale pending upload) waits `OBJECT_DELETE_GRACE` only: no read
   and no presigned URL can name it.
@@ -438,9 +439,9 @@ bytes into `versions.content`, or the node's S3 key into `versions.object_key` (
 S3 copy). A delete version has none. A copied key is a new reference, taken under the key lock
 (section 3, "Concurrency on shared keys").
 
-**Ending the newest version** (`versions::end_newest`). A content change or a delete of a file
-whose `history_change_id` names a version that is not ended, while the file is not versioned
-now, ends that version: `superseded_by` is the change, `expires_at` is now plus its window, and
+**Ending the newest version** (`versions::end_newest`). A content change, a delete, or a move
+(with neither side versioned) of a file whose `history_change_id` names a version that is not
+ended, while the file is not versioned now, ends that version: `superseded_by` is the change, `expires_at` is now plus its window, and
 the pointer is cleared. One statement, run only when the pointer is set. This keeps the read
 rule of section 8 (a version answers only while its state still held).
 
@@ -458,8 +459,8 @@ policy.
 | `delete` | a delete version (kind `delete`; ended by its own change) | end the newest version |
 | move within versioned folders | a move version with a copy of the content | – |
 | move in (from a folder not versioned) | a move version with a copy of the content | – |
-| move out (to a folder not versioned) | a move version with a copy of the content, ended by its own change; it stays the newest (the pointer names it, for a resume) until the next content change clears the pointer | – |
-| move within unversioned folders | – | end the newest version (history turned off since left it current); an ended one keeps its path then |
+| move out (to a folder not versioned) | a move version with a copy of the content, ended by its own change; it stays the newest (the pointer names it, for a resume) until the next content change or move with neither side versioned clears the pointer | – |
+| move with neither side versioned | – | end the newest version and clear the pointer (history turned off since left it current); an ended one keeps its path then |
 | `metadata`, `acl`, `link` | no version | no version |
 
 A save whose hash equals the live file's makes no version and merges nothing. The live file
@@ -592,7 +593,11 @@ rows; they hold no content).
   path (its own node's carrier); for a deleted file (team lead, 2026-11-13, on top of the
   owner's rule), the carrier recorded on its delete change while that carrier's node exists,
   and admins only once it is gone. `store::history::file_visibility` is the one place that
-  decides it. Every version of a visible file shows, wherever it was written; every
+  decides it. The carrier recorded on a delete change is that of the path the file was at when
+  it was deleted, so it can differ from the folder the file's versions were written in when the
+  file moved through folders that are not versioned (decision 10 judges by the delete change,
+  not by the versions' paths). A past folder can list with all its files hidden: the folder
+  follows its own carrier, each file its own access. Every version of a visible file shows, wherever it was written; every
   version of a hidden file is left out. The carrier recorded on a version's start change is
   not checked. A read by path at a moment (`?at=`) checks the file that answers there (its
   current access as above), not the old path. A folder in a point-in-time view (an entry of

@@ -7,7 +7,7 @@
 
 A multi-tenant file service for AI agents. Files, folders, and links live in Postgres and
 S3-compatible storage behind one HTTP API that enforces per-path permissions, keeps an audit
-log of every change.
+log of every change, and can keep the history of files in the folders you choose.
 
 ## Quickstart
 
@@ -37,7 +37,7 @@ so the server logs that row-level security is bypassed; production does not (see
   jwks_url = "https://app.example.com/.well-known/jwks.json"   # or public_key_file = "issuer.pub"
   ```
 
-  Tokens carry `tenant`, `sub`, optional `groups`, `scope` (`fs:read fs:write fs:admin`),
+  Tokens carry `tenant`, `sub`, optional `groups`, `scope` (`fs:read fs:write fs:history fs:versions fs:admin`),
   and optional `paths` (prefixes the token is limited to). Allowed algorithms: EdDSA, ES256,
   RS256. ES256 keys must be on P-256: another curve fails at startup (a key file) or is skipped (a JWKS). The `Authorization` scheme is matched case-insensitively (`Bearer`, `bearer`), and a 401
   carries `WWW-Authenticate: Bearer`. A token naming an unknown key id triggers a JWKS refetch, at most once every 30 s
@@ -119,13 +119,17 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 | `meta set <path> <json> [--if-version <v>]` | `PATCH /v1/metadata` | Set metadata; read it with `stat`. |
 | `lookup (--id <uuid> \| --key <external key>)...` | `POST /v1/lookup` | Find entries by node id or external key. |
 
-**Search and history**
+**Search and history** (`history`, `show` and `diff` need `fs:history` or `fs:versions`, see "File history")
 
 | Command | Route | Meaning |
 |---|---|---|
 | `grep [-i] [-F] [-l] [-c] [--include <glob>] <pattern> <path>` | `POST /v1/grep` | Search file contents. |
 | `glob <pattern> <path>` | `POST /v1/glob` | Find paths by glob. |
 | `log [-r] [-n <limit>] <path>` | `GET /v1/changes` | The change log. |
+| `history [-r] [-n <limit>] <path>` | `GET /v1/versions`, or `GET /v1/changes` | The versions of the file now at the path, following renames; for a folder (or with `-r`) the change log, with a notice when it is empty. |
+| `show <path> --at <moment>` | `GET /v1/files/{path}?at=`, or `GET /v1/list?at=` | A file's content as it was (to stdout), or a folder's listing as it was. |
+| `diff <path> --at <moment> [--to <moment>]` | two reads | A unified line diff of a text file between two moments (the second defaults to now); "binary files differ" for binary. Exit 0 same, 1 differ, 2 error. |
+| `restore <path> --at <moment> [--to <path>] [--overwrite] [--if-match <etag> \| --if-unchanged-since <change>]` | `POST /v1/restore` | Write a file or a folder back as it was, as new versions; prints what was written, returned and deleted. `--overwrite` is for a file only. |
 
 **Administration** (needs `fs:admin`, except `acl readable`, which needs `fs:read`)
 
@@ -137,7 +141,9 @@ mount's own progress lines), or `warn` for a mount started with `--quiet`.
 | `acl set <path> [<entry>...]` | `PUT /v1/acl` | Replace the path's entries; none means admin only. |
 | `acl clear <path>` | `DELETE /v1/acl` | The path inherits its parent's ACL again. |
 | `acl readable` | `GET /v1/acl/readable-ids` | The ACL carriers the caller can read. |
-| `anchor set <path>` | `PUT /v1/anchors` | Make a folder an anchor. |
+| `anchor set <path> [--history on\|off\|inherit] [--window-days <n>]` | `PUT /v1/anchors` | Make a folder an anchor, or set its history policy (default `inherit`; `--window-days` only with `on`). |
+| `anchor ls <path>` | `GET /v1/anchors` | The anchors at or below a path with their policy, window, start, versions and bytes. |
+| `anchor purge <path> [--before <moment>] [--yes]` | `POST /v1/history/purge` | Remove history below a path. Shows what would go and asks `y/N`; `--yes` skips the question; without a terminal and without `--yes` it refuses. |
 | `anchor rm <path>` | `DELETE /v1/anchors` | Remove an anchor. |
 | `settings get` | `GET /v1/tenant/settings` | Tenant settings. |
 | `settings set <key>=<value>...` | `GET`, then `PUT /v1/tenant/settings` with `If-Match` | Change only the named keys; `key=default` clears one. |
@@ -188,10 +194,76 @@ sends nothing for 10 s (the client's stall timeout) and reports a timeout.
   whole `tenant`. A carrier with no entries is admin-only.
 - **Links** (admin-only) point at a file or folder. Access is checked on the target. Search
   follows a link only when it was created with `traverse: true`.
-- **History**: every change is in the audit log (`/v1/changes`). A `/v1/changes` query
+- **File history**: in a folder whose history policy is on, every change of a file is kept as
+  a version that can be read, compared and restored (see "File history").
+- **Audit log**: every change is in the audit log (`/v1/changes`). A `/v1/changes` query
   runs under the search time budget (`limits.search_time_budget_ms`, 10 s): a recursive query
   over a huge tree that runs out answers 503 with `Retry-After`; narrow it with `since`,
   `until`, `actor`, `op` or a smaller `path`.
+
+## File history
+
+History is off until an admin turns it on for a folder. In a folder whose history is on, every
+change of a file (save, create, delete, move, restore) is kept as a **version**, and the folder
+can be read, listed, compared and restored as it was at any moment inside its history window.
+Nothing else keeps history, and nothing else gets slower.
+
+- **Policy and window.** `mindmount anchor set /work --history on --window-days 30` (`PUT
+  /v1/anchors {path, history, window_days}`; `fs:admin`). `on`, `off` or `inherit`; a subfolder
+  can override its parent. The window is 1 to 365 days (30 by default): a version is kept that
+  long after the state it recorded ended, and the version that was current at the window's
+  start is kept too. Turning history on writes a first version for every file already there
+  (over `limits.max_subtree_nodes` files the request is refused: turn it on per subfolder).
+  Turning it off removes nothing: versions age out under their own window. `anchor ls /work`
+  shows each anchor's policy, start, version count and bytes in Postgres and in S3.
+- **What a version is.** Each version holds its own content: a copy of the inline bytes, or the
+  same S3 key as the live file (an S3 object is never copied, and is deleted only once no file
+  and no version references it). Saves by the same actor in the same clock minute merge into
+  one version, and a save that changes nothing makes none; the audit log still records every
+  save. A move, a delete and a restore are versions too.
+- **Reading the past.** A moment is a change id or an RFC 3339 time. `mindmount history
+  <path>` lists the versions of the file now at the path, following renames; for a folder (or
+  with `-r`) it shows the change log, and an empty log prints a notice. `show <path> --at
+  <moment>` prints a file as it was, or lists a folder as it was (one level: its direct files
+  and folders); `diff <path> --at <moment> [--to <moment>]` compares two moments. The same
+  over HTTP: `GET /v1/files/{path}?at=`, `/v1/stat?at=` and `/v1/list?at=`, `GET /v1/versions`.
+  A path reused by another file reads the file that was there at that moment. A moment where
+  the state had ended (a delete, a move out of versioned folders) answers `404`, never an older
+  state. A folder view is refused where history did not cover the moment (before the history
+  start, after it was turned off, or where it was never on), so a view is never partial.
+  `stat?at=` of the folder whose anchor turns history on, when its parent is not versioned,
+  answers `404` (no folder row is kept for it); `list?at=` of it, or `show`, works.
+- **Restore.** `mindmount restore <path> --at <moment> [--to <path>]` writes the file as it was
+  back, as a new version (history is never rewritten, so a restore can be undone). A file
+  deleted since comes back as itself, with its history. A taken destination is `409` unless
+  `--to` names another path or `--overwrite` is given. A folder restore is all or nothing: in
+  folders whose history is on it writes back changed files, returns deleted ones and deletes
+  files that did not exist then (recoverably); in a folder without history it only returns files
+  where the path is free. A link, an anchor or a path the restore needs that something else
+  holds refuses the whole restore. It writes at most `limits.history.max_restore_files` (1,000)
+  files.
+- **Purge.** `mindmount anchor purge <path> [--before <moment>]` removes history at or below a
+  path, never a file's newest version. It is an admin action, and a purge of `/` holds the path
+  lock and blocks writes in the tenant while it runs (bounded by `limits.max_subtree_nodes`
+  versions). A purge that removes only folder records answers `versions: 0`.
+- **Anchors that carry history.** An anchor that has a history start or end stays an inherit
+  anchor when `DELETE /v1/anchors` or `DELETE /v1/acl` removes its policy or ACL, so a folder
+  view before or after its history is still refused; deleting it again answers `204` and
+  changes nothing else.
+- **Who sees it.** A file's history follows the file's current access, as in Google Drive:
+  whoever may read the file now sees all its versions, wherever they were written. For a deleted
+  file, anyone who may read the folder it was deleted from, while that folder's ACL exists; once
+  it is gone, only admins. Past folders follow the same rule. The change log (`/v1/changes`) is
+  the audit log and keeps its own rule: a row is visible when the caller can read where it was
+  recorded and where the node is now. The scopes: `fs:history` (the log and version lists:
+  who, when, what, path, size, hash, no content), `fs:versions` (old content: `at` reads,
+  diffs, point-in-time listings, restore; implies `fs:history`) and `fs:admin` (policy, purge;
+  implies both). `fs:read` alone shows no history, so mint tokens with the scopes the work
+  needs, for example `--scope "fs:read fs:write fs:history fs:versions"`. A token's `paths`
+  apply to every path a history answer shows, for admins too.
+- **Config.** `limits.history.max_restore_files` (1,000) caps a folder restore;
+  `jobs.object_delete_interval_secs` (60) sets how often the delete worker runs (below).
+  Expiry runs in `maintenance`.
 
 ## API
 
@@ -202,7 +274,8 @@ The OpenAPI document is served at `/v1/openapi.json` and describes every `/v1` o
 - structure: `/v1/move`, `/v1/delete-folder`, `/v1/metadata`, `/v1/links`, `/v1/anchors`;
 - permissions and settings: `/v1/acl`, `/v1/acl/readable-ids`, `/v1/tenant/settings`;
 - search: `/v1/glob`, `/v1/grep`, `/v1/tree`;
-- history: `/v1/changes`.
+- history: `/v1/changes`, `/v1/versions`, `/v1/restore`, `/v1/history/purge`, and `at` on
+  `/v1/files/{path}`, `/v1/stat` and `/v1/list`; the policy is on `/v1/anchors`.
 
 Conditional and retried requests:
 
@@ -266,7 +339,7 @@ with `MINDMOUNT_*` env vars, `__` separating nested keys:
 | `MINDMOUNT_LISTEN_ADDR` | `listen_addr` | Default `0.0.0.0:7070`. |
 | `MINDMOUNT_METRICS_LISTEN_ADDR` | `metrics_listen_addr` | Prometheus `/metrics`. Default `0.0.0.0:9464`; keep it off the public network. |
 | `MINDMOUNT_BLOBS__BUCKET` | `blobs.bucket` | Also `BACKEND`, `REGION`, `ENDPOINT`, `FORCE_PATH_STYLE`, `PREFIX`. |
-| `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. All are per instance, `db_max_connections` (32) included. |
+| `MINDMOUNT_LIMITS__*` | `limits.*` | Size, batch and search limits, for example `max_subtree_nodes` (100000), the most nodes a folder delete or move may touch before it answers `413`. All are per instance, `db_max_connections` (32) included. `[limits.history]` `max_restore_files` (1,000) caps a folder restore. |
 | `MINDMOUNT_JOBS__*` | `jobs.*` | `ENABLED`, `MAINTENANCE_INTERVAL_SECS` (300), `OBJECT_DELETE_INTERVAL_SECS` (60), `IDEMPOTENCY_RETENTION_SECS` (86400). |
 | `MINDMOUNT_SHUTDOWN_DRAIN_SECS` | `shutdown_drain_secs` | Default 5, may be 0. After SIGTERM the instance keeps serving this long with `/ready` at 503, then stops. |
 | `MINDMOUNT_MIGRATE_DATABASE_URL` | — | Owner role for `mindmount-server migrate`. |
@@ -327,8 +400,10 @@ compresses full-page images in the write-ahead log.
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
    `mindmount-server migrate --database-url … --s3-lifecycle --config mindmount.toml`.
 
-4. **Background jobs** run inside `serve`: `maintenance` (idempotency-key prune, every
-   `jobs.maintenance_interval_secs`, 5 min). Each instance checks every 30 s whether a job is
+4. **Background jobs** run inside `serve`: `maintenance` (history expiry and idempotency-key
+   prune, every `jobs.maintenance_interval_secs`, 5 min) and `object_deletes` (deletes S3
+   objects no file or version references any more, after a grace of at least one hour, and
+   retries failures with backoff; every `jobs.object_delete_interval_secs`, 60 s). Each instance checks every 30 s whether a job is
    due; the last finish of each job is a row in the `job_runs` table, so the schedule is shared
    and survives restarts. A job runs on one instance at a time: the instance that runs it holds
    that job's Job lock, a Postgres transaction-scoped advisory lock, for the whole run.
