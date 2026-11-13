@@ -100,6 +100,13 @@ impl FileTable {
             .kept_error = Some(KeptError { errno, at });
     }
 
+    /// Drops the file's kept error: no handle that could take it is left.
+    pub fn drop_kept_error(&self, ino: Ino) {
+        if let Some(file) = self.files.lock().unwrap().get_mut(&ino) {
+            file.kept_error = None;
+        }
+    }
+
     /// The file's kept error, once, for a handle opened at `opened_at`: none for a handle
     /// opened after the failure, which leaves it for an older one.
     pub fn take_error(&self, ino: Ino, opened_at: HandleEpoch) -> Option<Errno> {

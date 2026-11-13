@@ -194,6 +194,13 @@ impl Queue {
         }
     }
 
+    /// An entry is queued at `path` or below it.
+    pub fn holds_at_or_below(&self, path: &FsPath) -> bool {
+        self.by_path
+            .keys()
+            .any(|queued| queued.is_same_or_descendant_of(path))
+    }
+
     pub fn entry_for(&self, path: &FsPath) -> Option<&Entry> {
         self.by_path.get(path).map(|seq| &self.entries[seq])
     }

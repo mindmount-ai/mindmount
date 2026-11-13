@@ -356,6 +356,10 @@ pub struct WriteState {
     /// A flush found the file changed only by a truncate or a plain create, and left its
     /// save to the last release. Cleared by a successful upload and by a later `write`.
     save_at_release: bool,
+    /// `WriteFacts::changes` when a batch carrying this buffer was refused as a whole: the
+    /// mount never saves that content again on its own (spec "A whole batch refused"); only
+    /// a change after it makes the file unsaved again.
+    refused_at: Option<u64>,
     /// Where the file's save stands in the group-commit queue.
     group: GroupSave,
     facts: Arc<WriteFacts>,
@@ -424,6 +428,7 @@ impl WriteState {
             status: SaveStatus::Clean,
             written_since_upload: false,
             save_at_release: false,
+            refused_at: None,
             group: GroupSave::default(),
             facts: Arc::default(),
         };
@@ -682,6 +687,17 @@ impl WriteState {
         if let SaveStatus::OutcomeUnknown(_) = self.status {
             self.status = SaveStatus::Dirty;
         }
+    }
+
+    /// A batch carrying this buffer was refused as a whole.
+    pub fn mark_refused(&mut self) {
+        self.refused_at = Some(self.facts.changes());
+    }
+
+    /// The buffer is what a refused batch carried, unchanged since: nothing to save until a
+    /// new write or truncate.
+    pub fn is_refused(&self) -> bool {
+        self.refused_at == Some(self.facts.changes())
     }
 
     /// A save was rejected: the buffer is discarded (spec "Lost saves").

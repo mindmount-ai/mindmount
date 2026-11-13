@@ -243,6 +243,8 @@ enum HoldPoint {
     BeforeSend,
     /// After its answer arrived (an answer delayed in transit).
     AfterAnswer,
+    /// The request is sent and applied, and its answer is lost (a timeout) until released.
+    LoseAnswer,
 }
 
 /// Test seam: holds requests of one kind until released, so tests can pause a request
@@ -264,7 +266,17 @@ impl Hold {
 
     /// Lets every held request (and every later one) through.
     pub fn release(&self) {
-        let _ = self.open.send(true);
+        // Stored even with no request waiting (`send` drops the value then).
+        self.open.send_replace(true);
+    }
+
+    /// Whether `hold` loses this answer: it does until released.
+    fn loses_answer(hold: Option<&Hold>) -> bool {
+        let Some(hold) = hold.filter(|hold| hold.point == HoldPoint::LoseAnswer) else {
+            return false;
+        };
+        hold.entered.notify_one();
+        !*hold.open.borrow()
     }
 
     /// Waits for the release when `hold` stops requests at `point`.
@@ -313,6 +325,13 @@ impl Remote {
         self.install_hold(kind, HoldPoint::AfterAnswer)
     }
 
+    /// Test seam: requests of `kind` are sent and applied, and their answers are lost (a
+    /// timeout) until the returned hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn lose_answers(&self, kind: RequestKind) -> Arc<Hold> {
+        self.install_hold(kind, HoldPoint::LoseAnswer)
+    }
+
     #[cfg(any(test, feature = "test-seams"))]
     fn install_hold(&self, kind: RequestKind, point: HoldPoint) -> Arc<Hold> {
         let (open, _) = tokio::sync::watch::channel(false);
@@ -354,6 +373,12 @@ impl Remote {
         let result = request.await;
         #[cfg(any(test, feature = "test-seams"))]
         Hold::pass_if_at(hold.as_deref(), HoldPoint::AfterAnswer).await;
+        #[cfg(any(test, feature = "test-seams"))]
+        let result = if Hold::loses_answer(hold.as_deref()) {
+            Err(ClientError::Timeout)
+        } else {
+            result
+        };
         self.record(&result);
         result
     }

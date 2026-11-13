@@ -127,6 +127,16 @@ pub(crate) enum Handle {
     },
 }
 
+impl Handle {
+    /// The file it is open on; none for a virtual file.
+    fn ino(&self) -> Option<Ino> {
+        match self {
+            Handle::Virtual(_) => None,
+            Handle::Read { ino, .. } | Handle::Write { ino, .. } => Some(*ino),
+        }
+    }
+}
+
 impl MountCore {
     /// Content and write buffers live in this mount's own folder under `config.cache_dir`
     /// (created and locked here, removed when the core is dropped). Nothing else under
@@ -224,6 +234,13 @@ impl MountCore {
         self.inner.remote.hold_answers(kind)
     }
 
+    /// Test seam (see `remote::Hold`): requests of `kind` are applied and their answers lost
+    /// until the hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn lose_answers(&self, kind: RequestKind) -> Arc<Hold> {
+        self.inner.remote.lose_answers(kind)
+    }
+
     /// Spec "Waiting": waits for the batch in flight, sends what is queued at once, and waits
     /// for its answer. The error is that of a batch that failed as a whole meanwhile. Callers
     /// hold no mount file lock and no path pass: the sender needs the locks.
@@ -301,6 +318,11 @@ impl MountCore {
         let fh = self.new_fh();
         self.inner.handles.insert(fh, handle);
         fh
+    }
+
+    /// Some handle is open on `ino`.
+    pub(crate) fn has_open_handle(&self, ino: Ino) -> bool {
+        self.inner.handles.any(|handle| handle.ino() == Some(ino))
     }
 
     /// The open handle `fh`, cloned out of the table: no std mutex is held across an await.

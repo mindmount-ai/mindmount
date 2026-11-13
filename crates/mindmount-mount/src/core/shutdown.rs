@@ -12,6 +12,7 @@ use super::{InstalledWrite, MountCore};
 const NOT_SAVED_DETAIL: &str = "not saved before shutdown";
 const DEADLINE_PASSED: &str = "the deadline passed";
 const STILL_QUEUED: &str = "still queued when the deadline passed (the batch was not answered)";
+const REFUSED: &str = "refused (its batch was refused as a whole; not sent again)";
 const SAVE_PANICKED: &str = "the save panicked";
 
 /// What `shutdown` did: how many buffers it uploaded, and the files it could not save (each
@@ -27,6 +28,8 @@ enum Saved {
     NothingToSave,
     /// Its queued save was not sent in time; never saved beside the queue.
     StillQueued,
+    /// Its batch was refused and it has not changed since (spec "A whole batch refused").
+    Refused,
 }
 
 impl MountCore {
@@ -61,6 +64,9 @@ impl MountCore {
                 Ok((task, Ok(Ok(Saved::StillQueued)))) => {
                     self.record_unsaved(file_of_task[&task], STILL_QUEUED, &mut report);
                 }
+                Ok((task, Ok(Ok(Saved::Refused)))) => {
+                    self.record_unsaved(file_of_task[&task], REFUSED, &mut report);
+                }
                 Ok((task, Ok(Err(errno)))) => {
                     let cause = format!("the save failed with {}", errno.name());
                     self.record_unsaved(file_of_task[&task], &cause, &mut report);
@@ -73,6 +79,8 @@ impl MountCore {
                 }
             }
         }
+        // The report says what is not saved: a retry landing later would make it untrue.
+        self.inner.group_commit.close();
         report
     }
 
@@ -100,6 +108,9 @@ impl MountCore {
         let mut state = write.state.lock().await;
         if state.in_group_commit() && !self.inner.group_commit.is_idle() {
             return Ok(Saved::StillQueued);
+        }
+        if state.is_refused() {
+            return Ok(Saved::Refused);
         }
         let was_dirty = state.is_dirty();
         self.commit(&inode, &mut state).await?;

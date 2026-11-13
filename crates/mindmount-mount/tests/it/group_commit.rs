@@ -671,3 +671,189 @@ async fn shutdown_sends_the_queue() {
         "{errors}"
     );
 }
+
+/// Opens `/f.txt` for writing, writes `body` and closes nothing: the save is queued by a
+/// flush, and the handle stays open.
+async fn open_writer(h: &Harness, body: &'static [u8]) -> mindmount_mount::attr::Fh {
+    let (root, name) = h.parent_and_name("/f.txt").await;
+    let (_, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(body))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    opened.fh
+}
+
+#[tokio::test]
+async fn a_refused_file_is_not_sent_again_without_a_new_write() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let fh = open_writer(&h, b"refused").await;
+    proxy.set(Mode::Answer(StatusCode::BAD_REQUEST));
+    let before = h.counts();
+    assert_eq!(h.core.fsync(fh).await, Err(Errno::EIO));
+    assert_eq!(h.core.fsync(fh).await, Err(Errno::EIO), "still not saved");
+    let _ = h.core.flush(fh).await;
+    h.core.release(fh).await;
+    tokio::time::sleep(PAST_FIRST_RETRY).await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Batch], used[RequestKind::Put]), (1, 0));
+}
+
+#[tokio::test]
+async fn shutdown_lists_a_refused_file_without_sending_it() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let fh = open_writer(&h, b"refused").await;
+    proxy.set(Mode::Answer(StatusCode::PAYLOAD_TOO_LARGE));
+    assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::EIO));
+    let before = h.counts();
+    let report = h.core.shutdown(Duration::from_secs(2)).await;
+    assert_eq!(report.failed.len(), 1, "{report:?}");
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Batch], used[RequestKind::Put]), (0, 0));
+    let errors = h.core.error_log_text();
+    assert!(
+        errors.contains("shutdown /f.txt EIO not saved before shutdown: refused"),
+        "{errors}"
+    );
+    h.core.release(fh).await;
+}
+
+#[tokio::test]
+async fn a_new_write_after_a_refusal_is_queued_again() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let fh = open_writer(&h, b"refused").await;
+    proxy.set(Mode::Answer(StatusCode::BAD_REQUEST));
+    assert_eq!(h.core.fsync(fh).await, Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    h.core
+        .write(fh, 0, Bytes::from_static(b"written"))
+        .await
+        .unwrap();
+    let before = h.counts();
+    h.core.fsync(fh).await.unwrap();
+    h.core.release(fh).await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Batch], used[RequestKind::Put]), (1, 0));
+    assert_eq!(h.server_bytes("/f.txt").await, b"written");
+}
+
+#[tokio::test]
+async fn a_rename_while_a_lost_answer_is_retried_fails_and_changes_nothing() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/f.txt", b"one").await.unwrap();
+    let lose = h.core.lose_answers(RequestKind::Batch);
+    assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::ETIMEDOUT));
+    let root = mindmount_mount::attr::ROOT_INO;
+    let renamed = h.core.rename(root, "f.txt", root, "g.txt", false).await;
+    assert_eq!(renamed, Err(Errno::ETIMEDOUT));
+    lose.release();
+    settle_after_failures(&h).await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"one");
+    assert!(h.server_lacks("/g.txt").await);
+    assert_eq!(h.read_file("/f.txt").await.unwrap(), b"one");
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "{}",
+        h.core.error_log_text()
+    );
+}
+
+#[tokio::test]
+async fn an_unlink_while_a_lost_answer_is_retried_fails_and_changes_nothing() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/f.txt", b"one").await.unwrap();
+    let lose = h.core.lose_answers(RequestKind::Batch);
+    assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::ETIMEDOUT));
+    let root = mindmount_mount::attr::ROOT_INO;
+    assert_eq!(h.core.unlink(root, "f.txt").await, Err(Errno::ETIMEDOUT));
+    lose.release();
+    settle_after_failures(&h).await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"one");
+    assert_eq!(h.read_file("/f.txt").await.unwrap(), b"one");
+}
+
+#[tokio::test]
+async fn a_failure_after_the_last_close_keeps_no_error() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/f.txt", b"mine").await.unwrap();
+    let ino = h.ino("/f.txt").await;
+    h.put("/f.txt", "theirs").await;
+    h.settle().await;
+    assert!(h.core.error_log_text().contains("save /f.txt ESTALE"));
+    assert!(
+        !h.core.tracks_file_state(ino),
+        "nothing kept for a gone file"
+    );
+}
+
+#[tokio::test]
+async fn nothing_lands_after_shutdown_reported_it_unsaved() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/f.txt", b"queued").await.unwrap();
+    proxy.set(Mode::Refuse);
+    let report = h.core.shutdown(Duration::from_millis(500)).await;
+    assert_eq!(report.failed.len(), 1);
+    proxy.set(Mode::Pass);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        h.server_lacks("/f.txt").await,
+        "the sender stopped at shutdown"
+    );
+}
+
+/// The direct save of a file refused as too large runs in its own task; an fsync waiting on
+/// the queue gets its error and never sends the file a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_too_large_save_that_fails_is_the_fsyncs_error_and_sent_once() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.api()
+        .update_tenant_settings(|settings| {
+            settings.inline_max_bytes = Some(LOWERED_INLINE_LIMIT);
+        })
+        .await
+        .unwrap();
+    let (root, name) = h.parent_and_name("/f.bin").await;
+    let (_, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from(vec![b'x'; OVER_LOWERED_LIMIT]))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    let hold = h.core.hold_requests(RequestKind::Put);
+    let before = h.counts();
+    let core = h.core.clone();
+    let synced = tokio::spawn(async move { core.fsync(opened.fh).await });
+    hold.entered().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    proxy.set(Mode::Answer(StatusCode::INTERNAL_SERVER_ERROR));
+    hold.release();
+    assert_eq!(synced.await.unwrap(), Err(Errno::EIO));
+    assert_eq!(h.counts().since(&before)[RequestKind::Put], 1, "sent once");
+    proxy.set(Mode::Pass);
+    h.core.release(opened.fh).await;
+}

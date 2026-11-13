@@ -148,6 +148,9 @@ impl MountCore {
             return self.with_kept_error(ino, opened_at, Err(errno));
         }
         let waited = self.send_queue_and_wait().await.err();
+        // A save of this file the sender handed to its own task (too large for a batch)
+        // keeps its error before it lets go of the file's lock: wait for that lock first.
+        drop(self.lock_inode(ino).await);
         // A queued save of this file that failed is the answer: the file is never saved some
         // other way behind it (spec "A whole batch refused": no second path).
         if let Some(errno) = self.inner.files.take_error(ino, opened_at) {
@@ -183,6 +186,11 @@ impl MountCore {
         let inode = self.lock_inode(ino).await;
         let mut state = state.lock().await;
         state.ensure_live()?;
+        // Its batch was refused and nothing changed since: never sent again on the mount's
+        // own initiative (spec "A whole batch refused").
+        if state.is_refused() {
+            return Ok(AfterQueue::Done);
+        }
         if at_close && state.can_save_at_release() {
             state.defer_save_to_release();
             return Ok(AfterQueue::Done);
@@ -249,7 +257,8 @@ impl MountCore {
     /// The queue may take this buffer: whole-file, within the known inline limit, with no
     /// upload of unknown outcome pending (that one is replayed directly, rule 4).
     pub(crate) fn may_queue(&self, state: &WriteState) -> bool {
-        !state.is_appending()
+        !self.inner.group_commit.is_closed()
+            && !state.is_appending()
             && state.pending().is_none()
             && state.size() <= self.inner.group_commit.inline_limit()
     }
@@ -272,6 +281,9 @@ impl MountCore {
     /// a file no longer at its path.
     pub(crate) fn hand_to_sender(&self, inode: &InodeGuard, state: &mut WriteState) -> bool {
         debug_assert_eq!(inode.ino(), state.ino());
+        if self.inner.group_commit.is_closed() {
+            return false;
+        }
         let Some(entry) = self.save_entry(state) else {
             return false;
         };
@@ -327,9 +339,11 @@ impl MountCore {
                 // Opened again while this release waited for room: the new handle saves it.
                 return;
             }
+            // A refused buffer already has its line: let go of it quietly.
             if let Binding::Live { path, .. } = self.binding(ino)
                 && guard.is_dirty()
                 && guard.has_unqueued_changes()
+                && !guard.is_refused()
             {
                 if guard.saves_at_release() {
                     let queues = self.may_queue(&guard) || guard.in_group_commit();

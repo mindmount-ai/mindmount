@@ -125,6 +125,18 @@ impl SenderState {
         !queued && !in_flight
     }
 
+    /// The sender stopped and has no batch in flight: what is still queued is never sent.
+    fn stopped(&self) -> Option<Result<(), Errno>> {
+        if !self.closed || self.in_flight.is_some() {
+            return None;
+        }
+        Some(if self.queue.is_empty() {
+            Ok(())
+        } else {
+            Err(Errno::EIO)
+        })
+    }
+
     /// A full batch is waiting, or a waiter wants the queue sent: no window.
     fn send_now(&self) -> bool {
         self.queue.is_full()
@@ -217,6 +229,9 @@ impl GroupCommit {
         let (target, failures_before) = {
             let mut state = self.shared.state.lock().unwrap();
             let target = state.queue.next_seq();
+            if let Some(stopped) = state.stopped() {
+                return stopped;
+            }
             if state.sent_before(target) {
                 return Ok(());
             }
@@ -234,12 +249,40 @@ impl GroupCommit {
                 if state.failed_batches > failures_before {
                     return Err(state.last_failure.unwrap_or(Errno::EIO));
                 }
+                if let Some(stopped) = state.stopped() {
+                    return stopped;
+                }
                 if state.sent_before(target) {
                     return Ok(());
                 }
             }
             sent.await;
         }
+    }
+
+    /// Entries at or below `path` are being sent again after a lost answer: the server may
+    /// hold them under this path already, so a rename or unlink there waits for them.
+    pub fn retrying_at_or_below(&self, path: &FsPath) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        let in_flight = state.in_flight.as_ref().is_some_and(|batch| {
+            batch
+                .paths
+                .iter()
+                .any(|sent| sent.is_same_or_descendant_of(path))
+        });
+        state.lost_in_a_row > 0 && (in_flight || state.queue.holds_at_or_below(path))
+    }
+
+    /// The sender stops for good (`shutdown` reported what it could not send): nothing more
+    /// is queued, and waits end at once.
+    pub fn close(&self) {
+        self.shared.state.lock().unwrap().closed = true;
+        self.shared.wake.notify_one();
+        self.shared.sent.notify_waiters();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.shared.is_closed()
     }
 
     /// A save for `path` would add an entry to a full queue (spec "Back-pressure").
@@ -261,10 +304,10 @@ impl GroupCommit {
         }
     }
 
-    /// Nothing queued and no batch in flight.
+    /// Nothing queued (or the sender stopped) and no batch in flight.
     pub fn is_idle(&self) -> bool {
         let state = self.shared.state.lock().unwrap();
-        state.queue.is_empty() && state.in_flight.is_none()
+        (state.queue.is_empty() || state.closed) && state.in_flight.is_none()
     }
 
     /// Waits for the left-over direct saves still running (shutdown: the core must not go
@@ -519,7 +562,8 @@ impl MountCore {
                 return Copied::Nothing;
             }
         };
-        if !state.is_dirty() {
+        // A refused buffer is not sent again until it changes (spec "A whole batch refused").
+        if !state.is_dirty() || state.is_refused() {
             self.let_go_if_unheld(&mut state, &shared);
             return Copied::Nothing;
         }
@@ -570,8 +614,11 @@ impl MountCore {
     }
 
     /// Spec "Failures of one item": the error goes to the next `fsync` or `close` of a
-    /// handle opened before now.
+    /// handle opened before now. With no handle open none ever could: nothing is kept.
     fn keep_save_error(&self, ino: Ino, errno: Errno) {
+        if !self.has_open_handle(ino) {
+            return;
+        }
         let files = &self.inner.files;
         files.keep_error(ino, errno, files.next_epoch());
     }
@@ -651,6 +698,7 @@ impl MountCore {
         let _inode = self.lock_inode(put.ino).await;
         let mut state = put.state.lock().await;
         state.finish_group_send(put.send);
+        state.mark_refused();
         self.inner.errors.record(
             LoggedOp::Request(Op::Save),
             &put.path,
@@ -823,4 +871,22 @@ fn refusal(error: &ClientError) -> Option<Refusal> {
 /// single `PUT`).
 fn is_too_large(error: &ClientError) -> bool {
     error.code() == Some(ErrorCode::TooLarge)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_retry_delay_doubles_up_to_its_cap() {
+        assert_eq!(retry_delay(1), RETRY_FIRST_DELAY);
+        assert_eq!(retry_delay(2), RETRY_FIRST_DELAY * 2);
+        assert_eq!(retry_delay(3), RETRY_FIRST_DELAY * 4);
+        assert_eq!(
+            retry_delay(7),
+            RETRY_MAX_DELAY,
+            "100 ms × 64 is past the cap"
+        );
+        assert_eq!(retry_delay(u32::MAX), RETRY_MAX_DELAY);
+    }
 }

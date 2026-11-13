@@ -105,8 +105,13 @@ impl MountCore {
         let path = self.child_path(parent, name)?;
         // A save of this file still queued or in flight lands first, holding no lock: a
         // pending create's first save would otherwise reach the server after its unlink.
-        if self.inner.group_commit.holds(&path) {
-            let _ = self.send_queue_and_wait().await;
+        // While its save is sent again after a lost answer, the server may hold the file
+        // already: the unlink fails and changes nothing (spec "Keys and lost answers").
+        if self.inner.group_commit.holds(&path)
+            && let Err(errno) = self.send_queue_and_wait().await
+            && self.inner.group_commit.retrying_at_or_below(&path)
+        {
+            return Err(errno);
         }
         let ino = self.inner.inodes.lock().find(&path);
         // The file's InodeLock is held until the unlink is done (Concurrency model rule 1).
@@ -180,9 +185,15 @@ impl MountCore {
         // create below `from` that starts after the lock set is computed waits for the move.
         let _root = self.inner.renames.begin_rename(&from).await;
         // Spec "Lock order": the queue is sent holding only the root, so no save is in
-        // flight under a name that is about to change. A failed batch leaves its files
-        // dirty, settled below like any other.
-        let _ = self.send_queue_and_wait().await;
+        // flight under a name that is about to change. A refused batch leaves its files
+        // dirty, settled below like any other; saves sent again after a lost answer may be on
+        // the server under the old name already, so the rename fails and changes nothing.
+        if let Err(errno) = self.send_queue_and_wait().await {
+            let group = &self.inner.group_commit;
+            if group.retrying_at_or_below(&from) || group.retrying_at_or_below(&to) {
+                return Err(errno);
+            }
+        }
         let (source_ino, target_ino) = {
             let inodes = self.inner.inodes.lock();
             (inodes.find(&from), inodes.find(&to))

@@ -65,6 +65,11 @@ impl<T> HandleTable<T> {
         self.lock().remove(&fh)
     }
 
+    /// Whether any handle's value satisfies `matches`, checked under the lock.
+    pub fn any(&self, matches: impl Fn(&T) -> bool) -> bool {
+        self.lock().values().any(matches)
+    }
+
     /// Runs `visit` on the handle's value under the lock: it must not block or lock anything.
     pub fn visit<R>(&self, fh: Fh, visit: impl FnOnce(&T) -> R) -> Option<R> {
         self.lock().get(&fh).map(visit)

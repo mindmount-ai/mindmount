@@ -79,7 +79,7 @@ impl MountCore {
     /// Uploads a dirty buffer, conditional on the base ETag (spec "When uploads happen"),
     /// under the file's InodeLock (Concurrency model rule 1). An upload whose response was
     /// lost keeps its key (`SaveStatus::OutcomeUnknown`), and the next commit reuses it
-    /// (rule 4).
+    /// (rule 4). A buffer a refused batch carried, unchanged since, is `EIO`.
     pub(crate) async fn commit(
         &self,
         inode: &InodeGuard,
@@ -87,6 +87,10 @@ impl MountCore {
     ) -> Result<(), Errno> {
         debug_assert_eq!(inode.ino(), state.ino());
         state.ensure_live()?;
+        // Spec "A whole batch refused": no second path for the content a batch carried.
+        if state.is_refused() {
+            return Err(Errno::EIO);
+        }
         for _ in 0..MAX_UPLOADS_PER_COMMIT {
             if !state.is_dirty() {
                 return Ok(());

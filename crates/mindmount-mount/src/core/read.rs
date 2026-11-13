@@ -135,9 +135,18 @@ impl MountCore {
 
     pub async fn release(&self, fh: Fh) {
         let handle = self.inner.handles.remove(fh);
+        let ino = handle.as_ref().and_then(Handle::ino);
         if let Some(Handle::Write { ino, state, .. }) = handle {
             self.inner.released_writes.remember(fh, ino);
             self.release_write(ino, state).await;
+        }
+        // A kept error goes only to a handle opened before it: with the last one gone,
+        // nothing can take it.
+        if let Some(ino) = ino
+            && !self.has_open_handle(ino)
+        {
+            self.inner.files.drop_kept_error(ino);
+            self.forget_orphaned_file(ino);
         }
     }
 
