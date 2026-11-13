@@ -10,8 +10,8 @@ through a delete queue, once no file and no version references its key.
 versioned folder each change adds a `versions` row that holds its own content: a copy of the
 inline bytes, or the same S3 key as the live file (keys are shared, never copied). A key is
 queued for deletion only when its last reference goes (`object_queue::release_keys`, under a
-per-key lock). Implicit folders get `folder_versions` rows in versioned areas, so a
-point-in-time view reads only direct children. Pending uploads and the delete queue replace
+per-key lock). An implicit folder whose parent is versioned now gets `folder_versions` rows, so
+a point-in-time view reads only direct children. Pending uploads and the delete queue replace
 `blobs` and both sweeps. History is read by path and moment (`?at=`).
 
 **Tech Stack:** Rust (axum, sqlx, object_store), Postgres 17 with row-level security, S3
@@ -51,9 +51,12 @@ below means its design section N. Scope: `docs/product/initiatives/4-file-histor
   `limits.history.max_restore_files` (default 1,000).
 - Window 1–365 days, default 30. Turn-on cap and purge cap: `limits.max_subtree_nodes`.
 - Scopes: `fs:history`; `fs:versions` implies `fs:history`; `fs:admin` implies both.
-- **Lock order** for every transaction: node rows, then version rows, then folder locks, then
-  key locks (both advisory, sorted, each taken in one statement per transaction). Expiry locks
-  rows `SKIP LOCKED`; purge waits, in the same order. A writer's version statements touch only
+- **Lock order** everywhere: path locks (as today), node rows, version rows, folder locks, key
+  locks (both advisory, sorted, each taken in one statement per transaction, ahead of the first
+  history statement). Expiry locks rows `SKIP LOCKED`; purge waits, in the same order. A
+  transaction that only removes key references (an unversioned S3 overwrite or delete) takes
+  no lock up front: `release_keys` locks itself (exactly two statements); a caller that already
+  holds the key locks calls `release_keys_locked`. A writer's version statements touch only
   its node's newest version, which nothing else changes without the node lock (spec 3).
 - Every history test calls `invariant::check` (Task 5) after every step that changes state.
 - Words: plain English or `docs/glossary.md` terms; never item codes. Glossary terms are added in
@@ -94,9 +97,8 @@ New server modules:
 - `src/store/versions.rs` — new-version insert (copying the node's content), merge,
   `end_newest`, release (expiry/purge), resume/baseline, reading a version's content.
 - `src/store/folder_versions.rs` — starting and ending `folder_versions` rows, the per-folder
-  locks, folder baselines.
-- `src/store/xact_locks.rs` — transaction-scoped advisory locks, sorted, one statement, by lock
-  class (keys, folders); used by `object_queue::lock_keys` and the folder locks.
+  locks, folder baselines. (The key and folder lock classes extend the existing
+  `src/store/advisory_locks.rs`.)
 - `src/store/history_policy.rs` — `HistoryPolicy`, the effective-policy comparison that sets
   `history_since`/`history_until`, the "newly versioned files" set.
 - `src/store/at.rs` — `At` resolution to a change id, the answering-version lookup, folder views.
@@ -190,9 +192,9 @@ used for real in Task 16.
 
 **Files:**
 - Create: `migrations/0008_file_history.sql`, `src/store/object_queue.rs`,
-  `src/store/xact_locks.rs`, `tests/common/bucket.rs`, `tests/common/clock.rs`
+  `tests/common/bucket.rs`, `tests/common/clock.rs`
 - Delete: `src/store/blob_rows.rs`
-- Modify: `store/{write,files,folders,moves,node,edit}.rs`, `store/batch/{bulk,read}.rs`,
+- Modify: `store/{write,files,folders,moves,node,edit,advisory_locks}.rs`, `store/batch/{bulk,read}.rs`,
   `api/files.rs`, `jobs.rs`, `config.rs`, `blobs/{mod,s3}.rs`, `tests/common/mod.rs`
   (`stored_content` reads `object_key`)
 - Tests: `tests/it/{schema,blobs,files_write,batch,jobs,moves}.rs`
@@ -213,20 +215,25 @@ used for real in Task 16.
   `SELECT version, object_key, history_change_id ... FOR UPDATE`), replacing `locked_version`;
   `LOCK_VERSIONS_SQL` in `batch/bulk.rs` returns the same two columns so the batch has a
   `LockedFile` per item.
-- Produces in `xact_locks.rs`: `enum LockClass { Key, Folder }` and
-  `lock_sorted(conn, class: LockClass, tenant, names: &[&str]) -> AppResult<()>` (one statement:
-  `pg_advisory_xact_lock(<class>, hashtext(tenant || '/' || name))` per name, sorted, deduped;
-  a lock the transaction already holds returns at once).
+- Produces in `store/advisory_locks.rs` (extended, no new module): `enum LockClass { Key, Folder }`
+  and `lock_class(conn, class: LockClass, tenant, names: &[&str]) -> AppResult<()>`: names
+  sorted and deduped in Rust, one statement with `unnest ... WITH ORDINALITY` (as
+  `LOCK_IN_ORDER_SQL`), the two-integer `pg_advisory_xact_lock(<class>, hashtext(tenant || ':'
+  || name))`. Its doc comment says this key space does not overlap the single-bigint path
+  locks of `lock_paths`.
 - Produces in `object_queue.rs`:
   - `queue_delete(conn, tenant, keys: &[&BlobKey], grace: Duration) -> AppResult<()>` (one
     `INSERT ... ON CONFLICT DO NOTHING`, `next_attempt_at = now() + grace`): the low-level
     insert, used only by pending uploads and the worker (Task 4).
-  - `lock_keys(conn, tenant, keys: &[&BlobKey]) -> AppResult<()>` (`lock_sorted(Key, ..)`).
+  - `lock_keys(conn, tenant, keys: &[&BlobKey]) -> AppResult<()>` (`lock_class(Key, ..)`).
   - `release_keys(conn, tenant, keys: &[&BlobKey], grace: Duration) -> AppResult<()>` (pub, so a
-    test can call it inside its own transaction): `lock_keys`, then one `INSERT INTO
-    object_deletes ... SELECT ... WHERE NOT EXISTS (node with that key) AND NOT EXISTS (version
-    with that key) ON CONFLICT DO NOTHING`. The caller has already removed or changed its own
-    reference in this transaction. No statement for an empty list.
+    test can call it inside its own transaction): `lock_keys`, then `release_keys_locked`;
+    exactly two statements. Used by callers that add no reference (an unversioned S3 overwrite
+    or delete).
+  - `release_keys_locked(conn, tenant, keys, grace)`: the one `INSERT INTO object_deletes ...
+    SELECT ... WHERE NOT EXISTS (node with that key) AND NOT EXISTS (version with that key) ON
+    CONFLICT DO NOTHING`, for a caller that already holds the key locks. The caller has already
+    removed or changed its own reference in this transaction. No statement for an empty list.
   - `delete_grace(config: &Config) -> Duration`.
 - Produces: `struct WriteSettings { idempotency_retention: Duration, delete_grace: Duration }`,
   built once from `state.config` and passed where `write_and_remember`, `delete_and_remember`,
@@ -359,11 +366,14 @@ used for real in Task 16.
 - Glossary: "Version" rewritten (a stored state of a file in its history, made by each change in
   a folder whose history is on; each version keeps its own copy of inline content and shares
   the S3 key with the live file and other versions); "Version number" (the old "Version" text);
-  "History policy", "History window", "History start", "Baseline", "Folder version" (the record
-  of when an implicit folder existed in a versioned area, from its first file to its last).
+  "History policy", "History window", "History start", "Baseline", "Resumed version" (an ended
+  version made current again when history turns back on and nothing changed the file since),
+  "Folder version" (the record of when a folder existed while its parent was versioned, from
+  its first entry to its last).
 
 **Interfaces:**
-- Consumes: `LockedFile`, `lock_keys`, `release_keys`, `xact_locks::lock_sorted`,
+- Consumes: `LockedFile`, `lock_keys`, `release_keys`, `release_keys_locked`,
+  `advisory_locks::lock_class`,
   `WriteSettings` (Task 3).
 - Produces in `store/node.rs`: `enum HistoryFlag { Inherit { since: Option<DateTime<Utc>>, until: Option<DateTime<Utc>> }, On { window_days: u16, since: DateTime<Utc> }, Off { since: Option<DateTime<Utc>>, until: Option<DateTime<Utc>> } }`
   in `NodeRow` (anchors keep `history_since`/`history_until` in every state; spec 4).
@@ -372,10 +382,13 @@ used for real in Task 16.
     `Resolved.history: Option<HistoryPolicy>` (nearest anchor with `On`/`Off`; `On` → `Some`).
   - `apply_policy_change(conn, tenant, anchor: &NodeRow, new: HistoryFlag, cap: usize) -> AppResult<()>`:
     locks the affected node rows first (lock order), compares the effective policy before and
-    after for the subtree, sets `history_since`/`history_until` per spec 4, then resumes,
-    baselines (each copies the node's inline bytes or key; `lock_keys` on the keys first; cap
-    → `too_large` "turn history on per subfolder"), the pointer update and the folder rows
-    (`folder_versions::baseline`), and the window change (`window_days` and `expires_at` = the
+    after for the subtree, sets `history_since`/`history_until` per spec 4, then takes the
+    folder locks of the folders that newly get rows, then one `lock_keys` on the keys the
+    baselines copy, then resumes, baselines (each copies the node's inline bytes or key; cap →
+    `too_large` "turn history on per subfolder"), the pointer update and the folder rows
+    (`folder_versions::baseline` with the set of folders whose parent's effective policy goes
+    from not on to on, each with its own `HistoryPolicy`, as the file baseline), and the window
+    change (`window_days` and `expires_at` = the
     superseding change's `created_at` plus the new window, on `versions` and `folder_versions`).
 - Produces in proto `types.rs`: `enum VersionKind { Save, Create, Restore, Move, Delete, Baseline }`,
   with the same `cfg_attr(sqlx::Type)` and `wire_names!` pattern as `ChangeOp`; the server uses it.
@@ -398,16 +411,20 @@ used for real in Task 16.
     statement when the pointer is NULL; else one statement (CTE): end the version it names if
     not ended (`superseded_by = ending`, `expires_at = now() + window`) and clear the pointer.
 - Produces in `store/folder_versions.rs`:
-  - `lock_folders(conn, tenant, folders: &[&FsPath])` (`lock_sorted(Folder, ..)`).
+  - `affected_folders(resolved, paths) -> Vec<FolderPolicy<'_>>` (Rust only): the ancestors of
+    the given paths whose **parent** is versioned now (spec 5, "Folder versions": rows are
+    driven by the parent's policy, whatever the folder's own), each with the parent's
+    `HistoryPolicy`. Empty → the write runs no folder statement and takes no folder lock.
+  - `lock_folders(conn, tenant, folders: &[&FsPath])` (`advisory_locks::lock_class(Folder, ..)`).
   - `update_folders(conn, tenant, change: ChangeId, folders: &[FolderPolicy<'_>]) -> AppResult<()>`
-    — one statement (CTE over the given ancestors): start each folder that has a live file under
+    — one statement (CTE over the given folders): start each folder that has a live entry under
     it and no open row; end each open one that has none. The probe is `EXISTS (SELECT 1 FROM
-    nodes WHERE tenant_id = $1 AND kind = 'file' AND path >= $folder || '/' AND path < $folder
-    || '0' LIMIT 1)`. `struct FolderPolicy<'a> { path: &'a FsPath, policy: &'a HistoryPolicy }`;
-    the caller passes the ancestors whose effective policy is on, computed in Rust.
-  - `baseline(conn, tenant, anchor: &FsPath, change: ChangeId, policy: &HistoryPolicy)` — one
-    statement: start the folders under the anchor that have a live file and no open row, end
-    open rows of folders there with no live file.
+    nodes WHERE tenant_id = $1 AND path >= $folder || '/' AND path < $folder || '0' LIMIT 1)`,
+    no filter on the kind (a file, a link or an anchor keeps a folder, as in the live model).
+    `struct FolderPolicy<'a> { path: &'a FsPath, policy: &'a HistoryPolicy }`.
+  - `baseline(conn, tenant, change: ChangeId, folders: &[FolderPolicy<'_>])` — one statement:
+    for the folders that newly get rows, start each one that has a live entry and no open row,
+    and end each open row there with no live entry (left from an earlier on-period).
 - Produces wire: `PutAnchorRequest { path, history: Option<HistorySetting>, window_days: Option<u16> }`,
   `enum HistorySetting { On, Off }` as `"on"`/`"off"`; `null` inherits. `window_days` outside
   1–365 or given without `"on"` → `invalid_request`. The `policy` audit context records
@@ -424,9 +441,10 @@ used for real in Task 16.
   least one node or version, or is exactly one `object_uploads` or one `object_deletes` row,
   never both kinds; every key a node or a version references exists in the bucket and is
   neither pending nor queued; every live file whose resolved policy is on has
-  `history_change_id` naming a version with `superseded_by IS NULL`; every live implicit folder
-  in a versioned area has an open `folder_versions` row, and no ended folder row has a live file
-  under it unless a newer open row for its path exists. The `Model` part (reads through `?at=`)
+  `history_change_id` naming a version with `superseded_by IS NULL`; every live folder whose
+  parent is versioned now has an open `folder_versions` row, and no ended row of such a folder
+  has a live entry under it unless a newer open row for its path exists (folders whose parent
+  is not versioned now are not checked; turn-on reconciles them). The `Model` part (reads through `?at=`)
   is wired in Task 9.
 - [ ] **Step 2: Failing rule tests** (`history/policy.rs`, `history/write.rs`,
   `history/folders.rs`):
@@ -450,7 +468,9 @@ used for real in Task 16.
   `a_key_is_queued_only_when_its_last_reference_goes` (a large file with two versions sharing
   keys: deleting version rows as owner through `release_keys` queues nothing while the node or
   another version references the key; the last removal queues it once);
-  `a_new_reference_racing_the_last_removal_of_its_key_never_loses_content` (two sessions: an
+  `a_new_reference_racing_the_last_removal_of_its_key_never_loses_content` (covers the
+  outcome, content never lost; the proof of the key lock is Task 3's
+  `two_last_removals_of_one_key_queue_it_once`. Two sessions: an
   owner-role transaction holds the key lock, or the node row, while it removes what it believes
   is the last reference and calls `release_keys`; a turn-on baseline or a versioned save that
   adds the key through the API runs at the same time and waits; after the test commits, the add
@@ -458,7 +478,9 @@ used for real in Task 16.
   nothing references the queued key; `invariant::check` passes);
   `an_unversioned_folder_never_gets_versions`.
   Folders (`history/folders.rs`): `the_first_file_starts_a_folder_and_the_last_delete_ends_it`
-  (nested folders up to the anchor; a folder above the versioned area gets no row);
+  (nested folders up to the anchor; a folder whose parent is not versioned now gets no row,
+  and an `off` subfolder of an `on` folder does get rows, so it shows in its parent's view; a
+  link alone keeps a folder);
   `two_last_deletes_at_once_end_the_folder` and `a_create_racing_the_last_delete_keeps_the_folder_open`
   (two sessions: an owner-role transaction holds the folder lock through
   `folder_versions::lock_folders` or does its half of the race and holds; the API call waits;
@@ -469,25 +491,31 @@ used for real in Task 16.
 - [ ] **Step 3:** Run `cargo test -p mindmount-server --test it history::` → FAIL.
 - [ ] **Step 4: Implement**: `HistoryFlag`, `HistoryPolicy` and the resolver;
   `apply_policy_change` called by `put_anchor` and `delete_anchor`; `versions.rs`;
-  `folder_versions.rs`; then `write_locked`. `locked_file` gains `newest_key: Option<BlobKey>`
-  (the key of the version the pointer names, by a left join in the same `FOR UPDATE OF nodes`
-  statement), so every key a write touches is known up front. Today's statements keep today's
-  order (node write, then `record_change`); the history statements run after both (spec 5
-  "Statements and their order"):
-  - locks first, in the lock order: `lock_folders` on the versioned ancestors when the write adds
-    or removes a file in a versioned area; then one `lock_keys` on every key the write adds or
-    releases (the node's new and old keys, `newest_key`), only when there is an S3 key;
-    `release_keys` re-taking a held lock returns at once.
+  `folder_versions.rs`; then `write_locked`. `locked_file` stays as Task 3 defines it. Today's
+  statements keep today's order (node write, then `record_change`); the history statements run
+  after both (spec 5 "Statements and their order"):
+  - only when versioned now, the pointer is set and the write may merge or add a key: one
+    `SELECT object_key FROM versions` for the newest version's key (by primary key), so every
+    key is known before the locks.
+  - locks, in the lock order, ahead of the first history statement: `lock_folders` on
+    `affected_folders` when the write adds or removes an entry (none → no statement); then, when
+    the write adds a key reference, one `lock_keys` on every key it adds or releases (the
+    node's new and old keys, the newest version's key).
   - versioned now, existing file: same hash → no version, no merge; else `try_merge` (not a
     restore) → merged; else `record_version(Save | Restore)`.
-  - versioned now, new file: `record_version(Create)`, then `update_folders`.
+  - versioned now, new file: `record_version(Create)`.
   - not versioned now: `end_newest` (no statement when the pointer is NULL).
-  - last, `release_keys` for the node's old key and a merge's replaced key, when there are any.
-  Unversioned inline writes thus run today's statements exactly, so the pinned counts hold.
+  - `update_folders` when `affected_folders` is not empty.
+  - last, for the node's old key and a merge's replaced key, when there are any:
+    `release_keys_locked` when the write took `lock_keys`, else `release_keys` (an unversioned
+    S3 overwrite: exactly two statements).
+  Unversioned inline writes whose path has no folder with a versioned parent thus run today's
+  statements exactly, so the pinned counts hold.
   `delete_file_locked(conn, tenant, request, node: &NodeRow, locked: &LockedFile, physical, settings)`:
-  today's delete and change row; then, when versioned, the locks, `record_version(Delete,
-  ends_at_start)` and `update_folders`, or `end_newest` when not; then `release_keys` for the
-  old key (also from the move-overwrite path).
+  today's delete and change row; then the folder locks when `affected_folders` is not empty;
+  `record_version(Delete, ends_at_start)` when versioned or `end_newest` when not;
+  `update_folders`; then `release_keys` for the old key (a delete adds no reference, so it takes
+  no key lock up front; also from the move-overwrite path).
 - [ ] **Step 5:** Run the history module, then under `timeout 2400` the server `it` binary and
   the mount `it` binary → PASS (statement-count tests unchanged). `query_plans`:
   `a_deep_writes_folder_statement_is_index_only` (the ancestor CTE's probe and open-row lookup
@@ -528,14 +556,18 @@ Tests `tests/it/history/{moves,folders}.rs`, `tests/it/batch.rs`.
   equal those of the same requests sent singly in another folder),
   `a_batch_in_an_unversioned_folder_writes_no_versions`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** Moves: per moved file, source and destination policy (destination
-  resolved with the moved anchors); kind `Move`, each with a copy of the content: within, in,
-  out (`ends_at_start`, source policy); one `record_versions` per request; then
-  `update_folders` for the request's folders (folder locks first). Folder delete:
-  `record_versions(Delete)`, `update_folders`, one `release_keys`. Batch (spec 5): today's node
-  writes and change rows, then, only when an item needs them, the folder locks and one
-  `lock_keys`, `try_merge_many`, `record_versions`, `end_newest_many`, one pointer
-  `UPDATE nodes`, `update_folders`, one `release_keys`.
+- [ ] **Step 3: Implement.** One order for moves, folder deletes and the batch (spec 3 lock
+  order): node rows (as today), then `lock_folders` on the request's `affected_folders`, then
+  one `lock_keys` with every key the request adds or releases (only when it adds a key
+  reference), then `record_versions`, `update_folders`, and last `release_keys_locked` (or
+  `release_keys` when no key lock was taken). Moves: per moved file, source and destination
+  policy (destination resolved with the moved anchors); kind `Move`, each with a copy of the
+  content: within, in, out (`ends_at_start`, source policy); one `record_versions` per request.
+  Folder delete: `record_versions(Delete)`, `update_folders`, one `release_keys`. Batch (spec
+  5): today's node writes and change rows, then, only when an item needs them, the newest
+  versions' keys in one `SELECT` (only for items whose pointer is set and that may merge, as in
+  Task 5), the locks as above, `try_merge_many`, `record_versions`, `end_newest_many`, one
+  pointer `UPDATE nodes`, `update_folders`, one release.
 - [ ] **Step 4:** Module, then under `timeout 2400` the server `it` binary → PASS (counts
   unchanged). fmt, clippy.
 - [ ] **Step 5: Commit** `feat(server): versions on moves, folder deletes and batches`.
@@ -678,7 +710,8 @@ callers `fs:history`.
   $folder`, and takes folders whose `folder_versions` row started at or before N and had not
   ended at N.
 - [ ] **Step 4:** `query_plans`: `file_at_uses_versions_path`,
-  `list_at_reads_only_direct_children` (about 50,000 versions loaded under `docs/sub/`:
+  `list_at_reads_only_direct_children` (about 50,000 versions and deep `folder_versions` rows
+  loaded under `docs/sub/`:
   `list?at=` of `docs` uses `versions_parent` and `folder_versions_parent` with the carrier
   filter and a bounded row count, never the subtree), `version_list_uses_versions_node`.
 - [ ] **Step 5:** Modules; under `timeout 2400` the server `it` binary; `query_plans`;
@@ -705,11 +738,14 @@ file's or folder's content as it was at a moment back as new versions; it never 
   (an undelete); and a content source `WriteContent::FromVersion(ChangeId)`: in the write
   transaction, after the node lock, the source version is locked `FOR SHARE` and re-read (gone →
   `not_found`); its key is reused (`lock_keys` on it with the write's other keys, and the node
-  write's `WHERE` re-checks the key is not queued) or its inline bytes are read and stored by
-  the upload rule. No pending upload, no `adopt_upload`, no S3 call.
+  write's `WHERE` re-checks the key is not queued) or its inline bytes are read and stored
+  inline (text or binary by the upload rule's UTF-8 test) whatever the current inline limit.
+  No pending upload, no `adopt_upload`, no S3 call. Lock order: node row, source version
+  `FOR SHARE`, folder locks, key locks.
 
 - [ ] **Step 1: Failing tests:** `restoring_an_old_version_makes_a_new_restore_version`;
   `a_save_never_merges_into_a_restore`;
+  `a_restored_inline_version_stays_inline_after_the_limit_shrinks`;
   `a_deleted_file_returns_with_its_node_id_and_history_continues`;
   `a_restore_to_another_path_of_a_live_file_is_a_copy_with_a_new_node`;
   `a_taken_path_is_a_conflict_without_to_or_overwrite`; `if_match_guards_the_destination`;
@@ -728,8 +764,8 @@ file's or folder's content as it was at a moment back as new versions; it never 
 - [ ] **Step 3: Implement:** answering version in a read transaction; then `commit_write` with
   `WriteKind::Restore` and `WriteContent::FromVersion`, `reinsert_node` when the source node is
   deleted and the destination is free; a copy's `restore` change context names its source node
-  and change. A restore that returns a file to a path in a versioned area updates its folders as
-  a create does.
+  and change. A restore that returns a file updates the folder rows of its path as a create
+  does.
 - [ ] **Step 4:** Module; under `timeout 2400` the server `it` binary; `openapi`; fmt; clippy.
 - [ ] **Step 5: Commit** `feat(server): restore a file as it was at a moment`.
 
@@ -752,11 +788,14 @@ file's or folder's content as it was at a moment back as new versions; it never 
   `a_folder_restore_reuses_keys_and_queues_nothing`;
   `a_view_refused_for_history_start_refuses_the_restore`; `links_and_anchors_are_never_touched`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement** per spec 9, in one transaction, no copy step: an exclusive lock on
-  the folder and shared on its ancestors (as `moves.rs` `LockMove`); compute the view and the
-  folder under the locks; lock the source versions `FOR SHARE` (gone → `not_found`), the folder
-  locks and one `lock_keys` for every key reused or released; all writes and deletes through
-  `write_locked`/`delete_file_locked` with `WriteContent::FromVersion`.
+- [ ] **Step 3: Implement** per spec 9, in one transaction, no copy step, in the lock order:
+  path locks (an exclusive lock on the folder and shared on its ancestors, as `moves.rs`
+  `LockMove`); compute the view and the folder under them; then every destination node row
+  (including the rows it will delete); then the source versions `FOR SHARE` (gone →
+  `not_found`); then the folder locks; then one `lock_keys` with every key reused or released.
+  These sets are supersets of what each file needs, so the per-file writes
+  (`write_locked`/`delete_file_locked` with `WriteContent::FromVersion`) take no lock again and
+  release with `release_keys_locked`; `update_folders` runs once at the end.
 - [ ] **Step 4:** Module; under `timeout 2400` the server `it` binary; `openapi`; fmt; clippy.
 - [ ] **Step 5: Commit** `feat(server): restore a folder as it was at a moment`.
 

@@ -68,7 +68,7 @@ team lead, except 1 and 10, which the owner decided on 2026-11-13; the issue's d
 comment lists each with its implications and reversibility.
 
 1. **Every version holds its own content; S3 keys are shared** (owner, 2026-11-13; issue #49,
-   Q1). The owner's words: "for the inline row (content columns) - copy the content, for the
+   question on how a version holds content). The owner's words: "for the inline row (content columns) - copy the content, for the
    s3. have the same s3 reference key." Every version except a delete version stores, when it
    is made, its own copy of inline bytes in `versions.content`, or the same S3 key as the live
    file in `versions.object_key` (never an S3 copy). One key can be referenced by a node and
@@ -77,41 +77,41 @@ comment lists each with its implications and reversibility.
    one function (`object_queue::release_keys`). Cost: a versioned inline save writes its bytes
    twice (node and version), and storage grows by one inline copy per version; S3 content is
    never copied.
-2. **A version's key is the change that started it** (proxy, Q2). A merge never moves it. Op,
+2. **A version's key is the change that started it** (proxy, question on version keys). A merge never moves it. Op,
    actor, carrier and start time come from that `changes` row by a join. The path is copied
    onto the version (it never changes: a move makes a new version), so a point-in-time view
    scans only versions that still exist, not the whole change log under a folder (spec review).
 3. **The window is copied onto each version** (`window_days`, with `policy_node_id`) when it is
-   made (proxy, Q2). A policy change on an anchor updates the versions it made.
+   made (proxy, question on windows). A policy change on an anchor updates the versions it made.
 4. **One expiry rule:** a version goes once `expires_at` (the time its state ended plus its
-   window) has passed (proxy, Q2; `expires_at` stored so the pass reads an index, spec review).
+   window) has passed (proxy, question on expiry; `expires_at` stored so the pass reads an index, spec review).
 5. **Every new version becomes the file's newest version**: `nodes.history_change_id` is set to
    it, whatever its kind (spec review).
 6. **A save merges only into the newest version, when a save started it**, by the same actor in
-   the same clock minute, and only while the file's folder is versioned now (proxy, Q3).
-7. **Old content is addressed by path at a moment** (proxy, Q4): `?at=<change id | timestamp>`
+   the same clock minute, and only while the file's folder is versioned now (proxy, question on the merge).
+7. **Old content is addressed by path at a moment** (proxy, question on addressing old content): `?at=<change id | timestamp>`
    on `GET /v1/files`, `GET /v1/stat` and `GET /v1/list`. `at_change` goes. A version answers
    for a moment only while its state still held (proxy pre-review).
-8. **Every file that becomes versioned gets a version at once** (proxy, Q5, and spec review): a
+8. **Every file that becomes versioned gets a version at once** (proxy, question on baselines, and spec review): a
    policy change that turns history on for files (on, or `inherit`/removal of an `off` anchor
    under an `on` one) writes a baseline for them in the same transaction, capped by
    `limits.max_subtree_nodes`; moves in write a move version. A folder view or restore earlier
    than the history start is refused.
-9. **A folder restore never replaces or deletes content that has no version** (proxy, Q6). It
+9. **A folder restore never replaces or deletes content that has no version** (proxy, question on folder restore). It
    has no `overwrite`.
 10. **Old content is shown to callers who may read the path now** (owner, 2026-11-13; issue
-    #49, Q11). Reading old content needs the scope and read access on the current carrier of
+    #49, question on who sees old content). Reading old content needs the scope and read access on the current carrier of
     the path only; the carrier recorded when the version was written is not checked. The
     owner's reason: the usual model, as in Google Drive: whoever has access to a document now
     sees its history. `GET /v1/changes` is the audit log, not old content, and keeps its
     row rule (recorded and current carrier).
-11. **Deletes wait a grace period** (proxy, Q7): the larger of 1 h and `limits.upload.presign_ttl_secs`.
-12. **Purge removes the past, never the present version** (proxy, Q8).
-13. **History size per versioned folder is on `GET /v1/anchors?path=`** (proxy, Q8). The two
+11. **Deletes wait a grace period** (proxy, question on the delete grace): the larger of 1 h and `limits.upload.presign_ttl_secs`.
+12. **Purge removes the past, never the present version** (proxy, question on purge).
+13. **History size per versioned folder is on `GET /v1/anchors?path=`** (proxy, question on history size). The two
     gauges are labelled by tenant only (team lead: per-folder labels give unbounded series).
 14. **CLI** `history`, `show`, `diff`, `restore`, `anchor set --history`, `anchor ls`,
-    `anchor purge` (proxy, Q9). `log`, `versions` and `cat --at` go.
-15. **A seeded random test checks the invariant after every step** (team lead, proxy Q10); the
+    `anchor purge` (proxy, question on the CLI). `log`, `versions` and `cat --at` go.
+15. **A seeded random test checks the invariant after every step** (team lead, proxy question on testing); the
     checker is written with the first version code, the random driver once restore and purge
     exist.
 16. **Words.** "Version" today means the version number in the ETag, and "read rule" means a
@@ -125,8 +125,8 @@ comment lists each with its implications and reversibility.
     `ls docs --at 14:00` efficient?"). As first designed, `list?at=` scanned every version under
     the folder (the whole subtree, the whole window) and built implicit folders from deeper
     rows, so its cost grew with the subtree's history. Folders stay implicit (no folder nodes);
-    in versioned areas a new table `folder_versions` records when each folder started (the first
-    file under it) and ended (the last file left), and versions store `parent_path`. A
+    where a folder's parent is versioned now, a new table `folder_versions` records when the
+    folder started (the first entry under it) and ended (the last entry left), and versions store `parent_path`. A
     point-in-time view reads only the folder's direct children. Cost: one statement per
     versioned write that adds or removes a file at a path, under per-folder locks (section 5,
     "Folder versions"); unversioned writes are unchanged.
@@ -149,8 +149,10 @@ both kinds.
 
 A second rule follows from decision 8: **every live file in a folder versioned now has a version
 that is not ended**, and `nodes.history_change_id` names it. A third covers folders (decision
-17): **every live implicit folder in a versioned area has an open `folder_versions` row, and no
-ended folder row has a live file under it** (unless a newer open row for that path exists).
+17): **every live folder whose parent is versioned now has an open `folder_versions` row, and no
+ended folder row of such a folder has a live entry under it** (unless a newer open row for that
+path exists). Rows left from a period when the parent was not versioned are reconciled at
+turn-on (section 5, "Folder versions").
 
 All three are checked by one test function (see "Testing") after every step of every history test.
 
@@ -209,7 +211,7 @@ CREATE INDEX versions_expiry ON versions (tenant_id, expires_at) WHERE expires_a
 CREATE INDEX versions_object_key ON versions (tenant_id, object_key)
     WHERE object_key IS NOT NULL;
 
-CREATE TABLE folder_versions (          -- when a folder existed, in versioned areas
+CREATE TABLE folder_versions (          -- when a folder existed, while its parent is versioned
     tenant_id       UUID NOT NULL,
     path            TEXT COLLATE "C" NOT NULL,
     parent_path     TEXT COLLATE "C" NOT NULL,
@@ -279,7 +281,8 @@ This part works in every folder, with history on or off.
   edit holds a connection while it uploads, and every attempt's upload is registered.
 - **Overwrite and delete.** Inline content is overwritten or deleted with the row. When a write
   replaces or deletes a file whose content is in S3, it calls `release_keys` (below) for the old
-  key after its node write, in the same transaction; the key is queued only if no other node
+  key after its node write, in the same transaction (it adds no reference, so it takes no lock
+  up front); the key is queued only if no other node
   and no version references it. Only new uploads create keys (every upload is a new key), so an
   overwrite gives the live file a new key, and a version keeps the old one. The write path reads
   `object_key` and `history_change_id` in the `FOR UPDATE` statement it already runs
@@ -310,10 +313,15 @@ This part works in every folder, with history on or off.
   version went answers `not_found`). Row locks stay as a second guard: a new version copies the
   key from the node it holds `FOR UPDATE`; a restore locks its source version `FOR SHARE` in its
   write transaction and re-reads it. Expiry's `SKIP LOCKED` skips such a version; purge waits
-  for it. **Lock order:** node rows, then version rows, then folder locks (section 5, "Folder
-  versions"), then key locks. A transaction takes
-  every key it adds or releases in one `lock_keys` call (sorted), before its first add;
-  `release_keys` taking a lock the transaction already holds returns at once. The version rows
+  for it. **Lock order** everywhere: path locks (as today), node rows, version rows, folder locks
+  (section 5, "Folder versions"), key locks (sorted). A transaction that adds a key reference
+  takes every key it adds or releases in one `lock_keys` call, after its row locks and its
+  folder locks, ahead of the first history statement; its release then uses `release_keys_locked`, which skips the lock statement. A
+  transaction that only removes references (an unversioned S3 overwrite or delete) takes no
+  lock up front: `release_keys` takes its own locks, so it runs exactly two statements. The
+  advisory locks use the two-integer form `pg_advisory_xact_lock(class, hash)`, one class for
+  keys and one for folders, a key space that does not overlap the single-bigint path locks.
+  The version rows
   a writer changes are its node's newest version, which nothing else changes without the node
   lock, so a writer runs those statements after its key locks without breaking the order.
 - **Identical uploads** are no longer deduplicated: each upload is its own object, referenced by
@@ -464,46 +472,51 @@ runs the two `release_keys` statements. **Batch:** each `/v1/batch` item follows
 as a single save or delete; after today's node writes and change rows the bulk path adds, only
 when an item needs them, one `UPDATE versions` for the merges, one `INSERT versions`, one
 `end_newest` for the items not versioned now, one `UPDATE nodes` for the pointers, and one
-`release_keys` (with its `lock_keys`). A batch in an unversioned folder whose files have no
-`history_change_id` and no S3 content runs none of them.
+release (`release_keys_locked` after the batch's `lock_keys`). A batch in an unversioned folder whose files have no
+`history_change_id`, no S3 content and no folder whose parent is versioned now runs none of
+them.
 
 #### Folder versions
 
-Folders stay implicit (no folder nodes). In versioned areas, `folder_versions` records when
-each folder existed, so a point-in-time view reads only direct children (decision 17).
+Folders stay implicit (no folder nodes). `folder_versions` records when each folder existed
+while its parent was versioned, so a point-in-time view reads only direct children
+(decision 17).
 
-- **Start and end.** A folder **starts** (a row inserted, `change_id` = the change) when the
-  first file lands under it, and **ends** (`superseded_by` = the change, `expires_at` = its time
-  plus the window) when the last file leaves. Each row takes `window_days` and
-  `policy_node_id` from the policy at the folder's path. No content, no keys. A folder counts
-  only files: links and anchors do not start one; an anchor shows as a folder while files are
-  under it.
-- **Which writes.** Only versioned changes that add a file at a path or remove one (create,
-  delete, move, a restore that returns a file) touch folder rows; a save of an existing file
-  does not. The affected folders are the ancestors of the path (both paths for a move) whose
-  effective policy is on now, computed in Rust from the resolver's anchors.
-- **One statement per request.** A CTE over the affected ancestors starts each one with no open
-  row and ends each open one with no live file left under it. The existence probe is an index
+- **Driven by the parent.** A folder F has folder rows while the effective policy of parent(F)
+  is on, whatever F's own policy: the rows exist so that F appears in its parent's
+  point-in-time view. Each row takes `window_days` and `policy_node_id` from the policy of
+  parent(F). No content, no keys.
+- **Start and end.** As in the live model, a folder exists while any entry (a file, a link or an
+  anchor) is under it. It **starts** (a row inserted, `change_id` = the change) when the first
+  entry lands under it, and **ends** (`superseded_by` = the change, `expires_at` = its time
+  plus the window) when the last entry leaves.
+- **Which writes.** Only changes that add an entry at a path or remove one (create, delete,
+  move, a restore that returns a file) touch folder rows; a save of an existing file does not.
+  The affected folders are the ancestors of the path (both paths for a move, and the moved
+  folders at their old and new paths) whose parent is versioned now, computed in Rust from the
+  resolver's anchors. A write whose path has no such folder runs nothing, so unversioned
+  writes keep the pinned statement counts.
+- **One statement per request.** A CTE over the affected folders starts each one with no open
+  row and ends each open one with no live entry left under it. The existence probe is an index
   probe with `LIMIT 1` over the folder's range in live `nodes` (`path >= 'folder/' AND path <
-  'folder0'`, the existing range idiom), run after the node writes; never a count. A folder
-  move or delete starts and ends every affected folder (the moved folders at their old and new
-  paths, and the ancestors on both sides) in one statement, inside the existing
-  `limits.max_subtree_nodes` cap.
-- **Per-folder locks.** "Last file leaves" races: two sessions that delete the last two files
+  'folder0'`, the existing range idiom, no filter on the kind), run after the node writes;
+  never a count. A folder move or delete covers every affected folder in its one statement,
+  inside the existing `limits.max_subtree_nodes` cap.
+- **Per-folder locks.** "Last entry leaves" races: two sessions that delete the last two files
   at once each still see the other's file, and the folder never ends; a create racing the last
-  delete likewise. So before the folder statement a writer takes a transaction-scoped advisory
-  lock per affected folder, sorted, in one statement, in its own lock class (the same helper as
-  the key locks, a different class). These locks are not path locks: they do not interact with
-  the shared and exclusive path locks; they are held from the folder statement to commit, and
-  only in versioned areas. Lock order: node rows, version
-  rows, folder locks, key locks.
-- **Turn-on, window, expiry, purge.** A policy change that turns history on starts a row for
-  each folder under the anchor that has a live file and no open row, and ends each open row of
-  a folder there that has no live file (rows left open from an earlier on-period), inside the
-  same `limits.max_subtree_nodes` cap. A window change updates the anchor's folder rows as it
-  does its versions. Expiry and purge remove ended folder rows like versions (no content, no
-  keys). Turning off changes no row, as for versions.
-- Unversioned writes run none of this, so the pinned statement counts hold.
+  delete likewise. So a writer takes a transaction-scoped advisory lock per affected folder,
+  sorted, in one statement, in the folder lock class (section 3), after its row locks and
+  before its key locks, ahead of the first history statement. These locks do not interact with
+  the shared and exclusive path locks; they are held to commit, and only for folders whose
+  parent is versioned now.
+- **Turn-on, window, expiry, purge.** A policy change that turns history on takes the set of
+  folders that newly get rows (folders whose parent's effective policy goes from not on to on),
+  each with its own policy as the file baseline does: it starts a row for each one that has a
+  live entry and no open row, and ends each open row of a folder there that has no live entry
+  (rows left open from an earlier on-period), inside the same `limits.max_subtree_nodes` cap,
+  under the folder locks, taken before its key locks. A window change updates the anchor's
+  folder rows as it does its versions. Expiry and purge remove ended folder rows like versions
+  (no content, no keys). Turning off changes no row, as for versions.
 
 ### 6. Expiry
 
@@ -595,7 +608,7 @@ was there at `at`; `history <path>` follows the file now at `path` through its o
   with "history was off from <time>" if N is later than the `history_until` of the anchor that
   governs `path` (history is off there now), or if the governing anchor is not on now and has
   no `history_until`. So a view is never partial. Links are not shown (they have no versions);
-  an anchor shows as a folder while files were under it.
+  an anchor shows as a folder while entries were under it.
 - `GET /v1/versions?path=` (the file now at `path`) or `?node_id=` (a deleted file): one file's
   versions, newest first, following renames: start change, start time, `updated_at`, actor, op,
   path then, size, hash, and whether it has content. Paged as today.
@@ -616,7 +629,8 @@ carrier. A restore to `to` while the source file is live is a copy and gets a ne
 `restore` change's context names its source. A taken path is a `conflict` unless `to` names another path or `overwrite` is set. `if_match`
 makes it conditional on the live file at the destination. The restored file reuses the
 version's content: its S3 key (a new reference to the same object, no copy and no pending
-upload) or its inline bytes, copied in the write transaction. That transaction locks the source
+upload) or its inline bytes, copied in the write transaction. Restored inline content stays
+inline whatever the current inline limit, so a restore never calls S3. That transaction locks the source
 version `FOR SHARE` and re-reads it (gone: `not_found`), and takes the key lock before it adds
 the reference (section 3, "Concurrency on shared keys"). So no S3 call runs for a restore. A
 restore with the live file's hash makes no version.
@@ -644,9 +658,12 @@ the folder now:
   races, not a serial order (stated in the API docs).
 - The answer lists the paths written, returned and deleted.
 
-A folder restore has no copy step: under its locks it computes the view and the folder now,
-locks the source versions `FOR SHARE`, takes the key locks of the keys it reuses, and writes
-everything in the one transaction, each file as a file restore does. No S3 call runs.
+A folder restore has no copy step. Under its path locks it computes the view and the folder
+now, then locks, in the lock order: every destination node row (including the rows it will
+delete), the source versions `FOR SHARE`, the folder locks, then one `lock_keys` with every key
+it reuses or releases. These sets are supersets of what each file needs, so the per-file writes
+take no lock again; it writes everything in the one transaction, each file as a file restore
+does, and updates the folder rows once at the end. No S3 call runs.
 
 ### 10. Purge
 
@@ -732,8 +749,8 @@ All server tests are modules of `crates/mindmount-server/tests/it/`.
   one node or version, or is exactly one `object_uploads` or one `object_deletes` row, never
   both kinds; every key a node or a version references exists in the bucket and is neither
   pending nor queued; every live file whose resolved policy is on has a pointer naming a version
-  that is not ended; every live implicit folder in a versioned area has an open
-  `folder_versions` row and no ended folder row has a live file under it; and, from the
+  that is not ended; every live folder whose parent is versioned now has an open
+  `folder_versions` row, and no ended row of such a folder has a live entry under it; and, from the
   read-past code on, every read `?at=` that the test's model knows returns the model's bytes,
   and a moment the model marks as ended answers `not_found`. Every hand-written history test
   calls it after each step.
@@ -753,7 +770,8 @@ All server tests are modules of `crates/mindmount-server/tests/it/`.
   previous version; a key is queued only when its last reference goes; a delete leaves the key
   on the version); ending the newest version (a save or delete after history is turned off,
   move out then save); the races on a shared key with two sessions (two last removals queue
-  the key once; an adder and the last remover: the object survives or the add fails cleanly,
+  the key once: the proof of the key lock; an adder and the last remover: these cover the
+  outcome, content is never lost, the object survives or the add fails cleanly,
   also for restore); folder versions (start and end, a folder move, the two "last file
   leaves" races with two sessions); every new version
   takes the pointer (save, rename, save: a read after the rename returns the content then); the
@@ -772,7 +790,8 @@ All server tests are modules of `crates/mindmount-server/tests/it/`.
   purge (keeps the present, `dry_run`, objects queued, a file that moved through the purged
   folder keeps its earlier content); batch items in versioned folders.
 - `query_plans`: the expiry pass, the point-in-time file lookup, `list?at=` with its carrier
-  filter (with about 50,000 versions under `docs/sub/`, `list?at=` of `docs` reads only direct
+  filter (with about 50,000 versions and deep `folder_versions` rows under `docs/sub/`,
+  `list?at=` of `docs` reads only direct
   children through `versions_parent` and `folder_versions_parent`, with a bounded row count), a
   deep write's ancestor folder statement (index only), the version list and the delete
   worker's claim, on the large data set.
