@@ -51,6 +51,7 @@ async fn a_file_created_in_an_emptied_folder_makes_it_a_server_folder_again() {
     let d = emptied_by_unlink(&h).await;
     assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
     h.write_file("/d/g", b"new").await.unwrap();
+    h.settle().await;
     assert_eq!(h.server_bytes("/d/g").await, b"new");
     // Listed from the server again: a file added elsewhere shows up.
     h.put("/d/h", "x").await;

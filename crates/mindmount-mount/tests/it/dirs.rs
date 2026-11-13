@@ -98,6 +98,7 @@ async fn a_listing_answered_before_this_mounts_save_never_rolls_the_file_back() 
     h.core.releasedir(listing.await.unwrap().unwrap());
     assert_eq!(h.read_file("/d/f.txt").await.unwrap(), b"two");
     h.write_file("/d/f.txt", b"three").await.unwrap();
+    h.settle().await;
     assert_eq!(h.server_bytes("/d/f.txt").await, b"three");
 }
 
@@ -199,6 +200,7 @@ async fn a_local_folder_lists_another_mounts_files_after_a_lookup_inside() {
     let d_on_a = h.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
     other.core.mkdir(ROOT_INO, "d").await.unwrap();
     other.write_file("/d/f", b"x").await.unwrap();
+    other.settle().await;
 
     assert!(matches!(
         h.core.lookup(d_on_a, "f").await.unwrap(),
@@ -218,6 +220,7 @@ async fn nested_local_folders_list_and_refuse_rmdir_after_a_lookup_inside() {
     let d_on_b = other.core.mkdir(ROOT_INO, "d").await.unwrap().attr.ino;
     other.core.mkdir(d_on_b, "e").await.unwrap();
     other.write_file("/d/e/f", b"x").await.unwrap();
+    other.settle().await;
 
     assert!(matches!(
         h.core.lookup(e_on_a, "f").await.unwrap(),

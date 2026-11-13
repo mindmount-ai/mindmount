@@ -3,5 +3,7 @@
 //! kernel, file or network state.
 
 mod queue;
+mod sender;
 
-pub(crate) use queue::{Condition, Entry, EntryKind, Pushed, Queue};
+pub(crate) use queue::{Condition, Entry, EntryKind, Queue};
+pub(crate) use sender::GroupCommit;

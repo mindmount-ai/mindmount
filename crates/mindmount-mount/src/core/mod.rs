@@ -2,7 +2,6 @@ mod binding;
 mod chunk_fetches;
 mod dir;
 mod file_table;
-#[allow(dead_code, unused_imports)] // the sender that uses the queue comes next
 mod group_commit;
 mod lookup;
 mod namespace;
@@ -19,6 +18,7 @@ mod write;
 pub(crate) use binding::Binding;
 pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
 pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
+use group_commit::GroupCommit;
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
 use rename_gate::{PathPass, RenameGate};
@@ -91,6 +91,8 @@ pub(crate) struct Inner {
     pub released_writes: ReleasedWrites,
     /// Spec "Lock order": saves and creates below a path being renamed wait for the rename.
     pub renames: RenameGate,
+    /// Spec "Mount: group commit": saves after `close` wait here and go in batches.
+    pub group_commit: GroupCommit,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -160,6 +162,7 @@ impl MountCore {
             refreshing_root: AtomicBool::new(false),
             released_writes: ReleasedWrites::default(),
             renames: RenameGate::default(),
+            group_commit: GroupCommit::default(),
             config,
         };
         Ok(Self {
@@ -209,6 +212,13 @@ impl MountCore {
     #[cfg(any(test, feature = "test-seams"))]
     pub fn hold_answers(&self, kind: RequestKind) -> Arc<Hold> {
         self.inner.remote.hold_answers(kind)
+    }
+
+    /// Spec "Waiting": waits for the batch in flight, sends what is queued at once, and waits
+    /// for its answer. The error is that of a batch that failed as a whole meanwhile. Callers
+    /// hold no mount file lock and no path pass: the sender needs the locks.
+    pub async fn send_queue_and_wait(&self) -> Result<(), Errno> {
+        self.inner.group_commit.send_and_wait().await
     }
 
     pub fn request_counts(&self) -> RequestCounts {

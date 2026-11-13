@@ -213,6 +213,12 @@ impl Harness {
         )
     }
 
+    /// Sends the mount's queued saves and waits for their answers (spec "Waiting"): a test
+    /// that checks the server after `close` settles first.
+    pub async fn settle(&self) {
+        self.core.send_queue_and_wait().await.unwrap();
+    }
+
     pub fn counts(&self) -> RequestCounts {
         self.core.request_counts()
     }

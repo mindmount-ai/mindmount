@@ -21,7 +21,7 @@ const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
 
 /// The response never arrived, so the server may or may not have applied the upload: keep
 /// its key for the next commit (Concurrency model rule 4).
-fn outcome_unknown(error: &ClientError) -> bool {
+pub(in crate::core) fn outcome_unknown(error: &ClientError) -> bool {
     match error {
         ClientError::Api { status, .. } => *status >= 500,
         ClientError::Timeout | ClientError::Http(_) => true,
@@ -29,17 +29,18 @@ fn outcome_unknown(error: &ClientError) -> bool {
     }
 }
 
-/// One upload request: what it sent and how the server answered.
-struct Attempt {
-    result: Result<Fresh<EntryMeta>, ClientError>,
+/// One upload request (a single request or a batch item): what it sent and how the server
+/// answered.
+pub(in crate::core) struct Attempt {
+    pub result: Result<Fresh<EntryMeta>, ClientError>,
     /// An append's byte count, or the whole size that was uploaded.
-    sent_len: u64,
+    pub sent_len: u64,
     /// The SHA-256 of a whole-file upload's body.
-    sent_sha: Option<String>,
+    pub sent_sha: Option<String>,
 }
 
 /// What an upload did to the file on the server.
-enum UploadOutcome {
+pub(in crate::core) enum UploadOutcome {
     /// The server holds the buffer as `meta`'s version.
     Saved(Fresh<EntryMeta>),
     /// A retried whole-file upload was answered with the *earlier* attempt's recorded
@@ -55,7 +56,7 @@ enum UploadOutcome {
 
 impl Attempt {
     /// `retried`: the request reused the key of an upload whose outcome was unknown.
-    fn outcome(self, retried: bool) -> UploadOutcome {
+    pub fn outcome(self, retried: bool) -> UploadOutcome {
         match self.result {
             Ok(meta) => {
                 let replayed_older = retried
@@ -127,7 +128,21 @@ impl MountCore {
             }
         };
         let sent_len = attempt.sent_len;
-        match attempt.outcome(retrying.is_some()) {
+        let outcome = attempt.outcome(retrying.is_some());
+        self.apply_upload_outcome(state, path, outcome, sent_len)
+            .await
+    }
+
+    /// Applies what an upload did, under the file's InodeLock: a direct upload's and a batch
+    /// item's results take the same path (spec "The sender").
+    pub(in crate::core) async fn apply_upload_outcome(
+        &self,
+        state: &mut WriteState,
+        path: &FsPath,
+        outcome: UploadOutcome,
+        sent_len: u64,
+    ) -> Result<(), Errno> {
+        match outcome {
             UploadOutcome::Saved(meta) => {
                 self.after_upload(state, path, meta, sent_len, true);
                 Ok(())

@@ -193,6 +193,7 @@ async fn a_subtree_read_answered_before_this_mounts_save_never_rolls_the_file_ba
     h.names_at(DEEP_FOLDER).await;
     assert_eq!(h.read_file(&file).await.unwrap(), b"mine");
     h.write_file(&file, b"mine again").await.unwrap();
+    h.settle().await;
     assert_eq!(h.server_bytes(&file).await, b"mine again");
 }
 

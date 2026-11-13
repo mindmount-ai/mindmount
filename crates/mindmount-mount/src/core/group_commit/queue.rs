@@ -132,6 +132,7 @@ impl Queue {
     }
 
     /// A queued delete hides its path from lookups until its result is applied.
+    #[allow(dead_code)] // deletes join the queue next
     pub fn hides(&self, path: &FsPath) -> bool {
         self.entry_for(path)
             .is_some_and(|entry| entry.kind == EntryKind::Delete)
@@ -139,6 +140,37 @@ impl Queue {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The order number the next new entry gets: every entry queued so far has a lower one.
+    /// A merged entry keeps its first number.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// The order number of the oldest entry still queued.
+    pub fn first_seq(&self) -> Option<u64> {
+        self.entries.keys().next().copied()
+    }
+
+    /// The put half of the in-flight rule (spec "Merging entries"): a put queued while the
+    /// path's previous save was in flight replaces the version that save produced.
+    pub fn rebase_put(&mut self, path: &FsPath, etag: ETag) {
+        let Some(seq) = self.by_path.get(path) else {
+            return;
+        };
+        let entry = self
+            .entries
+            .get_mut(seq)
+            .expect("by_path names queued entries");
+        if let EntryKind::Put { .. } = entry.kind {
+            entry.condition = Condition::IfMatch(etag);
+            entry.first_save = false;
+        }
     }
 
     pub fn entry_for(&self, path: &FsPath) -> Option<&Entry> {
@@ -384,6 +416,36 @@ mod tests {
         assert_eq!(q.take_batch().len(), 1);
         q.push(put("/b", Condition::None, false, 1));
         assert_eq!(q.take_batch().len(), 1, "the root nests with every path");
+    }
+
+    #[test]
+    fn a_put_queued_during_a_send_takes_that_sends_version() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::MustNotExist, true, 1));
+        q.push(delete("/b", "\"b\""));
+        q.rebase_put(&p("/a"), etag("\"new\""));
+        q.rebase_put(&p("/b"), etag("\"new\""));
+        let a = q.entry_for(&p("/a")).unwrap();
+        assert_eq!(a.condition, Condition::IfMatch(etag("\"new\"")));
+        assert!(!a.first_save);
+        let b = q.entry_for(&p("/b")).unwrap();
+        assert_eq!(
+            b.condition,
+            Condition::IfMatch(etag("\"b\"")),
+            "a delete keeps its base"
+        );
+    }
+
+    #[test]
+    fn order_numbers_track_what_is_still_queued() {
+        let mut q = Queue::default();
+        assert_eq!((q.next_seq(), q.first_seq()), (0, None));
+        q.push(put("/a", Condition::None, false, 1));
+        q.push(put("/b", Condition::None, false, 1));
+        q.push(put("/a", Condition::None, false, 2));
+        assert_eq!((q.next_seq(), q.first_seq()), (2, Some(0)));
+        q.take_batch();
+        assert_eq!((q.next_seq(), q.first_seq()), (2, None));
     }
 
     #[test]

@@ -201,13 +201,15 @@ impl MountCore {
             || "none".to_owned(),
             |failure| format!("{} {}", failure.when.wall.to_rfc3339(), failure.error),
         );
+        let (queued, in_flight) = self.inner.group_commit.status();
         let token_expires = config
             .token_file
             .as_deref()
             .and_then(crate::status::token_expiry);
         format!(
             "server: {}\nroot: {}\nread_only: {}\nreachable: {}\nlast_success: {}\nlast_error: {}\n\
-             token_expires: {}\ndirty_buffers: {}\ncache_bytes: {}/{}\nrequests: {}\n",
+             token_expires: {}\ndirty_buffers: {}\nqueued: {}\nbatch in flight: {}\n\
+             cache_bytes: {}/{}\nrequests: {}\n",
             config.server_label,
             config.root,
             config.read_only,
@@ -216,6 +218,8 @@ impl MountCore {
             last_error,
             timestamp(token_expires, "unknown"),
             self.dirty_buffer_count(),
+            queued,
+            in_flight,
             self.inner.content.used_bytes(),
             self.inner.content.capacity(),
             self.inner.remote.counts(),

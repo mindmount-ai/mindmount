@@ -27,7 +27,8 @@ async fn an_editor_save_is_one_upload_and_one_move() {
     let before = h.counts();
     editor_save(&h, "/doc.md", b"v2").await.unwrap();
     let used = h.counts().since(&before);
-    assert_eq!((used[RequestKind::Put], used[RequestKind::Move]), (1, 1));
+    // The rename sends the queued save first: one batch, then the move.
+    assert_eq!((used[RequestKind::Batch], used[RequestKind::Move]), (1, 1));
     assert!(
         used.total() <= 5,
         "spec: an editor-style save costs at most 5 requests ({used:?})"
@@ -79,6 +80,7 @@ async fn a_folder_rename_moves_the_subtree_and_open_files_follow() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/e/a.txt").await, b"new");
     assert!(h.server_lacks("/d/a.txt").await);
 }
@@ -154,6 +156,7 @@ async fn mkdir_is_local_until_a_file_lands_inside() {
         Lookup::NotFound { .. }
     ));
     h.write_file("/out/a.txt", b"x").await.unwrap();
+    h.settle().await;
     assert!(matches!(
         other.core.lookup(ROOT_INO, "out").await.unwrap(),
         Lookup::Found(_)
@@ -230,7 +233,7 @@ async fn a_rename_waits_for_an_upload_in_flight_and_the_file_ends_up_at_the_new_
         .write(opened.fh, 0, Bytes::from_static(b"v2"))
         .await
         .unwrap();
-    let hold = h.core.hold_requests(RequestKind::Put);
+    let hold = h.core.hold_requests(RequestKind::Batch);
     let flush = tokio::spawn({
         let core = h.core.clone();
         let fh = opened.fh;
@@ -270,7 +273,7 @@ async fn a_folder_rename_waits_for_an_upload_inside_it() {
         .write(opened.fh, 0, Bytes::from_static(b"new"))
         .await
         .unwrap();
-    let hold = h.core.hold_requests(RequestKind::Put);
+    let hold = h.core.hold_requests(RequestKind::Batch);
     let flush = tokio::spawn({
         let core = h.core.clone();
         let fh = opened.fh;
@@ -332,6 +335,7 @@ async fn a_save_opened_during_a_folder_rename_lands_at_the_new_path() {
     };
     assert_eq!(flushed, Ok(()));
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/e/x").await, b"new");
     assert!(h.server_lacks("/d/x").await);
 }
@@ -378,7 +382,7 @@ async fn an_unlink_during_a_new_files_first_upload_leaves_nothing_on_the_server(
         .write(opened.fh, 0, Bytes::from_static(b"scratch"))
         .await
         .unwrap();
-    let hold = h.core.hold_requests(RequestKind::Put);
+    let hold = h.core.hold_requests(RequestKind::Batch);
     let flush = tokio::spawn({
         let core = h.core.clone();
         let fh = opened.fh;
@@ -433,6 +437,7 @@ async fn releasing_an_unlinked_pending_create_leaves_a_new_file_of_the_same_name
         .unwrap();
     h.core.flush(new.fh).await.unwrap();
     h.core.release(new.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/scratch.txt").await, b"kept");
 }
 

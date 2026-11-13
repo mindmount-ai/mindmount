@@ -163,18 +163,25 @@ impl WriteBuffer {
     /// (so the client can retry it) up to 64 MiB, else streamed from the temp file (sent
     /// once; a failed upload keeps its buffer for the next `flush`/`fsync`).
     pub async fn upload_body(&self) -> io::Result<(reqwest::Body, String)> {
-        let content = self.try_clone()?;
         if self.len <= IN_MEMORY_UPLOAD_MAX_BYTES {
-            let (bytes, sha) = off_runtime(move || {
-                let bytes = content.read_all()?;
-                let sha = hex::encode(Sha256::digest(&bytes));
-                Ok((bytes, sha))
-            })
-            .await?;
+            let (bytes, sha) = self.bytes_and_sha256().await?;
             return Ok((reqwest::Body::from(bytes), sha));
         }
+        let content = self.try_clone()?;
         let sha = off_runtime(move || content.sha256()).await?;
         Ok((reqwest::Body::wrap_stream(self.streamed_chunks()?), sha))
+    }
+
+    /// The whole content in memory and its SHA-256 (lowercase hex), read on the blocking
+    /// pool. Only for a buffer known to be small (an upload body, a batch item).
+    pub async fn bytes_and_sha256(&self) -> io::Result<(Bytes, String)> {
+        let content = self.try_clone()?;
+        off_runtime(move || {
+            let bytes = content.read_all()?;
+            let sha = hex::encode(Sha256::digest(&bytes));
+            Ok((bytes, sha))
+        })
+        .await
     }
 
     /// The content as a body stream, 1 MiB at a time, each read on the blocking pool. It
@@ -349,7 +356,30 @@ pub struct WriteState {
     /// A flush found the file changed only by a truncate or a plain create, and left its
     /// save to the last release. Cleared by a successful upload and by a later `write`.
     save_at_release: bool,
+    /// Where the file's save stands in the group-commit queue.
+    group: GroupSave,
     facts: Arc<WriteFacts>,
+}
+
+/// A save through the group-commit queue (spec "Mount: group commit"): queued, and the copy
+/// the batch in flight carries. Both can hold at once: a write during the send queues the
+/// file again.
+#[derive(Debug, Default)]
+struct GroupSave {
+    queued: bool,
+    sending: Option<GroupSend>,
+}
+
+/// The copy of the buffer a batch in flight carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupSend {
+    /// The item's key: an answer that never arrives leaves it pending for the next commit
+    /// (Concurrency model rule 4).
+    pub key: Uuid,
+    pub sent_len: u64,
+    /// `WriteFacts::changes` when the copy was taken: if it moved, the answer saved an older
+    /// buffer than this one.
+    pub changes: u64,
 }
 
 impl WriteState {
@@ -394,6 +424,7 @@ impl WriteState {
             status: SaveStatus::Clean,
             written_since_upload: false,
             save_at_release: false,
+            group: GroupSave::default(),
             facts: Arc::default(),
         };
         state.publish_size();
@@ -419,6 +450,57 @@ impl WriteState {
 
     pub fn is_appending(&self) -> bool {
         matches!(self.mode, BufferMode::Append { .. })
+    }
+
+    /// Some handle still has this state open.
+    pub fn has_handles(&self) -> bool {
+        self.handles > 0
+    }
+
+    /// The save is queued, or a batch in flight carries it: the sender, not the last
+    /// release, lets go of this state (spec "Holding the file").
+    pub fn in_group_commit(&self) -> bool {
+        self.group.queued || self.group.sending.is_some()
+    }
+
+    /// Changes neither the queue nor the batch in flight holds: a flush has something to
+    /// queue.
+    pub fn has_unqueued_changes(&self) -> bool {
+        if self.group.queued {
+            return false;
+        }
+        self.group
+            .sending
+            .is_none_or(|send| send.changes != self.facts.changes())
+    }
+
+    /// The save went into the group-commit queue.
+    pub fn mark_queued(&mut self) {
+        self.group.queued = true;
+    }
+
+    /// The queue's entry for this file was taken into a batch: whether the save was still
+    /// queued (a save made some other way meanwhile leaves nothing to send).
+    pub fn leave_queue(&mut self) -> bool {
+        std::mem::take(&mut self.group.queued)
+    }
+
+    /// The sender copied the buffer into the batch it is about to send.
+    pub fn start_group_send(&mut self, key: Uuid) -> GroupSend {
+        let send = GroupSend {
+            key,
+            sent_len: self.size(),
+            changes: self.facts.changes(),
+        };
+        self.group.sending = Some(send);
+        send
+    }
+
+    /// The batch's answer for this file arrived (or never will): the copy is no longer in
+    /// flight. Whether the buffer changed since the copy was taken.
+    pub fn finish_group_send(&mut self, send: GroupSend) -> bool {
+        self.group.sending = None;
+        send.changes != self.facts.changes()
     }
 
     /// Another handle opened on this state.

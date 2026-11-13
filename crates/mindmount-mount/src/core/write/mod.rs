@@ -21,6 +21,7 @@ mod release;
 mod upload;
 
 pub(super) use release::ReleasedWrites;
+pub(super) use upload::{Attempt, UploadOutcome, outcome_unknown};
 
 const WRITE_AFTER_RELEASE: &str = "a write to a closed handle was discarded (writes through a memory mapping after the last close are not saved)";
 const APPEND_OUTCOME_UNKNOWN: &str = "an earlier append's outcome is unknown; fsync first";
@@ -76,7 +77,7 @@ impl MountCore {
 
     /// A failure of this mount's own disk (a write buffer), such as `ENOSPC`: always worth a
     /// line, and reported with the system's own error number.
-    fn buffer_failure(&self, path: &FsPath, error: &io::Error) -> Errno {
+    pub(in crate::core) fn buffer_failure(&self, path: &FsPath, error: &io::Error) -> Errno {
         let errno = Errno::from(error);
         self.inner
             .errors
@@ -136,12 +137,21 @@ impl MountCore {
             }
             self.check_writable_mount()?;
             check_file_size(size)?;
+            // Spec "Waiting": a truncate of a closed file sends the queue first, holding no
+            // lock, so a save of this file still queued lands before the cut.
+            if !self.has_open_write(ino).await {
+                let _ = self.send_queue_and_wait().await;
+            }
             let _pass = self.pass_for(ino).await?;
             let inode = self.lock_inode(ino).await;
             match self.write_state(ino) {
                 Some(state) => {
-                    self.truncate_buffer(&inode, &mut *state.lock().await, size)
-                        .await?;
+                    let mut state = state.lock().await;
+                    self.truncate_buffer(&inode, &mut state, size).await?;
+                    // Queued again since the wait: no handle is left to flush the cut.
+                    if !state.has_handles() && !self.queue_save(&inode, &mut state) {
+                        self.commit(&inode, &mut state).await?;
+                    }
                 }
                 // An orphan's path names another file or nothing; only a handle whose save
                 // was rejected (its buffer discarded) gets here.
@@ -150,6 +160,15 @@ impl MountCore {
             }
         }
         self.getattr(ino).await
+    }
+
+    /// A write handle has the file open here. A state held only for its queued save
+    /// (spec "Holding the file") does not count.
+    async fn has_open_write(&self, ino: Ino) -> bool {
+        match self.write_state(ino) {
+            Some(state) => state.lock().await.has_handles(),
+            None => false,
+        }
     }
 
     /// `O_TRUNC` or `truncate(2)` on a file open for writing in this mount. The InodeLock is

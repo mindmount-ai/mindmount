@@ -119,6 +119,7 @@ async fn appending_to_a_new_file_creates_it() {
         .unwrap();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/new.log").await, b"first\n");
 }
 
@@ -145,8 +146,9 @@ async fn reading_through_an_append_handle_switches_to_the_whole_file() {
     let before = h.counts();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(
-        h.counts().since(&before)[RequestKind::Put],
+        h.counts().since(&before)[RequestKind::Batch],
         1,
         "a whole-file save after switching"
     );
@@ -224,6 +226,7 @@ async fn an_open_waiting_on_a_state_that_becomes_lost_starts_afresh() {
     h.core.flush(fresh.fh).await.unwrap();
     h.core.release(fresh.fh).await;
     h.core.release(appender.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/f.txt").await, b"Rewritten\n");
 }
 
@@ -302,8 +305,12 @@ async fn an_append_handle_that_seeks_saves_the_whole_file() {
     let before = h.counts();
     h.core.flush(opened.fh).await.unwrap();
     h.core.release(opened.fh).await;
+    h.settle().await;
     let used = h.counts().since(&before);
-    assert_eq!((used[RequestKind::Put], used[RequestKind::Append]), (1, 0));
+    assert_eq!(
+        (used[RequestKind::Batch], used[RequestKind::Append]),
+        (1, 0)
+    );
     assert_eq!(h.server_bytes("/f.txt").await, b"Jello\nworld\n");
 }
 
@@ -325,6 +332,7 @@ async fn reading_a_file_being_appended_to_loads_it_first() {
     h.core.release(reader.fh).await;
     h.core.flush(appender.fh).await.unwrap();
     h.core.release(appender.fh).await;
+    h.settle().await;
     assert_eq!(h.server_bytes("/f.txt").await, b"hello\nworld\n");
 }
 

@@ -10,9 +10,10 @@ use std::time::Instant;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use mindmount_client::{
-    Client, ClientError, Fetched, ReadBatchPage, WriteCondition, WriteOptions, reqwest,
+    BatchRequest, Client, ClientError, Fetched, ReadBatchPage, WriteCondition, WriteOptions,
+    reqwest,
 };
-use mindmount_proto::api::{MoveRequest, ReadBatchRequest};
+use mindmount_proto::api::{BatchItemResult, MoveRequest, ReadBatchRequest};
 use mindmount_proto::ids::ETag;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, ListResponse};
@@ -109,6 +110,7 @@ request_kinds! {
     Delete => "delete",
     Move => "move",
     ReadBatch => "read_batch",
+    Batch => "batch",
 }
 
 const REQUEST_KIND_COUNT: usize = RequestKind::ALL.len();
@@ -150,7 +152,7 @@ impl std::ops::Index<RequestKind> for RequestCounts {
     }
 }
 
-/// `stat=1 list=0 … read_batch=0 total=1`: the status file's `requests:` line.
+/// `stat=1 list=0 … batch=0 total=1`: the status file's `requests:` line.
 impl fmt::Display for RequestCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for kind in RequestKind::ALL {
@@ -212,6 +214,25 @@ impl Health {
     pub fn is_known_down(&self) -> bool {
         self.last_failure.is_some() && !self.is_reachable()
     }
+}
+
+/// A batch's answer: the tenant's inline limit, and one result per item in request order
+/// (`None` for an item answered without a record, a delete).
+#[derive(Debug)]
+pub struct BatchAnswer {
+    pub inline_max_bytes: u64,
+    pub items: Vec<RemoteResult<Option<Fresh<EntryMeta>>>>,
+}
+
+fn item_result(item: BatchItemResult) -> RemoteResult<Option<Fresh<EntryMeta>>> {
+    if (200..300).contains(&item.status) {
+        return Ok(item.entry.map(Fresh));
+    }
+    Err(ClientError::Api {
+        status: item.status,
+        error: item.error,
+        unrecognized: None,
+    })
 }
 
 /// Where a `Hold` stops a request.
@@ -460,6 +481,18 @@ impl Remote {
             .await
     }
 
+    /// `POST /v1/batch`. Each item's answer becomes what its single-file request would have
+    /// returned: its record, or its error.
+    pub async fn batch(&self, request: BatchRequest) -> RemoteResult<BatchAnswer> {
+        let response = self
+            .call(RequestKind::Batch, self.client.batch(request))
+            .await?;
+        Ok(BatchAnswer {
+            inline_max_bytes: response.inline_max_bytes,
+            items: response.items.into_iter().map(item_result).collect(),
+        })
+    }
+
     pub async fn move_path(&self, request: &MoveRequest, key: Uuid) -> RemoteResult<()> {
         self.call(RequestKind::Move, self.client.move_with(request, Some(key)))
             .await
@@ -515,7 +548,7 @@ mod tests {
         counters.record(RequestKind::ReadBatch);
         assert_eq!(
             counters.snapshot().to_string(),
-            "stat=0 list=0 get=0 range=0 put=0 append=0 delete=0 move=2 read_batch=1 total=3"
+            "stat=0 list=0 get=0 range=0 put=0 append=0 delete=0 move=2 read_batch=1 batch=0 total=3"
         );
     }
 

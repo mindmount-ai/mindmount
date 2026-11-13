@@ -33,6 +33,8 @@ impl MountCore {
     /// listed in the report; their buffers stay in place unless the server rejected the save.
     pub async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
         let until = tokio::time::Instant::now() + deadline;
+        // Queued saves go first; what is left dirty is saved directly below.
+        let _ = tokio::time::timeout_at(until, self.send_queue_and_wait()).await;
         let mut saves = JoinSet::new();
         let mut file_of_task = HashMap::new();
         // Lost buffers were discarded and reported when their save was rejected.
