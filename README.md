@@ -485,7 +485,9 @@ How it behaves:
   files), the second miss in a folder within 1 s lists the folder once (one page of up to 1,000
   names) instead of asking the server about each name. For 1 s the listing answers lookups in
   that folder, found or not found; the mount's own changes always win, and a failed listing is
-  never taken as "not found". A name another mount creates shows within 1 s as before.
+  never taken as "not found". A name another mount or an API client creates (or deletes) can take up to 1 s to show to a lookup
+  in a folder this mount just listed; an `ls` of the folder shows it at once, unless a recursive
+  walk is in progress.
 - Saves are grouped. Written data is queued on `close`, and `close()` of a queued save returns
   before the save; a file saved directly (see below: over the inline limit, `O_APPEND`, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see

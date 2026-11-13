@@ -293,9 +293,12 @@ is used: the folders they touch are listed again, the rest of the read stays usa
 
 ### Freshness across mounts
 
-- New and deleted names: immediate (each `opendir` re-lists), except inside a subtree
-  being read recursively, or a folder with a fresh prefetched listing (see "Folder prefetch"),
-  where the names may be up to 1 s old.
+- New and deleted names: **within 1 s** for a lookup (`stat`, `open`, `test -e`): a mount
+  that listed a folder recently (a folder prefetch, or a subtree read) answers from that
+  listing for up to 1 s, so a name another mount or an API client creates there can stay
+  "not found", and a deleted one found, for that long. A listing (`ls`, each `opendir`)
+  re-lists the folder and shows them at once, except inside a subtree being read
+  recursively, where the snapshot's names may be up to 1 s old.
 - Changed content and attributes: within 1 s. A reader sees either the old or the new
   version, never a mix.
 - **Within one mount, a reader sees unsaved writes.** While a file has a write buffer in
