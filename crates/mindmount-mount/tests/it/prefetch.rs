@@ -267,8 +267,8 @@ async fn a_change_inside_a_walk_relists_only_the_changed_folders() {
     let used = h.counts().since(&before);
     assert_eq!(
         (used[RequestKind::ReadBatch], used[RequestKind::List]),
-        (0, 0),
-        "{used:?}"
+        (0, 1),
+        "the lookup of `tree`, the second miss in the root, lists the root: {used:?}"
     );
 
     let changed = h.names_at(DEEP_FOLDER).await;
@@ -276,8 +276,8 @@ async fn a_change_inside_a_walk_relists_only_the_changed_folders() {
     let used = h.counts().since(&before);
     assert_eq!(
         (used[RequestKind::ReadBatch], used[RequestKind::List]),
-        (0, 1),
-        "{used:?}"
+        (0, 2),
+        "the root's listing above, and the changed folder's: {used:?}"
     );
 }
 

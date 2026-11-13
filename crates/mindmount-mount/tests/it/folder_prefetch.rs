@@ -1,0 +1,353 @@
+//! Spec "Folder prefetch": the second lookup miss in a folder within one window lists the
+//! folder once, and that listing answers for the folder until one window after it was sent.
+
+use crate::common;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{Harness, PAST_DEFAULT_FRESHNESS, p, write_mode};
+use mindmount_mount::Lookup;
+use mindmount_mount::attr::{Ino, Kind, ROOT_INO};
+use mindmount_mount::remote::{Hold, RequestKind};
+use tokio::task::JoinHandle;
+
+/// The default `metadata_freshness`: how long a listing answers.
+const WINDOW: Duration = Duration::from_secs(1);
+/// How long a test waits for the listing it expects before it fails.
+const LISTING_LIMIT: Duration = Duration::from_secs(5);
+/// A window that outlasts a save by another mount, even on a slow box.
+const LONG_WINDOW: Duration = Duration::from_secs(2);
+/// Room for a loaded box past the end of a window.
+const MARGIN: Duration = Duration::from_millis(200);
+/// One more than a listing page (`remote::LIST_PAGE_SIZE`).
+const MORE_THAN_A_PAGE: usize = 1_100;
+
+fn is_found(answer: &Lookup) -> bool {
+    matches!(answer, Lookup::Found(_))
+}
+
+fn is_missing(answer: &Lookup) -> bool {
+    matches!(answer, Lookup::NotFound { .. })
+}
+
+fn file_name(i: usize) -> String {
+    format!("f{i:04}")
+}
+
+/// `/d` on the server with `count` files `f0000`, `f0001`, ..., and its inode.
+async fn folder_with_files(h: &Harness, count: usize) -> Ino {
+    let files = (0..count)
+        .map(|i| (p(&format!("/d/{}", file_name(i))), "x".to_owned()))
+        .collect();
+    h.put_many(files).await;
+    h.ino("/d").await
+}
+
+async fn lookup(h: &Harness, parent: Ino, name: &str) -> Lookup {
+    h.core.lookup(parent, name).await.unwrap()
+}
+
+/// Two misses in `d`: the first stats, the second lists the folder.
+async fn prefetch(h: &Harness, d: Ino) {
+    assert!(is_missing(&lookup(h, d, "absent-1").await));
+    assert!(is_missing(&lookup(h, d, "absent-2").await));
+}
+
+/// The first miss in `d` stats; the second starts the listing in its own task, and returns
+/// once the listing's answer is held (the request was sent).
+async fn prefetch_held_at(h: &Harness, d: Ino) -> (Arc<Hold>, JoinHandle<Lookup>) {
+    assert!(is_missing(&lookup(h, d, "absent-1").await));
+    let hold = h.core.hold_answers(RequestKind::List);
+    let second = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.lookup(d, "absent-2").await.unwrap() }
+    });
+    tokio::time::timeout(LISTING_LIMIT, hold.entered())
+        .await
+        .expect("the second miss lists the folder");
+    (hold, second)
+}
+
+/// create, write, close (flush, release) without a lookup: a lookup in the folder would
+/// wait for the listing the test holds.
+async fn create_and_close(h: &Harness, d: Ino, name: &str) {
+    let (_, opened) = h.core.create(d, name, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, bytes::Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+}
+
+#[tokio::test]
+async fn the_second_miss_in_a_folder_lists_it_once() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 50).await;
+    let before = h.counts();
+    for i in 0..10 {
+        let present = lookup(&h, d, &file_name(i * 5)).await;
+        assert!(is_found(&present), "{} is on the server", file_name(i * 5));
+        let absent = lookup(&h, d, &format!("missing-{i}")).await;
+        assert!(is_missing(&absent), "missing-{i} is not");
+    }
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (1, 1),
+        "the first miss stats, the second lists, the listing answers the rest"
+    );
+}
+
+#[tokio::test]
+async fn a_name_not_in_the_listing_is_cached_for_the_time_left() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    prefetch(&h, d).await;
+    // The listing was sent before the prefetch returned: at least this much of its window
+    // is gone once the next lookup returns.
+    let listed_by = Instant::now();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let Lookup::NotFound { cache_for } = lookup(&h, d, "absent-3").await else {
+        panic!("absent-3 is not on the server");
+    };
+    let gone = listed_by.elapsed();
+    assert!(!cache_for.is_zero());
+    assert!(
+        cache_for <= WINDOW.saturating_sub(gone),
+        "cached for {cache_for:?}, longer than the listing's time left"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_larger_than_a_page_answers_only_inside_the_page() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, MORE_THAN_A_PAGE).await;
+    let before = h.counts();
+    prefetch(&h, d).await;
+    let inside = h.counts();
+    let before_the_last_listed = format!("{}x", file_name(500));
+    assert!(is_missing(&lookup(&h, d, &before_the_last_listed).await));
+    assert_eq!(
+        h.counts().since(&inside)[RequestKind::Stat],
+        0,
+        "inside the page"
+    );
+
+    let outside = h.counts();
+    for after_the_last_listed in [
+        format!("{}x", file_name(1_050)),
+        format!("{}x", file_name(1_060)),
+    ] {
+        assert!(is_missing(&lookup(&h, d, &after_the_last_listed).await));
+    }
+    assert!(is_found(&lookup(&h, d, &file_name(1_070)).await));
+    assert_eq!(
+        h.counts().since(&outside)[RequestKind::Stat],
+        3,
+        "past the page: stats"
+    );
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::List],
+        1,
+        "a miss past the page never lists the same page again"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_listing_never_answers_not_found() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    let lose = h.core.lose_answers(RequestKind::List);
+    let before = h.counts();
+    for i in 0..3 {
+        assert!(is_found(&lookup(&h, d, &file_name(i)).await));
+        assert!(is_missing(&lookup(&h, d, &format!("missing-{i}")).await));
+    }
+    let failing = h.counts().since(&before);
+    assert_eq!(
+        (failing[RequestKind::Stat], failing[RequestKind::List]),
+        (6, 3),
+        "every lookup stats, and each failure starts the count again"
+    );
+
+    lose.release();
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
+    let after = h.counts();
+    prefetch(&h, d).await;
+    let listed = h.counts().since(&after);
+    assert_eq!(
+        (listed[RequestKind::Stat], listed[RequestKind::List]),
+        (1, 1),
+        "misses count from zero"
+    );
+}
+
+#[tokio::test]
+async fn misses_during_the_listing_wait_for_it() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 20).await;
+    let before = h.counts();
+    let (hold, second) = prefetch_held_at(&h, d).await;
+    let lookups: Vec<JoinHandle<(String, Lookup)>> = (0..20)
+        .map(|i| {
+            let core = h.core.clone();
+            let name = if i % 2 == 0 {
+                file_name(i)
+            } else {
+                format!("missing-{i}")
+            };
+            tokio::spawn(async move {
+                let answer = core.lookup(d, &name).await.unwrap();
+                (name, answer)
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let while_held = h.counts().since(&before);
+    hold.release();
+    assert!(is_missing(&second.await.unwrap()));
+    for lookup in lookups {
+        let (name, answer) = lookup.await.unwrap();
+        assert_eq!(is_found(&answer), name.starts_with('f'), "{name}");
+    }
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (while_held[RequestKind::Stat], sent[RequestKind::Stat]),
+        (1, 1),
+        "only the first miss stats"
+    );
+    assert_eq!(sent[RequestKind::List], 1);
+}
+
+#[tokio::test]
+async fn a_file_created_here_after_the_listing_was_sent_is_found() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    let (hold, second) = prefetch_held_at(&h, d).await;
+    create_and_close(&h, d, "new").await;
+    hold.release();
+    second.await.unwrap();
+    let answer = lookup(&h, d, "new").await;
+    assert!(is_found(&answer), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_file_saved_and_settled_after_the_listing_was_sent_is_found() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    let (hold, second) = prefetch_held_at(&h, d).await;
+    create_and_close(&h, d, "new").await;
+    h.settle().await;
+    hold.release();
+    second.await.unwrap();
+    let answer = lookup(&h, d, "new").await;
+    assert!(is_found(&answer), "{answer:?}");
+}
+
+#[tokio::test]
+async fn a_file_deleted_here_after_the_listing_was_sent_is_not_found() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    let (hold, second) = prefetch_held_at(&h, d).await;
+    h.core.unlink(d, &file_name(1)).await.unwrap();
+    hold.release();
+    second.await.unwrap();
+    assert!(is_missing(&lookup(&h, d, &file_name(1)).await));
+    h.settle().await;
+    assert!(
+        is_missing(&lookup(&h, d, &file_name(1)).await),
+        "not resurrected"
+    );
+    assert!(h.server_lacks("/d/f0001").await);
+}
+
+#[tokio::test]
+async fn a_name_another_mount_creates_shows_after_the_window() {
+    // A longer window than the default, so the other mount's save surely lands inside it.
+    let h = Harness::with_config(|c| c.metadata_freshness = LONG_WINDOW).await;
+    let other = h.second_mount();
+    let d = folder_with_files(&h, 3).await;
+    prefetch(&h, d).await;
+    // The listing was sent before this: its window ends at most `LONG_WINDOW` from here.
+    let listed_by = Instant::now();
+    other.write_file("/d/late", b"x").await.unwrap();
+    other.settle().await;
+    assert!(
+        is_missing(&lookup(&h, d, "late").await),
+        "the listing answers for its window"
+    );
+    tokio::time::sleep(LONG_WINDOW.saturating_sub(listed_by.elapsed()) + MARGIN).await;
+    assert!(is_found(&lookup(&h, d, "late").await));
+}
+
+#[tokio::test]
+async fn getattr_after_a_prefetch_sends_no_stat() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    let before = h.counts();
+    prefetch(&h, d).await;
+    for i in 0..3 {
+        let Lookup::Found(entry) = lookup(&h, d, &file_name(i)).await else {
+            panic!("{} is on the server", file_name(i));
+        };
+        assert_eq!(
+            h.core.getattr(entry.attr.ino).await.unwrap().attr.kind,
+            Kind::File
+        );
+    }
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Stat],
+        1,
+        "the first miss"
+    );
+}
+
+#[tokio::test]
+async fn unlink_after_a_prefetch_sends_no_stat() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    let before = h.counts();
+    prefetch(&h, d).await;
+    h.core.unlink(d, &file_name(2)).await.unwrap();
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Stat],
+        1,
+        "the first miss"
+    );
+    h.settle().await;
+    assert!(h.server_lacks("/d/f0002").await);
+}
+
+#[tokio::test]
+async fn an_opendir_listing_answers_absent_names() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    assert_eq!(h.names_in(d).await.len(), 5);
+    let before = h.counts();
+    assert!(is_missing(&lookup(&h, d, "absent").await));
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+}
+
+#[tokio::test]
+async fn a_kept_emptied_folder_is_still_found() {
+    let h = Harness::new().await;
+    h.put("/d/f", "x").await;
+    let d = h.ino("/d").await;
+    h.ino("/d/f").await;
+    h.core.unlink(d, "f").await.unwrap();
+    h.settle().await;
+    assert!(h.server_lacks("/d").await);
+    let before = h.counts();
+    prefetch(&h, ROOT_INO).await;
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::List],
+        1,
+        "the root, without d"
+    );
+    let Lookup::Found(entry) = lookup(&h, ROOT_INO, "d").await else {
+        panic!("a folder this mount emptied stays");
+    };
+    assert_eq!((entry.attr.ino, entry.attr.kind), (d, Kind::Dir));
+}

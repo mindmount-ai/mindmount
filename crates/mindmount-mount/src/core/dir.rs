@@ -9,6 +9,7 @@ use crate::inodes::Origin;
 use crate::names::STATUS_DIR_NAME;
 use crate::remote::Fresh;
 
+use super::recent_listings::{Covers, ListTicket};
 use super::{Binding, MountCore, RecordOnFailure, VirtualNode};
 
 /// One entry of a folder listing, before `opendir` numbers it.
@@ -162,7 +163,37 @@ impl MountCore {
         self.inner.listings.record(folder, names);
     }
 
-    /// Every entry of a server folder, page by page, recording metadata (READDIRPLUS).
+    /// Spec "Folder prefetch": one page of `folder`, stored as an opendir listing stores its
+    /// entries, and its names reported on the ticket so lookups in the folder answer from it.
+    /// Any failure, a `404` included, is reported as one: it never means "not found".
+    pub(crate) async fn prefetch_folder(&self, folder: &FsPath, ticket: ListTicket) {
+        let sent_at = Instant::now();
+        let Ok(page) = self.inner.remote.list_page(folder, None).await else {
+            // The lookups that waited stat, and report what fails for them.
+            ticket.failed();
+            return;
+        };
+        let names: Vec<String> = page.entries.iter().map(|meta| meta.name.clone()).collect();
+        let covers = match (&page.next_cursor, names.last()) {
+            (None, _) => Covers::All,
+            (Some(_), last) => Covers::UpTo(last.cloned().unwrap_or_default()),
+        };
+        let mut entries = Vec::with_capacity(names.len());
+        for meta in page.map(|page| page.entries) {
+            if self
+                .push_listed(folder, meta, sent_at, &mut entries)
+                .is_err()
+            {
+                ticket.failed();
+                return;
+            }
+        }
+        ticket.listed(sent_at, names, covers);
+    }
+
+    /// Every entry of a server folder, page by page, recording metadata (READDIRPLUS). A
+    /// complete listing also answers lookups in the folder for a while (spec "Folder
+    /// prefetch"), from when its first page was asked for.
     async fn list_server_folder(&self, path: &FsPath) -> Result<Vec<Listed>, Errno> {
         if let Some(snapshot) = self.inner.prefetcher.fresh_snapshot(path)
             && let Some(children) = snapshot.children(path)
@@ -170,7 +201,9 @@ impl MountCore {
             return self.entries_from_snapshot(path, children, snapshot.taken());
         }
         let mut entries = Vec::new();
+        let mut names = Vec::new();
         let mut cursor: Option<String> = None;
+        let first_sent_at = Instant::now();
         loop {
             let sent_at = Instant::now();
             let page = match self.inner.remote.list_page(path, cursor.as_deref()).await {
@@ -182,12 +215,18 @@ impl MountCore {
                 }
             };
             let next_cursor = page.next_cursor.clone();
+            names.extend(page.entries.iter().map(|meta| meta.name.clone()));
             for meta in page.map(|page| page.entries) {
                 self.push_listed(path, meta, sent_at, &mut entries)?;
             }
             match next_cursor {
                 Some(next) => cursor = Some(next),
-                None => return Ok(entries),
+                None => {
+                    self.inner
+                        .recent_listings
+                        .record(path, first_sent_at, names, Covers::All);
+                    return Ok(entries);
+                }
             }
         }
     }
@@ -202,6 +241,10 @@ impl MountCore {
         for meta in children.iter().cloned() {
             self.push_listed(path, meta, taken, &mut entries)?;
         }
+        let names = children.iter().map(|meta| meta.name.clone()).collect();
+        self.inner
+            .recent_listings
+            .record(path, taken, names, Covers::All);
         Ok(entries)
     }
 

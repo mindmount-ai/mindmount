@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use common::{Harness, no_retry_config, p};
 use mindmount_client::{Auth, Client, ClientError};
-use mindmount_mount::attr::ROOT_INO;
 use mindmount_mount::remote::{Remote, RequestKind};
 use mindmount_testkit::TestServer;
 
@@ -92,13 +91,23 @@ async fn the_mount_never_has_more_than_max_in_flight_requests_outstanding() {
     const MAX_IN_FLIGHT: usize = 2;
     const LOOKUPS: usize = 5;
     let h = Harness::with_config(|c| c.max_in_flight = MAX_IN_FLIGHT).await;
+    // One lookup per folder: each is the first miss there, so each sends a stat (a second miss
+    // in one folder would list it instead).
+    let mut folders = Vec::new();
+    for i in 0..LOOKUPS {
+        h.put(&format!("/d{i}/kept"), "x").await;
+    }
+    for i in 0..LOOKUPS {
+        folders.push(h.ino(&format!("/d{i}")).await);
+    }
     // Held requests keep their permit, like requests to a slow server.
     let hold = h.core.hold_requests(RequestKind::Stat);
     let before = h.counts();
-    let lookups: Vec<_> = (0..LOOKUPS)
-        .map(|i| {
+    let lookups: Vec<_> = folders
+        .into_iter()
+        .map(|folder| {
             let core = h.core.clone();
-            tokio::spawn(async move { core.lookup(ROOT_INO, &format!("f{i}")).await })
+            tokio::spawn(async move { core.lookup(folder, "missing").await })
         })
         .collect();
     hold.entered().await;

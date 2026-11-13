@@ -35,9 +35,11 @@ pub(crate) enum Miss {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
     Listed,
-    /// Not in the folder; true until the listing's window ends, `left` from now.
+    /// Not in the folder; true until the listing's window ends, `left` from now. `sent_at`
+    /// is when the listing's request was sent: a change of this mount's since then wins.
     NotListed {
         left: Duration,
+        sent_at: Instant,
     },
     /// No answer: none, expired, or the name is past what the listing covered.
     Unknown,
@@ -142,6 +144,8 @@ impl RecentListings {
 
     /// A lookup in `folder` found nothing in the caches. The first miss (or the first after
     /// the last one is a window old) is stat'ed; the second within the window lists the folder.
+    /// A miss while the folder holds a fresh answer is a name past what that answer covers:
+    /// listing the same first page again could never answer it, so it is stat'ed.
     pub fn note_miss(&self, folder: &FsPath, now: Instant) -> Miss {
         let mut state = self.state.lock().unwrap();
         let id = state.next_ticket;
@@ -149,6 +153,13 @@ impl RecentListings {
         let entry = state.touch(folder);
         if let Some(listing) = &entry.listing {
             return Miss::Wait(ListWait(listing.wake.subscribe()));
+        }
+        let answered = entry
+            .answer
+            .as_ref()
+            .is_some_and(|listed| now.saturating_duration_since(listed.sent_at) < window);
+        if answered {
+            return Miss::Stat;
         }
         let counted = entry
             .last_miss
@@ -199,7 +210,10 @@ impl RecentListings {
             Covers::UpTo(last) => name <= last.as_str(),
         };
         if inside {
-            Answer::NotListed { left }
+            Answer::NotListed {
+                left,
+                sent_at: listed.sent_at,
+            }
         } else {
             Answer::Unknown
         }
@@ -411,7 +425,8 @@ mod tests {
         assert_eq!(
             recent.answer(&p("/d/b"), t0 + WINDOW / 4),
             Answer::NotListed {
-                left: WINDOW * 3 / 4
+                left: WINDOW * 3 / 4,
+                sent_at: t0,
             }
         );
     }
@@ -475,6 +490,23 @@ mod tests {
             Covers::All,
         );
         assert_eq!(recent.answer(&p("/d/newest"), later), Answer::Listed);
+    }
+
+    #[test]
+    fn a_miss_past_a_fresh_page_stats_without_listing_again() {
+        let recent = RecentListings::new(WINDOW);
+        let t0 = Instant::now();
+        two_misses(&recent, &p("/d"), t0).listed(t0, names(&["a"]), Covers::UpTo("a".into()));
+        assert_eq!(recent.answer(&p("/d/b"), t0), Answer::Unknown);
+        for _ in 0..3 {
+            assert!(matches!(recent.note_miss(&p("/d"), t0), Miss::Stat));
+        }
+        let expired = t0 + WINDOW;
+        assert!(matches!(recent.note_miss(&p("/d"), expired), Miss::Stat));
+        assert!(
+            matches!(recent.note_miss(&p("/d"), expired), Miss::List(_)),
+            "once the answer ends, misses count again"
+        );
     }
 
     #[test]

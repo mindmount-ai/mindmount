@@ -144,6 +144,7 @@ impl MountCore {
         }
         self.inner.meta.lock().invalidate(path);
         self.inner.listings.removed(path);
+        self.inner.recent_listings.forget(path);
         self.note_change_above(path);
     }
 

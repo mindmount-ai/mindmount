@@ -3,7 +3,7 @@
 
 use crate::common;
 
-use common::{Harness, PAST_FRESHNESS, p};
+use common::{Harness, PAST_DEFAULT_FRESHNESS, PAST_FRESHNESS, p};
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::{Ino, Kind, ROOT_INO};
 use mindmount_mount::errno::Errno;
@@ -75,6 +75,8 @@ async fn rmdir_removes_a_folder_this_mount_emptied() {
     assert!(is_missing(h.core.lookup(ROOT_INO, "d").await.unwrap()));
 
     // The same after the kernel looked it up again (it is a mount-local folder by then).
+    // `/d` comes back through the API: the root's listing from the misses above must end first.
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
     emptied_by_unlink(&h).await;
     assert!(is_folder(h.core.lookup(ROOT_INO, "d").await.unwrap()));
     let before = h.counts();
@@ -172,6 +174,8 @@ async fn keeping_an_emptied_folder_costs_no_extra_request() {
         (1, 1),
         "the delete only"
     );
+    // Not a second miss in the root within a window, which would list it: this counts the stat.
+    tokio::time::sleep(PAST_DEFAULT_FRESHNESS).await;
     let before = h.counts();
     h.core.lookup(ROOT_INO, "d").await.unwrap();
     let lookup = h.counts().since(&before);

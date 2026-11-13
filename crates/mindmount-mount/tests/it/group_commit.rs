@@ -960,8 +960,11 @@ async fn unlink_sends_nothing_until_the_batch() {
         config.group_commit_window = NO_WINDOW_END;
     })
     .await;
+    // All on the server before the mount looks: a listing of the root answers for a while.
     for i in 0..FILES_UNLINKED_TOGETHER {
         h.put(&format!("/f{i}"), "x").await;
+    }
+    for i in 0..FILES_UNLINKED_TOGETHER {
         h.ino(&format!("/f{i}")).await;
     }
     let before = h.counts();

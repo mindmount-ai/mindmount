@@ -6,7 +6,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 
 use super::MountCore;
-use crate::attr::Ino;
+use crate::attr::{Ino, Kind};
 use crate::meta::Scope;
 use crate::remote::Fresh;
 
@@ -65,6 +65,7 @@ impl MountCore {
             .chain(destination.clone())
             .collect();
         let may_empty_folders = change.may_empty_folders_above();
+        let moves_a_folder = destination.is_some() && self.is_folder_here(path);
         let change_kind = match &change {
             OwnChange::Removed => ChangeKind::Removed,
             OwnChange::Created { .. } | OwnChange::Wrote { .. } => ChangeKind::Added(path.clone()),
@@ -83,6 +84,14 @@ impl MountCore {
         for changed_path in &changed {
             self.inner.prefetcher.invalidate(changed_path);
         }
+        // Spec "Folder prefetch": what a recent listing said about either folder describes
+        // neither now. Forgotten after the move took effect, so a listing sent before it is
+        // never installed.
+        if moves_a_folder {
+            for changed_path in &changed {
+                self.inner.recent_listings.forget(changed_path);
+            }
+        }
         // A folder listed before this change may hold an entry its listing never had.
         match &change_kind {
             ChangeKind::Added(added) => self.inner.listings.added(added),
@@ -91,6 +100,19 @@ impl MountCore {
         if let Some(ino) = orphaned {
             self.forget_orphaned_file(ino);
         }
+    }
+
+    /// Whether this mount knows `path` as a folder, by its inode or else its last record.
+    fn is_folder_here(&self, path: &FsPath) -> bool {
+        let inode_kind = {
+            let inodes = self.inner.inodes.lock();
+            inodes
+                .find(path)
+                .and_then(|ino| inodes.get(ino))
+                .map(|inode| inode.kind)
+        };
+        let kind = inode_kind.or_else(|| self.inner.meta.lock().latest(path).map(Kind::of));
+        kind == Some(Kind::Dir)
     }
 
     /// Records and logs the change (and the folders above it) under one metadata lock.

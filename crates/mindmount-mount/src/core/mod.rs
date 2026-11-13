@@ -9,7 +9,6 @@ mod namespace;
 mod own_changes;
 mod prefetcher;
 mod read;
-#[allow(dead_code, reason = "wired into lookup in the next commit")]
 mod recent_listings;
 mod rename_gate;
 mod rename_plan;
@@ -101,7 +100,6 @@ pub(crate) struct Inner {
     /// Spec "The queue in the mount's view": what `rmdir` answers locally from.
     pub listings: LastListings,
     /// Spec "Folder prefetch": recent folder listings and lookup-miss counts.
-    #[allow(dead_code, reason = "wired into lookup in the next commit")]
     pub recent_listings: RecentListings,
 }
 

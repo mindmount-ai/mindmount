@@ -2,21 +2,37 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 use mindmount_proto::path::FsPath;
+use mindmount_proto::types::EntryMeta;
 
 use crate::attr::{Attr, BLOCK_SIZE, Entry, Ino, Kind, Lookup, ROOT_INO, StatFs};
 use crate::errno::Errno;
 use crate::names::MAX_NAME_BYTES_U32;
 
+use super::recent_listings::{Answer, Miss};
 use super::{Binding, MountCore, VirtualNode};
 
 /// 1 TiB: reported as both the size and the free space of the mount.
 const SYNTHETIC_CAPACITY_BYTES: u64 = 1 << 40;
 const SYNTHETIC_FILE_COUNT: u64 = u32::MAX as u64;
 
+/// What the server side of a lookup found.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a return value moved once, like the `Option<EntryMeta>` of `fetch_meta`"
+)]
+enum LookupMeta {
+    Found(EntryMeta),
+    /// Not there; the kernel may remember that for `cache_for`.
+    Absent {
+        cache_for: Duration,
+    },
+}
+
 impl MountCore {
     /// The status folder's names first, then this mount's local entries, then the server. A
-    /// name nobody has is a negative entry the kernel caches for `negative_ttl`; a folder this
-    /// mount emptied answers as a local folder.
+    /// name nobody has is a negative entry the kernel caches for `negative_ttl` (or, when a
+    /// recent listing answered, for the time that listing has left); a folder this mount
+    /// emptied answers as a local folder.
     pub async fn lookup(&self, parent: Ino, name: &str) -> Result<Lookup, Errno> {
         if let Some(node) = VirtualNode::named(parent, name) {
             return Ok(Lookup::Found(self.virtual_entry(node)));
@@ -33,15 +49,89 @@ impl MountCore {
         if let Some(left) = self.absent_in_new_folder(&path) {
             return Ok(Lookup::NotFound { cache_for: left });
         }
-        if let Some(meta) = self.fetch_meta(&path).await? {
-            return Ok(Lookup::Found(self.entry(self.attr_of(&path, &meta))));
-        }
+        let cache_for = match self.server_meta_for_lookup(&path).await? {
+            LookupMeta::Found(meta) => {
+                return Ok(Lookup::Found(self.entry(self.attr_of(&path, &meta))));
+            }
+            LookupMeta::Absent { cache_for } => cache_for,
+        };
         match self.keep_emptied_folder(&path) {
             Some(entry) => Ok(Lookup::Found(entry)),
-            None => Ok(Lookup::NotFound {
-                cache_for: self.inner.config.negative_ttl,
-            }),
+            None => Ok(Lookup::NotFound { cache_for }),
         }
+    }
+
+    /// Spec "Folder prefetch": what the server has at `path`, from a fresh record, the queue,
+    /// or a recent listing of its folder when they answer. Otherwise it is a miss: the first in
+    /// the folder stats, the second within a window lists the folder (or waits for the listing
+    /// in flight) and asks the answers again. Whatever they still leave unknown, a failed
+    /// listing included, is stat'ed. Nothing is held while the listing is awaited.
+    async fn server_meta_for_lookup(&self, path: &FsPath) -> Result<LookupMeta, Errno> {
+        if let Some(known) = self.known_without_asking(path).await? {
+            return Ok(known);
+        }
+        if let Some(folder) = path.parent() {
+            match self
+                .inner
+                .recent_listings
+                .note_miss(&folder, Instant::now())
+            {
+                Miss::Stat => {}
+                Miss::List(ticket) => self.prefetch_folder(&folder, ticket).await,
+                Miss::Wait(wait) => wait.done().await,
+            }
+            if let Some(known) = self.known_without_asking(path).await? {
+                return Ok(known);
+            }
+        }
+        Ok(match self.fetch_meta(path).await? {
+            Some(meta) => LookupMeta::Found(meta),
+            None => LookupMeta::Absent {
+                cache_for: self.inner.config.negative_ttl,
+            },
+        })
+    }
+
+    /// A path the queue hides or one with a fresh record answers through `fetch_meta`
+    /// without a request; a name a recent listing lacks is absent. `None`: it takes a request.
+    async fn known_without_asking(&self, path: &FsPath) -> Result<Option<LookupMeta>, Errno> {
+        let answered_here =
+            self.inner.group_commit.hides(path) || self.inner.meta.lock().fresh(path).is_some();
+        if answered_here {
+            return Ok(Some(match self.fetch_meta(path).await? {
+                Some(meta) => LookupMeta::Found(meta),
+                None => LookupMeta::Absent {
+                    cache_for: self.inner.config.negative_ttl,
+                },
+            }));
+        }
+        Ok(self
+            .not_listed_here(path)
+            .map(|cache_for| LookupMeta::Absent { cache_for }))
+    }
+
+    /// Spec "This mount's own changes win": a recent listing lacks `path` and this mount has
+    /// done nothing there that the listing could have missed: no inode at the path, no queue
+    /// entry at or below it, no change of it since the listing's request was sent. The time
+    /// left is how long the kernel may remember the answer, at most `negative_ttl`.
+    fn not_listed_here(&self, path: &FsPath) -> Option<Duration> {
+        let Answer::NotListed { left, sent_at } =
+            self.inner.recent_listings.answer(path, Instant::now())
+        else {
+            return None;
+        };
+        if self.inner.inodes.lock().find(path).is_some()
+            || self.inner.group_commit.holds_at_or_below(path)
+            || self
+                .inner
+                .meta
+                .lock()
+                .own_changes()
+                .path_changed_since(path, sent_at)
+        {
+            return None;
+        }
+        Some(left.min(self.inner.config.negative_ttl))
     }
 
     /// Spec "New folders answer not found locally": in a folder this mount created, and within

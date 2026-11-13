@@ -177,6 +177,8 @@ async fn mkdir_is_local_until_a_file_lands_inside() {
 #[tokio::test]
 async fn rmdir_follows_the_folder_rules() {
     let h = Harness::new().await;
+    // On the server before the mount looks: a listing of the root answers for a while.
+    h.server.anchor("/anchor", None).await;
     // A local empty folder is simply forgotten.
     h.core.mkdir(ROOT_INO, "empty").await.unwrap();
     h.core.rmdir(ROOT_INO, "empty").await.unwrap();
@@ -193,7 +195,6 @@ async fn rmdir_follows_the_folder_rules() {
     h.core.unlink(full, "a").await.unwrap();
     h.core.rmdir(ROOT_INO, "full").await.unwrap();
     // An empty anchor is managed through the API.
-    h.server.anchor("/anchor", None).await;
     h.ino("/anchor").await;
     assert_eq!(h.core.rmdir(ROOT_INO, "anchor").await, Err(Errno::EPERM));
 }
