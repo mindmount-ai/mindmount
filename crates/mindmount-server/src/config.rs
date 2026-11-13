@@ -20,8 +20,6 @@ pub enum ConfigError {
     /// A zero period makes the job due at every check, so it would run back to back.
     #[error("jobs.maintenance_interval_secs must be at least 1")]
     ZeroJobInterval,
-    #[error("jobs.orphan_sweep_interval_secs must be at least 1")]
-    ZeroOrphanSweepInterval,
     /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
     /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
     /// and every `PUT` body read into memory.
@@ -610,20 +608,6 @@ pub struct JobsConfig {
         deserialize_with = "duration_from_secs"
     )]
     pub maintenance_interval: Duration,
-    #[serde(
-        rename = "unreferenced_grace_secs",
-        deserialize_with = "duration_from_secs"
-    )]
-    pub unreferenced_grace: Duration,
-    #[serde(rename = "orphan_grace_secs", deserialize_with = "duration_from_secs")]
-    pub orphan_grace: Duration,
-    /// The least time between two orphan-object sweeps: each one lists the tenant's whole
-    /// blob prefix, which costs more than maintenance, so it runs less often.
-    #[serde(
-        rename = "orphan_sweep_interval_secs",
-        deserialize_with = "duration_from_secs"
-    )]
-    pub orphan_sweep_interval: Duration,
     /// How long a keyed write's result is replayed to a retry.
     #[serde(
         rename = "idempotency_retention_secs",
@@ -636,16 +620,12 @@ pub struct JobsConfig {
 /// at the same time; a run needs one more for its queries.
 const MIN_DB_CONNECTIONS_WITH_JOBS: u32 = 3;
 const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(86_400);
-const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(21_600);
 
 impl Default for JobsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
             maintenance_interval: Duration::from_secs(300),
-            unreferenced_grace: Duration::from_secs(3_600),
-            orphan_grace: Duration::from_secs(86_400),
-            orphan_sweep_interval: ORPHAN_SWEEP_INTERVAL,
             idempotency_retention: IDEMPOTENCY_RETENTION,
         }
     }
@@ -656,9 +636,6 @@ impl JobsConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.maintenance_interval.is_zero() {
             return Err(ConfigError::ZeroJobInterval);
-        }
-        if self.orphan_sweep_interval.is_zero() {
-            return Err(ConfigError::ZeroOrphanSweepInterval);
         }
         Ok(())
     }
@@ -740,8 +717,8 @@ impl BlobConfig {
         })
     }
 
-    /// Object keys are `{prefix}/tenants/…`. The orphan sweep matches listed keys against
-    /// stored ones, so the prefix must already be in object storage's canonical form: no
+    /// Object keys are `{prefix}/tenants/…`. A stored key must name its object exactly as
+    /// object storage does, so the prefix must already be in its canonical form: no
     /// empty segments (leading, trailing or doubled `/`), no `.` or `..`, and nothing the
     /// store would percent-encode.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1083,23 +1060,6 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_orphan_sweep_interval_is_rejected() {
-        Jail::expect_with(|jail| {
-            jail.create_file("mindmount.toml", MINIMAL)?;
-            jail.set_env("MINDMOUNT_JOBS__ORPHAN_SWEEP_INTERVAL_SECS", "0");
-            let error = Config::load(Some(Path::new("mindmount.toml")))
-                .expect_err("a zero orphan sweep interval is rejected");
-            assert!(
-                error
-                    .to_string()
-                    .contains("jobs.orphan_sweep_interval_secs"),
-                "{error}"
-            );
-            Ok(())
-        });
-    }
-
-    #[test]
     fn an_issuer_with_both_a_public_key_file_and_a_jwks_url_is_rejected() {
         Jail::expect_with(|jail| {
             jail.create_file(
@@ -1149,10 +1109,7 @@ mod tests {
                     [jobs]
                     enabled = false
                     maintenance_interval_secs = 7
-                    unreferenced_grace_secs = 8
-                    orphan_grace_secs = 9
                     idempotency_retention_secs = 10
-                    orphan_sweep_interval_secs = 11
                     "#
                 ),
             )?;
@@ -1160,10 +1117,7 @@ mod tests {
             assert_eq!(config.auth.issuers.len(), 3);
             assert!(!config.jobs.enabled);
             assert_eq!(config.jobs.maintenance_interval, Duration::from_secs(7));
-            assert_eq!(config.jobs.unreferenced_grace, Duration::from_secs(8));
-            assert_eq!(config.jobs.orphan_grace, Duration::from_secs(9));
             assert_eq!(config.jobs.idempotency_retention, Duration::from_secs(10));
-            assert_eq!(config.jobs.orphan_sweep_interval, Duration::from_secs(11));
             assert!(matches!(
                 config.auth.issuers[0].keys,
                 IssuerKeys::PublicKeyFile(_)

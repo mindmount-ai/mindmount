@@ -591,7 +591,7 @@ async fn assert_tenant_a_intact(a: &Probe<'_>, before: &TenantAState) {
     assert_eq!(changes_of(a).await.changes.len(), before.change_count);
 }
 
-/// The object key of the blob whose content is `fill` repeated, in `tenant`.
+/// The object key of a file whose content is `fill` repeated, in `tenant`.
 async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
     let tenant = app
         .state
@@ -600,11 +600,13 @@ async fn object_key(app: &TestApp, tenant: &str, fill: u8) -> String {
         .await
         .unwrap();
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    let key = sqlx::query_scalar("SELECT object_key FROM blobs WHERE sha256 = sha256($1)")
-        .bind(vec![fill; BLOB_SIZE])
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
+    let key = sqlx::query_scalar(
+        "SELECT object_key FROM nodes WHERE content_sha256 = sha256($1) AND object_key IS NOT NULL",
+    )
+    .bind(vec![fill; BLOB_SIZE])
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
     tx.rollback().await.unwrap();
     key
 }

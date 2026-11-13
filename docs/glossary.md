@@ -22,9 +22,11 @@ English. A new internal term is added here first.
   exist: local (no delay), cloud-like (about 1 ms to Postgres and 20 ms to S3) and remote mount
   (cloud-like plus 50 ms between the mount and the server). The real-S3 run is the cloud-like
   profile with a real bucket in place of the S3 container and its 20 ms delay.
-- **Blob**: file content stored in S3 storage instead of in Postgres. A blob is named by the
-  SHA-256 of its bytes, so files with the same content in one tenant share one blob. A blob
-  no file uses is removed by a sweep.
+- **Blob**: file content stored in S3 storage instead of in Postgres. Every upload is its own
+  object, named by a random key; content is never shared by hash, so two files with the same
+  bytes are two objects. The file that stored it references it by key (`object_key`), and
+  later its versions do too. Once no file and no version references a key, the object is
+  queued for deletion (the `object_deletes` table) and deleted after a grace period.
 - **Caller**: the identity a request runs as: tenant, principal, groups, scopes and paths.
   It comes from the JWT, or from headers in open mode.
 - **Change**: one row of the audit log, such as `create`, `write`, `move` or `acl`.
@@ -74,7 +76,7 @@ English. A new internal term is added here first.
 - **Paths (token paths)**: an optional list of path prefixes in the token. The caller can
   reach nothing outside them, not even through a link, and admins are limited too.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
-  blob, else `content_text`. So `content_text` is the file's content only when the other
+  blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
 - **Restore**: bringing back a file's earlier content as a new version.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
@@ -89,9 +91,6 @@ English. A new internal term is added here first.
 - **Status folder**: the read-only virtual folder `/.mindmount/` at the mount root. Its
   `status` file reports the mount's health and its `errors` file lists recent problems,
   such as saves that failed.
-- **Sweep**: a background job that removes stored data nothing uses any more. The
-  unreferenced-blob sweep removes blobs no file uses; the orphan-object sweep
-  removes S3 objects left by uploads that never finished saving.
 - **Tenant settings**: per-tenant options set by an admin through `/v1/tenant/settings`,
   such as the inline limit.
 - **Upload rule**: where a written body is stored. A body that ends within the tenant's

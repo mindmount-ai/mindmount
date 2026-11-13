@@ -7,7 +7,7 @@ use mindmount_proto::api::{
 use mindmount_proto::error::ErrorCode;
 use reqwest::Method;
 
-async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
+pub(crate) async fn delete_folder(actor: Actor<'_>, path: &str) -> reqwest::Response {
     actor
         .request(Method::POST, "/v1/delete-folder")
         .json(&DeleteFolderRequest { path: p(path) })

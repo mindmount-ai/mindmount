@@ -6,11 +6,12 @@ use super::access::Need;
 use super::audit::{ChangeRecord, record_change};
 use super::files::read_text;
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{fetch_node, locked_version};
+use super::node::{fetch_node, locked_file};
+use super::object_queue::delete_grace;
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use super::settings;
-use super::write::{WriteKind, WriteRequest, delete_orphaned_upload, write_locked};
+use super::write::{WriteKind, WriteRequest, write_locked};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{IngestLimits, ingest};
@@ -66,6 +67,7 @@ pub async fn edit_file(
 ) -> AppResult<EntryMeta> {
     validate_edit(edit)?;
     let limits = &state.config.limits;
+    let delete_grace = delete_grace(&state.config);
     let target = LockPath {
         path: &edit.path,
         follow: FollowFinal::Yes,
@@ -82,7 +84,7 @@ pub async fn edit_file(
                     .access()
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
-                let version = locked_version(tx, op.tenant, node.id).await?;
+                let version = locked_file(tx, op.tenant, node.id).await?.version;
                 Precondition::if_version(edit.if_version).check(Some((node.id, version)))?;
 
                 let text = read_text(
@@ -119,14 +121,11 @@ pub async fn edit_file(
                     },
                     kind: WriteKind::Edit,
                 };
-                write_locked(tx, op, &write, resolved).await
+                write_locked(tx, op, &write, resolved, delete_grace).await
             })
         },
     )
     .await?;
-    if let Some(orphan) = outcome.orphaned_upload {
-        delete_orphaned_upload(state.blobs.clone(), orphan);
-    }
     Ok(outcome.node.to_entry_after_change(&edit.path))
 }
 
@@ -165,7 +164,7 @@ pub async fn set_metadata(
                     .access()
                     .check_existing_file(tx, resolved, Need::Write)
                     .await?;
-                let version = locked_version(tx, op.tenant, node.id).await?;
+                let version = locked_file(tx, op.tenant, node.id).await?.version;
                 Precondition::if_version(body.if_version).check(Some((node.id, version)))?;
                 sqlx::query(SET_METADATA_SQL)
                     .bind(op.tenant)

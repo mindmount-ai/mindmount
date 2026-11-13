@@ -1,3 +1,7 @@
+#[allow(dead_code)] // only the it binary lists the bucket
+pub mod bucket;
+#[allow(dead_code)] // only the it binary ages recorded times
+pub mod clock;
 #[allow(dead_code)] // only some test binaries capture logs
 pub mod logs;
 
@@ -431,7 +435,7 @@ pub async fn stored_content(app: &TestApp, path: &str) -> StoredContent {
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let (text, bytes, in_object_storage) = sqlx::query_as(
-        "SELECT content_text, content_bytes, blob_sha256 IS NOT NULL FROM nodes WHERE path = $1",
+        "SELECT content_text, content_bytes, object_key IS NOT NULL FROM nodes WHERE path = $1",
     )
     .bind(path)
     .fetch_one(&mut *tx)

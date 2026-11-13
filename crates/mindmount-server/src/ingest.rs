@@ -17,7 +17,7 @@ pub enum Stored {
     Text(String),
     /// Any other content kept in Postgres (`content_bytes`).
     Bytes(Bytes),
-    /// Content in object storage (`blob_sha256`).
+    /// Content in object storage (`object_key`).
     Blob(BlobKey),
 }
 

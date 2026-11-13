@@ -30,7 +30,6 @@ use crate::openapi::error_responses::{
 };
 use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
-use crate::store::blob_rows::blob_object_key;
 use crate::store::external_key::validate_external_key;
 use crate::store::files::{InlineContent, delete_file, read_inline_content};
 use crate::store::idempotency::KeyedOperation;
@@ -193,7 +192,7 @@ where
     .await?;
     let write = fields.into_request(path, &ingested);
     match commit_write(state, op, &write).await {
-        Ok(outcome) => Ok(written_response(state, path, outcome)),
+        Ok(outcome) => Ok(written_response(path, outcome)),
         Err(error) => Err(delete_refused_upload(state, error, &ingested)),
     }
 }
@@ -225,7 +224,7 @@ where
     .await?;
     let write = fields.into_request(path, &buffered);
     let inline_max_bytes = match commit_buffered_write(state, op, &write).await {
-        Ok(BufferedCommit::Written(outcome)) => return Ok(written_response(state, path, *outcome)),
+        Ok(BufferedCommit::Written(outcome)) => return Ok(written_response(path, *outcome)),
         Ok(BufferedCommit::OverInlineLimit { inline_max_bytes }) => inline_max_bytes,
         Err(error) => return Err(delete_refused_upload(state, error, &buffered)),
     };
@@ -243,18 +242,13 @@ where
     ingest_and_commit(state, op, path, content, fields, inline_max_bytes).await
 }
 
-/// The answer to a committed write; an upload the commit did not use (an identical blob
-/// already existed) is deleted.
-fn written_response(state: &AppState, path: &FsPath, outcome: WriteOutcome) -> Response {
-    let response = entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path));
-    if let Some(orphan) = outcome.orphaned_upload {
-        delete_orphaned_upload(state.blobs.clone(), orphan);
-    }
-    response
+/// The answer to a committed write.
+fn written_response(path: &FsPath, outcome: WriteOutcome) -> Response {
+    entry_response(success_status(outcome.keyed_outcome()), outcome.entry(path))
 }
 
 /// Deletes this request's upload after a refusal (4xx), which rolled the transaction back, so
-/// no row references it. After a 5xx the commit may have succeeded: leave it to the sweep.
+/// no row references it. After a 5xx the commit may have succeeded, so the object stays.
 fn delete_refused_upload(state: &AppState, error: AppError, content: &Ingested) -> AppError {
     if !error.is_system_failure()
         && let Stored::Blob(key) = &content.stored
@@ -363,7 +357,8 @@ struct FileContent {
 enum StoredBody {
     /// The file's content in Postgres, loaded only when the body is served.
     Inline(NodeId),
-    Blob(Sha256),
+    /// The S3 object of the file's content.
+    Blob(BlobKey),
 }
 
 /// What a read serves, known before any content loads, so a conditional request loads none.
@@ -374,32 +369,29 @@ struct ContentSource {
 }
 
 impl ContentSource {
-    /// The live file's bytes by the read rule: `content_bytes` if set, else the S3 blob if
-    /// `blob_sha256` is set, else `content_text`. A file never has both `content_bytes` and a
-    /// blob, so checking the blob first here and the two Postgres columns in
+    /// The live file's bytes by the read rule: `content_bytes` if set, else the S3 object if
+    /// `object_key` is set, else `content_text`. A file never has both `content_bytes` and an
+    /// object, so checking the object first here and the two Postgres columns in
     /// `read_inline_content` follows the same order. `content_text` is the searchable text,
     /// served as the content only when the other two are `NULL`.
     fn from_node(node: &NodeRow) -> Self {
         Self {
             etag: ETag::current(node.id, node.version),
             recorded_size: node.size(),
-            body: match &node.blob_sha256 {
+            body: match &node.object_key {
                 None => StoredBody::Inline(node.id),
-                Some(sha) => StoredBody::Blob(*sha),
+                Some(key) => StoredBody::Blob(key.clone()),
             },
         }
     }
 }
 
-/// The body to serve for blob `sha`: the object, or a presigned URL when asked for one.
+/// The body to serve for the object `key`: the object, or a presigned URL when asked for one.
 async fn blob_payload(
     state: &AppState,
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    sha: &Sha256,
+    key: BlobKey,
     redirect: Option<Redirect>,
 ) -> AppResult<Payload> {
-    let key = blob_object_key(conn, tenant, sha).await?;
     if redirect != Some(Redirect::Presigned) {
         return Ok(Payload::Blob(key));
     }
@@ -474,8 +466,8 @@ async fn load_payload(
                 .await?
                 .into_bytes(),
         ),
-        StoredBody::Blob(sha) => {
-            let payload = blob_payload(state, conn, tenant, &sha, redirect).await?;
+        StoredBody::Blob(key) => {
+            let payload = blob_payload(state, key, redirect).await?;
             return Ok((payload, recorded_size));
         }
     };
@@ -667,12 +659,12 @@ async fn load_for_append(
     if (node.id, node.version) != (base.node_id, base.version) {
         return Err(AppError::changed_since_read());
     }
-    let content = match &node.blob_sha256 {
+    let content = match &node.object_key {
         None => match read_inline_content(&mut tx, op.tenant, node.id).await? {
             InlineContent::Text(text) => Stored::Text(text),
             InlineContent::Bytes(bytes) => Stored::Bytes(Bytes::from(bytes)),
         },
-        Some(sha) => Stored::Blob(blob_object_key(&mut tx, op.tenant, sha).await?),
+        Some(key) => Stored::Blob(key.clone()),
     };
     let settings =
         settings::effective(&mut tx, op.tenant, &state.config.limits.tenant_defaults).await?;

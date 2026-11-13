@@ -1,16 +1,13 @@
-//! Background maintenance: the two blob sweeps and the idempotency-key prune (spec
-//! "Blob lifecycle", "Background jobs"). Each job runs on one instance at a time, behind its job lock, and its
-//! schedule is the `job_runs` table, shared by every instance.
+//! Background maintenance: the idempotency-key prune (spec "Background jobs"). Each job runs
+//! on one instance at a time, behind its job lock, and its schedule is the `job_runs` table,
+//! shared by every instance.
 
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use futures::stream::TryChunksError;
-use futures::{StreamExt, TryStreamExt};
 use sqlx::PgConnection;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -19,14 +16,10 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
 use crate::app::AppState;
-use crate::blobs::{BlobKey, tenant_blob_prefix};
 use crate::config::JobsConfig;
 use crate::error::{AppResult, DbContext, error_chain};
-use crate::store::ids::{Sha256, TenantId};
-use crate::store::sql_count;
+use crate::store::ids::TenantId;
 
-const SWEEP_BATCH: usize = 1_000;
-const ORPHAN_CHECK_CHUNK: usize = 1_000;
 /// How often each instance asks whether a job is due. With the schedule shared, a longer
 /// check would let a job's period drift by up to one check; a check that loses the lock costs
 /// one round trip.
@@ -34,7 +27,6 @@ pub const JOB_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// A run in progress gets this long to finish when the server shuts down.
 pub const JOBS_STOP_GRACE: Duration = Duration::from_secs(20);
 const MAINTENANCE_JOB: &str = "maintenance";
-const ORPHAN_SWEEP_JOB: &str = "orphan_sweep";
 
 /// Transaction-scoped, so it goes with the lock transaction's commit or rollback, and works
 /// behind a pooler in transaction mode.
@@ -46,27 +38,10 @@ const JOB_RECENTLY_FINISHED_SQL: &str =
 const RECORD_FINISH_SQL: &str = "INSERT INTO job_runs (job, last_finished_at) VALUES ($1, now())
      ON CONFLICT (job) DO UPDATE SET last_finished_at = EXCLUDED.last_finished_at";
 
-/// Locks candidates without waiting: a row a writer is claiming (`claim_blob`) is skipped,
-/// not collected.
-pub const LOCK_UNREFERENCED_SQL: &str = "SELECT b.sha256 FROM blobs b
-     WHERE b.tenant_id = $1 AND b.last_used_at < $2
-       AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
-       AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.blob_sha256 = b.sha256)
-     LIMIT $3
-     FOR UPDATE SKIP LOCKED";
-
-/// A fresh statement snapshot re-checks the grace and the references on the locked rows, so a
-/// claim or a reference committed between the scan and the lock keeps the blob.
-pub const DELETE_LOCKED_SQL: &str = "DELETE FROM blobs b
-     WHERE b.tenant_id = $1 AND b.sha256 = ANY($2) AND b.last_used_at < $3
-       AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.blob_sha256 = b.sha256)
-       AND NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.tenant_id = $1 AND s.blob_sha256 = b.sha256)
-     RETURNING b.object_key";
-
 pub const PRUNE_IDEMPOTENCY_SQL: &str =
     "DELETE FROM idempotency_keys WHERE tenant_id = $1 AND created_at < $2";
 
-/// `now() - grace` on the database clock, which also stamps `last_used_at` and `created_at`.
+/// `now() - grace` on the database clock, which also stamps `created_at`.
 /// Bound as a parameter, never computed inline (row-level security index rule).
 pub(crate) async fn database_cutoff(
     conn: &mut PgConnection,
@@ -78,147 +53,6 @@ pub(crate) async fn database_cutoff(
         .await
         .db("database_cutoff")?;
     Ok(cutoff)
-}
-
-/// Rows first, in one transaction; objects only after the commit. A failed object delete
-/// leaves an orphan for `sweep_orphan_objects`.
-pub async fn sweep_unreferenced_blobs(
-    state: &AppState,
-    tenant: TenantId,
-    grace: Duration,
-) -> AppResult<usize> {
-    let mut swept = 0;
-    loop {
-        let (keys, locked) = delete_unreferenced_batch(state, tenant, grace).await?;
-        swept += keys.len();
-        for key in keys {
-            let key = BlobKey::from_stored(key);
-            if let Err(error) = state.blobs.delete(&key).await {
-                tracing::warn!(error = %error_chain(&error), key = key.as_str(), "object delete failed; the orphan sweep will retry");
-            }
-        }
-        if locked < SWEEP_BATCH {
-            return Ok(swept);
-        }
-    }
-}
-
-/// Returns the deleted rows' object keys and how many rows were locked.
-async fn delete_unreferenced_batch(
-    state: &AppState,
-    tenant: TenantId,
-    grace: Duration,
-) -> AppResult<(Vec<String>, usize)> {
-    let mut tx = state.db.tenant_tx(tenant).await?;
-    let cutoff = database_cutoff(&mut tx, grace).await?;
-    let locked: Vec<Sha256> = sqlx::query_scalar(LOCK_UNREFERENCED_SQL)
-        .bind(tenant)
-        .bind(cutoff)
-        .bind(sql_count(SWEEP_BATCH))
-        .fetch_all(&mut *tx)
-        .await
-        .db("delete_unreferenced_batch")?;
-    if locked.is_empty() {
-        tx.rollback().await?;
-        return Ok((Vec::new(), 0));
-    }
-    let keys: Vec<String> = sqlx::query_scalar(DELETE_LOCKED_SQL)
-        .bind(tenant)
-        .bind(&locked)
-        .bind(cutoff)
-        .fetch_all(&mut *tx)
-        .await
-        .db("delete_unreferenced_batch")?;
-    tx.commit().await?;
-    Ok((keys, locked.len()))
-}
-
-/// Objects under the tenant's blob prefix with no `blobs` row: uploads whose write never
-/// committed, or objects whose delete failed after their row was swept. Returns how many
-/// were deleted; an object whose delete fails is logged and left for the next pass.
-///
-/// The listing is checked `ORPHAN_CHECK_CHUNK` keys at a time as it arrives, so memory stays
-/// bounded. If it fails partway, the keys already received are still checked and swept before
-/// the error is returned; the next pass lists from the start again.
-pub async fn sweep_orphan_objects(
-    state: &AppState,
-    tenant: TenantId,
-    grace: Duration,
-) -> AppResult<usize> {
-    let prefix = tenant_blob_prefix(&state.config.blobs.prefix, tenant);
-    let older_than = SystemTime::now()
-        .checked_sub(grace)
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    let mut chunks = state
-        .blobs
-        .list_older_than(&prefix, older_than)
-        .try_chunks(ORPHAN_CHECK_CHUNK);
-    let mut deleted = 0;
-    while let Some(chunk) = chunks.next().await {
-        let (keys, listing_error) = match chunk {
-            Ok(keys) => (keys, None),
-            Err(TryChunksError(received, error)) => (received, Some(error)),
-        };
-        match sweep_orphan_chunk(state, tenant, &keys).await {
-            Ok(swept) => deleted += swept,
-            Err(error) => {
-                // Only the check's error is returned, so the listing's (the root cause) is
-                // logged here.
-                if let Some(listing_error) = &listing_error {
-                    tracing::warn!(error = %error_chain(listing_error), %tenant, "the orphan listing failed partway");
-                }
-                warn_orphan_sweep_stopped(tenant, deleted);
-                return Err(error);
-            }
-        }
-        if let Some(error) = listing_error {
-            warn_orphan_sweep_stopped(tenant, deleted);
-            return Err(error.into());
-        }
-    }
-    Ok(deleted)
-}
-
-/// A failed sweep returns only its error; the objects it already deleted are logged here.
-fn warn_orphan_sweep_stopped(tenant: TenantId, deleted: usize) {
-    tracing::warn!(%tenant, deleted, "the orphan sweep stopped early");
-}
-
-/// Deletes the keys in `chunk` that no `blobs` row names; returns how many.
-async fn sweep_orphan_chunk(
-    state: &AppState,
-    tenant: TenantId,
-    chunk: &[BlobKey],
-) -> AppResult<usize> {
-    if chunk.is_empty() {
-        return Ok(0);
-    }
-    let keys: Vec<&str> = chunk.iter().map(BlobKey::as_str).collect();
-    let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let known: Vec<String> = sqlx::query_scalar(
-        "SELECT object_key FROM blobs WHERE tenant_id = $1 AND object_key = ANY($2)",
-    )
-    .bind(tenant)
-    .bind(&keys)
-    .fetch_all(&mut *tx)
-    .await
-    .db("sweep_orphan_objects")?;
-    tx.rollback().await?;
-    // Both sides in canonical form: a listing names keys the way object storage does.
-    let known: HashSet<String> = known
-        .into_iter()
-        .map(|key| BlobKey::from_stored(key).canonical())
-        .collect();
-    let mut deleted = 0;
-    for key in chunk.iter().filter(|key| !known.contains(&key.canonical())) {
-        match state.blobs.delete(key).await {
-            Ok(()) => deleted += 1,
-            Err(error) => {
-                tracing::warn!(error = %error_chain(&error), key = key.as_str(), "orphan delete failed; the next pass will retry");
-            }
-        }
-    }
-    Ok(deleted)
 }
 
 /// Deletes idempotency results older than `retention`; returns how many.
@@ -266,18 +100,11 @@ pub enum JobOutcome {
 
 /// The jobs `serve` schedules.
 pub fn default_jobs(config: &JobsConfig) -> Vec<Job> {
-    vec![
-        Job {
-            name: MAINTENANCE_JOB.to_owned(),
-            interval: config.maintenance_interval,
-            run: Arc::new(|state| async move { run_maintenance(&state).await }.boxed()),
-        },
-        Job {
-            name: ORPHAN_SWEEP_JOB.to_owned(),
-            interval: config.orphan_sweep_interval,
-            run: Arc::new(|state| async move { run_orphan_sweep(&state).await }.boxed()),
-        },
-    ]
+    vec![Job {
+        name: MAINTENANCE_JOB.to_owned(),
+        interval: config.maintenance_interval,
+        run: Arc::new(|state| async move { run_maintenance(&state).await }.boxed()),
+    }]
 }
 
 /// Runs `job` if this instance wins its lock and the job is due. The lock is held by a
@@ -353,23 +180,12 @@ async fn attempt(state: &AppState, job: &Job) -> AppResult<JobOutcome> {
     Ok(JobOutcome::Finished)
 }
 
-/// Every tenant: unreferenced-blob sweep, idempotency-key prune. One
-/// tenant's failure is logged and does not stop the others.
+/// Every tenant: idempotency-key prune. One tenant's failure is logged and does not stop the
+/// others.
 pub async fn run_maintenance(state: &AppState) -> AppResult<()> {
     for tenant in list_tenants(state).await? {
         if let Err(error) = run_for_tenant(state, tenant).await {
             tracing::warn!(error = %error.report(), %tenant, "background jobs failed for a tenant");
-        }
-    }
-    Ok(())
-}
-
-/// Every tenant: the orphan-object sweep. One tenant's failure is logged and does not stop the
-/// others.
-pub async fn run_orphan_sweep(state: &AppState) -> AppResult<()> {
-    for tenant in list_tenants(state).await? {
-        if let Err(error) = sweep_orphans_for_tenant(state, tenant).await {
-            tracing::warn!(error = %error.report(), %tenant, "the orphan sweep failed for a tenant");
         }
     }
     Ok(())
@@ -385,20 +201,10 @@ async fn list_tenants(state: &AppState) -> AppResult<Vec<TenantId>> {
 
 #[tracing::instrument(skip_all, fields(%tenant))]
 pub async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
-    let jobs = &state.config.jobs;
-    let swept = sweep_unreferenced_blobs(state, tenant, jobs.unreferenced_grace).await?;
-    let keys = prune_idempotency_keys(state, tenant, jobs.idempotency_retention).await?;
-    if swept > 0 || keys > 0 {
-        tracing::info!(swept, keys, "background jobs");
-    }
-    Ok(())
-}
-
-#[tracing::instrument(skip_all, fields(%tenant))]
-async fn sweep_orphans_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
-    let orphans = sweep_orphan_objects(state, tenant, state.config.jobs.orphan_grace).await?;
-    if orphans > 0 {
-        tracing::info!(orphans, "background jobs");
+    let retention = state.config.jobs.idempotency_retention;
+    let keys = prune_idempotency_keys(state, tenant, retention).await?;
+    if keys > 0 {
+        tracing::info!(keys, "background jobs");
     }
     Ok(())
 }

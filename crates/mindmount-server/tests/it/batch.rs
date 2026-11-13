@@ -3,7 +3,6 @@ use crate::common;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Actor, JwtIssuer, READ_WRITE_SCOPES, TestApp, count};
-use futures::TryStreamExt;
 use mindmount_proto::api::BatchResponse;
 use mindmount_proto::api::{
     CreateLinkRequest, LookupRequest, LookupResponse, ReadBatchLine, ReadBatchRequest,
@@ -14,7 +13,6 @@ use mindmount_proto::ids::{NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use mindmount_proto::wire::{IDEMPOTENCY_KEY_HEADER, METADATA_HEADER, NOT_STARTED_HEADER};
-use mindmount_server::blobs::tenant_blob_prefix;
 use reqwest::Method;
 use std::time::Duration;
 use uuid::Uuid;
@@ -1450,20 +1448,20 @@ async fn a_prefix_read_out_of_time_answers_unavailable() {
 const BATCH_ROUTE: &str = "/v1/batch";
 
 /// A batch request: the raw `items` part (`None` leaves it out) and the body parts, in order.
-struct BatchForm {
+pub(crate) struct BatchForm {
     items: Option<String>,
     parts: Vec<(String, Vec<u8>)>,
 }
 
 impl BatchForm {
-    fn new(items: serde_json::Value) -> Self {
+    pub(crate) fn new(items: serde_json::Value) -> Self {
         Self {
             items: Some(items.to_string()),
             parts: Vec::new(),
         }
     }
 
-    fn part(mut self, name: &str, body: impl Into<Vec<u8>>) -> Self {
+    pub(crate) fn part(mut self, name: &str, body: impl Into<Vec<u8>>) -> Self {
         self.parts.push((name.to_owned(), body.into()));
         self
     }
@@ -1486,7 +1484,7 @@ impl BatchForm {
     }
 }
 
-async fn send_batch(actor: Actor<'_>, form: BatchForm) -> reqwest::Response {
+pub(crate) async fn send_batch(actor: Actor<'_>, form: BatchForm) -> reqwest::Response {
     actor
         .request(Method::POST, BATCH_ROUTE)
         .multipart(form.into_form())
@@ -1503,15 +1501,15 @@ struct ShapeCase {
     code: ErrorCode,
 }
 
-fn put_json(path: &str, body: &str) -> serde_json::Value {
+pub(crate) fn put_json(path: &str, body: &str) -> serde_json::Value {
     serde_json::json!({"op": "put", "path": path, "body": body})
 }
 
-fn delete_json(path: &str) -> serde_json::Value {
+pub(crate) fn delete_json(path: &str) -> serde_json::Value {
     serde_json::json!({"op": "delete", "path": path})
 }
 
-fn items_json(items: Vec<serde_json::Value>) -> serde_json::Value {
+pub(crate) fn items_json(items: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({ "items": items })
 }
 
@@ -1753,14 +1751,14 @@ async fn two_puts_that_nest_through_a_link_refuse_the_later() {
 }
 
 /// A batch's answer, which is a 200 whenever the batch was read.
-async fn batch_answer(response: reqwest::Response) -> BatchResponse {
+pub(crate) async fn batch_answer(response: reqwest::Response) -> BatchResponse {
     let status = response.status();
     let text = response.text().await.unwrap();
     assert_eq!(status, 200, "{text}");
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"))
 }
 
-async fn item_statuses(response: reqwest::Response) -> Vec<u16> {
+pub(crate) async fn item_statuses(response: reqwest::Response) -> Vec<u16> {
     batch_answer(response)
         .await
         .items
@@ -2290,27 +2288,15 @@ async fn a_batch_touches_no_s3() {
         item_statuses(send_batch(app.root(), form).await).await,
         [201, 201, 204]
     );
-    assert_eq!(count(&app, "SELECT count(*) FROM blobs").await, 0);
     assert_eq!(
         count(
             &app,
-            "SELECT count(*) FROM nodes WHERE blob_sha256 IS NOT NULL"
+            "SELECT count(*) FROM nodes WHERE object_key IS NOT NULL"
         )
         .await,
         0
     );
-    let tenant = app.tenant_id().await;
-    let any_age = std::time::SystemTime::now() + Duration::from_secs(3_600);
-    let objects: Vec<_> = app
-        .state
-        .blobs
-        .list_older_than(
-            &tenant_blob_prefix(&app.state.config.blobs.prefix, tenant),
-            any_age,
-        )
-        .try_collect()
-        .await
-        .unwrap();
+    let objects = common::bucket::objects(&app).await;
     assert!(objects.is_empty(), "{objects:?}");
 }
 

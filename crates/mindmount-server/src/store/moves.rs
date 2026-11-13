@@ -10,13 +10,14 @@ use super::access::{Access, Need, Target};
 use super::acl::parent_carrier;
 use super::advisory_locks::lock_paths;
 use super::audit::{CarrierChange, ChangeRecord, RequestContext, record_changes};
-use super::files::delete_file_locked;
+use super::files::{DeletedFile, delete_file_locked};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockTarget, Locked, with_locked_retry};
-use super::node::{NodeRow, locked_version};
+use super::node::{LockedFile, NodeRow, locked_file};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
+use super::write::WriteSettings;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
@@ -340,7 +341,7 @@ pub async fn move_path(
     }
     let max_hops = state.config.limits.links.max_link_hops;
     let max_nodes = state.config.limits.listing.max_subtree_nodes;
-    let retention = state.config.jobs.idempotency_retention;
+    let settings = WriteSettings::from_config(&state.config);
     let lock = LockMove { from, to };
     with_locked_retry(
         state,
@@ -349,7 +350,7 @@ pub async fn move_path(
         "the move",
         |Locked { tx, resolved, .. }| {
             Box::pin(move_locked(
-                tx, op, options, max_hops, max_nodes, retention, resolved,
+                tx, op, options, max_hops, max_nodes, &settings, resolved,
             ))
         },
     )
@@ -364,7 +365,7 @@ async fn move_locked(
     options: MoveOptions,
     max_hops: u8,
     max_nodes: usize,
-    retention: Duration,
+    settings: &WriteSettings,
     locked: &LockedMove,
 ) -> AppResult<MoveResponse> {
     let LockedMove {
@@ -387,7 +388,9 @@ async fn move_locked(
     let replaced =
         replaced_destination(conn, &mut access, source, destination, found, options).await?;
     let rows = subtree(conn, op.tenant, &source.physical, max_nodes).await?;
-    let carrier_id = destination_carrier(conn, op.tenant, destination, replaced, max_hops).await?;
+    let replaced_node = replaced.as_ref().map(|(file, _)| *file);
+    let carrier_id =
+        destination_carrier(conn, op.tenant, destination, replaced_node, max_hops).await?;
     let rebase = Rebase {
         source: &source.physical,
         destination: &destination.physical,
@@ -403,8 +406,13 @@ async fn move_locked(
     check_rebased_lengths(&rows, &source.physical, &destination.physical)
         .map_err(|error| error.at(to))?;
 
-    if let Some(file) = replaced {
-        delete_file_locked(conn, op.tenant, &op.ctx, file, &destination.physical).await?;
+    if let Some((file, locked)) = &replaced {
+        let deleted = DeletedFile {
+            node: file,
+            physical: &destination.physical,
+            object_key: locked.object_key.as_ref(),
+        };
+        delete_file_locked(conn, op.tenant, &op.ctx, &deleted, settings.delete_grace).await?;
     }
     apply_rebase(conn, op.tenant, &rebase, &op.ctx.actor).await?;
     reject_link_inside_its_target(conn, op.tenant, destination).await?;
@@ -414,12 +422,20 @@ async fn move_locked(
         to: to.clone(),
         moved: rows.len() as u64,
     };
-    remember_move(conn, op.tenant, &op.ctx, &response, retention).await?;
+    remember_move(
+        conn,
+        op.tenant,
+        &op.ctx,
+        &response,
+        settings.idempotency_retention,
+    )
+    .await?;
     Ok(response)
 }
 
-/// The file the move replaces: only a visible file, under `overwrite`, when the source is a
-/// file too, and with write access to it. The destination precondition is checked either way.
+/// The file the move replaces, row-locked: only a visible file, under `overwrite`, when the
+/// source is a file too, and with write access to it. The destination precondition is checked
+/// either way.
 async fn replaced_destination<'r>(
     conn: &mut PgConnection,
     access: &mut Access<'_>,
@@ -427,7 +443,7 @@ async fn replaced_destination<'r>(
     destination: &'r Resolved,
     found: Destination<'r>,
     options: MoveOptions,
-) -> AppResult<Option<&'r NodeRow>> {
+) -> AppResult<Option<(&'r NodeRow, LockedFile)>> {
     let to = &destination.requested;
     let source_is_file = source
         .node
@@ -443,14 +459,12 @@ async fn replaced_destination<'r>(
         }
         Destination::File(file) if options.overwrite && source_is_file => {
             access.check(conn, destination, Need::Write).await?;
-            if options.target_precondition.is_conditional() {
-                let current = locked_version(conn, access.tenant, file.id).await?;
-                options
-                    .target_precondition
-                    .check_destination(Some((file.id, current)))
-                    .map_err(|error| error.at(to))?;
-            }
-            Ok(Some(file))
+            let locked = locked_file(conn, access.tenant, file.id).await?;
+            options
+                .target_precondition
+                .check_destination(Some((file.id, locked.version)))
+                .map_err(|error| error.at(to))?;
+            Ok(Some((file, locked)))
         }
         Destination::File(_) | Destination::Occupied => Err(AppError::already_exists(to)),
     }

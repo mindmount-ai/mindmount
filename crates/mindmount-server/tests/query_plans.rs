@@ -1,5 +1,5 @@
 //! Guards the index rule under row-level security: as the app role, no hot query may plan a
-//! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `snapshots` or
+//! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `versions` or
 //! `idempotency_keys`. Each query is
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
 //! a prepared statement settles on after a few executions.
@@ -10,7 +10,7 @@ mod common;
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
 use mindmount_proto::path::FsPath;
-use mindmount_server::jobs::{DELETE_LOCKED_SQL, LOCK_UNREFERENCED_SQL, PRUNE_IDEMPOTENCY_SQL};
+use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
 use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
 };
@@ -24,6 +24,7 @@ use mindmount_server::store::listing::{
 };
 use mindmount_server::store::moves::LINKS_IN_SUBTREE_SQL;
 use mindmount_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
+use mindmount_server::store::object_queue::RELEASE_KEYS_SQL;
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
@@ -40,12 +41,13 @@ const FOLDERS: i64 = 100;
 /// and a generic plan estimates `tenant_id = $1` as in a shared partition.
 const NEIGHBOURS: i64 = 20;
 const FILES_PER_NEIGHBOUR: i64 = 5_000;
-const BLOB_FILE_EVERY: i64 = 10;
-const UNREFERENCED_BLOBS: i64 = 50;
-const GUARDED_TABLES: [&str; 4] = ["nodes", "changes", "snapshots", "idempotency_keys"];
+const OBJECT_FILE_EVERY: i64 = 10;
+const GUARDED_TABLES: [&str; 4] = ["nodes", "changes", "versions", "idempotency_keys"];
 const PAGE: i64 = 101;
 /// Partition indexes are named after their columns: `changes_pN_tenant_id_old_path_id_idx`.
 const OLD_PATH_INDEX_COLUMN: &str = "old_path";
+/// The key index on a partition is named after its columns: `versions_p2_tenant_id_object_key_idx`.
+const OBJECT_KEY_INDEX: &str = "tenant_id_object_key_idx";
 /// The carrier index on a partition is named after its columns: `nodes_p2_acl_node_id_tenant_id_idx`.
 const CARRIER_INDEX: &str = "acl_node_id_tenant_id_idx";
 /// What the foreign key on `(tenant_id, acl_node_id)` runs when a node is deleted.
@@ -59,9 +61,9 @@ const NEIGHBOUR_TENANTS: &str =
     "(SELECT tenant_id AS t FROM nodes WHERE tenant_id <> $1 AND path = '/')";
 
 /// For each tenant in `tenants` (a subquery with column `t`): folders `/kb` and
-/// `/kb/f0`..`/kb/f99` (anchors) holding `files` files (every tenth one blob-stored), a
+/// `/kb/f0`..`/kb/f99` (anchors) holding `files` files (every tenth one in S3), a
 /// `traverse` link in each folder to the next one, a `create` change per node, a `move`
-/// change per tenth file, a snapshot per fourth `create`, and some unreferenced blobs.
+/// change per tenth file, and a version per fourth file `create`.
 fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
     let root = "(SELECT r.id FROM nodes r WHERE r.tenant_id = st.t AND r.path = '/')";
     let in_set = format!("IN (SELECT t FROM {tenants} st)");
@@ -74,17 +76,11 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
                          SELECT '/kb/f' || j FROM generate_series(0, {FOLDERS} - 1) j) d"
         ),
         format!(
-            "INSERT INTO blobs (tenant_id, sha256, object_key, size_bytes, last_used_at)
-             SELECT st.t, sha256(int8send(i)), 'k' || i, 1, now() - interval '30 days'
-             FROM {tenants} st CROSS JOIN generate_series(1, {files} + {UNREFERENCED_BLOBS}) i
-             WHERE i % {BLOB_FILE_EVERY} = 0 OR i > {files}"
-        ),
-        format!(
             "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, content_text,
-                                blob_sha256, content_sha256, size_bytes, created_by, modified_by)
+                                object_key, content_sha256, size_bytes, created_by, modified_by)
              SELECT st.t, '/kb/f' || (i % {FOLDERS}) || '/doc' || i || '.md', 'file', {root},
-                    CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN NULL ELSE 'x' END,
-                    CASE WHEN i % {BLOB_FILE_EVERY} = 0 THEN sha256(int8send(i)) END,
+                    CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN NULL ELSE 'x' END,
+                    CASE WHEN i % {OBJECT_FILE_EVERY} = 0 THEN 'k' || i END,
                     sha256('x'::bytea), 1, 's', 's'
              FROM {tenants} st CROSS JOIN generate_series(1, {files}) i"
         ),
@@ -111,10 +107,13 @@ fn seed_sql(tenants: &str, files: i64) -> Vec<String> {
              WHERE n.tenant_id {in_set} AND n.kind = 'file' AND n.path LIKE '%0.md'"
         ),
         format!(
-            "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
-                                    content_sha256, size_bytes, created_at)
-             SELECT c.tenant_id, c.id, c.node_id, c.acl_node_id, 'x'::bytea,
-                    sha256('x'::bytea), 1, now() - interval '30 days'
+            "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind,
+                                   content, object_key, content_sha256, size_bytes,
+                                   window_days, policy_node_id, updated_at)
+             SELECT c.tenant_id, c.id, c.node_id, n.path,
+                    regexp_replace(n.path, '/[^/]*$', ''), 'create',
+                    CASE WHEN n.object_key IS NULL THEN 'x'::bytea END, n.object_key,
+                    sha256('x'::bytea), 1, 30, n.acl_node_id, now() - interval '30 days'
              FROM changes c JOIN nodes n ON n.tenant_id = c.tenant_id AND n.id = c.node_id
              WHERE c.tenant_id {in_set} AND c.op = 'create' AND n.kind = 'file'
                AND c.id % 4 = 0"
@@ -145,11 +144,8 @@ async fn seeded() -> Seeded {
     for sql in seed_sql(TENANT, SEEDED_FILES) {
         app.owner_sql(&sql).await;
     }
-    app.owner_raw(
-        "ANALYZE nodes; ANALYZE changes; ANALYZE snapshots; ANALYZE blobs;
-         ANALYZE idempotency_keys;",
-    )
-    .await;
+    app.owner_raw("ANALYZE nodes; ANALYZE changes; ANALYZE versions; ANALYZE idempotency_keys;")
+        .await;
     let tenant = app.tenant_id().await;
     let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
     let (root, doc): (Uuid, Uuid) = sqlx::query_as(
@@ -173,7 +169,7 @@ struct Guard {
     /// The tenant's partition of each guarded table.
     partitions: Vec<String>,
     /// Partial indexes on those partitions: each holds a subset of the tenant's rows (links,
-    /// blob references, moves), so scanning the tenant's part of one is bounded by design.
+    /// object keys, moves), so scanning the tenant's part of one is bounded by design.
     partial_indexes: Vec<String>,
 }
 
@@ -520,16 +516,30 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
         })
         .await;
 
-    planner
-        .check("lock unreferenced blobs", LOCK_UNREFERENCED_SQL, |q| {
-            q.bind(tenant).bind(long_ago).bind(1_000_i64)
+    // Whether a node or a version still references a key: through the key indexes, not by
+    // reading every file or version of the tenant.
+    let plans = planner
+        .check("release object keys", RELEASE_KEYS_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec!["k10".to_owned(), "k20".to_owned()])
+                .bind(3_600.0_f64)
         })
         .await;
-    planner
-        .check("delete locked blobs", DELETE_LOCKED_SQL, |q| {
-            q.bind(tenant).bind(vec![vec![0_u8; 32]]).bind(long_ago)
-        })
-        .await;
+    let key_indexes: Vec<String> = planner
+        .guard
+        .partitions
+        .iter()
+        .filter(|partition| partition.starts_with("nodes") || partition.starts_with("versions"))
+        .map(|partition| format!("{partition}_{OBJECT_KEY_INDEX}"))
+        .collect();
+    for plan in &plans {
+        for index in &key_indexes {
+            assert!(
+                uses_index(plan, index),
+                "release does not use {index}:\n{plan:#}"
+            );
+        }
+    }
     planner
         .check("recall idempotency key", RECALL_SQL, |q| {
             q.bind(tenant)

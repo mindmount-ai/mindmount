@@ -51,3 +51,46 @@ pub async fn lock_paths(
         .db("lock_paths")?;
     Ok(())
 }
+
+/// What a two-integer advisory lock (`lock_class`) is taken on. Each class is the first
+/// integer of the lock, so a key and a folder with the same name never share a lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockClass {
+    /// An S3 object key: every transaction that adds or removes a reference to it.
+    Key = 1,
+    /// A folder whose history rows a transaction starts or ends.
+    Folder = 2,
+}
+
+/// `LOCK_IN_ORDER_SQL` for one class of exclusive locks: `unnest … WITH ORDINALITY` takes
+/// them in array order, which `lock_class` sorts.
+const LOCK_CLASS_IN_ORDER_SQL: &str =
+    "SELECT count(pg_advisory_xact_lock($1, hashtext($2 || ':' || t.name)))
+     FROM unnest($3::text[]) WITH ORDINALITY AS t(name, ord)";
+
+/// Takes a transaction-scoped exclusive advisory lock on each of `names` in `class`, in one
+/// statement. The names are sorted and deduplicated here, so every transaction that locks
+/// several takes them in one global order and cannot deadlock on them. The two-integer form
+/// `pg_advisory_xact_lock(class, hash)` is a key space that does not overlap the single-bigint
+/// path locks of `lock_paths`. Nothing to lock runs no statement.
+pub async fn lock_class(
+    conn: &mut PgConnection,
+    class: LockClass,
+    tenant: TenantId,
+    names: &[&str],
+) -> AppResult<()> {
+    let mut sorted: Vec<&str> = names.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(LOCK_CLASS_IN_ORDER_SQL)
+        .bind(class as i32)
+        .bind(tenant.to_string())
+        .bind(&sorted)
+        .execute(&mut *conn)
+        .await
+        .db("lock_class")?;
+    Ok(())
+}

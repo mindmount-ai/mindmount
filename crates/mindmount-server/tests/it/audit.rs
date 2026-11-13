@@ -4,9 +4,7 @@ use common::TestApp;
 use mindmount_proto::ids::{CarrierId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_server::auth::Caller;
-use mindmount_server::blobs::BlobKey;
 use mindmount_server::store::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
-use mindmount_server::store::blob_rows::claim_blob;
 use mindmount_server::store::ids::Sha256;
 
 #[tokio::test]
@@ -44,29 +42,4 @@ async fn records_changes() {
             .unwrap();
     assert_eq!((op.as_str(), actor.as_str()), ("create", "root"));
     assert_eq!(context["k"], "v");
-}
-
-#[tokio::test]
-async fn claiming_an_existing_hash_returns_the_existing_key() {
-    let app = TestApp::spawn().await;
-    let tenant = app.tenant_id().await;
-    let sha = Sha256::from_bytes([7; 32]);
-    let first = BlobKey::for_new_blob("p", tenant);
-    let second = BlobKey::for_new_blob("p", tenant);
-
-    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    assert_eq!(
-        claim_blob(&mut tx, tenant, &sha, &first, 10).await.unwrap(),
-        first
-    );
-    tx.commit().await.unwrap();
-
-    let mut tx = app.state.db.tenant_tx(tenant).await.unwrap();
-    assert_eq!(
-        claim_blob(&mut tx, tenant, &sha, &second, 10)
-            .await
-            .unwrap(),
-        first
-    );
-    tx.commit().await.unwrap();
 }

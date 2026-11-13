@@ -327,13 +327,11 @@ compresses full-page images in the write-ahead log.
    (env vars, IAM role / IRSA). Install the abort-incomplete-uploads lifecycle rule once:
    `mindmount-server migrate --database-url … --s3-lifecycle --config mindmount.toml`.
 
-4. **Background jobs** (blob sweeps) run inside `serve`. There are two:
-   `maintenance` (unreferenced-blob sweep, idempotency-key prune, every
-   `jobs.maintenance_interval_secs`, 5 min) and `orphan_sweep` (every
-   `jobs.orphan_sweep_interval_secs`, 6 h). Each instance checks every 30 s whether a job is
+4. **Background jobs** run inside `serve`: `maintenance` (idempotency-key prune, every
+   `jobs.maintenance_interval_secs`, 5 min). Each instance checks every 30 s whether a job is
    due; the last finish of each job is a row in the `job_runs` table, so the schedule is shared
    and survives restarts. A job runs on one instance at a time: the instance that runs it holds
-   that job's Job lock, a Postgres transaction-scoped advisory lock, for the whole run. The orphan-object sweep lists the bucket a page at a time.
+   that job's Job lock, a Postgres transaction-scoped advisory lock, for the whole run.
    `jobs.enabled = false` keeps one instance from running jobs; the others still do.
 
    The Job lock's transaction can end before the run does (the connection breaks, or a

@@ -235,6 +235,17 @@ async fn an_overwriting_move_replaces_the_file() {
 }
 
 #[tokio::test]
+async fn moving_over_a_large_file_queues_its_object() {
+    let app = TestApp::spawn().await;
+    crate::blobs::put_large(&app, "/big.bin", 1).await;
+    let key = crate::blobs::object_key(&app, "/big.bin").await;
+    app.root().seed_text("/small.md", "x").await;
+    assert_eq!(mv(&app, "/small.md", "/big.bin", true).await.status(), 200);
+    assert_eq!(text(&app.root(), "/big.bin").await, "x");
+    assert_eq!(crate::blobs::queued(&app).await, [key].into());
+}
+
+#[tokio::test]
 async fn all_or_nothing_when_part_of_the_subtree_is_read_only() {
     let app = TestApp::spawn().await;
     app.root().seed_text("/src/ok.md", "x").await;

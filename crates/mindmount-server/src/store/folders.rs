@@ -10,9 +10,11 @@ use super::access::{Access, Need, Target};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::LinkRow;
+use super::object_queue::{delete_grace, release_keys};
 use super::resolver::{FollowFinal, Resolved};
 use super::subtree::{SubtreeRow, in_subtree, subtree};
 use crate::app::AppState;
+use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
@@ -77,20 +79,26 @@ async fn links_into_from_outside(
         .collect())
 }
 
-async fn delete_subtree(conn: &mut PgConnection, tenant: TenantId, root: &FsPath) -> AppResult<()> {
+/// Deletes the subtree's rows; returns the S3 keys of the content they held.
+async fn delete_subtree(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    root: &FsPath,
+) -> AppResult<Vec<BlobKey>> {
     let (lower, upper) = root.descendant_bounds();
-    sqlx::query(concat!(
+    let keys: Vec<Option<BlobKey>> = sqlx::query_scalar(concat!(
         "DELETE FROM nodes WHERE tenant_id = $1 AND ",
-        in_subtree!("path")
+        in_subtree!("path"),
+        " RETURNING object_key"
     ))
     .bind(tenant)
     .bind(root.as_str())
     .bind(&lower)
     .bind(&upper)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await
     .db("delete_subtree")?;
-    Ok(())
+    Ok(keys.into_iter().flatten().collect())
 }
 
 /// `delete` for every deleted file or folder node, `unlink` for every removed link.
@@ -121,8 +129,8 @@ async fn record_folder_delete(
 
 /// Deletes the folder at `path` and everything under it in one transaction, all or nothing:
 /// the caller needs write access on every carrier in the subtree. Links elsewhere that point
-/// into it go with it. The caller must hold `fs:write` and have passed
-/// `check_requested_path`.
+/// into it go with it, and the content in S3 is released in the same transaction. The caller
+/// must hold `fs:write` and have passed `check_requested_path`.
 pub async fn delete_folder(
     state: &AppState,
     op: &Operation,
@@ -132,6 +140,7 @@ pub async fn delete_folder(
         path,
         follow: FollowFinal::No,
     };
+    let delete_grace = delete_grace(&state.config);
     with_locked_retry(
         state,
         op.tenant,
@@ -147,7 +156,9 @@ pub async fn delete_folder(
 
                 let outside_links =
                     links_into_from_outside(tx, op.tenant, &resolved.physical, &rows).await?;
-                delete_subtree(tx, op.tenant, &resolved.physical).await?;
+                let keys = delete_subtree(tx, op.tenant, &resolved.physical).await?;
+                let keys: Vec<&BlobKey> = keys.iter().collect();
+                release_keys(tx, op.tenant, &keys, delete_grace).await?;
                 record_folder_delete(tx, op.tenant, &op.ctx, &rows, &outside_links).await?;
                 let deleted = rows.iter().filter(|row| row.kind == NodeKind::File).count();
                 Ok(DeleteFolderResponse {

@@ -1,10 +1,11 @@
 use chrono::{DateTime, Utc};
-use mindmount_proto::ids::{CarrierId, ETag, NodeId, Version};
+use mindmount_proto::ids::{CarrierId, ChangeId, ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
 
+use crate::blobs::BlobKey;
 use crate::error::{AppResult, DbContext};
 use crate::store::access::Perm;
 use crate::store::ids::{Sha256, TenantId};
@@ -12,7 +13,7 @@ use crate::store::ids::{Sha256, TenantId};
 /// Every node column except `content`, plus the link target's path, carrier and kind.
 /// Content is fetched only when a file body is actually read.
 pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
-     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.blob_sha256, n.content_sha256, n.size_bytes, n.media_type, \
+     t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.object_key, n.content_sha256, n.size_bytes, n.media_type, \
      n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
 
 pub const NODE_FROM: &str =
@@ -43,8 +44,8 @@ pub struct NodeRow {
     pub carrier_id: CarrierId,
     /// The caller's key for the node, unique in the tenant; it moves with the node.
     pub external_key: Option<String>,
-    /// For a blob file, the digest naming its blob; `None` for inline content.
-    pub blob_sha256: Option<Sha256>,
+    /// For content in S3, the key of its object; `None` for inline content.
+    pub object_key: Option<BlobKey>,
     /// For a file, the SHA-256 of its content.
     pub content_sha256: Option<Sha256>,
     /// For a file, the content's length in bytes.
@@ -72,7 +73,7 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             traverse: row.try_get("traverse")?,
             carrier_id: row.try_get("acl_node_id")?,
             external_key: row.try_get("external_key")?,
-            blob_sha256: row.try_get("blob_sha256")?,
+            object_key: row.try_get("object_key")?,
             content_sha256: row.try_get("content_sha256")?,
             size_bytes: row.try_get("size_bytes")?,
             media_type: row.try_get("media_type")?,
@@ -247,17 +248,33 @@ pub async fn has_descendants(
         .db("has_descendants")
 }
 
-/// The node's current version, row-locked (`FOR UPDATE`) so that it cannot change before the
-/// transaction ends. Preconditions compare against it.
-pub(crate) async fn locked_version(
+/// A file row as a writer holds it: locked (`FOR UPDATE`) until the transaction ends, so
+/// none of these can change meanwhile.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct LockedFile {
+    /// The current version; preconditions compare against it.
+    pub version: Version,
+    /// The S3 object the content is in, which a write that replaces or deletes the content
+    /// releases.
+    pub object_key: Option<BlobKey>,
+    /// The file's newest version in its history, if any.
+    pub history_change_id: Option<ChangeId>,
+}
+
+/// Locks the file `id` and reads what a writer needs from it, in the one statement the write
+/// path runs anyway.
+pub(crate) async fn locked_file(
     conn: &mut PgConnection,
     tenant: TenantId,
     id: NodeId,
-) -> AppResult<Version> {
-    sqlx::query_scalar("SELECT version FROM nodes WHERE tenant_id = $1 AND id = $2 FOR UPDATE")
-        .bind(tenant)
-        .bind(id)
-        .fetch_one(&mut *conn)
-        .await
-        .db("locked_version")
+) -> AppResult<LockedFile> {
+    sqlx::query_as(
+        "SELECT version, object_key, history_change_id FROM nodes
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(tenant)
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await
+    .db("locked_file")
 }

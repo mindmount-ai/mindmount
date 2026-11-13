@@ -8,13 +8,15 @@ use sqlx::PgConnection;
 
 use super::access::{Access, Need};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
-use super::blob_rows::blob_object_key;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{LinkRow, NodeRow, delete_node, locked_version};
+use super::node::{LinkRow, NodeRow, delete_node, locked_file};
+use super::object_queue::release_keys;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
+use super::write::WriteSettings;
 use crate::app::AppState;
+use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
@@ -26,11 +28,11 @@ pub const READ_CONTENT_SQL: &str =
     "SELECT content_bytes, content_text FROM nodes WHERE tenant_id = $1 AND id = $2";
 
 /// The file's content when it is text, as opposed to its searchable text: by the read rule,
-/// `content_text` is the content only when `content_bytes` and `blob_sha256` are both `NULL`.
+/// `content_text` is the content only when `content_bytes` and `object_key` are both `NULL`.
 /// `NULL` for any other row, so text extracted from a document never passes as its content.
 /// Reads `n`, the `nodes` row.
 pub const TEXT_CONTENT_SQL: &str =
-    "CASE WHEN n.content_bytes IS NULL AND n.blob_sha256 IS NULL THEN n.content_text END";
+    "CASE WHEN n.content_bytes IS NULL AND n.object_key IS NULL THEN n.content_text END";
 
 /// A file's content kept in Postgres: the original bytes of a binary file, or the text of a
 /// text file.
@@ -49,11 +51,11 @@ impl InlineContent {
     }
 }
 
-/// The content of a file kept in Postgres (`blob_sha256` is `NULL`), by the read rule: a
-/// file's bytes are `content_bytes` if set, else the S3 blob if `blob_sha256` is set, else
+/// The content of a file kept in Postgres (`object_key` is `NULL`), by the read rule: a
+/// file's bytes are `content_bytes` if set, else the S3 object if `object_key` is set, else
 /// `content_text`. `content_text` is the file's searchable text, which is its content only
 /// when the other two are `NULL`; text extracted from a document never reaches a reader
-/// through here, because such a file always has `content_bytes` or a blob.
+/// through here, because such a file always has `content_bytes` or an object.
 pub async fn read_inline_content(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -81,7 +83,7 @@ pub async fn read_text(
     node: &NodeRow,
     max_blob_bytes: u64,
 ) -> AppResult<String> {
-    let Some(sha) = &node.blob_sha256 else {
+    let Some(key) = &node.object_key else {
         return match read_inline_content(conn, tenant, node.id).await? {
             InlineContent::Text(text) => Ok(text),
             InlineContent::Bytes(_) => Err(AppError::invalid_request("file is not UTF-8 text")),
@@ -92,10 +94,9 @@ pub async fn read_text(
             "files above {max_blob_bytes} bytes cannot be edited"
         )));
     }
-    let key = blob_object_key(conn, tenant, sha).await?;
     let bytes: Vec<u8> = state
         .blobs
-        .get(&key, None)
+        .get(key, None)
         .await?
         .map_ok(|chunk| chunk.to_vec())
         .try_concat()
@@ -112,7 +113,7 @@ pub async fn delete_file(
     path: &FsPath,
     precondition: Precondition,
 ) -> AppResult<()> {
-    let retention = state.config.jobs.idempotency_retention;
+    let settings = WriteSettings::from_config(&state.config);
     let target = LockPath {
         path,
         follow: FollowFinal::No,
@@ -125,7 +126,7 @@ pub async fn delete_file(
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 let mut access = op.access();
-                delete_and_remember(tx, op, &mut access, resolved, precondition, retention).await
+                delete_and_remember(tx, op, &mut access, resolved, precondition, &settings).await
             })
         },
     )
@@ -141,7 +142,7 @@ pub(crate) async fn delete_and_remember(
     access: &mut Access<'_>,
     resolved: &Resolved,
     precondition: Precondition,
-    retention: Duration,
+    settings: &WriteSettings,
 ) -> AppResult<()> {
     if resolved
         .node
@@ -154,9 +155,14 @@ pub(crate) async fn delete_and_remember(
     let (node, _) = access
         .check_existing_file(conn, resolved, Need::Write)
         .await?;
-    let version = locked_version(conn, op.tenant, node.id).await?;
-    precondition.check(Some((node.id, version)))?;
-    delete_file_locked(conn, op.tenant, &op.ctx, node, &resolved.physical).await?;
+    let locked = locked_file(conn, op.tenant, node.id).await?;
+    precondition.check(Some((node.id, locked.version)))?;
+    let deleted = DeletedFile {
+        node,
+        physical: &resolved.physical,
+        object_key: locked.object_key.as_ref(),
+    };
+    delete_file_locked(conn, op.tenant, &op.ctx, &deleted, settings.delete_grace).await?;
     remember(
         conn,
         op.tenant,
@@ -164,21 +170,36 @@ pub(crate) async fn delete_and_remember(
         KeyedOperation::Delete(&resolved.requested),
         KeyedOutcome::Deleted,
         None,
-        retention,
+        settings.idempotency_retention,
     )
     .await
 }
 
+/// A file a delete removes, as its caller locked it (`locked_file`).
+pub struct DeletedFile<'a> {
+    pub node: &'a NodeRow,
+    /// Where the file is stored, which the audit row names.
+    pub physical: &'a FsPath,
+    /// The S3 object its content is in, read under the row lock.
+    pub object_key: Option<&'a BlobKey>,
+}
+
 /// Deletes one file row and audits `delete`, plus `unlink` for every link that targeted it
-/// (the foreign-key cascade removes those links). The caller holds the path locks and has
-/// checked access and preconditions.
+/// (the foreign-key cascade removes those links). Content in S3 is released, queued after
+/// `delete_grace` once nothing references it. The caller holds the path locks and the row
+/// lock, and has checked access and preconditions.
 pub async fn delete_file_locked(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
-    node: &NodeRow,
-    physical: &FsPath,
+    deleted: &DeletedFile<'_>,
+    delete_grace: Duration,
 ) -> AppResult<()> {
+    let DeletedFile {
+        node,
+        physical,
+        object_key,
+    } = *deleted;
     let links: Vec<LinkRow> = sqlx::query_as(
         "SELECT id, path, acl_node_id FROM nodes WHERE tenant_id = $1 AND target_id = $2",
     )
@@ -188,7 +209,10 @@ pub async fn delete_file_locked(
     .await
     .db("delete_file_locked")?;
     delete_node(conn, tenant, node.id).await?;
-    let deleted = ChangeRecord::delete(
+    if let Some(key) = object_key {
+        release_keys(conn, tenant, &[key], delete_grace).await?;
+    }
+    let delete = ChangeRecord::delete(
         node.id,
         physical,
         node.carrier_id,
@@ -198,7 +222,7 @@ pub async fn delete_file_locked(
     let unlinked = links
         .iter()
         .map(|link| ChangeRecord::unlink(link.id, &link.path, link.carrier_id));
-    let records: Vec<ChangeRecord<'_>> = std::iter::once(deleted).chain(unlinked).collect();
+    let records: Vec<ChangeRecord<'_>> = std::iter::once(delete).chain(unlinked).collect();
     record_changes(conn, tenant, request, &records).await?;
     Ok(())
 }

@@ -171,21 +171,21 @@ fn violated_constraint(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error
         .unwrap_or_else(|| panic!("not a constraint violation: {error}"))
 }
 
-/// Inserts a node at `path` with the given storage columns as the table owner; `blob` is the
-/// SHA-256 of an existing blob row. Links point at `target`.
+/// Inserts a node at `path` with the given storage columns as the table owner; `key` is an
+/// S3 object key. Links point at `target`.
 async fn insert_with_storage(
     owner: &sqlx::PgPool,
     tenant: TenantId,
     root: Uuid,
     kind: &str,
     path: &str,
-    (text, bytes, blob): (Option<&str>, Option<&[u8]>, Option<&[u8]>),
+    (text, bytes, key): (Option<&str>, Option<&[u8]>, Option<&str>),
 ) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
     let is_file = kind == "file";
     let is_link = kind == "link";
     sqlx::query(
         "INSERT INTO nodes (tenant_id, path, kind, acl_node_id, target_id, traverse,
-                            content_text, content_bytes, blob_sha256, content_sha256,
+                            content_text, content_bytes, object_key, content_sha256,
                             size_bytes, created_by, modified_by)
          VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN $4 END, CASE WHEN $5 THEN true END,
                  $6, $7, $8, CASE WHEN $9 THEN sha256('a'::bytea) END,
@@ -198,7 +198,7 @@ async fn insert_with_storage(
     .bind(is_link)
     .bind(text)
     .bind(bytes)
-    .bind(blob)
+    .bind(key)
     .bind(is_file)
     .execute(owner)
     .await
@@ -210,18 +210,9 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
     let tenant = TenantId::new_v4();
     let root = insert_root(&db, tenant).await;
     let owner = owner_pool().await;
-    let blob: Vec<u8> = vec![7; 32];
-    sqlx::query(
-        "INSERT INTO blobs (tenant_id, sha256, object_key, size_bytes) VALUES ($1, $2, 'k', 1)",
-    )
-    .bind(tenant)
-    .bind(&blob)
-    .execute(&owner)
-    .await
-    .unwrap();
     let text = Some("a");
     let bytes = Some(b"\xff".as_slice());
-    let blob = Some(blob.as_slice());
+    let key = Some("k");
 
     // Postgres tests check constraints in name order, so a row breaking two names the first.
     let refused_files = [
@@ -231,16 +222,16 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
             "nodes_file_text_is_alone",
         ),
         (
-            "/text-and-blob",
-            (text, None, blob),
+            "/text-and-key",
+            (text, None, key),
             "nodes_file_text_is_alone",
         ),
         (
-            "/bytes-and-blob",
-            (None, bytes, blob),
+            "/bytes-and-key",
+            (None, bytes, key),
             "nodes_file_has_content",
         ),
-        ("/all-three", (text, bytes, blob), "nodes_file_has_content"),
+        ("/all-three", (text, bytes, key), "nodes_file_has_content"),
         ("/none", (None, None, None), "nodes_file_has_content"),
     ];
     for (path, storage, constraint) in refused_files {
@@ -250,7 +241,7 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
     let stored_files = [
         ("/text", (text, None, None)),
         ("/bytes", (None, bytes, None)),
-        ("/blob", (None, None, blob)),
+        ("/object", (None, None, key)),
     ];
     for (path, storage) in stored_files {
         insert_with_storage(&owner, tenant, root, "file", path, storage)
@@ -278,8 +269,8 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
         ),
         (
             "link",
-            "/link-bytes",
-            (None, bytes, None),
+            "/link-key",
+            (None, None, key),
             "nodes_link_has_no_content",
         ),
         (
@@ -301,44 +292,179 @@ async fn each_kind_holds_only_the_storage_columns_it_may() {
     }
 }
 
+/// The tables file history and the delete queue use, each partitioned and isolated by tenant.
+const HISTORY_TABLES: [&str; 4] = [
+    "versions",
+    "folder_versions",
+    "object_uploads",
+    "object_deletes",
+];
+const PARTITIONS: i64 = 32;
+
+/// Inserts a version as the table owner; `content` and `key` are its two content columns.
+async fn insert_version(
+    owner: &sqlx::PgPool,
+    tenant: TenantId,
+    root: Uuid,
+    change_id: i64,
+    kind: &str,
+    (content, key): (Option<&[u8]>, Option<&str>),
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
+                               object_key, window_days, policy_node_id, updated_at)
+         VALUES ($1, $2, $3, '/a.md', '/', $4, $5, $6, 30, $3, now())",
+    )
+    .bind(tenant)
+    .bind(change_id)
+    .bind(root)
+    .bind(kind)
+    .bind(content)
+    .bind(key)
+    .execute(owner)
+    .await
+}
+
+/// The definition of the `versions` check that `result` violated.
+async fn violated_version_check(
+    owner: &sqlx::PgPool,
+    result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>,
+) -> String {
+    let name = violated_constraint(result);
+    sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+         WHERE conrelid = 'versions'::regclass AND conname = $1",
+    )
+    .bind(&name)
+    .fetch_one(owner)
+    .await
+    .unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
 #[tokio::test]
-async fn a_snapshot_keeps_its_bytes_in_postgres_or_in_object_storage() {
+async fn the_history_schema_has_object_keys_and_no_blobs() {
     let db = Db::connect(&common::env().app_db_url, 4).await.unwrap();
     let tenant = TenantId::new_v4();
     let root = insert_root(&db, tenant).await;
     let owner = owner_pool().await;
-    let binary: &[u8] = &[0xff, 0x00];
+
+    let gone: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM unnest(ARRAY['blobs', 'snapshots']) AS name
+         WHERE to_regclass(name) IS NOT NULL",
+    )
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(gone, Vec::<String>::new(), "dropped tables");
+    let node_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT column_name::text FROM information_schema.columns
+         WHERE table_name = 'nodes' ORDER BY column_name",
+    )
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    for dropped in ["blob_sha256", "snapshots"] {
+        assert!(!node_columns.iter().any(|c| c == dropped), "{dropped}");
+    }
+    for added in [
+        "object_key",
+        "history_change_id",
+        "history",
+        "history_window_days",
+        "history_since",
+        "history_until",
+    ] {
+        assert!(node_columns.iter().any(|c| c == added), "{added}");
+    }
+
+    for table in HISTORY_TABLES {
+        let (secured, partitions): (bool, i64) = sqlx::query_as(
+            "SELECT c.relrowsecurity,
+                    (SELECT count(*) FROM pg_inherits WHERE inhparent = c.oid)
+             FROM pg_class c WHERE c.oid = to_regclass($1)",
+        )
+        .bind(table)
+        .fetch_one(&owner)
+        .await
+        .unwrap_or_else(|error| panic!("{table}: {error}"));
+        assert!(secured, "{table} has row-level security");
+        assert_eq!(partitions, PARTITIONS, "{table}");
+    }
+    let indexes: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT c.relname::text, i.indisunique FROM pg_index i
+         JOIN pg_class c ON c.oid = i.indexrelid
+         WHERE c.relname IN ('nodes_object_key', 'versions_object_key', 'versions_parent',
+                             'folder_versions_parent', 'folder_versions_open',
+                             'folder_versions_policy', 'folder_versions_expiry')
+         ORDER BY 1",
+    )
+    .fetch_all(&owner)
+    .await
+    .unwrap();
+    assert_eq!(
+        indexes,
+        [
+            ("folder_versions_expiry".to_owned(), false),
+            ("folder_versions_open".to_owned(), false),
+            ("folder_versions_parent".to_owned(), false),
+            ("folder_versions_policy".to_owned(), false),
+            ("nodes_object_key".to_owned(), false),
+            ("versions_object_key".to_owned(), false),
+            ("versions_parent".to_owned(), false),
+        ],
+        "a key may be named by many rows"
+    );
+
+    let delete_with_content =
+        insert_version(&owner, tenant, root, 1, "delete", (Some(b"x"), None)).await;
+    let check = violated_version_check(&owner, delete_with_content).await;
+    assert!(check.contains("(kind <> 'delete'"), "{check}");
+    let save_without_content = insert_version(&owner, tenant, root, 2, "save", (None, None)).await;
+    let check = violated_version_check(&owner, save_without_content).await;
+    assert!(check.contains("(kind = 'delete'"), "{check}");
+    for change_id in [3, 4] {
+        insert_version(
+            &owner,
+            tenant,
+            root,
+            change_id,
+            "save",
+            (None, Some("shared")),
+        )
+        .await
+        .expect("versions share a key");
+    }
+    for path in ["/one", "/two"] {
+        insert_with_storage(
+            &owner,
+            tenant,
+            root,
+            "file",
+            path,
+            (None, None, Some("shared")),
+        )
+        .await
+        .expect("nodes share a key");
+    }
     sqlx::query(
-        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content,
-                                content_sha256, size_bytes)
-         VALUES ($1, 1, $2, $2, $3, sha256($3), 2)",
+        "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
+         VALUES ($1, gen_random_uuid(), $2, 'purge', '/', $2, 't')",
     )
     .bind(tenant)
     .bind(root)
-    .bind(binary)
     .execute(&owner)
     .await
-    .expect("a snapshot holds any bytes");
-    let neither = sqlx::query(
-        "INSERT INTO snapshots (tenant_id, change_id, node_id, acl_node_id, content_sha256,
-                                size_bytes)
-         VALUES ($1, 2, $2, $2, sha256(''::bytea), 0)",
-    )
-    .bind(tenant)
-    .bind(root)
-    .execute(&owner)
-    .await;
-    assert_eq!(violated_constraint(neither), "snapshots_check");
+    .expect("a purge is a change");
 }
 
 /// The table, partition and column of every storage column (`nodes.content_text`,
-/// `nodes.content_bytes`, `snapshots.content`) whose compression is not lz4, and the number
+/// `nodes.content_bytes`, `versions.content`) whose compression is not lz4, and the number
 /// that is.
 async fn storage_column_compression(owner: &sqlx::PgPool) -> (Vec<String>, i64) {
     const STORAGE_COLUMNS: &str = "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
          WHERE c.relkind IN ('r', 'p')
            AND ((c.relname ~ '^nodes(_p\\d+)?$' AND a.attname IN ('content_text', 'content_bytes'))
-             OR (c.relname ~ '^snapshots(_p\\d+)?$' AND a.attname = 'content'))";
+             OR (c.relname ~ '^versions(_p\\d+)?$' AND a.attname = 'content'))";
     let not_lz4: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT c.relname || '.' || a.attname {STORAGE_COLUMNS} AND a.attcompression <> 'l'"
     )))
@@ -362,15 +488,15 @@ async fn storage_columns_are_lz4_compressed_in_every_partition() {
             .fetch_one(&owner)
             .await
             .unwrap();
-    let snapshot_partitions: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_inherits WHERE inhparent = 'snapshots'::regclass",
+    let version_partitions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_inherits WHERE inhparent = 'versions'::regclass",
     )
     .fetch_one(&owner)
     .await
     .unwrap();
     let (not_lz4, lz4) = storage_column_compression(&owner).await;
     assert_eq!(not_lz4, Vec::<String>::new());
-    assert_eq!(lz4, 2 * (partitions + 1) + snapshot_partitions + 1);
+    assert_eq!(lz4, 2 * (partitions + 1) + version_partitions + 1);
 }
 
 /// A job's finish is recorded by the app role with an upsert, which needs `INSERT` for the

@@ -27,7 +27,7 @@ use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve_targets};
 use crate::store::settings;
-use crate::store::write::{WriteKind, WriteRequest, write_and_remember};
+use crate::store::write::{WriteKind, WriteRequest, WriteSettings, write_and_remember};
 
 /// The only `if_none_match` a put takes: the file must not exist.
 const ANY_ETAG: &str = "*";
@@ -282,8 +282,8 @@ async fn run_put(
         precondition,
         kind: WriteKind::Replace,
     };
-    let retention = state.config.jobs.idempotency_retention;
-    let outcome = write_and_remember(conn, op, &write, resolved, retention).await?;
+    let settings = WriteSettings::from_config(&state.config);
+    let outcome = write_and_remember(conn, op, &write, resolved, &settings).await?;
     let entry = outcome.entry(&put.path);
     Ok(if outcome.created {
         ItemDone::Created(entry)
@@ -301,8 +301,8 @@ async fn run_delete(
     resolved: &Resolved,
 ) -> AppResult<ItemDone> {
     let precondition = if_match_precondition(delete.if_match.as_ref())?;
-    let retention = state.config.jobs.idempotency_retention;
-    delete_and_remember(conn, op, access, resolved, precondition, retention).await?;
+    let settings = WriteSettings::from_config(&state.config);
+    delete_and_remember(conn, op, access, resolved, precondition, &settings).await?;
     Ok(ItemDone::Deleted)
 }
 

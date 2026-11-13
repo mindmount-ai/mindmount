@@ -191,7 +191,6 @@ async fn small_binary_files_are_served_from_postgres() {
     assert_eq!(stored.bytes.as_deref(), Some(SMALL_BINARY.as_slice()));
     assert_eq!(stored.text, None);
     assert!(!stored.in_object_storage);
-    assert_eq!(common::count(&app, "SELECT count(*) FROM blobs").await, 0);
 
     let read = app.root().get_file("/b.bin").await;
     assert_eq!(read.status(), 200);

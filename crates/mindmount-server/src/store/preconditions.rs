@@ -20,11 +20,6 @@ pub enum Precondition {
 }
 
 impl Precondition {
-    /// Whether the write depends on the target's current state.
-    pub fn is_conditional(self) -> bool {
-        self != Self::None
-    }
-
     /// `IfVersion` when the request names a version; no condition otherwise.
     pub fn if_version(version: Option<Version>) -> Self {
         version.map_or(Self::None, Self::IfVersion)

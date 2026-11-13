@@ -6,15 +6,14 @@ use mindmount_proto::ids::Version;
 use mindmount_proto::wire::{
     CONTEXT_HEADER, EXTERNAL_KEY_HEADER, IDEMPOTENCY_KEY_HEADER, METADATA_HEADER,
 };
-use mindmount_server::blobs::{BlobKey, tenant_blob_prefix};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::{Actor, TestApp, count};
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use mindmount_proto::types::EntryMeta;
 use reqwest::Method;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 #[tokio::test]
 async fn creates_then_updates_with_versions_and_audit() {
@@ -181,32 +180,6 @@ async fn acl_is_enforced_and_files_keep_their_own_acl() {
         ErrorCode::NotFound,
     )
     .await;
-}
-
-#[tokio::test]
-async fn binary_content_is_stored_once_per_hash() {
-    let app = TestApp::spawn().await;
-    let bytes = vec![0xff_u8; 300_000];
-    for path in ["/bin/a.dat", "/bin/b.dat"] {
-        let response = app
-            .root()
-            .request(Method::PUT, &Actor::file_url(path))
-            .header("content-type", "application/octet-stream")
-            .body(bytes.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 201);
-    }
-    assert_eq!(count(&app, "SELECT count(*) FROM blobs").await, 1);
-    assert_eq!(
-        count(
-            &app,
-            "SELECT count(*) FROM nodes WHERE blob_sha256 IS NOT NULL"
-        )
-        .await,
-        2
-    );
 }
 
 #[tokio::test]
@@ -612,21 +585,6 @@ async fn a_write_with_an_if_none_match_tag_or_both_conditions_is_refused() {
 /// A body over the default inline limit, so it always goes to object storage.
 const BLOB_BODY: &[u8] = &[0xff; 256 * 1024 + 1];
 
-/// Every object stored under the app's tenant, however new.
-async fn stored_objects(app: &TestApp) -> Vec<BlobKey> {
-    let tenant = app.tenant_id().await;
-    let any_age = SystemTime::now() + Duration::from_secs(3_600);
-    app.state
-        .blobs
-        .list_older_than(
-            &tenant_blob_prefix(&app.state.config.blobs.prefix, tenant),
-            any_age,
-        )
-        .try_collect()
-        .await
-        .unwrap()
-}
-
 /// A blob-sized PUT refused by its precondition rolls back; its upload is deleted.
 #[tokio::test]
 async fn the_upload_of_a_refused_write_is_deleted() {
@@ -647,7 +605,7 @@ async fn the_upload_of_a_refused_write_is_deleted() {
     assert_eq!(refused.status(), 412);
 
     common::wait_until("the refused upload is deleted", async || {
-        stored_objects(&app).await.is_empty().then_some(())
+        common::bucket::objects(&app).await.is_empty().then_some(())
     })
     .await;
 }
@@ -678,7 +636,7 @@ async fn a_replayed_large_put_deletes_its_own_upload() {
     );
 
     common::wait_until("one object is left", async || {
-        (stored_objects(&app).await.len() == 1).then_some(())
+        (common::bucket::objects(&app).await.len() == 1).then_some(())
     })
     .await;
     let read = app.root().get_file("/x.bin").await;
@@ -751,7 +709,7 @@ async fn a_small_put_over_a_lowered_tenant_limit_lands_in_s3() {
             .await
             .in_object_storage
     );
-    assert_eq!(stored_objects(&app).await.len(), 1);
+    assert_eq!(common::bucket::objects(&app).await.len(), 1);
 }
 
 /// A `PUT` without a length is refused before its body is read: the answer comes while the

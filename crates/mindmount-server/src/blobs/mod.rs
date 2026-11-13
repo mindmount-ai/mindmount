@@ -1,7 +1,7 @@
 mod s3;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -13,19 +13,17 @@ use crate::error::AppError;
 use crate::store::ids::TenantId;
 pub use s3::S3BlobStore;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// An S3 object's key, as `nodes.object_key` and `versions.object_key` store it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, sqlx::Type)]
+#[sqlx(transparent)]
 pub struct BlobKey(String);
 
-/// Where a tenant's blob objects live (no trailing slash): the orphan sweep lists it.
-pub fn tenant_blob_prefix(prefix: &str, tenant: TenantId) -> String {
-    format!("{prefix}/tenants/{tenant}/blobs")
-}
-
 impl BlobKey {
-    /// A fresh random key, in object storage's canonical form, so the key a listing returns
-    /// is the key stored. Content is addressed by the `blobs` table, not by the key.
+    /// A fresh random key under the tenant's prefix, in object storage's canonical form, so
+    /// the key a listing returns is the key stored. Every upload gets its own: content is never
+    /// shared by hash.
     pub fn for_new_blob(prefix: &str, tenant: TenantId) -> Self {
-        let raw = format!("{}/{}", tenant_blob_prefix(prefix, tenant), Uuid::new_v4());
+        let raw = format!("{prefix}/tenants/{tenant}/blobs/{}", Uuid::new_v4());
         Self(object_store::path::Path::from(raw).to_string())
     }
 
@@ -35,12 +33,6 @@ impl BlobKey {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// The key as object storage names it: empty segments dropped, reserved characters
-    /// percent-encoded. Listings return this form.
-    pub fn canonical(&self) -> String {
-        object_store::path::Path::from(self.0.as_str()).to_string()
     }
 }
 
@@ -68,7 +60,6 @@ impl From<BlobError> for AppError {
 }
 
 pub type ByteStream = BoxStream<'static, Result<Bytes, BlobError>>;
-pub type BlobKeyStream = BoxStream<'static, Result<BlobKey, BlobError>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
@@ -95,9 +86,6 @@ pub trait BlobStore: Send + Sync {
     async fn head(&self, key: &BlobKey) -> Result<Option<BlobMeta>, BlobError>;
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
     async fn presign_get(&self, key: &BlobKey, ttl: Duration) -> Result<String, BlobError>;
-    /// Keys under `prefix` (no trailing slash) last modified before `older_than`, as a stream:
-    /// a bucket can hold more keys than fit in memory, so the caller consumes them as listed.
-    fn list_older_than(&self, prefix: &str, older_than: SystemTime) -> BlobKeyStream;
 }
 
 pub fn build_blob_store(
@@ -116,24 +104,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stored_and_listed_keys_agree_for_every_valid_prefix() {
+    fn new_keys_are_canonical_and_under_the_tenant_prefix() {
         let tenant = TenantId::new_v4();
         for prefix in ["mindmount", "a/b.c/d_e-1"] {
             let key = BlobKey::for_new_blob(prefix, tenant);
-            assert_eq!(key.canonical(), key.as_str(), "{prefix}");
-            let listed_prefix =
-                object_store::path::Path::from(tenant_blob_prefix(prefix, tenant)).to_string();
+            let canonical = object_store::path::Path::from(key.as_str()).to_string();
+            assert_eq!(canonical, key.as_str(), "{prefix}");
+            let tenant_prefix = format!("{prefix}/tenants/{tenant}/blobs/");
             assert!(
-                key.as_str().starts_with(&format!("{listed_prefix}/")),
-                "{prefix}: {key:?} is not under {listed_prefix}"
+                key.as_str().starts_with(&tenant_prefix),
+                "{prefix}: {key:?} is not under {tenant_prefix}"
             );
+            assert_ne!(key, BlobKey::for_new_blob(prefix, tenant), "{prefix}");
         }
-    }
-
-    #[test]
-    fn a_stored_key_is_compared_in_canonical_form() {
-        let raw = BlobKey::from_stored("mindmount//tenants/t/blobs/k".to_owned());
-        assert_eq!(raw.canonical(), "mindmount/tenants/t/blobs/k");
     }
 
     #[test]

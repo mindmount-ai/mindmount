@@ -289,7 +289,7 @@ mod tests {
             traverse: None,
             carrier_id,
             external_key: None,
-            blob_sha256: None,
+            object_key: None,
             content_sha256: None,
             size_bytes: None,
             media_type: None,
