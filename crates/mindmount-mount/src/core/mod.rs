@@ -9,6 +9,8 @@ mod namespace;
 mod own_changes;
 mod prefetcher;
 mod read;
+#[allow(dead_code, reason = "wired into lookup in the next commit")]
+mod recent_listings;
 mod rename_gate;
 mod rename_plan;
 mod shutdown;
@@ -23,6 +25,7 @@ use group_commit::GroupCommit;
 use listings::LastListings;
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
+use recent_listings::RecentListings;
 use rename_gate::{PathPass, RenameGate};
 pub use shutdown::ShutdownReport;
 use tables::{HandleTable, Inodes, Metadata};
@@ -97,6 +100,9 @@ pub(crate) struct Inner {
     pub group_commit: GroupCommit,
     /// Spec "The queue in the mount's view": what `rmdir` answers locally from.
     pub listings: LastListings,
+    /// Spec "Folder prefetch": recent folder listings and lookup-miss counts.
+    #[allow(dead_code, reason = "wired into lookup in the next commit")]
+    pub recent_listings: RecentListings,
 }
 
 /// What a failed request says about the path's metadata record.
@@ -181,6 +187,7 @@ impl MountCore {
             renames: RenameGate::default(),
             group_commit: GroupCommit::default(),
             listings: LastListings::default(),
+            recent_listings: RecentListings::new(config.metadata_freshness),
             config,
         };
         Ok(Self {
