@@ -40,7 +40,9 @@ fn with_stdin(args: &[&str], stdin: &'static [u8]) -> Case {
 #[tokio::test]
 async fn every_command_runs_in_text_and_json() {
     let fs = Fs::open().await;
-    fs.run(&["anchor", "set", "/w"]).await.assert_success();
+    fs.run(&["anchor", "set", "/w", "--history", "on"])
+        .await
+        .assert_success();
     fs.run_stdin(&["put", "-", "/w/a.md"], b"needle one\n")
         .await
         .assert_success();
@@ -66,7 +68,7 @@ async fn every_command_runs_in_text_and_json() {
         case(&["lookup", "--id", &node_id], Records),
         case(&["grep", "needle", "/w"], Records),
         case(&["glob", "**/*.md", "/w"], Records),
-        case(&["log", "-r", "/w"], Records),
+        case(&["history", "-r", "/w"], Records),
         case(&["mv", "/w/{m}.md", "/w/{m}-moved.md"], Records),
         case(&["rm", "/w/{m}-moved.md"], Empty),
         with_stdin(&["put", "-", "/rr-{m}/a.md"], b"x"),
@@ -77,8 +79,12 @@ async fn every_command_runs_in_text_and_json() {
         case(&["acl", "get", "/w/acl-{m}"], Records),
         case(&["acl", "clear", "/w/acl-{m}"], Empty),
         case(&["acl", "readable"], Records),
-        case(&["anchor", "set", "/w/inherit-{m}"], Records),
+        case(
+            &["anchor", "set", "/w/inherit-{m}", "--history", "inherit"],
+            Records,
+        ),
         case(&["anchor", "rm", "/w/inherit-{m}"], Empty),
+        case(&["anchor", "ls", "/w"], Records),
         case(&["settings", "set", "inline_max_bytes=4096"], Records),
         case(&["settings", "get"], Records),
     ];

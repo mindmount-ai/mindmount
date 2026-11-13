@@ -55,7 +55,7 @@ async fn every_existing_command_prints_json_with_the_flag() {
         .json();
     assert_eq!(glob["paths"][0], "/j/a.md");
     let log = fs
-        .run(&["--json", "log", "/j/a.md"])
+        .run(&["--json", "history", "-r", "/j"])
         .await
         .assert_success()
         .json();

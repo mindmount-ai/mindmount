@@ -13,6 +13,7 @@ base64.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+similar = "3.2.1"
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true, features = ["io"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }

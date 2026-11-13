@@ -1,6 +1,6 @@
 use mindmount_proto::api::{
-    AclResponse, CreateLinkRequest, PutAnchorRequest, ReadableIdsResponse, SetAclRequest,
-    TenantSettings,
+    AclResponse, CreateLinkRequest, HistorySetting, PutAnchorRequest, ReadableIdsResponse,
+    SetAclRequest, TenantSettings,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::ETag;
@@ -54,9 +54,20 @@ impl Client {
         self.delete_by_path(routes::ACL, path).await
     }
 
-    /// Makes `request.path` an anchor. Sent once.
-    pub async fn put_anchor(&self, request: &PutAnchorRequest) -> Result<EntryMeta> {
-        let builder = self.request(Method::PUT, routes::ANCHORS).json(request);
+    /// Makes `path` an anchor with the given history policy (`None` inherits it); `window_days`
+    /// only with `On`. Sent once.
+    pub async fn put_anchor(
+        &self,
+        path: &FsPath,
+        history: Option<HistorySetting>,
+        window_days: Option<u16>,
+    ) -> Result<EntryMeta> {
+        let request = PutAnchorRequest {
+            path: path.clone(),
+            history,
+            window_days,
+        };
+        let builder = self.request(Method::PUT, routes::ANCHORS).json(&request);
         self.json(builder, Call::metadata(Retry::No)).await
     }
 

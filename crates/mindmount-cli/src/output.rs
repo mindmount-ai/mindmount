@@ -186,6 +186,18 @@ impl std::fmt::Display for Reported {
 
 impl std::error::Error for Reported {}
 
+/// `diff` found a difference: exit 1, nothing more to print.
+#[derive(Debug)]
+pub struct Differs;
+
+impl std::fmt::Display for Differs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the files differ")
+    }
+}
+
+impl std::error::Error for Differs {}
+
 /// Stdout was closed by its reader (`mindmount ls / | head -1`). Like Unix tools, the command
 /// stops there and exits 0 without a message. Only stdout counts: a failed stderr write stays
 /// an error.

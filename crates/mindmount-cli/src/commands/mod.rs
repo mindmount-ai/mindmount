@@ -49,6 +49,13 @@ impl ApiCommand {
     }
 }
 
+impl ApiCommand {
+    /// Only `diff` separates "different" (exit 1) from "failed" (exit 2).
+    pub fn uses_diff_exit_codes(&self) -> bool {
+        matches!(self, Self::History(HistoryCommand::Diff { .. }))
+    }
+}
+
 impl Respond for ApiCommand {
     async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()> {
         match self {

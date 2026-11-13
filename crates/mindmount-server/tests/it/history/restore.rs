@@ -963,7 +963,7 @@ async fn a_link_anchor_folder_or_unversioned_file_on_a_needed_path_refuses_the_w
     }
     app.link("/docs/a.md", "/x.md", false).await;
     invariant::check(&app, None).await;
-    app.anchor("/docs/b.md").await;
+    app.anchor("/docs/b.md", None).await;
     invariant::check(&app, None).await;
     app.link("/docs/c.md/inner", "/x.md", false).await;
     invariant::check(&app, None).await;
@@ -1103,7 +1103,7 @@ async fn links_and_anchors_are_never_touched() {
     invariant::check(&app, None).await;
     app.link("/docs/l", "/x.md", false).await;
     invariant::check(&app, None).await;
-    app.anchor("/docs/anchored").await;
+    app.anchor("/docs/anchored", None).await;
     invariant::check(&app, None).await;
     app.restrict("/docs/team", "alice").await;
     invariant::check(&app, None).await;

@@ -5,8 +5,8 @@ use crate::common;
 use common::{TestApp, p};
 use mindmount_client::{Auth, Client};
 use mindmount_proto::api::{
-    AclEntry, CreateLinkRequest, LookupRequest, PrincipalType, PutAnchorRequest, SetAclRequest,
-    SetMetadataRequest, TenantSettings,
+    AclEntry, CreateLinkRequest, LookupRequest, PrincipalType, SetAclRequest, SetMetadataRequest,
+    TenantSettings,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::types::NodeKind;
@@ -147,14 +147,7 @@ async fn anchors_and_links_round_trip() {
     let app = TestApp::spawn().await;
     let fs = root(&app);
     fs.put(&p("/target/a.md"), "x", None).await.unwrap();
-    let anchor = fs
-        .put_anchor(&PutAnchorRequest {
-            path: p("/kept"),
-            history: None,
-            window_days: None,
-        })
-        .await
-        .unwrap();
+    let anchor = fs.put_anchor(&p("/kept"), None, None).await.unwrap();
     assert!(!anchor.implicit);
     let link = fs
         .create_link(&CreateLinkRequest {

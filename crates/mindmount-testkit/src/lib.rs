@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use mindmount_client::{Auth, Client};
 use mindmount_proto::api::{
-    AclEntry, CreateLinkRequest, PrincipalType, PutAnchorRequest, SetAclRequest,
+    AclEntry, CreateLinkRequest, HistorySetting, PrincipalType, SetAclRequest,
 };
 use mindmount_proto::path::FsPath;
 use mindmount_server::app::{AppState, build_state, serve_metrics_on, serve_on};
@@ -444,15 +444,11 @@ impl TestServer {
             .unwrap_or_else(|error| panic!("link {path} -> {target}: {error}"));
     }
 
-    /// Anchors `path` as root.
-    pub async fn anchor(&self, path: &str) {
-        let request = PutAnchorRequest {
-            path: p(path),
-            history: None,
-            window_days: None,
-        };
+    /// Anchors `path` as root with the given history policy (`None` inherits it, which resets
+    /// an anchor that was `on`).
+    pub async fn anchor(&self, path: &str, history: Option<HistorySetting>) {
         self.client()
-            .put_anchor(&request)
+            .put_anchor(&p(path), history, None)
             .await
             .unwrap_or_else(|error| panic!("anchor {path}: {error}"));
     }

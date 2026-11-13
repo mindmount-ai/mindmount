@@ -119,7 +119,9 @@ async fn ln_creates_and_deletes_a_link() {
 #[tokio::test]
 async fn anchor_rm_names_the_removed_anchor() {
     let fs = Fs::open().await;
-    fs.run(&["anchor", "set", "/n"]).await.assert_success();
+    fs.run(&["anchor", "set", "/n", "--history", "off"])
+        .await
+        .assert_success();
     let removed = fs
         .run(&["--json", "anchor", "rm", "/n"])
         .await

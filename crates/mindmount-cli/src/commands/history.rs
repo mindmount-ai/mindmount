@@ -1,33 +1,300 @@
 use std::io::{self, Write};
 
 use clap::Subcommand;
-use mindmount_client::Client;
-use mindmount_proto::api::ChangesResponse;
+use mindmount_client::{Client, VersionsTarget};
+use mindmount_proto::api::{
+    ChangesResponse, PastEntry, PastListResponse, RestoreRequest, RestoreResponse, VersionsResponse,
+};
+use mindmount_proto::error::ErrorCode;
+use mindmount_proto::ids::{ChangeId, ETag};
 use mindmount_proto::path::FsPath;
+use mindmount_proto::types::NodeKind;
+use mindmount_proto::wire::At;
+use serde::Serialize;
 
 use super::Respond;
-use crate::output::{Escaped, Printer, Text};
+use super::cat::CatFile;
+use crate::output::{Differs, Escaped, Printer, Text, stdout_error};
 
 #[derive(Subcommand)]
 pub enum HistoryCommand {
-    /// Show the change log.
-    Log {
+    /// A file's versions, following renames; a folder's change log (or with -r, the log of
+    /// everything below it).
+    History {
         path: FsPath,
         #[arg(short = 'r')]
         recursive: bool,
         #[arg(short = 'n', default_value_t = 50)]
         limit: usize,
     },
+    /// Print a file as it was at a moment, or list a folder as it was.
+    Show {
+        path: FsPath,
+        /// A change id or an RFC 3339 time.
+        #[arg(long)]
+        at: At,
+    },
+    /// Compare a file at a moment with its later self (default: now). Exit 0 same, 1 differ,
+    /// 2 error.
+    Diff {
+        path: FsPath,
+        #[arg(long)]
+        at: At,
+        /// The later moment (a change id or an RFC 3339 time); default: the file now.
+        #[arg(long)]
+        to: Option<At>,
+    },
+    /// Write what was at a path at a moment back, as new versions.
+    Restore {
+        path: FsPath,
+        #[arg(long)]
+        at: At,
+        /// Restore to this path instead (default: the same path).
+        #[arg(long)]
+        to: Option<FsPath>,
+        /// Replace a file that is there now; for a file only.
+        #[arg(long)]
+        overwrite: bool,
+        /// Only while the file at the destination is at this ETag.
+        #[arg(long, conflicts_with = "if_unchanged_since")]
+        if_match: Option<String>,
+        /// Only while nothing at the destination changed after this change.
+        #[arg(long)]
+        if_unchanged_since: Option<i64>,
+    },
+}
+
+/// What `diff` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffOutcome {
+    Same,
+    Differ,
 }
 
 impl Respond for HistoryCommand {
     async fn respond(self, client: &Client, printer: &Printer) -> anyhow::Result<()> {
         match self {
-            Self::Log {
+            Self::History {
                 path,
                 recursive,
                 limit,
-            } => printer.print(&client.changes(&path, recursive, Some(limit)).await?),
+            } => history(client, printer, &path, recursive, limit).await,
+            Self::Show { path, at } => show(client, printer, &path, at).await,
+            Self::Diff { path, at, to } => match diff(client, printer, &path, at, to).await? {
+                DiffOutcome::Same => Ok(()),
+                DiffOutcome::Differ => Err(Differs.into()),
+            },
+            Self::Restore {
+                path,
+                at,
+                to,
+                overwrite,
+                if_match,
+                if_unchanged_since,
+            } => {
+                let request = RestoreRequest {
+                    path,
+                    at,
+                    to,
+                    overwrite,
+                    if_match: if_match.map(ETag::from),
+                    if_unchanged_since: if_unchanged_since.map(ChangeId::new),
+                };
+                printer.print(&client.restore(&request).await?)
+            }
+        }
+    }
+}
+
+/// A file answers with its versions; a folder (or a path with none) with its change log.
+async fn history(
+    client: &Client,
+    printer: &Printer,
+    path: &FsPath,
+    recursive: bool,
+    limit: usize,
+) -> anyhow::Result<()> {
+    if !recursive {
+        match client
+            .versions(&VersionsTarget::Path(path.clone()), None, Some(limit))
+            .await
+        {
+            Ok(versions) => return printer.print(&versions),
+            Err(error)
+                if matches!(
+                    error.code(),
+                    Some(ErrorCode::NotFound | ErrorCode::IsADirectory)
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    printer.print(&client.changes(path, recursive, Some(limit)).await?)
+}
+
+async fn show(client: &Client, printer: &Printer, path: &FsPath, at: At) -> anyhow::Result<()> {
+    if client.stat_at(path, at).await?.kind == NodeKind::Dir {
+        let entries = client.list_all_at(path, at).await?;
+        return printer.print(&PastListResponse {
+            entries,
+            next_cursor: None,
+        });
+    }
+    let bytes = client.get_file_at(path, at).await?;
+    if printer.is_json() {
+        return printer.print_json(&CatFile::new(path.clone(), None, None, &bytes));
+    }
+    io::stdout()
+        .lock()
+        .write_all(&bytes)
+        .map_err(stdout_error)?;
+    Ok(())
+}
+
+async fn diff(
+    client: &Client,
+    printer: &Printer,
+    path: &FsPath,
+    at: At,
+    to: Option<At>,
+) -> anyhow::Result<DiffOutcome> {
+    let before = client.get_file_at(path, at).await?;
+    let after = match to {
+        Some(to) => client.get_file_at(path, to).await?,
+        None => client.read(path).await?,
+    };
+    let report = DiffReport::compare(path, at, to, &before, &after);
+    printer.print(&report)?;
+    Ok(if report.differs {
+        DiffOutcome::Differ
+    } else {
+        DiffOutcome::Same
+    })
+}
+
+/// How a file compares with its later self. Binary is the upload rule: not UTF-8, or a NUL.
+#[derive(Debug, Serialize)]
+pub struct DiffReport {
+    pub path: FsPath,
+    pub from: String,
+    pub to: String,
+    pub differs: bool,
+    pub binary: bool,
+    /// The unified diff; absent when the files are the same or binary.
+    pub diff: Option<String>,
+}
+
+const NOW: &str = "now";
+
+fn as_text(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+}
+
+impl DiffReport {
+    fn compare(path: &FsPath, at: At, to: Option<At>, before: &[u8], after: &[u8]) -> Self {
+        let from = at.to_string();
+        let to = to.map_or_else(|| NOW.to_owned(), |to| to.to_string());
+        let differs = before != after;
+        let texts = as_text(before).zip(as_text(after));
+        let diff = texts.filter(|_| differs).map(|(before, after)| {
+            // `a/w/x.md`, not `a//w/x.md`: the path's own slash separates.
+            let name = path.as_str().trim_start_matches('/');
+            similar::TextDiff::from_lines(before, after)
+                .unified_diff()
+                .header(&format!("a/{name}@{from}"), &format!("b/{name}@{to}"))
+                .to_string()
+        });
+        Self {
+            path: path.clone(),
+            from,
+            to,
+            differs,
+            binary: texts.is_none(),
+            diff,
+        }
+    }
+}
+
+impl Text for DiffReport {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        if let Some(diff) = &self.diff {
+            return out.write_all(diff.as_bytes());
+        }
+        if self.differs {
+            let name = self.path.as_str().trim_start_matches('/');
+            writeln!(
+                out,
+                "binary files differ: a/{name}@{} b/{name}@{}",
+                self.from, self.to
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn shown(path: &FsPath) -> Escaped<'_> {
+    Escaped(path.as_str())
+}
+
+impl Text for RestoreResponse {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        for (label, paths) in [
+            ("written", &self.written),
+            ("returned", &self.returned),
+            ("deleted", &self.deleted),
+        ] {
+            for path in paths {
+                writeln!(out, "{label}\t{}", shown(path))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Text for PastListResponse {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        for entry in &self.entries {
+            let size = entry.size_bytes.map_or("-".into(), |s| s.to_string());
+            writeln!(
+                out,
+                "{}\t{size}\t{}",
+                entry.kind,
+                Escaped(entry_name(entry))
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn entry_name(entry: &PastEntry) -> &str {
+    entry.path.name()
+}
+
+// A page is capped by the server, so a bigger `-n` still gets the cap.
+const VERSIONS_NOTICE: &str = "more versions exist; raise -n (the server caps a page)";
+
+impl Text for VersionsResponse {
+    fn text(&self, out: &mut dyn Write) -> io::Result<()> {
+        for version in &self.versions {
+            let size = version.size_bytes.map_or("-".into(), |s| s.to_string());
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{size}\t{}",
+                version.change_id,
+                version.created_at.to_rfc3339(),
+                Escaped(version.actor.as_str()),
+                version.kind,
+                shown(&version.path)
+            )?;
+        }
+        Ok(())
+    }
+
+    fn notices(&self) -> Vec<String> {
+        match self.next_cursor {
+            Some(_) => vec![VERSIONS_NOTICE.to_owned()],
+            None => Vec::new(),
         }
     }
 }
@@ -102,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn log_prints_time_actor_op_and_path_or_redacted() {
+    fn history_prints_time_actor_op_and_path_or_redacted() {
         let log = ChangesResponse {
             changes: vec![
                 change("ann", ChangeOp::Write, Some("/w/a.md")),
@@ -117,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn log_says_on_stderr_when_more_changes_exist() {
+    fn history_says_on_stderr_when_more_changes_exist() {
         let page = |next_cursor| ChangesResponse {
             changes: vec![],
             next_cursor,
@@ -132,7 +399,7 @@ mod tests {
     #[test]
     fn history_commands_keep_their_json_contract() {
         assert_json_round_trip::<ChangesResponse>(
-            "log",
+            "history",
             json!({
                 "changes": [{
                     "id": 9, "operation_id": ID_1, "node_id": ID_2, "op": "move",
