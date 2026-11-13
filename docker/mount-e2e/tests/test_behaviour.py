@@ -13,8 +13,8 @@ import urllib.error
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      delta, editor_save, errors_of, get, put, requests_of, sync_mount, wait_until,
-                      batch_put)
+                      delta, editor_save, errors_of, get, put, requests_of, sync_mount, toxiproxy,
+                      wait_until, batch_put)
 
 MIB = 1024 * 1024
 
@@ -228,6 +228,54 @@ def test_folder_move_rm_r_and_mkdir_p(folder):
     sh(f"mkdir -p {MOUNT_A}{folder}/p/q && echo z > {MOUNT_A}{folder}/p/q/z")
     sync_mount(MOUNT_A)
     assert get(f"{folder}/p/q/z") == b"z\n"
+
+
+# Long enough that a listing is still in flight when the unlink beside it runs.
+LISTING_LATENCY_MS = 400
+UNLINK_DELAY_SECONDS = 0.1
+
+
+def test_npm_moves_a_package_aside_and_removes_it(folder):
+    """npm's reify: package files written and closed (no sync), the package folder renamed to
+    `.<name>-<random>`, then removed with `rm -r` while other files in it are removed. A
+    listing in the moved folder answered after an unlink beside it keeps its names, so the
+    removal leaves nothing behind and the same rename works again."""
+    pkg = f"{MOUNT_A}{folder}/node_modules/pkg"
+    os.makedirs(f"{pkg}/test")
+    names = [f"t{i}.js" for i in range(5)]
+    for name in ["index.js"] + [f"test/{n}" for n in names]:
+        with open(f"{pkg}/{name}", "w") as f:
+            f.write(name)
+    aside = f"{MOUNT_A}{folder}/node_modules/.pkg-x"
+    os.rename(pkg, aside)
+    os.stat(f"{aside}/index.js")
+    os.stat(f"{aside}/test")
+    unlinked = threading.Timer(UNLINK_DELAY_SECONDS, os.unlink, [f"{aside}/index.js"])
+    toxiproxy("POST", "/proxies/mindmount/toxics",
+              {"name": "slow-listing", "type": "latency",
+               "attributes": {"latency": LISTING_LATENCY_MS}})
+    try:
+        unlinked.start()
+        listed = sorted(os.listdir(f"{aside}/test"))
+        unlinked.join()
+    finally:
+        toxiproxy("DELETE", "/proxies/mindmount/toxics/slow-listing")
+    assert listed == names
+    sh(f"rm -r {aside}")
+    assert not os.path.exists(aside)
+    # npm's next install: the new version moved aside under the same name.
+    os.makedirs(pkg)
+    with open(f"{pkg}/index.js", "w") as f:
+        f.write("v2")
+    os.rename(pkg, aside)
+    sync_mount(MOUNT_A)
+    assert get(f"{folder}/node_modules/.pkg-x/index.js") == b"v2"
+    for name in names:
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            get(f"{folder}/node_modules/.pkg-x/test/{name}")
+        assert missing.value.code == 404
+    assert os.listdir(f"{MOUNT_A}{folder}/node_modules") == [".pkg-x"]
+    assert folder not in errors_of(MOUNT_A)
 
 
 def test_cache_folders_are_rejected(folder):

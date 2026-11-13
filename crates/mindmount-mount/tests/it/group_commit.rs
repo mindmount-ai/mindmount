@@ -1650,3 +1650,57 @@ async fn a_renamed_folder_shows_the_time_of_the_rename() {
     let moved = h.core.getattr(made.ino).await.unwrap().attr.mtime;
     assert!(moved > made.mtime, "{moved:?} vs {:?}", made.mtime);
 }
+
+/// Spec "The queue in the mount's view": a listing drops a name only when this mount removed
+/// that name (or moved a folder above it) after the listing was asked for. npm moves a
+/// package folder aside and then removes it with `rm -r`: an unlink elsewhere in the moved
+/// folder while one of its folders is being listed must not hide that folder's files, or
+/// `rm -r` leaves them on the server and its `rmdir` fails with `ENOTEMPTY`.
+#[tokio::test]
+async fn a_listing_in_a_moved_folder_keeps_its_names_while_a_file_beside_it_is_removed() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    for path in ["/pkg/test/a", "/pkg/test/b", "/pkg/index.js"] {
+        h.put(path, "x").await;
+    }
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.ino("/pkg").await;
+    h.core
+        .rename(root, "pkg", root, ".pkg-x", false)
+        .await
+        .unwrap();
+    let moved = h.ino("/.pkg-x").await;
+    h.ino("/.pkg-x/index.js").await;
+    let test = h.ino("/.pkg-x/test").await;
+    let before = h.counts();
+    proxy.set(Mode::Hold);
+    let core = h.core.clone();
+    let listing = tokio::spawn(async move { core.opendir(test).await });
+    common::wait_until("the listing is sent", || {
+        h.counts().since(&before)[RequestKind::List] == 1
+    })
+    .await;
+    h.core.unlink(moved, "index.js").await.unwrap();
+    proxy.set(Mode::Pass);
+    let fh = listing.await.unwrap().unwrap();
+    let names: Vec<String> = h
+        .core
+        .readdir(fh, 0)
+        .unwrap()
+        .into_iter()
+        .map(|item| item.name)
+        .collect();
+    h.core.releasedir(fh);
+    assert_eq!(names, [".", "..", "a", "b"]);
+    for name in ["a", "b"] {
+        h.core.unlink(test, name).await.unwrap();
+    }
+    assert_eq!(h.core.rmdir(moved, "test").await, Ok(()));
+    h.settle().await;
+    for path in ["/.pkg-x/test/a", "/.pkg-x/test/b", "/.pkg-x/index.js"] {
+        assert!(h.server_lacks(path).await, "{path} is gone");
+    }
+    assert_eq!(h.core.error_log_text(), "");
+}

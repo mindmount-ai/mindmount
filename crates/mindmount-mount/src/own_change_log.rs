@@ -69,18 +69,16 @@ impl OwnChangeLog {
     }
 
     /// Whether this mount changed `path` itself (not merely something below it), or a
-    /// subtree above it, after `t`.
+    /// subtree above it, after `t`. A subtree above counts by the time of its own change (a
+    /// move), not by its latest note: a change elsewhere below a moved folder leaves `path`
+    /// as it was, and a listing that takes it for removed loses names the server still has.
     pub fn path_changed_since(&self, path: &FsPath, t: Instant) -> bool {
-        let itself = self
-            .noted
-            .get(path)
-            .and_then(|noted| noted.changed_at)
-            .is_some_and(|changed| changed > t);
-        itself
+        let changed_after = |noted: &Noted| noted.changed_at.is_some_and(|changed| changed > t);
+        self.noted.get(path).is_some_and(changed_after)
             || path.ancestors().iter().any(|ancestor| {
                 self.noted
                     .get(ancestor)
-                    .is_some_and(|noted| noted.at > t && noted.scope == Scope::Subtree)
+                    .is_some_and(|noted| noted.scope == Scope::Subtree && changed_after(noted))
             })
     }
 
@@ -174,6 +172,20 @@ mod tests {
             log.path_changed_since(&p("/e/x"), before),
             "a subtree above"
         );
+    }
+
+    #[test]
+    fn a_change_below_a_moved_folder_is_not_a_change_of_its_other_paths() {
+        let mut log = OwnChangeLog::new(SUBTREE_WINDOW);
+        let before = Instant::now();
+        let moved_at = before + Duration::from_millis(10);
+        let removed_at = moved_at + Duration::from_millis(10);
+        log.note(&p("/e"), Scope::Subtree, moved_at);
+        log.note(&p("/e/x"), Scope::Path, removed_at);
+        log.note_folders_above(&p("/e/x"), removed_at);
+        assert!(!log.path_changed_since(&p("/e/sub/a"), moved_at));
+        assert!(log.path_changed_since(&p("/e/sub/a"), before), "the move");
+        assert!(log.path_changed_since(&p("/e/x"), moved_at));
     }
 
     #[test]
