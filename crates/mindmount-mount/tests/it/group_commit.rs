@@ -226,3 +226,84 @@ async fn status_shows_the_queue() {
     assert!(status.contains("requests: "), "{status}");
     assert!(status.contains("batch=1 "), "{status}");
 }
+
+#[tokio::test]
+async fn a_file_that_grows_past_the_limit_after_it_is_queued_is_saved_directly() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/f.bin", b"small").await.unwrap();
+    let before = h.counts();
+    let large = vec![b'x'; DEFAULT_INLINE_MAX_BYTES + 1];
+    h.write_file("/f.bin", &large).await.unwrap();
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Batch]), (1, 0));
+    assert_eq!(h.server_bytes("/f.bin").await, large);
+    assert_eq!(h.core.error_log_text(), "");
+}
+
+#[tokio::test]
+async fn a_change_queued_while_the_previous_answer_is_lost_is_saved_not_dropped() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/f.txt", b"one").await.unwrap();
+    proxy.set(Mode::Hold);
+    let core = h.core.clone();
+    let first = tokio::spawn(async move { core.send_queue_and_wait().await });
+    wait_for_status(&h, "batch in flight: 1\n").await;
+    h.write_file("/f.txt", b"two").await.unwrap();
+    proxy.set(Mode::DropResponse);
+    assert_eq!(first.await.unwrap(), Err(Errno::EIO));
+    proxy.set(Mode::Pass);
+    h.settle().await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"two");
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "{}",
+        h.core.error_log_text()
+    );
+}
+
+/// `touch f` queues an empty first save. While that batch is on the wire, an `ftruncate` past
+/// the inline limit is left to release (no write), which must not upload it beside the batch:
+/// two saves on one base, and the batch's would fail as a false conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_left_to_release_does_not_race_the_batch_carrying_its_file() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let (root, name) = h.parent_and_name("/f.bin").await;
+    let (entry, touched) = h.core.create(root, &name, write_mode()).await.unwrap();
+    h.core.flush(touched.fh).await.unwrap();
+    h.core.release(touched.fh).await;
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    let core = h.core.clone();
+    let sending = tokio::spawn(async move { core.send_queue_and_wait().await });
+    hold.entered().await;
+    let ino = entry.attr.ino;
+    let opened = h.core.open(ino, write_mode()).await.unwrap();
+    let size = DEFAULT_INLINE_MAX_BYTES as u64 + 1;
+    let grow = SetAttr { size: Some(size) };
+    h.core.setattr(ino, Some(opened.fh), grow).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    let release = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.release(opened.fh).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hold.release();
+    sending.await.unwrap().unwrap();
+    release.await.unwrap();
+    h.settle().await;
+    assert_eq!(h.server_bytes("/f.bin").await.len() as u64, size);
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "{}",
+        h.core.error_log_text()
+    );
+}

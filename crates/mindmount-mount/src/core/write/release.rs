@@ -55,8 +55,8 @@ impl ReleasedWrites {
 enum AfterQueue {
     /// Saved, queued, left to release, or nothing to save.
     Done,
-    /// A save the queue does not take: uploaded directly, after the queue is sent when
-    /// `wait_first` (an append, or a file whose queued save is not applied yet).
+    /// A save the queue does not take: uploaded directly (`save_now`), after the queue is
+    /// sent when `wait_first` (an append goes after the saves queued before it).
     Direct { wait_first: bool },
 }
 
@@ -118,21 +118,49 @@ impl MountCore {
             state.defer_save_to_release();
             return Ok(AfterQueue::Done);
         }
-        if !state.is_dirty() || !state.has_unqueued_changes() {
+        if !state.is_dirty() {
+            return Ok(AfterQueue::Done);
+        }
+        // Already queued or in flight: done only while the queue may still take the file
+        // (it may have grown past the inline limit since it was queued).
+        if !state.has_unqueued_changes() && self.may_queue(&state) {
             return Ok(AfterQueue::Done);
         }
         if self.queue_save(&inode, &mut state) {
             return Ok(AfterQueue::Done);
         }
-        let wait_first = state.is_appending() || state.in_group_commit();
-        Ok(AfterQueue::Direct { wait_first })
+        Ok(AfterQueue::Direct {
+            wait_first: state.is_appending(),
+        })
     }
 
-    /// A direct upload of whatever is still dirty.
-    async fn save_now(&self, ino: Ino, state: &Arc<AsyncMutex<WriteState>>) -> Result<(), Errno> {
-        let _pass = self.pass_for(ino).await?;
-        let inode = self.lock_inode(ino).await;
-        self.commit(&inode, &mut *state.lock().await).await
+    /// A direct upload of whatever is still dirty. A file whose save is queued or in a batch
+    /// in flight is never uploaded beside it (two saves on one base, one a false conflict):
+    /// the locks are let go, the queue is sent and waited for, and the file checked again.
+    pub(crate) async fn save_now(
+        &self,
+        ino: Ino,
+        state: &Arc<AsyncMutex<WriteState>>,
+    ) -> Result<(), Errno> {
+        loop {
+            let _pass = self.pass_for(ino).await?;
+            let inode = self.lock_inode(ino).await;
+            let mut guard = state.lock().await;
+            if !guard.in_group_commit() {
+                return self.commit(&inode, &mut guard).await;
+            }
+            drop((guard, inode, _pass));
+            // Its errors belong to the batch's files; this file's own show on the next try.
+            let _ = self.send_queue_and_wait().await;
+        }
+    }
+
+    /// The queue may take this buffer: whole-file, within the known inline limit, with no
+    /// upload of unknown outcome pending (that one is replayed directly, rule 4).
+    pub(crate) fn may_queue(&self, state: &WriteState) -> bool {
+        !state.is_appending()
+            && state.pending().is_none()
+            && state.size() <= self.inner.group_commit.inline_limit()
     }
 
     /// Spec "What enters the queue": a whole-file buffer within the known inline limit,
@@ -141,25 +169,36 @@ impl MountCore {
     /// save's version as its base once the answer is applied (`Queue::rebase_put`).
     pub(crate) fn queue_save(&self, inode: &InodeGuard, state: &mut WriteState) -> bool {
         debug_assert_eq!(inode.ino(), state.ino());
-        let BufferMode::Whole { base } = state.mode() else {
-            return false;
-        };
-        if state.pending().is_some() || state.size() > self.inner.group_commit.inline_limit() {
+        if !self.may_queue(state) {
             return false;
         }
+        self.hand_to_sender(inode, state)
+    }
+
+    /// Queues the file whatever its size or mode: the sender saves directly what the queue
+    /// may not take (`copy_put`). For a save that must not run beside the batch in flight
+    /// carrying its file, from a caller holding locks it cannot let go of. Returns false for
+    /// a file no longer at its path.
+    pub(crate) fn hand_to_sender(&self, inode: &InodeGuard, state: &mut WriteState) -> bool {
+        debug_assert_eq!(inode.ino(), state.ino());
         let Binding::Live { path, .. } = self.binding(state.ino()) else {
             return false;
         };
-        let condition = match base {
-            SaveBase::NotOnServer => Condition::MustNotExist,
-            SaveBase::OnServer { etag: Some(etag) } => Condition::IfMatch(etag.clone()),
-            SaveBase::OnServer { etag: None } => Condition::None,
+        let condition = match state.mode() {
+            BufferMode::Whole { base } => base_condition(base),
+            BufferMode::Append { .. } => Condition::None,
         };
+        let first_save = matches!(
+            state.mode(),
+            BufferMode::Whole {
+                base: SaveBase::NotOnServer
+            }
+        );
         let entry = Entry {
             path,
             kind: EntryKind::Put { ino: state.ino() },
             condition,
-            first_save: *base == SaveBase::NotOnServer,
+            first_save,
             key: Uuid::new_v4(),
             body_len: state.size(),
         };
@@ -231,6 +270,10 @@ impl MountCore {
         if self.queue_save(inode, state) {
             return;
         }
+        // In a batch in flight: an upload now would race it, so the sender saves it after.
+        if state.in_group_commit() && self.hand_to_sender(inode, state) {
+            return;
+        }
         if let Err(errno) = self.commit(inode, state).await
             && !log_failure_records(errno)
         {
@@ -238,5 +281,14 @@ impl MountCore {
                 .errors
                 .record(LoggedOp::Release, path, errno, SAVE_AT_RELEASE_FAILED);
         }
+    }
+}
+
+/// The condition of a whole-file save on `base`.
+fn base_condition(base: &SaveBase) -> Condition {
+    match base {
+        SaveBase::NotOnServer => Condition::MustNotExist,
+        SaveBase::OnServer { etag: Some(etag) } => Condition::IfMatch(etag.clone()),
+        SaveBase::OnServer { etag: None } => Condition::None,
     }
 }

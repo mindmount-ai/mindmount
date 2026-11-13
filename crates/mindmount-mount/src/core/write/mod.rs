@@ -148,8 +148,12 @@ impl MountCore {
                 Some(state) => {
                     let mut state = state.lock().await;
                     self.truncate_buffer(&inode, &mut state, size).await?;
-                    // Queued again since the wait: no handle is left to flush the cut.
-                    if !state.has_handles() && !self.queue_save(&inode, &mut state) {
+                    // Queued again since the wait: no handle is left to flush the cut, and an
+                    // upload now would race the batch carrying it.
+                    let leftover = !state.has_handles()
+                        && !self.queue_save(&inode, &mut state)
+                        && !(state.in_group_commit() && self.hand_to_sender(&inode, &mut state));
+                    if leftover {
                         self.commit(&inode, &mut state).await?;
                     }
                 }

@@ -21,10 +21,13 @@ use crate::buffer::{GroupSend, PendingUpload, WriteState};
 use crate::core::write::{Attempt, UploadOutcome, outcome_unknown};
 use crate::core::{Binding, Inner, MountCore, log_failure_records};
 use crate::errno::{Errno, LoggedOp, Op, errno_for};
+use crate::locks::InodeGuard;
 use crate::remote::{Fresh, RemoteResult};
 
 /// `if_none_match` of a put whose path must not exist.
 const IF_NONE_MATCH_ANY: &str = "*";
+const DIRECT_SAVE_FAILED: &str =
+    "the queued save, saved directly (too large for a batch, or a replay), failed";
 const MISSING_RECORD: &str = "the batch answered a put without its record";
 const DISCARDED_AFTER_QUEUED_SAVE: &str =
     "unsaved changes discarded: the queued save did not save them and no handle is left";
@@ -277,6 +280,19 @@ impl Shared {
     }
 }
 
+/// What `copy_put` found for a queued file.
+enum Copied {
+    Put(CopiedPut),
+    /// Dirty, and not for the batch: saved directly under the lock it holds.
+    Direct(LeftOver),
+    Nothing,
+}
+
+struct LeftOver {
+    inode: InodeGuard,
+    state: Arc<AsyncMutex<WriteState>>,
+}
+
 /// A put whose buffer was copied for the batch.
 struct CopiedPut {
     entry: Entry,
@@ -304,55 +320,78 @@ enum PutAnswer {
 impl MountCore {
     async fn send_next_batch(&self) {
         let group = &self.inner.group_commit;
-        let entries = group.take_batch();
+        let mut entries = group.take_batch();
+        // A left-over file's lock is held while later files are copied: taken in ascending
+        // inode order, like every holder of several (Concurrency model rule 2).
+        entries.sort_by_key(|entry| match entry.kind {
+            EntryKind::Put { ino } => Some(ino),
+            EntryKind::Delete => None,
+        });
         let mut puts = Vec::with_capacity(entries.len());
+        let mut direct = Vec::new();
         for entry in entries {
             match entry.kind {
-                EntryKind::Put { ino } => {
-                    if let Some(put) = self.copy_put(entry, ino).await {
-                        puts.push(put);
-                    }
-                }
+                EntryKind::Put { ino } => match self.copy_put(entry, ino).await {
+                    Copied::Put(put) => puts.push(put),
+                    Copied::Direct(left) => direct.push(left),
+                    Copied::Nothing => {}
+                },
                 EntryKind::Delete => unreachable!("only saves are queued"),
             }
         }
-        let failure = self.send_puts(puts).await;
+        let direct_saves = futures::future::join_all(
+            direct
+                .into_iter()
+                .map(|left| self.save_left_over(left.inode, left.state)),
+        );
+        let (failure, ()) = tokio::join!(self.send_puts(puts), async {
+            direct_saves.await;
+        });
         group.finish_batch(failure);
     }
 
-    /// Copies a queued file's buffer under its mount file lock. `None` when nothing is left
-    /// to send: the file was saved another way meanwhile, unlinked, or its save rejected.
-    async fn copy_put(&self, entry: Entry, ino: Ino) -> Option<CopiedPut> {
-        let _inode = self.lock_inode(ino).await;
-        let shared = self.inner.files.live_write(ino)?.state;
+    /// Copies a queued file's buffer under its mount file lock. A dirty file the batch may
+    /// not carry (grown past the inline limit, an append buffer, an upload of unknown outcome
+    /// to replay) is saved directly instead, still under that lock: never dropped.
+    async fn copy_put(&self, entry: Entry, ino: Ino) -> Copied {
+        let inode = self.lock_inode(ino).await;
+        let Some(write) = self.inner.files.live_write(ino) else {
+            return Copied::Nothing;
+        };
+        let shared = write.state;
         let mut state = shared.lock().await;
-        let was_queued = state.leave_queue();
+        state.leave_queue();
         let path = match self.binding(ino) {
             Binding::Live { path, .. } => path,
             // Unlinked or replaced while queued: never recreate it (spec "Writing").
             Binding::Orphaned | Binding::Virtual(_) | Binding::Unknown => {
                 state.mark_clean();
                 self.let_go_if_unheld(&mut state, &shared);
-                return None;
+                return Copied::Nothing;
             }
         };
-        // An upload of unknown outcome is replayed directly (Concurrency model rule 4).
-        let sendable = was_queued && state.is_dirty() && state.pending().is_none();
-        if !sendable || state.is_appending() {
+        if !state.is_dirty() {
             self.let_go_if_unheld(&mut state, &shared);
-            return None;
+            return Copied::Nothing;
+        }
+        if !self.may_queue(&state) {
+            drop(state);
+            return Copied::Direct(LeftOver {
+                inode,
+                state: shared,
+            });
         }
         let (body, sha) = match state.buffer().bytes_and_sha256().await {
             Ok(copied) => copied,
             Err(error) => {
                 self.buffer_failure(&path, &error);
                 self.let_go_if_unheld(&mut state, &shared);
-                return None;
+                return Copied::Nothing;
             }
         };
         let send = state.start_group_send(entry.key);
         drop(state);
-        Some(CopiedPut {
+        Copied::Put(CopiedPut {
             entry,
             ino,
             path,
@@ -361,6 +400,21 @@ impl MountCore {
             sha,
             send,
         })
+    }
+
+    /// A direct save of a file the batch does not carry, under the mount file lock taken at
+    /// copy time and alongside the batch. Its failure gets a line, as a save at release does.
+    async fn save_left_over(&self, inode: InodeGuard, shared: Arc<AsyncMutex<WriteState>>) {
+        let mut state = shared.lock().await;
+        if let Err(errno) = self.commit(&inode, &mut state).await
+            && !log_failure_records(errno)
+        {
+            let path = self.path_for_log(inode.ino());
+            self.inner
+                .errors
+                .record(LoggedOp::Release, &path, errno, DIRECT_SAVE_FAILED);
+        }
+        self.let_go_if_unheld(&mut state, &shared);
     }
 
     /// Sends the batch holding no lock, then applies each result under that file's mount
