@@ -9,6 +9,8 @@
 //! runs, so a later merge, expiry or purge changes the expected answer of an earlier moment.
 //! Moments are the change ids at request boundaries; the changes of one request share the
 //! request's last id, in the order they were made.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::AssertUnwindSafe;
@@ -77,24 +79,34 @@ const POLICY_READS: usize = 6;
 const ROOT: &str = "root";
 const ALICE: &str = "alice";
 
-#[tokio::test]
-async fn seed_1() {
-    run_seed(FIXED_SEEDS[0]).await;
-}
+/// The three variants of `Step::TwoSessions`, as `Driver::two_sessions` names them.
+const RACES: [&str; 3] = [
+    "last reference race",
+    "two last deletes",
+    "create racing the last delete",
+];
 
-#[tokio::test]
-async fn seed_2() {
-    run_seed(FIXED_SEEDS[1]).await;
-}
+/// How many times each step kind (and each race variant) ran.
+type Ran = BTreeMap<String, usize>;
 
-#[tokio::test]
-async fn seed_3() {
-    run_seed(FIXED_SEEDS[2]).await;
-}
-
-#[tokio::test]
-async fn seed_4() {
-    run_seed(FIXED_SEEDS[3]).await;
+/// The fixed seeds run side by side, and together they run every step kind and every race
+/// variant at least once: a kind that never runs tests nothing, so its weight is raised
+/// rather than the check dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_seeds_run_every_step_kind() {
+    let runs = futures::future::join_all(FIXED_SEEDS.iter().map(|seed| run_seed(*seed))).await;
+    let mut ran = Ran::new();
+    for run in runs {
+        for (kind, count) in run {
+            *ran.entry(kind).or_default() += count;
+        }
+    }
+    let expected = WEIGHTS
+        .iter()
+        .map(|(step, _)| format!("{step:?}"))
+        .chain(RACES.iter().map(|race| (*race).to_owned()));
+    let missing: Vec<String> = expected.filter(|kind| !ran.contains_key(kind)).collect();
+    assert!(missing.is_empty(), "never ran: {missing:?}; ran: {ran:?}");
 }
 
 /// Runs `MINDMOUNT_HISTORY_SEEDS` more seeds when it is set; nothing otherwise.
@@ -112,12 +124,13 @@ async fn seeds_from_the_environment() {
     }
 }
 
-/// Runs one seed under `SEED_LIMIT`; a failure names the seed and lists its steps.
-async fn run_seed(seed: u64) {
+/// Runs one seed under `SEED_LIMIT` and answers what it ran; a failure names the seed and
+/// lists its steps.
+async fn run_seed(seed: u64) -> Ran {
     let log = Arc::new(Mutex::new(Vec::new()));
     let run = AssertUnwindSafe(drive(seed, Arc::clone(&log))).catch_unwind();
     let failure = match tokio::time::timeout(SEED_LIMIT, run).await {
-        Ok(Ok(())) => return,
+        Ok(Ok(ran)) => return ran,
         Ok(Err(panic)) => panic
             .downcast_ref::<String>()
             .cloned()
@@ -129,7 +142,7 @@ async fn run_seed(seed: u64) {
     panic!("history seed {seed} failed: {failure}\nsteps:\n{steps}");
 }
 
-async fn drive(seed: u64, log: Arc<Mutex<Vec<String>>>) {
+async fn drive(seed: u64, log: Arc<Mutex<Vec<String>>>) -> Ran {
     let app = TestApp::spawn().await;
     let settings = app
         .root()
@@ -148,6 +161,7 @@ async fn drive(seed: u64, log: Arc<Mutex<Vec<String>>>) {
         log,
         step: 0,
         writes: 0,
+        ran: Ran::new(),
     };
     for step in 0..STEPS {
         driver.step = step;
@@ -160,6 +174,7 @@ async fn drive(seed: u64, log: Arc<Mutex<Vec<String>>>) {
         }
         invariant::check(&app, Some(&driver.world.model())).await;
     }
+    driver.ran
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1304,9 +1319,12 @@ impl World {
         (chosen.len() as u64, bytes)
     }
 
-    /// An owner session deleted the file at `path` as of `ending`, out of band: its row went
-    /// and its current version ended, with no delete version.
+    /// An owner session deleted the file at `path` as of `ending`, its own delete change, out
+    /// of band: its row went and its current version ended, with no delete version. The
+    /// session commits everything at once, so `ending` is a moment like a request's last
+    /// change.
     fn racer_delete(&mut self, path: &str, ending: i64) {
+        self.at(ending);
         let file = self.files.remove(path).unwrap();
         for i in 0..self.versions.len() {
             if !self.versions[i].removed && self.versions[i].node == file.node {
@@ -1363,7 +1381,7 @@ const WEIGHTS: [(Step, u32); 25] = [
     (Step::SaveLarge, 5),
     (Step::SameHash, 3),
     (Step::MergeSameActor, 4),
-    (Step::PairOtherActor, 2),
+    (Step::PairOtherActor, 4),
     (Step::NewFolder, 3),
     (Step::MoveFile, 7),
     (Step::MoveFolder, 3),
@@ -1375,7 +1393,7 @@ const WEIGHTS: [(Step, u32); 25] = [
     (Step::On, 5),
     (Step::Off, 2),
     (Step::Inherit, 1),
-    (Step::Remove, 1),
+    (Step::Remove, 2),
     (Step::Window, 2),
     (Step::AgeDays, 3),
     (Step::AgeMinutes, 2),
@@ -1383,7 +1401,7 @@ const WEIGHTS: [(Step, u32); 25] = [
     (Step::PurgeBefore, 1),
     (Step::PurgePath, 1),
     (Step::DeleteWorker, 1),
-    (Step::TwoSessions, 3),
+    (Step::TwoSessions, 9),
 ];
 
 struct Driver<'a> {
@@ -1395,6 +1413,8 @@ struct Driver<'a> {
     step: usize,
     /// Content written so far; each write's content is new.
     writes: u32,
+    /// What ran, by step kind and race variant.
+    ran: Ran,
 }
 
 /// The file paths a step changed: each gets a read recorded at the step's moment, and its
@@ -1422,6 +1442,10 @@ impl Driver<'_> {
             ROOT => self.app.root(),
             other => self.app.user(other).scope(ADMIN_SCOPES),
         }
+    }
+
+    fn count(&mut self, kind: String) {
+        *self.ran.entry(kind).or_default() += 1;
     }
 
     fn pick<T: Clone>(&mut self, items: &[T]) -> Option<T> {
@@ -1478,6 +1502,7 @@ impl Driver<'_> {
                 .map(|(step, _)| *step)
                 .unwrap();
             if let Some(touched) = self.run(step).await {
+                self.count(format!("{step:?}"));
                 self.record(&touched).await;
                 return;
             }
@@ -2063,11 +2088,14 @@ impl Driver<'_> {
     }
 
     async fn two_sessions(&mut self) -> Option<Touched> {
-        match self.rng.random_range(0..3) {
+        let race = self.rng.random_range(0..RACES.len());
+        let touched = match race {
             0 => self.last_reference_race().await,
             1 => self.two_last_deletes().await,
             _ => self.create_racing_the_last_delete().await,
-        }
+        }?;
+        self.count(RACES[race].to_owned());
+        Some(touched)
     }
 
     /// An owner session removes the last reference of a key (a version that alone holds it)
@@ -2152,19 +2180,22 @@ impl Driver<'_> {
 
     /// The owner session's delete of `path`: the `delete` change a delete writes (a deleted
     /// file's history follows the carrier it records), then the row, the folder's lock and
-    /// the end of the file's current version as of `ending`.
-    async fn delete_out_of_band(&self, racer: &mut Racer, path: &str, folder: &str, ending: i64) {
-        sqlx::query(
+    /// the end of the file's current version as of that change, as a delete ends it. Answers
+    /// the change's id.
+    async fn delete_out_of_band(&self, racer: &mut Racer, path: &str, folder: &str) -> i64 {
+        let ending: i64 = sqlx::query_scalar(
             "INSERT INTO changes (tenant_id, operation_id, node_id, op, path, acl_node_id, actor)
              SELECT tenant_id, gen_random_uuid(), id, 'delete', path, acl_node_id, 'owner'
-             FROM nodes WHERE tenant_id = $1 AND path = $2",
+             FROM nodes WHERE tenant_id = $1 AND path = $2
+             RETURNING id",
         )
         .bind(self.tenant)
         .bind(path)
-        .execute(&mut *racer.owner)
+        .fetch_one(&mut *racer.owner)
         .await
         .unwrap();
         racer.delete_and_lock(self.app, path, folder, ending).await;
+        ending
     }
 
     /// The folders whose parent is versioned and whose only entries are files directly in
@@ -2201,10 +2232,8 @@ impl Driver<'_> {
         self.note(format!(
             "an owner session deletes {first} and holds {folder}'s lock while {second} is deleted"
         ));
-        let ending = self.latest().await;
         let mut racer = Racer::start(self.app).await;
-        self.delete_out_of_band(&mut racer, first, &folder, ending)
-            .await;
+        let ending = self.delete_out_of_band(&mut racer, first, &folder).await;
         let delete = spawn(
             self.app
                 .root()
@@ -2250,11 +2279,9 @@ impl Driver<'_> {
         .fetch_one(self.app.owner_pool().await)
         .await
         .unwrap();
-        let ending = self.latest().await;
         let content = self.small();
         let mut racer = Racer::start(self.app).await;
-        self.delete_out_of_band(&mut racer, last, &folder, ending)
-            .await;
+        let ending = self.delete_out_of_band(&mut racer, last, &folder).await;
         let folder_policy = FolderPolicy {
             path: p(&folder),
             policy: HistoryPolicy {

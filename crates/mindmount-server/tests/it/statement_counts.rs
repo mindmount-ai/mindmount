@@ -15,8 +15,14 @@ const BATCH_STATEMENTS: usize = 12;
 /// Measured on speed-fast, a39f3e2.
 const DELETE_STATEMENTS: usize = 8;
 
-/// Tables that only file history writes; an inline write without history touches neither.
-const HISTORY_TABLES: [&str; 2] = ["versions", "object_deletes"];
+/// Tables that only file history and large content write; an inline write without history
+/// touches none of them.
+const HISTORY_TABLES: [&str; 4] = [
+    "versions",
+    "folder_versions",
+    "object_deletes",
+    "object_uploads",
+];
 
 /// sqlx looks a type up in `pg_type` the first time a connection meets it, so whether the
 /// lookup runs depends on which pooled connection served the request, not on the server.

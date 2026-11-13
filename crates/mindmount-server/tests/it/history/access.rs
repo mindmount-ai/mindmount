@@ -3,6 +3,8 @@
 //! written. A deleted file's shows by the carrier recorded on its delete change while that
 //! carrier exists, and to admins only once it is gone. The change log keeps its own rule (recorded and current
 //! carrier). Token `paths` fence every path shown, for admins too.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use mindmount_proto::api::{ChangesResponse, MoveRequest, VersionsResponse};
 use mindmount_proto::error::ErrorCode;

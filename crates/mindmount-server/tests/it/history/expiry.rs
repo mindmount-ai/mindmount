@@ -2,6 +2,8 @@
 //! passed, in the writers' lock order, skipping what a writer holds; each removed key is
 //! queued only when no node and no version references it any more. Also the two history
 //! gauges.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -16,7 +18,7 @@ use reqwest::Method;
 use super::invariant;
 use super::policy::{folder_rows, history_on, version_count};
 use super::write::{contents, delete, kinds, large, pointer, seed, versions_at};
-use crate::blobs::{object_key, queued};
+use crate::blobs::{LARGE_FILE_BYTES, object_key, queued};
 use crate::common::{Actor, TestApp, clock, count, p};
 use crate::faults::Fault;
 
@@ -75,7 +77,10 @@ async fn expired_versions_go_and_their_objects_are_queued() {
 
     let pass = expire(&app).await;
     assert_eq!(pass.removed, 2, "the two ended versions");
-    assert!(pass.bytes_queued > 0, "the old object's bytes: {pass:?}");
+    assert_eq!(
+        pass.bytes_queued, LARGE_FILE_BYTES as u64,
+        "the old object's bytes"
+    );
     let big = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(keys(&big), [Some(new_key.as_str())]);
     assert_eq!(
@@ -334,6 +339,7 @@ async fn the_gauges_report_versions_and_bytes_per_tenant() {
     .unwrap();
 
     run_for_tenant(&app.state, tenant).await.unwrap();
+    invariant::check(&app, None).await;
     let label = tenant.to_string();
     assert_eq!(
         gauge(&app, "mindmount_history_versions", &label).await,
@@ -349,6 +355,7 @@ async fn the_gauges_report_versions_and_bytes_per_tenant() {
     let other = TestApp::spawn().await;
     let other_tenant = other.tenant_id().await;
     run_for_tenant(&other.state, other_tenant).await.unwrap();
+    invariant::check(&other, None).await;
     assert_eq!(
         gauge(
             &other,

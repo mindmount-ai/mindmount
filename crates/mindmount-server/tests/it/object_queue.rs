@@ -1,6 +1,8 @@
 //! Pending uploads and the delete queue (spec "Content storage without history"): every
 //! upload is registered before its first byte, adopted by the write that stores it, and
 //! otherwise queued; the delete worker empties the queue after the grace.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use crate::blobs::{object_key, put_large, queued};
 use crate::common;

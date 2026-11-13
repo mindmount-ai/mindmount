@@ -1,6 +1,8 @@
 //! The content invariant (spec 1 and "Testing"), checked after every step of every history
 //! test. It reads the tables as their owner and the bucket directly, so it sees what the
 //! server stored, not what it answers.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,5 +1,7 @@
 //! Versions on single-file writes (spec 5): content per version, the merge, ending the newest
 //! version, delete versions, and the shared-key rules.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use std::collections::BTreeSet;
 use std::time::Duration;

@@ -1,5 +1,7 @@
 //! Folder rows on single-file writes (spec 5, "Folder versions"): a folder whose parent is
 //! versioned starts with its first entry and ends with its last, under per-folder locks.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use std::time::Duration;
 

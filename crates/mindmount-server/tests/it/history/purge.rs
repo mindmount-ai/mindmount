@@ -2,6 +2,8 @@
 //! path, and those of the files now there), never a file's present version and never an
 //! open folder row. Each removed key is queued only when no node and no version references
 //! it any more, so the versions left keep their content.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use std::collections::BTreeSet;
 

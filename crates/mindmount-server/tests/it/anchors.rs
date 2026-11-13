@@ -367,6 +367,7 @@ async fn anchors_lists_policy_and_history_size() {
     let cursor = first.next_cursor.expect("more anchors follow");
     let rest = anchors_page(&app, "/", Some(cursor.as_str()), Some(2)).await;
     assert_eq!(paths_of(&rest), ["/docs/private", "/team"]);
+    assert_eq!(rest.next_cursor, None, "the last page");
 
     let below = anchors_page(&app, "/docs", None, None).await;
     assert_eq!(paths_of(&below), ["/docs", "/docs/private"]);

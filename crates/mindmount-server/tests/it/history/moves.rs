@@ -2,6 +2,8 @@
 //! copy of the content, decided per file by the policy at the source and the destination;
 //! a move out ends at its start and stays the newest; a replaced file and a deleted folder's
 //! files get delete versions.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use std::collections::BTreeSet;
 

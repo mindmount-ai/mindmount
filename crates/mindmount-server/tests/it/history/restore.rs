@@ -3,6 +3,8 @@
 //! its node id; a live file restored elsewhere is a copy with a new node. The restored file
 //! reuses the version's S3 key or copies its inline bytes, so a restore never calls S3, and
 //! its source version is locked against expiry and purge while it adds the key reference.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use std::collections::BTreeSet;
 use std::time::Duration;

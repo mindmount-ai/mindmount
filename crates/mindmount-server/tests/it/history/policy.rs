@@ -1,5 +1,7 @@
 //! The history policy on anchors (spec 4): on, off, inherit and removal, the history start
 //! and end, the baselines and resumes of files that become versioned, and the window.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use chrono::{DateTime, Utc};
 use mindmount_proto::error::ErrorCode;

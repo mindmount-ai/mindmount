@@ -2,6 +2,8 @@
 //! a time; what answers is what was at the path then, through the version whose state still
 //! held. A point-in-time view of a folder is one level, and refused where history did not
 //! cover the moment.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 use chrono::{DateTime, Utc};
 use mindmount_proto::api::{MoveRequest, PastEntry, PastListResponse};

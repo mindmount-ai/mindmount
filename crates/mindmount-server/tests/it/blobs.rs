@@ -102,7 +102,7 @@ async fn delete_is_idempotent_and_presign_names_the_key() {
 }
 
 /// One byte over the default inline limit, so the body always goes to S3.
-const LARGE_FILE_BYTES: usize = mindmount_proto::DEFAULT_INLINE_MAX_BYTES + 1;
+pub(crate) const LARGE_FILE_BYTES: usize = mindmount_proto::DEFAULT_INLINE_MAX_BYTES + 1;
 /// How long a test waits for a request it expects to finish.
 const REQUEST_LIMIT: Duration = Duration::from_secs(20);
 
