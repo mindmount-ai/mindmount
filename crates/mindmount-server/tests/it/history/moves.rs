@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use mindmount_proto::api::MoveRequest;
 
-use super::invariant;
+use super::invariant::{self, Model};
 use super::policy::{history_off, history_on};
 use super::write::{contents, delete, kinds, large, pointer, seed, touch_metadata, versions_at};
 use crate::blobs::{object_key, queued};
@@ -88,6 +88,46 @@ async fn moving_out_ends_history_and_the_next_save_clears_the_pointer() {
     let after = versions_at(&app, "/plain/a.md").await;
     assert_eq!(after.len(), 1, "no version outside history");
     assert_eq!(after[0].superseded_by, Some(out.change_id));
+}
+
+/// The tenant's newest change: the moment right after the last step.
+async fn latest(app: &TestApp) -> i64 {
+    let tenant = app.tenant_id().await;
+    sqlx::query_scalar("SELECT max(id) FROM changes WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(app.owner_pool().await)
+        .await
+        .unwrap()
+}
+
+/// History turned off leaves a file's newest version current (spec 4); a move inside
+/// unversioned folders then ends it, file or folder move, so the old path answers nothing
+/// for a moment after the move (spec 8: a version answers only while its state held).
+#[tokio::test]
+async fn a_move_after_history_is_turned_off_ends_the_newest_version() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    seed(&app, "/docs/sub/c.md", "three").await;
+    let before = latest(&app).await;
+    history_off(&app, "/docs").await;
+
+    move_to(&app, "/docs/a.md", "/docs/b.md", false).await;
+    let renamed = latest(&app).await;
+    let ended = versions_at(&app, "/docs/a.md").await;
+    assert_eq!(ended[0].superseded_by, Some(renamed));
+    assert_eq!(pointer(&app, "/docs/b.md").await, None);
+
+    move_to(&app, "/docs/sub", "/docs/other", false).await;
+    let moved = latest(&app).await;
+    assert_eq!(pointer(&app, "/docs/other/c.md").await, None);
+
+    let mut model = Model::default();
+    model.holds("/docs/a.md", before, "one");
+    model.ended("/docs/a.md", renamed);
+    model.holds("/docs/sub/c.md", renamed, "three");
+    model.ended("/docs/sub/c.md", moved);
+    invariant::check(&app, Some(&model)).await;
 }
 
 #[tokio::test]

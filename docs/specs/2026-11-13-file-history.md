@@ -459,7 +459,7 @@ policy.
 | move within versioned folders | a move version with a copy of the content | – |
 | move in (from a folder not versioned) | a move version with a copy of the content | – |
 | move out (to a folder not versioned) | a move version with a copy of the content, ended by its own change; it stays the newest (the pointer names it, for a resume) until the next content change clears the pointer | – |
-| move within unversioned folders | – | nothing; the ended version keeps its path then |
+| move within unversioned folders | – | end the newest version (history turned off since left it current); an ended one keeps its path then |
 | `metadata`, `acl`, `link` | no version | no version |
 
 A save whose hash equals the live file's makes no version and merges nothing. The live file

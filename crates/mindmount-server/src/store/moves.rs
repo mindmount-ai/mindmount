@@ -23,7 +23,7 @@ use super::object_queue::{lock_keys, release_keys, release_keys_locked};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved, resolve};
 use super::subtree::{SubtreeRow, WrittenRow, in_subtree, subtree};
-use super::versions::{NewVersion, end_newest, record_versions};
+use super::versions::{Ending, NewVersion, end_newest, end_newest_many, record_versions};
 use super::write::WriteSettings;
 use crate::app::AppState;
 use crate::blobs::BlobKey;
@@ -491,8 +491,8 @@ struct PlannedMove {
 /// lock order: the folder locks, then, when a move version copies a key, one lock of every
 /// key the move adds or releases. Then one statement for the versions (a move version per
 /// moved file whose source or destination is versioned now, with a copy of its content, and
-/// a replaced file's delete version), the end of a replaced file's newest version outside
-/// history, one statement for the folders on both sides, and last the release of the
+/// a replaced file's delete version), the end of the newest version of a moved file versioned
+/// on neither side and of a replaced file's outside history, one statement for the folders on both sides, and last the release of the
 /// replaced file's key. Each path's policy is evaluated with the anchors the move takes along.
 async fn record_move_history(
     conn: &mut PgConnection,
@@ -534,6 +534,24 @@ async fn record_move_history(
                 row: index,
                 policy,
                 ends_at_start,
+            })
+        })
+        .collect();
+    // A file versioned on neither side whose newest version is still current (history was
+    // turned off since): its state no longer holds at its path, so that version ends here.
+    let endings: Vec<Ending> = rows
+        .iter()
+        .zip(&new_paths)
+        .filter(|(row, new_path)| {
+            row.kind == NodeKind::File
+                && after.at(new_path).is_none()
+                && before.at(&row.path).is_none()
+        })
+        .filter_map(|(row, _)| {
+            Some(Ending {
+                node: row.id,
+                newest: written.get(&row.id)?.history_change_id,
+                ending: *changes.get(&row.id)?,
             })
         })
         .collect();
@@ -602,6 +620,7 @@ async fn record_move_history(
         lock_keys(conn, tenant, &touched).await?;
     }
     record_versions(conn, tenant, &versions).await?;
+    end_newest_many(conn, tenant, &endings).await?;
     if let Some(replaced) = replaced
         && destination.history.is_none()
     {
