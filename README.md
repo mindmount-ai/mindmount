@@ -403,21 +403,24 @@ compresses full-page images in the write-ahead log.
 tenant with 110,000 files (22,000 folders) and 20 neighbour tenants in the same partition,
 then times requests over loopback HTTP. The targets are steady-state: before sampling, the
 benchmark opens every pooled database connection and sends each kind of request across all
-of them, and every request is built before its timer starts. Results on an Apple-silicon Mac
-with Postgres in Docker Desktop (database round trip ≈ 0.28 ms), release build, two runs
-(the slower one shown):
+of them, and every request is built before its timer starts. Results on a 2-vCPU arm64 Linux
+box with Postgres in Docker (database round trip ≈ 0.23 ms), release build, one run:
 
 | Operation | Target | p50 | p99 | Met |
 |---|---|---|---|---|
-| stat | p99 < 10 ms | 1.0 ms | 1.5 ms | yes |
-| inline read | p99 < 10 ms | 1.0 ms | 3.2 ms | yes |
-| list, first page of 22k children | p50 < 5 ms | 3.1 ms | 6.0 ms | yes |
-| literal grep over 110k files | p50 < 500 ms | 170 ms | 190 ms | yes |
-| `batch`, 1,000 files | p50 < 300 ms | not measured yet | — | — |
-| `batch`, 1,000 files, deep paths | — | not measured yet | — | — |
+| stat | p99 < 10 ms | 0.79 ms | 0.99 ms | yes |
+| inline read | p99 < 10 ms | 0.99 ms | 5.5 ms | yes |
+| list, first page of 22k children | p50 < 5 ms | 5.04 ms | 14.0 ms | no, by 0.04 ms |
+| literal grep over 110k files | p50 < 500 ms | 278 ms | 293 ms | yes |
+| `batch`, 1,000 files | p50 < 300 ms | 125.09 ms | 138.87 ms | yes |
+| `batch`, 1,000 files, deep paths | — | 133.25 ms | 148.31 ms | — |
 
-The first request on a fresh connection pool is slower and is not held to the targets:
-stat about 6 ms, inline read 4–5 ms, list about 39 ms. A batch takes all its advisory locks in
+The list code is unchanged since an earlier run on an Apple-silicon Mac with Postgres in
+Docker Desktop (round trip ≈ 0.28 ms, the slower of two runs), which met every target: stat
+p50 1.0 ms, inline read 1.0 ms, list 3.1 ms (p99 6.0 ms), grep 170 ms. The first request on a
+fresh connection pool is slower and is not held to the targets: stat about 32 ms, inline read
+about 5.5 ms, list about 171 ms on the Linux box (about 6 ms, 4–5 ms and 39 ms on the Mac).
+A batch takes all its advisory locks in
 one statement, so its time no longer grows with one database round trip per lock (before:
 1,000-file batch p50 359 ms, deep 927 ms, with a 0.33 ms round trip). The list query is
 planned for its actual parameters on every call: a cached generic plan made the list p50
@@ -507,8 +510,8 @@ How it behaves:
   This mount keeps that time for the version it saved, until a rename, which shows the
   server's time of the move. Other mounts, and this mount after a restart, show the
   server's time, so `mtime` can differ across mounts and moves once on remount.
-- A folder's `mtime` and `ctime` are the time of this mount's last create, delete, rename
-  or `mkdir` in it (or of its own `mkdir`) when that is later than the server's; the
+- A folder's `mtime` and `ctime` are the time of this mount's last create, delete, rename,
+  `mkdir` or `rmdir` in it (or of its own `mkdir`) when that is later than the server's; the
   server gives a folder that exists only through its files no time. A queued save landing
   does not change it.
 - `cat a > b` and `echo two > f` save once. A file changed only by `O_TRUNC`, a plain
@@ -528,11 +531,14 @@ How it behaves:
   their idempotency keys and are sent again in the background (100 ms, doubling, up to 5 s),
   so a save is never applied twice. While one at or below a path is being retried, `rename`,
   `unlink` and `rmdir` of that path fail with `EIO` or `ETIMEDOUT` and change nothing. A batch
-  the server refuses as a whole (`400`, or `413`) fails its files with `EIO`; they are not sent
-  again by the mount, `fsync` returns `EIO` until the file is written again, and the errors
-  line for a `413` says "the request body is over a limit on the path to the server (a proxy
-  body-size limit?)". After the last close, unsaved written data that was never queued is
-  discarded and listed in `/.mindmount/errors`.
+  that fails as a whole fails every `fsync` waiting on it, including that of a file still
+  queued behind it. A batch the server refuses as a whole (`400`, or `413`) fails its files
+  with `EIO`; they are not sent again by the mount, `fsync` returns `EIO` until the file is
+  written again, and the errors line for a `413` says "the request body is over a limit on the
+  path to the server (a proxy body-size limit?)". A `401` or `403` still refused after the
+  mount reloads its token fails the batch's files the same way, with the error a single save
+  would get: they are sent again only once written again. After the last close, unsaved
+  written data that was never queued is discarded and listed in `/.mindmount/errors`.
 - A save or create inside a folder being renamed waits for the rename and lands under the
   new name.
 - Empty folders exist only in the mount until a file is written inside them.
@@ -573,8 +579,9 @@ it could not save (entries still queued, and files whose batch was refused, incl
 5 s for the FUSE session to end. If processes still hold the mount, it saves (or logs as
 not saved) the writes they made since, within at most 2 s, and exits regardless. A second
 `SIGTERM` or `SIGINT` during this stops the mount at once: it logs how many buffers were not
-saved and exits with status 1. The whole shutdown takes at most
-`shutdown_flush_deadline_secs` plus 5 s. If someone unmounts it instead, every file was
+saved and exits with status 1. A batch still in flight when the deadline passes is reported
+as not saved, yet the server may still apply it after the report. The whole shutdown takes at
+most `shutdown_flush_deadline_secs` plus 5 s. If someone unmounts it instead, every file was
 already closed: written data its own close did not save was discarded and listed in
 `/.mindmount/errors`, so there is nothing left to save and the mount exits.
 

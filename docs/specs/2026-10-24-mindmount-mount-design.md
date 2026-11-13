@@ -127,7 +127,8 @@ save-report lines.
   still hold the mount, it saves (or logs as not saved) the writes they made since, within
   at most 2 s (less when the earlier steps used the budget), and exits regardless. A second
   signal during the shutdown forces exit at once: the mount logs how many buffers were not
-  saved and exits with status 1. The whole shutdown takes at most the flush deadline plus 5 s,
+  saved and exits with status 1. A batch still in flight when the flush deadline passes is
+  reported as unsaved, yet the server may still apply it after the report. The whole shutdown takes at most the flush deadline plus 5 s,
   so the container's stop grace period must be longer than that. An external unmount has
   already closed every file, so nothing is left to save: written data its own close did not
   save was discarded and logged at release. On start it lazily unmounts a stale mount at the same mount point.
@@ -500,7 +501,9 @@ retried the same way.
 
 **Keys and lost answers in the queue.** Each queued item carries a key, kept with its entry.
 After a lost answer (timeout, dropped connection, `5xx` after the client's retries) every item
-keeps its key and stays queued, and waiters get the error (`EIO` or `ETIMEDOUT`). The sender
+keeps its key and stays queued, and waiters get the error (`EIO` or `ETIMEDOUT`): a batch that
+fails as a whole fails every `fsync` waiting on it, including that of a file still queued behind
+it. The sender
 sends again in the background with backoff (100 ms, doubling, capped at 5 s). A put is sent as
 its buffer is now, and an answer whose SHA-256 differs from what was sent is an older attempt's
 result, taken as the base for one more save, as below. A key recorded by a batch item replays
@@ -517,7 +520,8 @@ refusal (for a `413`: "the request body is over a limit on the path to the serve
 body-size limit?)"), and the server's error goes to the mount's log. Those files are not sent
 again on the mount's own initiative: `fsync` of one returns `EIO` until it is written again, and
 shutdown lists it as unsaved (refused). A `401` or `403` fails every item as the single
-request would.
+request would; when it survives the token reload, the batch's files are marked refused the same
+way, so they are sent again only once written again.
 
 **A pending upload keeps its key across flushes.** When an upload's outcome stays
 unknown after the client's retries (timeout, dropped connection, `5xx`), the mount keeps
