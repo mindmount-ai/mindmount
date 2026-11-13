@@ -146,7 +146,10 @@ impl MountCore {
             let _pass = self.pass_for(ino).await?;
             let inode = self.lock_inode(ino).await;
             let mut guard = state.lock().await;
-            if !guard.in_group_commit() {
+            guard.ensure_live()?;
+            // A state marked as in group commit while the queue is idle has no batch to race:
+            // waiting again would return at once and spin.
+            if !guard.in_group_commit() || self.inner.group_commit.is_idle() {
                 return self.commit(&inode, &mut guard).await;
             }
             drop((guard, inode, _pass));

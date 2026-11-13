@@ -307,3 +307,49 @@ async fn a_save_left_to_release_does_not_race_the_batch_carrying_its_file() {
         h.core.error_log_text()
     );
 }
+
+/// A file the batch cannot carry is saved directly in its own task: its slow upload holds up
+/// neither the batch it left nor a later fsync. Shutdown waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_left_over_save_does_not_hold_up_the_queue() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    // `touch big` queues an empty first save; a truncate past the limit with no write is
+    // left to release, which hands the file to the sender to save directly.
+    let (root, name) = h.parent_and_name("/big.bin").await;
+    let (entry, touched) = h.core.create(root, &name, write_mode()).await.unwrap();
+    h.core.flush(touched.fh).await.unwrap();
+    h.core.release(touched.fh).await;
+    let opened = h.core.open(entry.attr.ino, write_mode()).await.unwrap();
+    let size = DEFAULT_INLINE_MAX_BYTES as u64 + 1;
+    let grow = SetAttr { size: Some(size) };
+    h.core
+        .setattr(entry.attr.ino, Some(opened.fh), grow)
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    let hold = h.core.hold_requests(RequestKind::Put);
+    h.write_file("/small.txt", b"small").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), h.core.send_queue_and_wait())
+        .await
+        .expect("the queue is sent while the left-over upload is held")
+        .unwrap();
+    assert_eq!(h.server_bytes("/small.txt").await, b"small");
+    hold.entered().await;
+    h.write_file("/later.txt", b"later").await.unwrap();
+    let other = h.ino("/small.txt").await;
+    let reader = h.core.open(other, OpenMode::read_only()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), h.core.fsync(reader.fh))
+        .await
+        .expect("an fsync of another file does not wait for the held upload")
+        .unwrap();
+    h.core.release(reader.fh).await;
+    assert_eq!(h.server_bytes("/later.txt").await, b"later");
+    hold.release();
+    let report = h.core.shutdown(Duration::from_secs(10)).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(h.server_bytes("/big.bin").await.len() as u64, size);
+}

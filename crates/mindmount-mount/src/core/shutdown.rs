@@ -35,6 +35,10 @@ impl MountCore {
         let until = tokio::time::Instant::now() + deadline;
         // Queued saves go first; what is left dirty is saved directly below.
         let _ = tokio::time::timeout_at(until, self.send_queue_and_wait()).await;
+        // Files too large for a batch are saved directly in their own tasks. One still
+        // running at the deadline holds its file's lock, so the save below records it.
+        let _ =
+            tokio::time::timeout_at(until, self.inner.group_commit.wait_for_direct_saves()).await;
         let mut saves = JoinSet::new();
         let mut file_of_task = HashMap::new();
         // Lost buffers were discarded and reported when their save was rejected.

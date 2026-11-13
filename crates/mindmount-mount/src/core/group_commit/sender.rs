@@ -2,7 +2,7 @@
 //! sender"). It holds a file's mount file lock only to copy the buffer and to apply the
 //! result, never across the send, and it never takes a path pass.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -50,6 +50,19 @@ struct Shared {
     wake: Notify,
     /// Wakes waiters: a batch's results were applied.
     sent: Notify,
+    /// Left-over direct saves running in their own tasks (`copy_put`), and their end.
+    direct_saves: AtomicUsize,
+    direct_saves_done: Notify,
+}
+
+/// Counts one running left-over direct save, until dropped.
+struct DirectSaveRunning(Arc<Shared>);
+
+impl Drop for DirectSaveRunning {
+    fn drop(&mut self) {
+        self.0.direct_saves.fetch_sub(1, Ordering::AcqRel);
+        self.0.direct_saves_done.notify_waiters();
+    }
 }
 
 #[derive(Default)]
@@ -99,6 +112,8 @@ impl Default for GroupCommit {
                 state: Mutex::default(),
                 wake: Notify::new(),
                 sent: Notify::new(),
+                direct_saves: AtomicUsize::new(0),
+                direct_saves_done: Notify::new(),
             }),
             started: AtomicBool::new(false),
             inline_limit: AtomicU64::new(DEFAULT_INLINE_MAX_BYTES as u64),
@@ -192,6 +207,31 @@ impl GroupCommit {
             }
             sent.await;
         }
+    }
+
+    /// Nothing queued and no batch in flight.
+    pub fn is_idle(&self) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        state.queue.is_empty() && state.in_flight.is_none()
+    }
+
+    /// Waits for the left-over direct saves still running (shutdown: the core must not go
+    /// with an upload half done and no record of it).
+    pub async fn wait_for_direct_saves(&self) {
+        loop {
+            let done = self.shared.direct_saves_done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if self.shared.direct_saves.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            done.await;
+        }
+    }
+
+    fn direct_save_started(&self) -> DirectSaveRunning {
+        self.shared.direct_saves.fetch_add(1, Ordering::AcqRel);
+        DirectSaveRunning(self.shared.clone())
     }
 
     /// Takes the next batch from the queue and marks it in flight.
@@ -339,14 +379,18 @@ impl MountCore {
                 EntryKind::Delete => unreachable!("only saves are queued"),
             }
         }
-        let direct_saves = futures::future::join_all(
-            direct
-                .into_iter()
-                .map(|left| self.save_left_over(left.inode, left.state)),
-        );
-        let (failure, ()) = tokio::join!(self.send_puts(puts), async {
-            direct_saves.await;
-        });
+        // Each in its own task, owning the mount file lock taken at copy time: a large upload
+        // holds up only its own file, never the batch or the waiters on the queue. Later
+        // savers of that file wait on its lock.
+        for left in direct {
+            let core = self.clone();
+            let running = group.direct_save_started();
+            tokio::spawn(async move {
+                core.save_left_over(left.inode, left.state).await;
+                drop(running);
+            });
+        }
+        let failure = self.send_puts(puts).await;
         group.finish_batch(failure);
     }
 

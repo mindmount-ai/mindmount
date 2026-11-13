@@ -201,6 +201,13 @@ impl MountCore {
         }
     }
 
+    /// Test seam: waits for the direct saves of files the batch could not carry (they run in
+    /// their own tasks, so `send_queue_and_wait` does not wait for them).
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn wait_for_direct_saves(&self) {
+        self.inner.group_commit.wait_for_direct_saves().await;
+    }
+
     /// Test seam (see `remote::Hold`): requests of `kind` wait until the hold is released.
     #[cfg(any(test, feature = "test-seams"))]
     pub fn hold_requests(&self, kind: RequestKind) -> Arc<Hold> {
