@@ -637,19 +637,23 @@ callers `fs:history`.
 - Produces: `GET /v1/versions?path=|node_id=&cursor=&limit=` (`fs:history`) →
   `VersionsResponse { node_id, versions: Vec<VersionEntry>, next_cursor: Option<ChangeId> }`,
   `VersionEntry { change_id, kind, op, path, created_at, updated_at, actor, size_bytes: Option<i64>, content_sha256: Option<String>, has_content: bool }`.
-- Produces: `store::history::versions_visibility(conn, tenant, readable, paths: &[FsPath]) -> AppResult<VisibleCarriers>`
-  — for a set of version paths, each path's current carrier (deepest existing node on its chain;
+- Produces: `store::history::file_visibility(conn, tenant, readable, node_ids: &[NodeId]) -> AppResult<VisibleFiles>`
+  — the files whose history the caller may see (spec 7, decision 10, owner 2026-11-13): a live
+  node by its own carrier (the carrier of its current path); a node with no live row by the
+  current carrier of its newest version's `parent_path` (deepest existing node on that chain;
   Rust computes the ancestor arrays and binds them, never an SQL expression on a column, per
-  the RLS rule in `write.rs` `nodes_below`). The version list first fetches the node's distinct
-  paths, then the page filtered in SQL by the path's current carrier only (spec 7, decision 10:
-  the start change's recorded carrier is not checked). `GET /v1/changes` keeps its row rule
-  (recorded and current carrier); only its scope moves. Tasks 9–12 reuse it.
+  the RLS rule in `write.rs` `nodes_below`). The recorded carrier is not checked. A visible
+  file shows all its versions; token `paths` still filter the paths an answer shows.
+  `GET /v1/changes` keeps its row rule (recorded and current carrier); only its scope moves.
+  Tasks 9–12 reuse `file_visibility` to filter a page in SQL by node
+  (`node_id = ANY(visible.node_ids())`).
 
 - [ ] **Step 1: Failing tests:** `fs_read_alone_sees_no_history`;
   `fs_versions_implies_fs_history`; `admin_implies_both`;
   `versions_follow_renames_newest_first`; `versions_of_a_deleted_file_by_node_id`;
-  `a_version_hidden_by_the_current_carrier_is_left_out`;
+  `a_file_moved_under_a_hidden_folder_hides_all_its_versions`;
   `a_version_written_under_a_hidden_carrier_shows_after_the_file_moves_to_a_readable_folder`;
+  `a_deleted_file_follows_the_folder_it_was_in_last`;
   `changes_keep_the_recorded_and_current_carrier_rule`;
   `token_paths_apply_to_versions_for_admins_too`; `purge_rows_are_admin_only` (a `purge` row
   inserted with `owner_sql`).
@@ -682,7 +686,9 @@ callers `fs:history`.
   folder derived from deeper rows);
   `view_all(conn, tenant, folder, n, visibility, cap) -> AppResult<Vec<PastEntry>>` (recursive,
   for Task 11); `check_view_period(conn, tenant, folder, n) -> AppResult<()>` (spec 8 refusals,
-  after the access check, naming the folder only when readable).
+  after the access check, naming the folder only when readable). `visibility` is Task 8's
+  `file_visibility` (per file, not per version path): an `?at=` read by path checks the file
+  that answers there, by its current path or, if deleted, its last folder, never the old path.
 - Produces: `versions::read_content(state, conn, tenant, version: &VersionRow) -> AppResult<ContentSource>`
   (the version's own inline bytes or key, reusing `api/files.rs` `ContentSource`).
 
@@ -696,7 +702,7 @@ callers `fs:history`.
   `a_folder_whose_anchor_was_removed_has_no_view_but_files_read`;
   `list_at_shows_files_and_folders_as_they_were` (paged; a folder emptied before the moment is
   not shown, one created after it is not shown);
-  `list_at_filters_the_current_carrier_in_the_query` (3 visible, 3 hidden, `limit=3` → 3
+  `list_at_filters_file_visibility_in_the_query` (3 visible, 3 hidden, `limit=3` → 3
   entries);
   `stat_at_answers_the_entry_as_it_was`; `the_etag_of_an_at_read_changes_with_a_merge`;
   `at_reads_need_fs_versions`; `range_and_presigned_work_at_a_moment`;
@@ -712,7 +718,7 @@ callers `fs:history`.
 - [ ] **Step 4:** `query_plans`: `file_at_uses_versions_path`,
   `list_at_reads_only_direct_children` (about 50,000 versions and deep `folder_versions` rows
   loaded under `docs/sub/`:
-  `list?at=` of `docs` uses `versions_parent` and `folder_versions_parent` with the carrier
+  `list?at=` of `docs` uses `versions_parent` and `folder_versions_parent` with the visibility
   filter and a bounded row count, never the subtree), `version_list_uses_versions_node`.
 - [ ] **Step 5:** Modules; under `timeout 2400` the server `it` binary; `query_plans`;
   `openapi`; fmt; clippy.

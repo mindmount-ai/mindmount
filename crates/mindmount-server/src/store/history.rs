@@ -4,6 +4,8 @@ use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::VersionKind;
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
@@ -246,11 +248,23 @@ fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResul
     Ok(())
 }
 
+/// The carrier of each live node among `$2`: a live file's versions follow its current access.
+pub const LIVE_CARRIERS_SQL: &str =
+    "SELECT id, acl_node_id FROM nodes WHERE tenant_id = $1 AND id = ANY($2)";
+
+/// For each node among `$2`, the folder its newest version was in: where a deleted file
+/// was last.
+pub const LAST_FOLDERS_SQL: &str = r#"
+SELECT DISTINCT ON (node_id) node_id, parent_path
+FROM versions
+WHERE tenant_id = $1 AND node_id = ANY($2)
+ORDER BY node_id, change_id DESC
+"#;
+
 /// The current carrier of each path: the carrier of the deepest node that exists on its
-/// chain (the file itself, or for a path with no node now, the nearest folder above it).
-/// `$2`, `$3` and `$4` are each path repeated once per step of its chain, the step, and its
-/// depth; Rust computes them, since under row-level security an index condition must compare
-/// against a parameter, never an expression on a column.
+/// chain. `$2`, `$3` and `$4` are each path repeated once per step of its chain, the step,
+/// and its depth; Rust computes them, since under row-level security an index condition must
+/// compare against a parameter, never an expression on a column.
 pub const PATH_CARRIERS_SQL: &str = r#"
 SELECT DISTINCT ON (u.path) u.path, n.acl_node_id
 FROM unnest($2::text[], $3::text[], $4::int4[]) AS u(path, step, depth)
@@ -258,72 +272,115 @@ JOIN nodes n ON n.tenant_id = $1 AND n.path = u.step
 ORDER BY u.path, u.depth DESC
 "#;
 
-/// The paths a file's versions were written at.
+/// The paths a file's versions were written at, for the token's `paths`.
 pub const VERSION_PATHS_SQL: &str =
     "SELECT DISTINCT path FROM versions WHERE tenant_id = $1 AND node_id = $2";
 
-/// One page of a file's versions, newest first, at the paths in `$3` only: the filter is in
-/// the query, so a page never comes back short. Op, actor and start time come from the
-/// start change.
+/// One page of a file's versions, newest first, at the paths in `$3` only (`NULL`: every
+/// path): the filter is in the query, so a page never comes back short. Op, actor and start
+/// time come from the start change.
 pub const VERSIONS_SQL: &str = r#"
 SELECT v.change_id, v.kind, c.op, v.path, c.created_at, v.updated_at, c.actor, v.size_bytes,
        v.content_sha256, (v.content IS NOT NULL OR v.object_key IS NOT NULL) AS has_content
 FROM versions v
 JOIN changes c ON c.tenant_id = v.tenant_id AND c.id = v.change_id
-WHERE v.tenant_id = $1 AND v.node_id = $2 AND v.path = ANY($3)
+WHERE v.tenant_id = $1 AND v.node_id = $2
+  AND ($3::text[] IS NULL OR v.path = ANY($3))
   AND ($4::bigint IS NULL OR v.change_id < $4)
 ORDER BY v.change_id DESC
 LIMIT $5
 "#;
 
-/// Of a set of paths, those whose current carrier the caller may read (spec 7). Reading the
-/// past checks only this, never the carrier recorded when a version was written: whoever may
-/// read a path now sees its history.
+/// The files among a set whose history the caller may see (spec 7, owner 2026-11-13): a file's
+/// history follows the file's current access, as in Google Drive. Every version of a live
+/// file shows to whoever can read the file now, wherever the version was written; a deleted
+/// file's to whoever can read the folder it was in last. The carrier recorded when a version
+/// was written is never checked.
 #[derive(Debug, Clone, Default)]
-pub struct VisibleCarriers {
+pub struct VisibleFiles {
     /// Sorted, for `allows`.
-    paths: Vec<String>,
+    node_ids: Vec<NodeId>,
 }
 
-impl VisibleCarriers {
-    fn new(mut paths: Vec<String>) -> Self {
-        paths.sort_unstable();
-        paths.dedup();
-        Self { paths }
+impl VisibleFiles {
+    fn new(mut node_ids: Vec<NodeId>) -> Self {
+        node_ids.sort_unstable();
+        node_ids.dedup();
+        Self { node_ids }
     }
 
-    /// The bind value of a `path = ANY($n)` filter.
-    pub fn paths(&self) -> &[String] {
-        &self.paths
+    /// The bind value of a `node_id = ANY($n)` filter.
+    pub fn node_ids(&self) -> &[NodeId] {
+        &self.node_ids
     }
 
-    pub fn allows(&self, path: &FsPath) -> bool {
-        self.paths
-            .binary_search_by(|visible| visible.as_str().cmp(path.as_str()))
-            .is_ok()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+    pub fn allows(&self, node_id: NodeId) -> bool {
+        self.node_ids.binary_search(&node_id).is_ok()
     }
 }
 
-/// `paths` filtered to those whose current carrier is readable: every one for a caller who
-/// bypasses the ACL, otherwise one query for all their chains. The token's `paths` are the
-/// caller's to apply first.
-pub async fn versions_visibility(
+/// `node_ids` filtered to the files whose history the caller may see (`VisibleFiles`). A node
+/// with neither a live row nor a version is left out, whoever asks. The token's `paths` are
+/// the caller's to apply to the paths an answer shows.
+pub async fn file_visibility(
     conn: &mut PgConnection,
     tenant: TenantId,
     readable: &Readable,
-    paths: &[FsPath],
-) -> AppResult<VisibleCarriers> {
-    let Readable::Only(_) = readable else {
-        return Ok(VisibleCarriers::new(
-            paths.iter().map(|path| path.as_str().to_owned()).collect(),
-        ));
+    node_ids: &[NodeId],
+) -> AppResult<VisibleFiles> {
+    if node_ids.is_empty() {
+        return Ok(VisibleFiles::default());
+    }
+    let live: Vec<(NodeId, CarrierId)> = sqlx::query_as(LIVE_CARRIERS_SQL)
+        .bind(tenant)
+        .bind(node_ids)
+        .fetch_all(&mut *conn)
+        .await
+        .db("live_carriers")?;
+    let deleted: Vec<NodeId> = node_ids
+        .iter()
+        .copied()
+        .filter(|id| !live.iter().any(|(live_id, _)| live_id == id))
+        .collect();
+    let last_folders: Vec<(NodeId, FsPath)> = if deleted.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(LAST_FOLDERS_SQL)
+            .bind(tenant)
+            .bind(&deleted)
+            .fetch_all(&mut *conn)
+            .await
+            .db("last_folders")?
     };
+    let folders: Vec<&FsPath> = last_folders.iter().map(|(_, folder)| folder).collect();
+    let folder_carriers = path_carriers(conn, tenant, &folders).await?;
+
+    let mut visible: Vec<NodeId> = live
+        .into_iter()
+        .filter(|(_, carrier)| readable.allows(*carrier))
+        .map(|(id, _)| id)
+        .collect();
+    visible.extend(
+        last_folders
+            .iter()
+            .filter(|(_, folder)| {
+                folder_carriers
+                    .get(folder.as_str())
+                    .is_some_and(|carrier| readable.allows(*carrier))
+            })
+            .map(|(id, _)| *id),
+    );
+    Ok(VisibleFiles::new(visible))
+}
+
+/// The current carrier of each of `paths` (`PATH_CARRIERS_SQL`), keyed by path.
+async fn path_carriers(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    paths: &[&FsPath],
+) -> AppResult<HashMap<String, CarrierId>> {
     if paths.is_empty() {
-        return Ok(VisibleCarriers::default());
+        return Ok(HashMap::new());
     }
     let mut owners = Vec::new();
     let mut steps = Vec::new();
@@ -343,13 +400,7 @@ pub async fn versions_visibility(
         .fetch_all(&mut *conn)
         .await
         .db("path_carriers")?;
-    Ok(VisibleCarriers::new(
-        carriers
-            .into_iter()
-            .filter(|(_, carrier)| readable.allows(*carrier))
-            .map(|(path, _)| path)
-            .collect(),
-    ))
+    Ok(carriers.into_iter().collect())
 }
 
 /// Whose versions `GET /v1/versions` lists.
@@ -380,10 +431,15 @@ struct VersionListRow {
     has_content: bool,
 }
 
-/// One file's versions, newest first, following its renames: those at a path the caller may
-/// read now and that lies inside the token's `paths`. A path names the file there now, which
-/// the caller must be able to read; a node id may name a deleted file, and answers
-/// `not_found` when none of its versions is visible.
+fn no_versions() -> AppError {
+    AppError::new(ErrorCode::NotFound, "no versions of that file")
+}
+
+/// One file's versions, newest first, following its renames, when the caller may see the
+/// file's history (`file_visibility`), at the paths inside the token's `paths`. A path names
+/// the file there now, which the caller must be able to read; a node id may name a deleted
+/// file, and answers `not_found` when the file's history is hidden or nothing of it is
+/// inside the token's `paths`.
 pub async fn list_versions(
     state: &AppState,
     tenant: TenantId,
@@ -391,41 +447,53 @@ pub async fn list_versions(
     filter: &VersionsFilter,
 ) -> AppResult<VersionsResponse> {
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let mut access = Access::new(tenant, caller);
     let node_id = match &filter.file {
         VersionsOf::Path(path) => {
             check_requested_path(caller, path)?;
             let max_hops = state.config.limits.links.max_link_hops;
             let resolved = resolve(&mut tx, tenant, path, FollowFinal::Yes, max_hops).await?;
+            let mut access = Access::new(tenant, caller);
             let (file, _) = access
                 .check_existing_file(&mut tx, &resolved, Need::Read)
                 .await?;
             file.id
         }
-        VersionsOf::Node(node_id) => *node_id,
+        VersionsOf::Node(node_id) => {
+            let readable = Access::new(tenant, caller).readable(&mut tx).await?;
+            let visible = file_visibility(&mut tx, tenant, &readable, &[*node_id]).await?;
+            if !visible.allows(*node_id) {
+                return Err(no_versions());
+            }
+            *node_id
+        }
     };
-    let readable = access.readable(&mut tx).await?;
-    let written_at: Vec<FsPath> = sqlx::query_scalar(VERSION_PATHS_SQL)
-        .bind(tenant)
-        .bind(node_id)
-        .fetch_all(&mut *tx)
-        .await
-        .db("version_paths")?;
-    let inside_paths: Vec<FsPath> = written_at
-        .into_iter()
-        .filter(|path| paths_allow(caller, &[path]))
-        .collect();
-    let visible = versions_visibility(&mut tx, tenant, &readable, &inside_paths).await?;
-    if visible.is_empty() && matches!(filter.file, VersionsOf::Node(_)) {
-        return Err(AppError::new(
-            ErrorCode::NotFound,
-            "no versions of that file",
-        ));
+    let inside_paths: Option<Vec<String>> = match &caller.paths {
+        None => None,
+        Some(_) => {
+            let written_at: Vec<FsPath> = sqlx::query_scalar(VERSION_PATHS_SQL)
+                .bind(tenant)
+                .bind(node_id)
+                .fetch_all(&mut *tx)
+                .await
+                .db("version_paths")?;
+            Some(
+                written_at
+                    .into_iter()
+                    .filter(|path| paths_allow(caller, &[path]))
+                    .map(|path| path.as_str().to_owned())
+                    .collect(),
+            )
+        }
+    };
+    if matches!(filter.file, VersionsOf::Node(_))
+        && inside_paths.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err(no_versions());
     }
     let mut rows: Vec<VersionListRow> = sqlx::query_as(VERSIONS_SQL)
         .bind(tenant)
         .bind(node_id)
-        .bind(visible.paths())
+        .bind(inside_paths)
         .bind(filter.cursor)
         .bind(
             i64::try_from(filter.limit)

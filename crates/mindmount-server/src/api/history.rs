@@ -22,7 +22,7 @@ const MAX_VERSIONS_LIMIT: usize = 1_000;
 #[utoipa::path(
     get, path = "/v1/changes",
     params(QueryPath, ("recursive" = Option<bool>, Query), ("since" = Option<String>, Query, description = "RFC 3339 timestamp"), ("until" = Option<String>, Query, description = "RFC 3339 timestamp"), ("actor" = Option<String>, Query), ("op" = Option<ChangeOp>, Query), ("cursor" = Option<i64>, Query), ("limit" = Option<usize>, Query)),
-    responses((status = 200, body = mindmount_proto::api::ChangesResponse), BadRequest, NotFound, (status = 503, description = "The query ran out of the search time budget; narrow it and retry", body = mindmount_proto::error::ApiError)),
+    responses((status = 200, body = mindmount_proto::api::ChangesResponse), BadRequest, Forbidden, NotFound, (status = 503, description = "The query ran out of the search time budget; narrow it and retry", body = mindmount_proto::error::ApiError)),
     tag = "history"
 )]
 pub async fn changes_handler(

@@ -99,12 +99,15 @@ comment lists each with its implications and reversibility.
    than the history start is refused.
 9. **A folder restore never replaces or deletes content that has no version** (proxy, question on folder restore). It
    has no `overwrite`.
-10. **Old content is shown to callers who may read the path now** (owner, 2026-11-13; issue
-    #49, question on who sees old content). Reading old content needs the scope and read access on the current carrier of
-    the path only; the carrier recorded when the version was written is not checked. The
-    owner's reason: the usual model, as in Google Drive: whoever has access to a document now
-    sees its history. `GET /v1/changes` is the audit log, not old content, and keeps its
-    row rule (recorded and current carrier).
+10. **A file's history follows the file's current access** (owner, 2026-11-13; issue #49,
+    question on who sees old content). Every version of a file is shown to whoever may read
+    the file now, wherever the version was written; a deleted file's versions to whoever may
+    read the folder it was in last. The carrier recorded when a version was written is not
+    checked. The owner's reason: the usual model, as in Google Drive: whoever has access to a
+    document now sees its history. So a version written under a hidden folder becomes visible
+    when the file moves to a readable folder, and a file moved under a restricted folder hides
+    all its versions, those written at an open path too. `GET /v1/changes` is the audit log,
+    not old content, and keeps its row rule (recorded and current carrier).
 11. **Deletes wait a grace period** (proxy, question on the delete grace): the larger of 1 h and `limits.upload.presign_ttl_secs`.
 12. **Purge removes the past, never the present version** (proxy, question on purge).
 13. **History size per versioned folder is on `GET /v1/anchors?path=`** (proxy, question on history size). The two
@@ -564,17 +567,21 @@ rows; they hold no content).
   a request with `at` needs `fs:versions`; without `at` it is unchanged.
 - Restore needs `fs:versions` and `fs:write`; the policy, `GET /v1/anchors` and purge need
   `fs:admin`.
-- **Path ACLs on top.** A version (or a folder in a point-in-time view) is shown when the caller
-  can read the **current carrier of its path** (the carrier of the deepest existing node on the
-  path's chain, as the resolver computes it; for a deleted file, the folder it was in). The
-  carrier recorded on its start change is not checked (decision 10): whoever may read the path
-  now sees its history. In `list?at=` and the version list, the carrier is computed and filtered
-  in the query against the caller's readable carriers, as `store/history.rs` binds
-  `readable.sql_filter()` today, so a page never comes back short because of a filter after
-  the query. A version list shows each version's path then; a version whose path the caller may
-  not see is left out, as `/v1/versions` leaves out hidden snapshots today. A file restore also
-  checks this read access on the source. Not found and forbidden both answer `not_found`. Token
-  `paths` apply to every path a history answer shows, for admins too.
+- **Path ACLs on top** (owner, 2026-11-13; decision 10). A file's history is shown when the
+  caller can read the file's **current access**: for a live file, the carrier of its current
+  path (its own node's carrier); for a deleted file, the current carrier of the folder it was
+  in last (the parent of its newest version's path; the deepest existing node on that
+  folder's chain). Every version of a visible file shows, wherever it was written; every
+  version of a hidden file is left out. The carrier recorded on a version's start change is
+  not checked. A read by path at a moment (`?at=`) checks the file that answers there: its
+  current path, or its last folder if it was deleted, not the old path. A folder in a
+  point-in-time view is shown when the caller can read the current carrier of its path. In
+  `list?at=` and the version list the filter runs in the query (by node, against the
+  caller's readable carriers, as `store/history.rs` binds `readable.sql_filter()`), so a page
+  never comes back short because of a filter after the query. A file restore also checks this
+  access on the source. Not found and forbidden both answer `not_found`. Token `paths` apply
+  to every path a history answer shows, for admins too: a version at a path outside them is
+  left out, and a requested path outside them keeps its `403 forbidden`.
 - A "history starts at <time> under <folder>" message names the folder only when the caller can
   read it, and is given only after the access check.
 

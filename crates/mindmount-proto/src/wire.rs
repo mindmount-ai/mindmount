@@ -78,7 +78,9 @@ pub struct ChangesQuery<P = FsPath> {
 
 /// `GET /v1/versions`: the versions of the file now at `path`, or of the file `node_id` (a
 /// deleted one too); exactly one of the two. Continues before `cursor` (the `next_cursor` of
-/// the previous page).
+/// the previous page). A readable file with no versions answers an empty list by `path`; by
+/// `node_id`, a file whose history the caller may not see, or that never existed, answers
+/// `not_found`, so the two look the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionsQuery<P = FsPath> {
     pub path: Option<P>,

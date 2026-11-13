@@ -1,7 +1,8 @@
-//! Who sees history (spec 7): the version list follows a file through its renames, and shows
-//! a version when the caller can read the current carrier of its path, never checking the
-//! carrier recorded when it was written. The change log keeps its own rule (recorded and
-//! current carrier). Token `paths` fence every path shown, for admins too.
+//! Who sees history (spec 7): the version list follows a file through its renames, and all
+//! of a file's history shows to whoever can read the file now (a deleted file: the folder it
+//! was in last), wherever each version was written; the carrier recorded when a version was
+//! written is never checked. The change log keeps its own rule (recorded and current
+//! carrier). Token `paths` fence every path shown, for admins too.
 
 use mindmount_proto::api::{ChangesResponse, MoveRequest, VersionsResponse};
 use mindmount_proto::error::ErrorCode;
@@ -191,38 +192,27 @@ async fn versions_of_a_deleted_file_by_node_id() {
 }
 
 #[tokio::test]
-async fn a_version_hidden_by_the_current_carrier_is_left_out() {
+async fn a_file_moved_under_a_hidden_folder_hides_all_its_versions() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    seed(&app, "/docs/team/a.md", "draft").await;
-    move_as(&app.root(), &app, "/docs/team/a.md", "/docs/pub/a.md").await;
-    let gone = node_id_of(&app, "/docs/team/gone.md").await;
-    delete(&app, "/docs/team/gone.md").await;
+    let node_id = node_id_of(&app, "/docs/pub/a.md").await;
+    move_as(&app.root(), &app, "/docs/pub/a.md", "/docs/team/a.md").await;
     restrict(&app, "/docs/team", "bob").await;
 
     let alice = historian(&app, "alice");
-    let mut one = by_path("/docs/pub/a.md");
-    one.push(("limit", "1".into()));
-    let list = versions(&alice, &one).await;
-    assert_eq!(paths(&list), ["/docs/pub/a.md"]);
+    for query in [by_path("/docs/team/a.md"), by_node(node_id)] {
+        assert_refused(
+            versions_query(&alice, &query).await,
+            404,
+            ErrorCode::NotFound,
+        )
+        .await;
+    }
+    let bob = versions(&historian(&app, "bob"), &by_path("/docs/team/a.md")).await;
     assert_eq!(
-        list.next_cursor, None,
-        "the hidden version is filtered in the query, so the page is not cut short"
-    );
-    let bob = versions(&historian(&app, "bob"), &by_path("/docs/pub/a.md")).await;
-    assert_eq!(paths(&bob), ["/docs/pub/a.md", "/docs/team/a.md"]);
-
-    assert_refused(
-        versions_query(&alice, &by_node(gone)).await,
-        404,
-        ErrorCode::NotFound,
-    )
-    .await;
-    let bob_gone = versions(&historian(&app, "bob"), &by_node(gone)).await;
-    assert_eq!(
-        kinds(&bob_gone),
-        [VersionKind::Delete, VersionKind::Create],
-        "a deleted file is governed by the folder it was in"
+        paths(&bob),
+        ["/docs/team/a.md", "/docs/pub/a.md"],
+        "the version written at the open path follows the file"
     );
 }
 
@@ -235,21 +225,47 @@ async fn a_version_written_under_a_hidden_carrier_shows_after_the_file_moves_to_
     seed(&app, "/docs/team/a.md", "secret draft").await;
     move_as(&app.root(), &app, "/docs/team/a.md", "/docs/pub/a.md").await;
 
-    let alice = historian(&app, "alice");
-    let list = versions(&alice, &by_path("/docs/pub/a.md")).await;
-    assert_eq!(kinds(&list), [VersionKind::Move]);
-    assert_eq!(paths(&list), ["/docs/pub/a.md"]);
-    assert!(
-        list.versions[0].has_content,
-        "the content written under the hidden folder shows at its readable path"
-    );
+    let list = versions(&historian(&app, "alice"), &by_path("/docs/pub/a.md")).await;
+    assert_eq!(kinds(&list), [VersionKind::Move, VersionKind::Create]);
+    assert_eq!(paths(&list), ["/docs/pub/a.md", "/docs/team/a.md"]);
+    assert!(list.versions.iter().all(|v| v.has_content));
+}
 
-    remove_acl(&app, "/docs/team").await;
-    let list = versions(&alice, &by_path("/docs/pub/a.md")).await;
+#[tokio::test]
+async fn a_deleted_file_follows_the_folder_it_was_in_last() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    restrict(&app, "/docs/team", "bob").await;
+    let hidden_last = node_id_of(&app, "/docs/team/gone.md").await;
+    delete(&app, "/docs/team/gone.md").await;
+    let open_last = node_id_of(&app, "/docs/team/moved.md").await;
+    move_as(
+        &app.root(),
+        &app,
+        "/docs/team/moved.md",
+        "/docs/pub/moved.md",
+    )
+    .await;
+    delete(&app, "/docs/pub/moved.md").await;
+
+    let alice = historian(&app, "alice");
+    assert_refused(
+        versions_query(&alice, &by_node(hidden_last)).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    let bob = versions(&historian(&app, "bob"), &by_node(hidden_last)).await;
+    assert_eq!(kinds(&bob), [VersionKind::Delete, VersionKind::Create]);
+    let list = versions(&alice, &by_node(open_last)).await;
     assert_eq!(
         paths(&list),
-        ["/docs/pub/a.md", "/docs/team/a.md"],
-        "the carrier recorded at the start change is not checked"
+        [
+            "/docs/pub/moved.md",
+            "/docs/pub/moved.md",
+            "/docs/team/moved.md"
+        ],
+        "every version shows, the one written in the hidden folder too"
     );
 }
 
