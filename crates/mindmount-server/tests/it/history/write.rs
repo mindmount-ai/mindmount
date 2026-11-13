@@ -12,7 +12,7 @@ use reqwest::Method;
 use serde_json::json;
 
 use super::invariant;
-use super::policy::{history_off, history_on};
+use super::policy::{history_off, history_on, put_policy};
 use crate::blobs::{object_key, put_large, queued};
 use crate::common::{self, TestApp, p};
 
@@ -93,41 +93,61 @@ async fn put_as(app: &TestApp, principal: &str, path: &str, body: &str) {
     assert!(response.status().is_success(), "{}", response.status());
 }
 
+/// Writes `body` at `path` as root, then checks the invariant.
+pub(crate) async fn seed(app: &TestApp, path: &str, body: &str) {
+    app.root().seed_text(path, body).await;
+    invariant::check(app, None).await;
+}
+
+/// Writes a large file of `fill` at `path`, then checks the invariant.
+pub(crate) async fn large(app: &TestApp, path: &str, fill: u8) {
+    put_large(app, path, fill).await;
+    invariant::check(app, None).await;
+}
+
+/// Deletes the file at `path` as root, then checks the invariant.
+pub(crate) async fn delete(app: &TestApp, path: &str) {
+    let response = app.root().delete_file(path).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    invariant::check(app, None).await;
+}
+
 #[tokio::test]
 async fn a_save_keeps_the_old_content_in_the_previous_version() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/a.md", "one").await;
-    app.root().seed_text("/docs/a.md", "two").await;
+    seed(&app, "/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "two").await;
     let inline = versions_at(&app, "/docs/a.md").await;
     assert_eq!(contents(&inline), [Some(&b"one"[..]), Some(&b"two"[..])]);
     assert_eq!(inline[0].superseded_by, Some(inline[1].change_id));
     assert_eq!(pointer(&app, "/docs/a.md").await, Some(inline[1].change_id));
-    invariant::check(&app, None).await;
 
-    put_large(&app, "/docs/big.bin", 1).await;
+    large(&app, "/docs/big.bin", 1).await;
     let old = object_key(&app, "/docs/big.bin").await;
-    put_large(&app, "/docs/big.bin", 2).await;
+    large(&app, "/docs/big.bin", 2).await;
     let new = object_key(&app, "/docs/big.bin").await;
     assert_ne!(old, new, "the live file has a new key");
-    let large = versions_at(&app, "/docs/big.bin").await;
-    let keys: Vec<Option<&str>> = large.iter().map(|v| v.object_key.as_deref()).collect();
+    let large_versions = versions_at(&app, "/docs/big.bin").await;
+    let keys: Vec<Option<&str>> = large_versions
+        .iter()
+        .map(|v| v.object_key.as_deref())
+        .collect();
     assert_eq!(keys, [Some(old.as_str()), Some(new.as_str())]);
     assert_eq!(
         queued(&app).await,
         BTreeSet::new(),
         "the old key stays with its version"
     );
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn every_version_keeps_its_own_copy_of_inline_content() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "one").await;
     put_as(&app, "alice", "/docs/a.md", "two").await;
-    app.root().seed_text("/docs/a.md", "three").await;
+    seed(&app, "/docs/a.md", "three").await;
     let versions = versions_at(&app, "/docs/a.md").await;
     assert_eq!(
         contents(&versions),
@@ -140,23 +160,25 @@ async fn every_version_keeps_its_own_copy_of_inline_content() {
         .execute(app.owner_pool().await)
         .await
         .unwrap();
+    invariant::check(&app, None).await;
     let left = versions_at(&app, "/docs/a.md").await;
     assert_eq!(
         contents(&left),
         [Some(&b"one"[..]), Some(&b"three"[..])],
         "removing one version leaves the others whole"
     );
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn saves_by_one_actor_in_one_minute_merge() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "one").await;
     same_minute(&app).await;
+    // The pair must share a minute: the invariant is checked after it, not between.
     app.root().seed_text("/docs/a.md", "two").await;
     app.root().seed_text("/docs/a.md", "three").await;
+    invariant::check(&app, None).await;
     let versions = versions_at(&app, "/docs/a.md").await;
     assert_eq!(kinds(&versions), ["create", "save"]);
     assert_eq!(
@@ -172,18 +194,19 @@ async fn saves_by_one_actor_in_one_minute_merge() {
     .await
     .unwrap();
     assert_eq!(changes, 3, "the audit log keeps every save");
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn a_merged_large_save_queues_the_replaced_object() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    put_large(&app, "/docs/big.bin", 1).await;
+    large(&app, "/docs/big.bin", 1).await;
     same_minute(&app).await;
+    // The pair must share a minute: the invariant is checked after it, not between.
     put_large(&app, "/docs/big.bin", 2).await;
     let merged_away = object_key(&app, "/docs/big.bin").await;
     put_large(&app, "/docs/big.bin", 3).await;
+    invariant::check(&app, None).await;
     let versions = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&versions), ["create", "save"]);
     assert_eq!(
@@ -192,15 +215,15 @@ async fn a_merged_large_save_queues_the_replaced_object() {
         "the merge takes the node's new key"
     );
     assert_eq!(queued(&app).await, BTreeSet::from([merged_away]));
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn another_actor_or_the_next_minute_starts_a_version() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "one").await;
     same_minute(&app).await;
+    // The pair must share a minute: the invariant is checked after it, not between.
     app.root().seed_text("/docs/a.md", "two").await;
     put_as(&app, "alice", "/docs/a.md", "three").await;
     assert_eq!(
@@ -209,6 +232,7 @@ async fn another_actor_or_the_next_minute_starts_a_version() {
         "another actor"
     );
     common::clock::age(&app, 1).await;
+    invariant::check(&app, None).await;
     put_as(&app, "alice", "/docs/a.md", "four").await;
     let versions = versions_at(&app, "/docs/a.md").await;
     assert_eq!(
@@ -221,18 +245,21 @@ async fn another_actor_or_the_next_minute_starts_a_version() {
         ],
         "the next minute"
     );
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn a_save_never_merges_into_a_create_or_baseline() {
     let app = TestApp::spawn().await;
-    app.root().seed_text("/docs/old.md", "before").await;
+    seed(&app, "/docs/old.md", "before").await;
     history_on(&app, "/docs", 30).await;
     same_minute(&app).await;
     app.root().seed_text("/docs/old.md", "after").await;
+    invariant::check(&app, None).await;
+    same_minute(&app).await;
+    // The pair must share a minute: the invariant is checked after it, not between.
     app.root().seed_text("/docs/a.md", "one").await;
     app.root().seed_text("/docs/a.md", "two").await;
+    invariant::check(&app, None).await;
     assert_eq!(
         kinds(&versions_at(&app, "/docs/old.md").await),
         ["baseline", "save"]
@@ -241,28 +268,30 @@ async fn a_save_never_merges_into_a_create_or_baseline() {
         kinds(&versions_at(&app, "/docs/a.md").await),
         ["create", "save"]
     );
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn after_history_is_turned_off_saves_never_merge() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "one").await;
     same_minute(&app).await;
+    // "two" and "three" must share a minute: the invariant is checked after the three
+    // steps, so the policy change between them is the unchecked request.
     app.root().seed_text("/docs/a.md", "two").await;
-    history_off(&app, "/docs").await;
+    let off = put_policy(&app, json!({"path": "/docs", "history": "off"})).await;
+    assert!(off.status().is_success(), "{}", off.status());
     app.root().seed_text("/docs/a.md", "three").await;
+    invariant::check(&app, None).await;
     let versions = versions_at(&app, "/docs/a.md").await;
     assert_eq!(contents(&versions), [Some(&b"one"[..]), Some(&b"two"[..])]);
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn a_save_after_history_is_turned_off_ends_the_newest_version() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "one").await;
     history_off(&app, "/docs").await;
     let current = versions_at(&app, "/docs/a.md").await;
     assert_eq!(
@@ -270,48 +299,40 @@ async fn a_save_after_history_is_turned_off_ends_the_newest_version() {
         "turning off changes no version"
     );
 
-    app.root().seed_text("/docs/a.md", "two").await;
+    seed(&app, "/docs/a.md", "two").await;
     let ended = versions_at(&app, "/docs/a.md").await;
     assert_eq!(ended.len(), 1);
     assert!(ended[0].superseded_by.is_some() && ended[0].expires_at.is_some());
     assert_eq!(pointer(&app, "/docs/a.md").await, None);
-    app.root().seed_text("/docs/a.md", "three").await;
+    seed(&app, "/docs/a.md", "three").await;
     assert_eq!(
         versions_at(&app, "/docs/a.md").await[0].superseded_by,
         ended[0].superseded_by
     );
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn same_hash_save_keeps_the_old_key_for_the_version_and_queues_nothing() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    put_large(&app, "/docs/big.bin", 1).await;
+    large(&app, "/docs/big.bin", 1).await;
     let old = object_key(&app, "/docs/big.bin").await;
-    put_large(&app, "/docs/big.bin", 1).await;
+    large(&app, "/docs/big.bin", 1).await;
     let new = object_key(&app, "/docs/big.bin").await;
     assert_ne!(old, new, "an upload is a new key");
     let versions = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&versions), ["create"], "no version, no merge");
     assert_eq!(versions[0].object_key.as_deref(), Some(old.as_str()));
     assert_eq!(queued(&app).await, BTreeSet::new());
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
 async fn a_delete_writes_a_delete_version_and_the_key_stays_with_the_previous_version() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    put_large(&app, "/docs/big.bin", 1).await;
+    large(&app, "/docs/big.bin", 1).await;
     let key = object_key(&app, "/docs/big.bin").await;
-    assert!(
-        app.root()
-            .delete_file("/docs/big.bin")
-            .await
-            .status()
-            .is_success()
-    );
+    delete(&app, "/docs/big.bin").await;
     let versions = versions_at(&app, "/docs/big.bin").await;
     assert_eq!(kinds(&versions), ["create", "delete"]);
     let delete = &versions[1];
@@ -327,7 +348,6 @@ async fn a_delete_writes_a_delete_version_and_the_key_stays_with_the_previous_ve
     assert_eq!(versions[0].superseded_by, Some(delete.change_id));
     assert_eq!(versions[0].object_key.as_deref(), Some(key.as_str()));
     assert_eq!(queued(&app).await, BTreeSet::new());
-    invariant::check(&app, None).await;
 }
 
 /// Removes the version `change_id` as the table owner and releases its key, as expiry will.
@@ -345,6 +365,7 @@ async fn remove_version(app: &TestApp, change_id: i64, key: &str) {
         .await
         .unwrap();
     owner.commit().await.unwrap();
+    invariant::check(app, None).await;
 }
 
 /// Changes only the file's metadata: a change with no new content.
@@ -362,6 +383,7 @@ async fn touch_metadata(app: &TestApp, path: &str) {
         .await
         .unwrap();
     assert!(response.status().is_success(), "{}", response.status());
+    invariant::check(app, None).await;
 }
 
 /// A large file whose key the file and two versions share: created under history, then a
@@ -369,7 +391,7 @@ async fn touch_metadata(app: &TestApp, path: &str) {
 /// same content (the same key).
 async fn key_shared_by_two_versions(app: &TestApp, path: &str) -> (String, Vec<VersionRow>) {
     history_on(app, "/docs", 30).await;
-    put_large(app, path, 1).await;
+    large(app, path, 1).await;
     history_off(app, "/docs").await;
     touch_metadata(app, path).await;
     history_on(app, "/docs", 30).await;
@@ -388,7 +410,6 @@ async fn key_shared_by_two_versions(app: &TestApp, path: &str) -> (String, Vec<V
 async fn a_key_is_queued_only_when_its_last_reference_goes() {
     let app = TestApp::spawn().await;
     let (key, versions) = key_shared_by_two_versions(&app, "/docs/big.bin").await;
-    invariant::check(&app, None).await;
 
     remove_version(&app, versions[0].change_id, &key).await;
     assert_eq!(
@@ -396,19 +417,12 @@ async fn a_key_is_queued_only_when_its_last_reference_goes() {
         BTreeSet::new(),
         "the file and a version still use it"
     );
-    assert!(
-        app.root()
-            .delete_file("/docs/big.bin")
-            .await
-            .status()
-            .is_success()
-    );
+    delete(&app, "/docs/big.bin").await;
     assert_eq!(
         queued(&app).await,
         BTreeSet::new(),
         "a version still uses it"
     );
-    invariant::check(&app, None).await;
 
     remove_version(&app, versions[1].change_id, &key).await;
     assert_eq!(
@@ -416,7 +430,6 @@ async fn a_key_is_queued_only_when_its_last_reference_goes() {
         BTreeSet::from([key]),
         "the last reference went"
     );
-    invariant::check(&app, None).await;
 }
 
 /// The key lock or the node row the owner session holds; the adder waits for it.
@@ -458,7 +471,7 @@ async fn a_new_reference_racing_the_last_removal_of_its_key_never_loses_content(
 
     // The remover holds the node row: it moves the file's content inline and releases the
     // key; the baseline waits for the row and then copies the inline content.
-    put_large(&app, "/docs/a.bin", 1).await;
+    large(&app, "/docs/a.bin", 1).await;
     let released = object_key(&app, "/docs/a.bin").await;
     let (mut owner, pid) = owner_session(&app).await;
     sqlx::query(
@@ -478,10 +491,10 @@ async fn a_new_reference_racing_the_last_removal_of_its_key_never_loses_content(
     common::wait_until_blocked_by(&app, pid).await;
     owner.commit().await.unwrap();
     assert!(finished(turn_on).await.status().is_success());
+    invariant::check(&app, None).await;
     assert!(queued(&app).await.contains(&released));
     let baseline = versions_at(&app, "/docs/a.bin").await;
     assert_eq!(baseline[0].content.as_deref(), Some(&b"\x01"[..]));
-    invariant::check(&app, None).await;
 
     // The remover holds the key lock while it drops a version that shares the key; the
     // baseline waits for the key lock, then sees the file still holds the key and adds it.
@@ -507,13 +520,13 @@ async fn a_new_reference_racing_the_last_removal_of_its_key_never_loses_content(
     owner.commit().await.unwrap();
     let response = finished(turn_on).await;
     assert!(response.status().is_success(), "{}", response.status());
+    invariant::check(&app, None).await;
     assert!(
         !queued(&app).await.contains(&key),
         "the file and the new baseline use it"
     );
     let kept = versions_at(&app, "/docs/b.bin").await;
     assert_eq!(kinds(&kept), ["baseline", "baseline"]);
-    invariant::check(&app, None).await;
 }
 
 #[tokio::test]
@@ -521,25 +534,12 @@ async fn an_unversioned_folder_never_gets_versions() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     history_off(&app, "/docs/private").await;
-    app.root().seed_text("/plain/a.md", "one").await;
-    app.root().seed_text("/plain/a.md", "two").await;
-    put_large(&app, "/plain/big.bin", 1).await;
-    app.root().seed_text("/docs/private/b.md", "one").await;
-    app.root().seed_text("/docs/private/b.md", "two").await;
-    assert!(
-        app.root()
-            .delete_file("/plain/a.md")
-            .await
-            .status()
-            .is_success()
-    );
-    assert!(
-        app.root()
-            .delete_file("/docs/private/b.md")
-            .await
-            .status()
-            .is_success()
-    );
+    seed(&app, "/plain/a.md", "one").await;
+    seed(&app, "/plain/a.md", "two").await;
+    large(&app, "/plain/big.bin", 1).await;
+    seed(&app, "/docs/private/b.md", "one").await;
+    seed(&app, "/docs/private/b.md", "two").await;
+    delete(&app, "/plain/a.md").await;
+    delete(&app, "/docs/private/b.md").await;
     assert_eq!(super::policy::version_count(&app).await, 0);
-    invariant::check(&app, None).await;
 }

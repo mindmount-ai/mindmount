@@ -20,7 +20,8 @@ pub(crate) struct Model;
 ///   one pending upload or one queued delete, never two of those; every key a node or a
 ///   version references is in the bucket, and neither pending nor queued;
 /// - every live file whose folder is versioned now has a pointer naming its one version that
-///   has not ended;
+///   has not ended, and every version that has not ended is named by its live file's pointer
+///   (a delete or a later change always ends it);
 /// - every live folder whose parent is versioned now has one open folder row, newer than any
 ///   ended row of its path, and a folder with no entry left there has no open row.
 pub(crate) async fn check(app: &TestApp, _model: Option<&Model>) {
@@ -28,6 +29,7 @@ pub(crate) async fn check(app: &TestApp, _model: Option<&Model>) {
     common::bucket::assert_every_object_has_one_owner(app).await;
     let state = State::read(app).await;
     every_versioned_file_points_at_its_current_version(&state);
+    every_current_version_is_its_files_newest(&state);
     every_folder_with_a_versioned_parent_has_its_rows(&state);
 }
 
@@ -146,6 +148,25 @@ fn every_versioned_file_points_at_its_current_version(state: &State) {
             Some(current.clone()),
             "{}: the pointer must name the file's one current version (current: {current:?})",
             node.path
+        );
+    }
+}
+
+fn every_current_version_is_its_files_newest(state: &State) {
+    let pointers: BTreeMap<Uuid, Option<i64>> = state
+        .nodes
+        .iter()
+        .map(|node| (node.id, node.history_change_id))
+        .collect();
+    for version in state.versions.values() {
+        if version.superseded_by.is_some() {
+            continue;
+        }
+        assert_eq!(
+            pointers.get(&version.node_id),
+            Some(&Some(version.change_id)),
+            "version {} has not ended, but its file is gone or points elsewhere",
+            version.change_id
         );
     }
 }

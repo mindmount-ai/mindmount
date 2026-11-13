@@ -8,8 +8,8 @@ use reqwest::Method;
 use serde_json::json;
 
 use super::invariant;
-use super::write::{VersionRow, versions_at};
-use crate::blobs::{object_key, put_large};
+use super::write::{VersionRow, large, seed, versions_at};
+use crate::blobs::object_key;
 use crate::common::{self, TestApp, assert_refused};
 
 /// Sends `PUT /v1/anchors` with `body` as root.
@@ -22,15 +22,18 @@ pub(crate) async fn put_policy(app: &TestApp, body: serde_json::Value) -> reqwes
         .unwrap()
 }
 
-async fn expect_ok(response: reqwest::Response) {
+/// Asserts the policy change succeeded, then checks the invariant.
+async fn expect_ok(app: &TestApp, response: reqwest::Response) {
     let status = response.status();
     let text = response.text().await.unwrap();
     assert!(status.is_success(), "{status} {text}");
+    invariant::check(app, None).await;
 }
 
 /// Turns history on at `path` with a window of `days`.
 pub(crate) async fn history_on(app: &TestApp, path: &str, days: u16) {
     expect_ok(
+        app,
         put_policy(
             app,
             json!({"path": path, "history": "on", "window_days": days}),
@@ -41,11 +44,19 @@ pub(crate) async fn history_on(app: &TestApp, path: &str, days: u16) {
 }
 
 pub(crate) async fn history_off(app: &TestApp, path: &str) {
-    expect_ok(put_policy(app, json!({"path": path, "history": "off"})).await).await;
+    expect_ok(
+        app,
+        put_policy(app, json!({"path": path, "history": "off"})).await,
+    )
+    .await;
 }
 
 pub(crate) async fn history_inherit(app: &TestApp, path: &str) {
-    expect_ok(put_policy(app, json!({"path": path, "history": null})).await).await;
+    expect_ok(
+        app,
+        put_policy(app, json!({"path": path, "history": null})).await,
+    )
+    .await;
 }
 
 async fn remove_anchor(app: &TestApp, path: &str) {
@@ -56,7 +67,7 @@ async fn remove_anchor(app: &TestApp, path: &str) {
         .send()
         .await
         .unwrap();
-    expect_ok(response).await;
+    expect_ok(app, response).await;
 }
 
 /// An anchor's history start and end.
@@ -103,10 +114,10 @@ fn only(versions: &[VersionRow]) -> &VersionRow {
 #[tokio::test]
 async fn turning_history_on_makes_a_baseline_for_each_file() {
     let app = TestApp::spawn().await;
-    app.root().seed_text("/docs/a.md", "alpha").await;
-    app.root().seed_text("/docs/sub/b.md", "beta").await;
-    put_large(&app, "/docs/big.bin", 1).await;
-    app.root().seed_text("/other.md", "elsewhere").await;
+    seed(&app, "/docs/a.md", "alpha").await;
+    seed(&app, "/docs/sub/b.md", "beta").await;
+    large(&app, "/docs/big.bin", 1).await;
+    seed(&app, "/other.md", "elsewhere").await;
     invariant::check(&app, None).await;
 
     history_on(&app, "/docs", 7).await;
@@ -142,12 +153,11 @@ async fn turning_history_on_makes_a_baseline_for_each_file() {
 async fn turning_on_over_the_cap_is_too_large() {
     let app = TestApp::spawn_with(|config| config.limits.listing.max_subtree_nodes = 3).await;
     for name in ["a", "b", "c", "d"] {
-        app.root()
-            .seed_text(&format!("/docs/{name}.md"), name)
-            .await;
+        seed(&app, &format!("/docs/{name}.md"), name).await;
     }
     let refused = put_policy(&app, json!({"path": "/docs", "history": "on"})).await;
     let error = assert_refused(refused, 413, ErrorCode::TooLarge).await;
+    invariant::check(&app, None).await;
     assert!(error.message.contains("per subfolder"), "{}", error.message);
     assert_eq!(version_count(&app).await, 0);
     invariant::check(&app, None).await;
@@ -162,8 +172,8 @@ async fn inherit_or_removal_of_an_off_anchor_versions_its_files() {
     history_on(&app, "/docs", 30).await;
     history_off(&app, "/docs/off").await;
     history_off(&app, "/docs/gone").await;
-    app.root().seed_text("/docs/off/a.md", "a").await;
-    app.root().seed_text("/docs/gone/b.md", "b").await;
+    seed(&app, "/docs/off/a.md", "a").await;
+    seed(&app, "/docs/gone/b.md", "b").await;
     assert_eq!(version_count(&app).await, 0, "off folders keep no versions");
     invariant::check(&app, None).await;
 
@@ -186,8 +196,9 @@ async fn inherit_or_removal_of_an_off_anchor_versions_its_files() {
 async fn an_override_under_an_on_folder_keeps_its_history_start() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/sub/a.md", "a").await;
+    seed(&app, "/docs/sub/a.md", "a").await;
     common::clock::age(&app, 5).await;
+    invariant::check(&app, None).await;
     let (since, _) = stamps(&app, "/docs").await;
 
     history_on(&app, "/docs/sub", 7).await;
@@ -213,6 +224,7 @@ async fn turning_off_sets_history_until_and_inherit_under_an_unset_parent_counts
     assert!(ended.is_some(), "inherit under an unset parent is off");
 
     common::clock::age(&app, 1).await;
+    invariant::check(&app, None).await;
     history_on(&app, "/docs", 30).await;
     let (restarted, cleared) = stamps(&app, "/docs").await;
     assert!(restarted > since, "a new start");
@@ -230,6 +242,7 @@ async fn a_bad_window_or_window_without_on_is_invalid() {
         json!({"path": "/docs", "history": null, "window_days": 7}),
     ] {
         assert_refused(put_policy(&app, body).await, 400, ErrorCode::InvalidRequest).await;
+        invariant::check(&app, None).await;
     }
 }
 
@@ -271,8 +284,8 @@ async fn the_policy_row_records_history_and_window() {
 async fn a_window_change_updates_the_versions_the_anchor_made() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/a.md", "one").await;
-    app.root().seed_text("/docs/a.md", "two").await;
+    seed(&app, "/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "two").await;
     history_on(&app, "/docs", 3).await;
     let versions = versions_at(&app, "/docs/a.md").await;
     assert!(
@@ -297,10 +310,10 @@ async fn a_window_change_updates_the_versions_the_anchor_made() {
 async fn turning_history_on_again_resumes_an_unchanged_file_and_baselines_a_changed_one() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
-    app.root().seed_text("/docs/kept.md", "kept").await;
-    app.root().seed_text("/docs/changed.md", "one").await;
+    seed(&app, "/docs/kept.md", "kept").await;
+    seed(&app, "/docs/changed.md", "one").await;
     history_off(&app, "/docs").await;
-    app.root().seed_text("/docs/changed.md", "two").await;
+    seed(&app, "/docs/changed.md", "two").await;
     invariant::check(&app, None).await;
 
     history_on(&app, "/docs", 30).await;
