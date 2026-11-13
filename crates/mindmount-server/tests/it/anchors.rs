@@ -1,11 +1,16 @@
 use crate::common;
 
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, assert_carrier_invariant, count};
-use mindmount_proto::api::{AclEntry, PrincipalType, PutAnchorRequest, SetAclRequest};
+use mindmount_proto::api::{
+    AclEntry, AnchorsResponse, HistorySetting, PrincipalType, PutAnchorRequest, SetAclRequest,
+};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use reqwest::Method;
+
+use crate::history::policy::{history_off, history_on};
+use crate::history::write::{large, seed};
 
 fn anchor_body(path: &str) -> PutAnchorRequest {
     PutAnchorRequest {
@@ -278,4 +283,118 @@ async fn admin_tokens_keep_their_paths_restriction_on_anchors() {
         204
     );
     assert_carrier_invariant(&app).await;
+}
+
+/// `GET /v1/anchors` for `path` as `actor`, with an optional page.
+async fn list_anchors(
+    actor: &Actor<'_>,
+    path: &str,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> reqwest::Response {
+    let mut query = vec![("path", path.to_owned())];
+    if let Some(cursor) = cursor {
+        query.push(("cursor", cursor.to_owned()));
+    }
+    if let Some(limit) = limit {
+        query.push(("limit", limit.to_string()));
+    }
+    actor
+        .request(Method::GET, "/v1/anchors")
+        .query(&query)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn anchors_page(
+    app: &TestApp,
+    path: &str,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+) -> AnchorsResponse {
+    let response = list_anchors(&app.root(), path, cursor, limit).await;
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+fn paths_of(page: &AnchorsResponse) -> Vec<&str> {
+    page.anchors
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn anchors_lists_policy_and_history_size() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 7).await;
+    history_off(&app, "/docs/private").await;
+    assert_eq!(put_anchor(&app, "/team").await.status(), 200);
+    seed(&app, "/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "two!").await;
+    large(&app, "/docs/big.bin", 1).await;
+    seed(&app, "/docs/private/p.md", "unversioned").await;
+    let tenant = app.tenant_id().await;
+    let object_bytes: i64 = sqlx::query_scalar(
+        "SELECT size_bytes FROM versions WHERE tenant_id = $1 AND object_key IS NOT NULL",
+    )
+    .bind(tenant)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+
+    let all = anchors_page(&app, "/", None, None).await;
+    assert_eq!(paths_of(&all), ["/", "/docs", "/docs/private", "/team"]);
+    assert_eq!(all.next_cursor, None);
+    let docs = &all.anchors[1];
+    assert_eq!(docs.history, Some(HistorySetting::On));
+    assert_eq!(docs.window_days, Some(7));
+    assert!(docs.history_since.is_some());
+    assert_eq!(docs.history_until, None);
+    assert_eq!(docs.versions, 3);
+    assert_eq!(docs.bytes_inline, 7, "\"one\" and \"two!\"");
+    assert_eq!(docs.bytes_object, u64::try_from(object_bytes).unwrap());
+    let private = &all.anchors[2];
+    assert_eq!(private.history, Some(HistorySetting::Off));
+    assert_eq!(private.window_days, None);
+    assert_eq!((private.versions, private.bytes_inline), (0, 0));
+    let team = &all.anchors[3];
+    assert_eq!(team.history, None, "an anchor that sets no policy inherits");
+
+    let first = anchors_page(&app, "/", None, Some(2)).await;
+    assert_eq!(paths_of(&first), ["/", "/docs"]);
+    let cursor = first.next_cursor.expect("more anchors follow");
+    let rest = anchors_page(&app, "/", Some(cursor.as_str()), Some(2)).await;
+    assert_eq!(paths_of(&rest), ["/docs/private", "/team"]);
+
+    let below = anchors_page(&app, "/docs", None, None).await;
+    assert_eq!(paths_of(&below), ["/docs", "/docs/private"]);
+    let none = anchors_page(&app, "/nowhere", None, None).await;
+    assert!(none.anchors.is_empty());
+}
+
+#[tokio::test]
+async fn anchors_needs_admin() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let writer = issuer.token(&app.tenant, "writer", common::READ_WRITE_SCOPES, None);
+    common::assert_refused(
+        list_anchors(&app.with_token(&writer), "/", None, None).await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+
+    let scoped = issuer.token(&app.tenant, "scoped", ADMIN_SCOPES, Some(&["/a"]));
+    let scoped_actor = app.with_token(&scoped);
+    common::assert_refused(
+        list_anchors(&scoped_actor, "/", None, None).await,
+        403,
+        ErrorCode::Forbidden,
+    )
+    .await;
+    assert_eq!(
+        list_anchors(&scoped_actor, "/a", None, None).await.status(),
+        200
+    );
 }

@@ -260,7 +260,8 @@ pub async fn delete_file_locked(
     let rows = delete_file_rows(conn, tenant, request, node, &resolved.physical).await?;
     record_delete_history(conn, tenant, deleted, &rows).await?;
     let released: Vec<&BlobKey> = locked.object_key.iter().collect();
-    release_keys(conn, tenant, &released, delete_grace).await
+    release_keys(conn, tenant, &released, delete_grace).await?;
+    Ok(())
 }
 
 /// The history statements of a file delete, after its change rows: a delete version in a

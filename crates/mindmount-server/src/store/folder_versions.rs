@@ -177,3 +177,29 @@ pub const UPDATE_FOLDERS_SQL: &str = "WITH f AS (
      FROM f
      WHERE o.tenant_id = $1 AND o.path = f.path AND o.change_id = f.open_change
        AND NOT f.live";
+
+/// Removes up to `limit` folder rows whose window passed (`expires_at < now()`, database
+/// clock), oldest first; returns how many. They hold no content and no key, so nothing else
+/// is locked; a row another transaction holds is skipped until the next pass.
+pub async fn remove_expired(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    limit: i64,
+) -> AppResult<u64> {
+    let removed = sqlx::query(REMOVE_EXPIRED_FOLDERS_SQL)
+        .bind(tenant)
+        .bind(limit)
+        .execute(&mut *conn)
+        .await
+        .db("remove_expired_folders")?
+        .rows_affected();
+    Ok(removed)
+}
+
+/// The outer `expires_at` condition is the subquery's again: it keeps the delete on the
+/// expiry index too, rather than on all of the tenant's rows.
+pub const REMOVE_EXPIRED_FOLDERS_SQL: &str = "DELETE FROM folder_versions o
+     WHERE o.tenant_id = $1 AND o.expires_at < now() AND (o.change_id, o.path) IN (
+         SELECT e.change_id, e.path FROM folder_versions e
+         WHERE e.tenant_id = $1 AND e.expires_at < now()
+         ORDER BY e.expires_at LIMIT $2 FOR UPDATE SKIP LOCKED)";

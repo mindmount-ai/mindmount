@@ -1,4 +1,4 @@
-use mindmount_proto::api::HistorySetting;
+use mindmount_proto::api::{AnchorEntry, AnchorsResponse, HistorySetting};
 use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
@@ -12,7 +12,7 @@ use super::history_policy::{
     AppliedPolicyChange, PolicyChange, PolicySetting, apply_policy_change,
 };
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{delete_node, fetch_node};
+use super::node::{HistoryFlag, delete_node, fetch_node};
 use super::resolver::FollowFinal;
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
@@ -303,4 +303,101 @@ async fn is_link_target(
     .fetch_one(&mut *conn)
     .await
     .db("is_link_target")
+}
+
+/// One page of `GET /v1/anchors`.
+#[derive(Debug, Clone, Copy)]
+pub struct AnchorsPage<'a> {
+    /// The anchors at or below it, physically (links are not followed: a link is no anchor).
+    pub path: &'a FsPath,
+    /// Continue after this anchor's path.
+    pub cursor: Option<&'a FsPath>,
+    pub limit: usize,
+}
+
+/// The anchors at or below `$2` (`$3`, `$4`: its descendant bounds), after the cursor `$5`,
+/// in path order, each with the size of the versions its policy made: one aggregate per
+/// anchor through `versions_policy`. Computed when asked (an admin request).
+pub const LIST_ANCHORS_SQL: &str = "SELECT n.path, n.history, n.history_window_days,
+            n.history_since, n.history_until, s.versions, s.bytes_inline, s.bytes_object
+     FROM nodes n
+     CROSS JOIN LATERAL (
+         SELECT count(*) AS versions,
+                coalesce(sum(octet_length(v.content)), 0)::bigint AS bytes_inline,
+                coalesce(sum(v.size_bytes) FILTER (WHERE v.object_key IS NOT NULL), 0)::bigint
+                    AS bytes_object
+         FROM versions v WHERE v.tenant_id = $1 AND v.policy_node_id = n.id) s
+     WHERE n.tenant_id = $1 AND n.kind = 'dir'
+       AND (n.path = $2 OR (n.path > $3 AND n.path < $4))
+       AND n.path > $5
+     ORDER BY n.path LIMIT $6";
+
+#[derive(sqlx::FromRow)]
+struct AnchorRow {
+    path: FsPath,
+    #[sqlx(flatten)]
+    history: HistoryFlag,
+    versions: i64,
+    bytes_inline: i64,
+    bytes_object: i64,
+}
+
+impl AnchorRow {
+    fn into_entry(self) -> AnchorEntry {
+        let (history, window_days, history_since, history_until) = match self.history {
+            HistoryFlag::Inherit { since, until } => (None, None, since, until),
+            HistoryFlag::On { window_days, since } => (
+                Some(HistorySetting::On),
+                Some(window_days),
+                Some(since),
+                None,
+            ),
+            HistoryFlag::Off { since, until } => (Some(HistorySetting::Off), None, since, until),
+        };
+        let count = |value: i64| u64::try_from(value).unwrap_or_default();
+        AnchorEntry {
+            path: self.path,
+            history,
+            window_days,
+            history_since,
+            history_until,
+            versions: count(self.versions),
+            bytes_inline: count(self.bytes_inline),
+            bytes_object: count(self.bytes_object),
+        }
+    }
+}
+
+/// The anchors at or below `page.path` with their history policy and history size (spec 4,
+/// `GET /v1/anchors`). The caller must hold `fs:admin` and have passed `check_requested_path`.
+pub async fn list_anchors(
+    state: &AppState,
+    tenant: TenantId,
+    page: AnchorsPage<'_>,
+) -> AppResult<AnchorsResponse> {
+    let (lower, upper) = page.path.descendant_bounds();
+    let after = page.cursor.map_or("", FsPath::as_str);
+    let fetch = i64::try_from(page.limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let mut rows: Vec<AnchorRow> = sqlx::query_as(LIST_ANCHORS_SQL)
+        .bind(tenant)
+        .bind(page.path.as_str())
+        .bind(lower)
+        .bind(upper)
+        .bind(after)
+        .bind(fetch)
+        .fetch_all(&mut *tx)
+        .await
+        .db("list_anchors")?;
+    tx.commit().await?;
+    let has_more = rows.len() > page.limit;
+    rows.truncate(page.limit);
+    let anchors: Vec<AnchorEntry> = rows.into_iter().map(AnchorRow::into_entry).collect();
+    let next_cursor = has_more
+        .then(|| anchors.last().map(|entry| entry.path.clone()))
+        .flatten();
+    Ok(AnchorsResponse {
+        anchors,
+        next_cursor,
+    })
 }

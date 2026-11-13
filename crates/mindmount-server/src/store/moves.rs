@@ -621,10 +621,11 @@ async fn record_move_history(
         update_folders(conn, tenant, last, &folders).await?;
     }
     if adds_key {
-        release_keys_locked(conn, tenant, &released, delete_grace).await
+        release_keys_locked(conn, tenant, &released, delete_grace).await?;
     } else {
-        release_keys(conn, tenant, &released, delete_grace).await
+        release_keys(conn, tenant, &released, delete_grace).await?;
     }
+    Ok(())
 }
 
 /// The file the move replaces, row-locked: only a visible file, under `overwrite`, when the

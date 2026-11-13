@@ -10,12 +10,17 @@ mod common;
 use chrono::{DateTime, Utc};
 use common::{TestApp, neighbour_roots_sql};
 use mindmount_proto::path::FsPath;
+use mindmount_server::expiry::{
+    EXPIRED_VERSIONS_SQL, EXPIRY_BATCH, LOCK_NODES_SQL,
+    LOCK_VERSIONS_SQL as EXPIRY_LOCK_VERSIONS_SQL,
+};
 use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
+use mindmount_server::store::anchors::LIST_ANCHORS_SQL;
 use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
-use mindmount_server::store::folder_versions::UPDATE_FOLDERS_SQL;
+use mindmount_server::store::folder_versions::{REMOVE_EXPIRED_FOLDERS_SQL, UPDATE_FOLDERS_SQL};
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use mindmount_server::store::history::CHANGES_SQL;
 use mindmount_server::store::history_policy::POLICIES_ABOVE_SQL;
@@ -32,6 +37,7 @@ use mindmount_server::store::object_queue::{
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
+use mindmount_server::store::versions::RELEASE_VERSIONS_SQL;
 use serde_json::Value;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
@@ -355,10 +361,16 @@ impl Planner {
     }
 }
 
+/// Both tests seed every tenant but their own as a neighbour (`NEIGHBOUR_TENANTS`); run side
+/// by side, each would seed into the other's tenants. They take this in turn.
+static NEIGHBOUR_SEEDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn hot_queries_use_indexes_as_the_rls_role() {
+    let _seeding = NEIGHBOUR_SEEDING.lock().await;
     let seeded = seeded().await;
     a_deep_writes_folder_statement_is_index_only(&seeded).await;
+    expiry_pass_uses_the_expiry_index(&seeded).await;
     let (tenant, doc) = (seeded.tenant, seeded.doc);
     let mut planner = Planner::open(&seeded).await;
     let folder = FsPath::parse("/kb/f7").unwrap();
@@ -653,6 +665,7 @@ const STALE_INDEX: &str = "tenant_id_heartbeat_at_idx";
 /// reading the tenant's whole queue, which may hold many rows still in their grace.
 #[tokio::test]
 async fn delete_worker_claim_uses_the_due_index() {
+    let _seeding = NEIGHBOUR_SEEDING.lock().await;
     let app = TestApp::spawn().await;
     app.owner_sql(&neighbour_roots_sql(NEIGHBOURS)).await;
     let tenants = format!("(SELECT $1::uuid AS t UNION ALL SELECT t FROM {NEIGHBOUR_TENANTS} n)");
@@ -805,4 +818,89 @@ fn narrows_by_index(plan: &Value, fragments: [&str; 2], column: &str) -> bool {
             .any(|value| narrows_by_index(value, fragments, column)),
         _ => false,
     }
+}
+
+/// One in `ENDED_EVERY` seeded versions has ended, and one in `EXPIRED_EVERY` of those has
+/// expired: most ended versions are still in their window.
+const ENDED_EVERY: i64 = 8;
+const EXPIRED_EVERY: i64 = 5;
+/// The partition index of `versions_expiry` and `folder_versions_expiry`.
+const EXPIRY_INDEX: &str = "tenant_id_expires_at_idx";
+
+/// The expiry pass finds the oldest expired versions and folder rows through their expiry
+/// indexes, never by reading the tenant's history; its locks, its delete and the anchors
+/// listing's per-anchor aggregate are key lookups. Run inside
+/// `hot_queries_use_indexes_as_the_rls_role`, on its seeded data.
+async fn expiry_pass_uses_the_expiry_index(seeded: &Seeded) {
+    let tenants = format!("(SELECT $1::uuid AS t UNION ALL SELECT t FROM {NEIGHBOUR_TENANTS} n)");
+    seeded
+        .app
+        .owner_sql(&format!(
+            "UPDATE versions SET superseded_by = change_id,
+                    expires_at = now() + CASE WHEN change_id % ({ENDED_EVERY} * {EXPIRED_EVERY}) = 0
+                                              THEN -interval '1 day' ELSE interval '1 day' END
+             WHERE tenant_id IN (SELECT t FROM {tenants} st) AND change_id % {ENDED_EVERY} = 0"
+        ))
+        .await;
+    seeded
+        .app
+        .owner_sql(&format!(
+            "INSERT INTO folder_versions (tenant_id, path, parent_path, change_id, superseded_by,
+                                          expires_at, window_days, policy_node_id)
+             SELECT st.t, '/kb/gone' || j, '/kb', 100000 + j, 100000 + j,
+                    now() + CASE WHEN j % {EXPIRED_EVERY} = 0
+                                 THEN -interval '1 day' ELSE interval '1 day' END,
+                    30, gen_random_uuid()
+             FROM {tenants} st CROSS JOIN generate_series(1, {DEEP_FOLDERS}) j"
+        ))
+        .await;
+    seeded
+        .app
+        .owner_raw("ANALYZE versions; ANALYZE folder_versions;")
+        .await;
+    let tenant = seeded.tenant;
+    let batch = i64::try_from(EXPIRY_BATCH).unwrap();
+    let mut planner = Planner::open(seeded).await;
+    let versions = planner
+        .check("expired versions", EXPIRED_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(batch)
+        })
+        .await;
+    let folders = planner
+        .check("expired folder rows", REMOVE_EXPIRED_FOLDERS_SQL, |q| {
+            q.bind(tenant).bind(batch)
+        })
+        .await;
+    for plan in versions.iter().chain(&folders) {
+        assert!(
+            narrows_by(plan, EXPIRY_INDEX, "expires_at"),
+            "the pass does not narrow an expiry index by expires_at:\n{plan:#}"
+        );
+    }
+    planner
+        .check("expiry: lock nodes", LOCK_NODES_SQL, |q| {
+            q.bind(tenant).bind(vec![seeded.doc])
+        })
+        .await;
+    planner
+        .check("expiry: lock versions", EXPIRY_LOCK_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(vec![1_i64, 2])
+        })
+        .await;
+    planner
+        .check("expiry: release versions", RELEASE_VERSIONS_SQL, |q| {
+            q.bind(tenant).bind(vec![1_i64, 2])
+        })
+        .await;
+    planner
+        .check("anchors with their history size", LIST_ANCHORS_SQL, |q| {
+            q.bind(tenant)
+                .bind("/kb/f7")
+                .bind("/kb/f7/")
+                .bind("/kb/f70")
+                .bind("")
+                .bind(101_i64)
+        })
+        .await;
+    planner.assert_indexed();
 }

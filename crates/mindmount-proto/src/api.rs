@@ -49,6 +49,35 @@ pub enum HistorySetting {
 
 crate::names::wire_names!(HistorySetting, "history setting", { On => "on", Off => "off" });
 
+/// `GET /v1/anchors`: a page of anchors in path order. `next_cursor` is passed back as
+/// `cursor` for the next page; `None` on the last one.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnchorsResponse {
+    pub anchors: Vec<AnchorEntry>,
+    pub next_cursor: Option<FsPath>,
+}
+
+/// An anchor with its history policy and the size of the history it made: the versions whose
+/// policy is this anchor's, and their content bytes in Postgres and in S3 (a key that several
+/// versions share counts once per version).
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnchorEntry {
+    pub path: FsPath,
+    /// The anchor's own policy; `null` inherits it.
+    pub history: Option<HistorySetting>,
+    /// Set with `"on"`.
+    pub window_days: Option<u16>,
+    /// When history last started here.
+    pub history_since: Option<DateTime<Utc>>,
+    /// When history last ended here; `null` while on.
+    pub history_until: Option<DateTime<Utc>>,
+    pub versions: u64,
+    pub bytes_inline: u64,
+    pub bytes_object: u64,
+}
+
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

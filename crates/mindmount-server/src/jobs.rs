@@ -1,6 +1,7 @@
-//! Background jobs: the idempotency-key prune (spec "Background jobs") and the delete worker
-//! (`object_queue::run_delete_pass`). Each job runs on one instance at a time, behind its job
-//! lock, and its schedule is the `job_runs` table, shared by every instance.
+//! Background jobs: the history expiry pass and the idempotency-key prune (spec "Background
+//! jobs"), and the delete worker (`object_queue::run_delete_pass`). Each job runs on one
+//! instance at a time, behind its job lock, and its schedule is the `job_runs` table, shared
+//! by every instance.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use tracing::Instrument;
 use crate::app::AppState;
 use crate::config::JobsConfig;
 use crate::error::{AppResult, DbContext, error_chain};
+use crate::expiry::{ExpiryPass, run_expiry_pass};
 use crate::store::ids::TenantId;
 use crate::store::object_queue::run_delete_pass;
 
@@ -190,7 +192,7 @@ async fn attempt(state: &AppState, job: &Job) -> AppResult<JobOutcome> {
     Ok(JobOutcome::Finished)
 }
 
-/// Every tenant: idempotency-key prune. One tenant's failure is logged and does not stop the
+/// Every tenant: history expiry and the idempotency-key prune. One tenant's failure is logged and does not stop the
 /// others.
 pub async fn run_maintenance(state: &AppState) -> AppResult<()> {
     for tenant in list_tenants(state).await? {
@@ -209,8 +211,19 @@ pub(crate) async fn list_tenants(state: &AppState) -> AppResult<Vec<TenantId>> {
     Ok(tenants)
 }
 
+/// The tenant's history expiry pass (which also sets its history gauges), then the
+/// idempotency-key prune.
 #[tracing::instrument(skip_all, fields(%tenant))]
 pub async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
+    let expired = run_expiry_pass(state, tenant).await?;
+    if expired != ExpiryPass::default() {
+        tracing::info!(
+            versions = expired.removed,
+            folder_rows = expired.folder_rows,
+            bytes_queued = expired.bytes_queued,
+            "history expiry"
+        );
+    }
     let retention = state.config.jobs.idempotency_retention;
     let keys = prune_idempotency_keys(state, tenant, retention).await?;
     if keys > 0 {

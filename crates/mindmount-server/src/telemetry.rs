@@ -13,9 +13,13 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
+use crate::store::ids::TenantId;
+
 const REQUESTS_TOTAL: &str = "mindmount_http_requests_total";
 const REQUEST_DURATION: &str = "mindmount_http_request_duration_seconds";
 const OBJECT_DELETE_FAILURES: &str = "mindmount_object_delete_failures_total";
+const HISTORY_VERSIONS: &str = "mindmount_history_versions";
+const HISTORY_BYTES: &str = "mindmount_history_bytes";
 const DURATION_BUCKETS: [f64; 11] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0,
 ];
@@ -79,6 +83,14 @@ pub fn count_object_delete_failures(failures: usize) {
     if failures > 0 {
         metrics::counter!(OBJECT_DELETE_FAILURES).increment(failures as u64);
     }
+}
+
+/// The tenant's history size: its versions, and the content they hold (inline bytes plus
+/// object sizes). Labelled by tenant only: a per-folder label would make unbounded series.
+pub fn set_history_size(tenant: TenantId, versions: i64, bytes: i64) {
+    let labels = [("tenant", tenant.to_string())];
+    metrics::gauge!(HISTORY_VERSIONS, &labels).set(versions as f64);
+    metrics::gauge!(HISTORY_BYTES, &labels).set(bytes as f64);
 }
 
 pub async fn render_metrics() -> String {

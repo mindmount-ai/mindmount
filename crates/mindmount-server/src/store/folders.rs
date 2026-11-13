@@ -220,7 +220,8 @@ async fn record_folder_delete_history(
         .values()
         .filter_map(|row| row.object_key.as_ref())
         .collect();
-    release_keys(conn, tenant, &keys, delete_grace).await
+    release_keys(conn, tenant, &keys, delete_grace).await?;
+    Ok(())
 }
 
 /// Deletes the folder at `path` and everything under it in one transaction, all or nothing:

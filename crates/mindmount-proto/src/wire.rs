@@ -75,6 +75,15 @@ pub struct ChangesQuery<P = FsPath> {
     pub limit: Option<usize>,
 }
 
+/// `GET /v1/anchors`: the anchors at or below `path`, in path order, continuing after
+/// `cursor` (the `next_cursor` of the previous page).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorsQuery<P = FsPath> {
+    pub path: P,
+    pub cursor: Option<P>,
+    pub limit: Option<usize>,
+}
+
 /// The `?path=` query of the routes that take only a path (`GET /v1/acl`, the `DELETE`s of
 /// `/v1/acl`, `/v1/anchors` and `/v1/links`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +129,15 @@ mod tests {
                 "path=%2Fa+b",
             ),
             ("path", encoded(PathQuery { path: path("/a") }), "path=%2Fa"),
+            (
+                "anchors",
+                encoded(AnchorsQuery {
+                    path: path("/a"),
+                    cursor: Some(path("/a/b")),
+                    limit: Some(5),
+                }),
+                "path=%2Fa&cursor=%2Fa%2Fb&limit=5",
+            ),
             (
                 "list",
                 encoded(ListQuery {

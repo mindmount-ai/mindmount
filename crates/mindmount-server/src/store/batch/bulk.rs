@@ -946,7 +946,8 @@ async fn record_batch_history(
             released.push(key);
         }
     }
-    release_keys(conn, tenant, &released, bulk.delete_grace).await
+    release_keys(conn, tenant, &released, bulk.delete_grace).await?;
+    Ok(())
 }
 
 fn written_node<'n>(

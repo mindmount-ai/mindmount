@@ -3,6 +3,7 @@
 //! becomes the file's newest (`nodes.history_change_id`) and ends the one before it.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
@@ -11,6 +12,7 @@ use sqlx::PgConnection;
 
 use super::history_policy::{HistoryPolicy, parent_path};
 use super::node::LockedFile;
+use super::object_queue::release_keys;
 use crate::blobs::BlobKey;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::store::ids::{Sha256, TenantId};
@@ -421,6 +423,89 @@ pub async fn version_key(
     .db("version_key")?;
     Ok(key.flatten())
 }
+
+/// What `release` removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Released {
+    /// Versions removed.
+    pub count: u64,
+    /// The content they held: inline bytes, plus the size of each S3 key (a key that several
+    /// versions share counts once per version).
+    pub bytes: u64,
+    /// The size of the objects queued for deletion: the keys no node and no version
+    /// references any more.
+    pub bytes_queued: u64,
+}
+
+impl Released {
+    pub fn add(&mut self, other: Self) {
+        self.count += other.count;
+        self.bytes += other.bytes;
+        self.bytes_queued += other.bytes_queued;
+    }
+}
+
+/// A removed version, as `RELEASE_VERSIONS_SQL` returns it.
+#[derive(sqlx::FromRow)]
+struct RemovedVersion {
+    object_key: Option<BlobKey>,
+    bytes: i64,
+}
+
+/// Removes `versions` for expiry and purge (spec 6): their rows (inline bytes go with them),
+/// the pointer of a live file that names one (a moved-out file whose window passed), then
+/// `release_keys` for their keys, which queues only a key that no node and no other version
+/// references. Every version holds its own content, so removing any of them never touches
+/// another's. The caller holds the rows: the node rows, then the version rows; the key locks
+/// come last, inside `release_keys`.
+pub async fn release(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    versions: &[ChangeId],
+    grace: Duration,
+) -> AppResult<Released> {
+    if versions.is_empty() {
+        return Ok(Released::default());
+    }
+    let removed: Vec<RemovedVersion> = sqlx::query_as(RELEASE_VERSIONS_SQL)
+        .bind(tenant)
+        .bind(versions)
+        .fetch_all(&mut *conn)
+        .await
+        .db("release_versions")?;
+    let mut key_sizes: HashMap<&BlobKey, u64> = HashMap::new();
+    let mut bytes = 0;
+    for version in &removed {
+        let size = u64::try_from(version.bytes).unwrap_or_default();
+        bytes += size;
+        if let Some(key) = &version.object_key {
+            key_sizes.insert(key, size);
+        }
+    }
+    let keys: Vec<&BlobKey> = key_sizes.keys().copied().collect();
+    let queued = release_keys(conn, tenant, &keys, grace).await?;
+    Ok(Released {
+        count: removed.len() as u64,
+        bytes,
+        bytes_queued: queued.iter().filter_map(|key| key_sizes.get(key)).sum(),
+    })
+}
+
+/// Deletes the versions `$2` and clears each live file's pointer that names one of them
+/// (found by the version's node, under the node row lock the caller holds). Returns each
+/// removed version's key and its content size: the inline bytes, or the object's size.
+pub const RELEASE_VERSIONS_SQL: &str = "WITH removed AS (
+         DELETE FROM versions
+         WHERE tenant_id = $1 AND change_id = ANY($2::bigint[])
+         RETURNING change_id, node_id, object_key,
+                   CASE WHEN object_key IS NULL THEN coalesce(octet_length(content), 0)::bigint
+                        ELSE coalesce(size_bytes, 0) END AS bytes
+     ), cleared AS (
+         UPDATE nodes n SET history_change_id = NULL
+         FROM removed r
+         WHERE n.tenant_id = $1 AND n.id = r.node_id AND n.history_change_id = r.change_id
+     )
+     SELECT object_key, bytes FROM removed";
 
 #[cfg(test)]
 mod tests {

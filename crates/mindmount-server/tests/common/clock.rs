@@ -4,9 +4,10 @@
 use super::TestApp;
 
 /// Every time a history or delete-queue rule compares with `now()`, in the app's tenant.
-const AGED_COLUMNS: [(&str, &[&str]); 5] = [
+const AGED_COLUMNS: [(&str, &[&str]); 6] = [
     ("changes", &["created_at"]),
     ("versions", &["updated_at", "expires_at"]),
+    ("folder_versions", &["expires_at"]),
     ("nodes", &["history_since", "history_until"]),
     ("object_deletes", &["next_attempt_at"]),
     ("object_uploads", &["heartbeat_at"]),

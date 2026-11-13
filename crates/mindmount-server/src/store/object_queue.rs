@@ -36,7 +36,8 @@ pub const RELEASE_KEYS_SQL: &str =
      SELECT $1, k.key, now() + make_interval(secs => $3) FROM unnest($2::text[]) AS k(key)
      WHERE NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.object_key = k.key)
        AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.tenant_id = $1 AND v.object_key = k.key)
-     ON CONFLICT DO NOTHING";
+     ON CONFLICT DO NOTHING
+     RETURNING object_key";
 
 /// How long a queued object waits before it is deleted: the larger of `OBJECT_DELETE_GRACE`
 /// and the presigned URL lifetime, so a URL handed out before the drop works until it expires.
@@ -82,18 +83,19 @@ pub async fn lock_keys(
     lock_class(conn, LockClass::Key, tenant, &key_names(keys)).await
 }
 
-/// Queues each of `keys` that no node and no version references any more, due after `grace`.
-/// The caller has already removed or changed its own reference in this transaction, and adds
-/// none: it holds no key lock yet, so this takes them (exactly two statements). The only way
-/// a key that a node or a version referenced reaches the queue.
+/// Queues each of `keys` that no node and no version references any more, due after `grace`,
+/// and returns the keys it queued (a key already queued is not among them). The caller has
+/// already removed or changed its own reference in this transaction, and adds none: it holds
+/// no key lock yet, so this takes them (exactly two statements). The only way a key that a
+/// node or a version referenced reaches the queue.
 pub async fn release_keys(
     conn: &mut PgConnection,
     tenant: TenantId,
     keys: &[&BlobKey],
     grace: Duration,
-) -> AppResult<()> {
+) -> AppResult<Vec<BlobKey>> {
     if keys.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     lock_keys(conn, tenant, keys).await?;
     release_keys_locked(conn, tenant, keys, grace).await
@@ -106,18 +108,18 @@ pub async fn release_keys_locked(
     tenant: TenantId,
     keys: &[&BlobKey],
     grace: Duration,
-) -> AppResult<()> {
+) -> AppResult<Vec<BlobKey>> {
     if keys.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    sqlx::query(RELEASE_KEYS_SQL)
+    let queued = sqlx::query_scalar(RELEASE_KEYS_SQL)
         .bind(tenant)
         .bind(key_names(keys))
         .bind(grace.as_secs_f64())
-        .execute(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
         .db("release_keys")?;
-    Ok(())
+    Ok(queued)
 }
 
 /// How often a pending upload's row is refreshed while its request runs.

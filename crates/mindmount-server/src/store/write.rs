@@ -638,10 +638,11 @@ async fn record_history(
         released.push(key);
     }
     if adds_key {
-        release_keys_locked(conn, tenant, &released, delete_grace).await
+        release_keys_locked(conn, tenant, &released, delete_grace).await?;
     } else {
-        release_keys(conn, tenant, &released, delete_grace).await
+        release_keys(conn, tenant, &released, delete_grace).await?;
     }
+    Ok(())
 }
 
 /// The version of a write in a folder versioned now: a merge into the file's newest version

@@ -10,10 +10,11 @@ use std::collections::BTreeSet;
 
 use common::{ADMIN_SCOPES, Actor, JwtIssuer, TestApp, p, routed_operations};
 use mindmount_proto::api::{
-    AclEntry, AclResponse, BatchResponse, ChangesResponse, CreateLinkRequest, DeleteFolderRequest,
-    EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest, LookupRequest,
-    LookupResponse, MoveRequest, PrincipalType, PutAnchorRequest, ReadBatchLine, ReadBatchRequest,
-    ReadableIdsResponse, SetAclRequest, SetMetadataRequest, TenantSettings, TreeResponse,
+    AclEntry, AclResponse, AnchorsResponse, BatchResponse, ChangesResponse, CreateLinkRequest,
+    DeleteFolderRequest, EditRequest, GlobRequest, GlobResponse, GrepLine, GrepOutput, GrepRequest,
+    LookupRequest, LookupResponse, MoveRequest, PrincipalType, PutAnchorRequest, ReadBatchLine,
+    ReadBatchRequest, ReadableIdsResponse, SetAclRequest, SetMetadataRequest, TenantSettings,
+    TreeResponse,
 };
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::CarrierId;
@@ -487,6 +488,14 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     assert!(!a.carrier_ids.contains(&acl.carrier_id), "{acl:?}");
     assert_eq!(acl.carrier_path, p("/"));
 
+    let anchors: AnchorsResponse = json_of(
+        b.request(Method::GET, "/v1/anchors", "/v1/anchors")
+            .query(&[("path", "/")]),
+    )
+    .await;
+    let paths: Vec<&str> = anchors.anchors.iter().map(|a| a.path.as_str()).collect();
+    assert_eq!(paths, ["/"], "B lists only its own root, never A's /kept");
+
     let settings: TenantSettings =
         json_of(b.request(Method::GET, "/v1/tenant/settings", "/v1/tenant/settings")).await;
     assert_eq!(settings, TenantSettings::default());
@@ -724,7 +733,7 @@ async fn the_route_list_is_read_from_the_router() {
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 28, "{operations:?}");
+    assert_eq!(operations.len(), 29, "{operations:?}");
 }
 
 #[tokio::test]
