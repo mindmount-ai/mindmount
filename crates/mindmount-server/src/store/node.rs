@@ -14,7 +14,8 @@ use crate::store::ids::{Sha256, TenantId};
 /// Content is fetched only when a file body is actually read.
 pub const NODE_COLUMNS: &str = "n.id, n.path, n.kind, n.target_id, t.path AS target_path, \
      t.acl_node_id AS target_carrier, t.kind AS target_kind, n.traverse, n.acl_node_id, n.external_key, n.object_key, n.content_sha256, n.size_bytes, n.media_type, \
-     n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at";
+     n.version, n.metadata, n.created_by, n.modified_by, n.created_at, n.modified_at, \
+     n.history, n.history_window_days, n.history_since, n.history_until";
 
 pub const NODE_FROM: &str =
     "nodes n LEFT JOIN nodes t ON t.tenant_id = n.tenant_id AND t.id = n.target_id";
@@ -25,6 +26,58 @@ pub struct LinkTarget {
     pub path: FsPath,
     pub carrier_id: CarrierId,
     pub kind: NodeKind,
+}
+
+/// An anchor's own history policy (`nodes.history` and its columns); every other node
+/// inherits. An anchor keeps its history start and end whatever its state, so a point-in-time
+/// view can still refuse a moment before the start or after the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryFlag {
+    Inherit {
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    },
+    On {
+        window_days: u16,
+        since: DateTime<Utc>,
+    },
+    Off {
+        since: Option<DateTime<Utc>>,
+        until: Option<DateTime<Utc>>,
+    },
+}
+
+impl HistoryFlag {
+    /// Whether the node sets a policy of its own (on or off) rather than inheriting one.
+    pub fn is_set(&self) -> bool {
+        !matches!(self, Self::Inherit { .. })
+    }
+}
+
+/// The history columns as stored. A row that breaks the `nodes_history_policy` check cannot
+/// exist, so an `on` row always has its window and start.
+fn history_flag(row: &PgRow) -> sqlx::Result<HistoryFlag> {
+    let history: Option<bool> = row.try_get("history")?;
+    let window_days: Option<i32> = row.try_get("history_window_days")?;
+    let since: Option<DateTime<Utc>> = row.try_get("history_since")?;
+    let until: Option<DateTime<Utc>> = row.try_get("history_until")?;
+    Ok(
+        match (
+            history,
+            window_days.and_then(|days| u16::try_from(days).ok()),
+            since,
+        ) {
+            (Some(true), Some(window_days), Some(since)) => HistoryFlag::On { window_days, since },
+            (Some(true), _, _) => {
+                return Err(sqlx::Error::ColumnDecode {
+                    index: "history".into(),
+                    source: "an anchor with history on has no window or start".into(),
+                });
+            }
+            (Some(false), _, since) => HistoryFlag::Off { since, until },
+            (None, _, since) => HistoryFlag::Inherit { since, until },
+        },
+    )
 }
 
 /// One row of `nodes` as `NODE_COLUMNS` loads it: everything but the content.
@@ -60,6 +113,8 @@ pub struct NodeRow {
     pub modified_by: String,
     pub created_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
+    /// An anchor's history policy; `Inherit` for every other node.
+    pub history: HistoryFlag,
 }
 
 impl<'r> FromRow<'r, PgRow> for NodeRow {
@@ -83,6 +138,7 @@ impl<'r> FromRow<'r, PgRow> for NodeRow {
             modified_by: row.try_get("modified_by")?,
             created_at: row.try_get("created_at")?,
             modified_at: row.try_get("modified_at")?,
+            history: history_flag(row)?,
         })
     }
 }

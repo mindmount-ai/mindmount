@@ -1,21 +1,28 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use mindmount_proto::ids::{CarrierId, NodeId};
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::{EntryMeta, NodeKind};
+use mindmount_proto::types::{EntryMeta, NodeKind, VersionKind};
 use sqlx::PgConnection;
 
 use super::access::{Readable, readable_carrier_ids};
 use super::audit::{ChangeOp, ChangeRecord, RequestContext, record_change};
 use super::external_key::{ensure_external_key_free, external_key_violation};
+use super::folder_versions::{affected_folders, lock_folders, update_folders};
+use super::history_policy::HistoryPolicy;
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember, to_json};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{NodeRow, fetch_node, locked_file};
-use super::object_queue::{adopt_upload, delete_grace, release_keys};
+use super::node::{LockedFile, NodeRow, fetch_node, locked_file};
+use super::object_queue::{
+    adopt_upload, delete_grace, lock_keys, release_keys, release_keys_locked,
+};
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
 use super::settings;
+use super::versions::{
+    MergeOutcome, NewVersion, end_newest, record_version, try_merge, version_key,
+};
 use crate::app::AppState;
 use crate::auth::Caller;
 use crate::blobs::BlobKey;
@@ -516,15 +523,9 @@ pub(crate) async fn write_locked(
         &content,
     )
     .await?;
-    if let Some(replaced) = existing
-        .as_ref()
-        .and_then(|(_, locked)| locked.object_key.as_ref())
-    {
-        release_keys(conn, op.tenant, &[replaced], delete_grace).await?;
-    }
 
     let node = fetch_node(conn, op.tenant, node_id).await?;
-    record_change(
+    let change_id = record_change(
         conn,
         op.tenant,
         &op.ctx,
@@ -538,8 +539,142 @@ pub(crate) async fn write_locked(
         ),
     )
     .await?;
+    let written = WrittenFile {
+        node_id,
+        change_id,
+        previous: existing.as_ref().map(|(_, locked)| locked),
+        same_content: resolved
+            .node
+            .as_ref()
+            .is_some_and(|old| old.content_sha256 == Some(content.sha)),
+        new_key: content.object_key,
+        sha: content.sha,
+        size: content.size,
+    };
+    record_history(conn, op, resolved, &written, delete_grace).await?;
     Ok(WriteOutcome {
         node,
         created: existing.is_none(),
     })
+}
+
+/// A file write as its history step needs it, once the node row and its change are written.
+struct WrittenFile<'a> {
+    node_id: NodeId,
+    change_id: ChangeId,
+    /// The file as the write locked it; `None` for a new file.
+    previous: Option<&'a LockedFile>,
+    /// The new content has the old content's hash.
+    same_content: bool,
+    /// The write's own upload, for content in S3.
+    new_key: Option<&'a BlobKey>,
+    sha: Sha256,
+    size: i64,
+}
+
+/// The history statements of a single-file write, after its node write and change row
+/// (spec 5): in a folder versioned now, a new version or a merge into the newest one (a save
+/// with the old content's hash makes neither); elsewhere, the end of the file's newest
+/// version if it has one; then the rows of the folders a new file starts, and last the
+/// release of the keys that lost a reference. Locks first, in the lock order: the folders,
+/// then, when the write adds a key reference, every key it adds or releases. Unversioned
+/// inline writes whose path has no folder with a versioned parent run nothing here.
+async fn record_history(
+    conn: &mut PgConnection,
+    op: &Operation,
+    resolved: &Resolved,
+    written: &WrittenFile<'_>,
+    delete_grace: Duration,
+) -> AppResult<()> {
+    let tenant = op.tenant;
+    let created = written.previous.is_none();
+    let folders = if created {
+        affected_folders(resolved, &[&resolved.physical])
+    } else {
+        Vec::new()
+    };
+    let old_key = written
+        .previous
+        .and_then(|locked| locked.object_key.as_ref());
+    let versioned = resolved
+        .history
+        .as_ref()
+        .filter(|_| created || !written.same_content);
+    let adds_key = versioned.is_some() && written.new_key.is_some();
+    let newest_key = match written.previous.and_then(|locked| locked.history_change_id) {
+        Some(newest) if adds_key => version_key(conn, tenant, newest).await?,
+        _ => None,
+    };
+
+    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
+    lock_folders(conn, tenant, &folder_paths).await?;
+    if adds_key {
+        let touched: Vec<&BlobKey> = written
+            .new_key
+            .into_iter()
+            .chain(old_key)
+            .chain(newest_key.as_ref())
+            .collect();
+        lock_keys(conn, tenant, &touched).await?;
+    }
+
+    let replaced_key = match versioned {
+        Some(policy) => version_write(conn, op, resolved, written, policy).await?,
+        None => {
+            if let Some(locked) = written.previous
+                && resolved.history.is_none()
+            {
+                end_newest(conn, tenant, written.node_id, locked, written.change_id).await?;
+            }
+            None
+        }
+    };
+    update_folders(conn, tenant, written.change_id, &folders).await?;
+
+    let mut released: Vec<&BlobKey> = old_key.into_iter().collect();
+    if let Some(key) = &replaced_key
+        && !released.contains(&key)
+    {
+        released.push(key);
+    }
+    if adds_key {
+        release_keys_locked(conn, tenant, &released, delete_grace).await
+    } else {
+        release_keys(conn, tenant, &released, delete_grace).await
+    }
+}
+
+/// The version of a write in a folder versioned now: a merge into the file's newest version
+/// when the merge rule holds, else a new version (a create or a save) with a copy of the new
+/// content. Returns the key a merge replaced, which lost a reference.
+async fn version_write(
+    conn: &mut PgConnection,
+    op: &Operation,
+    resolved: &Resolved,
+    written: &WrittenFile<'_>,
+    policy: &HistoryPolicy,
+) -> AppResult<Option<BlobKey>> {
+    if let Some(locked) = written.previous
+        && let MergeOutcome::Merged { replaced_key } =
+            try_merge(conn, op.tenant, written.node_id, locked, &op.ctx.actor).await?
+    {
+        return Ok(replaced_key);
+    }
+    let kind = match written.previous {
+        Some(_) => VersionKind::Save,
+        None => VersionKind::Create,
+    };
+    let new = NewVersion {
+        change_id: written.change_id,
+        node_id: written.node_id,
+        path: &resolved.physical,
+        kind,
+        sha: Some(written.sha),
+        size: Some(written.size),
+        policy,
+        ends_at_start: false,
+        previous: written.previous.and_then(|locked| locked.history_change_id),
+    };
+    record_version(conn, op.tenant, &new).await?;
+    Ok(None)
 }

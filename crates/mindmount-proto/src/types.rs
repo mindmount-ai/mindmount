@@ -54,6 +54,33 @@ crate::names::wire_names!(ChangeOp, "change op", {
     Restore => "restore", Metadata => "metadata", Purge => "purge",
 });
 
+/// What made a version of a file, as stored in `versions.kind`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "text", rename_all = "snake_case")
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionKind {
+    /// A `write`, `edit` or append of an existing file; later saves by the same actor in the
+    /// same minute merge into it.
+    Save,
+    Create,
+    Restore,
+    Move,
+    /// The file was deleted; the version has no content and is ended by its own change.
+    Delete,
+    /// The file's content when history was turned on for it.
+    Baseline,
+}
+
+crate::names::wire_names!(VersionKind, "version kind", {
+    Save => "save", Create => "create", Restore => "restore", Move => "move",
+    Delete => "delete", Baseline => "baseline",
+});
+
 /// Metadata for one entry: returned by `stat`, `list`, and every write.
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -132,6 +159,25 @@ mod tests {
             assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
             assert_eq!(
                 serde_json::from_value::<NodeKind>(serde_json::json!(wire)).unwrap(),
+                kind
+            );
+            assert_eq!(kind.as_str(), wire);
+        }
+    }
+
+    #[test]
+    fn version_kind_wire_strings_are_stable() {
+        for (kind, wire) in [
+            (VersionKind::Save, "save"),
+            (VersionKind::Create, "create"),
+            (VersionKind::Restore, "restore"),
+            (VersionKind::Move, "move"),
+            (VersionKind::Delete, "delete"),
+            (VersionKind::Baseline, "baseline"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
+            assert_eq!(
+                serde_json::from_value::<VersionKind>(serde_json::json!(wire)).unwrap(),
                 kind
             );
             assert_eq!(kind.as_str(), wire);

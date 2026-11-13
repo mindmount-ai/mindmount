@@ -10,6 +10,8 @@ use reqwest::Method;
 fn anchor_body(path: &str) -> PutAnchorRequest {
     PutAnchorRequest {
         path: FsPath::parse(path).unwrap(),
+        history: None,
+        window_days: None,
     }
 }
 
@@ -128,7 +130,8 @@ async fn anchor_changes_write_policy_audit_rows() {
     for (sql, expected, what) in [
         (
             "SELECT count(*) FROM changes
-             WHERE op = 'policy' AND context = '{\"caller_context\": null}'::jsonb",
+             WHERE op = 'policy' AND context =
+                 '{\"caller_context\": null, \"history\": null, \"window_days\": null}'::jsonb",
             2,
             "set",
         ),

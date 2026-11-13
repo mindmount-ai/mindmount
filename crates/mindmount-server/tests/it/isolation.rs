@@ -105,7 +105,11 @@ struct TenantAState {
 }
 
 async fn seed_tenant_a(a: &Probe<'_>) -> TenantAState {
-    let anchor = PutAnchorRequest { path: p("/kept") };
+    let anchor = PutAnchorRequest {
+        path: p("/kept"),
+        history: None,
+        window_days: None,
+    };
     let status = status_of(
         a.request(Method::PUT, "/v1/anchors", "/v1/anchors")
             .json(&anchor),
@@ -504,7 +508,11 @@ async fn write_same_names_in_b(b: &Probe<'_>) {
         .header("content-type", "text/markdown")
         .body("tenant B data");
     assert_eq!(status_of(put).await, 201);
-    let anchor = PutAnchorRequest { path: p("/kept") };
+    let anchor = PutAnchorRequest {
+        path: p("/kept"),
+        history: None,
+        window_days: None,
+    };
     assert_eq!(
         status_of(
             b.request(Method::PUT, "/v1/anchors", "/v1/anchors")

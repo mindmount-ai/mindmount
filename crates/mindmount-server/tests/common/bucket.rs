@@ -43,7 +43,7 @@ async fn keys(app: &TestApp, sql: &'static str) -> BTreeSet<String> {
 /// Every object has exactly one owner: under the tenant's prefix, each object is referenced
 /// by a node or a version, or is one pending upload (`object_uploads`), or is one queued
 /// delete (`object_deletes`), and no key is in two of those groups, in the bucket or not.
-/// Every key a node references is in the bucket, and neither pending nor queued.
+/// Every key a node or a version references is in the bucket, and neither pending nor queued.
 pub async fn assert_every_object_has_one_owner(app: &TestApp) {
     let objects = objects(app).await;
     let node_keys = keys(
@@ -87,9 +87,9 @@ pub async fn assert_every_object_has_one_owner(app: &TestApp) {
         .filter(|key| groups.iter().all(|(_, group)| !group.contains(*key)))
         .collect();
     assert!(unowned.is_empty(), "objects nothing owns: {unowned:?}");
-    let missing: Vec<&String> = node_keys.difference(&objects).collect();
+    let missing: Vec<&String> = referenced.difference(&objects).collect();
     assert!(
         missing.is_empty(),
-        "files whose object is gone: {missing:?}"
+        "files or versions whose object is gone: {missing:?}"
     );
 }

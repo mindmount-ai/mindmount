@@ -1,6 +1,6 @@
 //! Guards the index rule under row-level security: as the app role, no hot query may plan a
-//! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `versions` or
-//! `idempotency_keys`. Each query is
+//! `Seq Scan` on the tenant's partition of `nodes`, `changes`, `versions`, `idempotency_keys`
+//! or `folder_versions`. Each query is
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
 //! a prepared statement settles on after a few executions.
 
@@ -15,6 +15,7 @@ use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
+use mindmount_server::store::folder_versions::UPDATE_FOLDERS_SQL;
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
 use mindmount_server::store::history::CHANGES_SQL;
 use mindmount_server::store::idempotency::{RECALL_KEYS_SQL, RECALL_SQL, REMEMBER_KEYS_SQL};
@@ -44,7 +45,13 @@ const FOLDERS: i64 = 100;
 const NEIGHBOURS: i64 = 20;
 const FILES_PER_NEIGHBOUR: i64 = 5_000;
 const OBJECT_FILE_EVERY: i64 = 10;
-const GUARDED_TABLES: [&str; 4] = ["nodes", "changes", "versions", "idempotency_keys"];
+const GUARDED_TABLES: [&str; 5] = [
+    "nodes",
+    "changes",
+    "versions",
+    "idempotency_keys",
+    "folder_versions",
+];
 const PAGE: i64 = 101;
 /// Partition indexes are named after their columns: `changes_pN_tenant_id_old_path_id_idx`.
 const OLD_PATH_INDEX_COLUMN: &str = "old_path";
@@ -350,6 +357,7 @@ impl Planner {
 #[tokio::test]
 async fn hot_queries_use_indexes_as_the_rls_role() {
     let seeded = seeded().await;
+    a_deep_writes_folder_statement_is_index_only(&seeded).await;
     let (tenant, doc) = (seeded.tenant, seeded.doc);
     let mut planner = Planner::open(&seeded).await;
     let folder = FsPath::parse("/kb/f7").unwrap();
@@ -702,6 +710,93 @@ fn narrows_by(plan: &Value, index: &str, column: &str) -> bool {
                 || node.values().any(|value| narrows_by(value, index, column))
         }
         Value::Array(items) => items.iter().any(|value| narrows_by(value, index, column)),
+        _ => false,
+    }
+}
+
+/// Open folder rows per tenant: one per seeded folder, and a deep chain under `/kb/f7`.
+const DEEP_FOLDERS: i64 = 2_000;
+/// Partition indexes are named after their table and columns: a `nodes` index led by
+/// `(tenant_id, path)`, and `folder_versions_open` (`folder_versions_p7_tenant_id_path_idx`).
+const NODES_PATH_INDEX: [&str; 2] = ["nodes_p", "_tenant_id_path_"];
+const FOLDER_ROWS_INDEX: [&str; 2] = ["folder_versions_p", "_tenant_id_path_idx"];
+
+/// A write deep in a versioned folder runs one statement over its ancestor folders. Each
+/// folder's probe for a live entry and its open-row lookup are index probes, never a read of
+/// the tenant's nodes or folder rows. Run inside `hot_queries_use_indexes_as_the_rls_role`:
+/// tests that seed neighbour tenants cannot run side by side, as each would seed the other's.
+async fn a_deep_writes_folder_statement_is_index_only(seeded: &Seeded) {
+    let tenants = format!("(SELECT $1::uuid AS t UNION ALL SELECT t FROM {NEIGHBOUR_TENANTS} n)");
+    seeded
+        .app
+        .owner_sql(&format!(
+            "INSERT INTO folder_versions (tenant_id, path, parent_path, change_id, window_days,
+                                          policy_node_id)
+             SELECT st.t, '/kb/f' || j, '/kb', j, 30, gen_random_uuid()
+             FROM {tenants} st CROSS JOIN generate_series(0, {FOLDERS} - 1) j
+             UNION ALL
+             SELECT st.t, '/kb/f7/sub/d' || j, '/kb/f7/sub', 1000 + j, 30, gen_random_uuid()
+             FROM {tenants} st CROSS JOIN generate_series(1, {DEEP_FOLDERS}) j"
+        ))
+        .await;
+    seeded.app.owner_raw("ANALYZE folder_versions;").await;
+    let tenant = seeded.tenant;
+    let mut planner = Planner::open(seeded).await;
+    let file = FsPath::parse("/kb/f7/sub/d9/deeper/new.md").unwrap();
+    let folders: Vec<FsPath> = file
+        .ancestors()
+        .into_iter()
+        .filter(|folder| !folder.is_root())
+        .collect();
+    let paths: Vec<String> = folders.iter().map(|f| f.as_str().to_owned()).collect();
+    let parents: Vec<String> = folders
+        .iter()
+        .map(|f| f.parent().unwrap().as_str().to_owned())
+        .collect();
+    let (lowers, uppers): (Vec<String>, Vec<String>) =
+        folders.iter().map(FsPath::descendant_bounds).unzip();
+    let windows = vec![30_i32; folders.len()];
+    let policies = vec![Uuid::new_v4(); folders.len()];
+    let plans = planner
+        .check("ancestor folders of a write", UPDATE_FOLDERS_SQL, |q| {
+            q.bind(tenant)
+                .bind(1_i64)
+                .bind(paths.clone())
+                .bind(parents.clone())
+                .bind(lowers.clone())
+                .bind(uppers.clone())
+                .bind(windows.clone())
+                .bind(policies.clone())
+        })
+        .await;
+    for plan in &plans {
+        assert!(
+            narrows_by_index(plan, NODES_PATH_INDEX, "path"),
+            "the probe does not narrow the nodes path index by path:\n{plan:#}"
+        );
+        assert!(
+            narrows_by_index(plan, FOLDER_ROWS_INDEX, "path"),
+            "the open-row lookup does not narrow folder_versions_open by path:\n{plan:#}"
+        );
+    }
+    planner.assert_indexed();
+}
+
+/// `narrows_by` for an index whose name contains every one of `fragments`.
+fn narrows_by_index(plan: &Value, fragments: [&str; 2], column: &str) -> bool {
+    match plan {
+        Value::Object(node) => {
+            let field = |name: &str| node.get(name).and_then(Value::as_str).unwrap_or("");
+            let index = field("Index Name");
+            (fragments.iter().all(|fragment| index.contains(fragment))
+                && field("Index Cond").contains(column))
+                || node
+                    .values()
+                    .any(|value| narrows_by_index(value, fragments, column))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|value| narrows_by_index(value, fragments, column)),
         _ => false,
     }
 }

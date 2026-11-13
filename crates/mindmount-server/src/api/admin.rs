@@ -24,6 +24,7 @@ use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::access::check_requested_path;
 use crate::store::acl::{get_acl, get_readable_ids, remove_acl, set_acl};
 use crate::store::anchors::{delete_anchor, put_anchor};
+use crate::store::history_policy::PolicySetting;
 use crate::store::links::{create_link, delete_link};
 use crate::store::settings as tenant_settings;
 
@@ -139,7 +140,8 @@ pub async fn put_anchor_handler(
     ApiJson(body): ApiJson<PutAnchorRequest>,
 ) -> AppResult<Json<EntryMeta>> {
     check_requested_path(&op.caller, &body.path)?;
-    Ok(Json(put_anchor(&state, &op, &body.path).await?))
+    let setting = PolicySetting::from_request(body.history, body.window_days)?;
+    Ok(Json(put_anchor(&state, &op, &body.path, setting).await?))
 }
 
 #[utoipa::path(

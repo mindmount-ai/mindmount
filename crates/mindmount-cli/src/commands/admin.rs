@@ -151,9 +151,15 @@ impl Respond for AdminCommand {
                 AclCommand::Readable => printer.print(&client.readable_ids().await?),
             },
             Self::Anchor { command } => match command {
-                AnchorCommand::Set { path } => {
-                    printer.print(&client.put_anchor(&PutAnchorRequest { path }).await?)
-                }
+                AnchorCommand::Set { path } => printer.print(
+                    &client
+                        .put_anchor(&PutAnchorRequest {
+                            path,
+                            history: None,
+                            window_days: None,
+                        })
+                        .await?,
+                ),
                 AnchorCommand::Rm { path } => {
                     client.delete_anchor(&path).await?;
                     printer.print(&Done::AnchorRemoved(path))

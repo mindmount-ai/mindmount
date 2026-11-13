@@ -27,7 +27,27 @@ pub struct TenantSettings {
 #[serde(deny_unknown_fields)]
 pub struct PutAnchorRequest {
     pub path: FsPath,
+    /// The folder's history policy; `null` (or absent) inherits it from the folder above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistorySetting>,
+    /// How many days a version is kept once its state ended: 1 to 365, 30 when absent. Only
+    /// with `"on"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_days: Option<u16>,
 }
+
+/// A folder's own history policy, as `PUT /v1/anchors` sets it.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySetting {
+    /// Every change of a file below keeps a version.
+    On,
+    /// No new versions below, whatever the folders above say.
+    Off,
+}
+
+crate::names::wire_names!(HistorySetting, "history setting", { On => "on", Off => "off" });
 
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]

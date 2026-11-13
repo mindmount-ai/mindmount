@@ -1,19 +1,21 @@
 use std::time::Duration;
 
 use futures::TryStreamExt;
-use mindmount_proto::ids::NodeId;
+use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::NodeKind;
+use mindmount_proto::types::{NodeKind, VersionKind};
 use sqlx::PgConnection;
 
 use super::access::{Access, Need};
 use super::audit::{ChangeRecord, RequestContext, record_changes};
+use super::folder_versions::{affected_folders, lock_folders, update_folders};
 use super::idempotency::{KeyedOperation, KeyedOutcome, remember};
 use super::locking::{LockPath, Locked, with_locked_retry};
-use super::node::{LinkRow, NodeRow, delete_node, locked_file};
+use super::node::{LinkRow, LockedFile, NodeRow, delete_node, locked_file};
 use super::object_queue::release_keys;
 use super::preconditions::Precondition;
 use super::resolver::{FollowFinal, Resolved};
+use super::versions::{NewVersion, end_newest, record_version};
 use super::write::WriteSettings;
 use crate::app::AppState;
 use crate::blobs::BlobKey;
@@ -159,8 +161,9 @@ pub(crate) async fn delete_and_remember(
     precondition.check(Some((node.id, locked.version)))?;
     let deleted = DeletedFile {
         node,
-        physical: &resolved.physical,
-        object_key: locked.object_key.as_ref(),
+        resolved,
+        locked: &locked,
+        leaves_path: true,
     };
     delete_file_locked(conn, op.tenant, &op.ctx, &deleted, settings.delete_grace).await?;
     remember(
@@ -178,16 +181,23 @@ pub(crate) async fn delete_and_remember(
 /// A file a delete removes, as its caller locked it (`locked_file`).
 pub struct DeletedFile<'a> {
     pub node: &'a NodeRow,
-    /// Where the file is stored, which the audit row names.
-    pub physical: &'a FsPath,
-    /// The S3 object its content is in, read under the row lock.
-    pub object_key: Option<&'a BlobKey>,
+    /// Where the file is stored (`physical`, which the audit row names), with the history
+    /// policy there.
+    pub resolved: &'a Resolved,
+    /// The row as the caller locked it: its S3 key and its newest version.
+    pub locked: &'a LockedFile,
+    /// False when the same transaction puts another file at the path (a move that
+    /// overwrites), so no folder above it can end.
+    pub leaves_path: bool,
 }
 
 /// Deletes one file row and audits `delete`, plus `unlink` for every link that targeted it
-/// (the foreign-key cascade removes those links). Content in S3 is released, queued after
-/// `delete_grace` once nothing references it. The caller holds the path locks and the row
-/// lock, and has checked access and preconditions.
+/// (the foreign-key cascade removes those links). In a folder versioned now a delete version
+/// is recorded, elsewhere the file's newest version is ended; the folders the file was the
+/// last entry of end. Content in S3 is released last, queued after `delete_grace` once
+/// nothing references it: the delete adds no reference, so it takes no key lock up front.
+/// The caller holds the path locks and the row lock, and has checked access and
+/// preconditions.
 pub async fn delete_file_locked(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -197,9 +207,11 @@ pub async fn delete_file_locked(
 ) -> AppResult<()> {
     let DeletedFile {
         node,
-        physical,
-        object_key,
+        resolved,
+        locked,
+        ..
     } = *deleted;
+    let physical = &resolved.physical;
     let links: Vec<LinkRow> = sqlx::query_as(
         "SELECT id, path, acl_node_id FROM nodes WHERE tenant_id = $1 AND target_id = $2",
     )
@@ -209,9 +221,6 @@ pub async fn delete_file_locked(
     .await
     .db("delete_file_locked")?;
     delete_node(conn, tenant, node.id).await?;
-    if let Some(key) = object_key {
-        release_keys(conn, tenant, &[key], delete_grace).await?;
-    }
     let delete = ChangeRecord::delete(
         node.id,
         physical,
@@ -223,6 +232,56 @@ pub async fn delete_file_locked(
         .iter()
         .map(|link| ChangeRecord::unlink(link.id, &link.path, link.carrier_id));
     let records: Vec<ChangeRecord<'_>> = std::iter::once(delete).chain(unlinked).collect();
-    record_changes(conn, tenant, request, &records).await?;
-    Ok(())
+    let changes = record_changes(conn, tenant, request, &records).await?;
+    let change_id = changes
+        .iter()
+        .find(|(id, _)| *id == node.id)
+        .map(|(_, change)| *change)
+        .ok_or_else(|| AppError::internal("the delete recorded no change for its file"))?;
+
+    record_delete_history(conn, tenant, deleted, change_id).await?;
+    let released: Vec<&BlobKey> = locked.object_key.iter().collect();
+    release_keys(conn, tenant, &released, delete_grace).await
+}
+
+/// The history statements of a file delete, after its change row: a delete version in a
+/// folder versioned now, else the end of the file's newest version; and the end of the
+/// folders the file was the last entry of, under their locks.
+async fn record_delete_history(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    deleted: &DeletedFile<'_>,
+    change_id: ChangeId,
+) -> AppResult<()> {
+    let DeletedFile {
+        node,
+        resolved,
+        locked,
+        leaves_path,
+    } = *deleted;
+    let folders = if leaves_path {
+        affected_folders(resolved, &[&resolved.physical])
+    } else {
+        Vec::new()
+    };
+    let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
+    lock_folders(conn, tenant, &folder_paths).await?;
+    match &resolved.history {
+        Some(policy) => {
+            let version = NewVersion {
+                change_id,
+                node_id: node.id,
+                path: &resolved.physical,
+                kind: VersionKind::Delete,
+                sha: None,
+                size: None,
+                policy,
+                ends_at_start: true,
+                previous: locked.history_change_id,
+            };
+            record_version(conn, tenant, &version).await?;
+        }
+        None => end_newest(conn, tenant, node.id, locked, change_id).await?,
+    }
+    update_folders(conn, tenant, change_id, &folders).await
 }

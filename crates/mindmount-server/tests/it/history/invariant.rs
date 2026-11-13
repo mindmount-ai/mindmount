@@ -1,0 +1,203 @@
+//! The content invariant (spec 1 and "Testing"), checked after every step of every history
+//! test. It reads the tables as their owner and the bucket directly, so it sees what the
+//! server stored, not what it answers.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use mindmount_proto::path::FsPath;
+use uuid::Uuid;
+
+use crate::common::{self, TestApp};
+
+/// What a test knows the past held, to check reads through `?at=` (from the read-past code
+/// on). Empty until then: no read is checked.
+#[derive(Debug, Default)]
+pub(crate) struct Model;
+
+/// Every rule of the content invariant:
+/// - every version still in its window, except a delete version, has its own content;
+/// - each object under the tenant prefix is referenced by a node or a version, or is exactly
+///   one pending upload or one queued delete, never two of those; every key a node or a
+///   version references is in the bucket, and neither pending nor queued;
+/// - every live file whose folder is versioned now has a pointer naming its one version that
+///   has not ended;
+/// - every live folder whose parent is versioned now has one open folder row, newer than any
+///   ended row of its path, and a folder with no entry left there has no open row.
+pub(crate) async fn check(app: &TestApp, _model: Option<&Model>) {
+    every_version_in_its_window_has_content(app).await;
+    common::bucket::assert_every_object_has_one_owner(app).await;
+    let state = State::read(app).await;
+    every_versioned_file_points_at_its_current_version(&state);
+    every_folder_with_a_versioned_parent_has_its_rows(&state);
+}
+
+async fn every_version_in_its_window_has_content(app: &TestApp) {
+    let tenant = app.tenant_id().await;
+    let empty: Vec<i64> = sqlx::query_scalar(
+        "SELECT change_id FROM versions
+         WHERE tenant_id = $1 AND kind <> 'delete' AND content IS NULL AND object_key IS NULL
+           AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(tenant)
+    .fetch_all(app.owner_pool().await)
+    .await
+    .unwrap();
+    assert!(empty.is_empty(), "versions with no content: {empty:?}");
+}
+
+#[derive(sqlx::FromRow)]
+struct NodeState {
+    id: Uuid,
+    path: String,
+    kind: String,
+    history: Option<bool>,
+    history_change_id: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct VersionState {
+    change_id: i64,
+    node_id: Uuid,
+    superseded_by: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct FolderRow {
+    path: String,
+    change_id: i64,
+    superseded_by: Option<i64>,
+}
+
+/// The tenant's rows, read in one transaction.
+struct State {
+    nodes: Vec<NodeState>,
+    versions: BTreeMap<i64, VersionState>,
+    folders: Vec<FolderRow>,
+    /// Anchors that set a policy: path → on.
+    policies: BTreeMap<String, bool>,
+}
+
+impl State {
+    async fn read(app: &TestApp) -> Self {
+        let tenant = app.tenant_id().await;
+        let mut tx = app.owner_pool().await.begin().await.unwrap();
+        let nodes: Vec<NodeState> = sqlx::query_as(
+            "SELECT id, path, kind, history, history_change_id FROM nodes WHERE tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let versions: Vec<VersionState> = sqlx::query_as(
+            "SELECT change_id, node_id, superseded_by FROM versions WHERE tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let folders: Vec<FolderRow> = sqlx::query_as(
+            "SELECT path, change_id, superseded_by FROM folder_versions WHERE tenant_id = $1",
+        )
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let policies = nodes
+            .iter()
+            .filter(|node| node.kind == "dir")
+            .filter_map(|node| node.history.map(|on| (node.path.clone(), on)))
+            .collect();
+        Self {
+            nodes,
+            versions: versions
+                .into_iter()
+                .map(|version| (version.change_id, version))
+                .collect(),
+            folders,
+            policies,
+        }
+    }
+
+    /// Whether `path`'s effective policy is on: its nearest anchor that sets one.
+    fn versioned(&self, path: &FsPath) -> bool {
+        path.ancestors_and_self()
+            .iter()
+            .rev()
+            .find_map(|step| self.policies.get(step.as_str()))
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+fn every_versioned_file_points_at_its_current_version(state: &State) {
+    for node in state.nodes.iter().filter(|node| node.kind == "file") {
+        if !state.versioned(&FsPath::parse(&node.path).unwrap()) {
+            continue;
+        }
+        let current: Vec<i64> = state
+            .versions
+            .values()
+            .filter(|version| version.node_id == node.id && version.superseded_by.is_none())
+            .map(|version| version.change_id)
+            .collect();
+        assert_eq!(
+            node.history_change_id.map(|pointer| vec![pointer]),
+            Some(current.clone()),
+            "{}: the pointer must name the file's one current version (current: {current:?})",
+            node.path
+        );
+    }
+}
+
+fn every_folder_with_a_versioned_parent_has_its_rows(state: &State) {
+    let live: BTreeSet<String> = state
+        .nodes
+        .iter()
+        .flat_map(|node| FsPath::parse(&node.path).unwrap().ancestors())
+        .filter(|folder| !folder.is_root())
+        .map(|folder| folder.as_str().to_owned())
+        .collect();
+    let mut rows: BTreeMap<&str, Vec<&FolderRow>> = BTreeMap::new();
+    for row in &state.folders {
+        rows.entry(row.path.as_str()).or_default().push(row);
+    }
+    let checked: BTreeSet<&str> = live
+        .iter()
+        .map(String::as_str)
+        .chain(rows.keys().copied())
+        .collect();
+    for folder in checked {
+        let path = FsPath::parse(folder).unwrap();
+        if !state.versioned(&path.parent().unwrap()) {
+            continue;
+        }
+        let of_folder = rows.get(folder).map(Vec::as_slice).unwrap_or_default();
+        let open: Vec<i64> = of_folder
+            .iter()
+            .filter(|row| row.superseded_by.is_none())
+            .map(|row| row.change_id)
+            .collect();
+        if !live.contains(folder) {
+            assert!(
+                open.is_empty(),
+                "{folder} has no entry but open rows {open:?}"
+            );
+            continue;
+        }
+        assert_eq!(
+            open.len(),
+            1,
+            "{folder} has an entry: one open row, got {open:?}"
+        );
+        let newest_ended = of_folder
+            .iter()
+            .filter(|row| row.superseded_by.is_some())
+            .map(|row| row.change_id)
+            .max();
+        assert!(
+            newest_ended.is_none_or(|ended| ended < open[0]),
+            "{folder}: an ended row is newer than the open one"
+        );
+    }
+}

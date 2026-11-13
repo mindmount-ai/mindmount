@@ -15,6 +15,9 @@ English. A new internal term is added here first.
   limited by the token's paths.
 - **Anchor**: a stored folder row. Folders are normally implicit; an anchor exists only
   where a folder needs to carry an ACL, or to be a link target.
+- **Baseline**: the version a file gets when a policy change makes its folder versioned (on,
+  or `inherit` or removal of an `off` anchor under an `on` one): a copy of its content as it
+  is then, keyed by the file's newest change. A save never merges into it.
 - **Batch**: one `POST /v1/batch` request: an ordered list of puts and deletes of small files,
   run in one transaction, with one result per item. A rejected item is rolled back alone; the
   others are written.
@@ -40,8 +43,19 @@ English. A new internal term is added here first.
   in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
+- **Folder version**: the record of when a folder existed while its parent was versioned,
+  from its first entry (a file, a link or an anchor) to its last (`folder_versions`). A
+  point-in-time view of a folder reads its subfolders from these rows.
 - **Group commit**: the mount's way of saving: saves and deletes wait in a queue for up to
   `group_commit_window_ms` (10 ms by default) and go to the server together, as one batch.
+- **History policy**: whether the changes of the files below a folder keep versions: `on`
+  (with a history window), `off`, or inherited from the nearest anchor above that sets one.
+  The root sets none, which counts as off. A folder is versioned now when its policy is on.
+- **History start**: when history last turned on for a folder (`history_since` on its
+  anchor). An anchor that overrides an on policy above it, say to change the window, keeps
+  the start it inherited. History end (`history_until`) is when it last turned off.
+- **History window**: how many days (1 to 365, 30 by default) a version is kept once its state
+  ended, copied onto each version when it is made.
 - **Immediate-claim list**: the mount's list of name patterns (default `*.lock`) whose exclusive
   create claims the name on the server at once, so lock files stay exclusive across machines.
   Other exclusive creates are checked when their first save reaches the server.
@@ -84,6 +98,8 @@ English. A new internal term is added here first.
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
 - **Restore**: bringing back a file's earlier content as a new version.
+- **Resumed version**: an ended version made current again when history turns back on for
+  its file and nothing changed the file since; no baseline is needed then.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
   released. It may wait in the group commit queue for a few milliseconds after `close` returns.
@@ -101,6 +117,10 @@ English. A new internal term is added here first.
 - **Upload rule**: where a written body is stored. A body that ends within the tenant's
   inline limit is stored in Postgres: UTF-8 without NUL in `content_text`, anything else in
   `content_bytes`. A larger body goes to S3 as a blob.
-- **Version**: a file's state after one change. The version number goes up on every write,
-  edit or metadata change of the file, and the ETag names it. Example: a conditional save
-  with `If-Match` on version 3 fails if someone already wrote version 4.
+- **Version**: a stored state of a file in its history, made by each change of the file in a
+  folder whose history is on (a save, create, delete, move or restore; saves by one actor in
+  one minute merge into one version). Each version keeps its own copy of inline content, and
+  shares the S3 key with the live file and other versions; a delete version has no content.
+- **Version number**: the counter of a file's changes. It goes up on every write, edit or
+  metadata change of the file, and the ETag names it. Example: a conditional save with
+  `If-Match` on version number 3 fails if someone already wrote version number 4.

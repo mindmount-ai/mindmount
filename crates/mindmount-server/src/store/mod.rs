@@ -8,8 +8,10 @@ pub mod budget;
 pub mod edit;
 pub mod external_key;
 pub mod files;
+pub mod folder_versions;
 pub mod folders;
 pub mod history;
+pub mod history_policy;
 pub mod idempotency;
 pub mod ids;
 pub mod links;
@@ -28,6 +30,7 @@ pub mod settings;
 pub mod stat;
 pub mod subtree;
 pub mod tree;
+pub mod versions;
 pub mod write;
 
 /// A count as the database takes it, for a `LIMIT`, a bound or a page-size comparison.

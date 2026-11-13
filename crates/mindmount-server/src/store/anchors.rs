@@ -1,4 +1,5 @@
-use mindmount_proto::ids::{CarrierId, NodeId};
+use mindmount_proto::api::HistorySetting;
+use mindmount_proto::ids::{CarrierId, ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::{EntryMeta, NodeKind};
 use serde::Serialize;
@@ -6,6 +7,10 @@ use sqlx::PgConnection;
 
 use super::acl::{audit_carrier_removed, parent_carrier, unmake_carrier_locked};
 use super::audit::{AuditFields, ChangeRecord, RequestContext, record_change};
+use super::folder_versions::affected_folders;
+use super::history_policy::{
+    AppliedPolicyChange, PolicyChange, PolicySetting, apply_policy_change,
+};
 use super::locking::{LockPath, Locked, with_locked_retry};
 use super::node::{delete_node, fetch_node};
 use super::resolver::FollowFinal;
@@ -39,8 +44,8 @@ pub async fn insert_anchor(
 /// What happened to an anchor, recorded in its `policy` audit row's context.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum AnchorChange {
-    /// Created, or confirmed, by `PUT /v1/anchors`.
-    Set,
+    /// Created, or its history policy set, by `PUT /v1/anchors`.
+    Set(PolicySetting),
     /// Created to be the target of a new link.
     CreatedForLink,
     /// Created by `PUT /v1/acl` on a path with no node.
@@ -52,8 +57,12 @@ pub(crate) enum AnchorChange {
 impl AnchorChange {
     /// The audit fields that say what happened to the anchor.
     fn fields(self) -> AnchorAuditFields {
+        let policy = match self {
+            Self::Set(setting) => Some(PolicyAudit::of(setting)),
+            Self::CreatedForLink | Self::CreatedForAcl | Self::Deleted => None,
+        };
         let (created_for_link, created_for_acl, deleted) = match self {
-            Self::Set => (false, false, false),
+            Self::Set(_) => (false, false, false),
             Self::CreatedForLink => (true, false, false),
             Self::CreatedForAcl => (false, true, false),
             Self::Deleted => (false, false, true),
@@ -62,6 +71,29 @@ impl AnchorChange {
             created_for_link,
             created_for_acl,
             deleted,
+            policy,
+        }
+    }
+}
+
+/// The history policy a `PUT /v1/anchors` set, as its audit row records it: `history` is
+/// `"on"`, `"off"` or `null` (inherit), `window_days` is set only with `"on"`.
+#[derive(Serialize)]
+struct PolicyAudit {
+    history: Option<HistorySetting>,
+    window_days: Option<u16>,
+}
+
+impl PolicyAudit {
+    fn of(setting: PolicySetting) -> Self {
+        let (history, window_days) = match setting {
+            PolicySetting::Inherit => (None, None),
+            PolicySetting::On { window_days } => (Some(HistorySetting::On), Some(window_days)),
+            PolicySetting::Off => (Some(HistorySetting::Off), None),
+        };
+        Self {
+            history,
+            window_days,
         }
     }
 }
@@ -76,6 +108,8 @@ struct AnchorAuditFields {
     created_for_acl: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     deleted: bool,
+    #[serde(flatten)]
+    policy: Option<PolicyAudit>,
 }
 
 impl AuditFields for AnchorAuditFields {}
@@ -89,14 +123,14 @@ pub(crate) struct AnchorRecord<'a> {
     pub old_carrier_id: Option<CarrierId>,
 }
 
-/// One `policy` audit row for a created, changed or removed anchor.
+/// One `policy` audit row for a created, changed or removed anchor; returns its change id.
 pub(crate) async fn audit_policy(
     conn: &mut PgConnection,
     tenant: TenantId,
     request: &RequestContext,
     anchor: &AnchorRecord<'_>,
     change: AnchorChange,
-) -> AppResult<()> {
+) -> AppResult<ChangeId> {
     let request = request.with_audit_fields(&change.fields())?;
     record_change(
         conn,
@@ -109,13 +143,18 @@ pub(crate) async fn audit_policy(
             anchor.old_carrier_id,
         ),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
-/// Creates the anchor at `path`; an existing anchor stays as it is. The caller must hold
-/// `fs:admin` and have passed `check_requested_path`.
-pub async fn put_anchor(state: &AppState, op: &Operation, path: &FsPath) -> AppResult<EntryMeta> {
+/// Creates the anchor at `path` if there is none, and sets its history policy to `setting`
+/// (spec 4). The caller must hold `fs:admin` and have passed `check_requested_path`.
+pub async fn put_anchor(
+    state: &AppState,
+    op: &Operation,
+    path: &FsPath,
+    setting: PolicySetting,
+) -> AppResult<EntryMeta> {
+    let cap = state.config.limits.listing.max_subtree_nodes;
     let target = LockPath {
         path,
         follow: FollowFinal::Yes,
@@ -128,24 +167,25 @@ pub async fn put_anchor(state: &AppState, op: &Operation, path: &FsPath) -> AppR
         |Locked { tx, resolved, .. }| {
             Box::pin(async move {
                 op.access().check_route(tx, resolved).await?;
-                let anchor_id = match &resolved.node {
+                let (anchor_id, created) = match &resolved.node {
                     Some(node) if node.kind != NodeKind::Dir => {
                         return Err(AppError::invalid_request("path is not a folder").at(path));
                     }
-                    Some(node) => node.id,
+                    Some(node) => (node.id, false),
                     None => {
-                        insert_anchor(
+                        let id = insert_anchor(
                             tx,
                             op.tenant,
                             &resolved.physical,
                             resolved.carrier_id,
                             &op.ctx.actor,
                         )
-                        .await?
+                        .await?;
+                        (id, true)
                     }
                 };
                 let anchor = fetch_node(tx, op.tenant, anchor_id).await?;
-                audit_policy(
+                let change_id = audit_policy(
                     tx,
                     op.tenant,
                     &op.ctx,
@@ -155,9 +195,21 @@ pub async fn put_anchor(state: &AppState, op: &Operation, path: &FsPath) -> AppR
                         carrier_id: anchor.carrier_id,
                         old_carrier_id: None,
                     },
-                    AnchorChange::Set,
+                    AnchorChange::Set(setting),
                 )
                 .await?;
+                let entry_folders = if created {
+                    affected_folders(resolved, &[&resolved.physical])
+                } else {
+                    Vec::new()
+                };
+                let applied = AppliedPolicyChange {
+                    change: PolicyChange::Set(setting),
+                    change_id,
+                    entry_folders,
+                    cap,
+                };
+                apply_policy_change(tx, op.tenant, resolved, &anchor, applied).await?;
                 Ok(anchor.to_entry_after_change(path))
             })
         },
@@ -169,6 +221,7 @@ pub async fn put_anchor(state: &AppState, op: &Operation, path: &FsPath) -> AppR
 /// first. The caller must hold `fs:admin` and have passed `check_requested_path`.
 pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> AppResult<()> {
     let max_hops = state.config.limits.links.max_link_hops;
+    let cap = state.config.limits.listing.max_subtree_nodes;
     let target = LockPath {
         path,
         follow: FollowFinal::Yes,
@@ -211,7 +264,7 @@ pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> A
                     .await?;
                 }
                 delete_node(tx, op.tenant, anchor.id).await?;
-                audit_policy(
+                let change_id = audit_policy(
                     tx,
                     op.tenant,
                     &op.ctx,
@@ -224,7 +277,13 @@ pub async fn delete_anchor(state: &AppState, op: &Operation, path: &FsPath) -> A
                     AnchorChange::Deleted,
                 )
                 .await?;
-                Ok(())
+                let applied = AppliedPolicyChange {
+                    change: PolicyChange::Remove,
+                    change_id,
+                    entry_folders: affected_folders(resolved, &[&resolved.physical]),
+                    cap,
+                };
+                apply_policy_change(tx, op.tenant, resolved, anchor, applied).await
             })
         },
     )

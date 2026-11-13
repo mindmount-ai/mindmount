@@ -446,7 +446,11 @@ impl TestServer {
 
     /// Anchors `path` as root.
     pub async fn anchor(&self, path: &str) {
-        let request = PutAnchorRequest { path: p(path) };
+        let request = PutAnchorRequest {
+            path: p(path),
+            history: None,
+            window_days: None,
+        };
         self.client()
             .put_anchor(&request)
             .await

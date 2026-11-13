@@ -1,0 +1,232 @@
+//! Folder rows on single-file writes (spec 5, "Folder versions"): a folder whose parent is
+//! versioned starts with its first entry and ends with its last, under per-folder locks.
+
+use std::time::Duration;
+
+use mindmount_proto::ids::{ChangeId, NodeId};
+use mindmount_server::store::folder_versions::{self, FolderPolicy};
+use mindmount_server::store::history_policy::HistoryPolicy;
+use reqwest::Method;
+
+use super::invariant;
+use super::policy::{folder_rows, history_off, history_on};
+use crate::common::{self, Actor, TestApp, p};
+
+/// How long a test waits for a request it expects to finish.
+const REQUEST_LIMIT: Duration = Duration::from_secs(20);
+
+/// Whether each row of `path` is ended, oldest first.
+async fn ended(app: &TestApp, path: &str) -> Vec<bool> {
+    folder_rows(app, path)
+        .await
+        .into_iter()
+        .map(|(_, ended)| ended)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_first_file_starts_a_folder_and_the_last_delete_ends_it() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    history_off(&app, "/docs/off").await;
+    app.root().seed_text("/docs/a/b/c.md", "c").await;
+    assert_eq!(ended(&app, "/docs/a").await, [false]);
+    assert_eq!(ended(&app, "/docs/a/b").await, [false]);
+    assert!(
+        ended(&app, "/docs").await.is_empty(),
+        "its parent is not versioned"
+    );
+    invariant::check(&app, None).await;
+
+    assert!(
+        app.root()
+            .delete_file("/docs/a/b/c.md")
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(ended(&app, "/docs/a").await, [true]);
+    assert_eq!(ended(&app, "/docs/a/b").await, [true]);
+    invariant::check(&app, None).await;
+
+    app.root().seed_text("/docs/a/again.md", "again").await;
+    assert_eq!(
+        ended(&app, "/docs/a").await,
+        [true, false],
+        "a new row, the old one kept"
+    );
+    invariant::check(&app, None).await;
+
+    app.root().seed_text("/docs/off/x/y.md", "y").await;
+    assert_eq!(
+        ended(&app, "/docs/off").await,
+        [false],
+        "an off folder under an on one shows in its parent's view"
+    );
+    assert!(
+        ended(&app, "/docs/off/x").await.is_empty(),
+        "its parent is off"
+    );
+    invariant::check(&app, None).await;
+
+    app.root().seed_text("/docs/l/f.md", "f").await;
+    app.root().seed_text("/target/t.md", "t").await;
+    app.link("/docs/l/link", "/target", false).await;
+    assert!(
+        app.root()
+            .delete_file("/docs/l/f.md")
+            .await
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        ended(&app, "/docs/l").await,
+        [false],
+        "a link alone keeps a folder"
+    );
+    invariant::check(&app, None).await;
+}
+
+/// An owner session that does its half of a race in `/docs/f` and holds its locks.
+struct Racer {
+    owner: sqlx::Transaction<'static, sqlx::Postgres>,
+    pid: i32,
+}
+
+impl Racer {
+    async fn start(app: &TestApp) -> Self {
+        let mut owner = app.owner_pool().await.begin().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *owner)
+            .await
+            .unwrap();
+        Self { owner, pid }
+    }
+
+    /// Deletes the node at `path` and takes the lock of its folder, as a delete does before
+    /// its folder statement.
+    async fn delete_and_lock(&mut self, app: &TestApp, path: &str, folder: &str) {
+        let tenant = app.tenant_id().await;
+        sqlx::query("DELETE FROM nodes WHERE tenant_id = $1 AND path = $2")
+            .bind(tenant)
+            .bind(path)
+            .execute(&mut *self.owner)
+            .await
+            .unwrap();
+        folder_versions::lock_folders(&mut self.owner, tenant, &[&p(folder)])
+            .await
+            .unwrap();
+    }
+}
+
+async fn finished(task: tokio::task::JoinHandle<reqwest::Response>) -> reqwest::Response {
+    let response = tokio::time::timeout(REQUEST_LIMIT, task)
+        .await
+        .expect("the request finishes once the owner session commits")
+        .unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    response
+}
+
+fn spawn_request(request: reqwest::RequestBuilder) -> tokio::task::JoinHandle<reqwest::Response> {
+    tokio::spawn(async move { request.send().await.unwrap() })
+}
+
+#[tokio::test]
+async fn two_last_deletes_at_once_end_the_folder() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    app.root().seed_text("/docs/f/a.md", "a").await;
+    app.root().seed_text("/docs/f/b.md", "b").await;
+
+    let mut racer = Racer::start(&app).await;
+    racer.delete_and_lock(&app, "/docs/f/a.md", "/docs/f").await;
+    let delete = spawn_request(
+        app.root()
+            .request(Method::DELETE, &Actor::file_url("/docs/f/b.md")),
+    );
+    common::wait_until_blocked_by(&app, racer.pid).await;
+    racer.owner.commit().await.unwrap();
+    finished(delete).await;
+    assert_eq!(
+        ended(&app, "/docs/f").await,
+        [true],
+        "the second probe saw both gone"
+    );
+    invariant::check(&app, None).await;
+}
+
+#[tokio::test]
+async fn a_create_racing_the_last_delete_keeps_the_folder_open() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    app.root().seed_text("/docs/f/a.md", "a").await;
+    let tenant = app.tenant_id().await;
+    let (anchor_id, since): (NodeId, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT id, history_since FROM nodes WHERE tenant_id = $1 AND path = '/docs'",
+    )
+    .bind(tenant)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap();
+    let ending: i64 = sqlx::query_scalar("SELECT max(id) FROM changes WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(app.owner_pool().await)
+        .await
+        .unwrap();
+
+    let mut racer = Racer::start(&app).await;
+    racer.delete_and_lock(&app, "/docs/f/a.md", "/docs/f").await;
+    let folder = FolderPolicy {
+        path: p("/docs/f"),
+        policy: HistoryPolicy {
+            anchor_id,
+            window_days: 30,
+            since,
+        },
+    };
+    folder_versions::update_folders(&mut racer.owner, tenant, ChangeId::new(ending), &[folder])
+        .await
+        .unwrap();
+    let create = spawn_request(
+        app.root()
+            .request(Method::PUT, &Actor::file_url("/docs/f/b.md"))
+            .header("content-type", "text/markdown")
+            .body("b"),
+    );
+    common::wait_until_blocked_by(&app, racer.pid).await;
+    racer.owner.commit().await.unwrap();
+    finished(create).await;
+    assert_eq!(
+        ended(&app, "/docs/f").await,
+        [true, false],
+        "the create saw the folder ended and started it again"
+    );
+    invariant::check(&app, None).await;
+}
+
+#[tokio::test]
+async fn an_unversioned_write_touches_no_folder_rows() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    let (guard, logs) = common::logs::capture();
+    app.root().seed_text("/plain/deep/a.md", "one").await;
+    app.root().seed_text("/plain/deep/a.md", "two").await;
+    assert!(
+        app.root()
+            .delete_file("/plain/deep/a.md")
+            .await
+            .status()
+            .is_success()
+    );
+    let text = logs.text();
+    let touching: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("sqlx::query") && line.contains("folder_versions"))
+        .collect();
+    assert!(touching.is_empty(), "{touching:#?}");
+    drop(guard);
+    assert!(ended(&app, "/plain").await.is_empty());
+    assert!(ended(&app, "/plain/deep").await.is_empty());
+    invariant::check(&app, None).await;
+}

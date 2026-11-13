@@ -5,6 +5,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::NodeKind;
 use sqlx::PgConnection;
 
+use super::history_policy::{ChainPolicies, HistoryPolicy};
 use super::node::{NodeRow, fetch_nodes_at};
 use crate::error::{AppError, AppResult, Obstruction};
 use crate::store::ids::TenantId;
@@ -38,6 +39,11 @@ pub struct Resolved {
     pub carrier_id: CarrierId,
     /// The links followed on the way, in order.
     pub traversed_links: Vec<TraversedLink>,
+    /// The anchors on `physical`'s chain that set a history policy: the policy of any path
+    /// on the chain, the folders above included.
+    pub policies: ChainPolicies,
+    /// The effective history policy at `physical` when it is on: the folder is versioned now.
+    pub history: Option<HistoryPolicy>,
 }
 
 impl Resolved {
@@ -187,9 +193,12 @@ pub async fn resolve(
                 traversed_links.push(link);
             }
             ChainOutcome::Done { carrier_id } => {
+                let policies = ChainPolicies::from_chain(&rows, &physical);
                 return Ok(Resolved {
                     requested: requested.clone(),
                     node: rows.remove(&physical),
+                    history: policies.at(&physical),
+                    policies,
                     physical,
                     carrier_id,
                     traversed_links,
@@ -246,13 +255,18 @@ pub async fn resolve_targets(
     let mut resolved = Vec::with_capacity(targets.len());
     for &(path, follow) in targets {
         let item = match evaluate_chain(path, path, &[], &rows, follow) {
-            Ok(ChainOutcome::Done { carrier_id }) => Ok(Resolved {
-                requested: path.clone(),
-                physical: path.clone(),
-                node: rows.get(path).cloned(),
-                carrier_id,
-                traversed_links: Vec::new(),
-            }),
+            Ok(ChainOutcome::Done { carrier_id }) => {
+                let policies = ChainPolicies::from_chain(&rows, path);
+                Ok(Resolved {
+                    requested: path.clone(),
+                    physical: path.clone(),
+                    node: rows.get(path).cloned(),
+                    carrier_id,
+                    traversed_links: Vec::new(),
+                    history: policies.at(path),
+                    policies,
+                })
+            }
             Ok(ChainOutcome::Follow { .. }) => {
                 match resolve(conn, tenant, path, follow, max_hops).await {
                     Err(error) if error.is_system_failure() => return Err(error),
@@ -273,7 +287,7 @@ mod tests {
     use mindmount_proto::ids::{NodeId, Version};
 
     use super::*;
-    use crate::store::node::LinkTarget;
+    use crate::store::node::{HistoryFlag, LinkTarget};
 
     fn p(raw: &str) -> FsPath {
         FsPath::parse(raw).unwrap()
@@ -299,6 +313,10 @@ mod tests {
             modified_by: "t".into(),
             created_at: Utc::now(),
             modified_at: Utc::now(),
+            history: HistoryFlag::Inherit {
+                since: None,
+                until: None,
+            },
         }
     }
 

@@ -409,8 +409,9 @@ async fn move_locked(
     if let Some((file, locked)) = &replaced {
         let deleted = DeletedFile {
             node: file,
-            physical: &destination.physical,
-            object_key: locked.object_key.as_ref(),
+            resolved: destination,
+            locked,
+            leaves_path: false,
         };
         delete_file_locked(conn, op.tenant, &op.ctx, &deleted, settings.delete_grace).await?;
     }

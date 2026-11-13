@@ -148,7 +148,11 @@ async fn anchors_and_links_round_trip() {
     let fs = root(&app);
     fs.put(&p("/target/a.md"), "x", None).await.unwrap();
     let anchor = fs
-        .put_anchor(&PutAnchorRequest { path: p("/kept") })
+        .put_anchor(&PutAnchorRequest {
+            path: p("/kept"),
+            history: None,
+            window_days: None,
+        })
         .await
         .unwrap();
     assert!(!anchor.implicit);

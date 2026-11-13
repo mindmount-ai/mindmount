@@ -1,3 +1,11 @@
+//! The change log, and file history: the policy, versions and folder rows, each checked
+//! against the content invariant (`invariant::check`) after every step.
+
+mod folders;
+pub(crate) mod invariant;
+pub(crate) mod policy;
+pub(crate) mod write;
+
 use crate::common;
 
 use base64::Engine;
