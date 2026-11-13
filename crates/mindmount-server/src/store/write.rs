@@ -498,7 +498,13 @@ pub(crate) async fn write_locked(
 
     let content = stored_content(write.content)?;
     if let Some(key) = content.object_key {
-        adopt_upload(conn, op.tenant, key).await?;
+        let adopted = adopt_upload(conn, op.tenant, key).await;
+        if adopted.is_err()
+            && let Some(upload) = &write.content.upload
+        {
+            upload.expired();
+        }
+        adopted?;
     }
     let node_id = upsert_node(
         conn,

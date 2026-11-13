@@ -530,3 +530,27 @@ async fn an_inline_put_registers_nothing() {
     assert_eq!(queued(&app).await, BTreeSet::new());
     common::bucket::assert_every_object_has_one_owner(&app).await;
 }
+
+/// The worker queued and deleted a slow upload before its `finish` completed, so `finish`
+/// creates the object after its queue row is gone. The write cannot adopt it and queues it
+/// again: no object is left without an owner row.
+#[tokio::test]
+async fn an_upload_finished_after_its_delete_is_queued_again() {
+    let wrapped = WrappedApp::spawn().await;
+    let app = &wrapped.app;
+    wrapped.gate.arm();
+    let put = spawn_large_put(app, "/a.bin", 1);
+    wrapped.gate.reached().await;
+    let key = only_pending(app).await;
+    app.owner_sql("DELETE FROM object_uploads WHERE tenant_id = $1")
+        .await;
+
+    wrapped.gate.release();
+    assert_eq!(finished(put).await, 503);
+    common::wait_until("the upload is queued again", async || {
+        (queued(app).await == set_of(&[&key])).then_some(())
+    })
+    .await;
+    assert!(common::bucket::objects(app).await.contains(&key));
+    common::bucket::assert_every_object_has_one_owner(app).await;
+}

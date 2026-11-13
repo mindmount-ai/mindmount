@@ -268,11 +268,15 @@ This part works in every folder, with history on or off.
   including the wait for locks and the commit. The write transaction that stores the key runs
   `DELETE FROM object_uploads ... RETURNING`: no row returned means the worker already queued
   the key, and the write fails with `unavailable` (retry), so a live file never names a queued
-  key. A refused or failed write moves the key from `object_uploads` to `object_deletes` in one
+  key; its request then queues the key again (a no-op while the row is still queued), because
+  a slow `finish` may have created the object after the worker deleted it. A refused or failed write moves the key from `object_uploads` to `object_deletes` in one
   small transaction (the multipart abort stays as today). The worker moves rows whose
   `heartbeat_at` is older than 15 minutes (`UPLOAD_STALE_AFTER`) to the queue. This replaces the
-  orphan sweep; nothing lists the bucket. Cost: two more round trips per S3-sized upload only
-  (in `npm ci`, 32 of 10,145 files).
+  orphan sweep; nothing lists the bucket. Cost, per S3-sized upload only (in `npm ci`, 32 of
+  10,145 files): the registration is its own short transaction of three round trips (begin
+  with the tenant scope, insert, commit) before the upload, and the write runs one more
+  statement (the `DELETE ... RETURNING`) in its transaction; the heartbeat adds one short
+  transaction a minute while the request lasts.
 - **Edit** today uploads a large result inside its locked transaction (`store/edit.rs`). It
   changes to the `commit_buffered_write` pattern: the locked transaction computes the result;
   if it is over the inline limit, it rolls back, the result is registered and uploaded with no
@@ -340,7 +344,9 @@ This part works in every folder, with history on or off.
   queue.
 - **Grace.** A queued row's first `next_attempt_at` is `now()` plus the larger of 1 h
   (`OBJECT_DELETE_GRACE`) and `limits.upload.presign_ttl_secs`. A read that started, or a presigned URL
-  handed out, before the drop works until it ends or expires.
+  handed out, before the drop works until it ends or expires. An upload that never committed
+  (a refused or failed write, a stale pending upload) waits `OBJECT_DELETE_GRACE` only: no read
+  and no presigned URL can name it.
 - **Config.** `jobs.unreferenced_grace`, `jobs.orphan_grace` and
   `jobs.orphan_sweep_interval_secs` go; `jobs.object_delete_interval_secs` is new (it follows
   the existing per-job interval pattern); the heartbeat, the stale time, the lease and the grace

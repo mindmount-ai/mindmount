@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sqlx::PgConnection;
@@ -187,6 +188,10 @@ pub struct UploadGuard {
     key: BlobKey,
     heartbeat: Option<AbortOnDropHandle<()>>,
     adopted: bool,
+    /// Set when the write found the row gone (`adopt_upload`): the worker queued the key, and
+    /// may have deleted the object before a slow `finish` created it, so the drop queues the
+    /// key again.
+    expired: AtomicBool,
 }
 
 impl fmt::Debug for UploadGuard {
@@ -204,6 +209,11 @@ impl UploadGuard {
     pub fn adopted(mut self) {
         self.adopted = true;
     }
+
+    /// The write could not adopt the upload: its row was already gone.
+    pub fn expired(&self) {
+        self.expired.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for UploadGuard {
@@ -217,8 +227,9 @@ impl Drop for UploadGuard {
             return;
         };
         let (db, tenant, key) = (self.db.clone(), self.tenant, self.key.clone());
+        let expired = self.expired.load(Ordering::Relaxed);
         runtime.spawn(async move {
-            if let Err(error) = queue_unadopted_upload(&db, tenant, &key).await {
+            if let Err(error) = queue_unadopted_upload(&db, tenant, &key, expired).await {
                 tracing::warn!(error = %error.report(), %tenant, "could not queue an upload that did not commit; the delete worker queues it once it is stale");
             }
         });
@@ -244,6 +255,7 @@ pub async fn register_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppRes
         key: key.clone(),
         heartbeat: Some(AbortOnDropHandle::new(tokio::spawn(beats))),
         adopted: false,
+        expired: AtomicBool::new(false),
     })
 }
 
@@ -305,11 +317,18 @@ pub async fn adopt_upload(
 }
 
 /// Moves an upload whose write did not commit from `object_uploads` to the delete queue. A
-/// row already gone (the write committed, or the worker queued it) queues nothing. No
+/// row already gone queues nothing (the write may have committed), unless the write saw it
+/// gone (`expired`): then the key is queued again, as an object a slow `finish` created after
+/// the worker deleted it would otherwise have no owner; a key still queued keeps its row. No
 /// presigned URL was ever handed out for it, so it waits only `OBJECT_DELETE_GRACE`.
-async fn queue_unadopted_upload(db: &Db, tenant: TenantId, key: &BlobKey) -> AppResult<()> {
+async fn queue_unadopted_upload(
+    db: &Db,
+    tenant: TenantId,
+    key: &BlobKey,
+    expired: bool,
+) -> AppResult<()> {
     let mut tx = db.tenant_tx(tenant).await?;
-    if take_upload(&mut tx, tenant, key).await? {
+    if take_upload(&mut tx, tenant, key).await? || expired {
         queue_delete(&mut tx, tenant, &[key], OBJECT_DELETE_GRACE).await?;
     }
     tx.commit().await?;
