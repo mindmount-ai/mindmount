@@ -72,6 +72,7 @@ impl MountCore {
             let fh = self.insert_handle(Handle::Read {
                 ino,
                 source: ReadSource::Buffer(state),
+                opened_at: self.inner.files.next_epoch(),
             });
             return Ok(Opened::fresh(fh));
         }
@@ -115,10 +116,12 @@ impl MountCore {
             Handle::Read {
                 ino,
                 source: ReadSource::Whole(file),
+                ..
             } => read_at(&file, offset, size).map_err(|error| self.cache_read_failure(ino, &error)),
             Handle::Read {
                 ino,
                 source: ReadSource::Ranged(file),
+                ..
             } => self.read_ranged(ino, &file, offset, size).await,
             Handle::Read {
                 source: ReadSource::Buffer(state),
@@ -290,6 +293,7 @@ impl MountCore {
         let fh = self.insert_handle(Handle::Read {
             ino,
             source: ReadSource::Whole(Arc::new(file)),
+            opened_at: self.inner.files.next_epoch(),
         });
         Opened::new(fh, keep_cache)
     }
@@ -329,6 +333,7 @@ impl MountCore {
         let fh = self.insert_handle(Handle::Read {
             ino,
             source: ReadSource::Ranged(Arc::new(file)),
+            opened_at: self.inner.files.next_epoch(),
         });
         Ok(Opened::new(fh, keep_cache))
     }

@@ -107,12 +107,13 @@ impl Queue {
     /// Removes and returns the next batch, in queue order. It ends before an entry whose
     /// path is at, above or below a path already taken (that entry starts the next batch),
     /// because the server refuses a nested batch, and before an entry that would pass a cap.
-    /// A first entry is always taken, so a single large entry cannot block the queue.
-    pub fn take_batch(&mut self) -> Vec<Entry> {
-        let mut taken: Vec<Entry> = Vec::new();
+    /// A first entry is always taken, so a single large entry cannot block the queue. Each
+    /// entry comes with its order number, for `put_back`.
+    pub fn take_batch(&mut self) -> Vec<(u64, Entry)> {
+        let mut taken: Vec<(u64, Entry)> = Vec::new();
         let mut taken_paths: BTreeSet<&str> = BTreeSet::new();
         let mut bytes = 0u64;
-        for entry in self.entries.values() {
+        for (&seq, entry) in &self.entries {
             let nested = nests_with_any(&taken_paths, &entry.path);
             let over_caps = !taken.is_empty()
                 && (taken.len() >= BATCH_MAX_ITEMS
@@ -122,13 +123,33 @@ impl Queue {
             }
             bytes += entry.body_len;
             taken_paths.insert(entry.path.as_str());
-            taken.push(entry.clone());
+            taken.push((seq, entry.clone()));
         }
-        for entry in &taken {
-            let seq = self.by_path[&entry.path];
-            self.remove(seq);
+        for (seq, _) in &taken {
+            self.remove(*seq);
         }
         taken
+    }
+
+    /// Puts an entry taken by `take_batch` back at its order number `seq`, ahead of every
+    /// entry queued since (spec "Keys and lost answers": it keeps its key and its place). An
+    /// entry queued for its path meanwhile merges into it as `push` merges a newer entry.
+    pub fn put_back(&mut self, seq: u64, entry: Entry) {
+        debug_assert!(seq < self.next_seq, "only a taken entry goes back");
+        let newer = self.by_path.get(&entry.path).copied();
+        let newer = newer.map(|newer| self.remove(newer));
+        self.body_bytes += entry.body_len;
+        self.by_path.insert(entry.path.clone(), seq);
+        self.entries.insert(seq, entry);
+        if let Some(newer) = newer {
+            self.push(newer);
+        }
+    }
+
+    /// A save for `path` would add an entry to a full queue: it waits for room (spec
+    /// "Back-pressure"). One merging into a queued entry adds nothing.
+    pub fn is_full_for(&self, path: &FsPath) -> bool {
+        self.is_full() && !self.by_path.contains_key(path)
     }
 
     /// A queued delete hides its path from lookups until its result is applied.
@@ -185,10 +206,11 @@ impl Queue {
         self.entries.insert(seq, entry);
     }
 
-    fn remove(&mut self, seq: u64) {
+    fn remove(&mut self, seq: u64) -> Entry {
         let entry = self.entries.remove(&seq).expect("seq is queued");
         self.by_path.remove(&entry.path);
         self.body_bytes -= entry.body_len;
+        entry
     }
 }
 
@@ -335,8 +357,40 @@ mod tests {
         q.push(put("/b", Condition::None, false, 1));
         q.push(put("/a", Condition::None, false, 2));
         let batch = q.take_batch();
-        assert_eq!(batch[0].path, p("/a"));
-        assert_eq!(batch[1].path, p("/b"));
+        assert_eq!(batch[0].1.path, p("/a"));
+        assert_eq!(batch[1].1.path, p("/b"));
+    }
+
+    #[test]
+    fn a_put_back_entry_goes_first_with_its_key_and_a_newer_one_merges_into_it() {
+        let mut q = Queue::default();
+        q.push(put("/a", Condition::MustNotExist, true, 1));
+        q.push(put("/b", Condition::None, false, 1));
+        let batch = q.take_batch();
+        q.push(put("/c", Condition::None, false, 1));
+        q.push(put("/a", Condition::IfMatch(etag("\"x\"")), false, 7));
+        for (seq, entry) in batch.iter().cloned() {
+            q.put_back(seq, entry);
+        }
+        assert_eq!(q.len(), 3);
+        assert_eq!(q.first_seq(), Some(batch[0].0));
+        let again = q.take_batch();
+        let paths: Vec<_> = again.iter().map(|(_, e)| e.path.clone()).collect();
+        assert_eq!(paths, [p("/a"), p("/b"), p("/c")]);
+        let a = &again[0].1;
+        assert_eq!(a.key, batch[0].1.key, "the lost answer's key");
+        assert_eq!(a.condition, Condition::MustNotExist);
+        assert_eq!(a.body_len, 7, "the newer buffer");
+    }
+
+    #[test]
+    fn a_full_queue_has_room_only_for_a_merge() {
+        let mut q = Queue::default();
+        for i in 0..BATCH_MAX_ITEMS {
+            q.push(put(&format!("/f{i}"), Condition::None, false, 1));
+        }
+        assert!(q.is_full_for(&p("/new")));
+        assert!(!q.is_full_for(&p("/f0")));
     }
 
     #[test]
@@ -346,9 +400,9 @@ mod tests {
         q.push(put("/e", Condition::None, false, 1));
         q.push(delete("/d", "\"x\""));
         q.push(put("/f", Condition::None, false, 1));
-        let first: Vec<_> = q.take_batch().into_iter().map(|e| e.path).collect();
+        let first: Vec<_> = q.take_batch().into_iter().map(|(_, e)| e.path).collect();
         assert_eq!(first, [p("/d/a"), p("/e")]);
-        let second: Vec<_> = q.take_batch().into_iter().map(|e| e.path).collect();
+        let second: Vec<_> = q.take_batch().into_iter().map(|(_, e)| e.path).collect();
         assert_eq!(second, [p("/d"), p("/f")]);
         assert_eq!(q.len(), 0);
     }
@@ -403,7 +457,7 @@ mod tests {
         q.push(put("/dx", Condition::None, false, 1));
         q.push(put("/d", Condition::None, false, 1));
         q.push(put("/d/a/b", Condition::None, false, 1));
-        let first: Vec<_> = q.take_batch().into_iter().map(|e| e.path).collect();
+        let first: Vec<_> = q.take_batch().into_iter().map(|(_, e)| e.path).collect();
         assert_eq!(first, [p("/d-x"), p("/dx"), p("/d")]);
         assert_eq!(q.len(), 1);
     }

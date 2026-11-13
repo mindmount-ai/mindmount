@@ -11,6 +11,7 @@ use super::{InstalledWrite, MountCore};
 
 const NOT_SAVED_DETAIL: &str = "not saved before shutdown";
 const DEADLINE_PASSED: &str = "the deadline passed";
+const STILL_QUEUED: &str = "still queued when the deadline passed (the batch was not answered)";
 const SAVE_PANICKED: &str = "the save panicked";
 
 /// What `shutdown` did: how many buffers it uploaded, and the files it could not save (each
@@ -24,17 +25,20 @@ pub struct ShutdownReport {
 enum Saved {
     Uploaded,
     NothingToSave,
+    /// Its queued save was not sent in time; never saved beside the queue.
+    StillQueued,
 }
 
 impl MountCore {
-    /// Uploads every dirty buffer within `deadline` (spec: SIGTERM or unmount). The saves
-    /// run at once, so one slow file does not use up the deadline of the others (the
-    /// `Remote` in-flight limit still bounds them). Files it cannot save are logged and
-    /// listed in the report; their buffers stay in place unless the server rejected the save.
+    /// Uploads every dirty buffer within `deadline` (spec: SIGTERM or unmount). The queue
+    /// goes first, batch after batch (spec "Unmount and shutdown"); then the saves the queue
+    /// does not take run at once, so one slow file does not use up the deadline of the others
+    /// (the `Remote` in-flight limit still bounds them). Files it cannot save, queued ones
+    /// included, are logged and listed in the report; their buffers stay in place unless the
+    /// server rejected the save.
     pub async fn shutdown(&self, deadline: Duration) -> ShutdownReport {
         let until = tokio::time::Instant::now() + deadline;
-        // Queued saves go first; what is left dirty is saved directly below.
-        let _ = tokio::time::timeout_at(until, self.send_queue_and_wait()).await;
+        self.send_queue_until(until).await;
         // Files too large for a batch are saved directly in their own tasks. One still
         // running at the deadline holds its file's lock, so the save below records it.
         let _ =
@@ -54,6 +58,9 @@ impl MountCore {
             match joined {
                 Ok((_, Ok(Ok(Saved::Uploaded)))) => report.saved += 1,
                 Ok((_, Ok(Ok(Saved::NothingToSave)))) => {}
+                Ok((task, Ok(Ok(Saved::StillQueued)))) => {
+                    self.record_unsaved(file_of_task[&task], STILL_QUEUED, &mut report);
+                }
                 Ok((task, Ok(Err(errno)))) => {
                     let cause = format!("the save failed with {}", errno.name());
                     self.record_unsaved(file_of_task[&task], &cause, &mut report);
@@ -69,6 +76,17 @@ impl MountCore {
         report
     }
 
+    /// Has the sender send the queue until it is empty or `until` passes. A batch whose
+    /// answer was lost is back in the queue and sent again, so a failed wait waits again.
+    async fn send_queue_until(&self, until: tokio::time::Instant) {
+        loop {
+            let sent = tokio::time::timeout_at(until, self.send_queue_and_wait()).await;
+            if sent.is_err() || self.inner.group_commit.is_idle() {
+                return;
+            }
+        }
+    }
+
     /// Takes a path pass and then the InodeLock first, like `flush` (spec "Lock order",
     /// Concurrency model rule 1), so it waits for a rename above the file and for an
     /// in-flight flush of the same file instead of racing them. An unlinked or replaced file
@@ -80,6 +98,9 @@ impl MountCore {
             return Ok(Saved::NothingToSave);
         }
         let mut state = write.state.lock().await;
+        if state.in_group_commit() && !self.inner.group_commit.is_idle() {
+            return Ok(Saved::StillQueued);
+        }
         let was_dirty = state.is_dirty();
         self.commit(&inode, &mut state).await?;
         Ok(if was_dirty {

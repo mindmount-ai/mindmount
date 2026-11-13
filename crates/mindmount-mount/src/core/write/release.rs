@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::attr::{Fh, Ino};
 use crate::buffer::{BufferMode, SaveBase, WriteState};
 use crate::core::group_commit::{Condition, Entry, EntryKind};
-use crate::core::{Binding, Handle, MountCore, log_failure_records};
+use crate::core::{Binding, Handle, HandleEpoch, MountCore, log_failure_records};
 use crate::errno::{Errno, LoggedOp};
 use crate::inodes::Origin;
 use crate::locks::InodeGuard;
@@ -58,6 +58,9 @@ enum AfterQueue {
     /// A save the queue does not take: uploaded directly (`save_now`), after the queue is
     /// sent when `wait_first` (an append goes after the saves queued before it).
     Direct { wait_first: bool },
+    /// The queue is full: wait for room at this path, holding nothing, and start again
+    /// (spec "Back-pressure").
+    WaitForRoom(FsPath),
 }
 
 impl MountCore {
@@ -67,38 +70,104 @@ impl MountCore {
     /// before the command writes, and saving at that close would put an empty version on
     /// the server before the real one. A small whole file goes into the group-commit queue
     /// (spec "What enters the queue"); anything else is uploaded now, so its errors reach the
-    /// program. A flush of a read handle has nothing to save.
+    /// program. Any handle's close also returns its file's kept error (spec "Failures of one
+    /// item"): a queued save that failed after an earlier close.
     pub async fn flush(&self, fh: Fh) -> Result<(), Errno> {
-        let (ino, state) = match self.write_handle_state(fh) {
-            Ok(found) => found,
-            Err(_) if self.inner.handles.contains(fh) => return Ok(()),
-            Err(errno) => return Err(errno),
-        };
-        match self.queue_or_defer(ino, &state, true).await? {
-            AfterQueue::Done => Ok(()),
-            AfterQueue::Direct { wait_first } => {
-                if wait_first {
-                    // Its errors belong to the queued saves, not to this one.
-                    let _ = self.send_queue_and_wait().await;
+        match self.handle(fh)? {
+            Handle::Write {
+                ino,
+                state,
+                opened_at,
+                ..
+            } => {
+                let saved = self.flush_write(ino, &state).await;
+                self.with_kept_error(ino, opened_at, saved)
+            }
+            Handle::Read { ino, opened_at, .. } => self.with_kept_error(ino, opened_at, Ok(())),
+            Handle::Virtual(_) => Ok(()),
+        }
+    }
+
+    async fn flush_write(
+        &self,
+        ino: Ino,
+        state: &Arc<AsyncMutex<WriteState>>,
+    ) -> Result<(), Errno> {
+        loop {
+            match self.queue_or_defer(ino, state, true).await? {
+                AfterQueue::Done => return Ok(()),
+                AfterQueue::WaitForRoom(path) => {
+                    self.inner.group_commit.wait_for_room(&path).await;
                 }
-                self.save_now(ino, &state).await
+                AfterQueue::Direct { wait_first } => {
+                    if wait_first {
+                        // Its errors belong to the queued saves, not to this one.
+                        let _ = self.send_queue_and_wait().await;
+                    }
+                    return self.save_now(ino, state, None).await;
+                }
             }
         }
     }
 
     /// Spec "Waiting": sends the queue and waits, from any handle (a read handle too, so
-    /// `sync FILE` works), then uploads directly what the queue did not save: a program that
-    /// asks for durability never has its save left to release.
+    /// `sync FILE` works), then uploads directly what the queue does not take: a program that
+    /// asks for durability never has its save left to release. It returns the file's kept
+    /// error, if any.
     pub async fn fsync(&self, fh: Fh) -> Result<(), Errno> {
         match self.handle(fh)? {
-            Handle::Write { ino, state, .. } => {
-                self.queue_or_defer(ino, &state, false).await?;
-                // A failed batch leaves this file dirty: the direct save reports its error.
-                let _ = self.send_queue_and_wait().await;
-                self.save_now(ino, &state).await
+            Handle::Write {
+                ino,
+                state,
+                opened_at,
+                ..
+            } => self.fsync_write(ino, &state, opened_at).await,
+            Handle::Read { ino, opened_at, .. } => {
+                let sent = self.send_queue_and_wait().await;
+                self.with_kept_error(ino, opened_at, sent)
             }
-            Handle::Read { .. } => self.send_queue_and_wait().await,
             Handle::Virtual(_) => Ok(()),
+        }
+    }
+
+    async fn fsync_write(
+        &self,
+        ino: Ino,
+        state: &Arc<AsyncMutex<WriteState>>,
+        opened_at: HandleEpoch,
+    ) -> Result<(), Errno> {
+        let queued = loop {
+            match self.queue_or_defer(ino, state, false).await {
+                Ok(AfterQueue::WaitForRoom(path)) => {
+                    self.inner.group_commit.wait_for_room(&path).await;
+                }
+                queued => break queued,
+            }
+        };
+        if let Err(errno) = queued {
+            return self.with_kept_error(ino, opened_at, Err(errno));
+        }
+        let waited = self.send_queue_and_wait().await.err();
+        // A queued save of this file that failed is the answer: the file is never saved some
+        // other way behind it (spec "A whole batch refused": no second path).
+        if let Some(errno) = self.inner.files.take_error(ino, opened_at) {
+            return Err(errno);
+        }
+        let saved = self.save_now(ino, state, waited).await;
+        self.with_kept_error(ino, opened_at, saved)
+    }
+
+    /// `result`, unless the file has a kept error for a handle opened at `opened_at`: that
+    /// error is returned instead, once.
+    fn with_kept_error(
+        &self,
+        ino: Ino,
+        opened_at: HandleEpoch,
+        result: Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        match self.inner.files.take_error(ino, opened_at) {
+            Some(errno) => Err(errno),
+            None => result,
         }
     }
 
@@ -126,6 +195,11 @@ impl MountCore {
         if !state.has_unqueued_changes() && self.may_queue(&state) {
             return Ok(AfterQueue::Done);
         }
+        if self.may_queue(&state)
+            && let Some(path) = self.room_needed(&state)
+        {
+            return Ok(AfterQueue::WaitForRoom(path));
+        }
         if self.queue_save(&inode, &mut state) {
             return Ok(AfterQueue::Done);
         }
@@ -137,10 +211,13 @@ impl MountCore {
     /// A direct upload of whatever is still dirty. A file whose save is queued or in a batch
     /// in flight is never uploaded beside it (two saves on one base, one a false conflict):
     /// the locks are let go, the queue is sent and waited for, and the file checked again.
+    /// `failed`: the error of a wait the caller just did. A file still queued after a failed
+    /// wait (a lost answer: the sender tries again in the background) returns that error.
     pub(crate) async fn save_now(
         &self,
         ino: Ino,
         state: &Arc<AsyncMutex<WriteState>>,
+        mut failed: Option<Errno>,
     ) -> Result<(), Errno> {
         loop {
             let _pass = self.pass_for(ino).await?;
@@ -152,10 +229,21 @@ impl MountCore {
             if !guard.in_group_commit() || self.inner.group_commit.is_idle() {
                 return self.commit(&inode, &mut guard).await;
             }
+            if let Some(errno) = failed {
+                return Err(errno);
+            }
             drop((guard, inode, _pass));
-            // Its errors belong to the batch's files; this file's own show on the next try.
-            let _ = self.send_queue_and_wait().await;
+            failed = self.send_queue_and_wait().await.err();
         }
+    }
+
+    /// The file's path when a save of it would add an entry to a full queue (spec
+    /// "Back-pressure").
+    fn room_needed(&self, state: &WriteState) -> Option<FsPath> {
+        let Binding::Live { path, .. } = self.binding(state.ino()) else {
+            return None;
+        };
+        self.inner.group_commit.is_full_for(&path).then_some(path)
     }
 
     /// The queue may take this buffer: whole-file, within the known inline limit, with no
@@ -184,8 +272,19 @@ impl MountCore {
     /// a file no longer at its path.
     pub(crate) fn hand_to_sender(&self, inode: &InodeGuard, state: &mut WriteState) -> bool {
         debug_assert_eq!(inode.ino(), state.ino());
-        let Binding::Live { path, .. } = self.binding(state.ino()) else {
+        let Some(entry) = self.save_entry(state) else {
             return false;
+        };
+        state.mark_queued();
+        self.inner.group_commit.push(entry, self);
+        true
+    }
+
+    /// The queue entry saving `state` on its base, with a new key; none for a file no longer
+    /// at its path. Under the file's InodeLock.
+    pub(crate) fn save_entry(&self, state: &WriteState) -> Option<Entry> {
+        let Binding::Live { path, .. } = self.binding(state.ino()) else {
+            return None;
         };
         let condition = match state.mode() {
             BufferMode::Whole { base } => base_condition(base),
@@ -197,17 +296,14 @@ impl MountCore {
                 base: SaveBase::NotOnServer
             }
         );
-        let entry = Entry {
+        Some(Entry {
             path,
             kind: EntryKind::Put { ino: state.ino() },
             condition,
             first_save,
             key: Uuid::new_v4(),
             body_len: state.size(),
-        };
-        state.mark_queued();
-        self.inner.group_commit.push(entry, self);
-        true
+        })
     }
 
     /// Under the InodeLock, so an open for write cannot pick up a state that is being dropped
@@ -216,34 +312,50 @@ impl MountCore {
     /// buffer not queued is discarded (spec "When uploads happen"). A queued file's state
     /// stays installed: the sender lets go of it (spec "Holding the file").
     pub(crate) async fn release_write(&self, ino: Ino, state: Arc<AsyncMutex<WriteState>>) {
-        // The handle is gone either way: without a pass the release still drops its share.
-        let _pass = self.pass_for(ino).await.ok().flatten();
-        let inode = self.lock_inode(ino).await;
-        let mut guard = state.lock().await;
-        if !guard.leave_handle() {
-            return;
-        }
-        if let Binding::Live { path, .. } = self.binding(ino)
-            && guard.is_dirty()
-            && guard.has_unqueued_changes()
-        {
-            if guard.saves_at_release() {
-                self.save_at_release(&inode, &mut guard, &path).await;
-            } else {
-                // Its errors could not reach the program any more: always worth a line.
-                self.inner.errors.record(
-                    LoggedOp::Release,
-                    &path,
-                    Errno::EIO,
-                    DISCARDED_AT_RELEASE,
-                );
+        let mut left = false;
+        loop {
+            // The handle is gone either way: without a pass the release still drops its share.
+            let _pass = self.pass_for(ino).await.ok().flatten();
+            let inode = self.lock_inode(ino).await;
+            let mut guard = state.lock().await;
+            if !left {
+                left = true;
+                if !guard.leave_handle() {
+                    return;
+                }
+            } else if guard.has_handles() {
+                // Opened again while this release waited for room: the new handle saves it.
+                return;
             }
-        }
-        if guard.in_group_commit() {
+            if let Binding::Live { path, .. } = self.binding(ino)
+                && guard.is_dirty()
+                && guard.has_unqueued_changes()
+            {
+                if guard.saves_at_release() {
+                    let queues = self.may_queue(&guard) || guard.in_group_commit();
+                    if queues && self.inner.group_commit.is_full_for(&path) {
+                        drop((guard, inode, _pass));
+                        self.inner.group_commit.wait_for_room(&path).await;
+                        continue;
+                    }
+                    self.save_at_release(&inode, &mut guard, &path).await;
+                } else {
+                    // Its errors could not reach the program any more: always worth a line.
+                    self.inner.errors.record(
+                        LoggedOp::Release,
+                        &path,
+                        Errno::EIO,
+                        DISCARDED_AT_RELEASE,
+                    );
+                }
+            }
+            if guard.in_group_commit() {
+                return;
+            }
+            drop(guard);
+            self.let_go_of_write(ino, &state);
             return;
         }
-        drop(guard);
-        self.let_go_of_write(ino, &state);
     }
 
     /// Drops a write state no handle and no queued save needs any more.

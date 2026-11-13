@@ -65,10 +65,6 @@ impl<T> HandleTable<T> {
         self.lock().remove(&fh)
     }
 
-    pub fn contains(&self, fh: Fh) -> bool {
-        self.lock().contains_key(&fh)
-    }
-
     /// Runs `visit` on the handle's value under the lock: it must not block or lock anything.
     pub fn visit<R>(&self, fh: Fh, visit: impl FnOnce(&T) -> R) -> Option<R> {
         self.lock().get(&fh).map(visit)

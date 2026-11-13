@@ -353,3 +353,321 @@ async fn a_slow_left_over_save_does_not_hold_up_the_queue() {
     assert!(report.failed.is_empty(), "{report:?}");
     assert_eq!(h.server_bytes("/big.bin").await.len() as u64, size);
 }
+
+/// The errors line and log of a batch a proxy refused for its size (spec "A whole batch
+/// refused").
+const PROXY_BODY_LIMIT: &str =
+    "the request body is over a limit on the path to the server (a proxy body-size limit?)";
+/// Longer than the sender's first retry delay: a resend would have happened by then.
+const PAST_FIRST_RETRY: Duration = Duration::from_millis(400);
+/// The tenant's inline limit in `a_too_large_put_is_sent_alone`, and a file above it.
+const LOWERED_INLINE_LIMIT: usize = 1024;
+const OVER_LOWERED_LIMIT: usize = 2 * 1024;
+
+/// Sends the queue until a wait succeeds: a test that broke the connection settles once it
+/// is mended, whatever batch failed meanwhile.
+async fn settle_after_failures(h: &Harness) {
+    for _ in 0..STATUS_POLLS {
+        if h.core.send_queue_and_wait().await.is_ok()
+            && h.status_text().await.contains("queued: 0\n")
+        {
+            h.core.wait_for_direct_saves().await;
+            return;
+        }
+        tokio::time::sleep(STATUS_POLL).await;
+    }
+    panic!("the queue never settled: {}", h.status_text().await);
+}
+
+/// Writes `files` with `write_file` (each queued at its close) and opens a read handle on
+/// each, before anything fails.
+async fn queue_and_open(h: &Harness, files: &[&str]) -> Vec<mindmount_mount::attr::Fh> {
+    let mut readers = Vec::new();
+    for name in files {
+        h.write_file(name, b"queued").await.unwrap();
+        let ino = h.ino(name).await;
+        readers.push(h.core.open(ino, OpenMode::read_only()).await.unwrap().fh);
+    }
+    readers
+}
+
+#[tokio::test]
+async fn a_rejected_put_reaches_the_errors_file_and_the_next_close() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f.txt", "v1").await;
+    h.put("/g.txt", "v1").await;
+    let mut before = Vec::new();
+    for name in ["/f.txt", "/g.txt"] {
+        let ino = h.ino(name).await;
+        before.push(h.core.open(ino, OpenMode::read_only()).await.unwrap().fh);
+        h.write_file(name, b"mine").await.unwrap();
+    }
+    let other = h.second_mount();
+    other.write_file("/f.txt", b"theirs").await.unwrap();
+    other.write_file("/g.txt", b"theirs").await.unwrap();
+    other.settle().await;
+    h.settle().await;
+    let errors = h.core.error_log_text();
+    assert!(errors.contains("save /f.txt ESTALE"), "{errors}");
+    assert!(errors.contains("save /g.txt ESTALE"), "{errors}");
+
+    let ino = h.ino("/f.txt").await;
+    let after = h.core.open(ino, OpenMode::read_only()).await.unwrap().fh;
+    assert_eq!(
+        h.core.fsync(after).await,
+        Ok(()),
+        "opened after the failure"
+    );
+    assert_eq!(h.core.fsync(before[0]).await, Err(Errno::ESTALE));
+    assert_eq!(h.core.fsync(before[0]).await, Ok(()), "returned once");
+    assert_eq!(
+        h.core.flush(before[1]).await,
+        Err(Errno::ESTALE),
+        "at close"
+    );
+    assert_eq!(h.core.flush(before[1]).await, Ok(()), "returned once");
+    for fh in before.into_iter().chain([after]) {
+        h.core.release(fh).await;
+    }
+    assert_eq!(h.server_bytes("/f.txt").await, b"theirs");
+}
+
+#[tokio::test]
+async fn a_too_large_put_is_sent_alone() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.api()
+        .update_tenant_settings(|settings| {
+            settings.inline_max_bytes = Some(LOWERED_INLINE_LIMIT);
+        })
+        .await
+        .unwrap();
+    let body = vec![b'x'; OVER_LOWERED_LIMIT];
+    let before = h.counts();
+    h.write_file("/f.bin", &body).await.unwrap();
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Batch], used[RequestKind::Put]), (1, 1));
+    assert_eq!(h.server_bytes("/f.bin").await, body);
+    assert_eq!(h.core.error_log_text(), "");
+}
+
+#[tokio::test]
+async fn a_lost_answer_is_resent_with_the_same_keys() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/a.txt", b"a").await.unwrap();
+    let (root, name) = h.parent_and_name("/b.txt").await;
+    let (_, opened) = h.core.create(root, &name, write_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"b"))
+        .await
+        .unwrap();
+    proxy.set(Mode::DropResponse);
+    let before = h.counts();
+    let synced = h.core.fsync(opened.fh).await;
+    assert!(
+        matches!(synced, Err(Errno::EIO | Errno::ETIMEDOUT)),
+        "{synced:?}"
+    );
+    proxy.set(Mode::Pass);
+    settle_after_failures(&h).await;
+    h.core.release(opened.fh).await;
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Put],
+        0,
+        "the queue resends them"
+    );
+    for (path, body) in [("/a.txt", b"a"), ("/b.txt", b"b")] {
+        assert_eq!(h.server_bytes(path).await, body);
+        let record = h.api().stat(&p(path)).await.unwrap();
+        assert_eq!(record.version, Some(Version::new(1)), "{path} saved once");
+        let changes = h.api().changes(&p(path), false, None).await.unwrap();
+        assert_eq!(changes.changes.len(), 1, "{path}: one audit row");
+    }
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "{}",
+        h.core.error_log_text()
+    );
+}
+
+#[tokio::test]
+async fn a_lost_answer_whose_sha_differs_takes_the_older_result_as_base() {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.write_file("/f.txt", b"one").await.unwrap();
+    proxy.set(Mode::DropResponse);
+    let lost = h.core.send_queue_and_wait().await;
+    assert!(
+        matches!(lost, Err(Errno::EIO | Errno::ETIMEDOUT)),
+        "{lost:?}"
+    );
+    let before = h.counts();
+    h.write_file("/f.txt", b"two").await.unwrap();
+    proxy.set(Mode::Pass);
+    settle_after_failures(&h).await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"two");
+    let used = h.counts().since(&before);
+    assert_eq!(
+        used[RequestKind::Put],
+        0,
+        "the queue resends, not a direct save"
+    );
+    assert!(
+        !h.core.error_log_text().contains("ESTALE"),
+        "{}",
+        h.core.error_log_text()
+    );
+}
+
+/// Each file of a refused batch fails with `errno`, gets a line naming `detail`, and nothing
+/// is resent.
+async fn refused_batch_fails_every_item(status: StatusCode, errno: Errno, detail: &str) {
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let readers = queue_and_open(&h, &["/a.txt", "/b.txt"]).await;
+    let before = h.counts();
+    proxy.set(Mode::Answer(status));
+    assert_eq!(h.core.send_queue_and_wait().await, Err(errno));
+    tokio::time::sleep(PAST_FIRST_RETRY).await;
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Batch],
+        1,
+        "nothing resent"
+    );
+    let errors = h.core.error_log_text();
+    for name in ["/a.txt", "/b.txt"] {
+        let line = format!("save {name} {}", errno.name());
+        assert!(
+            errors
+                .lines()
+                .any(|l| l.contains(&line) && l.contains(detail)),
+            "{line} {detail}: {errors}"
+        );
+    }
+    assert_eq!(h.core.fsync(readers[0]).await, Err(errno));
+    assert_eq!(h.core.flush(readers[1]).await, Err(errno));
+    for fh in readers {
+        h.core.release(fh).await;
+    }
+    assert!(h.server_lacks("/a.txt").await);
+}
+
+#[tokio::test]
+async fn a_whole_batch_refused_fails_every_item() {
+    refused_batch_fails_every_item(StatusCode::BAD_REQUEST, Errno::EIO, "400").await;
+}
+
+#[tokio::test]
+async fn a_413_names_a_proxy_body_limit() {
+    refused_batch_fails_every_item(StatusCode::PAYLOAD_TOO_LARGE, Errno::EIO, PROXY_BODY_LIMIT)
+        .await;
+}
+
+#[tokio::test]
+async fn a_whole_batch_401_fails_every_item() {
+    refused_batch_fails_every_item(StatusCode::UNAUTHORIZED, Errno::EACCES, "401").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn back_pressure_blocks_close_at_the_cap() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let hold = h.core.hold_requests(RequestKind::Batch);
+    for i in 0..mindmount_proto::BATCH_MAX_ITEMS {
+        h.write_file(&format!("/in-flight-{i}"), b"x")
+            .await
+            .unwrap();
+    }
+    hold.entered().await;
+    for i in 0..mindmount_proto::BATCH_MAX_ITEMS {
+        h.write_file(&format!("/queued-{i}"), b"x").await.unwrap();
+    }
+    assert!(
+        h.status_text()
+            .await
+            .contains(&format!("queued: {}\n", mindmount_proto::BATCH_MAX_ITEMS))
+    );
+    let core = h.core.clone();
+    let next = tokio::spawn(async move {
+        let h = core;
+        let (_, opened) = h
+            .create(mindmount_mount::attr::ROOT_INO, "next", write_mode())
+            .await
+            .unwrap();
+        h.write(opened.fh, 0, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        let closed = h.flush(opened.fh).await;
+        h.release(opened.fh).await;
+        closed
+    });
+    tokio::time::sleep(PAST_FIRST_RETRY).await;
+    assert!(!next.is_finished(), "the close waits for room in the queue");
+    hold.release();
+    tokio::time::timeout(Duration::from_secs(30), next)
+        .await
+        .expect("the close goes on once the held batch is through")
+        .unwrap()
+        .unwrap();
+    h.settle().await;
+    assert_eq!(h.server_bytes("/next").await, b"x");
+}
+
+#[tokio::test]
+async fn shutdown_sends_the_queue() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    for name in ["/a", "/b", "/c"] {
+        h.write_file(name, b"queued").await.unwrap();
+    }
+    let report = h.core.shutdown(Duration::from_secs(10)).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    for name in ["/a", "/b", "/c"] {
+        assert_eq!(h.server_bytes(name).await, b"queued");
+    }
+
+    let (h, proxy) = Harness::behind_proxy_with(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    for name in ["/a", "/b"] {
+        h.write_file(name, b"queued").await.unwrap();
+    }
+    proxy.set(Mode::Refuse);
+    let before = h.counts();
+    let report = h.core.shutdown(Duration::from_secs(1)).await;
+    let mut failed: Vec<_> = report
+        .failed
+        .iter()
+        .map(|path| path.as_str().to_owned())
+        .collect();
+    failed.sort();
+    assert_eq!(failed, ["/a", "/b"]);
+    assert_eq!(
+        h.counts().since(&before)[RequestKind::Put],
+        0,
+        "never saved beside the queue"
+    );
+    let errors = h.core.error_log_text();
+    assert!(
+        errors.contains("shutdown /a EIO not saved before shutdown: still queued"),
+        "{errors}"
+    );
+}

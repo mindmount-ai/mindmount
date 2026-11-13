@@ -160,10 +160,11 @@ async fn shutdown_gives_up_at_the_deadline_while_a_flush_hangs() {
     let report = h.core.shutdown(Duration::from_millis(300)).await;
     assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(report.failed.len(), 1);
+    // The save is in the batch on the wire: never saved beside it.
     assert!(
         h.core
             .error_log_text()
-            .contains("not saved before shutdown: the deadline passed"),
+            .contains("not saved before shutdown: still queued when the deadline passed"),
         "{}",
         h.core.error_log_text()
     );

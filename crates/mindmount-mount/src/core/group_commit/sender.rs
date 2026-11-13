@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use mindmount_client::BatchRequest;
+use mindmount_client::{BatchRequest, ClientError};
 use mindmount_proto::DEFAULT_INLINE_MAX_BYTES;
 use mindmount_proto::api::{BatchItem, BatchPut};
+use mindmount_proto::error::ErrorCode;
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -31,6 +32,15 @@ const DIRECT_SAVE_FAILED: &str =
 const MISSING_RECORD: &str = "the batch answered a put without its record";
 const DISCARDED_AFTER_QUEUED_SAVE: &str =
     "unsaved changes discarded: the queued save did not save them and no handle is left";
+/// The errors line and log of a batch refused with `413` (spec "A whole batch refused"):
+/// the sender keeps batches within the shared caps, so a proxy in front of the server is
+/// the likely cause.
+const PROXY_BODY_LIMIT: &str =
+    "the request body is over a limit on the path to the server (a proxy body-size limit?)";
+/// After a lost answer the sender sends the batch again after this delay, doubled after
+/// each further loss up to `RETRY_MAX_DELAY` (spec "Keys and lost answers").
+const RETRY_FIRST_DELAY: Duration = Duration::from_millis(100);
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 
 /// The queue, the sender's state, and what the mount knows of the tenant (spec "Mount: group
 /// commit"). Owned by the core; the sender task shares only `Shared`, so dropping the core
@@ -50,6 +60,8 @@ struct Shared {
     wake: Notify,
     /// Wakes waiters: a batch's results were applied.
     sent: Notify,
+    /// Wakes saves waiting for room: a batch was taken from a full queue.
+    room: Notify,
     /// Left-over direct saves running in their own tasks (`copy_put`), and their end.
     direct_saves: AtomicUsize,
     direct_saves_done: Notify,
@@ -76,7 +88,25 @@ struct SenderState {
     /// Batches whose request failed as a whole, and the last such failure.
     failed_batches: u64,
     last_failure: Option<Errno>,
+    /// Batches in a row whose answer was lost: the retry delay grows with them.
+    lost_in_a_row: u32,
     closed: bool,
+}
+
+/// How a batch's request ended.
+enum BatchEnd {
+    /// Answered (each item has its own result), or nothing to send.
+    Answered,
+    /// The answer never arrived: every item went back to the queue with its key.
+    Lost(Errno),
+    /// The server (or a proxy) refused the request as a whole: every item failed.
+    Refused(Errno),
+}
+
+/// Why a batch request failed as a whole, when the server is known not to have applied it.
+struct Refusal {
+    errno: Errno,
+    detail: String,
 }
 
 struct InFlight {
@@ -112,6 +142,7 @@ impl Default for GroupCommit {
                 state: Mutex::default(),
                 wake: Notify::new(),
                 sent: Notify::new(),
+                room: Notify::new(),
                 direct_saves: AtomicUsize::new(0),
                 direct_saves_done: Notify::new(),
             }),
@@ -179,7 +210,9 @@ impl GroupCommit {
     }
 
     /// Spec "Waiting": waits for the batch in flight, has what is queued now sent at once,
-    /// and waits for its answer. A batch that failed as a whole meanwhile is the error.
+    /// and waits for its answer. A batch that fails as a whole meanwhile ends the wait with
+    /// its error (spec "Keys and lost answers": a lost answer's entries stay queued, and
+    /// the sender tries again in the background).
     pub async fn send_and_wait(&self) -> Result<(), Errno> {
         let (target, failures_before) = {
             let mut state = self.shared.state.lock().unwrap();
@@ -198,14 +231,33 @@ impl GroupCommit {
             sent.as_mut().enable();
             {
                 let state = self.shared.state.lock().unwrap();
+                if state.failed_batches > failures_before {
+                    return Err(state.last_failure.unwrap_or(Errno::EIO));
+                }
                 if state.sent_before(target) {
-                    return match state.last_failure {
-                        Some(errno) if state.failed_batches > failures_before => Err(errno),
-                        _ => Ok(()),
-                    };
+                    return Ok(());
                 }
             }
             sent.await;
+        }
+    }
+
+    /// A save for `path` would add an entry to a full queue (spec "Back-pressure").
+    pub fn is_full_for(&self, path: &FsPath) -> bool {
+        self.shared.state.lock().unwrap().queue.is_full_for(path)
+    }
+
+    /// Waits until a save for `path` finds room in the queue. The caller holds no mount file
+    /// lock and no pass: the sender needs them to take and apply the batch that makes room.
+    pub async fn wait_for_room(&self, path: &FsPath) {
+        loop {
+            let room = self.shared.room.notified();
+            tokio::pin!(room);
+            room.as_mut().enable();
+            if !self.is_full_for(path) {
+                return;
+            }
+            room.await;
         }
     }
 
@@ -234,32 +286,66 @@ impl GroupCommit {
         DirectSaveRunning(self.shared.clone())
     }
 
-    /// Takes the next batch from the queue and marks it in flight.
-    fn take_batch(&self) -> Vec<Entry> {
-        let mut state = self.shared.state.lock().unwrap();
-        let first_seq = state.queue.first_seq().unwrap_or(state.queue.next_seq());
-        let batch = state.queue.take_batch();
-        if state.queue.is_empty() {
-            state.window_started = None;
-        }
-        state.in_flight = Some(InFlight {
-            first_seq,
-            paths: batch.iter().map(|entry| entry.path.clone()).collect(),
-        });
+    /// Takes the next batch from the queue, each entry with its order number, and marks it
+    /// in flight.
+    fn take_batch(&self) -> Vec<(u64, Entry)> {
+        let batch = {
+            let mut state = self.shared.state.lock().unwrap();
+            let first_seq = state.queue.first_seq().unwrap_or(state.queue.next_seq());
+            let batch = state.queue.take_batch();
+            if state.queue.is_empty() {
+                state.window_started = None;
+            }
+            state.in_flight = Some(InFlight {
+                first_seq,
+                paths: batch.iter().map(|(_, entry)| entry.path.clone()).collect(),
+            });
+            batch
+        };
+        self.shared.room.notify_waiters();
         batch
     }
 
-    /// The batch's results are applied: waiters may go on.
-    fn finish_batch(&self, failure: Option<Errno>) {
-        {
+    /// The batch's results are applied: waiters may go on. Returns how long the sender waits
+    /// before it sends again after a lost answer.
+    fn finish_batch(&self, end: BatchEnd) -> Option<Duration> {
+        let retry = {
             let mut state = self.shared.state.lock().unwrap();
             state.in_flight = None;
+            let failure = match end {
+                BatchEnd::Answered => None,
+                BatchEnd::Lost(errno) | BatchEnd::Refused(errno) => Some(errno),
+            };
             if let Some(errno) = failure {
                 state.failed_batches += 1;
                 state.last_failure = Some(errno);
             }
-        }
+            match end {
+                BatchEnd::Lost(_) => {
+                    state.lost_in_a_row = state.lost_in_a_row.saturating_add(1);
+                    Some(retry_delay(state.lost_in_a_row))
+                }
+                BatchEnd::Answered | BatchEnd::Refused(_) => {
+                    state.lost_in_a_row = 0;
+                    None
+                }
+            }
+        };
         self.shared.sent.notify_waiters();
+        retry
+    }
+
+    /// The first loss of a run of lost answers: each item gets a line then, not on every
+    /// retry of a lasting failure.
+    fn first_loss(&self) -> bool {
+        self.shared.state.lock().unwrap().lost_in_a_row == 0
+    }
+
+    /// Spec "Keys and lost answers": an entry goes back to its place with its key.
+    fn put_back(&self, seq: u64, entry: Entry) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.queue.put_back(seq, entry);
+        state.window_started.get_or_insert_with(Instant::now);
     }
 
     fn rebase_put(&self, path: &FsPath, etag: mindmount_proto::ids::ETag) {
@@ -277,17 +363,41 @@ impl GroupCommit {
 }
 
 /// The sender task. It holds the core only while a batch is built, sent and applied, so a
-/// dropped core (and its work folder) goes once the batch in flight is done.
+/// dropped core (and its work folder) goes once the batch in flight is done. After a lost
+/// answer it sends again once the retry delay is over, window or not.
 async fn run(shared: Arc<Shared>, core: Weak<Inner>, window: Duration) {
-    while shared.wait_for_batch(window).await {
+    let mut retry_after = None;
+    loop {
+        match retry_after.take() {
+            Some(delay) => {
+                tokio::time::sleep(delay).await;
+                if shared.is_closed() {
+                    return;
+                }
+            }
+            None if shared.wait_for_batch(window).await => {}
+            None => return,
+        }
         let Some(inner) = core.upgrade() else {
             return;
         };
-        MountCore { inner }.send_next_batch().await;
+        retry_after = MountCore { inner }.send_next_batch().await;
     }
 }
 
+/// `RETRY_FIRST_DELAY` doubled for each lost answer in a row after the first, capped.
+fn retry_delay(lost_in_a_row: u32) -> Duration {
+    let doublings = lost_in_a_row.saturating_sub(1).min(u32::BITS - 1);
+    RETRY_FIRST_DELAY
+        .saturating_mul(1u32 << doublings)
+        .min(RETRY_MAX_DELAY)
+}
+
 impl Shared {
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+
     /// Waits until a batch should go: the window since the oldest entry ended, a full batch
     /// is queued, or a waiter asked. False once the core is gone.
     async fn wait_for_batch(&self, window: Duration) -> bool {
@@ -322,7 +432,8 @@ impl Shared {
 
 /// What `copy_put` found for a queued file.
 enum Copied {
-    Put(CopiedPut),
+    /// Boxed: a copy is far larger than the other variants.
+    Put(Box<CopiedPut>),
     /// Dirty, and not for the batch: saved directly under the lock it holds.
     Direct(LeftOver),
     Nothing,
@@ -335,6 +446,8 @@ struct LeftOver {
 
 /// A put whose buffer was copied for the batch.
 struct CopiedPut {
+    /// Its order number in the queue: a lost answer puts it back there.
+    seq: u64,
     entry: Entry,
     ino: Ino,
     path: FsPath,
@@ -344,60 +457,52 @@ struct CopiedPut {
     send: GroupSend,
 }
 
-/// What the batch said about one put.
-enum PutAnswer {
-    /// Boxed: a record is far larger than the other variant.
-    Item(Box<RemoteResult<Option<Fresh<EntryMeta>>>>),
-    /// No result for this item: the batch failed as a whole, or its answer broke the
-    /// protocol.
-    Unanswered {
-        errno: Errno,
-        detail: String,
-        outcome_unknown: bool,
-    },
-}
-
 impl MountCore {
-    async fn send_next_batch(&self) {
+    /// Sends one batch and applies its results. Returns the retry delay after a lost answer.
+    async fn send_next_batch(&self) -> Option<Duration> {
         let group = &self.inner.group_commit;
         let mut entries = group.take_batch();
         // A left-over file's lock is held while later files are copied: taken in ascending
         // inode order, like every holder of several (Concurrency model rule 2).
-        entries.sort_by_key(|entry| match entry.kind {
+        entries.sort_by_key(|(_, entry)| match entry.kind {
             EntryKind::Put { ino } => Some(ino),
             EntryKind::Delete => None,
         });
         let mut puts = Vec::with_capacity(entries.len());
         let mut direct = Vec::new();
-        for entry in entries {
+        for (seq, entry) in entries {
             match entry.kind {
-                EntryKind::Put { ino } => match self.copy_put(entry, ino).await {
-                    Copied::Put(put) => puts.push(put),
+                EntryKind::Put { ino } => match self.copy_put(seq, entry, ino).await {
+                    Copied::Put(put) => puts.push(*put),
                     Copied::Direct(left) => direct.push(left),
                     Copied::Nothing => {}
                 },
                 EntryKind::Delete => unreachable!("only saves are queued"),
             }
         }
-        // Each in its own task, owning the mount file lock taken at copy time: a large upload
-        // holds up only its own file, never the batch or the waiters on the queue. Later
-        // savers of that file wait on its lock.
         for left in direct {
-            let core = self.clone();
-            let running = group.direct_save_started();
-            tokio::spawn(async move {
-                core.save_left_over(left.inode, left.state).await;
-                drop(running);
-            });
+            self.spawn_direct_save(left.inode, left.state);
         }
-        let failure = self.send_puts(puts).await;
-        group.finish_batch(failure);
+        let end = self.send_puts(puts).await;
+        group.finish_batch(end)
+    }
+
+    /// Saves a file directly in its own task, owning the mount file lock taken for it: a
+    /// large upload holds up only its own file, never the batch or the waiters on the queue.
+    /// Later savers of that file wait on its lock.
+    fn spawn_direct_save(&self, inode: InodeGuard, state: Arc<AsyncMutex<WriteState>>) {
+        let core = self.clone();
+        let running = self.inner.group_commit.direct_save_started();
+        tokio::spawn(async move {
+            core.save_left_over(inode, state).await;
+            drop(running);
+        });
     }
 
     /// Copies a queued file's buffer under its mount file lock. A dirty file the batch may
     /// not carry (grown past the inline limit, an append buffer, an upload of unknown outcome
     /// to replay) is saved directly instead, still under that lock: never dropped.
-    async fn copy_put(&self, entry: Entry, ino: Ino) -> Copied {
+    async fn copy_put(&self, seq: u64, entry: Entry, ino: Ino) -> Copied {
         let inode = self.lock_inode(ino).await;
         let Some(write) = self.inner.files.live_write(ino) else {
             return Copied::Nothing;
@@ -435,7 +540,8 @@ impl MountCore {
         };
         let send = state.start_group_send(entry.key);
         drop(state);
-        Copied::Put(CopiedPut {
+        Copied::Put(Box::new(CopiedPut {
+            seq,
             entry,
             ino,
             path,
@@ -443,29 +549,38 @@ impl MountCore {
             body,
             sha,
             send,
-        })
+        }))
     }
 
-    /// A direct save of a file the batch does not carry, under the mount file lock taken at
-    /// copy time and alongside the batch. Its failure gets a line, as a save at release does.
+    /// A direct save of a file the batch does not carry (or refused as too large), under
+    /// the mount file lock taken for it and alongside the batch. Its failure gets a line, as
+    /// a save at release does, and is kept for the file's handles.
     async fn save_left_over(&self, inode: InodeGuard, shared: Arc<AsyncMutex<WriteState>>) {
         let mut state = shared.lock().await;
-        if let Err(errno) = self.commit(&inode, &mut state).await
-            && !log_failure_records(errno)
-        {
-            let path = self.path_for_log(inode.ino());
-            self.inner
-                .errors
-                .record(LoggedOp::Release, &path, errno, DIRECT_SAVE_FAILED);
+        if let Err(errno) = self.commit(&inode, &mut state).await {
+            self.keep_save_error(inode.ino(), errno);
+            if !log_failure_records(errno) {
+                let path = self.path_for_log(inode.ino());
+                self.inner
+                    .errors
+                    .record(LoggedOp::Release, &path, errno, DIRECT_SAVE_FAILED);
+            }
         }
         self.let_go_if_unheld(&mut state, &shared);
     }
 
+    /// Spec "Failures of one item": the error goes to the next `fsync` or `close` of a
+    /// handle opened before now.
+    fn keep_save_error(&self, ino: Ino, errno: Errno) {
+        let files = &self.inner.files;
+        files.keep_error(ino, errno, files.next_epoch());
+    }
+
     /// Sends the batch holding no lock, then applies each result under that file's mount
-    /// file lock only. Returns the error of a batch that failed as a whole.
-    async fn send_puts(&self, puts: Vec<CopiedPut>) -> Option<Errno> {
+    /// file lock only.
+    async fn send_puts(&self, puts: Vec<CopiedPut>) -> BatchEnd {
         if puts.is_empty() {
-            return None;
+            return BatchEnd::Answered;
         }
         let mut request = BatchRequest {
             items: Vec::with_capacity(puts.len()),
@@ -477,69 +592,105 @@ impl MountCore {
             request.bodies.push((part, put.body.clone()));
         }
         let sent = puts.len();
-        let answers: Vec<PutAnswer> = match self.inner.remote.batch(request).await {
+        match self.inner.remote.batch(request).await {
             Ok(answer) if answer.items.len() == sent => {
                 self.inner
                     .group_commit
                     .note_inline_limit(answer.inline_max_bytes);
-                answer
-                    .items
-                    .into_iter()
-                    .map(|item| PutAnswer::Item(Box::new(item)))
-                    .collect()
+                for (put, item) in puts.into_iter().zip(answer.items) {
+                    self.apply_put(put, item).await;
+                }
+                BatchEnd::Answered
             }
+            // An answer that breaks the protocol says nothing of what the server applied.
             Ok(answer) => {
                 let detail = format!(
                     "a batch of {sent} items was answered with {} results",
                     answer.items.len()
                 );
-                batch_failed(sent, Errno::EIO, &detail, true)
+                self.put_back_all(puts, Errno::EIO, &detail).await
             }
-            Err(error) => batch_failed(
-                sent,
-                errno_for(&error, Op::Save),
-                &error.to_string(),
-                outcome_unknown(&error),
-            ),
-        };
-        let failure = match answers.first() {
-            Some(PutAnswer::Unanswered { errno, .. }) => Some(*errno),
-            _ => None,
-        };
-        for (put, answer) in puts.into_iter().zip(answers) {
-            self.apply_put(put, answer).await;
+            Err(error) => match refusal(&error) {
+                None => {
+                    let errno = errno_for(&error, Op::Save);
+                    self.put_back_all(puts, errno, &error.to_string()).await
+                }
+                Some(refused) => {
+                    tracing::warn!(%error, items = sent, "a batch of saves was refused: {}", refused.detail);
+                    for put in puts {
+                        self.apply_refused(put, &refused).await;
+                    }
+                    BatchEnd::Refused(refused.errno)
+                }
+            },
         }
-        failure
+    }
+
+    /// Spec "Keys and lost answers": the server may or may not have applied the batch, so
+    /// every item goes back to the queue with its key, ahead of what was queued since; the
+    /// next send replays it (Concurrency model rule 4, item by item).
+    async fn put_back_all(&self, puts: Vec<CopiedPut>, errno: Errno, detail: &str) -> BatchEnd {
+        let group = &self.inner.group_commit;
+        let first_loss = group.first_loss();
+        for put in puts {
+            let _inode = self.lock_inode(put.ino).await;
+            let mut state = put.state.lock().await;
+            state.finish_group_send(put.send);
+            if first_loss {
+                self.log_failure(Op::Save, &put.path, errno, detail);
+            }
+            state.mark_queued();
+            group.put_back(put.seq, put.entry);
+        }
+        BatchEnd::Lost(errno)
+    }
+
+    /// Spec "A whole batch refused": the item fails, with a line naming the refusal, and is
+    /// not sent again by the sender. The buffer stays dirty for its handles' next save.
+    async fn apply_refused(&self, put: CopiedPut, refused: &Refusal) {
+        let _inode = self.lock_inode(put.ino).await;
+        let mut state = put.state.lock().await;
+        state.finish_group_send(put.send);
+        self.inner.errors.record(
+            LoggedOp::Request(Op::Save),
+            &put.path,
+            refused.errno,
+            &refused.detail,
+        );
+        self.keep_save_error(put.ino, refused.errno);
+        self.discard_if_unheld(&mut state, &put.state, &put.path, refused.errno);
     }
 
     /// Applies one put's result as a direct save does (spec "The sender"). A buffer that
     /// changed during the send was saved older than it is: it stays dirty, and the version
-    /// just made is its base.
-    async fn apply_put(&self, put: CopiedPut, answer: PutAnswer) {
-        let _inode = self.lock_inode(put.ino).await;
+    /// just made is its base. A put refused as too large is saved at once as a single `PUT`.
+    async fn apply_put(&self, put: CopiedPut, item: RemoteResult<Option<Fresh<EntryMeta>>>) {
+        let inode = self.lock_inode(put.ino).await;
         let mut state = put.state.lock().await;
         let changed = state.finish_group_send(put.send);
         if state.is_lost() {
             self.let_go_if_unheld(&mut state, &put.state);
             return;
         }
-        let result = match answer {
-            PutAnswer::Item(item) => match *item {
-                Ok(Some(meta)) => Ok(meta),
-                Err(error) => Err(error),
-                Ok(None) => {
-                    self.apply_unanswered(&put, &mut state, Errno::EIO, MISSING_RECORD, true);
-                    return;
-                }
-            },
-            PutAnswer::Unanswered {
-                errno,
-                detail,
-                outcome_unknown,
-            } => {
-                self.apply_unanswered(&put, &mut state, errno, &detail, outcome_unknown);
+        let result = match item {
+            Ok(Some(meta)) => Ok(meta),
+            Ok(None) => {
+                // The server applied something it did not describe: its key is replayed.
+                state.start_upload(PendingUpload {
+                    key: put.send.key,
+                    sent_len: put.send.sent_len,
+                });
+                let errno = self.log_failure(Op::Save, &put.path, Errno::EIO, MISSING_RECORD);
+                self.keep_save_error(put.ino, errno);
+                self.discard_if_unheld(&mut state, &put.state, &put.path, errno);
                 return;
             }
+            Err(error) if is_too_large(&error) => {
+                drop(state);
+                self.spawn_direct_save(inode, put.state);
+                return;
+            }
+            Err(error) => Err(error),
         };
         let sent_len = put.send.sent_len;
         let attempt = Attempt {
@@ -547,7 +698,9 @@ impl MountCore {
             sent_len,
             sent_sha: Some(put.sha.clone()),
         };
-        let outcome = match attempt.outcome(false) {
+        // Any item may be a put back after a lost answer, sent again with its key: an answer
+        // for other bytes than these is that earlier attempt's (rule 4).
+        let outcome = match attempt.outcome(true) {
             UploadOutcome::Saved(meta) if changed => UploadOutcome::ReplayedOlder(meta),
             outcome => outcome,
         };
@@ -568,29 +721,31 @@ impl MountCore {
             self.inner.group_commit.rebase_put(&put.entry.path, etag);
         }
         match result {
-            Ok(()) => self.let_go_if_unheld(&mut state, &put.state),
-            Err(errno) => self.discard_if_unheld(&mut state, &put.state, &put.path, errno),
+            Ok(()) => {
+                self.save_again_if_replayed(&mut state, put.seq, changed);
+                self.let_go_if_unheld(&mut state, &put.state);
+            }
+            Err(errno) => {
+                self.keep_save_error(put.ino, errno);
+                self.discard_if_unheld(&mut state, &put.state, &put.path, errno);
+            }
         }
     }
 
-    /// A put the batch gave no result for. Its key stays pending when the server may have
-    /// applied it, so the next save replays it (Concurrency model rule 4).
-    fn apply_unanswered(
-        &self,
-        put: &CopiedPut,
-        state: &mut WriteState,
-        errno: Errno,
-        detail: &str,
-        outcome_unknown: bool,
-    ) {
-        if outcome_unknown {
-            state.start_upload(PendingUpload {
-                key: put.send.key,
-                sent_len: put.send.sent_len,
-            });
+    /// An older attempt's result became the base of a buffer still to save (spec "Keys and
+    /// lost answers": one more save): queued again at the same place, so whoever waits for
+    /// this entry waits for that save too. A buffer written since the copy waits for its
+    /// handle's next flush, unless no handle is left.
+    fn save_again_if_replayed(&self, state: &mut WriteState, seq: u64, changed: bool) {
+        let unsaved = state.is_dirty() && state.has_unqueued_changes();
+        if !unsaved || (changed && state.has_handles()) {
+            return;
         }
-        self.log_failure(Op::Save, &put.path, errno, detail);
-        self.discard_if_unheld(state, &put.state, &put.path, errno);
+        let Some(entry) = self.save_entry(state) else {
+            return;
+        };
+        state.mark_queued();
+        self.inner.group_commit.put_back(seq, entry);
     }
 
     /// No handle is left to save what a failed queued save kept: the change is discarded,
@@ -648,12 +803,24 @@ fn batch_put(put: &CopiedPut, body: String) -> BatchItem {
     })
 }
 
-fn batch_failed(items: usize, errno: Errno, detail: &str, outcome_unknown: bool) -> Vec<PutAnswer> {
-    (0..items)
-        .map(|_| PutAnswer::Unanswered {
-            errno,
-            detail: detail.to_owned(),
-            outcome_unknown,
-        })
-        .collect()
+/// A batch request the server is known not to have applied (spec "A whole batch refused"),
+/// or `None` for a lost answer. A `400` or `413` is `EIO` whatever a single request's would
+/// be: the sender, not the program, made the request. A `401` or `403` (or a token the
+/// mount cannot send) fails each item as the single request would.
+fn refusal(error: &ClientError) -> Option<Refusal> {
+    if outcome_unknown(error) {
+        return None;
+    }
+    let (errno, detail) = match error {
+        ClientError::Api { status: 413, .. } => (Errno::EIO, PROXY_BODY_LIMIT.to_owned()),
+        ClientError::Api { status: 400, .. } => (Errno::EIO, error.to_string()),
+        _ => (errno_for(error, Op::Save), error.to_string()),
+    };
+    Some(Refusal { errno, detail })
+}
+
+/// An item over the tenant's inline limit (spec "Failures of one item": sent at once as a
+/// single `PUT`).
+fn is_too_large(error: &ClientError) -> bool {
+    error.code() == Some(ErrorCode::TooLarge)
 }

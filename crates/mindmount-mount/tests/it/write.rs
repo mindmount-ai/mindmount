@@ -10,6 +10,7 @@ use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
 use mindmount_mount::{Lookup, OpenMode, SetAttr};
 use mindmount_proto::api::PrincipalType;
+use mindmount_proto::ids::Version;
 
 #[tokio::test]
 async fn a_python_style_write_creates_the_file_with_one_upload() {
@@ -491,11 +492,17 @@ async fn a_lost_save_response_retried_without_changes_is_one_replay() {
     h.core.fsync(opened.fh).await.unwrap();
     assert_eq!(
         h.counts().since(&before)[RequestKind::Put],
-        1,
-        "the server replays the saved result"
+        0,
+        "the queue resends it with its key"
     );
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/notes.txt").await, b"first");
+    let record = h.api().stat(&p("/notes.txt")).await.unwrap();
+    assert_eq!(
+        record.version,
+        Some(Version::new(2)),
+        "the server replays the saved result: one new version"
+    );
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
         "no false conflict"
@@ -529,11 +536,17 @@ async fn a_lost_save_response_followed_by_more_writes_saves_the_newer_content() 
     h.core.fsync(opened.fh).await.unwrap();
     assert_eq!(
         h.counts().since(&before)[RequestKind::Put],
-        2,
-        "the replayed result, then the newer content"
+        0,
+        "the queue resends it with its key"
     );
     h.core.release(opened.fh).await;
     assert_eq!(h.server_bytes("/notes.txt").await, b"first+more");
+    let record = h.api().stat(&p("/notes.txt")).await.unwrap();
+    assert_eq!(
+        record.version,
+        Some(Version::new(3)),
+        "the replayed result, then the newer content"
+    );
     assert!(
         !h.core.error_log_text().contains("ESTALE"),
         "no false conflict"

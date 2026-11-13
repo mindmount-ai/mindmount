@@ -17,7 +17,7 @@ mod write;
 
 pub(crate) use binding::Binding;
 pub(crate) use chunk_fetches::{ChunkFailure, ChunkFetch, ChunkFetches};
-pub(crate) use file_table::{CachedWhole, FileTable, InstalledWrite, KernelCopy};
+pub(crate) use file_table::{CachedWhole, FileTable, HandleEpoch, InstalledWrite, KernelCopy};
 use group_commit::GroupCommit;
 pub(crate) use own_changes::OwnChange;
 pub(crate) use prefetcher::SubtreePrefetcher;
@@ -115,12 +115,15 @@ pub(crate) enum Handle {
     Read {
         ino: Ino,
         source: read::ReadSource,
+        /// When it was opened: a kept error goes only to an older handle.
+        opened_at: HandleEpoch,
     },
     Write {
         ino: Ino,
         state: Arc<tokio::sync::Mutex<WriteState>>,
         /// Opened with read access too (`O_RDWR`).
         readable: bool,
+        opened_at: HandleEpoch,
     },
 }
 

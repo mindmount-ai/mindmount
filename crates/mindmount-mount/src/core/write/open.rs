@@ -152,6 +152,7 @@ impl MountCore {
             ino,
             state,
             readable: mode.read,
+            opened_at: self.inner.files.next_epoch(),
         })
     }
 
