@@ -308,8 +308,14 @@ This part works in every folder, with history on or off.
   action; its size is the
   anchor's version count). Shrinking takes effect at the next expiry pass; growing keeps what is
   still there.
-- **Turning off** sets `history_until = now()` on the anchor (cleared at the next start); a
-  folder view after it is refused, since files changed while off have no versions. Turning off
+- **Turning off** means any change that moves a path's effective policy from on to not on: `off`,
+  and also `null` (inherit) under a parent that is off or unset. One function compares the
+  effective policy before and after each policy change and sets `history_since` (not on → on)
+  and `history_until = now()` (on → not on) on the anchor that changed; `history_until` is
+  cleared at the next start. A folder view after it is refused, since files changed while off
+  have no versions. A folder whose governing anchor is not on now and has no `history_until`
+  (for example, its anchor was removed) has no folder view at all; file reads and `history`
+  still work. Turning off
   (or removing the anchor) changes no version: versions age out under their own
   window and stay readable meanwhile.
 - Each change writes one `policy` audit row as today; its context records `history` and
@@ -466,7 +472,8 @@ was there at `at`; `history <path>` follows the file now at `path` through its o
   "history starts at <time> under <folder>" if N is earlier than the `history_since` of the
   anchor that governs `path` now, or of any anchor below `path` whose history is on now, and
   with "history was off from <time>" if N is later than the `history_until` of the anchor that
-  governs `path` (history is off there now). So a view is never partial. Links
+  governs `path` (history is off there now), or if the governing anchor is not on now and has
+  no `history_until`. So a view is never partial. Links
   and anchors are not shown (they have no versions).
 - `GET /v1/versions?path=` (the file now at `path`) or `?node_id=` (a deleted file): one file's
   versions, newest first, following renames: start change, start time, `updated_at`, actor, op,
@@ -630,7 +637,8 @@ All server tests are modules of `crates/mindmount-server/tests/it/`.
 - `query_plans`: the expiry pass, the point-in-time file lookup, `list?at=` with its carrier
   filter, the version list and the delete worker's claim, on the large data set.
 - CLI tests: the new commands' output and the `diff` exit codes; the purge confirmation.
-- Unit tests: `at` parsing, the merge condition, the policy resolution and history start.
+- Unit tests: `at` parsing, the merge condition, the policy resolution, and the function that
+  sets history start and history end (on, off, inherit under an off or unset parent, removal).
 - Mount: no behaviour change; `cargo test --workspace` covers it, and no mount e2e run is
   needed unless mount code changes.
 
