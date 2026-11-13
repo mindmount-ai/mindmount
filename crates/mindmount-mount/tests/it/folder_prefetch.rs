@@ -421,3 +421,66 @@ async fn a_kept_emptied_folder_is_still_found() {
     };
     assert_eq!((entry.attr.ino, entry.attr.kind), (d, Kind::Dir));
 }
+
+#[tokio::test]
+async fn renaming_a_prefetched_folder_forgets_its_listing() {
+    // A window longer than the rename and the new folder's save, so the old listing would
+    // still be fresh when the new folder is looked in.
+    let h = Harness::with_config(|c| c.metadata_freshness = LONG_WINDOW).await;
+    let d = folder_with_files(&h, 3).await;
+    prefetch(&h, d).await;
+    h.core
+        .rename(ROOT_INO, "d", ROOT_INO, "e", false)
+        .await
+        .unwrap();
+    h.settle().await;
+    h.put("/d/late", "x").await;
+    let new_d = h.ino("/d").await;
+    assert_ne!(new_d, d, "the renamed folder kept its inode");
+
+    let before = h.counts();
+    assert!(
+        is_found(&lookup(&h, new_d, "late").await),
+        "not answered from the old listing"
+    );
+    assert!(is_missing(&lookup(&h, new_d, "absent-3").await));
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::Stat], sent[RequestKind::List]),
+        (1, 1),
+        "misses in the new folder count from zero: the first stats, the second lists"
+    );
+}
+
+#[tokio::test]
+async fn a_recursive_read_snapshot_answers_absent_names() {
+    let h = Harness::new().await;
+    let mut files = Vec::new();
+    for a in 0..2 {
+        for b in 0..2 {
+            files.push((p(&format!("/tree/d{a}/d{b}/f.txt")), "x".to_owned()));
+        }
+    }
+    h.put_many(files).await;
+    // Three nested opendirs: the mount recognises a walk and reads the subtree.
+    for folder in ["/tree", "/tree/d0", "/tree/d0/d0"] {
+        let fh = h.core.opendir(h.ino(folder).await).await.unwrap();
+        h.core.releasedir(fh);
+    }
+    assert_eq!(
+        h.counts()[RequestKind::ReadBatch],
+        1,
+        "the subtree was read"
+    );
+    let walked = h.ino("/tree/d0/d1").await;
+
+    let before = h.counts();
+    assert_eq!(h.names_in(walked).await, [".", "..", "f.txt"]);
+    assert_eq!(
+        h.counts().since(&before).total(),
+        0,
+        "the folder is listed from the snapshot"
+    );
+    assert!(is_missing(&lookup(&h, walked, "absent").await));
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+}

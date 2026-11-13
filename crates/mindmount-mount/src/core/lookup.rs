@@ -126,7 +126,9 @@ impl MountCore {
         else {
             return None;
         };
-        if self.inner.inodes.lock().find(path).is_some()
+        // Bound alone, so the inodes lock is released before the queue and record locks.
+        let has_inode = self.inner.inodes.lock().find(path).is_some();
+        if has_inode
             || self.inner.group_commit.holds_at_or_below(path)
             || self
                 .inner
