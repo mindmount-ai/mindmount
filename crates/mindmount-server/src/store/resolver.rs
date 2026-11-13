@@ -230,24 +230,9 @@ pub async fn resolve(
 }
 
 /// Resolves many paths, following a final link too, with one query for all their chains.
-/// Only items that cross a link fall back to `resolve`, which costs one query per hop. An
-/// error carries the failing item's index (its obstruction too).
-pub async fn resolve_batch(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    paths: &[FsPath],
-    max_hops: u8,
-) -> AppResult<Vec<Resolved>> {
-    resolve_each(conn, tenant, paths, max_hops)
-        .await?
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| item.map_err(|error| error.with_item_index(index)))
-        .collect()
-}
-
-/// `resolve_batch` with every item's outcome kept, for batches that report errors per item.
-/// The outer error is a failure of the batch itself (a database error), never of one item.
+/// Only items that cross a link fall back to `resolve`, which costs one query per hop. Each
+/// item keeps its own outcome, for batches that report errors per item; the outer error is a
+/// failure of the batch itself (a database error), never of one item.
 pub async fn resolve_each(
     conn: &mut PgConnection,
     tenant: TenantId,

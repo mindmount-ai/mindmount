@@ -22,8 +22,9 @@ pub enum ConfigError {
     ZeroJobInterval,
     #[error("jobs.orphan_sweep_interval_secs must be at least 1")]
     ZeroOrphanSweepInterval,
-    /// Write-batch checks items against the ceiling before it takes any lock, so a default above
-    /// it would refuse items the tenant's effective limit allows.
+    /// A tenant's own inline limit may not pass the ceiling (tenant settings refuse it), so
+    /// neither may the default: the ceiling bounds every item body `/v1/batch` stores inline
+    /// and every `PUT` body read into memory.
     #[error(
         "limits.inline_max_bytes ({inline_max_bytes}) must not exceed limits.max_inline_setting ({max_inline_setting})"
     )]
