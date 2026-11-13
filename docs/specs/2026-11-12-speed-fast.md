@@ -87,7 +87,7 @@ Owner decisions (2026-11-12, from the initiative note; short form, the note has 
    touches S3. Larger files use the single-file `PUT` at once.
 5. Binary content travels without base64.
 6. The mount queues saves and deletes and sends them as one batch within
-   `group_commit_window_ms` (10 ms default) or at the cap. `close()` returns before the save
+   `group_commit_window_ms` (10 ms default) or at the cap. `close()` of a queued save returns before the save
    reaches the server. `fsync`, a rename or move, an append, and unmount send the queue and wait.
 7. Accepted trade: a crash inside the window loses the queued files; another machine sees a file
    up to the window later.
@@ -170,7 +170,7 @@ From the spec reviews (a fresh reviewer against the code, and the owner proxy):
 28. **Lock order changes.** The sender holds a file's mount file lock only to copy and to apply,
     never across the send, and takes no path pass; a rename sends the queue and waits after it
     registers its root and before it takes locks; `unlink` takes a path pass; every wait holds
-    no lock. The mount spec's Concurrency model rules 1 and 3 are amended.
+    no lock. The mount spec's bullets "One file, one sequence of changes" and "Lock order" are amended.
 29. **Shutdown sends the queue first**; a whole batch refused with `400` (a mount bug) or `413` (a mount bug or a proxy)
     fails its items loudly, with no fallback path (a `413` names a proxy body-size limit as a
     likely cause, and the README states the proxy limit; team lead); the batch caps are constants shared by
@@ -387,9 +387,9 @@ ETag, content cache, own change; `ESTALE` and a lost buffer on a conflict). A wr
 buffer during the send leaves the file dirty, and its next `flush` queues it again. The sender
 never takes a path pass and never waits for a rename root.
 
-**Lock order** (amends the mount spec's "Lock order" and Concurrency model rules 1 and 3).
+**Lock order** (amends the mount spec's "Lock order" and "One file, one sequence of changes" bullets).
 
-- Concurrency model rule 1 changes: a queued save is no longer one hold of its mount file
+- The "One file, one sequence of changes" bullet changes: a queued save is no longer one hold of its mount file
   lock. The sender holds it while the buffer is copied and while the result is applied, not
   during the send. The file cannot change path in between, because of the next rule. A direct
   save (a file the batch cannot carry) holds the lock for its whole upload, as before.
@@ -445,7 +445,9 @@ at least `BATCH_MAX_BYTES` plus `BATCH_OVERHEAD_BYTES` (72 MiB). A `401` or `403
 **Failures of one item.** A rejected item writes a line to `/.mindmount/errors` (operation `save`,
 `delete` or `create` for a lost exclusive create; path, error, detail, as today's lines). The
 error is kept on the file's inode and returned once by `close` of a handle opened before the
-failure; otherwise the next `fsync` reports it. `close` returns before the save. A conflict
+failure; otherwise the next `fsync` reports it. `close` of a queued save returns before the
+save; a file saved directly (over the inline limit, `O_APPEND`, a replay) still waits and
+returns its own error. A conflict
 (`412`) loses the buffer as today (`ESTALE`). A failed delete ends the hide (above); the mount
 never claims the delete happened. A put rejected as `too_large` is sent at once as a single
 `PUT`, and its outcome is that `PUT`'s.
@@ -498,8 +500,8 @@ the ratio either way. The other names stay. The mount spec's "Rejected names" an
   (new folders), "Rejected names", "Status folder"; README "Mount" the same.
 - The mount spec also loses the non-goal "queued writes", and changes "Times of a pending
   change" (an exclusive create no longer replies with a server record), "Negative TTL … only
-  after a real `404`" (new folders, section 7), the "Lock order" text and Concurrency model rules
-  1 and 3 (section 5), and the shutdown text.
+  after a real `404`" (new folders, section 7), the "Lock order" and "One file, one sequence of changes" bullets
+  (section 5), and the shutdown text.
 - The glossary's **Save** and **Dirty file** entries: a save may wait in the queue after
   `close`.
 - The server spec and README: `/v1/batch` replaces `/v1/write-batch` (route list, keys,

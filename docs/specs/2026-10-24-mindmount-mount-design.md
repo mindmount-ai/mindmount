@@ -344,7 +344,7 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   - **Group commit.** A save at `flush` or `release` does not send at once. A whole-file
     buffer within the known inline limit (the tenant's, learned from each batch answer,
     starting at 256 KiB) with no upload of unknown outcome pending joins a **queue**, and
-    `close()` returns before the save. The queue holds at most one entry per path. One sender
+    `close()` of such a save returns before it. The queue holds at most one entry per path. One sender
     task per mount starts a window (`group_commit_window_ms`) at the first entry; when it ends,
     or the queue holds a full batch (1,000 entries or 64 MiB of bodies), the sender sends the
     queue as one `POST /v1/batch`, one batch in flight at a time. A file the batch cannot
@@ -382,9 +382,11 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   - **Errors.** A rejected item writes a line to `/.mindmount/errors`, with operation `save`,
     `delete` or `create` (a lost exclusive create). The error is kept per inode and returned
     once, by `close` of a handle opened before the failure; otherwise the next `fsync` of the
-    file reports it. `close` returns before the save, so it never waits for it.
-  - Cost: for `touch` or `: > f`, and for every other save, `close()` returns before the
-    save. Other mounts and API clients see the created or truncated file a moment after
+    file reports it. `close` of a queued save returns before the save, so it never waits for
+    it; a file saved directly (over the inline limit, `O_APPEND`, a replay) still waits and
+    returns its own error.
+  - Cost: for `touch` or `: > f`, and for every other queued save, `close()` returns before
+    the save; a file saved directly still waits for its upload. Other mounts and API clients see the created or truncated file a moment after
     `close()` (within the window and one request), and not at all while another descriptor
     keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
   - `release` still never uploads written data: a mapping written after the last close
