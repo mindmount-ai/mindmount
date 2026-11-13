@@ -24,7 +24,10 @@ and no sweep deletes by inference.
   owner are deleted through the delete queue.
 - The invariant (see "The content invariant") holds after every step of the randomized test.
 - In the **cloud-like** benchmark profile, unversioned folders are not slower than the
-  speed-fast numbers, and versioned folders meet the same gates: within 5× local disk for
+  speed-fast numbers: compared step by step with the speed-fast run, a step more than 10%
+  slower (or more than 1 s slower, for a step under 10 s) is a miss, and its requests per route
+  are compared with that run's to tell noise from cause (the request counts should match).
+  Versioned folders meet the same gates: within 5× local disk for
   `npm ci`, `npm install after the bump`, `npm install again`, `git clone` and `cold grep -r`;
   within 10× for `rm -rf node_modules` and `cp -r node_modules`. **A miss does not hold the
   PR**: it ships with its numbers, each miss gets an issue, and the owner decides.
@@ -79,11 +82,11 @@ team lead; the issue's decisions comment lists each with its implications and re
    on `GET /v1/files`, `GET /v1/stat` and `GET /v1/list`. `at_change` goes.
 7. **History on writes a baseline** (proxy, Q5): one borrowing version for each file below the
    anchor that has none, in the same transaction, capped by `limits.max_subtree_nodes`. A view
-   or restore earlier than the anchor's `history_since` is refused.
+   or restore earlier than the anchor's `history_since` is refused. A file that already had an
+   ended version (moved out, or its policy turned off) is resumed or gets a baseline too.
 8. **A folder restore never replaces or deletes content that has no version** (proxy, Q6). It
    has no `overwrite`.
-9. **Deletes wait a grace period** (proxy, Q7): `jobs.object_delete_grace`, 1 h by default, at
-   least `blobs.presign_ttl_secs`.
+9. **Deletes wait a grace period** (proxy, Q7): the larger of 1 h and `blobs.presign_ttl_secs`.
 10. **Purge removes the past, never the present version** (proxy, Q8).
 11. **History size per versioned folder is on `GET /v1/anchors?path=`** (proxy, Q8). The two
     gauges are labelled by tenant only (team lead: per-folder labels give unbounded series).
@@ -197,11 +200,11 @@ This part works in every folder, with history on or off.
 
 - **Pending upload.** Before the first byte of a large body goes to S3, `ingest` inserts an
   `object_uploads` row for the new key in its own short transaction. While the upload runs, it
-  updates `heartbeat_at` every `jobs.upload_heartbeat_secs` (default 60). The write transaction
+  updates `heartbeat_at` every minute (`UPLOAD_HEARTBEAT`). The write transaction
   that stores the key in `nodes.object_key` deletes the row. A refused or failed write moves the
   key from `object_uploads` to `object_deletes` in one small transaction (the multipart abort
   stays as today). The worker moves rows whose `heartbeat_at` is older than
-  `jobs.upload_stale_after_secs` (default 900) to the queue. This replaces the orphan sweep;
+  15 minutes (`UPLOAD_STALE_AFTER`) to the queue. This replaces the orphan sweep;
   nothing lists the bucket. Cost: two more round trips per S3-sized upload only (in `npm ci`, 32
   of 10,145 files).
 - **Overwrite and delete.** Writing new content to a file, or deleting it, calls the hand-over
@@ -220,11 +223,13 @@ This part works in every folder, with history on or off.
   `next_attempt_at` by exponential backoff (doubling from 1 min, capped at 1 h); the error is
   logged with the tenant and the attempt count and counted in
   `mindmount_object_delete_failures_total`. It also moves stale pending uploads to the queue.
-- **Grace.** A queued row's first `next_attempt_at` is `now() + jobs.object_delete_grace_secs`
-  (default 3,600). The config check refuses a grace shorter than `blobs.presign_ttl_secs`. A read
+- **Grace.** A queued row's first `next_attempt_at` is `now()` plus the larger of 1 h
+  (`OBJECT_DELETE_GRACE`) and `blobs.presign_ttl_secs`. A read
   that started, or a presigned URL handed out, before the drop works until it ends or expires.
 - **Config.** `jobs.unreferenced_grace`, `jobs.orphan_grace` and
-  `jobs.orphan_sweep_interval_secs` go; the four `jobs.*` settings above are new. Tenant
+  `jobs.orphan_sweep_interval_secs` go; `jobs.object_delete_interval_secs` is new (it follows
+  the existing per-job interval pattern); the heartbeat, the stale time and the grace are named
+  constants. Tenant
   settings `snapshot_retention_days` and `snapshot_keep_last` go, with their operator defaults.
 - `migrate --s3-lifecycle` keeps its abort-incomplete-multipart rule.
 
@@ -238,10 +243,19 @@ This part works in every folder, with history on or off.
   with a set policy, with its node id, window and `history_since`; `None` when off or unset.
 - **Turning on** (from off or inherit): sets `history_since = now()`, then in the same
   transaction writes a **baseline**: one version for each file below the anchor that is under
-  this policy (not under a nested anchor that sets `off`) and has `history_change_id IS NULL`.
-  Each baseline is keyed by the node's newest `changes` row (which carries its current path:
-  any later move would have a newer row), borrows the node's content, takes the anchor's window,
-  and sets `nodes.history_change_id`. One `INSERT ... SELECT` and one `UPDATE`. Over
+  this policy (not under a nested anchor that sets `off`) and has no live version: its
+  `history_change_id` is NULL or names an **ended** version (`superseded_at` set: the file was
+  moved out of a versioned folder, or its policy was turned off, and its content has not changed
+  since, or the pointer would be NULL).
+  - If `history_change_id` names an ended version and the node's newest `changes` row is that
+    version's start, nothing happened to the file since: the turn-on clears that version's
+    `superseded_at` and sets its window and policy (it is **resumed**).
+  - Otherwise a baseline is inserted, keyed by the node's newest `changes` row (which carries
+    its current path: any later move would have a newer row). It borrows the node's content,
+    takes the anchor's window, and `nodes.history_change_id` is set to it. An ended version the
+    pointer named before keeps no content of its own and reads from the baseline, the version
+    after it, which has the same content.
+  One statement each for the resumes, the inserts and the pointer update. Over
   `limits.max_subtree_nodes` files the request is `too_large`, and the message says to turn
   history on per subfolder.
 - **Changing the window** runs `UPDATE versions SET window_days = $new WHERE policy_node_id =
@@ -277,7 +291,7 @@ The same function hands content back when a version expires or is purged (6, 9).
 | `restore` | a new version that borrows (never a merge target) | – (see 8) |
 | `delete` | hand over, then a delete version (no content, `superseded_at` = its start) | hand over |
 | move within versioned folders | a move version, no content; nothing handed over | – |
-| move in (from a folder not versioned) | a move version that borrows; sets `history_change_id` | – |
+| move in (from a folder not versioned) | a move version that borrows; `history_change_id` is set to it (an ended version it named reads from this one) | – |
 | move out (to a folder not versioned) | a move version, no content, `superseded_at` = its start; `history_change_id` stays until the next content change | – |
 | `metadata`, `acl`, `link` | no version | no version |
 
@@ -335,7 +349,9 @@ This keeps every version from the window plus each file's version as of the wind
 - **Path ACLs on top, by the current ACL of the path** (decision 10): the carrier of the deepest
   existing node on the path's chain, as the resolver computes it; for a deleted file, the folder
   it was in. In `list?at=`, each entry is checked by its own path's current carrier, computed in
-  Rust from the carriers inside the listed folder. Not found and forbidden both answer
+  the query (the deepest existing node on the entry's path) and filtered by the caller's
+  readable carriers there, as `store/history.rs` binds `readable.sql_filter()` today, so a page
+  never comes back short because of a filter after the query. Not found and forbidden both answer
   `not_found`, as today. Token `paths` apply to every path a history answer shows, for admins
   too.
 
@@ -346,11 +362,17 @@ This keeps every version from the window plus each file's version as of the wind
 is **what was at this path at this moment**. A path reused by another file reads the file that
 was there at `at`; `history <path>` follows the file now at `path` through its own past.
 
+- **Which version answers for a moment** (one function; `files`, `stat`, `list` and restore
+  call it). For a node, the version that answers for moment T is its newest version started at
+  or before T, and only while its state still held at T: its `superseded_at` is NULL or later
+  than T (for a change id, that change's `created_at`). An ended state (a delete, a move out of
+  versioned folders, a policy turned off and a save since) answers nothing: the path has no
+  history at that moment. Never an older state shown as current.
 - **A file at a moment.** Among nodes whose `changes` rows name `path` with `id <= at`
-  (`changes_path` index), take each node's newest version started at or before `at`; the answer
-  is the one whose start change's path is `path` and is not a delete version. None: `not_found`.
-  If the moment is before the `history_since` of the policy now governing `path`, the message
-  says "history starts at <time>".
+  (`changes_path` index), take each node's answering version; the answer is the one whose start
+  change's path is `path` and is not a delete version. None: `not_found` ("no history for
+  <path> at that moment"). A file read needs no `history_since` check: versions from an earlier
+  on-period stay readable (decision 7).
 - `GET /v1/files/{path}?at=` serves that version's content (read rule above), with
   `ETag "{node_id}:c{change_id}"` as today's snapshot tag. `Range` and `redirect=presigned` work
   as for live files.
@@ -458,7 +480,8 @@ work. The unversioned "before" is the speed-fast run above; it is not rerun. No 
 - `version_conflict` (412): `if_match` or `if_unchanged_since` fails.
 - `not_found`: nothing at that path at that moment, or the caller may not see it.
 - `invalid_request`: `at` is neither a change id nor a timestamp; `window_days` out of range or
-  given without `"on"`; a moment before `history_since` (message "history starts at <time>").
+  given without `"on"`; a folder view or folder restore at a moment before a `history_since`
+  under it (message "history starts at <time> under <folder>").
 - A failed object delete is retried with backoff and never surfaces to a client.
 
 ## Testing
@@ -471,7 +494,8 @@ All server tests are modules of `crates/mindmount-server/tests/it/`.
   or live file; every key has exactly one owner row; every read `?at=` that the test's model
   knows returns the model's bytes. Every hand-written history test calls it after each step.
 - **The random driver** (`tests/it/history/random.rs`), seeded with `rand`: sequences of save,
-  same-minute save by the same and another actor, move in, out and within, folder move, delete,
+  same-minute save by the same and another actor, move in, out and within (versioned and
+  unversioned), folder move, delete,
   file and folder restore, policy on, off and window change, expiry pass, purge, and delete-worker
   pass, against a model; the checker after every step. A fixed list of seeds runs on every
   `cargo test` (about one existing module's cost); `MINDMOUNT_HISTORY_SEEDS=<n>` runs more by
@@ -481,7 +505,9 @@ All server tests are modules of `crates/mindmount-server/tests/it/`.
 - **One or two hand-written tests per rule**, each covering its rule fully: the hand-over
   (replace, delete, move out then save); the merge (same actor and minute; another actor; next
   minute; into a create or restore: never; after the policy is turned off: never); identical
-  content; baseline at turn-on and its cap; window change; expiry including the hand-back of a
+  content; baseline at turn-on and its cap; a moved-out file whose new folder is turned on
+  (resumed, and with a change since: baseline); a read at a moment after a state ended (no
+  history, never the older content); window change; expiry including the hand-back of a
   moved file with a shorter window; pending upload heartbeat and stale upload; the delete
   worker (grace, backoff, not found); scopes and path ACLs on every history route; file and
   folder restore (conflicts, cap, `if_unchanged_since`, unversioned subfolder); purge (keeps the
