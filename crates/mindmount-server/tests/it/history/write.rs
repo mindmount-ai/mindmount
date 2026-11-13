@@ -12,7 +12,7 @@ use reqwest::Method;
 use serde_json::json;
 
 use super::invariant;
-use super::policy::{history_off, history_on, put_policy};
+use super::policy::{history_off, history_on};
 use crate::blobs::{object_key, put_large, queued};
 use crate::common::{self, TestApp, p};
 
@@ -84,6 +84,8 @@ fn kinds(versions: &[VersionRow]) -> Vec<&str> {
         .collect()
 }
 
+/// Writes `body` at `path` as `principal`, then checks the invariant. As the second save of
+/// a same-minute pair it is still checked only after the pair is done.
 async fn put_as(app: &TestApp, principal: &str, path: &str, body: &str) {
     let response = app
         .user(principal)
@@ -91,6 +93,7 @@ async fn put_as(app: &TestApp, principal: &str, path: &str, body: &str) {
         .put_text(path, body)
         .await;
     assert!(response.status().is_success(), "{}", response.status());
+    invariant::check(app, None).await;
 }
 
 /// Writes `body` at `path` as root, then checks the invariant.
@@ -276,13 +279,11 @@ async fn after_history_is_turned_off_saves_never_merge() {
     history_on(&app, "/docs", 30).await;
     seed(&app, "/docs/a.md", "one").await;
     same_minute(&app).await;
-    // "two" and "three" must share a minute: the invariant is checked after the three
-    // steps, so the policy change between them is the unchecked request.
+    // "two" and "three" should share a minute, so "two" is checked with the off request
+    // that follows it (`history_off` checks), and "three" right after.
     app.root().seed_text("/docs/a.md", "two").await;
-    let off = put_policy(&app, json!({"path": "/docs", "history": "off"})).await;
-    assert!(off.status().is_success(), "{}", off.status());
-    app.root().seed_text("/docs/a.md", "three").await;
-    invariant::check(&app, None).await;
+    history_off(&app, "/docs").await;
+    seed(&app, "/docs/a.md", "three").await;
     let versions = versions_at(&app, "/docs/a.md").await;
     assert_eq!(contents(&versions), [Some(&b"one"[..]), Some(&b"two"[..])]);
 }
