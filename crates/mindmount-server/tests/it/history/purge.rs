@@ -10,7 +10,7 @@ use mindmount_proto::api::{MoveRequest, PurgeRequest, PurgeResponse};
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::wire::At;
-use mindmount_proto::wire::routes::HISTORY_PURGE;
+use mindmount_proto::wire::routes::{ANCHORS, HISTORY_PURGE};
 use reqwest::Method;
 
 use super::invariant;
@@ -18,7 +18,7 @@ use super::policy::{folder_rows, history_on, version_count};
 use super::write::{VersionRow, contents, delete, kinds, large, seed, versions_at};
 use super::{changes, historian};
 use crate::blobs::{object_key, queued};
-use crate::common::{self, Actor, TestApp, assert_refused, clock, p};
+use crate::common::{self, Actor, JwtIssuer, TestApp, assert_refused, clock, p};
 
 /// The size of each large file the tests write: one byte over the inline limit.
 const LARGE_BYTES: u64 = mindmount_proto::DEFAULT_INLINE_MAX_BYTES as u64 + 1;
@@ -415,10 +415,16 @@ async fn over_the_cap_is_too_large_with_a_hint() {
     assert_eq!(narrower.versions, 1, "a narrower purge fits");
 }
 
+/// Restricts `path` to `user` as root, then checks the invariant.
+async fn restrict(app: &TestApp, path: &str, user: &str) {
+    app.restrict(path, user).await;
+    invariant::check(app, None).await;
+}
+
 #[tokio::test]
 async fn purge_writes_one_admin_only_audit_row() {
     let app = TestApp::spawn().await;
-    app.restrict("/docs", "alice").await;
+    restrict(&app, "/docs", "alice").await;
     history_on(&app, "/docs", 30).await;
     seed(&app, "/docs/a.md", "one").await;
     seed(&app, "/docs/a.md", "two").await;
@@ -491,4 +497,74 @@ async fn purge_needs_admin() {
     assert_eq!(response.status(), 200);
     invariant::check(&app, None).await;
     assert_eq!(version_count(&app).await, 1);
+}
+
+/// A file path: the row's node is the file, its carrier the file's own, inherited from the
+/// restricted folder, so the two differ.
+#[tokio::test]
+async fn a_file_purge_row_names_the_file_and_its_carrier() {
+    let app = TestApp::spawn().await;
+    restrict(&app, "/docs", "alice").await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "two").await;
+    let (file, file_carrier) = node_and_carrier(&app, "/docs/a.md").await;
+    let (docs, _) = node_and_carrier(&app, "/docs").await;
+    assert_eq!(file_carrier, docs, "the file inherits /docs's ACL");
+
+    assert_eq!(purge(&app, &request("/docs/a.md")).await.versions, 1);
+    let rows = purge_rows(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].path, "/docs/a.md");
+    assert_eq!(rows[0].node_id, file);
+    assert_eq!(rows[0].acl_node_id, docs);
+    assert_ne!(rows[0].node_id, rows[0].acl_node_id);
+}
+
+/// `fs:admin` never bypasses a token's `paths`: outside them, through a link out of them, or
+/// beside them, a purge is refused and removes nothing.
+#[tokio::test]
+async fn admin_tokens_keep_their_paths_restriction_on_purge() {
+    let (app, issuer): (TestApp, JwtIssuer) = TestApp::spawn_jwt().await;
+    let boss = issuer.token(&app.tenant, "boss", common::ADMIN_SCOPES, None);
+    let scoped = issuer.token(&app.tenant, "scoped", common::ADMIN_SCOPES, Some(&["/a"]));
+    let unrestricted = app.with_token(&boss);
+    for folder in ["/secret", "/b", "/a/inside"] {
+        let on = unrestricted
+            .request(Method::PUT, ANCHORS)
+            .json(&serde_json::json!({"path": folder, "history": "on", "window_days": 30}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(on.status(), 200, "{folder}");
+        invariant::check(&app, None).await;
+        for body in ["one", "two"] {
+            unrestricted
+                .seed_text(&format!("{folder}/f.md"), body)
+                .await;
+            invariant::check(&app, None).await;
+        }
+    }
+    app.db_insert_link("/a/out", "/secret", true).await;
+    invariant::check(&app, None).await;
+    let before = version_count(&app).await;
+
+    let scoped_actor = app.with_token(&scoped);
+    for path in ["/secret", "/a/out", "/b"] {
+        for dry_run in [false, true] {
+            let body = PurgeRequest {
+                dry_run,
+                ..request(path)
+            };
+            assert_refused(post(&scoped_actor, &body).await, 403, ErrorCode::Forbidden).await;
+            invariant::check(&app, None).await;
+        }
+    }
+    assert_eq!(version_count(&app).await, before, "nothing removed");
+    assert!(purge_rows(&app).await.is_empty());
+
+    let inside = post(&scoped_actor, &request("/a/inside")).await;
+    assert_eq!(inside.status(), 200, "inside its paths the token purges");
+    invariant::check(&app, None).await;
+    assert_eq!(version_count(&app).await, before - 1);
 }
