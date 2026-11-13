@@ -105,7 +105,8 @@ impl Respond for HistoryCommand {
     }
 }
 
-/// A file answers with its versions; a folder (or a path with none) with its change log.
+/// A file answers with its versions (an empty list says so on stderr: history was never on
+/// for it, or its versions expired); a folder (or a path with none) with its change log.
 async fn history(
     client: &Client,
     printer: &Printer,
@@ -118,7 +119,12 @@ async fn history(
             .versions(&VersionsTarget::Path(path.clone()), None, Some(limit))
             .await
         {
-            Ok(versions) => return printer.print(&versions),
+            Ok(versions) => {
+                if versions.versions.is_empty() && versions.next_cursor.is_none() {
+                    eprintln!("no versions for {}", Escaped(path.as_str()));
+                }
+                return printer.print(&versions);
+            }
             Err(error) if is_not_a_file(&error) => {}
             Err(error) => return Err(error.into()),
         }

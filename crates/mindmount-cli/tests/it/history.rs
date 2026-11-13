@@ -71,6 +71,20 @@ async fn history_of_a_file_lists_versions() {
 }
 
 #[tokio::test]
+async fn history_of_a_file_without_versions_says_so_on_stderr() {
+    let fs = Fs::open().await;
+    put(&fs, "/plain.md", b"never versioned\n").await;
+    let ran = fs.run(&["history", "/plain.md"]).await.assert_success();
+    assert_eq!(ran.stdout, "");
+    assert_eq!(ran.stderr.trim_end(), "no versions for /plain.md");
+    let json = fs
+        .run(&["--json", "history", "/plain.md"])
+        .await
+        .assert_success();
+    assert_eq!(json.json()["versions"], serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn history_of_a_folder_lists_changes() {
     let fs = versioned().await;
     a_file_with_two_versions(&fs).await;
