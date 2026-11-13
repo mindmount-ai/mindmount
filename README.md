@@ -478,11 +478,23 @@ How it behaves:
   (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
   reads. The conflict is listed in `/.mindmount/errors`; opening the file again reads the
   new version.
-- Written data is saved on `close` and `fsync`. A file only created or truncated is saved
-  at its last release (see below). Saves are conditional on the version this mount
+- Saves are grouped. Written data is queued on `close` and `fsync`, and `close()` returns
+  before the save; a file only created or truncated is queued at its last release (see
+  below). The mount sends the queue as one batch request (`POST /v1/batch`) once
+  `group_commit_window_ms` (10 ms) has passed since the first entry, or when 1,000 entries or
+  64 MiB are waiting, with one batch in flight at a time. `unlink` of a file is queued the
+  same way and hides the name at once, so `rm -r` of a large tree sends a few batches, not a
+  request per file, and its `rmdir` answers locally. `fsync` (on any descriptor, so `sync F`
+  works), a rename, an append, a truncate of a closed file and an `rmdir` that cannot answer
+  locally first send the queue and wait for the answer. A file the batch cannot carry (over the
+  tenant's inline limit, 256 KiB by default, or opened with `O_APPEND`) is saved directly.
+  Saves are conditional on the version this mount
   last read or saved for the file (else the version current when it was opened for
   writing). If someone else changed the file since, the save fails with `ESTALE` and the
-  problem is listed in `/.mindmount/errors`. There are no conflict copies.
+  problem is listed in `/.mindmount/errors` (operation `save`, `delete`, or `create` for a
+  lost exclusive create). A save error reaches `close` only for a descriptor opened before the
+  failure, and once; otherwise the next `fsync` of the file reports it. There are no conflict
+  copies.
 - Within one mount, a reader sees writes that are not saved yet.
 - A file replaced by a folder (or the reverse) on another client shows as the new kind;
   descriptors already open on the old file keep reading it and save nothing. A folder made
@@ -494,15 +506,28 @@ How it behaves:
   This mount keeps that time for the version it saved. Other mounts, and this mount after
   a restart, show the server's time, so `mtime` can differ across mounts and moves once
   on remount.
-- `cat a > b` and `echo two > f` upload once. A file changed only by `O_TRUNC`, a plain
+- `cat a > b` and `echo two > f` save once. A file changed only by `O_TRUNC`, a plain
   create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
-  released, just after `close()` returns. A failed save there shows only in
-  `/.mindmount/errors`, and other mounts and API clients do not see the file until then
-  (not while another descriptor keeps it open). `>>` sends only the new bytes.
-- A save whose response was lost is retried with the same idempotency key on the next
-  `close` or `fsync` while another descriptor keeps the file open, so it is never applied
-  twice. A `rename` or `unlink` of the file settles it first. After the last close
-  unsaved written data is discarded and listed in `/.mindmount/errors`.
+  released, just after `close()` returns. Other mounts and API clients do not see the file
+  until its batch is answered (not while another descriptor keeps it open). `>>` sends only
+  the new bytes.
+- Exclusive create (`O_EXCL`): a name on `immediate_claim_names` (default `["*.lock"]`) claims
+  the name on the server at once with an empty file, and `EEXIST` if it exists, so lock files
+  stay exclusive across machines. Any other name is created locally and sent once with
+  "must not exist"; a name another machine created in the meantime makes that save fail with
+  `ESTALE` (an errors line, operation `create`).
+- A folder made with `mkdir` answers "not found" for names it does not know for
+  `negative_ttl_ms`, with no request; listing it ends that. Files another machine writes
+  inside show within about 1 s.
+- After a lost answer (timeout, dropped connection, `5xx`) the queued saves and deletes keep
+  their idempotency keys and are sent again in the background (100 ms, doubling, up to 5 s),
+  so a save is never applied twice. While one at or below a path is being retried, `rename`,
+  `unlink` and `rmdir` of that path fail with `EIO` or `ETIMEDOUT` and change nothing. A batch
+  the server refuses as a whole (`400`, or `413`) fails its files with `EIO`; they are not sent
+  again by the mount, `fsync` returns `EIO` until the file is written again, and the errors
+  line for a `413` says "the request body is over a limit on the path to the server (a proxy
+  body-size limit?)". After the last close, unsaved written data that was never queued is
+  discarded and listed in `/.mindmount/errors`.
 - A save or create inside a folder being renamed waits for the rename and lands under the
   new name.
 - Empty folders exist only in the mount until a file is written inside them.
@@ -511,9 +536,12 @@ How it behaves:
   which never resolves, so it can never reach a file on the host.
 - There are no executable bits: run scripts with their interpreter.
 - Some names are rejected when creating a path below the mount root and return `EPERM`:
-  `node_modules`, `.venv`, `venv`, `__pycache__`, `.git`, `target`, `.tox`, `.mypy_cache`,
-  `.pytest_cache`, `.cache`, `*.swp`, `*.swo`, `*~`, `.#*` and `4913`. Install
-  dependencies outside the mount. Replace the list with `rejected_names`.
+  `__pycache__`, `.git`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.cache`, `*.swp`, `*.swo`,
+  `*~`, `.#*` and `4913`. `node_modules`, `.venv`, `venv` and `target` are allowed. Replace
+  the list with `rejected_names`.
+- A reverse proxy in front of the server must let a request body of at least 72 MiB through
+  (nginx: `client_max_body_size 72m;`, its default is 1 MiB), or large batches fail with `413`
+  (see Production setup).
 
 ### The status folder
 
@@ -521,7 +549,8 @@ How it behaves:
 `grep -r`, and a server entry with that name at the mount root is hidden.
 
 - `status`: `key: value` lines: server, root, read-only, `reachable`, last success, last
-  error, token expiry, dirty buffers, cache usage and request counts. `reachable` is
+  error, token expiry, dirty buffers, `queued: <entries>` (saves and deletes waiting for the
+  next batch), `batch in flight: <items or 0>`, cache usage and request counts. `reachable` is
   `unknown` before the first request, then `yes` or `no`. Reading the file fails if the
   mount process is gone, so it works as a health check (an empty folder does not).
 - `errors`: the last 100 problems, one line each (time, operation, path, error, detail),
@@ -533,8 +562,9 @@ How it behaves:
 ### Shutdown
 
 On `SIGTERM` or `SIGINT` the mount first lazily detaches itself (new opens stop; files
-that are open still save when they are closed), then uploads every dirty buffer at once
-within `shutdown_flush_deadline_secs` and logs any it could not save, then waits up to
+that are open still save when they are closed), then sends the queue, batch after batch, and
+uploads every other dirty buffer at once within `shutdown_flush_deadline_secs`, and logs any
+it could not save (entries still queued, and files whose batch was refused, included), then waits up to
 5 s for the FUSE session to end. If processes still hold the mount, it saves (or logs as
 not saved) the writes they made since, within at most 2 s, and exits regardless. A second
 `SIGTERM` or `SIGINT` during this stops the mount at once: it logs how many buffers were not
@@ -551,7 +581,7 @@ Unknown keys are an error.
 | Key | Default | Meaning |
 |---|---|---|
 | `attr_ttl_ms` | `1000` | How long the kernel caches attributes and names (must be above 0) |
-| `negative_ttl_ms` | `1000` | How long the kernel caches "not found", only after a real `404` |
+| `negative_ttl_ms` | `1000` | How long the kernel caches "not found" after a real `404`, and how long a new folder answers "not found" itself |
 | `metadata_freshness_ms` | `1000` | How long a file's metadata record is trusted (must be above 0) |
 | `cache_capacity_bytes` | `1073741824` | Size limit of the on-disk content cache |
 | `whole_file_max_bytes` | `8388608` | Files up to this size are fetched whole; larger ones by ranges |
@@ -559,6 +589,8 @@ Unknown keys are an error.
 | `read_ahead_chunks` | `4` | Chunks fetched ahead of a sequential reader of a large file (0: none) |
 | `max_in_flight` | `64` | Requests to the server at the same time |
 | `shutdown_flush_deadline_secs` | `20` | Time allowed to upload dirty buffers at shutdown |
+| `group_commit_window_ms` | `10` | How long saves wait in the queue before they are sent as one batch; `0` sends as soon as no batch is in flight |
+| `immediate_claim_names` | `["*.lock"]` | Name patterns (globs) whose exclusive create claims the name on the server at once |
 | `rejected_names` | the list above | Name patterns (globs) refused with `EPERM` |
 | `quiet` | `false` | Hide the mount's start, stop and save-report lines |
 

@@ -33,7 +33,8 @@ English. A new internal term is added here first.
   `--cache-dir` and checked against the file's ETag before use, so a file read twice is
   downloaded once.
 - **Dirty file**: a file open in the mount whose written data is not saved to the server
-  yet. Example: after `write()` and before `close()`.
+  yet. Example: after `write()` and before `close()`. After `close()` its save may still wait
+  in the group commit queue.
 - **External key**: an optional stable key a client gives a file, unique in the tenant, so
   it can find the file again whatever its path.
 - **Group commit**: the mount's way of saving: saves and deletes wait in a queue for up to
@@ -82,7 +83,8 @@ English. A new internal term is added here first.
   and always keep the last M of each file. A background job removes the rest.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`
   and `fsync`; a file only created or truncated is saved when its last descriptor is
-  released. A save succeeds only if the file is still the version the mount last saw.
+  released. It may wait in the group commit queue for a few milliseconds after `close` returns.
+  A save succeeds only if the file is still the version the mount last saw.
 - **Searchable text**: the text server grep searches for a file, kept in the file's
   `content_text` column. Today it is the content of a small text file; later it will also
   be text extracted from a binary document (a docx turned into markdown). By the read rule

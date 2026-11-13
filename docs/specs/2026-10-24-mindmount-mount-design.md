@@ -75,7 +75,8 @@ until close, every error as `EIO`, no client timeout. This design avoids each.
 - Push notifications of remote changes. Freshness comes from short TTLs.
 - The sandbox pod spec, token issuing and rotation. The mount reads a token file; who
   writes it is the integration's job.
-- Offline operation or queued writes.
+- Offline operation. Saves wait in a short in-memory queue (see "When uploads happen"); it is
+  not a store: it does not survive a restart and holds nothing the mount cannot send.
 
 ## Architecture
 
@@ -119,8 +120,9 @@ save-report lines.
   retried once). It is the CLI's global option and conflicts with `--token` /
   `MINDMOUNT_TOKEN` (accepted for tests); auth mode `none` works for dev.
 - Runs in the foreground. On a signal it first lazily detaches the mount (new opens
-  stop; open files still save on close), then uploads every dirty buffer at once within
-  a deadline (default 20 s) and logs any it could not save (an unlinked file's buffer is
+  stop; open files still save on close), then sends the queue (batch after batch) and
+  uploads every other dirty buffer at once within a deadline (default 20 s; entries it could
+  not send, and files whose batch was refused, are counted as unsaved) and logs any it could not save (an unlinked file's buffer is
   not a save), then waits a bounded time (5 s) for the FUSE session to end. If processes
   still hold the mount, it saves (or logs as not saved) the writes they made since, within
   at most 2 s (less when the earlier steps used the budget), and exits regardless. A second
@@ -135,7 +137,7 @@ save-report lines.
 | Setting | Default |
 |---|---|
 | Attribute / entry TTL given to the kernel | 1 s (never 0) |
-| Negative (not found) TTL | 1 s, only after a real `404` |
+| Negative (not found) TTL | 1 s, after a real `404`, and inside a folder this mount just made (see "Metadata") |
 | Metadata record freshness | 1 s |
 | Content cache | disk LRU, 1 GiB, in the mount's own folder (see below) |
 | Whole-file fetch threshold | 8 MiB (larger files use ranges) |
@@ -146,6 +148,8 @@ save-report lines.
 | Retries | 3 attempts, 100 ms / 400 ms / 1.6 s, each cut to a random 50-100 % (jitter) |
 | Requests in flight | 64 |
 | Shutdown flush deadline | 20 s |
+| Group commit window (`group_commit_window_ms`) | 10 ms; 0 sends as soon as no batch is in flight |
+| Immediate-claim names (`immediate_claim_names`) | `["*.lock"]` (see "Creating") |
 | Rejected names | see "Rejected names" |
 
 **The mount's own folder.** `--cache-dir` (default `/var/cache/mindmount`) is a parent
@@ -162,8 +166,18 @@ removes its own folder.
 
 - The kernel caches attributes and names for 1 s. `READDIRPLUS` returns attributes
   with each listed name, so `ls -l` costs one list call per 1,000 entries.
-- "Not found" is cached by the kernel for 1 s only after a real `404`. Timeouts and
-  transport errors return an error and are never cached as absence.
+- "Not found" is cached by the kernel for 1 s only after a real `404`, or after a local
+  answer in a new folder (next point). Timeouts and transport errors return an error and are
+  never cached as absence.
+- **New folders answer "not found" themselves.** `mkdir` notes the folder's creation time.
+  For `negative_ttl` from then, a lookup of a name inside it that the mount does not know
+  answers not found without a request, cached by the kernel only for the rest of that time;
+  so does the "name is free" `stat` of a `mkdir` inside it. "Knows" means any inode in the
+  mount's table at that path, whatever its origin (a file saved here or moved in by a rename
+  included), or a queue entry. A folder made inside such a folder gets its own note. The note
+  belongs to the folder's inode, so a rename of the folder carries it. It ends when the time
+  is up, or when a listing of the folder is fetched from the server (an `opendir`): from then
+  the server's answer counts. A file another machine writes inside shows within about 1 s.
 - Every stat, list and subtree-read result fills a per-inode **metadata record**: kind,
   size, mtime, ETag, version, `can_write`, node id, link target. Records are fresh for
   1 s, counted from when their request was sent. Records whose request was sent more
@@ -176,7 +190,9 @@ removes its own folder.
   make the next save a false `ESTALE`. A `stat` outdated this way is sent once more.
 - **Times of a pending change.** While a change waits for its save, `stat` shows the
   local change's time as `mtime` and `ctime`. After this mount's own save, that version
-  keeps the local time; an exclusive create replies with the server record's times. Other
+  keeps the local time. An exclusive create of a name not on the immediate-claim list is a
+  plain create until its save, so it shows its local times too; one on the list replies with
+  the server record's times. Other
   mounts, and this mount after a restart, show the server's `modified_at` for the same
   version, so `mtime` can differ across mounts and moves once on remount.
 - An unlinked or replaced file that is still open answers `getattr` from its inode (the
@@ -265,9 +281,17 @@ is used: the folders they touch are listed again, the rest of the read stays usa
 - **Plain create** (`>` redirection, `open(…, "w")`, editors): the file exists in this
   mount at once (`stat`, `fchmod` work locally) and is created on the server by its
   first upload, with `If-None-Match: *`.
-- **Exclusive create** (`O_EXCL`, used by lock files and `mkstemp`): sends an empty `PUT`
-  with `If-None-Match: *` immediately, because exclusivity across mounts needs the
-  server. A `412` returns `EEXIST`.
+- **Exclusive create** (`O_EXCL`, used by lock files and `mkstemp`). The kernel looks the
+  name up first, so a name that exists on the server is refused at once with `EEXIST`.
+  - A name on `immediate_claim_names` (globs on the file name, like `rejected_names`;
+    default `["*.lock"]`) sends an empty `PUT` with `If-None-Match: *` at once, because
+    exclusivity across mounts needs the server. A `412` returns `EEXIST`. Its content follows
+    through the queue. Two `git commit`s racing on `.git/index.lock` from two machines: one
+    gets `EEXIST`.
+  - Any other name is created locally, as a plain create is, and marked "must not exist". Its
+    first save goes in a batch with `if_none_match: "*"`. A name created elsewhere between the
+    lookup and the save fails late: the buffer is lost (`ESTALE` on the next `fsync`, or on
+    `close` of a handle opened before the failure) and the errors file gets a `create` line.
 - Rejected names return `EPERM`; a read-only mount returns `EROFS`. Both locally.
 
 ### Writing
@@ -282,19 +306,29 @@ is used: the folders they touch are listed again, the rest of the read stays usa
   written straight into the temp file, so a small edit to a multi-gigabyte file uses
   bounded memory.
 - **One file, one sequence of changes.** Each file has a per-mount lock held while its
-  buffer is set up or dropped, while it uploads, and during a `rename`, `unlink` or
-  `truncate` of it (a folder rename also waits for the files being written below it).
-  So two concurrent opens share one buffer, an upload never goes to a name that a rename
-  is changing, and an `unlink` racing a new file's first upload deletes the uploaded file
-  rather than leaving it behind. Reads and writes into the buffer do not take this lock.
-- **Lock order.** A rename registers its source as an in-flight root before it computes
-  its lock set, waits for the saves and creates already running below it, then takes
-  InodeLocks. A save or create takes a path pass (it waits while a root is at or above its
-  path) before its InodeLock. Nothing waits for a root or a pass while holding an
-  InodeLock; a rename's own saves take no pass. Nothing takes a pass or starts a rename
-  while holding a pass: a nested pass would wait for a root that waits for the outer one.
-  `open_for_write` takes no pass: its commits only settle a pending append, which comes
-  only from a gated save or a state already in the rename's lock set.
+  buffer is set up or dropped, while a direct save of it uploads, while the group commit
+  sender copies its buffer and while it applies the result (not during the send), and during
+  a `rename`, `unlink` or `truncate` of it (a folder rename also waits for the files being
+  written below it). So two concurrent opens share one buffer, a save never goes to a name
+  that a rename is changing (a queued save cannot change path in between, because of the
+  rename rule in "Lock order"), and an `unlink` racing a new file's first save deletes the
+  saved file rather than leaving it behind. Reads and writes into the buffer do not take
+  this lock.
+- **Lock order.** A rename registers its source as an in-flight root, waits for the batch in
+  flight, sends the queue and waits for its answer (holding only the root), and only then
+  computes its lock set, waits for the direct saves and creates already running below it,
+  and takes InodeLocks. While the root is registered no entry at or below it can join the
+  queue. A save, create or `unlink` takes a path pass (it waits while a root is at or above
+  its path) before its InodeLock. Nothing waits for a root, a pass or the sender while
+  holding an InodeLock or a pass; a flush that finds the queue full lets go of both, waits
+  for room, and starts again. A rename's own saves take no pass. Nothing takes a pass or
+  starts a rename while holding a pass: a nested pass would wait for a root that waits for
+  the outer one. The sender holds a file's InodeLock only to copy and to apply, never across
+  the send, and takes no pass and never waits for a root. A file the batch cannot carry
+  (over the known inline limit, append mode, a pending replay) is saved directly in its own
+  task, which holds that file's InodeLock for its upload, as a direct save always has.
+  `open_for_write` takes no pass: its commits only settle a pending append, which comes only
+  from a gated save or a state already in the rename's lock set.
 - **Append-only handles** (`O_APPEND`, as `>>` uses) do not load the content. They
   buffer only the new bytes and send them with the server's append operation. A handle
   that seeks or reads switches to the whole-file path (loading the content first).
@@ -307,9 +341,51 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     saved at its last `release`, because the shell's `>` closes a duplicate descriptor
     before the command writes. So `echo two > f` and `cat a > b` record one change on
     the server, not two.
-  - Cost: for `touch` or `: > f`, `close()` returns before the save, and a failed save
-    shows only in `/.mindmount/errors`. Other mounts and API clients see the created or
-    truncated file a moment after `close()`, and not at all while another descriptor
+  - **Group commit.** A save at `flush` or `release` does not send at once. A whole-file
+    buffer within the known inline limit (the tenant's, learned from each batch answer,
+    starting at 256 KiB) with no upload of unknown outcome pending joins a **queue**, and
+    `close()` returns before the save. The queue holds at most one entry per path. One sender
+    task per mount starts a window (`group_commit_window_ms`) at the first entry; when it ends,
+    or the queue holds a full batch (1,000 entries or 64 MiB of bodies), the sender sends the
+    queue as one `POST /v1/batch`, one batch in flight at a time. A file the batch cannot
+    carry (over the known inline limit, append mode, a pending replay) is saved directly, as
+    before, in its own task.
+  - An `unlink` of a server file queues a `delete` (with today's `If-Match` base) instead of
+    sending one, hides the name (see "The queue in the mount's view") and orphans the inode.
+    An `unlink` of a file whose first save is still queued drops that entry: no request.
+  - A new entry for a path that has a queued one replaces it and keeps the condition the
+    first one was queued with: a put after a delete of a server file is a put with the
+    delete's `If-Match` (a new version, so `rm f; echo x > f` is no false `ESTALE`); a delete
+    after a put of a server file is a delete with the put's base; a delete after a put of a
+    file not yet on the server drops both; a put over a put that must not exist stays "must
+    not exist". An entry for a path whose entry is in the batch in flight waits and takes its
+    condition from that result when the next batch is built.
+  - **The queue in the mount's view.** Until its result is applied, a queued or in-flight
+    entry is what this mount shows. A queued delete hides its path: `lookup`, `getattr`, the
+    "name is free" checks of `mkdir`, `create` and `rename`, and `unlink` treat it as absent
+    without a request, and listings leave it out. On a failed delete the hide ends and the
+    server's file shows again. A queued file's write state stays installed after its last
+    `release`, so `stat`, `open` and reads on this mount see the buffer; the sender removes
+    it once the result is applied and no handle is left.
+  - **Ordering.** The sender ends a batch before an entry whose path is at, above or below a
+    path already in it. For each put it takes the file's lock only to copy the buffer, and
+    again to apply the result (new ETag, content cache, own change; `ESTALE` and a lost
+    buffer on a conflict). A write made during the send leaves the file dirty, and its next
+    `flush` queues it again.
+  - **Send the queue and wait.** `fsync` (any handle, so `sync FILE` works on a read-only
+    handle), a rename or move, an append, a truncate of a closed file and `rmdir` that cannot
+    answer locally first wait for the batch in flight, send what is queued at once and wait
+    for the answer, holding no lock. After the wait, `fsync` saves directly what the queue
+    does not take and returns its file's kept error, if any.
+  - **Back-pressure.** When the queue holds a full batch while one is in flight, a `flush` or
+    `release` that would add an entry waits for room.
+  - **Errors.** A rejected item writes a line to `/.mindmount/errors`, with operation `save`,
+    `delete` or `create` (a lost exclusive create). The error is kept per inode and returned
+    once, by `close` of a handle opened before the failure; otherwise the next `fsync` of the
+    file reports it. `close` returns before the save, so it never waits for it.
+  - Cost: for `touch` or `: > f`, and for every other save, `close()` returns before the
+    save. Other mounts and API clients see the created or truncated file a moment after
+    `close()` (within the window and one request), and not at all while another descriptor
     keeps the file open (`exec 3>f` keeps the truncation invisible until fd 3 closes).
   - `release` still never uploads written data: a mapping written after the last close
     is discarded and logged, together with any truncate not yet saved.
@@ -344,12 +420,16 @@ Request counts:
 
 | Operation | Write requests |
 |---|---|
-| `cat a > b` (b exists) | 2 `PUT`s with `If-Match` (truncated, then content) |
-| `cat a > new` | 2 `PUT`s (empty with `If-None-Match: *`, then content) |
-| `python: open(p, "w").write(s)` | 1 `PUT` (one close) |
+| `cat a > b` (b exists) | one save in a batch (`If-Match`; the truncation and the content are one change) |
+| `cat a > new` | one save in a batch (`If-None-Match: *`) |
+| `python: open(p, "w").write(s)` | one save in a batch |
 | `printf 'row\n' >> f` | 1 append carrying only the new bytes |
-| Editor-style save (temp file, fsync, rename) | 1 `PUT` + 1 move (+1 empty `PUT` when the temp file is created exclusively, as `mkstemp` does) |
-| `touch new` | 1 `PUT` (empty) |
+| Editor-style save (temp file, fsync, rename) | 1 batch (the `fsync` sends it) + 1 move; no extra `PUT` for an exclusive temp file unless its name is on the immediate-claim list |
+| `touch new` | one save in a batch (empty) |
+| `rm -r` of a server tree | no request per file: the deletes go in batches; `rmdir` answers locally |
+| `ls`, `cat`, `stat` of a name in a folder just made | no request for a name the mount does not know |
+
+A batch is one request, however many files it carries (up to 1,000 or 64 MiB of bodies).
 
 ### The base ETag
 
@@ -391,6 +471,10 @@ A `412` (or a failed target condition on a move) rejects the save:
   made the other change and when.
 - The buffer is discarded. Nothing is overwritten, and no copy is kept.
 
+A lost save of a queued file reaches the program later than a direct one would: `close`
+returned before it, so only a handle opened before the failure gets `ESTALE` from `close`, and
+the next `fsync` reports it otherwise (see "When uploads happen", Errors).
+
 `ESTALE` is returned only from `open` (the file changed between its `stat` and the
 version-pinned load of its content; the kernel retries the open once), read (a
 version-pinned range that changed), write, `fsync`, `close`, `rename`, `unlink` and
@@ -405,6 +489,27 @@ holds, or the file it deletes or creates is already gone or there) and the serve
 with the original operation's result instead of that error. The client's
 retries include reading the response body: a connection cut after the headers is
 retried the same way.
+
+**Keys and lost answers in the queue.** Each queued item carries a key, kept with its entry.
+After a lost answer (timeout, dropped connection, `5xx` after the client's retries) every item
+keeps its key and stays queued, and waiters get the error (`EIO` or `ETIMEDOUT`). The sender
+sends again in the background with backoff (100 ms, doubling, capped at 5 s). A put is sent as
+its buffer is now, and an answer whose SHA-256 differs from what was sent is an older attempt's
+result, taken as the base for one more save, as below. A key recorded by a batch item replays
+for a single `PUT` or `DELETE` with the same key and path, and the other way round. While such
+an entry at or below a path is being retried, `rename`, `unlink` and `rmdir` of that path fail
+with the wait's error (`EIO` or `ETIMEDOUT`) and change nothing. A lasting failure (the server
+down) holds the queue until it ends, as it would hold single requests.
+
+**A whole batch refused.** A `400` means a mount bug (the sender keeps batches valid, and the
+caps are constants shared with the server). A `413` is a mount bug or a limit on the path to the
+server (a reverse proxy; nginx's default `client_max_body_size` is 1 MiB). There is no second
+path: every item of that batch fails, each gets a line in `/.mindmount/errors` naming the
+refusal (for a `413`: "the request body is over a limit on the path to the server (a proxy
+body-size limit?)"), and the server's error goes to the mount's log. Those files are not sent
+again on the mount's own initiative: `fsync` of one returns `EIO` until it is written again, and
+shutdown lists it as unsaved (refused). A `401` or `403` fails every item as the single
+request would.
 
 **A pending upload keeps its key across flushes.** When an upload's outcome stays
 unknown after the client's retries (timeout, dropped connection, `5xx`), the mount keeps
@@ -427,9 +532,10 @@ uploads happen").
 - Folders are implicit on the server: a folder exists while a path under it exists.
   Explicit folder rows (anchors) carry ACLs and need `fs:admin`, so the mount never
   creates them.
-- `mkdir` checks the name is free (one `stat`), then creates a **local empty folder** in
-  the mount's memory. Every process on this
-  mount sees it. When a file is created inside, the folder exists on the server and the
+- `mkdir` checks the name is free (one `stat`, or none inside a folder just made, see
+  "Metadata"), then creates a **local empty folder** in the mount's memory. For `negative_ttl`
+  after it, lookups of unknown names inside it answer not found locally; a listing ends that.
+  Every process on this mount sees it. When a file is created inside, the folder exists on the server and the
   local note is dropped. An empty folder is invisible to other mounts and gone after a
   restart.
 - A folder this mount empties itself (its own `unlink` or `rename` removes the last
@@ -451,8 +557,17 @@ uploads happen").
 - `rmdir`: a local empty folder is forgotten; a server folder with files returns
   `ENOTEMPTY`; an anchor returns `EPERM` (managed through the API). A folder that holds
   a kept empty folder is not empty. `rmdir` of a kept folder costs one `stat` while the
-  mount has not looked it up since emptying it, and no request once it is local.
-- `unlink` is a `DELETE` with `If-Match` of the base ETag.
+  mount has not looked it up since emptying it, and no request once it is local. `rmdir` of
+  a server folder answers locally, with no request, when every entry of the folder's last
+  listing fetched by this mount (the `opendir` that `rm -r` does) was removed by this mount (a
+  queued or sent delete, or a folder removed this way): the folder is forgotten and hidden
+  like a queued delete until the deletes below it are applied, and the implicit folder
+  vanishes on the server when its last file goes. If a delete below it fails, the file shows
+  again and so do the hidden folders above it. Otherwise `rmdir` sends the queue, waits, and
+  runs the check above. A file another client writes into the folder meanwhile shows on the
+  next listing.
+- `unlink` is a `DELETE` with `If-Match` of the base ETag, queued and sent in a batch (see
+  "When uploads happen").
 - `rm -r` works through `unlink` and `rmdir`.
 
 ### Links
@@ -496,14 +611,14 @@ uploads happen").
 
 A configurable pattern list; the defaults:
 
-- Dependency and build folders: `node_modules`, `.venv`, `venv`, `__pycache__`,
-  `.git`, `target`, `.tox`, `.mypy_cache`, `.pytest_cache`, `.cache`.
+- Dependency and build folders: `__pycache__`, `.git`, `.tox`, `.mypy_cache`,
+  `.pytest_cache`, `.cache`. (`node_modules`, `.venv`, `venv` and `target` are allowed: with
+  group commit, installing into the mount works.)
 - Editor scratch files: `*.swp`, `*.swo`, `*~`, `.#*`, `4913`.
 
 Creating (or renaming onto) a matching name, or anything under a matching folder,
 returns `EPERM` with no request. Existing server entries with such names stay visible
-and usable; patterns only apply to creation. Expected effects: `npm install` and
-`pip install` into the mount fail (install outside the mount); Python skips writing
+and usable; patterns only apply to creation. Expected effects: Python skips writing
 bytecode; vim warns once that it cannot create a swap file, then edits and saves
 normally.
 
@@ -517,7 +632,8 @@ mount root is hidden from the mount and cannot be created through it.
   e.g. lost saves with both versions. The same lines go to the mount's log. A line that
   repeats the previous one's operation, path and error within 1 s is dropped.
 - `status`: server reachable, time of last successful request, token expiry, dirty
-  buffer count, cache usage. Health checks read it; if the mount process is dead,
+  buffer count, `queued: <entries>` (saves and deletes waiting in the queue),
+  `batch in flight: <items or 0>`, cache usage. Health checks read it; if the mount process is dead,
   reading it fails, unlike an empty folder.
 
 `statfs` (`df`, free-space checks) is answered from memory with a synthetic capacity:

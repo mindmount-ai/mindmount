@@ -221,9 +221,9 @@ Added to `docs/glossary.md` first:
    ceiling `max_inline_setting`, `put_file` skips `preflight_write`: it reads the body into
    memory, then the write transaction reads the tenant settings and, if the body is within the
    tenant's `inline_max_bytes`, stores it inline. A body over the tenant's limit (a tenant whose
-   limit is below the ceiling) rolls that transaction back; the body is then uploaded to S3
-   from memory, and `commit_write` runs again, reading the settings again: no S3 call ever runs
-   while path locks are held.
+   limit is below the ceiling) makes the transaction commit having written nothing; the body is
+   then uploaded to S3 from memory, and `commit_write` runs again and writes a blob, which is
+   valid at any limit: no S3 call ever runs while path locks are held.
    Every check that the preflight ran still runs inside the write transaction, under the locks,
    with the same errors. A `PUT` without a length, or over the ceiling, keeps its preflight.
 3. **Carrier index**: a new migration `0007_nodes_carrier_index.sql`, `CREATE INDEX
@@ -335,7 +335,8 @@ window: the sender sends as soon as no batch is in flight) and `immediate_claim_
 - A save at `flush` or `release` (today's rules for when a save happens are kept) of a
   whole-file buffer within the known inline limit, with no upload of unknown outcome pending.
   A buffer over the limit, an append-only buffer, and a pending replay keep today's direct
-  upload.
+  upload, each in its own task that holds that file's mount file lock for its upload, as a
+  direct save always has.
 - An `unlink` of a server file. The mount checks it as today (a fresh record or one `stat`),
   then, at once: queues a `delete` with today's `If-Match` base, hides the name (section
   "The queue in the mount's view"), orphans the inode (open handles keep their buffer, as
@@ -388,9 +389,10 @@ never takes a path pass and never waits for a rename root.
 
 **Lock order** (amends the mount spec's "Lock order" and Concurrency model rules 1 and 3).
 
-- Concurrency model rule 1 changes: a file's upload is no longer one hold of its mount file
-  lock. A queued save holds it while its buffer is copied and while its result is applied, not
-  during the send. The file cannot change path in between, because of the next rule.
+- Concurrency model rule 1 changes: a queued save is no longer one hold of its mount file
+  lock. The sender holds it while the buffer is copied and while the result is applied, not
+  during the send. The file cannot change path in between, because of the next rule. A direct
+  save (a file the batch cannot carry) holds the lock for its whole upload, as before.
 - A rename registers its root, waits for the batch in flight, then sends the queue and waits
   (holding only the root), and only then computes its lock set and takes mount file locks. While
   the root is registered no entry at or below it can join the queue: a save takes a path pass
@@ -417,7 +419,9 @@ batch is in flight, a `flush` or `release` that would add an entry waits for roo
 **Keys and lost answers.** Each item carries a key, kept with its entry. After a lost answer
 (timeout, dropped connection, `5xx` after the client's retries) every item keeps its key and
 stays queued; waiters get the error (`EIO` or `ETIMEDOUT`, as a failed direct save today), and
-the sender tries again in the background with exponential backoff and a cap. Rule 4 holds item
+the sender tries again in the background with exponential backoff (100 ms doubling, capped at
+5 s). While such an entry at or below a path is retried, `rename`, `unlink` and `rmdir` of that
+path fail with the wait's error and change nothing. Rule 4 holds item
 by item: a put is sent as its buffer is now, and an answer whose SHA-256 differs from what was
 sent is an older attempt's result, taken as the base for one more save. A key recorded by a
 batch item replays for a single `PUT` or `DELETE` with the same key and path, and the other way
@@ -431,14 +435,17 @@ isolated by the server's per-item fallback (section 4, step 4), so no client-sid
 caps are shared constants). A `413` is either a mount bug or a limit on the path to the server:
 a reverse proxy in front of it (nginx's default `client_max_body_size` is 1 MiB). There is no
 second path: every item of that batch fails with `EIO`, each gets a line in
-`/.mindmount/errors` naming the refusal, and the server's error goes to the mount's log. For a
+`/.mindmount/errors` naming the refusal, and the server's error goes to the mount's log. Those
+files are not sent again on the mount's own initiative: `fsync` returns `EIO` until the file is
+written again, and shutdown lists it as unsaved (refused). For a
 `413` the line and the log say "the request body is over a limit on the path to the server (a
 proxy body-size limit?)". The README's server deploy notes say that a proxy's body limit must be
 at least `BATCH_MAX_BYTES` plus `BATCH_OVERHEAD_BYTES` (72 MiB). A `401` or `403` fails every item as the single request would.
 
-**Failures of one item.** A rejected item writes a line to `/.mindmount/errors` (operation `save`
-or `delete`, path, error, detail, as today's lines). The error is kept on the file's inode and
-returned once by the next `fsync` or `close` of a handle opened before the failure. A conflict
+**Failures of one item.** A rejected item writes a line to `/.mindmount/errors` (operation `save`,
+`delete` or `create` for a lost exclusive create; path, error, detail, as today's lines). The
+error is kept on the file's inode and returned once by `close` of a handle opened before the
+failure; otherwise the next `fsync` reports it. `close` returns before the save. A conflict
 (`412`) loses the buffer as today (`ESTALE`). A failed delete ends the hide (above); the mount
 never claims the delete happened. A put rejected as `too_large` is sent at once as a single
 `PUT`, and its outcome is that `PUT`'s.
@@ -456,7 +463,7 @@ the README "Status folder" text names both.
 - An exclusive create (`O_CREAT|O_EXCL`) of a name not on the immediate-claim list is created
   locally, as a plain create is, and marked "must not exist". Its first save goes in the batch
   with `if_none_match: "*"`. A name that already exists elsewhere is found late: the item fails
-  with `412`, the buffer is lost (`ESTALE` on the next `fsync` or `close`), and the line names
+  with `412`, the buffer is lost (`ESTALE` as above), and the line, operation `create`, names
   the exclusive create. The kernel looks the name up before it creates, so a name that
   exists on the server is refused at once (`EEXIST`), as today; only a name created elsewhere
   between that lookup and the save fails late.
