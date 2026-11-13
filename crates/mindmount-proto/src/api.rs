@@ -9,6 +9,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::ids::{CarrierId, ChangeId, ETag, NodeId, OperationId, Version};
 use crate::path::FsPath;
 use crate::types::{ChangeOp, EntryMeta, NodeKind, VersionKind};
+use crate::wire::At;
 
 /// Stored per-tenant overrides; `None` means "use the server default". A `PUT` replaces
 /// every setting, so an unknown (misspelled) field is rejected rather than silently
@@ -649,6 +650,41 @@ pub struct VersionsResponse {
     pub versions: Vec<VersionEntry>,
     #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
     pub next_cursor: Option<ChangeId>,
+}
+
+/// `POST /v1/restore`: writes what was at `path` at the moment `at` back as new versions; it
+/// never rewrites history. A file goes to `to` (default `path`); a taken path is refused
+/// unless `overwrite` is set. `if_match` guards the live file at the destination;
+/// `if_unchanged_since` refuses when anything at the destination changed after that change.
+/// The two conditions exclude each other.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreRequest {
+    pub path: FsPath,
+    /// A change id or an RFC 3339 time.
+    #[cfg_attr(feature = "openapi", schema(value_type = String))]
+    pub at: At,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<FsPath>,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<String>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_match: Option<ETag>,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_unchanged_since: Option<ChangeId>,
+}
+
+/// What a restore did: the paths it wrote new content to, the deleted or moved-out files it
+/// brought back, and the files it deleted.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreResponse {
+    pub written: Vec<FsPath>,
+    pub returned: Vec<FsPath>,
+    pub deleted: Vec<FsPath>,
 }
 
 /// An entry as it was at a moment (`stat` and `list` with `at`): a file through the version

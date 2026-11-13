@@ -138,6 +138,14 @@ fn history_cases() -> Vec<ScopeCase> {
     ]
 }
 
+/// A restore writes old content: `fs:write` is not enough without `fs:versions`.
+fn restore_cases() -> Vec<ScopeCase> {
+    vec![
+        ScopeCase::new(Method::POST, "/v1/restore", READ_WRITE_SCOPES)
+            .json(json!({"path": FILE_PATH, "at": "1"})),
+    ]
+}
+
 fn admin_cases() -> Vec<ScopeCase> {
     vec![
         ScopeCase::new(Method::GET, "/v1/tenant/settings", READ_WRITE_SCOPES),
@@ -159,6 +167,7 @@ fn all_cases() -> Vec<ScopeCase> {
     let mut cases = write_cases();
     cases.extend(read_cases());
     cases.extend(history_cases());
+    cases.extend(restore_cases());
     cases.extend(admin_cases());
     cases
 }

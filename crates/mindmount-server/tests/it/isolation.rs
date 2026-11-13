@@ -408,6 +408,19 @@ async fn probe_reads_and_mutations(b: &Probe<'_>, a: &TenantAState) {
     )
     .await;
 
+    // POST /v1/restore of A's path, at any moment
+    let restore = serde_json::json!({"path": SECRET_PATH, "at": i64::MAX.to_string()});
+    common::assert_refused(
+        sent(
+            b.request(Method::POST, "/v1/restore", "/v1/restore")
+                .json(&restore),
+        )
+        .await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+
     let edit = EditRequest {
         path: p(SECRET_PATH),
         old: "tenant".into(),
@@ -762,7 +775,7 @@ async fn the_route_list_is_read_from_the_router() {
     ] {
         assert!(operations.contains(expected), "{operations:?}");
     }
-    assert_eq!(operations.len(), 30, "{operations:?}");
+    assert_eq!(operations.len(), 31, "{operations:?}");
 }
 
 #[tokio::test]

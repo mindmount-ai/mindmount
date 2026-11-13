@@ -106,7 +106,7 @@ FROM (
 JOIN changes c ON c.tenant_id = $1 AND c.id = a.change_id
 "#;
 
-fn no_history(path: &FsPath) -> AppError {
+pub(crate) fn no_history(path: &FsPath) -> AppError {
     AppError::new(
         ErrorCode::NotFound,
         format!("no history for {path} at that moment"),

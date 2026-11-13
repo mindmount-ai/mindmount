@@ -1,0 +1,196 @@
+//! Restore (spec 9): what was at a path at a moment, written back as new versions. It never
+//! rewrites history, so a restore can itself be undone. A file's content is reused, never
+//! copied in S3: its version's key gains a reference, or its inline bytes are copied in the
+//! write transaction, so a restore makes no S3 call.
+
+use mindmount_proto::api::{RestoreRequest, RestoreResponse};
+use mindmount_proto::ids::{ChangeId, NodeId};
+use mindmount_proto::path::FsPath;
+use mindmount_proto::types::NodeKind;
+use serde::Serialize;
+use sqlx::PgConnection;
+
+use super::access::{Access, check_requested_path};
+use super::at::{self, VersionRow, no_history};
+use super::audit::AuditFields;
+use super::locking::{LockPath, Locked, with_locked_retry};
+use super::media::guess_media_type;
+use super::operation::Operation;
+use super::preconditions::Precondition;
+use super::resolver::{FollowFinal, resolve};
+use super::write::{WriteContent, WriteKind, WriteRequest, WriteSettings, write_and_remember};
+use crate::app::AppState;
+use crate::error::{AppError, AppResult, DbContext};
+use crate::store::ids::TenantId;
+
+/// What a restore change records about its source, beside the caller's own context.
+#[derive(Serialize)]
+struct RestoreAuditFields {
+    source_node_id: NodeId,
+    source_change_id: ChangeId,
+}
+
+impl AuditFields for RestoreAuditFields {}
+
+/// Restores what was at `req.path` at `req.at`. The caller holds `fs:write` and
+/// `fs:versions`. The source is found in a read transaction: the file whose version answers
+/// for that moment (spec 8), which the caller must be able to read by the file's current
+/// access (`file_visibility`); nothing there, or hidden, is `not_found`.
+pub async fn restore(
+    state: &AppState,
+    op: &Operation,
+    req: &RestoreRequest,
+) -> AppResult<RestoreResponse> {
+    if req.if_match.is_some() && req.if_unchanged_since.is_some() {
+        return Err(AppError::invalid_request(
+            "give if_match or if_unchanged_since, not both",
+        ));
+    }
+    check_requested_path(&op.caller, &req.path)?;
+    let source = answering_file(state, op, req).await?;
+    let destination = req.to.as_ref().unwrap_or(&req.path);
+    restore_file(state, op, &source, destination, req).await
+}
+
+/// The file version that answers at `req.path` at `req.at`, for this caller.
+async fn answering_file(
+    state: &AppState,
+    op: &Operation,
+    req: &RestoreRequest,
+) -> AppResult<VersionRow> {
+    let tenant = op.tenant;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let max_hops = state.config.limits.links.max_link_hops;
+    let resolved = resolve(&mut tx, tenant, &req.path, FollowFinal::Yes, max_hops).await?;
+    let mut access = Access::new(tenant, &op.caller);
+    access.check_route(&mut tx, &resolved).await?;
+    let readable = access.readable(&mut tx).await?;
+    let n = at::resolve(&mut tx, tenant, req.at).await?;
+    let shown = &resolved.requested;
+    let version =
+        at::answering_version(&mut tx, tenant, &resolved.physical, shown, n, &readable).await?;
+    tx.rollback().await?;
+    version.ok_or_else(|| no_history(shown))
+}
+
+/// Writes `source`'s content to `destination` as a `restore` change, through the write path
+/// (so the version rules apply; a restore is never merged into). Under the destination's
+/// locks: a file there other than the source is a conflict unless `overwrite` is set;
+/// `if_match` guards that file, and `if_unchanged_since` refuses when anything changed at
+/// the destination after that change. A deleted source restored to a free path comes back
+/// as itself, with its node id (an undelete); a live source restored elsewhere is a copy with
+/// a new node. The change's context names the source file and version.
+pub async fn restore_file(
+    state: &AppState,
+    op: &Operation,
+    source: &VersionRow,
+    destination: &FsPath,
+    req: &RestoreRequest,
+) -> AppResult<RestoreResponse> {
+    check_requested_path(&op.caller, destination)?;
+    let precondition = match &req.if_match {
+        None => Precondition::None,
+        Some(tag) => tag
+            .current_version()
+            .map(|(node_id, version)| Precondition::IfMatch { node_id, version })
+            .ok_or_else(|| AppError::invalid_request("malformed if_match"))?,
+    };
+    let fields = RestoreAuditFields {
+        source_node_id: source.node_id,
+        source_change_id: source.change_id,
+    };
+    let op = &Operation {
+        ctx: op.ctx.with_audit_fields(&fields)?,
+        ..op.clone()
+    };
+    let settings = WriteSettings::from_config(&state.config);
+    let target = LockPath {
+        path: destination,
+        follow: FollowFinal::Yes,
+    };
+    let returned = with_locked_retry(
+        state,
+        op.tenant,
+        target,
+        "the restore",
+        |Locked { tx, resolved, .. }| {
+            Box::pin(async move {
+                op.access().check_single_file_write(tx, resolved).await?;
+                if let Some(since) = req.if_unchanged_since
+                    && changed_since(tx, op.tenant, &resolved.physical, since).await?
+                {
+                    return Err(AppError::version_conflict(format!(
+                        "{} changed after change {since}",
+                        resolved.requested
+                    )));
+                }
+                let occupant = resolved
+                    .node
+                    .as_ref()
+                    .filter(|node| node.kind == NodeKind::File)
+                    .map(|node| node.id);
+                if occupant.is_some_and(|id| id != source.node_id) && !req.overwrite {
+                    return Err(AppError::already_exists(&resolved.requested));
+                }
+                let undelete =
+                    occupant.is_none() && !node_exists(tx, op.tenant, source.node_id).await?;
+                let write = WriteRequest {
+                    path: destination,
+                    content: WriteContent::FromVersion(source.change_id),
+                    media_type: occupant
+                        .is_none()
+                        .then(|| guess_media_type(&resolved.physical))
+                        .flatten(),
+                    metadata: None,
+                    external_key: None,
+                    precondition,
+                    kind: WriteKind::Restore,
+                    reinsert_node: undelete.then_some(source.node_id),
+                };
+                write_and_remember(tx, op, &write, resolved, &settings).await?;
+                Ok(undelete)
+            })
+        },
+    )
+    .await?;
+    let shown = vec![destination.clone()];
+    Ok(if returned {
+        RestoreResponse {
+            returned: shown,
+            ..RestoreResponse::default()
+        }
+    } else {
+        RestoreResponse {
+            written: shown,
+            ..RestoreResponse::default()
+        }
+    })
+}
+
+/// Whether the file `node` exists now.
+async fn node_exists(conn: &mut PgConnection, tenant: TenantId, node: NodeId) -> AppResult<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND id = $2)")
+        .bind(tenant)
+        .bind(node)
+        .fetch_one(&mut *conn)
+        .await
+        .db("restore_node_exists")
+}
+
+/// Whether any change at `path` came after `since` (`changes_path`).
+async fn changed_since(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    path: &FsPath,
+    since: ChangeId,
+) -> AppResult<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM changes WHERE tenant_id = $1 AND path = $2 AND id > $3)",
+    )
+    .bind(tenant)
+    .bind(path.as_str())
+    .bind(since)
+    .fetch_one(&mut *conn)
+    .await
+    .db("restore_changed_since")
+}

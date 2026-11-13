@@ -27,7 +27,9 @@ use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve_targets};
 use crate::store::settings;
-use crate::store::write::{WriteKind, WriteRequest, WriteSettings, write_and_remember};
+use crate::store::write::{
+    WriteContent, WriteKind, WriteRequest, WriteSettings, write_and_remember,
+};
 
 /// The only `if_none_match` a put takes: the file must not exist.
 const ANY_ETAG: &str = "*";
@@ -272,7 +274,7 @@ async fn run_put(
     let content = inline_content(body);
     let write = WriteRequest {
         path: &put.path,
-        content: &content,
+        content: WriteContent::Ingested(&content),
         media_type: put
             .media_type
             .clone()
@@ -281,6 +283,7 @@ async fn run_put(
         external_key: put.external_key.clone(),
         precondition,
         kind: WriteKind::Replace,
+        reinsert_node: None,
     };
     let settings = WriteSettings::from_config(&state.config);
     let outcome = write_and_remember(conn, op, &write, resolved, &settings).await?;

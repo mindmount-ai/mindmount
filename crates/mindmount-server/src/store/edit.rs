@@ -11,7 +11,9 @@ use super::object_queue::delete_grace;
 use super::preconditions::Precondition;
 use super::resolver::FollowFinal;
 use super::settings;
-use super::write::{WriteKind, WriteOutcome, WriteRequest, commit_write, write_locked};
+use super::write::{
+    WriteContent, WriteKind, WriteOutcome, WriteRequest, commit_write, write_locked,
+};
 use crate::app::AppState;
 use crate::error::{AppError, AppResult, DbContext};
 use crate::ingest::{IngestLimits, Ingested, ingest};
@@ -182,12 +184,13 @@ fn edited_write<'a>(
 ) -> WriteRequest<'a> {
     WriteRequest {
         path: &edit.path,
-        content,
+        content: WriteContent::Ingested(content),
         media_type: None,
         metadata: None,
         external_key: None,
         precondition,
         kind: WriteKind::Edit,
+        reinsert_node: None,
     }
 }
 

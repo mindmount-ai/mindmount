@@ -891,7 +891,7 @@ async fn expiry_pass_uses_the_expiry_index(seeded: &Seeded) {
         .await;
     planner
         .check("expiry: lock versions", EXPIRY_LOCK_VERSIONS_SQL, |q| {
-            q.bind(tenant).bind(vec![1_i64, 2])
+            q.bind(tenant).bind(vec![1_i64, 2]).bind(vec![seeded.doc])
         })
         .await;
     planner

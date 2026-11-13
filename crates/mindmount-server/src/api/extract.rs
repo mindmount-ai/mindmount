@@ -185,6 +185,22 @@ impl FromRequestParts<AppState> for AdminMutation {
     }
 }
 
+/// A restore: it writes (`fs:write`) old content (`fs:versions`).
+pub struct RestoreMutation(pub Mutation);
+
+impl FromRequestParts<AppState> for RestoreMutation {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> AppResult<Self> {
+        Mutation::with_scope(parts, state, |caller| {
+            caller.require_write()?;
+            caller.require_versions()
+        })
+        .await
+        .map(Self)
+    }
+}
+
 /// The optional `Idempotency-Key`, on the routes that replay a retried operation. Other
 /// routes ignore the header, so it is not part of `Mutation`.
 pub struct IdempotencyKey(pub Option<Uuid>);

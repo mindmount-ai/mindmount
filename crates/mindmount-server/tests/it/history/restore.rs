@@ -1,0 +1,662 @@
+//! File restore (spec 9): the content a file had at a moment is written back as a new
+//! `restore` version; history is never rewritten. A deleted file comes back as itself, with
+//! its node id; a live file restored elsewhere is a copy with a new node. The restored file
+//! reuses the version's S3 key or copies its inline bytes, so a restore never calls S3, and
+//! its source version is locked against expiry and purge while it adds the key reference.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use mindmount_proto::api::{ChangesResponse, RestoreRequest, RestoreResponse, VersionsResponse};
+use mindmount_proto::error::ErrorCode;
+use mindmount_proto::ids::{ChangeId, NodeId};
+use mindmount_proto::types::{ChangeOp, EntryMeta};
+use mindmount_proto::wire::At;
+use mindmount_proto::wire::routes::{RESTORE, TENANT_SETTINGS, VERSIONS};
+use mindmount_server::blobs::BlobKey;
+use mindmount_server::expiry::{
+    EXPIRED_VERSIONS_SQL, ExpiryPass, LOCK_VERSIONS_SQL, run_expiry_pass,
+};
+use mindmount_server::store::object_queue::{self, OBJECT_DELETE_GRACE};
+use reqwest::Method;
+
+use super::invariant::{self, Model};
+use super::policy::history_on;
+use super::write::{delete, kinds, large, pointer, same_minute, seed, versions_at};
+use crate::blobs::{object_key, queued};
+use crate::common::{self, Actor, TestApp, assert_refused, bucket, clock, p, stored_content};
+
+const DAY_MINUTES: i64 = 24 * 60;
+/// How long a test waits for a request or a pass it expects to finish.
+const FINISH_LIMIT: Duration = Duration::from_secs(20);
+/// What a non-admin needs to restore: write, and old content.
+const RESTORER: &str = "fs:read fs:write fs:versions";
+
+/// The tenant's newest change: the moment right after the last step.
+async fn latest(app: &TestApp) -> i64 {
+    let tenant = app.tenant_id().await;
+    sqlx::query_scalar("SELECT max(id) FROM changes WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(app.owner_pool().await)
+        .await
+        .unwrap()
+}
+
+/// Two saves a test means as two versions: the next save starts a new minute.
+async fn next_minute(app: &TestApp) {
+    clock::age(app, 2).await;
+}
+
+fn request(path: &str, at: i64) -> RestoreRequest {
+    RestoreRequest {
+        path: p(path),
+        at: At::Change(ChangeId::new(at)),
+        to: None,
+        overwrite: false,
+        if_match: None,
+        if_unchanged_since: None,
+    }
+}
+
+async fn post(actor: &Actor<'_>, body: &RestoreRequest) -> reqwest::Response {
+    actor
+        .request(Method::POST, RESTORE)
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// Restores as root; it must succeed. Then checks the invariant.
+async fn restore(app: &TestApp, body: &RestoreRequest) -> RestoreResponse {
+    let response = post(&app.root(), body).await;
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, 200, "{text}");
+    invariant::check(app, None).await;
+    serde_json::from_str(&text).unwrap()
+}
+
+fn paths(list: &[&str]) -> Vec<mindmount_proto::path::FsPath> {
+    list.iter().map(|path| p(path)).collect()
+}
+
+async fn body(app: &TestApp, path: &str) -> Vec<u8> {
+    let response = app.root().get_file(path).await;
+    assert_eq!(response.status(), 200, "{path}");
+    response.bytes().await.unwrap().to_vec()
+}
+
+async fn entry(app: &TestApp, path: &str) -> EntryMeta {
+    let response = app.root().stat(path).await;
+    assert_eq!(response.status(), 200, "{path}");
+    response.json().await.unwrap()
+}
+
+async fn node_id(app: &TestApp, path: &str) -> NodeId {
+    entry(app, path).await.node_id.unwrap()
+}
+
+async fn changes_of(app: &TestApp, path: &str) -> ChangesResponse {
+    let response = app
+        .root()
+        .request(Method::GET, "/v1/changes")
+        .query(&[("path", path)])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+async fn versions_of_node(app: &TestApp, node: NodeId) -> VersionsResponse {
+    let response = app
+        .root()
+        .request(Method::GET, VERSIONS)
+        .query(&[("node_id", node.to_string())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    response.json().await.unwrap()
+}
+
+async fn set_inline_limit(app: &TestApp, bytes: usize) {
+    let response = app
+        .root()
+        .request(Method::PUT, TENANT_SETTINGS)
+        .json(&serde_json::json!({ "inline_max_bytes": bytes }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
+
+/// Runs one expiry pass, which never waits for a writer, then checks the invariant.
+async fn expire(app: &TestApp) -> ExpiryPass {
+    let tenant = app.tenant_id().await;
+    let pass = tokio::time::timeout(FINISH_LIMIT, run_expiry_pass(&app.state, tenant))
+        .await
+        .expect("the pass never waits for a writer")
+        .unwrap();
+    invariant::check(app, None).await;
+    pass
+}
+
+async fn age_days(app: &TestApp, days: i64) {
+    clock::age(app, days * DAY_MINUTES).await;
+    invariant::check(app, None).await;
+}
+
+/// The start change of the file's version at `path` of `kind`.
+async fn version_of_kind(app: &TestApp, path: &str, kind: &str) -> i64 {
+    versions_at(app, path)
+        .await
+        .into_iter()
+        .find(|version| version.kind == kind)
+        .unwrap_or_else(|| panic!("{path} has no {kind} version"))
+        .change_id
+}
+
+#[tokio::test]
+async fn restoring_an_old_version_makes_a_new_restore_version() {
+    let app = TestApp::spawn().await;
+    let mut model = Model::default();
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let first = latest(&app).await;
+    next_minute(&app).await;
+    seed(&app, "/docs/a.md", "two").await;
+    let before = latest(&app).await;
+
+    let answer = restore(&app, &request("/docs/a.md", first)).await;
+    assert_eq!(answer.written, paths(&["/docs/a.md"]));
+    assert!(answer.returned.is_empty() && answer.deleted.is_empty());
+    assert_eq!(body(&app, "/docs/a.md").await, b"one");
+    let versions = versions_at(&app, "/docs/a.md").await;
+    assert_eq!(kinds(&versions), ["create", "save", "restore"]);
+    assert_eq!(
+        pointer(&app, "/docs/a.md").await,
+        Some(versions[2].change_id)
+    );
+    assert_eq!(
+        changes_of(&app, "/docs/a.md").await.changes[0].op,
+        ChangeOp::Restore
+    );
+
+    model.holds("/docs/a.md", first, "one");
+    model.holds("/docs/a.md", before, "two");
+    model.holds("/docs/a.md", latest(&app).await, "one");
+    invariant::check(&app, Some(&model)).await;
+}
+
+#[tokio::test]
+async fn a_save_never_merges_into_a_restore() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let first = latest(&app).await;
+    next_minute(&app).await;
+    seed(&app, "/docs/a.md", "two").await;
+    same_minute(&app).await;
+    restore(&app, &request("/docs/a.md", first)).await;
+    seed(&app, "/docs/a.md", "three").await;
+    let versions = versions_at(&app, "/docs/a.md").await;
+    assert_eq!(kinds(&versions), ["create", "save", "restore", "save"]);
+    assert_eq!(versions[2].content.as_deref(), Some(&b"one"[..]));
+}
+
+#[tokio::test]
+async fn a_restored_inline_version_stays_inline_after_the_limit_shrinks() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "hello world").await;
+    let binary = [0u8, 1, 2, 3, 4, 5, 6, 7];
+    let response = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/docs/b.bin"))
+        .body(binary.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let first = latest(&app).await;
+    next_minute(&app).await;
+    seed(&app, "/docs/a.md", "x").await;
+    seed(&app, "/docs/b.bin", "y").await;
+    set_inline_limit(&app, 4).await;
+
+    restore(&app, &request("/docs/a.md", first)).await;
+    restore(&app, &request("/docs/b.bin", first)).await;
+    let text = stored_content(&app, "/docs/a.md").await;
+    assert_eq!(text.text.as_deref(), Some("hello world"));
+    assert!(!text.in_object_storage);
+    let bytes = stored_content(&app, "/docs/b.bin").await;
+    assert_eq!(
+        bytes.bytes.as_deref(),
+        Some(&binary[..]),
+        "the upload rule: not text"
+    );
+    assert!(bytes.text.is_none() && !bytes.in_object_storage);
+    assert!(bucket::objects(&app).await.is_empty(), "no S3 call");
+}
+
+#[tokio::test]
+async fn a_deleted_file_returns_with_its_node_id_and_history_continues() {
+    let app = TestApp::spawn().await;
+    let mut model = Model::default();
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let old = entry(&app, "/docs/a.md").await;
+    let first = latest(&app).await;
+    delete(&app, "/docs/a.md").await;
+    let deleted = latest(&app).await;
+
+    let answer = restore(&app, &request("/docs/a.md", first)).await;
+    assert_eq!(answer.returned, paths(&["/docs/a.md"]));
+    assert!(answer.written.is_empty());
+    let back = entry(&app, "/docs/a.md").await;
+    assert_eq!(back.node_id, old.node_id, "the same file");
+    assert_ne!(
+        back.etag, old.etag,
+        "an old tag never names the restored file"
+    );
+    assert_eq!(body(&app, "/docs/a.md").await, b"one");
+    let history = versions_of_node(&app, old.node_id.unwrap()).await;
+    let ops: Vec<ChangeOp> = history.versions.iter().map(|v| v.op).collect();
+    assert_eq!(ops, [ChangeOp::Restore, ChangeOp::Delete, ChangeOp::Create]);
+
+    model.holds("/docs/a.md", first, "one");
+    model.ended("/docs/a.md", deleted);
+    model.holds("/docs/a.md", latest(&app).await, "one");
+    invariant::check(&app, Some(&model)).await;
+
+    seed(&app, "/docs/a.md", "two").await;
+    assert_eq!(
+        kinds(&versions_at(&app, "/docs/a.md").await),
+        ["create", "delete", "restore", "save"]
+    );
+}
+
+#[tokio::test]
+async fn a_restore_to_another_path_of_a_live_file_is_a_copy_with_a_new_node() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let first = latest(&app).await;
+    let source = version_of_kind(&app, "/docs/a.md", "create").await;
+    next_minute(&app).await;
+    seed(&app, "/docs/a.md", "two").await;
+
+    let mut body_to = request("/docs/a.md", first);
+    body_to.to = Some(p("/docs/b.md"));
+    let answer = restore(&app, &body_to).await;
+    assert_eq!(answer.written, paths(&["/docs/b.md"]));
+    assert_eq!(body(&app, "/docs/a.md").await, b"two");
+    assert_eq!(body(&app, "/docs/b.md").await, b"one");
+    let original = node_id(&app, "/docs/a.md").await;
+    assert_ne!(node_id(&app, "/docs/b.md").await, original);
+    assert_eq!(kinds(&versions_at(&app, "/docs/b.md").await), ["restore"]);
+    let log = changes_of(&app, "/docs/b.md").await;
+    assert_eq!(log.changes[0].op, ChangeOp::Restore);
+    let context = log.changes[0].context.as_ref().expect("names its source");
+    assert_eq!(context["source_node_id"], original.to_string());
+    assert_eq!(context["source_change_id"], source);
+}
+
+#[tokio::test]
+async fn a_taken_path_is_a_conflict_without_to_or_overwrite() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let old = node_id(&app, "/docs/a.md").await;
+    let first = latest(&app).await;
+    delete(&app, "/docs/a.md").await;
+    seed(&app, "/docs/a.md", "new").await;
+    let occupant = node_id(&app, "/docs/a.md").await;
+
+    let refused = post(&app.root(), &request("/docs/a.md", first)).await;
+    assert_refused(refused, 409, ErrorCode::AlreadyExists).await;
+    invariant::check(&app, None).await;
+
+    let mut overwrite = request("/docs/a.md", first);
+    overwrite.overwrite = true;
+    let answer = restore(&app, &overwrite).await;
+    assert_eq!(answer.written, paths(&["/docs/a.md"]));
+    assert_eq!(body(&app, "/docs/a.md").await, b"one");
+    assert_eq!(
+        node_id(&app, "/docs/a.md").await,
+        occupant,
+        "the occupant is written"
+    );
+
+    let mut elsewhere = request("/docs/a.md", first);
+    elsewhere.to = Some(p("/docs/c.md"));
+    let answer = restore(&app, &elsewhere).await;
+    assert_eq!(answer.returned, paths(&["/docs/c.md"]));
+    assert_eq!(
+        node_id(&app, "/docs/c.md").await,
+        old,
+        "the deleted file comes back"
+    );
+}
+
+#[tokio::test]
+async fn if_match_guards_the_destination() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    let stale = app
+        .root()
+        .seed_text("/docs/a.md", "one")
+        .await
+        .etag
+        .unwrap();
+    let first = latest(&app).await;
+    next_minute(&app).await;
+    let current = app
+        .root()
+        .seed_text("/docs/a.md", "two")
+        .await
+        .etag
+        .unwrap();
+    invariant::check(&app, None).await;
+
+    let mut guarded = request("/docs/a.md", first);
+    guarded.if_match = Some(stale);
+    let refused = post(&app.root(), &guarded).await;
+    assert_refused(refused, 412, ErrorCode::VersionConflict).await;
+    assert_eq!(body(&app, "/docs/a.md").await, b"two");
+
+    let mut both = request("/docs/a.md", first);
+    both.if_match = Some(current.clone());
+    both.if_unchanged_since = Some(ChangeId::new(first));
+    assert_refused(
+        post(&app.root(), &both).await,
+        400,
+        ErrorCode::InvalidRequest,
+    )
+    .await;
+
+    let mut since = request("/docs/a.md", first);
+    since.if_unchanged_since = Some(ChangeId::new(first));
+    let refused = post(&app.root(), &since).await;
+    assert_refused(refused, 412, ErrorCode::VersionConflict).await;
+
+    guarded.if_match = Some(current);
+    restore(&app, &guarded).await;
+    assert_eq!(body(&app, "/docs/a.md").await, b"one");
+}
+
+#[tokio::test]
+async fn restoring_a_deleted_large_file_reuses_the_versions_key() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 1).await;
+    large(&app, "/docs/big.bin", 1).await;
+    let key = object_key(&app, "/docs/big.bin").await;
+    let first = latest(&app).await;
+    delete(&app, "/docs/big.bin").await;
+    let objects = bucket::objects(&app).await;
+
+    restore(&app, &request("/docs/big.bin", first)).await;
+    assert_eq!(object_key(&app, "/docs/big.bin").await, key, "the same key");
+    assert_eq!(bucket::objects(&app).await, objects, "no copy");
+    let restored = versions_at(&app, "/docs/big.bin").await;
+    assert_eq!(
+        restored.last().unwrap().object_key.as_deref(),
+        Some(key.as_str())
+    );
+
+    age_days(&app, 2).await;
+    let pass = expire(&app).await;
+    assert_eq!(pass.removed, 2, "the create and the delete version");
+    assert_eq!(
+        kinds(&versions_at(&app, "/docs/big.bin").await),
+        ["restore"]
+    );
+    assert!(
+        queued(&app).await.is_empty(),
+        "the restored file uses the key"
+    );
+    assert_eq!(body(&app, "/docs/big.bin").await.first(), Some(&1));
+}
+
+#[tokio::test]
+async fn a_restore_to_another_path_shares_the_key_between_two_files() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    large(&app, "/docs/a.bin", 1).await;
+    let key = object_key(&app, "/docs/a.bin").await;
+    let first = latest(&app).await;
+
+    for to in ["/docs/b.bin", "/plain/c.bin"] {
+        let mut copy = request("/docs/a.bin", first);
+        copy.to = Some(p(to));
+        restore(&app, &copy).await;
+        assert_eq!(object_key(&app, to).await, key);
+    }
+    delete(&app, "/plain/c.bin").await;
+    delete(&app, "/docs/b.bin").await;
+    assert!(
+        queued(&app).await.is_empty(),
+        "a.bin and the versions still use it"
+    );
+    assert_eq!(body(&app, "/docs/a.bin").await.first(), Some(&1));
+}
+
+#[tokio::test]
+async fn a_restore_racing_the_expiry_of_its_source_keeps_the_object_or_is_not_found() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    history_on(&app, "/docs", 1).await;
+    large(&app, "/docs/big.bin", 1).await;
+    let key = object_key(&app, "/docs/big.bin").await;
+    let blob_key = BlobKey::from_stored(key.clone());
+    let first = latest(&app).await;
+    delete(&app, "/docs/big.bin").await;
+    let source = version_of_kind(&app, "/docs/big.bin", "create").await;
+
+    // The restore holds its source `FOR SHARE` and waits for the key lock: a pass skips it.
+    let mut owner = app.state.db.tenant_tx(tenant).await.unwrap();
+    let owner_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *owner)
+        .await
+        .unwrap();
+    age_days(&app, 2).await;
+    object_queue::lock_keys(&mut owner, tenant, &[&blob_key])
+        .await
+        .unwrap();
+    let waiting = tokio::spawn(
+        app.root()
+            .request(Method::POST, RESTORE)
+            .json(&request("/docs/big.bin", first))
+            .send(),
+    );
+    common::wait_until_blocked_by(&app, owner_pid).await;
+    let pass = expire(&app).await;
+    assert_eq!(
+        pass.removed, 1,
+        "only the delete version: the restore holds its source"
+    );
+    assert!(!waiting.is_finished());
+    owner.rollback().await.unwrap();
+    let response = tokio::time::timeout(FINISH_LIMIT, waiting)
+        .await
+        .expect("the restore finishes once the key lock is free")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    invariant::check(&app, None).await;
+    assert_eq!(object_key(&app, "/docs/big.bin").await, key);
+    assert!(
+        versions_at(&app, "/docs/big.bin")
+            .await
+            .iter()
+            .any(|v| v.change_id == source)
+    );
+    expire(&app).await;
+    assert!(
+        queued(&app).await.is_empty(),
+        "the restored file uses the key"
+    );
+
+    // The other order: an expiry of the source holds its row and the key; the restore
+    // waits, then finds the source gone.
+    delete(&app, "/docs/big.bin").await;
+    let gone_at = latest(&app).await;
+    let restored = version_of_kind(&app, "/docs/big.bin", "restore").await;
+    let mut owner = app.state.db.tenant_tx(tenant).await.unwrap();
+    let owner_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *owner)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM versions WHERE tenant_id = $1 AND change_id = $2")
+        .bind(tenant)
+        .bind(restored)
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    object_queue::release_keys(&mut owner, tenant, &[&blob_key], OBJECT_DELETE_GRACE)
+        .await
+        .unwrap();
+    let waiting = tokio::spawn(
+        app.root()
+            .request(Method::POST, RESTORE)
+            .json(&request("/docs/big.bin", gone_at - 1))
+            .send(),
+    );
+    common::wait_until_blocked_by(&app, owner_pid).await;
+    assert!(
+        !waiting.is_finished(),
+        "the restore waits for the source row"
+    );
+    owner.commit().await.unwrap();
+    let response = tokio::time::timeout(FINISH_LIMIT, waiting)
+        .await
+        .expect("the restore finishes once the source row is free")
+        .unwrap()
+        .unwrap();
+    assert_refused(response, 404, ErrorCode::NotFound).await;
+    assert_eq!(queued(&app).await, BTreeSet::from([key]));
+    assert_eq!(app.root().get_file("/docs/big.bin").await.status(), 404);
+    invariant::check(&app, None).await;
+}
+
+#[tokio::test]
+async fn an_undelete_between_expirys_read_and_its_lock_keeps_the_files_versions() {
+    let app = TestApp::spawn().await;
+    let tenant = app.tenant_id().await;
+    history_on(&app, "/docs", 1).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let first = latest(&app).await;
+    delete(&app, "/docs/a.md").await;
+    age_days(&app, 2).await;
+
+    // Expiry reads its batch while the file is gone: no node lock is needed for it.
+    let mut pass = app.state.db.tenant_tx(tenant).await.unwrap();
+    let candidates: Vec<(i64, uuid::Uuid, bool)> = sqlx::query_as(EXPIRED_VERSIONS_SQL)
+        .bind(tenant)
+        .bind(1_000_i64)
+        .fetch_all(&mut *pass)
+        .await
+        .unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().all(|(_, _, live)| !live));
+
+    // The file comes back before the pass locks the versions.
+    restore(&app, &request("/docs/a.md", first)).await;
+    let ids: Vec<i64> = candidates.iter().map(|(id, _, _)| *id).collect();
+    let no_locked_nodes: Vec<uuid::Uuid> = Vec::new();
+    let held: Vec<i64> = sqlx::query_scalar(LOCK_VERSIONS_SQL)
+        .bind(tenant)
+        .bind(&ids)
+        .bind(&no_locked_nodes)
+        .fetch_all(&mut *pass)
+        .await
+        .unwrap();
+    assert!(
+        held.is_empty(),
+        "a file that exists again needs its node lock first"
+    );
+    pass.rollback().await.unwrap();
+
+    let removed = expire(&app).await;
+    assert_eq!(
+        removed.removed, 2,
+        "the next pass takes them under the node lock"
+    );
+    assert_eq!(kinds(&versions_at(&app, "/docs/a.md").await), ["restore"]);
+    assert_eq!(body(&app, "/docs/a.md").await, b"one");
+}
+
+#[tokio::test]
+async fn a_restore_with_the_live_hash_makes_no_version() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let first = latest(&app).await;
+    next_minute(&app).await;
+    seed(&app, "/docs/a.md", "two").await;
+    next_minute(&app).await;
+    seed(&app, "/docs/a.md", "one").await;
+    let before = versions_at(&app, "/docs/a.md").await.len();
+
+    restore(&app, &request("/docs/a.md", first)).await;
+    assert_eq!(versions_at(&app, "/docs/a.md").await.len(), before);
+    assert_eq!(body(&app, "/docs/a.md").await, b"one");
+}
+
+#[tokio::test]
+async fn restore_needs_fs_versions_fs_write_and_read_on_the_source() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "one").await;
+    app.restrict("/secret", "bob").await;
+    seed(&app, "/secret/s.md", "hidden").await;
+    app.db_make_carrier("/ro", &[("user", "alice", true, false)])
+        .await;
+    let first = latest(&app).await;
+
+    for scope in [
+        "fs:read fs:write",
+        "fs:read fs:versions",
+        "fs:read fs:history fs:write",
+    ] {
+        let actor = app.user("alice").scope(scope);
+        let refused = post(&actor, &request("/docs/a.md", first)).await;
+        assert_refused(refused, 403, ErrorCode::Forbidden).await;
+    }
+    let alice = app.user("alice").scope(RESTORER);
+    let mut hidden = request("/secret/s.md", first);
+    hidden.to = Some(p("/docs/s.md"));
+    assert_refused(post(&alice, &hidden).await, 404, ErrorCode::NotFound).await;
+
+    let mut read_only = request("/docs/a.md", first);
+    read_only.to = Some(p("/ro/a.md"));
+    let refused = post(&alice, &read_only).await.status();
+    let put = alice.put_text("/ro/a.md", "x").await.status();
+    assert!(refused.is_client_error());
+    assert_eq!(refused, put, "a restore needs write access as a write does");
+
+    let answer = post(&alice, &request("/docs/a.md", first)).await;
+    assert_eq!(answer.status(), 200);
+    invariant::check(&app, None).await;
+}
+
+#[tokio::test]
+async fn nothing_at_that_moment_is_not_found() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    let before = latest(&app).await;
+    seed(&app, "/docs/a.md", "one").await;
+
+    let refused = post(&app.root(), &request("/docs/a.md", before)).await;
+    let error = assert_refused(refused, 404, ErrorCode::NotFound).await;
+    assert!(
+        error.message.contains("at that moment"),
+        "{}",
+        error.message
+    );
+    let never = post(&app.root(), &request("/docs/never.md", latest(&app).await)).await;
+    assert_refused(never, 404, ErrorCode::NotFound).await;
+    invariant::check(&app, None).await;
+}

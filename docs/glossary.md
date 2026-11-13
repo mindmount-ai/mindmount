@@ -100,7 +100,10 @@ English. A new internal term is added here first.
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
-- **Restore**: bringing back a file's earlier content as a new version.
+- **Restore**: writing a file's or folder's content as it was at a moment back as new
+  versions (`POST /v1/restore`); it never rewrites history, so a restore can be undone. A
+  restored file reuses the version's S3 key or copies its inline bytes, so no S3 call runs. A
+  deleted file comes back with its own node id (an undelete), and its history continues.
 - **Resumed version**: an ended version made current again when history turns back on for
   its file and nothing changed the file since; no baseline is needed then.
 - **Save**: the mount sending a file's written data to the server. It happens on `close`

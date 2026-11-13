@@ -652,7 +652,13 @@ upload) or its inline bytes, copied in the write transaction. Restored inline co
 inline whatever the current inline limit, so a restore never calls S3. That transaction locks the source
 version `FOR SHARE` and re-reads it (gone: `not_found`), and takes the key lock before it adds
 the reference (section 3, "Concurrency on shared keys"). So no S3 call runs for a restore. A
-restore with the live file's hash makes no version.
+restore with the live file's hash makes no version. A file at the destination that is not the
+source file is the taken path; the source file itself is written in place. An undeleted file's
+version number restarts above every one it had (one more than its newest change id, which
+bounds them), so an `ETag` from before its delete never names it. For a file,
+`if_unchanged_since` refuses with `version_conflict` when any change at the destination path
+has a larger id. The `restore` change's context names the source file and version
+(`source_node_id`, `source_change_id`). A restore takes no `Idempotency-Key`.
 
 **Folder.** One transaction, all or nothing, under an exclusive path lock on the folder and
 shared locks on its ancestors (as a folder move). The restore compares the view at `at` with

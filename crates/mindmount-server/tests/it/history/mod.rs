@@ -8,6 +8,7 @@ mod folders;
 pub(crate) mod invariant;
 mod moves;
 pub(crate) mod policy;
+mod restore;
 pub(crate) mod write;
 
 use crate::common;

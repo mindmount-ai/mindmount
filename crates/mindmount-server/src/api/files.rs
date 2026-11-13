@@ -43,7 +43,8 @@ use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::settings;
 use crate::store::versions;
 use crate::store::write::{
-    BufferedCommit, WriteKind, WriteOutcome, WriteRequest, commit_buffered_write, commit_write,
+    BufferedCommit, WriteContent, WriteKind, WriteOutcome, WriteRequest, commit_buffered_write,
+    commit_write,
 };
 use crate::tenancy::EffectiveSettings;
 
@@ -133,12 +134,13 @@ impl WriteFields {
     fn into_request<'a>(self, path: &'a FsPath, content: &'a Ingested) -> WriteRequest<'a> {
         WriteRequest {
             path,
-            content,
+            content: WriteContent::Ingested(content),
             media_type: self.media_type,
             metadata: self.metadata,
             external_key: self.external_key,
             precondition: self.precondition,
             kind: self.kind,
+            reinsert_node: None,
         }
     }
 

@@ -1,18 +1,23 @@
 use axum::Json;
 use axum::extract::State;
-use mindmount_proto::api::{ChangesResponse, VersionsResponse};
+use mindmount_proto::api::{ChangesResponse, RestoreRequest, RestoreResponse, VersionsResponse};
 use mindmount_proto::types::ChangeOp;
 use mindmount_proto::wire::{ChangesQuery, VersionsQuery};
 
-use super::extract::{ApiQuery, HistoryScope, Tenant, parse_query_path};
+use super::extract::{
+    ApiJson, ApiQuery, HistoryScope, Mutation, RestoreMutation, Tenant, parse_query_path,
+};
 use crate::app::AppState;
 use crate::config::bounded;
 use crate::error::{AppError, AppResult};
-use crate::openapi::error_responses::{BadRequest, Forbidden, NotFound};
-use crate::openapi::params::QueryPath;
+use crate::openapi::error_responses::{
+    BadRequest, Conflict, Forbidden, NotFound, PreconditionFailed, Unavailable,
+};
+use crate::openapi::params::{ContextHeader, QueryPath};
 use crate::store::history::{
     ChangesFilter, VersionsFilter, VersionsOf, list_changes, list_versions,
 };
+use crate::store::restore::restore;
 
 const DEFAULT_CHANGES_LIMIT: usize = 100;
 const MAX_CHANGES_LIMIT: usize = 1_000;
@@ -65,4 +70,19 @@ pub async fn versions_handler(
         limit: bounded(query.limit, DEFAULT_VERSIONS_LIMIT, MAX_VERSIONS_LIMIT),
     };
     Ok(Json(list_versions(&state, tenant, &caller, &filter).await?))
+}
+
+#[utoipa::path(
+    post, path = "/v1/restore",
+    params(ContextHeader),
+    request_body = mindmount_proto::api::RestoreRequest,
+    responses((status = 200, body = mindmount_proto::api::RestoreResponse), BadRequest, Forbidden, NotFound, Conflict, PreconditionFailed, Unavailable),
+    tag = "history"
+)]
+pub async fn restore_handler(
+    State(state): State<AppState>,
+    RestoreMutation(Mutation(op)): RestoreMutation,
+    ApiJson(body): ApiJson<RestoreRequest>,
+) -> AppResult<Json<RestoreResponse>> {
+    Ok(Json(restore(&state, &op, &body).await?))
 }

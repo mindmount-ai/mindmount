@@ -26,6 +26,7 @@ pub mod object_queue;
 pub mod operation;
 pub mod preconditions;
 pub mod resolver;
+pub mod restore;
 pub mod search;
 pub mod settings;
 pub mod stat;

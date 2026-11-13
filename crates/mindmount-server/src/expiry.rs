@@ -45,9 +45,15 @@ pub const LOCK_NODES_SQL: &str = "SELECT id FROM nodes
 
 /// Locks the versions of a batch that are still expired; a row a writer or a restore holds
 /// (`FOR SHARE`) is skipped. Re-checked under the lock: a window grown meanwhile keeps it.
-pub const LOCK_VERSIONS_SQL: &str = "SELECT change_id FROM versions
-     WHERE tenant_id = $1 AND change_id = ANY($2::bigint[]) AND expires_at < now()
-     FOR UPDATE SKIP LOCKED";
+/// A version is taken only under its file's node lock (its node is in `$3`, the nodes this
+/// pass locked) or while its file is gone: a deleted file read as gone may have come back
+/// since (a restore reinserts it with its old id), and then waits for the next pass, which
+/// locks its node first.
+pub const LOCK_VERSIONS_SQL: &str = "SELECT v.change_id FROM versions v
+     WHERE v.tenant_id = $1 AND v.change_id = ANY($2::bigint[]) AND v.expires_at < now()
+       AND (v.node_id = ANY($3::uuid[])
+            OR NOT EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.id = v.node_id))
+     FOR UPDATE OF v SKIP LOCKED";
 
 /// The tenant's history size for the gauges, in one aggregate: off the request path, at the
 /// maintenance interval.
@@ -96,8 +102,9 @@ pub async fn run_expiry_pass(state: &AppState, tenant: TenantId) -> AppResult<Ex
 
 /// One batch: reads the oldest expired versions, locks their live files, then the versions
 /// (both `SKIP LOCKED`), and releases the versions it holds (the key locks come last, in
-/// `release`). A version of a deleted file needs no node lock. Returns what it removed and
-/// how many candidates it read.
+/// `release`). A version of a file that is still gone when its row is locked needs no node
+/// lock; one whose file came back meanwhile is left to the next pass (`LOCK_VERSIONS_SQL`).
+/// Returns what it removed and how many candidates it read.
 async fn expire_versions_batch(state: &AppState, tenant: TenantId) -> AppResult<(Released, usize)> {
     let mut tx = state.db.tenant_tx(tenant).await?;
     let candidates: Vec<Candidate> = sqlx::query_as(EXPIRED_VERSIONS_SQL)
@@ -116,7 +123,8 @@ async fn expire_versions_batch(state: &AppState, tenant: TenantId) -> AppResult<
         .filter(|candidate| !candidate.live || locked_nodes.contains(&candidate.node_id))
         .map(|candidate| candidate.change_id)
         .collect();
-    let held = lock_versions(&mut tx, tenant, &removable).await?;
+    let locked_nodes: Vec<NodeId> = locked_nodes.into_iter().collect();
+    let held = lock_versions(&mut tx, tenant, &removable, &locked_nodes).await?;
     let released = release(&mut tx, tenant, &held, delete_grace(&state.config)).await?;
     tx.commit().await?;
     Ok((released, candidates.len()))
@@ -146,11 +154,13 @@ async fn lock_live_nodes(
     Ok(locked.into_iter().collect())
 }
 
-/// The versions of `ids` this transaction now holds, still expired.
+/// The versions of `ids` this transaction now holds, still expired, each of a file in
+/// `locked_nodes` or of one that is still gone.
 async fn lock_versions(
     conn: &mut PgConnection,
     tenant: TenantId,
     ids: &[ChangeId],
+    locked_nodes: &[NodeId],
 ) -> AppResult<Vec<ChangeId>> {
     if ids.is_empty() {
         return Ok(Vec::new());
@@ -158,6 +168,7 @@ async fn lock_versions(
     sqlx::query_scalar(LOCK_VERSIONS_SQL)
         .bind(tenant)
         .bind(ids)
+        .bind(locked_nodes)
         .fetch_all(&mut *conn)
         .await
         .db("expiry_lock_versions")

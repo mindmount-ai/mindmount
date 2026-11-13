@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ChangeId, NodeId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::VersionKind;
@@ -506,6 +507,46 @@ pub const RELEASE_VERSIONS_SQL: &str = "WITH removed AS (
          WHERE n.tenant_id = $1 AND n.id = r.node_id AND n.history_change_id = r.change_id
      )
      SELECT object_key, bytes FROM removed";
+
+/// The content a restore writes back: a version's key, or its own inline bytes.
+#[derive(Debug, sqlx::FromRow)]
+pub struct SourceVersion {
+    pub object_key: Option<BlobKey>,
+    pub content: Option<Vec<u8>>,
+    pub content_sha256: Option<Sha256>,
+    pub size_bytes: Option<i64>,
+}
+
+/// Locks a restore's source version `FOR SHARE` and reads its content. Held to the end of
+/// the write, so expiry (`SKIP LOCKED`) skips the row and purge waits for it while the
+/// restore adds its reference to the key.
+pub const LOCK_SOURCE_VERSION_SQL: &str = "SELECT object_key, content, content_sha256, size_bytes
+     FROM versions WHERE tenant_id = $1 AND change_id = $2 AND kind <> 'delete'
+     FOR SHARE";
+
+/// The version `change_id` as a restore writes it back, locked `FOR SHARE` until the
+/// transaction ends. Run after the destination's node row lock (the lock order). A version
+/// removed meanwhile (expiry or purge committed first) answers `not_found`.
+pub async fn lock_source(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    change_id: ChangeId,
+) -> AppResult<SourceVersion> {
+    let source: Option<SourceVersion> = sqlx::query_as(LOCK_SOURCE_VERSION_SQL)
+        .bind(tenant)
+        .bind(change_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .db("lock_source_version")?;
+    source
+        .filter(|version| version.content_sha256.is_some() && version.size_bytes.is_some())
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotFound,
+                "the version to restore is gone (its window passed or it was purged)",
+            )
+        })
+}
 
 /// A version's own inline bytes, by its start change.
 pub const READ_VERSION_CONTENT_SQL: &str =
