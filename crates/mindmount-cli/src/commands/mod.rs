@@ -47,9 +47,7 @@ impl ApiCommand {
             Self::File(_) | Self::Search(_) | Self::History(_) => Ok(()),
         }
     }
-}
 
-impl ApiCommand {
     /// Only `diff` separates "different" (exit 1) from "failed" (exit 2).
     pub fn uses_diff_exit_codes(&self) -> bool {
         matches!(self, Self::History(HistoryCommand::Diff { .. }))

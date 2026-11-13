@@ -8,7 +8,6 @@ use mindmount_proto::api::{
 use mindmount_proto::error::ErrorCode;
 use mindmount_proto::ids::{ChangeId, ETag};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::types::NodeKind;
 use mindmount_proto::wire::At;
 use serde::Serialize;
 
@@ -120,26 +119,31 @@ async fn history(
             .await
         {
             Ok(versions) => return printer.print(&versions),
-            Err(error)
-                if matches!(
-                    error.code(),
-                    Some(ErrorCode::NotFound | ErrorCode::IsADirectory)
-                ) => {}
+            Err(error) if is_not_a_file(&error) => {}
             Err(error) => return Err(error.into()),
         }
     }
-    printer.print(&client.changes(path, recursive, Some(limit)).await?)
+    let log = client.changes(path, recursive, Some(limit)).await?;
+    if log.changes.is_empty() && log.next_cursor.is_none() {
+        eprintln!("no history for {}", Escaped(path.as_str()));
+    }
+    printer.print(&log)
 }
 
+/// A file is read first: a folder has no history of its own to stat (an anchor under an
+/// unversioned parent has no folder row), so a path that is no file then is listed.
 async fn show(client: &Client, printer: &Printer, path: &FsPath, at: At) -> anyhow::Result<()> {
-    if client.stat_at(path, at).await?.kind == NodeKind::Dir {
-        let entries = client.list_all_at(path, at).await?;
-        return printer.print(&PastListResponse {
-            entries,
-            next_cursor: None,
-        });
-    }
-    let bytes = client.get_file_at(path, at).await?;
+    let bytes = match client.get_file_at(path, at).await {
+        Ok(bytes) => bytes,
+        Err(error) if is_not_a_file(&error) => {
+            let entries = client.list_all_at(path, at).await?;
+            return printer.print(&PastListResponse {
+                entries,
+                next_cursor: None,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
     if printer.is_json() {
         return printer.print_json(&CatFile::new(path.clone(), None, None, &bytes));
     }
@@ -148,6 +152,13 @@ async fn show(client: &Client, printer: &Printer, path: &FsPath, at: At) -> anyh
         .write_all(&bytes)
         .map_err(stdout_error)?;
     Ok(())
+}
+
+fn is_not_a_file(error: &mindmount_client::ClientError) -> bool {
+    matches!(
+        error.code(),
+        Some(ErrorCode::NotFound | ErrorCode::IsADirectory)
+    )
 }
 
 async fn diff(

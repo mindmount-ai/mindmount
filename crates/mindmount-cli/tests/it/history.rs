@@ -106,6 +106,14 @@ async fn show_prints_a_file_and_lists_a_folder_at_a_moment() {
             .stdout,
         "two\n"
     );
+    // The anchor itself has no folder row; it is listed all the same.
+    assert_eq!(
+        fs.run(&["show", "/w", "--at", &ids[0]])
+            .await
+            .assert_success()
+            .stdout,
+        "file\t4\ta.md\n"
+    );
     put(&fs, "/w/d/n.md", b"nine\n").await;
     let created = change_ids(&fs, "/w/d/n.md").await;
     put(&fs, "/w/d/later.md", b"x").await;

@@ -384,6 +384,10 @@ impl Text for TenantSettings {
 #[cfg(test)]
 mod tests {
     use mindmount_proto::types::EntryMeta;
+    use serde_json::json;
+
+    use super::*;
+    use crate::output::tests::{ID_1, assert_json_round_trip, entry_wire};
 
     #[test]
     fn only_a_yes_confirms_a_purge() {
@@ -401,10 +405,6 @@ mod tests {
             );
         }
     }
-    use serde_json::json;
-
-    use super::*;
-    use crate::output::tests::{ID_1, assert_json_round_trip, entry_wire};
 
     #[test]
     fn link_action_states_the_ln_rule_once() {
