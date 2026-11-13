@@ -1,5 +1,7 @@
 use crate::common;
 use crate::common::TestApp;
+use crate::faults::{DEADLOCK, Fault};
+use crate::history::invariant;
 
 use mindmount_proto::api::LookupRequest;
 use mindmount_proto::error::ErrorCode;
@@ -41,6 +43,65 @@ async fn only_a_cancelled_statement_is_marked_as_a_timeout() {
         assert_eq!(marked, sqlstate == "57014", "{sqlstate}");
     }
     assert!(!AppError::from(sqlx::Error::PoolTimedOut).is_statement_timeout());
+}
+
+/// Only a deadlock and a serialization failure end a transaction that, run again from its
+/// start, can succeed; the locked writes run again on these two alone.
+#[tokio::test]
+async fn only_a_deadlock_or_a_serialization_failure_is_a_transaction_conflict() {
+    let pool = common::app_pool().await;
+    for sqlstate in RETRYABLE_SQLSTATES {
+        let error = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DO $$ BEGIN RAISE EXCEPTION 'raised by test' USING ERRCODE = '{sqlstate}'; END $$"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap_err();
+        let conflict = AppError::from(error).is_transaction_conflict();
+        assert_eq!(
+            conflict,
+            ["40P01", "40001"].contains(&sqlstate),
+            "{sqlstate}"
+        );
+    }
+    assert!(!AppError::from(sqlx::Error::PoolTimedOut).is_transaction_conflict());
+}
+
+/// A write whose transaction the database ends in a deadlock runs again in a fresh
+/// transaction, and the caller sees only the success.
+#[tokio::test]
+async fn a_deadlocked_write_runs_again_and_succeeds() {
+    let app = TestApp::spawn().await;
+    let fault = Fault::install(&app, "nodes", "INSERT", DEADLOCK, 2).await;
+
+    let response = app.root().put_text("/f.md", "body").await;
+    let fired = fault.fired(&app).await;
+    fault.remove(&app).await;
+    assert_eq!(response.status(), 201, "{}", response.text().await.unwrap());
+    assert_eq!(
+        fired, 3,
+        "two deadlocked attempts, then the one that committed"
+    );
+    invariant::check(&app, None).await;
+    let read = app.root().get_file("/f.md").await;
+    assert_eq!(read.text().await.unwrap(), "body");
+}
+
+/// A write that deadlocks on every attempt stops after the attempt limit and answers
+/// `unavailable` with a retry hint; nothing was written.
+#[tokio::test]
+async fn a_write_that_keeps_deadlocking_answers_unavailable() {
+    let app = TestApp::spawn().await;
+    let fault = Fault::install(&app, "nodes", "INSERT", DEADLOCK, u32::MAX).await;
+
+    let response = app.root().put_text("/f.md", "body").await;
+    let fired = fault.fired(&app).await;
+    fault.remove(&app).await;
+    assert_eq!(response.status(), 503);
+    assert!(response.headers().contains_key("retry-after"));
+    assert_eq!(fired, 3, "the attempt limit");
+    invariant::check(&app, None).await;
+    assert_eq!(app.root().get_file("/f.md").await.status(), 404);
 }
 
 #[tokio::test]

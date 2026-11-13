@@ -20,6 +20,7 @@ mod concurrency;
 mod db;
 mod edit;
 mod errors;
+mod faults;
 mod files_delete;
 mod files_read;
 mod files_write;

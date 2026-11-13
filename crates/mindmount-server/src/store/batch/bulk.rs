@@ -142,6 +142,8 @@ struct BulkWrite<'o> {
 /// Writes the checked items under one savepoint. If a statement fails (a race the checks
 /// could not see, such as an external key another writer took meanwhile), the savepoint is
 /// rolled back and each item runs alone through the single-file code, its error its result.
+/// A deadlock or a serialization failure ends the batch instead: `with_locked_retry` runs
+/// the whole batch again in a fresh transaction.
 async fn write_or_fall_back(
     conn: &mut PgConnection,
     state: &AppState,
@@ -159,6 +161,10 @@ async fn write_or_fall_back(
         Ok(done) => {
             savepoint.commit().await?;
             Ok(done.into_iter().map(Ok).collect())
+        }
+        Err(error) if error.is_transaction_conflict() => {
+            savepoint.rollback().await?;
+            Err(error)
         }
         Err(error) => {
             savepoint.rollback().await?;

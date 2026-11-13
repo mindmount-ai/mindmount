@@ -10,11 +10,15 @@ use mindmount_proto::api::MoveRequest;
 use mindmount_server::expiry::{ExpiryPass, run_expiry_pass};
 use mindmount_server::jobs::run_for_tenant;
 
+use mindmount_proto::wire::IDEMPOTENCY_KEY_HEADER;
+use reqwest::Method;
+
 use super::invariant;
 use super::policy::{folder_rows, history_on, version_count};
 use super::write::{contents, delete, kinds, large, pointer, seed, versions_at};
 use crate::blobs::{object_key, queued};
-use crate::common::{TestApp, clock, p};
+use crate::common::{Actor, TestApp, clock, count, p};
+use crate::faults::Fault;
 
 const DAY_MINUTES: i64 = 24 * 60;
 /// How long a pass may take while a writer holds rows: it skips them, never waits.
@@ -355,4 +359,57 @@ async fn the_gauges_report_versions_and_bytes_per_tenant() {
         Some(0.0),
         "each tenant has its own series"
     );
+}
+
+/// SQLSTATE `raise_exception`: an error no retry fixes.
+const RAISED: &str = "P0001";
+
+/// A failed expiry pass does not skip the idempotency-key prune: the tenant's run answers
+/// the expiry's error, and the old keys are gone all the same.
+#[tokio::test]
+async fn a_failed_expiry_still_prunes_the_idempotency_keys() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 1).await;
+    seed(&app, "/docs/a.md", "one").await;
+    seed(&app, "/docs/a.md", "two").await;
+    let keyed = app
+        .root()
+        .request(Method::PUT, &Actor::file_url("/k.md"))
+        .header(IDEMPOTENCY_KEY_HEADER, uuid::Uuid::new_v4().to_string())
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert!(keyed.status().is_success(), "{}", keyed.status());
+    invariant::check(&app, None).await;
+    age_days(&app, 2).await;
+    app.owner_sql(
+        "UPDATE idempotency_keys SET created_at = now() - interval '2 days' WHERE tenant_id = $1",
+    )
+    .await;
+    let versions = version_count(&app).await;
+
+    let fault = Fault::install(&app, "versions", "DELETE", RAISED, u32::MAX).await;
+    let tenant = app.tenant_id().await;
+    let ran = run_for_tenant(&app.state, tenant).await;
+    fault.remove(&app).await;
+    invariant::check(&app, None).await;
+
+    let error = ran.expect_err("the expiry's error");
+    assert!(
+        error.report().contains("raised by test"),
+        "{}",
+        error.report()
+    );
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM idempotency_keys").await,
+        0,
+        "the prune ran"
+    );
+    assert_eq!(
+        version_count(&app).await,
+        versions,
+        "the expiry removed nothing"
+    );
+    assert_eq!(expire(&app).await.removed, 1, "the next pass removes it");
 }

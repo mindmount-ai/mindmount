@@ -212,23 +212,30 @@ pub(crate) async fn list_tenants(state: &AppState) -> AppResult<Vec<TenantId>> {
 }
 
 /// The tenant's history expiry pass (which also sets its history gauges), then the
-/// idempotency-key prune.
+/// idempotency-key prune. Both always run: a failed expiry must not leave the keys to grow.
+/// Each failure is logged; the first one is returned.
 #[tracing::instrument(skip_all, fields(%tenant))]
 pub async fn run_for_tenant(state: &AppState, tenant: TenantId) -> AppResult<()> {
-    let expired = run_expiry_pass(state, tenant).await?;
-    if expired != ExpiryPass::default() {
-        tracing::info!(
+    let expiry = run_expiry_pass(state, tenant).await;
+    match &expiry {
+        Ok(expired) if *expired != ExpiryPass::default() => tracing::info!(
             versions = expired.removed,
             folder_rows = expired.folder_rows,
             bytes_queued = expired.bytes_queued,
             "history expiry"
-        );
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error.report(), "history expiry failed"),
     }
     let retention = state.config.jobs.idempotency_retention;
-    let keys = prune_idempotency_keys(state, tenant, retention).await?;
-    if keys > 0 {
-        tracing::info!(keys, "background jobs");
+    let prune = prune_idempotency_keys(state, tenant, retention).await;
+    match &prune {
+        Ok(keys) if *keys > 0 => tracing::info!(keys, "background jobs"),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error.report(), "idempotency-key prune failed"),
     }
+    expiry?;
+    prune?;
     Ok(())
 }
 

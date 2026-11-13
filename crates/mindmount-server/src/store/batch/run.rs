@@ -178,6 +178,12 @@ fn follow_mode(item: &BatchItem) -> FollowFinal {
 /// key: one result per item, an item's error its result. An item that failed to resolve
 /// keeps that error. The outer error is a failure of the transaction itself, which ends the
 /// batch.
+///
+/// The single-file code takes its row locks item by item, in list order, not in the one
+/// sorted pass of the bulk run, so two batches (or a batch and a restore, a purge or a
+/// history change) can deadlock here. An item's deadlock or serialization failure is
+/// therefore the outer error, not the item's: it ends the batch, and `with_locked_retry`
+/// runs the whole batch again in a fresh transaction.
 pub(super) async fn run_one_by_one(
     conn: &mut PgConnection,
     state: &AppState,
@@ -233,10 +239,20 @@ pub(super) async fn run_one_by_one(
                 .await
             }
         };
-        match outcome {
-            Ok(_) => savepoint.commit().await?,
-            Err(_) => savepoint.rollback().await?,
-        }
+        let outcome = match outcome {
+            Ok(done) => {
+                savepoint.commit().await?;
+                Ok(done)
+            }
+            Err(error) if error.is_transaction_conflict() => {
+                savepoint.rollback().await?;
+                return Err(error);
+            }
+            Err(error) => {
+                savepoint.rollback().await?;
+                Err(error)
+            }
+        };
         results.push(outcome);
     }
     Ok(results)

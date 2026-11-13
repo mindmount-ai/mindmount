@@ -216,6 +216,17 @@ impl AppError {
         self.statement_timeout
     }
 
+    /// The database ended the transaction in a deadlock or a serialization failure: the whole
+    /// transaction, run again from its start, can succeed.
+    pub fn is_transaction_conflict(&self) -> bool {
+        std::iter::successors(self.source(), |&error| error.source())
+            .filter_map(|error| error.downcast_ref::<sqlx::Error>())
+            .any(|error| {
+                sqlstate(error)
+                    .is_some_and(|code| TRANSACTION_CONFLICT_SQLSTATES.contains(&code.as_str()))
+            })
+    }
+
     /// The message the client sees: an internal error's own message stays in the logs.
     fn public_message(&self) -> String {
         if self.code == ErrorCode::Internal {
@@ -337,9 +348,18 @@ const DEFAULT_DB_OPERATION: &str = "database";
 /// SQLSTATE of a statement cancelled by `statement_timeout`.
 const STATEMENT_TIMEOUT_SQLSTATE: &str = "57014";
 
+/// Deadlock and serialization failure: the database rolled the transaction back, and the same
+/// transaction can succeed when run again.
+const TRANSACTION_CONFLICT_SQLSTATES: [&str; 2] = ["40P01", "40001"];
+
 /// Deadlock, serialization failure, lock not available, query cancelled: the same request
 /// can succeed when retried.
-const RETRYABLE_SQLSTATES: [&str; 4] = ["40P01", "40001", "55P03", STATEMENT_TIMEOUT_SQLSTATE];
+const RETRYABLE_SQLSTATES: [&str; 4] = [
+    TRANSACTION_CONFLICT_SQLSTATES[0],
+    TRANSACTION_CONFLICT_SQLSTATES[1],
+    "55P03",
+    STATEMENT_TIMEOUT_SQLSTATE,
+];
 
 /// SQLSTATEs of a connection that is gone: terminated by an administrator, crashed, not yet
 /// accepting connections, or a connection exception (08000 general, 08003 does not exist,
