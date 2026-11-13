@@ -7,12 +7,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use mindmount_proto::path::FsPath;
 use uuid::Uuid;
 
-use crate::common::{self, TestApp};
+use reqwest::Method;
 
-/// What a test knows the past held, to check reads through `?at=` (from the read-past code
-/// on). Empty until then: no read is checked.
+use crate::common::{self, Actor, TestApp};
+
+/// What a test knows the past held: for a path and a moment (a change id), the bytes a read
+/// `?at=` returns, or nothing (a moment the model marks as ended answers `not_found`).
 #[derive(Debug, Default)]
-pub(crate) struct Model;
+pub(crate) struct Model {
+    reads: Vec<(String, i64, Option<Vec<u8>>)>,
+}
+
+impl Model {
+    /// A read of `path` at `change` returns `bytes`.
+    pub(crate) fn holds(&mut self, path: &str, change: i64, bytes: impl AsRef<[u8]>) {
+        self.reads
+            .push((path.to_owned(), change, Some(bytes.as_ref().to_vec())));
+    }
+
+    /// A read of `path` at `change` answers `not_found`: nothing was there, or its state ended.
+    pub(crate) fn ended(&mut self, path: &str, change: i64) {
+        self.reads.push((path.to_owned(), change, None));
+    }
+}
 
 /// Every rule of the content invariant:
 /// - every version still in its window, except a delete version, has its own content;
@@ -23,14 +40,41 @@ pub(crate) struct Model;
 ///   has not ended, and every version that has not ended is named by its live file's pointer
 ///   (a delete or a later change always ends it);
 /// - every live folder whose parent is versioned now has one open folder row, newer than any
-///   ended row of its path, and a folder with no entry left there has no open row.
-pub(crate) async fn check(app: &TestApp, _model: Option<&Model>) {
+///   ended row of its path, and a folder with no entry left there has no open row;
+/// - every read `?at=` the model knows answers as the model says.
+pub(crate) async fn check(app: &TestApp, model: Option<&Model>) {
     every_version_in_its_window_has_content(app).await;
     common::bucket::assert_every_object_has_one_owner(app).await;
     let state = State::read(app).await;
     every_versioned_file_points_at_its_current_version(&state);
     every_current_version_is_its_files_newest(&state);
     every_folder_with_a_versioned_parent_has_its_rows(&state);
+    if let Some(model) = model {
+        every_known_read_answers_as_the_model_says(app, model).await;
+    }
+}
+
+/// Each read the model knows, as root: the model's bytes, or `not_found`.
+async fn every_known_read_answers_as_the_model_says(app: &TestApp, model: &Model) {
+    for (path, change, expected) in &model.reads {
+        let response = app
+            .root()
+            .request(Method::GET, &Actor::file_url(path))
+            .query(&[("at", change.to_string())])
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = response.bytes().await.unwrap();
+        match expected {
+            Some(bytes) => assert_eq!(
+                (status, body.as_ref()),
+                (200, bytes.as_slice()),
+                "{path} at {change}"
+            ),
+            None => assert_eq!(status, 404, "{path} at {change}: {body:?}"),
+        }
+    }
 }
 
 async fn every_version_in_its_window_has_content(app: &TestApp) {

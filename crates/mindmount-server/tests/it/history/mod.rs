@@ -2,6 +2,7 @@
 //! against the content invariant (`invariant::check`) after every step.
 
 mod access;
+mod at;
 mod expiry;
 mod folders;
 pub(crate) mod invariant;

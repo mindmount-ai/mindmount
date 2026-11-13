@@ -128,9 +128,20 @@ impl CarrierId {
 #[serde(transparent)]
 pub struct ETag(String);
 
+/// How many hex digits of a version's content hash its tag carries.
+const VERSION_TAG_HASH_DIGITS: usize = 8;
+
 impl ETag {
     pub fn current(node_id: NodeId, version: Version) -> Self {
         Self(format!("\"{node_id}:{version}\""))
+    }
+
+    /// The tag of a version of a file read at a moment: `"<node>:c<change>:<hash prefix>"`.
+    /// The version's start change names it, and the first 8 hex digits of its content's hash
+    /// tell its contents apart, since a merge into the version replaces them.
+    pub fn version(node_id: NodeId, change_id: ChangeId, sha_hex: &str) -> Self {
+        let prefix = sha_hex.get(..VERSION_TAG_HASH_DIGITS).unwrap_or(sha_hex);
+        Self(format!("\"{node_id}:c{change_id}:{prefix}\""))
     }
 
     pub fn as_str(&self) -> &str {
@@ -203,6 +214,14 @@ mod tests {
     fn a_carrier_is_the_same_node() {
         assert_eq!(node().as_carrier().node(), node());
         assert_eq!(Uuid::from(node().as_carrier()), Uuid::from(node()));
+    }
+
+    #[test]
+    fn a_version_tag_names_the_change_and_the_hash_prefix() {
+        let id = node();
+        let tag = ETag::version(id, ChangeId::new(12), "abcdef0123456789");
+        assert_eq!(tag.as_str(), format!("\"{id}:c12:abcdef01\""));
+        assert_eq!(tag.current_version(), None, "not a current-version tag");
     }
 
     #[test]

@@ -651,6 +651,56 @@ pub struct VersionsResponse {
     pub next_cursor: Option<ChangeId>,
 }
 
+/// An entry as it was at a moment (`stat` and `list` with `at`): a file through the version
+/// that answers for that moment (its start change, op, actor, size and hash), or a folder,
+/// whose version fields are `null`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PastEntry {
+    pub path: FsPath,
+    pub kind: NodeKind,
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<uuid::Uuid>))]
+    pub node_id: Option<NodeId>,
+    /// The change that started the version.
+    #[cfg_attr(feature = "openapi", schema(value_type = Option<i64>))]
+    pub change_id: Option<ChangeId>,
+    pub version_kind: Option<VersionKind>,
+    /// The version's last merged save.
+    pub updated_at: Option<DateTime<Utc>>,
+    pub actor: Option<String>,
+    pub op: Option<ChangeOp>,
+    pub size_bytes: Option<i64>,
+    /// Lowercase hex.
+    pub content_sha256: Option<String>,
+}
+
+impl PastEntry {
+    pub fn folder(path: FsPath) -> Self {
+        Self {
+            path,
+            kind: NodeKind::Dir,
+            node_id: None,
+            change_id: None,
+            version_kind: None,
+            updated_at: None,
+            actor: None,
+            op: None,
+            size_bytes: None,
+            content_sha256: None,
+        }
+    }
+}
+
+/// One page of a point-in-time view: the files and folders directly in a folder at a moment,
+/// by name. `next_cursor` is passed back as `cursor`; a page may be short while it is set
+/// (the server stopped scanning), and only `None` means the view is done.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PastListResponse {
+    pub entries: Vec<PastEntry>,
+    pub next_cursor: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
 

@@ -16,13 +16,19 @@ use mindmount_server::expiry::{
 };
 use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
 use mindmount_server::store::anchors::LIST_ANCHORS_SQL;
+use mindmount_server::store::at::{
+    CHAIN_ANCHORS_SQL, FILE_AT_SQL, FOLDER_AT_SQL, LATER_START_BELOW_SQL, MOMENT_TIME_SQL,
+    PAST_FILES_SQL, PAST_FOLDERS_SQL,
+};
 use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folder_versions::{REMOVE_EXPIRED_FOLDERS_SQL, UPDATE_FOLDERS_SQL};
 use mindmount_server::store::folders::LINKS_INTO_SUBTREE_SQL;
-use mindmount_server::store::history::CHANGES_SQL;
+use mindmount_server::store::history::{
+    CHANGES_SQL, DELETE_CARRIERS_SQL, LIVE_CARRIERS_SQL, VERSION_PATHS_SQL, VERSIONS_SQL,
+};
 use mindmount_server::store::history_policy::POLICIES_ABOVE_SQL;
 use mindmount_server::store::idempotency::{RECALL_KEYS_SQL, RECALL_SQL, REMEMBER_KEYS_SQL};
 use mindmount_server::store::ids::TenantId;
@@ -37,7 +43,7 @@ use mindmount_server::store::object_queue::{
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
-use mindmount_server::store::versions::RELEASE_VERSIONS_SQL;
+use mindmount_server::store::versions::{READ_VERSION_CONTENT_SQL, RELEASE_VERSIONS_SQL};
 use serde_json::Value;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
@@ -371,6 +377,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     let seeded = seeded().await;
     a_deep_writes_folder_statement_is_index_only(&seeded).await;
     expiry_pass_uses_the_expiry_index(&seeded).await;
+    reads_of_the_past_read_only_what_they_answer(&seeded).await;
     let (tenant, doc) = (seeded.tenant, seeded.doc);
     let mut planner = Planner::open(&seeded).await;
     let folder = FsPath::parse("/kb/f7").unwrap();
@@ -902,5 +909,211 @@ async fn expiry_pass_uses_the_expiry_index(seeded: &Seeded) {
                 .bind(101_i64)
         })
         .await;
+    planner.assert_indexed();
+}
+
+/// Versions and folder rows deep under `/docs/sub/`, against a few direct children of `/docs`.
+const DEEP_VERSIONS: i64 = 50_000;
+const DEEP_VERSION_FOLDERS: i64 = 500;
+const DIRECT_FILES: i64 = 20;
+/// Change ids of the seeded history, past every change the base seed made.
+const PAST_CHANGES: i64 = 10_000_000;
+/// How many rows a scan of `/docs`'s direct children may expect: its direct files' versions
+/// and folder rows, never the subtree's 50,000.
+const DIRECT_CHILD_ROWS: f64 = 1_000.0;
+/// Partition index names: `versions_pN_tenant_id_parent_path_path_change_id_idx` and the like.
+const PARENT_INDEX: &str = "_tenant_id_parent_path_path_change_id_idx";
+const PATH_INDEX: &str = "_tenant_id_path_change_id_idx";
+const NODE_INDEX: &str = "_tenant_id_node_id_change_id_idx";
+
+/// The scans of an index of `table` whose name ends with `suffix`, with their estimated rows.
+fn index_scans(plan: &Value, table: &str, suffix: &str, found: &mut Vec<f64>) {
+    match plan {
+        Value::Object(node) => {
+            let index = node.get("Index Name").and_then(Value::as_str).unwrap_or("");
+            let of_table = index
+                .strip_prefix(table)
+                .is_some_and(|rest| rest.starts_with("_p"));
+            if of_table && index.ends_with(suffix) {
+                found.push(node.get("Plan Rows").and_then(Value::as_f64).unwrap_or(0.0));
+            }
+            node.values()
+                .for_each(|value| index_scans(value, table, suffix, found));
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|value| index_scans(value, table, suffix, found)),
+        _ => {}
+    }
+}
+
+/// Asserts `plan` scans `table` through the index ending with `suffix`, and, when `bound` is
+/// given, that no such scan expects more rows than it.
+fn assert_scans(label: &str, plan: &Value, table: &str, suffix: &str, bound: Option<f64>) {
+    let mut rows = Vec::new();
+    index_scans(plan, table, suffix, &mut rows);
+    assert!(
+        !rows.is_empty(),
+        "{label} does not use {table}{suffix}:\n{plan:#}"
+    );
+    if let Some(bound) = bound {
+        assert!(
+            rows.iter().all(|estimate| *estimate <= bound),
+            "{label} expects {rows:?} rows from {table}{suffix}, over {bound}:\n{plan:#}"
+        );
+    }
+}
+
+/// Reads of the past (spec 8) on a folder with a deep history: a file at a moment reads its
+/// path's versions (`versions_path`); a point-in-time view of `/docs` reads only its direct
+/// children, through `versions_parent` and `folder_versions_parent`, with the visibility
+/// filter, never the 50,000 versions and the folder rows under `/docs/sub/`; the version list
+/// reads one file's versions (`versions_node`). Run inside
+/// `hot_queries_use_indexes_as_the_rls_role`, on its seeded data.
+async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
+    let app = &seeded.app;
+    app.owner_sql(&format!(
+        "INSERT INTO versions (tenant_id, change_id, node_id, path, parent_path, kind, content,
+                               content_sha256, size_bytes, window_days, policy_node_id,
+                               updated_at)
+         SELECT $1, {PAST_CHANGES} + i, gen_random_uuid(),
+                '/docs/sub/d' || (i % {DEEP_VERSION_FOLDERS}) || '/f' || i || '.md',
+                '/docs/sub/d' || (i % {DEEP_VERSION_FOLDERS}), 'create', 'x'::bytea,
+                sha256('x'::bytea), 1, 30, gen_random_uuid(), now()
+         FROM generate_series(1, {DEEP_VERSIONS}) i
+         UNION ALL
+         SELECT $1, {PAST_CHANGES} + {DEEP_VERSIONS} + i, gen_random_uuid(),
+                '/docs/a' || i || '.md', '/docs', 'create', 'x'::bytea, sha256('x'::bytea), 1,
+                30, gen_random_uuid(), now()
+         FROM generate_series(1, {DIRECT_FILES}) i"
+    ))
+    .await;
+    app.owner_sql(&format!(
+        "INSERT INTO folder_versions (tenant_id, path, parent_path, change_id, window_days,
+                                      policy_node_id)
+         SELECT $1, '/docs/sub/d' || j, '/docs/sub', {PAST_CHANGES} + j, 30, gen_random_uuid()
+         FROM generate_series(0, {DEEP_VERSION_FOLDERS} - 1) j
+         UNION ALL
+         SELECT $1, '/docs/sub/d' || (j % {DEEP_VERSION_FOLDERS}) || '/e' || j,
+                '/docs/sub/d' || (j % {DEEP_VERSION_FOLDERS}), {PAST_CHANGES} + j, 30,
+                gen_random_uuid()
+         FROM generate_series(1, {DEEP_FOLDERS}) j
+         UNION ALL
+         SELECT $1, '/docs/sub', '/docs', {PAST_CHANGES}, 30, gen_random_uuid()"
+    ))
+    .await;
+    app.owner_raw("ANALYZE versions; ANALYZE folder_versions;")
+        .await;
+    let tenant = seeded.tenant;
+    let readable = Some(vec![seeded.root]);
+    let moment = PAST_CHANGES + DEEP_VERSIONS + DIRECT_FILES;
+    let docs = FsPath::parse("/docs").unwrap();
+    let docs_path = docs.as_str().to_owned();
+    let after = docs.child_prefix();
+    let (lower, upper) = docs.descendant_bounds();
+    let mut planner = Planner::open(seeded).await;
+
+    let file_at = planner
+        .check("file at a moment", FILE_AT_SQL, |q| {
+            q.bind(tenant).bind("/docs/a7.md").bind(moment)
+        })
+        .await;
+    for plan in &file_at {
+        assert_scans("file at a moment", plan, "versions", PATH_INDEX, None);
+        assert_scans("file at a moment", plan, "versions", NODE_INDEX, None);
+    }
+    let files = planner
+        .check("point-in-time view: files", PAST_FILES_SQL, |q| {
+            q.bind(tenant)
+                .bind(docs_path.clone())
+                .bind(moment)
+                .bind(after.clone())
+                .bind(PAGE)
+                .bind(readable.clone())
+        })
+        .await;
+    let folders = planner
+        .check("point-in-time view: folders", PAST_FOLDERS_SQL, |q| {
+            q.bind(tenant)
+                .bind(docs_path.clone())
+                .bind(moment)
+                .bind(after.clone())
+                .bind(PAGE)
+                .bind(readable.clone())
+                .bind(seeded.root)
+        })
+        .await;
+    // The custom plan knows the folder and estimates its direct children; a generic plan
+    // guesses a row count for any folder, so only the index is asserted there.
+    for (index, plan) in files.iter().enumerate() {
+        let bound = (index == 0).then_some(DIRECT_CHILD_ROWS);
+        assert_scans("view: files", plan, "versions", PARENT_INDEX, bound);
+    }
+    for (index, plan) in folders.iter().enumerate() {
+        let bound = (index == 0).then_some(DIRECT_CHILD_ROWS);
+        assert_scans(
+            "view: folders",
+            plan,
+            "folder_versions",
+            PARENT_INDEX,
+            bound,
+        );
+    }
+    planner
+        .check("folder at a moment", FOLDER_AT_SQL, |q| {
+            q.bind(tenant).bind("/docs").bind("/docs/sub").bind(moment)
+        })
+        .await;
+    planner
+        .check("moment time", MOMENT_TIME_SQL, |q| {
+            q.bind(tenant).bind(moment)
+        })
+        .await;
+    planner
+        .check("anchors on a chain", CHAIN_ANCHORS_SQL, |q| {
+            q.bind(tenant)
+                .bind(vec!["/".to_owned(), "/docs".to_owned()])
+        })
+        .await;
+    planner
+        .check("history starts below", LATER_START_BELOW_SQL, |q| {
+            q.bind(tenant)
+                .bind(lower.clone())
+                .bind(upper.clone())
+                .bind(Some(Utc::now()))
+        })
+        .await;
+    planner
+        .check("version content", READ_VERSION_CONTENT_SQL, |q| {
+            q.bind(tenant).bind(moment)
+        })
+        .await;
+    planner
+        .check("live carriers", LIVE_CARRIERS_SQL, |q| {
+            q.bind(tenant).bind(vec![seeded.doc])
+        })
+        .await;
+    planner
+        .check("delete carriers", DELETE_CARRIERS_SQL, |q| {
+            q.bind(tenant).bind(vec![seeded.doc])
+        })
+        .await;
+    planner
+        .check("version paths", VERSION_PATHS_SQL, |q| {
+            q.bind(tenant).bind(seeded.doc)
+        })
+        .await;
+    let list = planner
+        .check("version list", VERSIONS_SQL, |q| {
+            q.bind(tenant)
+                .bind(seeded.doc)
+                .bind(Option::<Vec<String>>::None)
+                .bind(Option::<i64>::None)
+                .bind(PAGE)
+        })
+        .await;
+    for plan in &list {
+        assert_scans("version list", plan, "versions", NODE_INDEX, None);
+    }
     planner.assert_indexed();
 }

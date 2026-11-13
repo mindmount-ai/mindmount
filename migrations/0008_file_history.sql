@@ -60,6 +60,9 @@ ALTER TABLE nodes
 
 -- Whether any node still references a key, when a reference goes.
 CREATE INDEX nodes_object_key ON nodes (tenant_id, object_key) WHERE object_key IS NOT NULL;
+-- The anchors whose history is on, for a point-in-time view's check of the history starts
+-- below its folder.
+CREATE INDEX nodes_history_on ON nodes (tenant_id, path) WHERE history IS TRUE;
 
 ALTER TABLE changes
     DROP CONSTRAINT changes_op_check,

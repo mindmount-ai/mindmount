@@ -5,9 +5,9 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use futures::{Stream, StreamExt, TryStreamExt};
-use mindmount_proto::ids::{ETag, NodeId, Version};
+use mindmount_proto::ids::{ChangeId, ETag, NodeId, Version};
 use mindmount_proto::path::FsPath;
-use mindmount_proto::wire::{EXTERNAL_KEY_HEADER, METADATA_HEADER};
+use mindmount_proto::wire::{At, EXTERNAL_KEY_HEADER, METADATA_HEADER};
 use serde::Deserialize;
 use sqlx::{PgConnection, Postgres, Transaction};
 
@@ -26,19 +26,22 @@ use crate::error::{AppError, AppResult};
 use crate::header_text::text_header;
 use crate::ingest::{IngestLimits, Ingested, Stored, ingest, interrupted};
 use crate::openapi::error_responses::{
-    BadRequest, Conflict, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
+    BadRequest, Conflict, Forbidden, NotFound, PayloadTooLarge, PreconditionFailed, Unavailable,
 };
 use crate::openapi::params::{ContextHeader, FilePath, IdempotencyHeader};
 use crate::store::access::{Access, Need};
+use crate::store::at::{self as past, VersionRow};
 use crate::store::external_key::validate_external_key;
 use crate::store::files::{InlineContent, delete_file, read_inline_content};
 use crate::store::idempotency::KeyedOperation;
 use crate::store::ids::{Sha256, TenantId};
+use crate::store::media::guess_media_type;
 use crate::store::node::NodeRow;
 use crate::store::operation::Operation;
 use crate::store::preconditions::Precondition;
 use crate::store::resolver::{FollowFinal, Resolved, resolve};
 use crate::store::settings;
+use crate::store::versions;
 use crate::store::write::{
     BufferedCommit, WriteKind, WriteOutcome, WriteRequest, commit_buffered_write, commit_write,
 };
@@ -306,9 +309,11 @@ pub enum Redirect {
     Direct,
 }
 
+/// The query of a file read: how to deliver it, and the moment to read it at.
 #[derive(Deserialize, Default)]
 pub struct ReadQuery {
     pub redirect: Option<Redirect>,
+    pub at: Option<At>,
 }
 
 /// How a read is asked for, apart from what it reads.
@@ -316,6 +321,7 @@ struct ReadOptions<'a> {
     headers: &'a HeaderMap,
     redirect: Option<Redirect>,
     want_body: bool,
+    at: Option<At>,
 }
 
 enum Payload {
@@ -334,13 +340,13 @@ enum FileRead {
 }
 
 struct FileContent {
-    node: NodeRow,
+    media_type: Option<String>,
     payload: Payload,
     /// Bytes in the representation served: the inline content's own length, or the recorded
     /// size for a blob. Headers and ranges use this, never a separately read value.
     size: u64,
     range: Option<ByteRange>,
-    /// The file's `ETag::current`.
+    /// The file's `ETag::current`, or a version's `ETag::version`.
     etag: ETag,
 }
 
@@ -350,6 +356,8 @@ enum StoredBody {
     Inline(NodeId),
     /// The S3 object of the file's content.
     Blob(BlobKey),
+    /// A version's own inline bytes, by its start change.
+    VersionInline(ChangeId),
 }
 
 /// What a read serves, known before any content loads, so a conditional request loads none.
@@ -377,6 +385,28 @@ impl ContentSource {
     }
 }
 
+impl ContentSource {
+    /// A version's own content: its inline bytes or its key, tagged so that a merge into the
+    /// version (new content, new hash) changes the tag.
+    fn from_version(version: &VersionRow) -> Self {
+        let sha_hex = version
+            .content_sha256
+            .map(|sha| sha.to_hex())
+            .unwrap_or_default();
+        Self {
+            etag: ETag::version(version.node_id, version.change_id, &sha_hex),
+            recorded_size: version
+                .size_bytes
+                .and_then(|size| u64::try_from(size).ok())
+                .unwrap_or(0),
+            body: match &version.object_key {
+                None => StoredBody::VersionInline(version.change_id),
+                Some(key) => StoredBody::Blob(key.clone()),
+            },
+        }
+    }
+}
+
 /// The body to serve for the object `key`: the object, or a presigned URL when asked for one.
 async fn blob_payload(
     state: &AppState,
@@ -391,20 +421,38 @@ async fn blob_payload(
 }
 
 /// Runs in one read-only snapshot (`tenant_read_tx`), so the version, size and content all
-/// describe the same write even while another request overwrites the file.
+/// describe the same write even while another request overwrites the file. With `at`, reads
+/// the file that was at the path then (spec 8), which needs `fs:versions`.
 async fn read_file(
     state: &AppState,
     tenant: &Tenant,
     path: &FsPath,
     options: &ReadOptions<'_>,
 ) -> AppResult<FileRead> {
+    if options.at.is_some() {
+        tenant.caller.require_versions()?;
+    }
     let (mut tx, resolved, mut access) =
         resolve_in_read_tx(state, tenant.id, &tenant.caller, path).await?;
-    let (node, _) = access
-        .check_existing_file(&mut tx, &resolved, Need::Read)
-        .await?;
-    let source = ContentSource::from_node(node);
-    let read = build_read(state, &mut tx, tenant.id, node.clone(), source, options).await?;
+    let (source, media_type) = match options.at {
+        None => {
+            let (node, _) = access
+                .check_existing_file(&mut tx, &resolved, Need::Read)
+                .await?;
+            (ContentSource::from_node(node), node.media_type.clone())
+        }
+        Some(at) => {
+            access.check_route(&mut tx, &resolved).await?;
+            let readable = access.readable(&mut tx).await?;
+            let n = past::resolve(&mut tx, tenant.id, at).await?;
+            let version = past::file_at(&mut tx, tenant.id, &resolved, n, &readable).await?;
+            (
+                ContentSource::from_version(&version),
+                guess_media_type(&version.path),
+            )
+        }
+    };
+    let read = build_read(state, &mut tx, tenant.id, media_type, source, options).await?;
     tx.rollback().await?;
     Ok(read)
 }
@@ -414,7 +462,7 @@ async fn build_read(
     state: &AppState,
     conn: &mut PgConnection,
     tenant: TenantId,
-    node: NodeRow,
+    media_type: Option<String>,
     source: ContentSource,
     options: &ReadOptions<'_>,
 ) -> AppResult<FileRead> {
@@ -434,7 +482,7 @@ async fn build_read(
     };
     let range = byte_range(options.headers, size);
     Ok(FileRead::Content(Box::new(FileContent {
-        node,
+        media_type,
         payload,
         size,
         range,
@@ -457,6 +505,9 @@ async fn load_payload(
                 .await?
                 .into_bytes(),
         ),
+        StoredBody::VersionInline(change_id) => {
+            Bytes::from(versions::read_inline_content(conn, tenant, change_id).await?)
+        }
         StoredBody::Blob(key) => {
             let payload = blob_payload(state, key, redirect).await?;
             return Ok((payload, recorded_size));
@@ -478,11 +529,7 @@ fn file_headers(response: &mut Response, content: &FileContent) {
     set(
         headers,
         header::CONTENT_TYPE,
-        content
-            .node
-            .media_type
-            .as_deref()
-            .unwrap_or(DEFAULT_MEDIA_TYPE),
+        content.media_type.as_deref().unwrap_or(DEFAULT_MEDIA_TYPE),
     );
     set(headers, header::ACCEPT_RANGES, "bytes");
     match content.range {
@@ -547,8 +594,8 @@ fn headers_response(mut content: FileContent) -> Response {
 
 #[utoipa::path(
     get, path = "/v1/files/{path}",
-    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
-    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
+    params(FilePath, ("redirect" = Option<String>, Query, description = "`presigned` for a short-lived S3 URL"), ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: read the file that was at the path then (needs fs:versions)"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    responses((status = 200, description = "File content"), (status = 206, description = "The requested range"), (status = 302, description = "Redirect to a presigned URL"), (status = 304, description = "Not modified"), BadRequest, Forbidden, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn get_file(
@@ -562,6 +609,7 @@ pub async fn get_file(
         headers: &headers,
         redirect: query.redirect,
         want_body: true,
+        at: query.at,
     };
     match read_file(&state, &tenant, &path, &options).await? {
         FileRead::Content(content) => body_response(&state, *content).await,
@@ -571,7 +619,7 @@ pub async fn get_file(
 
 #[utoipa::path(
     head, path = "/v1/files/{path}",
-    params(FilePath, ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
+    params(FilePath, ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: the file that was at the path then (needs fs:versions)"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
     responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
     tag = "files"
 )]
@@ -586,6 +634,7 @@ pub async fn head_file(
         headers: &headers,
         redirect: query.redirect,
         want_body: false,
+        at: query.at,
     };
     match read_file(&state, &tenant, &path, &options).await? {
         FileRead::Content(content) => Ok(headers_response(*content)),

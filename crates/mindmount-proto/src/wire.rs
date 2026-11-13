@@ -6,8 +6,11 @@
 //! so an invalid `?path=` reaches the handler and answers `invalid_path` as JSON, where axum
 //! would reject the whole query with plain text.
 
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ids::{ChangeId, NodeId};
 use crate::path::FsPath;
@@ -51,16 +54,71 @@ pub mod routes {
     pub const LOOKUP: &str = "/v1/lookup";
 }
 
+/// A moment in a tenant's past (`?at=`): a change id, or a time, which means the last change
+/// made at or before it. From there, change ids order everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    Change(ChangeId),
+    Time(DateTime<Utc>),
+}
+
+/// `at` is neither a change id nor an RFC 3339 time.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("at must be a change id or an RFC 3339 time, got {0:?}")]
+pub struct InvalidAt(String);
+
+impl FromStr for At {
+    type Err = InvalidAt;
+
+    /// All digits: a change id. Anything else: an RFC 3339 time.
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let invalid = || InvalidAt(raw.to_owned());
+        if !raw.is_empty() && raw.bytes().all(|byte| byte.is_ascii_digit()) {
+            let id = raw.parse::<i64>().map_err(|_| invalid())?;
+            return Ok(Self::Change(ChangeId::new(id)));
+        }
+        DateTime::parse_from_rfc3339(raw)
+            .map(|time| Self::Time(time.with_timezone(&Utc)))
+            .map_err(|_| invalid())
+    }
+}
+
+impl fmt::Display for At {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Change(id) => write!(f, "{id}"),
+            Self::Time(time) => f.write_str(&time.to_rfc3339_opts(SecondsFormat::AutoSi, true)),
+        }
+    }
+}
+
+impl Serialize for At {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for At {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// `GET /v1/stat`; with `at`, the entry as it was then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatQuery<P = FsPath> {
     pub path: P,
+    pub at: Option<At>,
 }
 
+/// `GET /v1/list`; with `at`, the point-in-time view of the folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListQuery<P = FsPath> {
     pub path: P,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
+    pub at: Option<At>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,8 +197,11 @@ mod tests {
         let cases = [
             (
                 "stat",
-                encoded(StatQuery { path: path("/a b") }),
-                "path=%2Fa+b",
+                encoded(StatQuery {
+                    path: path("/a b"),
+                    at: Some(At::Change(ChangeId::new(9))),
+                }),
+                "path=%2Fa+b&at=9",
             ),
             ("path", encoded(PathQuery { path: path("/a") }), "path=%2Fa"),
             (
@@ -158,8 +219,9 @@ mod tests {
                     path: path("/a"),
                     cursor: Some("c1".into()),
                     limit: Some(5),
+                    at: Some(At::Time(at("2026-01-02T03:04:05Z"))),
                 }),
-                "path=%2Fa&cursor=c1&limit=5",
+                "path=%2Fa&cursor=c1&limit=5&at=2026-01-02T03%3A04%3A05Z",
             ),
             (
                 "list without its options",
@@ -167,6 +229,7 @@ mod tests {
                     path: path("/a"),
                     cursor: None,
                     limit: None,
+                    at: None,
                 }),
                 "path=%2Fa",
             ),
@@ -227,5 +290,32 @@ mod tests {
             serde_urlencoded::to_string(query).unwrap(),
             "path=%2Fa&recursive=false&since=2026-01-02T03%3A04%3A05Z&until=2026-01-02T03%3A04%3A06.500Z&op=delete"
         );
+    }
+
+    #[test]
+    fn at_is_a_change_id_when_all_digits_else_a_time() {
+        assert_eq!("42".parse(), Ok(At::Change(ChangeId::new(42))));
+        assert_eq!(
+            "2026-11-13T10:00:00+02:00".parse(),
+            Ok(At::Time(at("2026-11-13T08:00:00Z")))
+        );
+        for bad in [
+            "",
+            "-1",
+            "4 2",
+            "yesterday",
+            "2026-11-13",
+            "99999999999999999999",
+        ] {
+            assert!(bad.parse::<At>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn at_round_trips_through_its_text() {
+        for raw in ["7", "2026-01-02T03:04:05.250Z"] {
+            let parsed: At = raw.parse().unwrap();
+            assert_eq!(parsed.to_string(), raw);
+        }
     }
 }

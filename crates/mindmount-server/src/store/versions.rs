@@ -507,6 +507,28 @@ pub const RELEASE_VERSIONS_SQL: &str = "WITH removed AS (
      )
      SELECT object_key, bytes FROM removed";
 
+/// A version's own inline bytes, by its start change.
+pub const READ_VERSION_CONTENT_SQL: &str =
+    "SELECT content FROM versions WHERE tenant_id = $1 AND change_id = $2";
+
+/// The inline bytes a version holds, for a read at a moment. A version whose content is in S3
+/// is read through its key instead.
+pub async fn read_inline_content(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    change_id: ChangeId,
+) -> AppResult<Vec<u8>> {
+    let content: Option<Option<Vec<u8>>> = sqlx::query_scalar(READ_VERSION_CONTENT_SQL)
+        .bind(tenant)
+        .bind(change_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .db("read_version_content")?;
+    content
+        .flatten()
+        .ok_or_else(|| AppError::internal("version row has no content in Postgres"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

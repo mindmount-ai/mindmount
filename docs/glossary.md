@@ -94,6 +94,9 @@ English. A new internal term is added here first.
 - **Pending upload**: an S3 upload in progress, registered (the `object_uploads` table)
   before its first byte, so an upload whose write never commits is found and deleted
   without listing the bucket.
+- **Point-in-time view**: a folder as it was at a change or a time (`list?at=`), one level:
+  the files and folders directly in it then. It is refused where history did not cover that
+  moment (before a history start under it, or after history was turned off there).
 - **Read rule**: how the server finds a file's bytes: `content_bytes` if set, else the
   blob at `object_key`, else `content_text`. So `content_text` is the file's content only when the other
   two are empty; otherwise it is searchable text only.
