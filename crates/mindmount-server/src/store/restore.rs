@@ -12,7 +12,7 @@ use sqlx::PgConnection;
 
 mod folder;
 
-pub use folder::restore_folder;
+pub use folder::{FOLDER_CHANGED_SINCE_SQL, restore_folder};
 
 use super::access::{Access, check_requested_path};
 use super::at::{self, VersionRow};

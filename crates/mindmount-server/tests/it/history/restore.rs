@@ -27,6 +27,7 @@ use super::policy::{history_off, history_on};
 use super::write::{delete, kinds, large, pointer, same_minute, seed, versions_at};
 use crate::blobs::{object_key, queued};
 use crate::common::{self, Actor, TestApp, assert_refused, bucket, clock, p, stored_content};
+use crate::folders::delete_folder;
 
 const DAY_MINUTES: i64 = 24 * 60;
 /// How long a test waits for a request or a pass it expects to finish.
@@ -961,8 +962,11 @@ async fn a_link_anchor_folder_or_unversioned_file_on_a_needed_path_refuses_the_w
         delete(&app, &format!("/docs/{name}.md")).await;
     }
     app.link("/docs/a.md", "/x.md", false).await;
+    invariant::check(&app, None).await;
     app.anchor("/docs/b.md").await;
+    invariant::check(&app, None).await;
     app.link("/docs/c.md/inner", "/x.md", false).await;
+    invariant::check(&app, None).await;
     history_off(&app, "/docs/raw").await;
     seed(&app, "/docs/raw/d.md", "d2").await;
     seed(&app, "/docs/hid.md", "secret").await;
@@ -1098,8 +1102,11 @@ async fn links_and_anchors_are_never_touched() {
     assert!(removed.status().is_success(), "{}", removed.status());
     invariant::check(&app, None).await;
     app.link("/docs/l", "/x.md", false).await;
+    invariant::check(&app, None).await;
     app.anchor("/docs/anchored").await;
+    invariant::check(&app, None).await;
     app.restrict("/docs/team", "alice").await;
+    invariant::check(&app, None).await;
     seed(&app, "/docs/n.md", "n").await;
 
     let answer = restore(&app, &request("/docs", then)).await;
@@ -1110,4 +1117,163 @@ async fn links_and_anchors_are_never_touched() {
     }
     missing(&app, "/docs/old").await;
     assert_eq!(body(&app, "/docs/a.md").await, b"a");
+}
+
+#[tokio::test]
+async fn a_file_with_incoming_links_refuses_the_restore() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "a").await;
+    let then = latest(&app).await;
+    seed(&app, "/docs/new.md", "new").await;
+    app.link("/pub/l", "/docs/new.md", false).await;
+    invariant::check(&app, None).await;
+    app.restrict("/secret", "bob").await;
+    invariant::check(&app, None).await;
+    app.link("/secret/l2", "/docs/new.md", false).await;
+    invariant::check(&app, None).await;
+
+    let alice = app.user("alice").scope(RESTORER);
+    let error = assert_refused(
+        post(&alice, &request("/docs", then)).await,
+        409,
+        ErrorCode::AlreadyExists,
+    )
+    .await;
+    invariant::check(&app, None).await;
+    assert!(error.message.contains("/pub/l"), "{}", error.message);
+    assert!(!error.message.contains("secret"), "{}", error.message);
+    assert!(
+        error.message.contains("remove or retarget"),
+        "{}",
+        error.message
+    );
+    assert_eq!(body(&app, "/docs/new.md").await, b"new");
+    for link in ["/pub/l", "/secret/l2"] {
+        assert_eq!(app.root().stat(link).await.status(), 200, "{link}");
+    }
+}
+
+#[tokio::test]
+async fn a_live_file_without_a_version_then_is_not_a_folder() {
+    let app = TestApp::spawn().await;
+    seed(&app, "/plain/f.md", "one").await;
+    let then = latest(&app).await;
+    seed(&app, "/plain/f.md", "two").await;
+    refused(
+        &app,
+        &request("/plain/f.md", then),
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+}
+
+/// A restricted folder whose last file moved out to an open folder and whose anchor was then
+/// deleted: the folder is gone, ended with a carrier no node has, so only admins see it and
+/// get the file back there. A gone folder whose recorded carrier still exists returns its
+/// file to whoever reads that carrier.
+#[tokio::test]
+async fn a_gone_folder_hides_its_files_from_all_but_whoever_reads_its_carrier() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    app.restrict("/docs/team", "bob").await;
+    invariant::check(&app, None).await;
+    seed(&app, "/docs/team/plan.md", "plan").await;
+    app.restrict("/docs/open", "bob").await;
+    invariant::check(&app, None).await;
+    seed(&app, "/docs/open/sub/f.md", "f").await;
+    seed(&app, "/docs/a.md", "a").await;
+    let then = latest(&app).await;
+    move_file(&app, "/docs/team/plan.md", "/pub/plan.md").await;
+    let removed = delete_folder(app.root(), "/docs/team").await;
+    assert_eq!(removed.status(), 200);
+    invariant::check(&app, None).await;
+    move_file(&app, "/docs/open/sub/f.md", "/pub/f.md").await;
+    delete(&app, "/docs/a.md").await;
+
+    let alice = app.user("alice").scope(RESTORER);
+    let answer = post(&alice, &request("/docs", then)).await;
+    assert_eq!(answer.status(), 200);
+    let answer: RestoreResponse = answer.json().await.unwrap();
+    invariant::check(&app, None).await;
+    assert_eq!(
+        answer.returned,
+        paths(&["/docs/a.md"]),
+        "nothing of team or open"
+    );
+    missing(&app, "/docs/team/plan.md").await;
+    missing(&app, "/docs/open/sub/f.md").await;
+
+    let bob = app.user("bob").scope(RESTORER);
+    let answer = post(&bob, &request("/docs", then)).await;
+    assert_eq!(answer.status(), 200);
+    let answer: RestoreResponse = answer.json().await.unwrap();
+    invariant::check(&app, None).await;
+    assert_eq!(
+        answer.returned,
+        paths(&["/docs/open/sub/f.md"]),
+        "bob reads open's carrier, not team's gone one"
+    );
+
+    let answer = restore(&app, &request("/docs", then)).await;
+    assert_eq!(answer.returned, paths(&["/docs/team/plan.md"]));
+    assert_eq!(body(&app, "/docs/team/plan.md").await, b"plan");
+    assert_eq!(body(&app, "/pub/plan.md").await, b"plan", "a copy");
+}
+
+#[tokio::test]
+async fn a_file_or_link_above_a_needed_path_inside_the_folder_takes_it() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/x.md", "x").await;
+    seed(&app, "/docs/d/x.md", "dx").await;
+    seed(&app, "/docs/raw/e/y.md", "y").await;
+    let then = latest(&app).await;
+    delete(&app, "/docs/d/x.md").await;
+    delete(&app, "/docs/raw/e/y.md").await;
+    app.link("/docs/d", "/x.md", false).await;
+    invariant::check(&app, None).await;
+    history_off(&app, "/docs/raw").await;
+    invariant::check(&app, None).await;
+    seed(&app, "/docs/raw/e", "a file now").await;
+
+    let message = refused(&app, &request("/docs", then), 409, ErrorCode::AlreadyExists).await;
+    for named in ["/docs/d/x.md", "/docs/raw/e/y.md"] {
+        assert!(message.contains(named), "{named}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_needs_write_access_on_every_carrier_it_touches() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    app.db_make_carrier("/docs/ro", &[("user", "alice", true, false)])
+        .await;
+    invariant::check(&app, None).await;
+    seed(&app, "/docs/ro/f.md", "f").await;
+    seed(&app, "/docs/a.md", "a").await;
+    let then = latest(&app).await;
+    delete(&app, "/docs/ro/f.md").await;
+    seed(&app, "/docs/a.md", "a2").await;
+
+    let alice = app.user("alice").scope(RESTORER);
+    let refused_write = post(&alice, &request("/docs", then)).await;
+    assert_refused(refused_write, 403, ErrorCode::Forbidden).await;
+    invariant::check(&app, None).await;
+    assert_eq!(body(&app, "/docs/a.md").await, b"a2", "all or nothing");
+}
+
+#[tokio::test]
+async fn if_unchanged_since_sees_a_move_out_of_the_folder() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    seed(&app, "/docs/a.md", "a").await;
+    let then = latest(&app).await;
+    move_file(&app, "/docs/a.md", "/out/a.md").await;
+
+    let mut guarded = request("/docs", then);
+    guarded.if_unchanged_since = Some(ChangeId::new(then));
+    refused(&app, &guarded, 412, ErrorCode::VersionConflict).await;
+    missing(&app, "/docs/a.md").await;
 }

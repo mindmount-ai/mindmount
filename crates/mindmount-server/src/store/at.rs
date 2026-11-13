@@ -264,11 +264,12 @@ FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS f(path, parent, l
 pub async fn view_all(
     conn: &mut PgConnection,
     tenant: TenantId,
-    folder: &FsPath,
+    resolved: &Resolved,
     n: ChangeId,
     readable: &Readable,
     max_files: usize,
 ) -> AppResult<Vec<ViewFile>> {
+    let folder = &resolved.physical;
     let (lower, upper) = folder.descendant_bounds();
     let files: Vec<ViewFile> = sqlx::query_as(VIEW_ALL_SQL)
         .bind(tenant)
@@ -280,8 +281,10 @@ pub async fn view_all(
         .await
         .db("view_all")?;
     if files.len() > max_files {
+        // No count: it would include files the caller may not see.
         return Err(AppError::too_large(format!(
-            "{folder} held more than {max_files} files then; restore each subfolder on its own"
+            "{} held too many files then for one restore; restore each subfolder on its own",
+            resolved.requested
         )));
     }
     let ids: Vec<NodeId> = files.iter().map(|file| file.node_id).collect();

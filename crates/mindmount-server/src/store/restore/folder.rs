@@ -44,7 +44,7 @@ use crate::store::write::{
 /// What one folder restore may hold in its transaction.
 #[derive(Debug, Clone, Copy)]
 struct FolderLimits {
-    /// Files written, returned and deleted (`limits.max_restore_files`).
+    /// Files written, returned and deleted (`limits.history.max_restore_files`).
     max_files: usize,
     /// Files in the view, and nodes under the folder now (`limits.max_subtree_nodes`).
     max_nodes: usize,
@@ -109,21 +109,16 @@ async fn restore_locked(
     // Nothing there now and no folder row then: nothing to restore, before any refusal of
     // the moment.
     let was_folder = at::folder_at(conn, tenant, &folder.physical, n).await?;
-    let is_folder =
-        folder.node.is_some() || has_descendants(conn, tenant, &folder.physical).await?;
+    // A file at the path now that no version answers for then is not a folder.
+    let is_folder = match &folder.node {
+        Some(node) => node.kind == NodeKind::Dir,
+        None => has_descendants(conn, tenant, &folder.physical).await?,
+    };
     if (!was_folder && !is_folder) || !at::folder_shown(conn, tenant, folder, &readable).await? {
         return Err(no_history(shown));
     }
     at::check_view_period(conn, tenant, folder, n, &readable).await?;
-    let view = at::view_all(
-        conn,
-        tenant,
-        &folder.physical,
-        n,
-        &readable,
-        limits.max_nodes,
-    )
-    .await?;
+    let view = at::view_all(conn, tenant, folder, n, &readable, limits.max_nodes).await?;
     if view.is_empty() && !was_folder {
         return Err(no_history(shown));
     }
@@ -139,11 +134,12 @@ async fn restore_locked(
             "{shown} changed after change {since}"
         )));
     }
-    let live = live_below(conn, tenant, &folder.physical, limits.max_nodes).await?;
-    let plan = Plan::new(op, folder, &view, &live, &readable)?;
-    plan.check_size(limits.max_files)?;
+    let live = live_below(conn, tenant, folder, limits.max_nodes).await?;
+    let (plan, taken) = Plan::new(op, folder, &view, &live, &readable)?;
     plan.check_writable(conn, op, &mut access).await?;
-    plan.run(conn, op, delete_grace).await
+    taken.refuse()?;
+    plan.check_size(limits.max_files)?;
+    plan.run(conn, op, &readable, delete_grace).await
 }
 
 /// What the restore does, decided from the view and the folder now before any lock beyond
@@ -161,18 +157,18 @@ struct Plan<'a> {
 }
 
 impl<'a> Plan<'a> {
-    /// Compares the view with the folder now. A path the view needs that holds a link, an
-    /// anchor, a file it may not replace (in a folder not versioned now, or one the caller
-    /// cannot see), that has an entry below it that stays, or that lies under a file or a
-    /// link that stays, refuses the whole restore (`already_exists`), naming only the paths
-    /// whose occupant the caller sees.
+    /// Compares the view with the folder now, with the paths the view needs that are taken:
+    /// those that hold a link, an anchor, a file it may not replace (in a folder not versioned
+    /// now, or one the caller cannot see), that have an entry below them that stays, or that
+    /// lie under a file or a link that stays. Any of them refuses the whole restore
+    /// (`Taken::refuse`), after the write access check.
     fn new(
         op: &Operation,
         folder: &'a Resolved,
         view: &'a [ViewFile],
         live: &'a [NodeRow],
         readable: &Readable,
-    ) -> AppResult<Self> {
+    ) -> AppResult<(Self, Taken)> {
         let anchors = live
             .iter()
             .filter(|node| node.kind == NodeKind::Dir && node.history.is_set())
@@ -256,14 +252,14 @@ impl<'a> Plan<'a> {
                 .map_or(folder.carrier_id, |node| node.carrier_id);
             returns.push((file, carrier));
         }
-        taken.refuse()?;
-        Ok(Self {
+        let plan = Self {
             folder,
             policies,
             deletes,
             writes,
             returns,
-        })
+        };
+        Ok((plan, taken))
     }
 
     fn touched(&self) -> usize {
@@ -277,8 +273,9 @@ impl<'a> Plan<'a> {
             return Ok(());
         }
         Err(AppError::too_large(format!(
-            "the restore would write, return or delete {touched} files, more than \
-             {max_files}; restore each subfolder on its own"
+            "restoring {} would write, return or delete {touched} files, more than \
+             {max_files}; restore each subfolder on its own",
+            self.folder.requested
         )))
     }
 
@@ -308,11 +305,13 @@ impl<'a> Plan<'a> {
 
     /// Locks, in the lock order, every row, version, folder and key the files need, then
     /// deletes, writes and returns them (none takes a lock again) and updates the folder
-    /// rows once.
+    /// rows once. A file to delete that a link targets refuses the restore: the delete would
+    /// remove the link, and a restore never touches links.
     async fn run(
         self,
         conn: &mut PgConnection,
         op: &Operation,
+        readable: &Readable,
         delete_grace: Duration,
     ) -> AppResult<RestoreResponse> {
         let tenant = op.tenant;
@@ -328,6 +327,7 @@ impl<'a> Plan<'a> {
         row_ids.sort();
         row_ids.dedup();
         let rows = lock_rows(conn, tenant, &row_ids).await?;
+        refuse_incoming_links(conn, op, &deleted, readable).await?;
 
         let sources: Vec<ChangeId> = self
             .writes
@@ -337,7 +337,6 @@ impl<'a> Plan<'a> {
             .collect();
         let reused = lock_source_versions(conn, tenant, &sources).await?;
 
-        let removed_links = links_to(conn, tenant, &deleted).await?;
         let mut affected = AffectedFolders::default();
         let created_or_removed: Vec<&FsPath> = self
             .deletes
@@ -346,10 +345,6 @@ impl<'a> Plan<'a> {
             .chain(self.returns.iter().map(|(file, _)| &file.path))
             .collect();
         affected.add(&self.policies, &created_or_removed);
-        let link_paths: Vec<&FsPath> = removed_links.iter().collect();
-        affected
-            .add_removed_links(conn, tenant, &link_paths)
-            .await?;
         let folders = affected.into_vec();
         let folder_paths: Vec<&FsPath> = folders.iter().map(|folder| &folder.path).collect();
         lock_folders(conn, tenant, &folder_paths).await?;
@@ -510,10 +505,10 @@ impl Taken {
 async fn live_below(
     conn: &mut PgConnection,
     tenant: TenantId,
-    folder: &FsPath,
+    folder: &Resolved,
     max_nodes: usize,
 ) -> AppResult<Vec<NodeRow>> {
-    let (lower, upper) = folder.descendant_bounds();
+    let (lower, upper) = folder.physical.descendant_bounds();
     let rows: Vec<NodeRow> = sqlx::query_as(sqlx::AssertSqlSafe(select_nodes(
         "n.path > $2 AND n.path < $3 ORDER BY n.path LIMIT $4",
     )))
@@ -526,20 +521,22 @@ async fn live_below(
     .db("restore_live_below")?;
     if rows.len() > max_nodes {
         return Err(AppError::too_large(format!(
-            "{folder} holds more than {max_nodes} entries; restore each subfolder on its own"
+            "{} holds more than {max_nodes} entries; restore each subfolder on its own",
+            folder.requested
         )));
     }
     Ok(rows)
 }
 
-/// Whether any change at or under the folder, or away from it (a move out), came after
-/// `$5` (`changes_path`, `changes_old_path`).
-const CHANGED_SINCE_SQL: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM changes WHERE tenant_id = $1 AND ",
+/// The first change after `$5` at or under the folder, or away from it (a move out): a walk
+/// of the change log from `$5` by id (the primary key), filtered by path, so its cost is
+/// bounded by the tenant's changes since then.
+pub const FOLDER_CHANGED_SINCE_SQL: &str = concat!(
+    "SELECT id FROM changes WHERE tenant_id = $1 AND id > $5 AND (",
     in_subtree!("path"),
-    " AND id > $5) OR EXISTS (SELECT 1 FROM changes WHERE tenant_id = $1 AND ",
+    " OR ",
     in_subtree!("old_path"),
-    " AND id > $5)"
+    ") ORDER BY id LIMIT 1"
 );
 
 async fn changed_since(
@@ -549,15 +546,16 @@ async fn changed_since(
     since: ChangeId,
 ) -> AppResult<bool> {
     let (lower, upper) = folder.descendant_bounds();
-    sqlx::query_scalar(CHANGED_SINCE_SQL)
+    let first: Option<ChangeId> = sqlx::query_scalar(FOLDER_CHANGED_SINCE_SQL)
         .bind(tenant)
         .bind(folder.as_str())
         .bind(lower)
         .bind(upper)
         .bind(since)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await
-        .db("restore_folder_changed_since")
+        .db("restore_folder_changed_since")?;
+    Ok(first.is_some())
 }
 
 /// A node row a folder restore locked.
@@ -622,21 +620,45 @@ async fn lock_source_versions(
     Ok(rows.into_iter().filter_map(|(_, key)| key).collect())
 }
 
-/// The paths of the links that target `files`: a file delete removes them (the foreign-key
-/// cascade), and the folders they were the last entry of end.
-async fn links_to(
+/// The links that target `$2`, read after the targets' rows are locked (a new link takes
+/// its target's row `FOR KEY SHARE`, so none can appear meanwhile).
+const LINKS_TO_SQL: &str = "SELECT path, acl_node_id FROM nodes
+     WHERE tenant_id = $1 AND target_id = ANY($2) ORDER BY path";
+
+/// Refuses (`already_exists`) when a link targets a file the restore would delete, naming
+/// only the links the caller sees.
+async fn refuse_incoming_links(
     conn: &mut PgConnection,
-    tenant: TenantId,
+    op: &Operation,
     files: &HashSet<NodeId>,
-) -> AppResult<Vec<FsPath>> {
+    readable: &Readable,
+) -> AppResult<()> {
     if files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let ids: Vec<NodeId> = files.iter().copied().collect();
-    sqlx::query_scalar("SELECT path FROM nodes WHERE tenant_id = $1 AND target_id = ANY($2)")
-        .bind(tenant)
+    let links: Vec<(FsPath, CarrierId)> = sqlx::query_as(LINKS_TO_SQL)
+        .bind(op.tenant)
         .bind(&ids)
         .fetch_all(&mut *conn)
         .await
-        .db("restore_links_to")
+        .db("restore_links_to")?;
+    if links.is_empty() {
+        return Ok(());
+    }
+    const ADVICE: &str = "remove or retarget them first, or restore each subfolder on its own";
+    let named: Vec<&str> = links
+        .iter()
+        .filter(|(path, carrier)| readable.allows(*carrier) && paths_allow(&op.caller, &[path]))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let message = if named.is_empty() {
+        format!("links target files the restore would delete; {ADVICE}")
+    } else {
+        format!(
+            "links target files the restore would delete: {}; {ADVICE}",
+            named.join(", ")
+        )
+    };
+    Err(AppError::new(ErrorCode::AlreadyExists, message))
 }

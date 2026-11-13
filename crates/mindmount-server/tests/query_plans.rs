@@ -41,6 +41,7 @@ use mindmount_server::store::node::{HAS_DESCENDANTS_SQL, nodes_at_paths_sql};
 use mindmount_server::store::object_queue::{
     CLAIM_DUE_DELETES_SQL, DELETE_BATCH, RELEASE_KEYS_SQL, TAKE_STALE_UPLOADS_SQL,
 };
+use mindmount_server::store::restore::FOLDER_CHANGED_SINCE_SQL;
 use mindmount_server::store::search::SCOPES_SQL;
 use mindmount_server::store::search::glob::{BASENAME_PAGE_SQL, RANGE_PAGE_SQL};
 use mindmount_server::store::search::grep::GREP_PAGE_SQL;
@@ -1134,6 +1135,29 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
         assert_scans("whole view", plan, "versions", PATH_INDEX, None);
         assert_scans("whole view", plan, "versions", NODE_INDEX, None);
     }
+    // The tenant's newest changes (the seeded ones, ids far below the versions' ones): the
+    // check walks the change log from the given id, never the folder's whole past.
+    let recent: i64 = sqlx::query_scalar("SELECT max(id) - 10 FROM changes WHERE tenant_id = $1")
+        .bind(tenant)
+        .fetch_one(app.owner_pool().await)
+        .await
+        .unwrap();
+    let changed = planner
+        .check("folder changed since", FOLDER_CHANGED_SINCE_SQL, |q| {
+            q.bind(tenant)
+                .bind(docs_path.clone())
+                .bind(lower.clone())
+                .bind(upper.clone())
+                .bind(recent)
+        })
+        .await;
+    assert_scans(
+        "folder changed since",
+        &changed[0],
+        "changes",
+        "_pkey",
+        None,
+    );
     planner
         .check("carriers of folders", FOLDERS_CARRIERS_SQL, |q| {
             q.bind(tenant)

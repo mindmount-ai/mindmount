@@ -211,7 +211,8 @@ const MIB: usize = 1024 * KIB;
 const GIB: u64 = 1024 * MIB as u64;
 
 /// The `limits` table. Its keys are flat (`limits.list_max`, not `limits.listing.list_max`);
-/// the groups only organise them in code. A field is named after its key, except that a
+/// the groups only organise them in code, except `history`, which is its own table
+/// (`limits.history.max_restore_files`). A field is named after its key, except that a
 /// `Duration` drops the key's unit suffix.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -232,7 +233,6 @@ pub struct Limits {
     pub tenant_defaults: TenantDefaults,
     #[serde(flatten)]
     pub database: DatabaseLimits,
-    #[serde(flatten)]
     pub history: HistoryLimits,
 }
 
@@ -489,7 +489,7 @@ impl SearchLimits {
     }
 }
 
-/// Restoring the past.
+/// Restoring the past: the `limits.history` table.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct HistoryLimits {
@@ -511,7 +511,7 @@ impl Default for HistoryLimits {
 
 impl HistoryLimits {
     fn positive_limits(&self) -> [NamedLimit; 1] {
-        [("max_restore_files", widen(self.max_restore_files))]
+        [("history.max_restore_files", widen(self.max_restore_files))]
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -809,6 +809,11 @@ mod tests {
         }
     }
 
+    /// The env var suffix of a `limits` key: a nested table's dot becomes `__`.
+    fn env_key(key: &str) -> String {
+        key.replace('.', "__").to_uppercase()
+    }
+
     const MINIMAL: &str = r#"
         database_url = "postgres://localhost/mindmount"
         [blobs]
@@ -901,14 +906,14 @@ mod tests {
             "buffered_body_concurrency",
             "buffered_body_wait_secs",
             "max_subtree_nodes",
-            "max_restore_files",
+            "history.max_restore_files",
         ];
         const FIRST_VALUE: usize = 101;
         Jail::expect_with(|jail| {
             jail.create_file("mindmount.toml", MINIMAL)?;
             for (offset, key) in KEYS.iter().enumerate() {
                 let value = FIRST_VALUE + offset;
-                jail.set_env(format!("MINDMOUNT_LIMITS__{}", key.to_uppercase()), value);
+                jail.set_env(format!("MINDMOUNT_LIMITS__{}", env_key(key)), value);
             }
             let limits = Config::load(Some(Path::new("mindmount.toml")))?.limits;
             assert_eq!(limits.upload.max_file_bytes, 101);
@@ -958,7 +963,7 @@ mod tests {
             jail.create_file(
                 "mindmount.toml",
                 &format!(
-                    "{MINIMAL}\n[limits]\nmax_link_hops = 3\nsearch_time_budget_ms = 250\npresign_ttl_secs = 60\ndb_max_connections = 7\n"
+                    "{MINIMAL}\n[limits]\nmax_link_hops = 3\nsearch_time_budget_ms = 250\npresign_ttl_secs = 60\ndb_max_connections = 7\n[limits.history]\nmax_restore_files = 5\n"
                 ),
             )?;
             let limits = Config::load(Some(Path::new("mindmount.toml")))?.limits;
@@ -966,6 +971,7 @@ mod tests {
             assert_eq!(limits.search.search_time_budget, Duration::from_millis(250));
             assert_eq!(limits.upload.presign_ttl, Duration::from_secs(60));
             assert_eq!(limits.database.db_max_connections, 7);
+            assert_eq!(limits.history.max_restore_files, 5);
             Ok(())
         });
     }
@@ -998,12 +1004,12 @@ mod tests {
             "metadata_max_bytes",
             "max_inline_setting",
             "db_max_connections",
-            "max_restore_files",
+            "history.max_restore_files",
         ];
         for limit in POSITIVE {
             Jail::expect_with(|jail| {
                 jail.create_file("mindmount.toml", MINIMAL)?;
-                jail.set_env(format!("MINDMOUNT_LIMITS__{}", limit.to_uppercase()), "0");
+                jail.set_env(format!("MINDMOUNT_LIMITS__{}", env_key(limit)), "0");
                 let error = Config::load(Some(Path::new("mindmount.toml")))
                     .expect_err("a zero limit is rejected");
                 assert!(error.to_string().contains(limit), "{limit}: {error}");

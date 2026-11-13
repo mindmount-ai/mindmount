@@ -738,26 +738,35 @@ does, and updates the folder rows once at the end. No S3 call runs.
 Defaults set when the folder restore was built:
 
 - **Which branch.** A path where no file answers at `at` is restored as a folder. A folder
-  answers when it is the root, has a folder row open at `at`, or its view has a file;
-  otherwise `not_found`. The folder must be shown to the caller (section 7) before the
-  period check. `to`, `overwrite` and `if_match` are for a file: a folder restore given one
+  answers when it is the root, has a folder row open at `at`, or is a folder now (an
+  anchor, or entries below it; a file there is not) with a non-empty view; otherwise
+  `not_found`, checked before the period. The folder must be shown to the caller
+  (section 7) before the period check. `to`, `overwrite` and `if_match` are for a file: a folder restore given one
   answers `invalid_request`.
 - **The view** is the whole subtree at `at` (`at::view_all`), filtered as a point-in-time
   view: each file by its current access, and no file under a folder that is gone now unless
   the caller reads that folder's `ended_carrier` (fail closed). A live file the caller
   cannot read is never deleted or replaced; one on a path the view needs refuses the
   restore without being named. A file whose content equals the view's is not written.
+  A folder live now hides nothing itself, so a restore may return a file (readable by its
+  own access) into a live folder that `list?at=` of its parent would not name.
 - **Moves inside the folder.** Deletes run first; a file the view needs whose node this
   restore deleted (it moved inside the folder) comes back as itself, as an undelete. A
   source live elsewhere is copied (a new node). Free paths are listed as `returned`.
 - **What takes a path.** A link or an anchor at it, a file that stays (in a folder not
   versioned now, or hidden), an entry that stays below it, or a file or link that stays
   above it inside the folder. Files the restore deletes do not count.
-- **The folder rows** start and end as of the restore's last change. A deleted file's links
-  go with it (the foreign-key cascade, audited as `unlink`), as with any delete.
+- **The folder rows** start and end as of the restore's last change.
+- **Links are never touched**: a file the restore would delete that a link targets refuses
+  the whole restore (`already_exists`), naming only the links the caller sees, with the hint
+  to remove or retarget them first.
+- **Order of refusals** after the plan: write access on every carrier touched (`forbidden`),
+  then taken paths (`already_exists`), then the cap (`too_large`), then, after the row
+  locks, incoming links. `if_unchanged_since` walks the change log from that id.
 - A source version gone before its lock answers `not_found`. A view of more than
   `limits.max_subtree_nodes` files, or that many entries under the folder now, is
-  `too_large`, as is more than `limits.max_restore_files` files to write, return and delete.
+  `too_large` (without a count, which would include hidden files), as is more than
+  `limits.history.max_restore_files` files to write, return and delete.
 
 ### 10. Purge
 
