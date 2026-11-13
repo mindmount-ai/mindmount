@@ -167,9 +167,10 @@ removes its own folder.
 
 - The kernel caches attributes and names for 1 s. `READDIRPLUS` returns attributes
   with each listed name, so `ls -l` costs one list call per 1,000 entries.
-- "Not found" is cached by the kernel for 1 s only after a real `404`, or after a local
-  answer in a new folder (next point). Timeouts and transport errors return an error and are
-  never cached as absence.
+- "Not found" is cached by the kernel for 1 s only after a real `404`, a local answer in a
+  new folder (next point), or a folder prefetch's answer, for the time it has left (see
+  "Folder prefetch"). Timeouts and transport errors return an error and are never cached as
+  absence.
 - **New folders answer "not found" themselves.** `mkdir` notes the folder's creation time.
   For `negative_ttl` from then, a lookup of a name inside it that the mount does not know
   answers not found without a request, cached by the kernel only for the rest of that time;
@@ -217,7 +218,27 @@ removes its own folder.
   first uploads it, which the server refuses). Once no such file is left below (closed,
   saved or removed), the folder is the server's again and the next lookup shows the
   server's file under a new number.
-- A listing never answers "not found" for a name that was not looked up.
+- **Folder prefetch.** The second lookup miss in one folder within `metadata_freshness` (1 s)
+  of the first lists the folder once. A miss is a lookup that would send a `stat`: no fresh
+  record and no local answer (the status folder, a local entry, a new-folder note). The first
+  miss stats as before. The listing is one `list` page (at most 1,000 names), stored as an
+  `opendir` listing is (records, hides, own changes, local kinds win); lookups that miss in
+  that folder while it is in flight wait for it instead of sending their own `stat`.
+  - For 1 s from when the listing request was sent, a name in it answers from its record (so
+    `lookup`, `getattr` and `unlink` need no `stat`), and a name not in it answers not found,
+    cached by the kernel only for the time left (at most `negative_ttl`). The listing covers
+    every name when it has no next page; with a next page, the names up to the last one listed
+    in byte order (the server sorts names bytewise). A name past that range stats, without
+    listing again while the page is fresh.
+  - A listing from an `opendir` (every page) or a fresh recursive-read snapshot answers the
+    same way for the same time, for every name of the folder.
+  - This mount's own changes win (see "Newest answer wins"): a name is never answered "not
+    found" from a listing while this mount has an inode at that path, a queue entry at or below
+    it, or changed the path after the listing request was sent. A folder this mount emptied and
+    keeps is still found.
+  - A listing that fails (a transport error, a timeout, any error status, `404` included) never
+    means "not found": the lookups stat, and the folder's misses count from zero. A rename of
+    the folder or its `rmdir` forgets its listing.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
 
@@ -273,7 +294,8 @@ is used: the folders they touch are listed again, the rest of the read stays usa
 ### Freshness across mounts
 
 - New and deleted names: immediate (each `opendir` re-lists), except inside a subtree
-  being read recursively, where the snapshot's names may be up to 1 s old.
+  being read recursively, or a folder with a fresh prefetched listing (see "Folder prefetch"),
+  where the names may be up to 1 s old.
 - Changed content and attributes: within 1 s. A reader sees either the old or the new
   version, never a mix.
 - **Within one mount, a reader sees unsaved writes.** While a file has a write buffer in
@@ -359,6 +381,15 @@ is used: the folders they touch are listed again, the rest of the read stays usa
     before, in its own task.
   - An `unlink` of a server file queues a `delete` (with today's `If-Match` base) instead of
     sending one, hides the name (see "The queue in the mount's view") and orphans the inode.
+    It uses the metadata record the mount holds for the name, **whatever its age**, when the
+    record is a file or a link with an ETag: no `stat` first. A record of a folder, one
+    without an ETag, or no record means a `stat`, as before, so an old record never answers
+    `EISDIR`. The delete's `If-Match` makes this safe: when the file changed on another mount
+    since the record, the batch refuses it (`412`, `ESTALE`). The `unlink` had already
+    returned 0, so a line goes to `/.mindmount/errors`, the record is dropped, and the file
+    shows again at its next lookup (with the folders above it that a local `rmdir` hid); open
+    handles on it get the error at their next `fsync` or `close`. A file already deleted
+    elsewhere (`404`) counts as done.
     An `unlink` of a file whose first save is still queued drops that entry: no request.
   - A new entry for a path that has a queued one replaces it and keeps the condition the
     first one was queued with: a put after a delete of a server file is a put with the

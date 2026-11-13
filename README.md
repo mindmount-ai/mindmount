@@ -481,6 +481,11 @@ How it behaves:
   (page-cached) reads, since the kernel reports any failed page read as `EIO`, and `ESTALE` for `O_DIRECT`
   reads. The conflict is listed in `/.mindmount/errors`; opening the file again reads the
   new version.
+- Folder prefetch: when a program probes names that are not there (a package manager looking for
+  files), the second miss in a folder within 1 s lists the folder once (one page of up to 1,000
+  names) instead of asking the server about each name. For 1 s the listing answers lookups in
+  that folder, found or not found; the mount's own changes always win, and a failed listing is
+  never taken as "not found". A name another mount creates shows within 1 s as before.
 - Saves are grouped. Written data is queued on `close`, and `close()` of a queued save returns
   before the save; a file saved directly (see below: over the inline limit, `O_APPEND`, a
   replay) still waits and returns its own error. A file only created or truncated is queued at its last release (see
@@ -490,8 +495,11 @@ How it behaves:
   holds its own upload body). The mount sends the queue as one batch request (`POST /v1/batch`) once
   `group_commit_window_ms` (10 ms) has passed since the first entry, or when 1,000 entries or
   64 MiB are waiting, with one batch in flight at a time. `unlink` of a file is queued the
-  same way and hides the name at once, so `rm -r` of a large tree sends a few batches, not a
-  request per file, and its `rmdir` answers locally. `fsync` (on any descriptor, so `sync F`
+  same way, from the mount's record of the file whatever its age (no `stat` first), and hides
+  the name at once, so `rm -r` of a large tree sends a few batches, not a
+  request per file, and its `rmdir` answers locally. If the file changed on another mount since the
+  record, the server refuses the delete: a line goes to `/.mindmount/errors` and the file shows
+  again. `fsync` (on any descriptor, so `sync F`
   works) sends the queue, waits, and saves directly what the queue does not take; a rename, an append, a truncate of a closed file and an `rmdir` that cannot answer
   locally first send the queue and wait for the answer. A file the batch cannot carry (over the
   tenant's inline limit, 256 KiB by default, or opened with `O_APPEND`) is saved directly.
