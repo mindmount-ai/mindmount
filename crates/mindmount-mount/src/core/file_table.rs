@@ -169,6 +169,14 @@ impl FileTable {
     }
 
     /// When the content of version `etag` changed, if this mount's own save produced it.
+    /// Forgets the version this mount saved: the file changed since in another way (a
+    /// move), so the server's time describes it.
+    pub fn forget_saved_change(&self, ino: Ino) {
+        if let Some(file) = self.files.lock().unwrap().get_mut(&ino) {
+            file.saved_change = None;
+        }
+    }
+
     pub fn saved_change_at(&self, ino: Ino, etag: Option<&ETag>) -> Option<SystemTime> {
         let files = self.files.lock().unwrap();
         let saved = files.get(&ino)?.saved_change.as_ref()?;

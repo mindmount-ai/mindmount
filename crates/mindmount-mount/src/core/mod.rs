@@ -371,9 +371,30 @@ impl MountCore {
     }
 
     /// The attributes of an entry this mount answers for without a server record: writable,
-    /// changed now.
+    /// changed now, or, for a folder, when this mount last changed what it holds.
     pub(crate) fn local_attr(&self, ino: Ino, kind: Kind, size: u64) -> Attr {
-        Attr::new(ino, kind, size, SystemTime::now(), true, self.owner())
+        let changed = self.folder_changed_here(ino, kind);
+        let mtime = changed.unwrap_or_else(SystemTime::now);
+        Attr::new(ino, kind, size, mtime, true, self.owner())
+    }
+
+    /// When this mount last changed what folder `ino` holds; `None` for a file.
+    fn folder_changed_here(&self, ino: Ino, kind: Kind) -> Option<SystemTime> {
+        if kind != Kind::Dir {
+            return None;
+        }
+        self.inner.inodes.lock().get(ino)?.changed_here
+    }
+
+    /// Spec "Times of a pending change": a create, unlink, rename or `mkdir` changes the
+    /// folder that holds `path`, now.
+    pub(crate) fn note_change_above(&self, path: &FsPath) {
+        if let Some(folder) = path.parent() {
+            self.inner
+                .inodes
+                .lock()
+                .note_change_in(&folder, SystemTime::now());
+        }
     }
 
     /// The attributes of a record (assigning the inode), without storing it. A local entry
@@ -395,6 +416,9 @@ impl MountCore {
         // the change was made here, not the server's time of the upload.
         if let Some(changed_at) = self.inner.files.saved_change_at(ino, meta.etag.as_ref()) {
             attr.mtime = changed_at;
+        }
+        if let Some(changed_here) = self.folder_changed_here(ino, attr.kind) {
+            attr.mtime = attr.mtime.max(changed_here);
         }
         self.show_unsaved_write(&mut attr);
         self.inner.inodes.lock().remember_attr(attr);

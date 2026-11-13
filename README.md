@@ -504,9 +504,13 @@ How it behaves:
   the data. The unsaved file stays readable by name: copy it elsewhere (`cp`) and close it
   to save its contents. Once the file is closed, the folder shows the server's file.
 - The `mtime` and `ctime` of a change that waits for its save are the local change time.
-  This mount keeps that time for the version it saved. Other mounts, and this mount after
-  a restart, show the server's time, so `mtime` can differ across mounts and moves once
-  on remount.
+  This mount keeps that time for the version it saved, until a rename, which shows the
+  server's time of the move. Other mounts, and this mount after a restart, show the
+  server's time, so `mtime` can differ across mounts and moves once on remount.
+- A folder's `mtime` and `ctime` are the time of this mount's last create, delete, rename
+  or `mkdir` in it (or of its own `mkdir`) when that is later than the server's; the
+  server gives a folder that exists only through its files no time. A queued save landing
+  does not change it.
 - `cat a > b` and `echo two > f` save once. A file changed only by `O_TRUNC`, a plain
   create or a `truncate` (`touch`, `: > f`) is saved when its last descriptor is
   released, just after `close()` returns. Other mounts and API clients do not see the file

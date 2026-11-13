@@ -841,6 +841,8 @@ unlink/00.t:12  # symlink creation
 unlink/00.t:13  # symlink creation
 unlink/00.t:26  # symlink creation
 unlink/00.t:27  # symlink creation
+unlink/00.t:28  # symlink creation
+unlink/00.t:29  # symlink creation
 unlink/00.t:32  # symlink creation
 unlink/00.t:33  # symlink creation
 unlink/00.t:34  # symlink creation

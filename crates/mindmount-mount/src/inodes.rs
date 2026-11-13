@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use mindmount_proto::path::FsPath;
 
@@ -30,6 +30,11 @@ pub struct Inode {
     /// absent without asking the server (spec "New folders answer not found locally"). It
     /// belongs to the inode, so a rename of the folder carries it.
     pub names_known_until: Option<Instant>,
+    /// A folder: when this mount last created, removed or renamed an entry in it, or made
+    /// it. The server gives an implicit folder no time, and a folder flips between local
+    /// and server while its first file's save is queued: without this its time would jump
+    /// at an unrelated moment (spec "Times of a pending change").
+    pub changed_here: Option<SystemTime>,
 }
 
 /// Inode numbers ↔ server paths. Inodes live for the mount's lifetime (`forget` is
@@ -70,6 +75,7 @@ impl InodeTable {
                 orphaned: false,
                 last_attr: None,
                 names_known_until: None,
+                changed_here: None,
             },
         );
         table
@@ -194,6 +200,7 @@ impl InodeTable {
                 orphaned: false,
                 last_attr: None,
                 names_known_until: None,
+                changed_here: None,
             },
         );
         ino
@@ -214,6 +221,15 @@ impl InodeTable {
     pub fn note_created(&mut self, ino: Ino, until: Instant) {
         if let Some(inode) = self.by_ino.get_mut(&ino) {
             inode.names_known_until = Some(until);
+        }
+    }
+
+    /// This mount changed what `folder` holds at `at` (or made it).
+    pub fn note_change_in(&mut self, folder: &FsPath, at: SystemTime) {
+        if let Some(ino) = self.by_path.get(folder)
+            && let Some(inode) = self.by_ino.get_mut(ino)
+        {
+            inode.changed_here = Some(at);
         }
     }
 

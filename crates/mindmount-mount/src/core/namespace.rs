@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use mindmount_proto::api::MoveRequest;
 use mindmount_proto::path::FsPath;
@@ -40,8 +40,10 @@ impl MountCore {
             let mut inodes = self.inner.inodes.lock();
             let ino = inodes.add_local(&path, Kind::Dir, Origin::LocalFolder);
             inodes.note_created(ino, Instant::now() + self.inner.config.negative_ttl);
+            inodes.note_change_in(&path, SystemTime::now());
             ino
         };
+        self.note_change_above(&path);
         Ok(self.entry(self.local_attr(ino, Kind::Dir, 0)))
     }
 
@@ -60,6 +62,7 @@ impl MountCore {
         if origin == Some(Origin::LocalFolder) {
             self.inner.inodes.lock().remove_local(&path);
             self.inner.listings.removed(&path);
+            self.note_change_above(&path);
             return Ok(());
         }
         if self.inner.group_commit.hides(&path) {
@@ -140,6 +143,7 @@ impl MountCore {
         }
         self.inner.meta.lock().invalidate(path);
         self.inner.listings.removed(path);
+        self.note_change_above(path);
     }
 
     /// Spec "What enters the queue": the file is checked as before (a fresh record or one
@@ -161,7 +165,10 @@ impl MountCore {
                 continue;
             }
             match self.unlink_at(&path).await? {
-                Unlinked::Done => return Ok(()),
+                Unlinked::Done => {
+                    self.note_change_above(&path);
+                    return Ok(());
+                }
                 // The batch in flight carries the file: its result is the delete's base.
                 Unlinked::InFlight => {
                     drop(_pass);
@@ -317,18 +324,31 @@ impl MountCore {
         let source = self.resolve_rename_source(&from, known_source).await?;
         let request = self.move_request(&from, &to, replace_plan(source.kind(), target)?);
         let change = match source {
-            RenameSource::LocalFolder => OwnChange::MovedLocalFolder { to },
+            RenameSource::LocalFolder => OwnChange::MovedLocalFolder { to: to.clone() },
             RenameSource::PendingCreate(ino) => {
                 self.upload_pending_create(guard_of(&inodes, ino)).await?;
                 self.move_on_server(&request).await?;
-                OwnChange::Moved { to }
+                OwnChange::Moved { to: to.clone() }
             }
             RenameSource::Server(_) => {
                 self.move_on_server(&request).await?;
-                OwnChange::Moved { to }
+                OwnChange::Moved { to: to.clone() }
             }
         };
+        let moved = matches!(change, OwnChange::Moved { .. });
         self.apply_own_change(&from, change);
+        // A move is a change of the moved entry: a file shows the server's time of the
+        // move, not that of the content this mount saved before; a folder, the move's.
+        let moved_ino = {
+            let mut inodes = self.inner.inodes.lock();
+            inodes.note_change_in(&to, SystemTime::now());
+            inodes.find(&to)
+        };
+        if moved && let Some(ino) = moved_ino {
+            self.inner.files.forget_saved_change(ino);
+        }
+        self.note_change_above(&from);
+        self.note_change_above(&to);
         Ok(())
     }
 

@@ -22,6 +22,8 @@ const NO_WINDOW_END: Duration = Duration::from_secs(60);
 /// `wait_for_status` checks every `STATUS_POLL`, up to `STATUS_POLLS` times.
 const STATUS_POLL: Duration = Duration::from_millis(10);
 const STATUS_POLLS: usize = 500;
+/// Longer than the server's millisecond times: a change after it has a later time.
+const CLOCK_STEP: Duration = Duration::from_millis(20);
 
 #[tokio::test]
 async fn a_save_while_its_previous_save_is_in_flight_uses_the_new_etag() {
@@ -1510,4 +1512,78 @@ async fn an_immediate_claim_replies_with_the_times_getattr_reports_later() {
     h.settle().await;
     let after = h.core.getattr(ino).await.unwrap().attr;
     assert_eq!(entry.attr.mtime, after.mtime, "after the close");
+}
+
+/// Between two changes here a folder keeps its time, whether it is still local (its new
+/// file queued) or on the server (the batch landed), and each create, unlink or rename in it
+/// moves its time on (pjdfstest `open/00.t`, `unlink/00.t`, `rename/00.t`).
+#[tokio::test]
+async fn a_folder_shows_the_time_of_this_mounts_last_change_in_it() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let folder = h.core.mkdir(root, "d").await.unwrap().attr.ino;
+    tokio::time::sleep(CLOCK_STEP).await;
+    let (_, opened) = h.core.create(folder, "f", exclusive_mode()).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    let created = h.core.getattr(folder).await.unwrap().attr.mtime;
+    h.settle().await;
+    let after_batch = h.core.getattr(folder).await.unwrap().attr.mtime;
+    assert_eq!(
+        created, after_batch,
+        "the batch is not a change in the folder"
+    );
+    tokio::time::sleep(CLOCK_STEP).await;
+    h.core
+        .rename(folder, "f", folder, "g", false)
+        .await
+        .unwrap();
+    let renamed = h.core.getattr(folder).await.unwrap().attr.mtime;
+    assert!(renamed > created, "{renamed:?} vs {created:?}");
+    tokio::time::sleep(CLOCK_STEP).await;
+    h.core.unlink(folder, "g").await.unwrap();
+    let unlinked = h.core.getattr(folder).await.unwrap().attr.mtime;
+    assert!(unlinked > renamed, "{unlinked:?} vs {renamed:?}");
+    h.settle().await;
+    let gone = h.core.getattr(folder).await.unwrap().attr.mtime;
+    assert_eq!(
+        unlinked, gone,
+        "the delete landing is not a change in the folder"
+    );
+}
+
+/// A rename is a change of the moved file (pjdfstest `rename/00.t`): it shows the move's
+/// time, not the time of the content this mount saved before.
+#[tokio::test]
+async fn a_renamed_file_shows_the_time_of_the_rename() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let (entry, opened) = h.core.create(root, "f", exclusive_mode()).await.unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    let saved = h.core.getattr(entry.attr.ino).await.unwrap().attr.mtime;
+    tokio::time::sleep(CLOCK_STEP).await;
+    h.core.rename(root, "f", root, "g", false).await.unwrap();
+    let moved = h.core.getattr(h.ino("/g").await).await.unwrap().attr.mtime;
+    assert!(moved > saved, "{moved:?} vs {saved:?}");
+}
+
+/// A renamed folder shows the time of the rename, a local one too (pjdfstest
+/// `rename/00.t`).
+#[tokio::test]
+async fn a_renamed_folder_shows_the_time_of_the_rename() {
+    let h = Harness::new().await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let made = h.core.mkdir(root, "d").await.unwrap().attr;
+    tokio::time::sleep(CLOCK_STEP).await;
+    h.core.rename(root, "d", root, "e", false).await.unwrap();
+    let moved = h.core.getattr(made.ino).await.unwrap().attr.mtime;
+    assert!(moved > made.mtime, "{moved:?} vs {:?}", made.mtime);
 }

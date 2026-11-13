@@ -63,6 +63,7 @@ impl MountCore {
             (self.create_local(&path, buffer, mode.exclusive), None)
         };
         let ino = state.ino();
+        self.note_change_above(&path);
         // Installing a write state happens under the file's InodeLock (Concurrency model
         // rule 1), even though a new name rarely has one yet.
         let inode = self.lock_inode(ino).await;

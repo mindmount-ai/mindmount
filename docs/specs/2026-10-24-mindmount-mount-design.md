@@ -192,9 +192,15 @@ removes its own folder.
   local change's time as `mtime` and `ctime`. After this mount's own save, that version
   keeps the local time. An exclusive create of a name not on the immediate-claim list is a
   plain create until its save, so it shows its local times too; one on the list replies with
-  the server record's times. Other
+  the server record's times. A rename of the file ends the kept time: the server's
+  `modified_at` of the move shows. Other
   mounts, and this mount after a restart, show the server's `modified_at` for the same
   version, so `mtime` can differ across mounts and moves once on remount.
+- **Times of a folder.** A folder shows as `mtime` and `ctime` the time of this mount's last
+  create, unlink, rename or `mkdir` in it, or of its own `mkdir` (kept on its inode), when
+  that is later than the server's `modified_at`; an implicit folder has none (time 0). A
+  folder can turn from local to the server's while its first file's save is queued, and
+  the batch landing changes nothing in it, so its time does not move then.
 - An unlinked or replaced file that is still open answers `getattr` from its inode (the
   last attributes reported, with its buffer's size), never by its old path.
 - **Inode numbers are never reused.** A path that changes kind (a file replaced by a folder
