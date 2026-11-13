@@ -7,7 +7,7 @@ import time
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, PAST_FRESHNESS_SECONDS, errors_of, get, put,
-                      run_bounded, sync_mount, wait_until)
+                      requests_of, run_bounded, sync_mount, wait_until)
 
 MIB = 1024 * 1024
 # The mount's negative_ttl (1 s) with room for a loaded box.
@@ -185,8 +185,11 @@ def shows_on(mount, path):
 def test_a_name_created_elsewhere_shows_within_a_second_in_a_prefetched_folder(folder):
     put(f"{folder}/existing", "x")
     # Two misses within 1 s: the second lists the folder, so a third name is asked of it.
+    before = requests_of(MOUNT_A)
     assert not shows_on(MOUNT_A, f"{folder}/absent-1")
     assert not shows_on(MOUNT_A, f"{folder}/absent-2")
+    listed = requests_of(MOUNT_A)["list"] - before["list"]
+    assert listed == 1, "the second miss lists the folder"
     with open(f"{MOUNT_B}{folder}/late", "w") as late:
         late.write("x")
     sync_mount(MOUNT_B)
