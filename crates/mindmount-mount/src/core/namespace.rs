@@ -218,7 +218,7 @@ impl MountCore {
             Some((inode, Origin::Server)) => self.settle_pending_upload(inode).await?,
             None => {}
         }
-        let Some(meta) = self.fetch_meta(path).await? else {
+        let Some(meta) = self.meta_for_unlink(path).await? else {
             return Err(match self.keep_emptied_folder(path) {
                 Some(_) => Errno::EISDIR,
                 None => Errno::ENOENT,

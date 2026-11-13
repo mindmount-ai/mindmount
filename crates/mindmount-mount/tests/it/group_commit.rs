@@ -1127,6 +1127,96 @@ async fn a_failed_delete_shows_the_file_and_its_folders_again() {
     assert_eq!(h.read_file("/d/e/f").await.unwrap(), b"theirs");
 }
 
+/// A short freshness window that ends long before the test sends its queue.
+fn aged_records(config: &mut mindmount_mount::MountConfig) {
+    common::short_freshness(config);
+    config.group_commit_window = NO_WINDOW_END;
+}
+
+#[tokio::test]
+async fn unlink_after_the_record_aged_sends_no_stat() {
+    let h = Harness::with_config(aged_records).await;
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        h.put(&format!("/d/f{i}"), "x").await;
+    }
+    let d = h.ino("/d").await;
+    let fh = h.core.opendir(d).await.unwrap();
+    h.core.releasedir(fh);
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let before = h.counts();
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        h.core.unlink(d, &format!("f{i}")).await.unwrap();
+    }
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 0);
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Stat], used[RequestKind::Batch]), (0, 1));
+    for i in 0..FILES_UNLINKED_TOGETHER {
+        assert!(h.server_lacks(&format!("/d/f{i}")).await);
+    }
+}
+
+#[tokio::test]
+async fn unlink_without_a_record_still_stats() {
+    let h = Harness::with_config(aged_records).await;
+    h.put("/f", "x").await;
+    let before = h.counts();
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    h.settle().await;
+    assert!(h.server_lacks("/f").await);
+}
+
+#[tokio::test]
+async fn unlink_with_an_aged_folder_record_stats_and_is_eisdir() {
+    let h = Harness::with_config(aged_records).await;
+    h.put("/d/x", "x").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    listed_child(&h, root, "d").await;
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let before = h.counts();
+    assert_eq!(h.core.unlink(root, "d").await, Err(Errno::EISDIR));
+    assert_eq!(h.counts().since(&before)[RequestKind::Stat], 1);
+    assert!(!h.server_lacks("/d/x").await);
+}
+
+#[tokio::test]
+async fn an_aged_record_of_a_file_changed_elsewhere_fails_at_the_batch() {
+    let h = Harness::with_config(aged_records).await;
+    h.put("/f", "mine").await;
+    h.ino("/f").await;
+    let other = h.second_mount();
+    other.write_file("/f", b"theirs").await.unwrap();
+    other.settle().await;
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    h.settle().await;
+    let errors = h.core.error_log_text();
+    assert!(errors.contains("delete /f ESTALE"), "{errors}");
+    assert_eq!(h.read_file("/f").await.unwrap(), b"theirs");
+    assert_eq!(h.server_bytes("/f").await, b"theirs");
+}
+
+#[tokio::test]
+async fn an_aged_record_of_a_file_deleted_elsewhere_counts_as_done() {
+    let h = Harness::with_config(aged_records).await;
+    h.put("/f", "mine").await;
+    h.ino("/f").await;
+    let other = h.second_mount();
+    other.ino("/f").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    other.core.unlink(root, "f").await.unwrap();
+    other.settle().await;
+    tokio::time::sleep(common::PAST_FRESHNESS).await;
+    h.core.unlink(root, "f").await.unwrap();
+    h.settle().await;
+    let errors = h.core.error_log_text();
+    assert!(!errors.contains("delete /f"), "{errors}");
+    assert!(h.server_lacks("/f").await);
+}
+
 #[tokio::test]
 async fn rmdir_with_no_listing_sends_the_queue_and_waits() {
     let h = Harness::with_config(|config| {
