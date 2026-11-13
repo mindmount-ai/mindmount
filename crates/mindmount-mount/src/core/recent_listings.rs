@@ -2,15 +2,15 @@
 //! caller at a time gets the ticket to list the folder, and a listing answers found / not found
 //! / unknown for one window after its request was sent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mindmount_proto::path::FsPath;
 use tokio::sync::watch;
 
-/// Folders remembered; folders whose misses and answer have all expired are dropped past this.
-/// Only recent folders matter: everything here lives one window.
+/// Folders remembered; the least recently touched folder with no listing in flight is dropped
+/// past this. Only recent folders matter: everything here lives one window.
 const REMEMBERED_FOLDERS: usize = 4_096;
 
 /// What a listing covers: every name of the folder, or the names up to the last one it holds
@@ -45,16 +45,21 @@ pub(crate) enum Answer {
 
 #[derive(Default)]
 struct Folder {
+    /// Where the folder sits in `State::oldest_first`.
+    number: Option<u64>,
     /// The last miss that counted towards a listing; none once the folder was listed or failed.
     last_miss: Option<Instant>,
     listing: Option<InFlight>,
     answer: Option<Listed>,
+    /// This mount renamed or removed the folder then: a listing sent before it says nothing
+    /// about the folder now, and is not installed.
+    forgotten_at: Option<Instant>,
 }
 
 struct InFlight {
     id: u64,
     /// Dropping it wakes every `ListWait`.
-    _wake: watch::Sender<()>,
+    wake: watch::Sender<()>,
 }
 
 struct Listed {
@@ -66,34 +71,58 @@ struct Listed {
 #[derive(Default)]
 struct State {
     next_ticket: u64,
+    next_number: u64,
     folders: HashMap<FsPath, Folder>,
-}
-
-impl Folder {
-    fn is_expired(&self, now: Instant, window: Duration) -> bool {
-        let over = |at: Instant| now.saturating_duration_since(at) >= window;
-        self.listing.is_none()
-            && self.last_miss.is_none_or(over)
-            && self.answer.as_ref().is_none_or(|a| over(a.sent_at))
-    }
+    /// The folders in the order they were last touched, by `Folder::number`.
+    oldest_first: BTreeMap<u64, FsPath>,
 }
 
 impl State {
-    fn install(&mut self, folder: &FsPath, listed: Listed, now: Instant, window: Duration) {
+    /// The entry for `folder`, created if missing and now the newest. Room is made first by
+    /// dropping the oldest folders with no listing in flight, so the map never passes the cap
+    /// and a folder with a listing in flight is never dropped.
+    fn touch(&mut self, folder: &FsPath) -> &mut Folder {
+        let number = self.next_number;
+        self.next_number += 1;
+        if !self.folders.contains_key(folder) {
+            self.make_room();
+        }
         let entry = self.folders.entry(folder.clone()).or_default();
+        if let Some(old) = entry.number.replace(number) {
+            self.oldest_first.remove(&old);
+        }
+        self.oldest_first.insert(number, folder.clone());
+        entry
+    }
+
+    fn make_room(&mut self) {
+        while self.folders.len() >= REMEMBERED_FOLDERS {
+            let Some((number, oldest)) = self
+                .oldest_first
+                .iter()
+                .find(|(_, path)| self.folders[*path].listing.is_none())
+                .map(|(number, path)| (*number, path.clone()))
+            else {
+                return;
+            };
+            self.oldest_first.remove(&number);
+            self.folders.remove(&oldest);
+        }
+    }
+
+    /// Keeps `listed` unless the folder was forgotten after its request was sent, or a
+    /// newer answer is there.
+    fn install(&mut self, folder: &FsPath, listed: Listed) {
+        let entry = self.touch(folder);
+        if entry.forgotten_at.is_some_and(|at| listed.sent_at < at) {
+            return;
+        }
         if entry
             .answer
             .as_ref()
             .is_none_or(|a| a.sent_at <= listed.sent_at)
         {
             entry.answer = Some(listed);
-        }
-        self.sweep(now, window);
-    }
-
-    fn sweep(&mut self, now: Instant, window: Duration) {
-        if self.folders.len() > REMEMBERED_FOLDERS {
-            self.folders.retain(|_, f| !f.is_expired(now, window));
         }
     }
 }
@@ -117,24 +146,22 @@ impl RecentListings {
         let mut state = self.state.lock().unwrap();
         let id = state.next_ticket;
         let window = self.window;
-        let entry = state.folders.entry(folder.clone()).or_default();
+        let entry = state.touch(folder);
         if let Some(listing) = &entry.listing {
-            return Miss::Wait(ListWait(listing._wake.subscribe()));
+            return Miss::Wait(ListWait(listing.wake.subscribe()));
         }
         let counted = entry
             .last_miss
             .is_some_and(|at| now.saturating_duration_since(at) < window);
         if !counted {
             entry.last_miss = Some(now);
-            state.sweep(now, window);
             return Miss::Stat;
         }
         let (wake, _) = watch::channel(());
-        entry.listing = Some(InFlight { id, _wake: wake });
+        entry.listing = Some(InFlight { id, wake });
         state.next_ticket += 1;
         Miss::List(ListTicket {
             state: Arc::clone(&self.state),
-            window,
             folder: folder.clone(),
             id,
         })
@@ -148,8 +175,7 @@ impl RecentListings {
             names: names.into_iter().collect(),
             covers,
         };
-        let mut state = self.state.lock().unwrap();
-        state.install(folder, listed, sent_at, self.window);
+        self.state.lock().unwrap().install(folder, listed);
     }
 
     pub fn answer(&self, path: &FsPath, now: Instant) -> Answer {
@@ -179,14 +205,21 @@ impl RecentListings {
         }
     }
 
-    /// This mount renamed or removed `folder`: nothing recent is known about it.
-    pub fn forget(&self, folder: &FsPath) {
-        self.state.lock().unwrap().folders.remove(folder);
-    }
-
     #[cfg(test)]
     fn remembered(&self) -> usize {
         self.state.lock().unwrap().folders.len()
+    }
+
+    /// This mount renamed or removed `folder`: what is known about it is dropped, a listing
+    /// in flight is cut loose (its waiters wake and stat), and a listing sent before now is
+    /// not installed when it returns.
+    pub fn forget(&self, folder: &FsPath) {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.touch(folder);
+        entry.last_miss = None;
+        entry.listing = None;
+        entry.answer = None;
+        entry.forgotten_at = Some(Instant::now());
     }
 }
 
@@ -194,13 +227,21 @@ impl RecentListings {
 /// cancelled lookup never leaves waiters stuck.
 pub(crate) struct ListTicket {
     state: Arc<Mutex<State>>,
-    window: Duration,
     folder: FsPath,
     id: u64,
 }
 
 impl ListTicket {
-    /// The listing was requested at `sent_at` and returned `names`.
+    fn in_flight(&self, state: &State) -> bool {
+        state
+            .folders
+            .get(&self.folder)
+            .and_then(|f| f.listing.as_ref())
+            .is_some_and(|l| l.id == self.id)
+    }
+
+    /// The listing was requested at `sent_at` and returned `names`. Installed only if the
+    /// folder was not forgotten while it was in flight.
     pub fn listed(self, sent_at: Instant, names: Vec<String>, covers: Covers) {
         let listed = Listed {
             sent_at,
@@ -208,7 +249,9 @@ impl ListTicket {
             covers,
         };
         let mut state = self.state.lock().unwrap();
-        state.install(&self.folder, listed, sent_at, self.window);
+        if self.in_flight(&state) {
+            state.install(&self.folder, listed);
+        }
         // The drop of `self` ends the flight and wakes the waiters.
     }
 
@@ -219,9 +262,10 @@ impl ListTicket {
 impl Drop for ListTicket {
     fn drop(&mut self) {
         let mut state = self.state.lock().unwrap();
-        if let Some(entry) = state.folders.get_mut(&self.folder)
-            && entry.listing.as_ref().is_some_and(|l| l.id == self.id)
-        {
+        if !self.in_flight(&state) {
+            return;
+        }
+        if let Some(entry) = state.folders.get_mut(&self.folder) {
             entry.listing = None;
             entry.last_miss = None;
         }
@@ -443,18 +487,62 @@ mod tests {
     }
 
     #[test]
-    fn expired_folders_are_dropped_past_the_cap() {
+    fn the_map_stays_within_the_cap_and_keeps_a_listing_in_flight() {
         let recent = RecentListings::new(WINDOW);
         let t0 = Instant::now();
-        for i in 0..=REMEMBERED_FOLDERS {
+        let _ticket = two_misses(&recent, &p("/flying"), t0);
+        for i in 0..=REMEMBERED_FOLDERS + 10 {
             recent.record(&p(&format!("/d{i}")), t0, Vec::new(), Covers::All);
+            assert!(recent.remembered() <= REMEMBERED_FOLDERS);
         }
+        assert!(matches!(recent.note_miss(&p("/flying"), t0), Miss::Wait(_)));
         assert_eq!(
-            recent.remembered(),
-            REMEMBERED_FOLDERS + 1,
-            "none expired yet"
+            recent.answer(&p("/d0/x"), t0),
+            Answer::Unknown,
+            "oldest dropped"
         );
-        recent.record(&p("/fresh"), t0 + WINDOW * 2, Vec::new(), Covers::All);
-        assert_eq!(recent.remembered(), 1);
+        let newest = p(&format!("/d{}/x", REMEMBERED_FOLDERS + 10));
+        assert!(matches!(
+            recent.answer(&newest, t0),
+            Answer::NotListed { .. }
+        ));
+    }
+
+    #[test]
+    fn a_listing_in_flight_across_a_forget_is_not_installed() {
+        let recent = RecentListings::new(WINDOW);
+        let sent = Instant::now();
+        let ticket = two_misses(&recent, &p("/d"), sent);
+        recent.forget(&p("/d"));
+        ticket.listed(sent, names(&["a"]), Covers::All);
+        assert_eq!(recent.answer(&p("/d/a"), sent), Answer::Unknown);
+    }
+
+    #[test]
+    fn a_record_sent_before_a_forget_is_not_installed() {
+        let recent = RecentListings::new(WINDOW);
+        let sent = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        recent.forget(&p("/d"));
+        recent.record(&p("/d"), sent, names(&["a"]), Covers::All);
+        assert_eq!(recent.answer(&p("/d/a"), sent), Answer::Unknown);
+        let after = Instant::now();
+        recent.record(&p("/d"), after, names(&["a"]), Covers::All);
+        assert_eq!(recent.answer(&p("/d/a"), after), Answer::Listed);
+    }
+
+    #[test]
+    fn a_stale_ticket_keeps_the_newer_answer() {
+        let recent = RecentListings::new(WINDOW);
+        let t0 = Instant::now();
+        let ticket = two_misses(&recent, &p("/d"), t0);
+        let later = t0 + WINDOW / 4;
+        recent.record(&p("/d"), later, names(&["new"]), Covers::All);
+        ticket.listed(t0, names(&["old"]), Covers::All);
+        assert_eq!(recent.answer(&p("/d/new"), later), Answer::Listed);
+        assert!(matches!(
+            recent.answer(&p("/d/old"), later),
+            Answer::NotListed { .. }
+        ));
     }
 }
