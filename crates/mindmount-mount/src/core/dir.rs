@@ -4,7 +4,7 @@ use mindmount_proto::path::FsPath;
 use mindmount_proto::types::EntryMeta;
 
 use crate::attr::{Attr, DirItem, Fh, Ino, Kind, ROOT_INO};
-use crate::errno::{Errno, Op, is_not_found};
+use crate::errno::{Errno, Op, is_no_answer, is_not_found};
 use crate::inodes::Origin;
 use crate::names::STATUS_DIR_NAME;
 use crate::remote::Fresh;
@@ -165,13 +165,27 @@ impl MountCore {
 
     /// Spec "Folder prefetch": one page of `folder`, stored as an opendir listing stores its
     /// entries, and its names reported on the ticket so lookups in the folder answer from it.
-    /// Any failure, a `404` included, is reported as one: it never means "not found".
-    pub(crate) async fn prefetch_folder(&self, folder: &FsPath, ticket: ListTicket) {
+    /// Any failure, a `404` included, is reported as one: it never means "not found". A
+    /// listing that got no answer is the lookup's error, the one a stat would get: a stat
+    /// after it would only wait for the same timeout again. After an HTTP error the lookups
+    /// stat, and report what fails for them.
+    pub(crate) async fn prefetch_folder(
+        &self,
+        folder: &FsPath,
+        ticket: ListTicket,
+    ) -> Result<(), Errno> {
         let sent_at = Instant::now();
-        let Ok(page) = self.inner.remote.list_page(folder, None).await else {
-            // The lookups that waited stat, and report what fails for them.
-            ticket.failed();
-            return;
+        let page = match self.inner.remote.list_page(folder, None).await {
+            Ok(page) => page,
+            Err(error) if is_no_answer(&error) => {
+                let errno = self.remote_failure(Op::List, folder, &error, RecordOnFailure::Keep);
+                ticket.got_no_answer(errno);
+                return Err(errno);
+            }
+            Err(_) => {
+                ticket.failed();
+                return Ok(());
+            }
         };
         let names: Vec<String> = page.entries.iter().map(|meta| meta.name.clone()).collect();
         let covers = match (&page.next_cursor, names.last()) {
@@ -185,10 +199,11 @@ impl MountCore {
                 .is_err()
             {
                 ticket.failed();
-                return;
+                return Ok(());
             }
         }
         ticket.listed(sent_at, names, covers);
+        Ok(())
     }
 
     /// Every entry of a server folder, page by page, recording metadata (READDIRPLUS). A

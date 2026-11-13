@@ -64,8 +64,10 @@ impl MountCore {
     /// Spec "Folder prefetch": what the server has at `path`, from a fresh record, the queue,
     /// or a recent listing of its folder when they answer. Otherwise it is a miss: the first in
     /// the folder stats, the second within a window lists the folder (or waits for the listing
-    /// in flight) and asks the answers again. Whatever they still leave unknown, a failed
-    /// listing included, is stat'ed. Nothing is held while the listing is awaited.
+    /// in flight) and asks the answers again. Whatever they still leave unknown, a listing
+    /// failed by an HTTP error included, is stat'ed. A listing that got no answer fails the
+    /// lookup, and every lookup that waited on it, with its error. Nothing is held while the
+    /// listing is awaited.
     async fn server_meta_for_lookup(&self, path: &FsPath) -> Result<LookupMeta, Errno> {
         if let Some(known) = self.known_without_asking(path).await? {
             return Ok(known);
@@ -77,8 +79,12 @@ impl MountCore {
                 .note_miss(&folder, Instant::now())
             {
                 Miss::Stat => {}
-                Miss::List(ticket) => self.prefetch_folder(&folder, ticket).await,
-                Miss::Wait(wait) => wait.done().await,
+                Miss::List(ticket) => self.prefetch_folder(&folder, ticket).await?,
+                Miss::Wait(wait) => {
+                    if let Some(errno) = wait.done().await {
+                        return Err(errno);
+                    }
+                }
             }
             if let Some(known) = self.known_without_asking(path).await? {
                 return Ok(known);

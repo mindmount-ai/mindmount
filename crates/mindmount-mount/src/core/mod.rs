@@ -268,6 +268,13 @@ impl MountCore {
         self.inner.remote.lose_answers(kind)
     }
 
+    /// Test seam (see `remote::Hold`): requests of `kind` are applied and answered with the
+    /// HTTP error `status` until the hold is released.
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn answer_status(&self, kind: RequestKind, status: u16) -> Arc<Hold> {
+        self.inner.remote.answer_status(kind, status)
+    }
+
     /// Spec "Waiting": waits for the batch in flight, sends what is queued at once, and waits
     /// for its answer. The error is that of a batch that failed as a whole meanwhile. Callers
     /// hold no mount file lock and no path pass: the sender needs the locks.

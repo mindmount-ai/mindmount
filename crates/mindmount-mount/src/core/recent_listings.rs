@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use mindmount_proto::path::FsPath;
 use tokio::sync::watch;
 
+use crate::errno::Errno;
+
 /// Folders remembered; the least recently touched folder with no listing in flight is dropped
 /// past this. Only recent folders matter: everything here lives one window.
 const REMEMBERED_FOLDERS: usize = 4_096;
@@ -60,8 +62,8 @@ struct Folder {
 
 struct InFlight {
     id: u64,
-    /// Dropping it wakes every `ListWait`.
-    wake: watch::Sender<()>,
+    /// Dropping it wakes every `ListWait`; it holds the error of a listing that got no answer.
+    wake: watch::Sender<Option<Errno>>,
 }
 
 struct Listed {
@@ -168,7 +170,7 @@ impl RecentListings {
             entry.last_miss = Some(now);
             return Miss::Stat;
         }
-        let (wake, _) = watch::channel(());
+        let (wake, _) = watch::channel(None);
         entry.listing = Some(InFlight { id, wake });
         state.next_ticket += 1;
         Miss::List(ListTicket {
@@ -246,12 +248,17 @@ pub(crate) struct ListTicket {
 }
 
 impl ListTicket {
-    fn in_flight(&self, state: &State) -> bool {
+    /// This ticket's listing, unless a `forget` cut it loose.
+    fn flight<'a>(&self, state: &'a State) -> Option<&'a InFlight> {
         state
             .folders
             .get(&self.folder)
             .and_then(|f| f.listing.as_ref())
-            .is_some_and(|l| l.id == self.id)
+            .filter(|l| l.id == self.id)
+    }
+
+    fn in_flight(&self, state: &State) -> bool {
+        self.flight(state).is_some()
     }
 
     /// The listing was requested at `sent_at` and returned `names`. Installed only if the
@@ -269,8 +276,20 @@ impl ListTicket {
         // The drop of `self` ends the flight and wakes the waiters.
     }
 
-    /// The listing failed: misses count from zero, and waiters stat.
+    /// The listing failed with an answer (an HTTP error): misses count from zero, and waiters
+    /// stat.
     pub fn failed(self) {}
+
+    /// The listing got no answer (`errno::is_no_answer`): misses count from zero, and waiters
+    /// fail with `errno` without a request of their own. A stat would only wait for the same
+    /// timeout again.
+    pub fn got_no_answer(self, errno: Errno) {
+        let state = self.state.lock().unwrap();
+        if let Some(listing) = self.flight(&state) {
+            listing.wake.send_replace(Some(errno));
+        }
+        // The drop of `self` ends the flight and wakes the waiters.
+    }
 }
 
 impl Drop for ListTicket {
@@ -287,11 +306,13 @@ impl Drop for ListTicket {
 }
 
 /// Waits for the folder's listing to end, however it ended.
-pub(crate) struct ListWait(watch::Receiver<()>);
+pub(crate) struct ListWait(watch::Receiver<Option<Errno>>);
 
 impl ListWait {
-    pub async fn done(mut self) {
+    /// The error of a listing that got no answer; `None` for any other end.
+    pub async fn done(mut self) -> Option<Errno> {
         let _ = self.0.changed().await;
+        *self.0.borrow()
     }
 }
 
@@ -375,7 +396,24 @@ mod tests {
             panic!("should wait");
         };
         ticket.failed();
-        wait.done().await;
+        assert_eq!(wait.done().await, None, "waiters stat");
+        assert_eq!(recent.answer(&p("/d/x"), t0), Answer::Unknown);
+        assert!(
+            matches!(recent.note_miss(&p("/d"), t0), Miss::Stat),
+            "from zero"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listing_without_an_answer_gives_waiters_its_error_and_starts_over() {
+        let recent = RecentListings::new(WINDOW);
+        let t0 = Instant::now();
+        let ticket = two_misses(&recent, &p("/d"), t0);
+        let Miss::Wait(wait) = recent.note_miss(&p("/d"), t0) else {
+            panic!("should wait");
+        };
+        ticket.got_no_answer(Errno::ETIMEDOUT);
+        assert_eq!(wait.done().await, Some(Errno::ETIMEDOUT));
         assert_eq!(recent.answer(&p("/d/x"), t0), Answer::Unknown);
         assert!(
             matches!(recent.note_miss(&p("/d"), t0), Miss::Stat),

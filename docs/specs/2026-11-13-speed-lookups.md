@@ -94,8 +94,11 @@ How many stats each folder took could not be counted: the server log has no path
   (`path_changed_since`). A delete this mount made meanwhile is answered from the queue's hide
   or the dropped record. A folder this mount emptied and keeps (`keep_emptied_folder`) is still
   found.
-- **Failures:** a listing that fails (transport error, timeout, `5xx`, `404`, any other error)
-  never means "not found": the lookups stat, and the folder's misses count from zero.
+- **Failures:** a listing that fails never means "not found", and the folder's misses count
+  from zero. A listing that gets no HTTP answer (a timeout or a transport error) fails the
+  lookup, and every lookup waiting on it, with the error a stat would get (`ETIMEDOUT`, `EIO`),
+  without a stat: against a hung server a stat would only wait for the same timeout again. After
+  an HTTP error answer (`5xx`, `404`, any other status) the lookups stat.
 - **Complete listings answer too:** an opendir listing (every page) and a fresh recursive-read
   snapshot of the folder give the same answers for the same time, covering every name.
 - **Freshness across mounts stays at 1 s:** a name another mount creates shows within 1 s.

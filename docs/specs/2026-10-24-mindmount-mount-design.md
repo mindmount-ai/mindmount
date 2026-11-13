@@ -236,9 +236,11 @@ removes its own folder.
     found" from a listing while this mount has an inode at that path, a queue entry at or below
     it, or changed the path after the listing request was sent. A folder this mount emptied and
     keeps is still found.
-  - A listing that fails (a transport error, a timeout, any error status, `404` included) never
-    means "not found": the lookups stat, and the folder's misses count from zero. A rename of
-    the folder or its `rmdir` forgets its listing.
+  - A listing that fails never means "not found", and the folder's misses count from zero.
+    One that gets no HTTP answer (a timeout or a transport error) fails the lookup, and every
+    lookup waiting on it, with the error a stat would get, without a stat: against a hung
+    server a stat would only wait for the same timeout again. After an error status (`404`
+    included) the lookups stat. A rename of the folder or its `rmdir` forgets its listing.
 - Each `opendir` re-lists the folder, so new and deleted files from other mounts appear
   at once.
 

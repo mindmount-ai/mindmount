@@ -6,9 +6,11 @@ use crate::common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{Harness, PAST_DEFAULT_FRESHNESS, p, write_mode};
+use common::proxy::Mode;
+use common::{Harness, PAST_DEFAULT_FRESHNESS, p, wait_until, write_mode};
 use mindmount_mount::Lookup;
 use mindmount_mount::attr::{Ino, Kind, ROOT_INO};
+use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::{Hold, RequestKind};
 use tokio::task::JoinHandle;
 
@@ -22,6 +24,10 @@ const LONG_WINDOW: Duration = Duration::from_secs(2);
 const MARGIN: Duration = Duration::from_millis(200);
 /// One more than a listing page (`remote::LIST_PAGE_SIZE`).
 const MORE_THAN_A_PAGE: usize = 1_100;
+/// An HTTP error answer: the server was reached and refused the listing.
+const SERVER_ERROR: u16 = 503;
+/// Lookups that wait on one listing.
+const WAITERS: usize = 5;
 
 fn is_found(answer: &Lookup) -> bool {
     matches!(answer, Lookup::Found(_))
@@ -159,7 +165,7 @@ async fn a_folder_larger_than_a_page_answers_only_inside_the_page() {
 async fn a_failed_listing_never_answers_not_found() {
     let h = Harness::new().await;
     let d = folder_with_files(&h, 3).await;
-    let lose = h.core.lose_answers(RequestKind::List);
+    let lose = h.core.answer_status(RequestKind::List, SERVER_ERROR);
     let before = h.counts();
     for i in 0..3 {
         assert!(is_found(&lookup(&h, d, &file_name(i)).await));
@@ -182,6 +188,70 @@ async fn a_failed_listing_never_answers_not_found() {
         (1, 1),
         "misses count from zero"
     );
+}
+
+#[tokio::test]
+async fn a_listing_that_gets_no_answer_fails_the_lookup_without_a_stat() {
+    let h = Harness::new().await;
+    let d = folder_with_files(&h, 3).await;
+    assert!(is_missing(&lookup(&h, d, "absent-1").await));
+    let lose = h.core.lose_answers(RequestKind::List);
+    let before = h.counts();
+    let failed = h.core.lookup(d, "absent-2").await;
+    assert_eq!(
+        failed.err(),
+        Some(Errno::ETIMEDOUT),
+        "the error a stat gets"
+    );
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::List], sent[RequestKind::Stat]),
+        (1, 0),
+        "no stat waits for a timeout again"
+    );
+
+    lose.release();
+    let after = h.counts();
+    assert!(is_missing(&lookup(&h, d, "absent-3").await));
+    assert_eq!(
+        h.counts().since(&after)[RequestKind::Stat],
+        1,
+        "misses count from zero"
+    );
+}
+
+#[tokio::test]
+async fn waiters_on_a_listing_that_gets_no_answer_fail_without_a_stat() {
+    let (h, proxy) = Harness::behind_proxy().await;
+    let d = folder_with_files(&h, 3).await;
+    assert!(is_missing(&lookup(&h, d, "absent-1").await));
+    proxy.set(Mode::Hang);
+    let before = h.counts();
+    let lister = tokio::spawn({
+        let core = h.core.clone();
+        async move { core.lookup(d, "absent-2").await }
+    });
+    wait_until("the second miss lists the folder", || {
+        h.counts().since(&before)[RequestKind::List] == 1
+    })
+    .await;
+    let waiters: Vec<JoinHandle<Result<Lookup, Errno>>> = (0..WAITERS)
+        .map(|i| {
+            let core = h.core.clone();
+            tokio::spawn(async move { core.lookup(d, &file_name(i % 3)).await })
+        })
+        .collect();
+    assert_eq!(lister.await.unwrap().err(), Some(Errno::ETIMEDOUT));
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap().err(), Some(Errno::ETIMEDOUT));
+    }
+    let sent = h.counts().since(&before);
+    assert_eq!(
+        (sent[RequestKind::List], sent[RequestKind::Stat]),
+        (1, 0),
+        "the waiters share the listing's outcome"
+    );
+    proxy.set(Mode::Pass);
 }
 
 #[tokio::test]
