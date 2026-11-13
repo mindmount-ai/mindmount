@@ -566,14 +566,17 @@ pub async fn wait_until<T>(what: &str, mut ready: impl AsyncFnMut() -> Option<T>
     }
 }
 
-/// Waits until some backend waits on a lock held by `blocker_pid`, the test's own blocking
-/// transaction. Unlike a statement-text probe, this cannot see a waiter of another test that
-/// runs at the same time (`pg_stat_activity` lists every session of the role).
+/// Waits until a server backend (a session of the app role, which this probe uses too) waits
+/// on a lock held by `blocker_pid`, the test's own blocking transaction. Unlike a
+/// statement-text probe, this cannot see a waiter of another test that runs at the same time
+/// (`pg_stat_activity` lists every session), and an owner session queued behind the blocker
+/// does not count.
 pub async fn wait_until_blocked_by(app: &TestApp, blocker_pid: i32) {
     let what = format!("a statement blocked by backend {blocker_pid}");
     wait_until(&what, async || {
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE usename = session_user AND $1 = ANY(pg_blocking_pids(pid))",
         )
         .bind(blocker_pid)
         .fetch_one(app.state.db.pool())

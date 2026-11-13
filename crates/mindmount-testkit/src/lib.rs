@@ -259,8 +259,62 @@ async fn migrate_and_create_app_role(admin_db_url: &str) {
     .execute(&admin)
     .await
     .expect("app role");
+    let last_slot = FAULT_SLOTS - 1;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        FAULTS_SQL.replace(LAST_SLOT_MARK, &last_slot.to_string()),
+    ))
+    .execute(&admin)
+    .await
+    .expect("fault triggers");
     admin.close().await;
 }
+
+/// How many faults can be armed at once in one test database.
+pub const FAULT_SLOTS: u32 = 64;
+/// Where `FAULTS_SQL` takes the last slot number.
+const LAST_SLOT_MARK: &str = "{last_slot}";
+
+/// Test-only fault injection, installed once here, before any test uses the database, so no
+/// test runs DDL on a shared table (its lock would queue behind other tests' sessions). A row
+/// of `test_faults` arms a fault for one tenant: the trigger on that table raises `sqlstate`
+/// on the first `failures` rows written by `op`. The firings are counted by the slot's
+/// sequence, which a failed transaction does not roll back. `mindmount-server`'s
+/// `tests/it/faults.rs` arms and disarms them; nothing of this is in the server's migrations.
+const FAULTS_SQL: &str = "
+CREATE TABLE test_faults (
+    tenant_id UUID NOT NULL,
+    table_name TEXT NOT NULL,
+    op TEXT NOT NULL,
+    sqlstate TEXT NOT NULL,
+    failures BIGINT NOT NULL,
+    slot INTEGER NOT NULL UNIQUE,
+    PRIMARY KEY (tenant_id, table_name, op)
+);
+CREATE SEQUENCE test_fault_slots;
+DO $$ BEGIN
+    FOR slot IN 0..{last_slot} LOOP
+        EXECUTE format('CREATE SEQUENCE test_fault_firings_%s', slot);
+    END LOOP;
+END $$;
+CREATE FUNCTION test_fault() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public AS $$
+DECLARE
+    row_tenant UUID;
+    fault test_faults;
+BEGIN
+    IF TG_OP = 'DELETE' THEN row_tenant := OLD.tenant_id; ELSE row_tenant := NEW.tenant_id; END IF;
+    SELECT * INTO fault FROM test_faults
+    WHERE tenant_id = row_tenant AND table_name = TG_ARGV[0] AND op = TG_OP;
+    IF FOUND AND nextval(format('test_fault_firings_%s', fault.slot)) <= fault.failures THEN
+        RAISE EXCEPTION 'raised by test' USING ERRCODE = fault.sqlstate;
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER test_fault AFTER INSERT OR UPDATE OR DELETE ON nodes
+    FOR EACH ROW EXECUTE FUNCTION test_fault('nodes');
+CREATE TRIGGER test_fault AFTER INSERT OR UPDATE OR DELETE ON versions
+    FOR EACH ROW EXECUTE FUNCTION test_fault('versions');
+";
 
 async fn wait_for_s3(url: &str) {
     let client = reqwest::Client::builder()

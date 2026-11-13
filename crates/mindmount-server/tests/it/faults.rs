@@ -1,60 +1,61 @@
-//! A database error raised on purpose: a trigger that fails the first rows a statement
-//! writes for one tenant, so a test sees how the server answers a failure it cannot cause
-//! with requests alone.
+//! A database error raised on purpose: the test database's fault triggers (installed once by
+//! the testkit, before any test runs) fail the first rows a statement writes for one tenant,
+//! so a test sees how the server answers a failure it cannot cause with requests alone.
+//! Arming and disarming a fault writes one row of `test_faults`; no test runs DDL.
+
+use mindmount_testkit::FAULT_SLOTS;
 
 use crate::common::TestApp;
 
 /// SQLSTATE of a deadlock the database detected.
 pub const DEADLOCK: &str = "40P01";
 
-/// An `AFTER <event>` row trigger on `table` that raises an error with a chosen SQLSTATE on
-/// its first `failures` firings for the app's tenant, then lets rows through. A sequence counts
-/// the firings: it is not rolled back with the failed transaction.
+/// A fault armed for the app's tenant: `sqlstate` raised on the first `failures` rows of
+/// `table` (`nodes` or `versions`) written by `op` (`INSERT`, `UPDATE` or `DELETE`), then
+/// rows go through. Tenant-scoped, so tests running at the same time do not see it.
 pub struct Fault {
-    name: String,
-    table: &'static str,
+    slot: i32,
 }
 
 impl Fault {
-    /// Every test of the binary shares one database: the trigger, its function and its
-    /// sequence are named after this test's tenant and fire for its rows only. The DDL takes
-    /// the table lock first, so it never waits on a partition while holding another (a
-    /// deadlock with the other tests' statements).
     pub async fn install(
         app: &TestApp,
         table: &'static str,
-        event: &str,
+        op: &str,
         sqlstate: &str,
         failures: u32,
     ) -> Self {
         let tenant = app.tenant_id().await;
-        let name = format!("fault_{}", tenant.to_string().replace('-', ""));
-        let row = if event == "DELETE" { "OLD" } else { "NEW" };
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE;
-             CREATE SEQUENCE {name};
-             GRANT USAGE ON SEQUENCE {name} TO PUBLIC;
-             CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS
-               $$ BEGIN
-                    IF nextval('{name}') <= {failures} THEN
-                      RAISE EXCEPTION 'raised by test' USING ERRCODE = '{sqlstate}';
-                    END IF;
-                    RETURN NULL;
-                  END $$;
-             CREATE TRIGGER {name} AFTER {event} ON {table}
-               FOR EACH ROW WHEN ({row}.tenant_id = '{tenant}') EXECUTE FUNCTION {name}();"
-        )))
-        .execute(app.owner_pool().await)
+        let mut tx = app.owner_pool().await.begin().await.unwrap();
+        let slot: i32 = sqlx::query_scalar(
+            "INSERT INTO test_faults (tenant_id, table_name, op, sqlstate, failures, slot)
+             VALUES ($1, $2, $3, $4, $5, (nextval('test_fault_slots') % $6)::int)
+             RETURNING slot",
+        )
+        .bind(tenant)
+        .bind(table)
+        .bind(op)
+        .bind(sqlstate)
+        .bind(i64::from(failures))
+        .bind(i64::from(FAULT_SLOTS))
+        .fetch_one(&mut *tx)
         .await
         .unwrap();
-        Self { name, table }
+        // The slot's count starts at zero before the row arms it.
+        sqlx::query("SELECT setval(format('test_fault_firings_%s', $1)::regclass, 1, false)")
+            .bind(slot)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        Self { slot }
     }
 
-    /// How many times the trigger fired, failed or not.
+    /// How many times the fault fired, failed or not.
     pub async fn fired(&self, app: &TestApp) -> i64 {
         sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {}",
-            self.name
+            "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM test_fault_firings_{}",
+            self.slot
         )))
         .fetch_one(app.owner_pool().await)
         .await
@@ -62,13 +63,10 @@ impl Fault {
     }
 
     pub async fn remove(self, app: &TestApp) {
-        let Self { name, table } = self;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE;
-             DROP TRIGGER {name} ON {table}; DROP FUNCTION {name}(); DROP SEQUENCE {name};"
-        )))
-        .execute(app.owner_pool().await)
-        .await
-        .unwrap();
+        sqlx::query("DELETE FROM test_faults WHERE slot = $1")
+            .bind(self.slot)
+            .execute(app.owner_pool().await)
+            .await
+            .unwrap();
     }
 }
