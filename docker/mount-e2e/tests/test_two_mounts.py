@@ -7,7 +7,7 @@ import time
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, PAST_FRESHNESS_SECONDS, errors_of, get, put,
-                      wait_until)
+                      sync_mount, wait_until)
 
 MIB = 1024 * 1024
 
@@ -48,12 +48,18 @@ def test_a_lost_save_is_estale_logged_and_its_buffer_discarded(folder):
     assert open(f"{MOUNT_B}{folder}/f").read() == "v1"
     with open(f"{MOUNT_A}{folder}/f", "w") as f:
         f.write("v2 from mount a")
+    sync_mount(MOUNT_A)
     wait_until(lambda: get(f"{folder}/f") == b"v2 from mount a")
     time.sleep(PAST_FRESHNESS_SECONDS)
-    with pytest.raises(OSError) as raised:
-        with open(f"{MOUNT_B}{folder}/f", "w") as f:
-            f.write("b's edit of v1")
-    assert raised.value.errno == errno.ESTALE
+    # A close only queues the save; the fsync sends it and reports the conflict.
+    fd = os.open(f"{MOUNT_B}{folder}/f", os.O_WRONLY | os.O_TRUNC)
+    try:
+        os.write(fd, b"b's edit of v1")
+        with pytest.raises(OSError) as raised:
+            os.fsync(fd)
+        assert raised.value.errno == errno.ESTALE
+    finally:
+        os.close(fd)
     assert get(f"{folder}/f") == b"v2 from mount a"
     assert f"{folder}/f" in errors_of(MOUNT_B)
     # The rejected buffer is gone: the mount shows the server's version again.
@@ -98,6 +104,7 @@ def test_a_read_write_open_saves_over_the_version_it_loaded(folder):
         assert f.read() == "v2-new"
         f.seek(0)
         f.write("V")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/f") == b"V2-new"
 
 
@@ -109,9 +116,13 @@ def test_a_write_only_partial_overwrite_after_an_unseen_remote_change_is_estale(
     time.sleep(PAST_FRESHNESS_SECONDS)
     fd = os.open(path, os.O_WRONLY)
     os.pwrite(fd, b"XY", 1)
-    with pytest.raises(OSError) as raised:
+    # A close only queues the save; the fsync sends it and reports the conflict.
+    try:
+        with pytest.raises(OSError) as raised:
+            os.fsync(fd)
+        assert raised.value.errno == errno.ESTALE
+    finally:
         os.close(fd)
-    assert raised.value.errno == errno.ESTALE
     assert get(f"{folder}/f") == b"v2-new"
     assert f"{folder}/f" in errors_of(MOUNT_A)
 
@@ -125,6 +136,7 @@ def test_a_rename_onto_a_name_another_mount_created_meanwhile_is_estale(folder):
     try:
         with open(f"{MOUNT_B}{folder}/dst", "w") as theirs:
             theirs.write("theirs")
+        sync_mount(MOUNT_B)
         with pytest.raises(OSError) as raised:
             os.rename(f"{directory}/src", f"{directory}/dst")
         assert raised.value.errno == errno.ESTALE
@@ -143,6 +155,7 @@ def test_a_local_folder_shows_another_mounts_files_once_one_is_looked_up(folder)
     os.mkdir(f"{MOUNT_B}{folder}/d")
     with open(f"{MOUNT_B}{folder}/d/f", "w") as f:
         f.write("x")
+    sync_mount(MOUNT_B)
     wait_until(lambda: get(f"{folder}/d/f") == b"x")
     assert open(f"{MOUNT_A}{folder}/d/f").read() == "x"
     assert os.listdir(f"{MOUNT_A}{folder}/d") == ["f"]

@@ -13,7 +13,8 @@ import urllib.error
 import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
-                      delta, editor_save, errors_of, get, put, requests_of, wait_until, batch_put)
+                      delta, editor_save, errors_of, get, put, requests_of, sync_mount, wait_until,
+                      batch_put)
 
 MIB = 1024 * 1024
 
@@ -39,12 +40,14 @@ def test_append_and_redirect(folder):
     os.makedirs(os.path.dirname(path))
     sh(f"echo a > {path}; echo b >> {path}")
     assert open(path).read() == "a\nb\n"
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/f") == b"a\nb\n"
 
 
 def test_partial_overwrite(folder):
     put(f"{folder}/f", "abcd")
     sh(f"printf XY | dd of={MOUNT_A}{folder}/f bs=1 seek=1 conv=notrunc status=none")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/f") == b"aXYd"
 
 
@@ -69,7 +72,10 @@ def test_cat_into_a_new_file_costs_one_upload(folder):
     put(f"{folder}/src", "content")
     before = requests_of(MOUNT_A)
     sh(f"cat {MOUNT_A}{folder}/src > {MOUNT_A}{folder}/dst")
-    assert delta(before, requests_of(MOUNT_A))["put"] == 1
+    sync_mount(MOUNT_A)
+    # The one save is an item of one `batch` request, not a `put`.
+    used = delta(before, requests_of(MOUNT_A))
+    assert used["batch"] == 1 and used["put"] == 0, used
     assert get(f"{folder}/dst") == b"content"
 
 
@@ -81,6 +87,7 @@ def test_mkstemp_fchmod_replace(folder):
     os.write(fd, b"new")
     os.close(fd)
     os.replace(temp, f"{directory}/report.txt")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/report.txt") == b"new"
     assert sorted(os.listdir(directory)) == ["report.txt"]
 
@@ -93,12 +100,14 @@ def test_editor_style_save_costs_at_most_five_requests(folder):
     editor_save(target)
     used = delta(before, requests_of(MOUNT_A))
     assert used["total"] <= 5, used
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/doc.md") == b"v2"
 
 
 def test_sed_in_place(folder):
     put(f"{folder}/f", "hello world\n")
     sh(f"sed -i s/world/mount/ {MOUNT_A}{folder}/f")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/f") == b"hello mount\n"
 
 
@@ -109,6 +118,7 @@ def test_vim_saves_despite_swap_files_being_rejected(folder):
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/notes.txt") == b"line\nadded\n"
 
 
@@ -117,6 +127,7 @@ def test_openpyxl_style_truncating_write(folder):
     with open(f"{MOUNT_A}{folder}/book.xlsx", "wb") as book:
         for chunk in range(100):
             book.write(bytes([chunk]) * 4096)
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/book.xlsx") == b"".join(bytes([c]) * 4096 for c in range(100))
 
 
@@ -209,7 +220,13 @@ def test_folder_move_rm_r_and_mkdir_p(folder):
     assert get(f"{folder}/d2/x/a") == b"a"
     sh(f"rm -r {MOUNT_A}{folder}/d2")
     assert not os.path.exists(f"{MOUNT_A}{folder}/d2")
+    # The deletes are queued; after a sync the server has no such file.
+    sync_mount(MOUNT_A)
+    with pytest.raises(urllib.error.HTTPError) as missing:
+        get(f"{folder}/d2/x/a")
+    assert missing.value.code == 404
     sh(f"mkdir -p {MOUNT_A}{folder}/p/q && echo z > {MOUNT_A}{folder}/p/q/z")
+    sync_mount(MOUNT_A)
     assert get(f"{folder}/p/q/z") == b"z\n"
 
 
@@ -263,6 +280,7 @@ def test_the_workload_user_owns_entries_and_others_cannot_write(folder):
     owner = subprocess.run(["setpriv", "--reuid", "1000", "--regid", "1000", "--clear-groups",
                             "sh", "-c", f"echo mine > {path}"], capture_output=True)
     assert owner.returncode == 0, owner.stderr
+    sync_mount(MOUNT_A)
     stranger = subprocess.run(["setpriv", "--reuid", "2000", "--regid", "2000", "--clear-groups",
                                "sh", "-c", f"echo theirs > {path}"], capture_output=True)
     assert stranger.returncode != 0
@@ -309,6 +327,7 @@ def mapped_edit_saved(folder, name):
 def test_writes_through_a_shared_mapping_are_saved_on_close_or_msync(folder, close_first, msync):
     put(f"{folder}/mapped", b"a" * MAPPED_SIZE)
     edit_through_a_shared_mapping(f"{MOUNT_A}{folder}/mapped", close_first, msync)
+    sync_mount(MOUNT_A)
     assert mapped_edit_saved(folder, "mapped")
 
 
@@ -363,3 +382,47 @@ def test_two_mounts_race_for_a_lock_file(folder):
     assert sorted(outcomes.values()) == [0, errno.EEXIST], outcomes
     winner = next(mount for mount, outcome in outcomes.items() if outcome == 0)
     wait_until(lambda: server_holds(f"{folder}/repo/index.lock", winner.encode()))
+
+
+def test_sync_of_a_read_handle_sends_the_queue(folder):
+    # `sync <file>` opens the file read-only; its fsync still sends what the mount queued, so
+    # other mounts and the API see the saves at once, with no wait for the 10 ms window.
+    names = [f"f{i}" for i in range(20)]
+    os.makedirs(f"{MOUNT_A}{folder}")
+    for name in names:
+        with open(f"{MOUNT_A}{folder}/{name}", "w") as f:
+            f.write(f"content of {name}")
+    sh(f"sync {MOUNT_A}{folder}/f0")
+    for name in names:
+        assert get(f"{folder}/{name}") == f"content of {name}".encode()
+        assert open(f"{MOUNT_B}{folder}/{name}").read() == f"content of {name}"
+
+
+def test_rm_r_and_recreate(folder):
+    for name in ("a/b/one", "a/b/two", "a/three"):
+        put(f"{folder}/{name}", "old")
+    tree = f"{MOUNT_A}{folder}/a"
+    assert sorted(os.listdir(tree)) == ["b", "three"]
+    sh(f"rm -r {tree}")
+    sh(f"mkdir {tree}")
+    sh(f"echo new > {tree}/inside")
+    sync_mount(MOUNT_A)
+    assert os.listdir(tree) == ["inside"]
+    assert get(f"{folder}/a/inside") == b"new\n"
+    for name in ("a/b/one", "a/b/two", "a/three"):
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            get(f"{folder}/{name}")
+        assert missing.value.code == 404
+    assert os.listdir(f"{MOUNT_B}{folder}/a") == ["inside"]
+
+
+def test_rm_then_write_the_same_name(folder):
+    put(f"{folder}/f", "old")
+    path = f"{MOUNT_A}{folder}/f"
+    assert open(path).read() == "old"
+    sh(f"rm {path}; echo x > {path}")
+    assert open(path).read() == "x\n"
+    sync_mount(MOUNT_A)
+    assert get(f"{folder}/f") == b"x\n"
+    assert open(f"{MOUNT_B}{folder}/f").read() == "x\n"
+    assert f"{folder}/f" not in errors_of(MOUNT_A)

@@ -72,6 +72,26 @@ def batch_put(files):
         assert not failed, failed[:3]
 
 
+# A file only for `sync_mount`: any descriptor's fsync sends the mount's queue, a read-only one too.
+SYNC_MARKER = "/e2e-sync-marker"
+_marker_saved = False
+
+
+def sync_mount(mount):
+    """Sends everything the mount has queued (saves and deletes) and waits for the answer,
+    as `sync <file>` does. A close returns before its save, so a test that reads the writes
+    through the API or another mount calls this first."""
+    global _marker_saved
+    if not _marker_saved:
+        put(SYNC_MARKER, "")
+        _marker_saved = True
+    fd = os.open(f"{mount}{SYNC_MARKER}", os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def request_counts(status_text):
     """The request counters from the text of a mount's status file."""
     line = next(line for line in status_text.splitlines() if line.startswith("requests:"))

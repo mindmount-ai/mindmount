@@ -162,7 +162,9 @@ def main():
         lambda: run(f"grep -r NEEDLE {mounted}/tree > /dev/null"), NO_CONTENT_RETRANSFER,
     )
     open(f"{mounted}/doc.md").read()
-    measure("editor-style save", None, 5, lambda: editor_save(f"{mounted}/doc.md"))
+    # The temp file's save and the rename's wait for the queue go as `batch` requests, not
+    # `put`s: the count can only fall, so the budget stays 5 and `put` must be 0.
+    measure("editor-style save", None, 5, lambda: editor_save(f"{mounted}/doc.md"), {"put": 0})
     measure("50 MB read, cold", 50 * 1024 * 1024 / (150 * 1024 * 1024), None, lambda: run(f"cat {mounted}/mixed/50mb.bin > /dev/null"))
     os.stat(f"{mounted}/mixed/50mb.bin")
     measure("50 MB read, repeat", None, None, lambda: run(f"cat {mounted}/mixed/50mb.bin > /dev/null"), CACHED_REPEAT_READ)
