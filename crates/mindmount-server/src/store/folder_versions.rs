@@ -115,6 +115,8 @@ pub async fn lock_folders(
 /// with none, as of the change `change`; one statement, run after the change's node writes
 /// under the folders' locks. The probe is an index range probe that stops at the first
 /// entry, never a count. Also reconciles, at turn-on, rows left open from an earlier period.
+/// An ended row records the folder's own carrier then (`ended_carrier`), which decides who
+/// sees the folder in the past once it is gone.
 pub async fn update_folders(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -155,7 +157,12 @@ pub async fn update_folders(
 }
 
 /// Bounds are passed as columns: under row-level security an index condition must compare
-/// with a parameter or a column (see `write::nodes_below`).
+/// with a parameter or a column (see `write::nodes_below`). An ending folder's own carrier
+/// is that of the deepest node on its chain (the folder and the folders above it) as it was
+/// before the request: a node there now, or one this request's operation deleted (its
+/// recorded carrier) or moved away (its carrier before the move). The anchors a request
+/// removes still count, so a restricted folder deleted with its open parent keeps its own
+/// carrier; it is computed only for the rows that end.
 pub const UPDATE_FOLDERS_SQL: &str = "WITH f AS (
          SELECT f.path, f.parent_path, f.window_days, f.policy_node_id,
                 EXISTS (SELECT 1 FROM nodes n
@@ -173,7 +180,31 @@ pub const UPDATE_FOLDERS_SQL: &str = "WITH f AS (
          FROM f WHERE f.live AND f.open_change IS NULL
      )
      UPDATE folder_versions o
-     SET superseded_by = $2, expires_at = now() + make_interval(days => o.window_days)
+     SET superseded_by = $2, expires_at = now() + make_interval(days => o.window_days),
+         ended_carrier = (
+             WITH chain AS (
+                 SELECT '/' AS path
+                 UNION ALL
+                 SELECT left(f.path, s.i - 1) FROM generate_series(2, length(f.path)) AS s(i)
+                 WHERE substr(f.path, s.i, 1) = '/'
+                 UNION ALL
+                 SELECT f.path
+             ), operation AS (
+                 SELECT operation_id FROM changes WHERE tenant_id = $1 AND id = $2
+             )
+             SELECT x.carrier FROM (
+                 SELECT n.path, n.acl_node_id AS carrier FROM nodes n
+                 WHERE n.tenant_id = $1 AND n.path IN (SELECT path FROM chain)
+                 UNION ALL
+                 SELECT c.path, c.acl_node_id FROM changes c
+                 WHERE c.tenant_id = $1 AND c.path IN (SELECT path FROM chain)
+                   AND c.op = 'delete' AND c.operation_id = (SELECT operation_id FROM operation)
+                 UNION ALL
+                 SELECT c.old_path, c.old_acl_node_id FROM changes c
+                 WHERE c.tenant_id = $1 AND c.old_path IN (SELECT path FROM chain)
+                   AND c.op = 'move' AND c.operation_id = (SELECT operation_id FROM operation)
+             ) x
+             ORDER BY length(x.path) DESC LIMIT 1)
      FROM f
      WHERE o.tenant_id = $1 AND o.path = f.path AND o.change_id = f.open_change
        AND NOT f.live";

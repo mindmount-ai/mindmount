@@ -348,6 +348,21 @@ async fn anchor_row(app: &TestApp, path: &str) -> Option<(Option<bool>, bool, bo
     .unwrap()
 }
 
+async fn anchor_stamps(
+    app: &TestApp,
+    path: &str,
+) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
+    let tenant = app.tenant_id().await;
+    sqlx::query_as(
+        "SELECT history_since, history_until FROM nodes WHERE tenant_id = $1 AND path = $2",
+    )
+    .bind(tenant)
+    .bind(path)
+    .fetch_one(app.owner_pool().await)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn a_folder_whose_anchor_was_removed_keeps_its_view_until_the_removal() {
     let app = TestApp::spawn().await;
@@ -365,6 +380,14 @@ async fn a_folder_whose_anchor_was_removed_keeps_its_view_until_the_removal() {
         anchor_row(&app, "/docs").await,
         Some((None, true, true)),
         "a removed anchor with history stamps stays as an inherit anchor"
+    );
+    let stamped = anchor_stamps(&app, "/docs").await;
+    remove_anchor(&app, "/docs").await;
+    invariant::check(&app, Some(&model)).await;
+    assert_eq!(
+        anchor_stamps(&app, "/docs").await,
+        stamped,
+        "a repeated removal changes nothing"
     );
     assert_eq!(
         names(&view(&app.root(), "/docs", then, None, None).await),
@@ -647,6 +670,83 @@ async fn a_deleted_restricted_folder_hides_itself_and_its_files_at_a_moment() {
         names(&view(&app.root(), "/docs/team", then, None, None).await),
         ["plan.md", "sub"]
     );
+}
+
+/// Deleting an open folder with a restricted folder inside: the restricted folder ended with
+/// its own carrier, so the readers of the open one never see its name; its open parent stays
+/// visible (team lead, 2026-11-13).
+#[tokio::test]
+async fn a_restricted_folder_deleted_with_its_open_parent_keeps_its_own_carrier() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/area", 30).await;
+    app.restrict("/area/docs/team", "bob").await;
+    invariant::check(&app, None).await;
+    seed(&app, "/area/docs/team/plan.md", "plan").await;
+    seed(&app, "/area/docs/pub/note.md", "note").await;
+    let then = latest(&app).await;
+    let removed = delete_folder(app.root(), "/area/docs").await;
+    assert_eq!(removed.status(), 200);
+    invariant::check(&app, None).await;
+    let at = then.to_string();
+
+    let alice = reader(&app, "alice");
+    assert_eq!(
+        names(&view(&alice, "/area/docs", then, None, None).await),
+        ["pub"]
+    );
+    assert_refused(
+        stat_at(&alice, "/area/docs/team", &at).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    assert_eq!(
+        past_entry(&alice, "/area/docs/pub", then).await,
+        PastEntry::folder(p("/area/docs/pub"))
+    );
+    assert_eq!(
+        names(&view(&app.root(), "/area/docs", then, None, None).await),
+        ["pub", "team"]
+    );
+}
+
+/// A folder delete that removes a link elsewhere ends the link's folder with that folder's
+/// own carrier, not the deleted folder's: a hidden folder never shows by the change that
+/// ended it (team lead, 2026-11-13).
+#[tokio::test]
+async fn a_link_folder_ended_by_a_delete_elsewhere_keeps_its_own_carrier() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/area", 30).await;
+    app.restrict("/area/secret", "bob").await;
+    invariant::check(&app, None).await;
+    seed(&app, "/area/pub/file.md", "file").await;
+    app.link("/area/secret/links/l", "/area/pub/file.md", false)
+        .await;
+    invariant::check(&app, None).await;
+    let then = latest(&app).await;
+    let removed = delete_folder(app.root(), "/area/pub").await;
+    assert_eq!(removed.status(), 200);
+    invariant::check(&app, None).await;
+    let at = then.to_string();
+
+    let alice = reader(&app, "alice");
+    assert_refused(
+        stat_at(&alice, "/area/secret/links", &at).await,
+        404,
+        ErrorCode::NotFound,
+    )
+    .await;
+    assert_eq!(
+        past_entry(&alice, "/area/pub", then).await,
+        PastEntry::folder(p("/area/pub")),
+        "a folder ended in an open folder stays visible"
+    );
+    for allowed in [reader(&app, "bob"), app.root()] {
+        assert_eq!(
+            past_entry(&allowed, "/area/secret/links", then).await,
+            PastEntry::folder(p("/area/secret/links"))
+        );
+    }
 }
 
 async fn past_entry(actor: &Actor<'_>, path: &str, at: i64) -> PastEntry {

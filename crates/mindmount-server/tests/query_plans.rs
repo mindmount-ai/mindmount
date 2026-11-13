@@ -853,11 +853,11 @@ async fn expiry_pass_uses_the_expiry_index(seeded: &Seeded) {
         .app
         .owner_sql(&format!(
             "INSERT INTO folder_versions (tenant_id, path, parent_path, change_id, superseded_by,
-                                          expires_at, window_days, policy_node_id)
+                                          expires_at, ended_carrier, window_days, policy_node_id)
              SELECT st.t, '/kb/gone' || j, '/kb', 100000 + j, 100000 + j,
                     now() + CASE WHEN j % {EXPIRED_EVERY} = 0
                                  THEN -interval '1 day' ELSE interval '1 day' END,
-                    30, gen_random_uuid()
+                    gen_random_uuid(), 30, gen_random_uuid()
              FROM {tenants} st CROSS JOIN generate_series(1, {DEEP_FOLDERS}) j"
         ))
         .await;

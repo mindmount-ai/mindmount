@@ -225,10 +225,12 @@ CREATE TABLE folder_versions (          -- when a folder existed, while its pare
     change_id       BIGINT NOT NULL,        -- the change that started it (first file under it)
     superseded_by   BIGINT,                 -- the change that ended it (last file left)
     expires_at      TIMESTAMPTZ,            -- that change's time + window_days
+    ended_carrier   UUID,                   -- the folder's own carrier when it ended
     window_days     INTEGER NOT NULL CHECK (window_days BETWEEN 1 AND 365),
     policy_node_id  UUID NOT NULL,
     PRIMARY KEY (tenant_id, change_id, path),
-    CHECK ((superseded_by IS NULL) = (expires_at IS NULL))
+    CHECK ((superseded_by IS NULL) = (expires_at IS NULL)),
+    CHECK ((superseded_by IS NULL) = (ended_carrier IS NULL))
 ) PARTITION BY HASH (tenant_id);
 CREATE INDEX folder_versions_parent ON folder_versions (tenant_id, parent_path, path, change_id DESC);
 CREATE INDEX folder_versions_open ON folder_versions (tenant_id, path) WHERE superseded_by IS NULL;
@@ -415,6 +417,8 @@ This part works in every folder, with history on or off.
   `DELETE /v1/anchors` of an anchor with either stamp set clears its ACL and policy and keeps
   the row as an inherit anchor with its stamps (the policy change is then that of `null`), and
   removing the ACL of such an anchor keeps it too. Only an anchor with no stamps is deleted.
+  A repeated `DELETE` of such an anchor answers 204, writes its `policy` audit row and
+  changes nothing else.
 - `GET /v1/anchors?path=` (`fs:admin`, new): each anchor at or below `path` with its policy,
   window, `history_since`, and, for an anchor that made versions, its version count and
   content bytes in Postgres and in S3 (computed by query when asked; a key that several
@@ -507,7 +511,12 @@ while its parent was versioned, so a point-in-time view reads only direct childr
 - **Start and end.** As in the live model, a folder exists while any entry (a file, a link or an
   anchor) is under it. It **starts** (a row inserted, `change_id` = the change) when the first
   entry lands under it, and **ends** (`superseded_by` = the change, `expires_at` = its time
-  plus the window) when the last entry leaves.
+  plus the window) when the last entry leaves. An ending row records the folder's own
+  carrier then (`ended_carrier`, team lead, 2026-11-13): that of the deepest node on the
+  folder's chain as it was before the request, counting the anchors the request's operation
+  deleted (their recorded carrier) or moved away (their carrier before the move). It is
+  computed in the same statement, only for the rows that end, and decides who sees the
+  folder in the past once it is gone (section 7).
 - **Which writes.** Only changes that add an entry at a path or remove one (create, delete,
   move, a restore that returns a file) touch folder rows; a save of an existing file does not.
   The affected folders are the ancestors of the path (both paths for a move, and the moved
@@ -587,11 +596,12 @@ rows; they hold no content).
   current access as above), not the old path. A folder in a point-in-time view (an entry of
   `list?at=`, `stat?at=` of a folder, or the folder `list?at=` lists) follows the same rule
   (team lead, 2026-11-13, fail closed): while it is live now (it has live entries), the
-  caller must read the current carrier of its path; once it is gone, the carrier recorded on
-  the change that ended its newest folder row, while that carrier's node exists, and admins
-  only after that. So a restricted folder deleted with its files hides its name as well as
-  its files. A folder delete ends its folders with a change of the deleted subtree, never with
-  the unlink of a link elsewhere that went with it. The folder filter is in the page query,
+  caller must read the current carrier of its path; once it is gone, its own carrier when its
+  newest folder row ended (`ended_carrier`, section 5), while that carrier's node exists, and
+  admins only after that. Each folder keeps its own carrier, whatever request ended it: a
+  restricted folder deleted with its files, or with the open folder above it, hides its name
+  as well as its files, and a folder emptied by a delete elsewhere (a link that went with its
+  target) is shown by its own carrier, not the deleted folder's. The folder filter is in the page query,
   with the same batches and scan cap as files.
   `list?at=` keeps its pages full without collecting every candidate: the page query joins
   `nodes` and filters live files by their carrier in SQL; the deleted files of each scanned
@@ -612,7 +622,9 @@ rows; they hold no content).
 one probe of `changes_created` (team lead, 2026-11-13, after the owner's efficiency
 question: the probe by id walked back over every change made since, so its cost grew with
 the time since the moment; the index costs one more index entry per change); from there,
-change ids order everything. The path is resolved through today's links, as `GET
+change ids order everything. Under concurrent transactions `created_at` is each
+transaction's start, so this can leave out a change with a higher id whose `created_at` is
+also at or before the time. The path is resolved through today's links, as `GET
 /v1/changes` does. The rule everywhere
 is **what was at this path at this moment**. A path reused by another file reads the file that
 was there at `at`; `history <path>` follows the file now at `path` through its own past.

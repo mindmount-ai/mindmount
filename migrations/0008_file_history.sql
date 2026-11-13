@@ -113,10 +113,12 @@ CREATE TABLE folder_versions (
     change_id       BIGINT NOT NULL,        -- the change that started it (first file under it)
     superseded_by   BIGINT,                 -- the change that ended it (last file left)
     expires_at      TIMESTAMPTZ,            -- that change's time + window_days
+    ended_carrier   UUID,                   -- the folder's own carrier when it ended
     window_days     INTEGER NOT NULL CHECK (window_days BETWEEN 1 AND 365),
     policy_node_id  UUID NOT NULL,
     PRIMARY KEY (tenant_id, change_id, path),
-    CHECK ((superseded_by IS NULL) = (expires_at IS NULL))
+    CHECK ((superseded_by IS NULL) = (expires_at IS NULL)),
+    CHECK ((superseded_by IS NULL) = (ended_carrier IS NULL))
 ) PARTITION BY HASH (tenant_id);
 CREATE INDEX folder_versions_parent ON folder_versions (tenant_id, parent_path, path, change_id DESC);
 CREATE INDEX folder_versions_open ON folder_versions (tenant_id, path) WHERE superseded_by IS NULL;

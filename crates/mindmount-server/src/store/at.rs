@@ -192,23 +192,23 @@ pub async fn entry_at(
 }
 
 /// For a folder of `$2` at `$3` (`$4`, `$5`: its descendant bounds): whether it has live
-/// entries now, and the carrier recorded on the change that ended its newest folder row,
-/// when that carrier's node still exists.
+/// entries now, and the folder's own carrier recorded when its newest folder row ended
+/// (`ended_carrier`), when that carrier's node still exists.
 pub const FOLDER_CARRIERS_SQL: &str = r#"
 SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $4 AND path < $5) AS live,
-       (SELECT c.acl_node_id
-        FROM (SELECT e.superseded_by FROM folder_versions e
+       (SELECT newest.ended_carrier
+        FROM (SELECT e.ended_carrier FROM folder_versions e
               WHERE e.tenant_id = $1 AND e.parent_path = $2 AND e.path = $3
               ORDER BY e.change_id DESC LIMIT 1) newest
-        JOIN changes c ON c.tenant_id = $1 AND c.id = newest.superseded_by
-        WHERE EXISTS (SELECT 1 FROM nodes z WHERE z.tenant_id = $1 AND z.id = c.acl_node_id))
+        WHERE EXISTS (SELECT 1 FROM nodes z
+                      WHERE z.tenant_id = $1 AND z.id = newest.ended_carrier))
            AS ended_carrier
 "#;
 
 /// Whether the caller sees the folder `resolved` in a point-in-time view (spec 7, team lead,
 /// 2026-11-13): while it is live now, by the current carrier of its path; once it is gone,
-/// by the carrier recorded on the change that ended its folder row while that carrier's
-/// node exists, and by admins only after that. A gone folder is shown by its own past
+/// by its own carrier recorded when its newest folder row ended while that carrier's node
+/// exists, and by admins only after that. A gone folder is shown by its own past
 /// access, never by the folder it was in: a restricted folder deleted with its files stays
 /// hidden.
 pub async fn folder_shown(
@@ -286,8 +286,8 @@ ORDER BY s.path
 /// paths after `$4` with a `folder_versions` row (by `parent_path`, `folder_versions_parent`)
 /// that started by then and had not ended, each with whether the caller sees it
 /// (`folder_shown`, in the query): a folder live now by the current carrier of its path (the
-/// node there, else the listed folder's `$7`); a gone one by the carrier recorded on the
-/// change that ended its newest row while that carrier's node exists. `$6` is the caller's
+/// node there, else the listed folder's `$7`); a gone one by its own carrier recorded when its
+/// newest row ended, while that carrier's node exists. `$6` is the caller's
 /// readable carriers, `NULL` for every carrier. One row per scanned path, as for files.
 pub const PAST_FOLDERS_SQL: &str = r#"
 WITH scanned AS (
@@ -310,13 +310,12 @@ CROSS JOIN LATERAL (
     ) AS carrier
 ) live
 LEFT JOIN LATERAL (
-    SELECT c.acl_node_id AS carrier
-    FROM (SELECT e.superseded_by FROM folder_versions e
+    SELECT newest.ended_carrier AS carrier
+    FROM (SELECT e.ended_carrier FROM folder_versions e
           WHERE e.tenant_id = $1 AND e.parent_path = $2 AND e.path = s.path
           ORDER BY e.change_id DESC LIMIT 1) newest
-    JOIN changes c ON c.tenant_id = $1 AND c.id = newest.superseded_by
     WHERE live.carrier IS NULL
-      AND EXISTS (SELECT 1 FROM nodes z WHERE z.tenant_id = $1 AND z.id = c.acl_node_id)
+      AND EXISTS (SELECT 1 FROM nodes z WHERE z.tenant_id = $1 AND z.id = newest.ended_carrier)
 ) ended ON true
 ORDER BY s.path
 "#;

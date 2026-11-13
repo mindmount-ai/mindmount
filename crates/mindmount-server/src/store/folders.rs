@@ -213,10 +213,7 @@ async fn record_folder_delete_history(
     lock_folders(conn, tenant, &folder_paths).await?;
     record_versions(conn, tenant, &versions).await?;
     end_newest_many(conn, tenant, &endings).await?;
-    // The folders end with a change of the subtree, never the unlink of a link elsewhere:
-    // a point-in-time view shows a gone folder by the carrier its ending change records.
-    let last_inside = rows.iter().filter_map(|row| changes.get(&row.id)).max();
-    if let Some(&last) = last_inside {
+    if let Some(last) = changes.values().copied().max() {
         update_folders(conn, tenant, last, &folders).await?;
     }
     let keys: Vec<&BlobKey> = deleted
