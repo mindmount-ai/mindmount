@@ -103,6 +103,11 @@ impl Queue {
     /// operation: its outcome is not known, so neither is the base the new one needs. A put
     /// waits behind such a delete; a delete meeting such a put is refused (`MustWait`).
     pub fn push(&mut self, entry: Entry) -> Pushed {
+        // A put waits there while the delete it waits for is queued or being sent again.
+        if !entry.is_delete() && self.waiting.contains_key(&entry.path) {
+            self.wait_behind_delete(entry);
+            return Pushed::Queued;
+        }
         let Some(&seq) = self.by_path.get(&entry.path) else {
             self.insert_new(entry);
             return Pushed::Queued;
@@ -163,6 +168,10 @@ impl Queue {
         let Some((seq, mut put)) = self.waiting.remove(path) else {
             return;
         };
+        debug_assert!(
+            !self.by_path.contains_key(path),
+            "a put for the path waited behind the delete"
+        );
         (put.condition, put.first_save) = match end {
             DeleteEnd::Done => (Condition::MustNotExist, true),
             DeleteEnd::Failed(condition) => (condition, false),
@@ -695,6 +704,38 @@ mod tests {
             assert_eq!(put.body_len, 4, "the newer buffer");
             assert!(!put.is_delete() && !put.sent);
         }
+    }
+
+    /// Review fix: a put pushed while the sent delete's resend is in flight (no queued entry
+    /// for the path) joins the put already waiting, so one entry results.
+    #[test]
+    fn a_put_during_the_resend_joins_the_waiting_put() {
+        let mut q = Queue::default();
+        q.push(delete("/a", "\"b\""));
+        let (seq, entry) = q.take_batch().remove(0);
+        q.put_back(seq, entry);
+        let first = put("/a", Condition::MustNotExist, true, 3);
+        let first_key = first.key;
+        q.push(first);
+        let resend = q.take_batch();
+        assert_eq!(resend.len(), 1, "the delete's resend");
+        assert_eq!(
+            q.push(put("/a", Condition::MustNotExist, true, 7)),
+            Pushed::Queued
+        );
+        assert_eq!(q.len(), 1, "one waiting put");
+        q.delete_ended(&p("/a"), DeleteEnd::Done);
+        assert_eq!(q.len(), 1);
+        let batch = q.take_batch();
+        assert_eq!(batch.len(), 1);
+        let put = &batch[0].1;
+        assert_eq!(
+            (put.key, put.body_len),
+            (first_key, 7),
+            "first key, newer buffer"
+        );
+        assert_eq!(put.condition, Condition::MustNotExist);
+        assert!(q.is_empty());
     }
 
     #[test]
