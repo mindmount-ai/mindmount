@@ -347,8 +347,9 @@ async fn a_save_opened_during_a_folder_rename_lands_at_the_new_path() {
     assert!(h.server_lacks("/d/x").await);
 }
 
-/// Spec X-8: an `O_EXCL` create in a folder being renamed waits for the rename and claims
-/// its name under the new path, instead of re-creating the old folder on the server.
+/// Spec X-8: an immediate claim (`O_EXCL` of a lock file) in a folder being renamed waits
+/// for the rename and claims its name under the new path, instead of re-creating the old
+/// folder on the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_exclusive_create_during_a_folder_rename_lands_at_the_new_path() {
     let h = Harness::with_config(|c| c.metadata_freshness = LONG_FRESHNESS).await;
@@ -362,7 +363,7 @@ async fn an_exclusive_create_during_a_folder_rename_lands_at_the_new_path() {
     hold.entered().await;
     let mut create = tokio::spawn({
         let core = h.core.clone();
-        async move { core.create(d, "n", exclusive_mode()).await }
+        async move { core.create(d, "n.lock", exclusive_mode()).await }
     });
     let early = tokio::time::timeout(EARLY, &mut create).await;
     hold.release();
@@ -374,10 +375,10 @@ async fn an_exclusive_create_during_a_folder_rename_lands_at_the_new_path() {
     let (_, opened) = created.expect("the create succeeds");
     h.core.release(opened.fh).await;
     assert!(
-        h.server_lacks("/d/n").await,
+        h.server_lacks("/d/n.lock").await,
         "nothing re-created at the old path"
     );
-    assert_eq!(h.server_bytes("/e/n").await, b"");
+    assert_eq!(h.server_bytes("/e/n.lock").await, b"");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

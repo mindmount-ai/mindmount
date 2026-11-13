@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 
@@ -334,3 +335,31 @@ def test_a_file_replaced_by_a_folder_shows_as_a_folder_and_its_handle_keeps_work
         assert os.pread(fd, 16, 0) == b"old"
     finally:
         os.close(fd)
+
+
+def test_two_mounts_race_for_a_lock_file(folder):
+    # A name on the immediate-claim list (`*.lock`) is claimed on the server at the create,
+    # so two `git commit`s on two machines cannot both take `.git/index.lock`.
+    put(f"{folder}/.git/HEAD", "ref: refs/heads/main\n")
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def claim(mount):
+        barrier.wait()
+        try:
+            fd = os.open(f"{mount}{folder}/.git/index.lock", os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except OSError as error:
+            outcomes[mount] = error.errno
+            return
+        os.write(fd, mount.encode())
+        os.close(fd)
+        outcomes[mount] = 0
+
+    threads = [threading.Thread(target=claim, args=(mount,)) for mount in (MOUNT_A, MOUNT_B)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes.values()) == [0, errno.EEXIST], outcomes
+    winner = next(mount for mount, outcome in outcomes.items() if outcome == 0)
+    wait_until(lambda: server_holds(f"{folder}/.git/index.lock", winner.encode()))

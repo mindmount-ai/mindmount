@@ -360,6 +360,10 @@ pub struct WriteState {
     /// mount never saves that content again on its own (spec "A whole batch refused"); only
     /// a change after it makes the file unsaved again.
     refused_at: Option<u64>,
+    /// An exclusive create (`O_EXCL`) not saved yet: its first save claims the name, and a
+    /// conflict means the name was created elsewhere (spec "Exclusive create and the
+    /// immediate-claim list").
+    exclusive_create: bool,
     /// Where the file's save stands in the group-commit queue.
     group: GroupSave,
     facts: Arc<WriteFacts>,
@@ -401,6 +405,18 @@ impl WriteState {
         state
     }
 
+    /// An exclusive create claimed by its first save: a plain create that must not exist.
+    pub fn exclusive_create(ino: Ino, buffer: WriteBuffer) -> Self {
+        let mut state = Self::plain_create(ino, buffer);
+        state.exclusive_create = true;
+        state
+    }
+
+    /// An exclusive create whose first save has not landed yet.
+    pub fn is_exclusive_create(&self) -> bool {
+        self.exclusive_create
+    }
+
     /// `O_TRUNC`: an empty whole file, dirty, replacing `base_etag` on save.
     pub fn truncated(ino: Ino, buffer: WriteBuffer, base_etag: Option<ETag>) -> Self {
         let mut state = Self::on_server(ino, buffer, base_etag);
@@ -429,6 +445,7 @@ impl WriteState {
             written_since_upload: false,
             save_at_release: false,
             refused_at: None,
+            exclusive_create: false,
             group: GroupSave::default(),
             facts: Arc::default(),
         };
@@ -599,6 +616,7 @@ impl WriteState {
         }
         self.written_since_upload = false;
         self.save_at_release = false;
+        self.exclusive_create = false;
     }
 
     /// Dirty only from a truncate or a plain create, with no upload in flight: a flush may

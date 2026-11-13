@@ -22,9 +22,12 @@ use crate::locks::InodeGuard;
 use super::RECORD_WITHOUT_ETAG;
 
 impl MountCore {
-    /// Spec "Creating": a plain create lives in this mount until its first upload; an
-    /// exclusive create (`O_EXCL`) asks the server at once, because only the server can
-    /// make it exclusive across mounts.
+    /// Spec "Creating": a create lives in this mount until its first save. An exclusive
+    /// create (`O_EXCL`) is marked "must not exist", so its first save (in a batch) claims
+    /// the name; a name created elsewhere meanwhile is found then (`ESTALE`). A name on the
+    /// immediate-claim list (lock files) is claimed on the server at once instead, so two
+    /// mounts racing for it see `EEXIST` at the create (spec "Exclusive create and the
+    /// immediate-claim list").
     pub async fn create(
         &self,
         parent: Ino,
@@ -33,20 +36,31 @@ impl MountCore {
     ) -> Result<(Entry, Opened), Errno> {
         self.check_writable_mount()?;
         refuse_virtual(parent, name)?;
+        let claim_at_once = mode.exclusive && self.inner.config.immediate_claim_names.matches(name);
         // Held until the new file is in the table (spec "Lock order"), so a rename of a
         // folder above it never runs between resolving the parent's path and the create.
-        let _pass = self.pass_for(parent).await?;
-        let parent_path = self.path_of(parent)?;
-        self.check_create_name(&parent_path, name)?;
-        self.check_parent_writable(&parent_path)?;
-        let path = parent_path.join(name)?;
+        let (_pass, path) = loop {
+            let pass = self.pass_for(parent).await?;
+            let parent_path = self.path_of(parent)?;
+            self.check_create_name(&parent_path, name)?;
+            self.check_parent_writable(&parent_path)?;
+            let path = parent_path.join(name)?;
+            // A claim of a name this mount's queued delete hides would find the old file
+            // on the server: the delete goes first (spec "Waiting": holding nothing).
+            if claim_at_once && self.inner.group_commit.hides(&path) {
+                drop(pass);
+                self.send_queue_and_wait().await?;
+                continue;
+            }
+            break (pass, path);
+        };
 
         let buffer = self.new_buffer(&path)?;
-        let (state, server_record) = if mode.exclusive {
-            let (state, record) = self.create_exclusive(&path, buffer).await?;
+        let (state, server_record) = if claim_at_once {
+            let (state, record) = self.claim_now(&path, buffer).await?;
             (state, Some(record))
         } else {
-            (self.create_local(&path, buffer), None)
+            (self.create_local(&path, buffer, mode.exclusive), None)
         };
         let ino = state.ino();
         // Installing a write state happens under the file's InodeLock (Concurrency model
@@ -69,9 +83,10 @@ impl MountCore {
         Ok((self.entry(attr), Opened::fresh(fh)))
     }
 
-    /// `O_EXCL`: a `PUT` with `If-None-Match: *` creates the empty file on the server now.
-    /// Its answer is the base of the next save and the record `create` answers with.
-    async fn create_exclusive(
+    /// An immediate claim: a `PUT` with `If-None-Match: *` creates the empty file on the
+    /// server now. Its answer is the base of the next save and the record `create` answers
+    /// with.
+    async fn claim_now(
         &self,
         path: &FsPath,
         buffer: WriteBuffer,
@@ -97,14 +112,19 @@ impl MountCore {
         Ok((WriteState::on_server(ino, buffer, base_etag), record))
     }
 
-    /// A plain create: an empty, dirty file that only this mount knows until its first upload.
-    fn create_local(&self, path: &FsPath, buffer: WriteBuffer) -> WriteState {
+    /// An empty, dirty file that only this mount knows until its first upload; `exclusive`
+    /// marks it as an exclusive create, for the line a lost claim writes.
+    fn create_local(&self, path: &FsPath, buffer: WriteBuffer, exclusive: bool) -> WriteState {
         let ino = self
             .inner
             .inodes
             .lock()
             .add_local(path, Kind::File, Origin::PendingCreate);
-        WriteState::plain_create(ino, buffer)
+        if exclusive {
+            WriteState::exclusive_create(ino, buffer)
+        } else {
+            WriteState::plain_create(ino, buffer)
+        }
     }
 
     /// Spec "Writing": every write handle on a file in this mount shares one buffer. The

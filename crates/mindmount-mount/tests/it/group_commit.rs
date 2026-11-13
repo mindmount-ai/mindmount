@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::proxy::Mode;
-use common::{Harness, append_mode, p, write_mode};
+use common::{Harness, append_mode, exclusive_mode, p, write_mode};
 use mindmount_client::reqwest::StatusCode;
 use mindmount_mount::errno::Errno;
 use mindmount_mount::remote::RequestKind;
@@ -1274,5 +1274,191 @@ async fn a_rename_sends_the_deletes_queued_below_it_first() {
     assert!(h.server_lacks("/e/a").await && h.server_lacks("/d/a").await);
     assert!(h.server_lacks("/d").await);
     assert_eq!(h.names_at("/e").await, [".", "..", "b"]);
+    assert_eq!(h.core.error_log_text(), "");
+}
+
+/// Spec "Exclusive create and the immediate-claim list": a name not on the list is created
+/// locally and claimed by its first save, in a batch.
+#[tokio::test]
+async fn an_exclusive_create_sends_one_put_in_a_batch() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.ino("/").await;
+    let before = h.counts();
+    let (_, opened) = h
+        .core
+        .create(root, "f.txt", exclusive_mode())
+        .await
+        .unwrap();
+    assert_eq!(h.counts().since(&before)[RequestKind::Put], 0, "no claim");
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Batch]), (0, 1));
+    assert_eq!(h.server_bytes("/f.txt").await, b"mine");
+}
+
+/// Another mount creates the name between the create and the batch: the item fails with
+/// `412`, the buffer is lost, and the line names the exclusive create.
+#[tokio::test]
+async fn an_exclusive_create_lost_to_another_mount_is_estale() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let (_, opened) = h
+        .core
+        .create(root, "f.txt", exclusive_mode())
+        .await
+        .unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"mine"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    let other = h.second_mount();
+    other.write_file("/f.txt", b"theirs").await.unwrap();
+    other.settle().await;
+    h.settle().await;
+    assert_eq!(h.core.fsync(opened.fh).await, Err(Errno::ESTALE));
+    let errors = h.core.error_log_text();
+    assert!(errors.contains("create /f.txt ESTALE"), "{errors}");
+    assert!(errors.contains("exclusive create"), "{errors}");
+    h.core.release(opened.fh).await;
+    assert_eq!(h.server_bytes("/f.txt").await, b"theirs");
+}
+
+/// A name on the immediate-claim list (`*.lock`) is claimed at once with an empty `PUT
+/// If-None-Match: *`, so a second mount's exclusive create of it is `EEXIST`; its content
+/// follows through the queue.
+#[tokio::test]
+async fn a_lock_file_claims_its_name_at_once() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.ino("/").await;
+    let before = h.counts();
+    let (_, opened) = h
+        .core
+        .create(root, "x.lock", exclusive_mode())
+        .await
+        .unwrap();
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Batch]), (1, 0));
+    let other = h.second_mount();
+    other.ino("/").await;
+    assert_eq!(
+        other
+            .core
+            .create(root, "x.lock", exclusive_mode())
+            .await
+            .unwrap_err(),
+        Errno::EEXIST
+    );
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"held"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Put], used[RequestKind::Batch]), (1, 1));
+    assert_eq!(h.server_bytes("/x.lock").await, b"held");
+}
+
+/// pjdfstest's `create` uses `O_EXCL` (AGENTS.md): the kernel caches the create's answer,
+/// so its times are what `getattr` reports, before and after the batch lands (`ctime` is
+/// `mtime` in the adapter).
+#[tokio::test]
+async fn an_exclusive_create_replies_with_the_times_getattr_reports_later() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let (entry, opened) = h.core.create(root, "made", exclusive_mode()).await.unwrap();
+    let ino = entry.attr.ino;
+    let before = h.core.getattr(ino).await.unwrap().attr;
+    assert_eq!(entry.attr.mtime, before.mtime, "before the batch");
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    assert_eq!(h.server_bytes("/made").await, b"");
+    let after = h.core.getattr(ino).await.unwrap().attr;
+    assert_eq!(entry.attr.mtime, after.mtime, "after the batch");
+}
+
+/// An exclusive create of a name this mount just deleted (the delete still queued): the
+/// file does not exist from the mount's view, so the create succeeds locally, and the queued
+/// delete and the new put merge into a put on the deleted file's base.
+#[tokio::test]
+async fn an_exclusive_create_of_a_name_hidden_by_a_queued_delete_is_local() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f", "old").await;
+    h.ino("/f").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    let before = h.counts();
+    let (_, opened) = h.core.create(root, "f", exclusive_mode()).await.unwrap();
+    h.core
+        .write(opened.fh, 0, Bytes::from_static(b"new"))
+        .await
+        .unwrap();
+    h.core.flush(opened.fh).await.unwrap();
+    h.core.release(opened.fh).await;
+    h.settle().await;
+    let used = h.counts().since(&before);
+    assert_eq!(
+        (
+            used[RequestKind::Put],
+            used[RequestKind::Batch],
+            used[RequestKind::Delete]
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(h.server_bytes("/f").await, b"new");
+    let record = h.api().stat(&p("/f")).await.unwrap();
+    assert_eq!(record.version, Some(Version::new(2)), "a new version of /f");
+    assert_eq!(h.core.error_log_text(), "");
+}
+
+/// A lock file this mount just deleted (the delete still queued): the queue is sent and
+/// waited for first, so the claim finds the name free on the server.
+#[tokio::test]
+async fn a_lock_file_hidden_by_a_queued_delete_is_claimed_after_the_queue() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/a.lock", "old").await;
+    h.ino("/a.lock").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "a.lock").await.unwrap();
+    let before = h.counts();
+    let (_, opened) = h
+        .core
+        .create(root, "a.lock", exclusive_mode())
+        .await
+        .unwrap();
+    let used = h.counts().since(&before);
+    assert_eq!((used[RequestKind::Batch], used[RequestKind::Put]), (1, 1));
+    assert_eq!(h.server_bytes("/a.lock").await, b"", "claimed, empty");
+    h.core.release(opened.fh).await;
+    h.settle().await;
     assert_eq!(h.core.error_log_text(), "");
 }

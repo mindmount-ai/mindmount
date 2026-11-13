@@ -18,6 +18,8 @@ use crate::remote::Fresh;
 const MAX_UPLOADS_PER_COMMIT: usize = 2;
 
 const SAVED_WITHOUT_ETAG: &str = "the save's answer has no ETag";
+const EXCLUSIVE_CREATE_LOST: &str =
+    "exclusive create lost: the name was taken elsewhere before its first save";
 
 /// The response never arrived, so the server may or may not have applied the upload: keep
 /// its key for the next commit (Concurrency model rule 4).
@@ -159,6 +161,15 @@ impl MountCore {
             UploadOutcome::Conflict => {
                 state.mark_lost();
                 let detail = self.conflict_detail(path, state.base_etag()).await;
+                if state.is_exclusive_create() {
+                    let detail = format!("{EXCLUSIVE_CREATE_LOST}; {detail}");
+                    return Err(self.log_failure(
+                        Op::ExclusiveCreate,
+                        path,
+                        Errno::ESTALE,
+                        &detail,
+                    ));
+                }
                 Err(self.log_failure(Op::Save, path, Errno::ESTALE, &detail))
             }
             UploadOutcome::OutcomeUnknown(error) => {

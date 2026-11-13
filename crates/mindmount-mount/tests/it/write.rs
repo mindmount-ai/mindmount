@@ -240,13 +240,13 @@ async fn overwriting_without_reading_is_last_writer_wins() {
 }
 
 #[tokio::test]
-async fn an_exclusive_create_of_a_taken_name_is_eexist() {
+async fn an_immediate_claim_of_a_taken_name_is_eexist() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
-    h.put("/lock", "held").await; // another mount took it after our lookup said "absent"
+    h.put("/held.lock", "held").await; // another mount took it after our lookup said "absent"
     assert_eq!(
         h.core
-            .create(root, "lock", exclusive_mode())
+            .create(root, "held.lock", exclusive_mode())
             .await
             .unwrap_err(),
         Errno::EEXIST
@@ -254,15 +254,15 @@ async fn an_exclusive_create_of_a_taken_name_is_eexist() {
 }
 
 #[tokio::test]
-async fn an_exclusive_create_exists_on_the_server_at_once() {
+async fn an_immediate_claim_exists_on_the_server_at_once() {
     let h = Harness::new().await;
     let (root, _) = h.parent_and_name("/x").await;
     let (_, opened) = h
         .core
-        .create(root, "tmpfile", exclusive_mode())
+        .create(root, "tmpfile.lock", exclusive_mode())
         .await
         .unwrap();
-    assert!(h.api().stat(&p("/tmpfile")).await.is_ok());
+    assert!(h.api().stat(&p("/tmpfile.lock")).await.is_ok());
     h.core.release(opened.fh).await;
 }
 

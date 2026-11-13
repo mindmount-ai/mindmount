@@ -45,7 +45,8 @@ pub fn truncate_mode() -> OpenMode {
     }
 }
 
-/// `O_CREAT|O_EXCL`: the create claims the name on the server at once.
+/// `O_CREAT|O_EXCL`: the first save claims the name, or the create itself for a name on the
+/// immediate-claim list (`*.lock`).
 pub fn exclusive_mode() -> OpenMode {
     OpenMode {
         write: true,
