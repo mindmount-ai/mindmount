@@ -3,6 +3,8 @@
 //! or `folder_versions`. Each query is
 //! planned twice: with its values bound (a custom plan) and as a generic plan, which is what
 //! a prepared statement settles on after a few executions.
+//!
+//! "spec" names `docs/specs/2026-11-13-file-history.md`; "spec N" is its design section N.
 
 #[allow(dead_code)] // this binary uses a few of the shared helpers
 mod common;
@@ -22,7 +24,7 @@ use mindmount_server::store::at::{
     VIEW_ALL_SQL,
 };
 use mindmount_server::store::batch::{
-    DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
+    DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_FILES_SQL, UPDATE_FILES_SQL,
 };
 use mindmount_server::store::files::READ_CONTENT_SQL;
 use mindmount_server::store::folder_versions::{REMOVE_EXPIRED_FOLDERS_SQL, UPDATE_FOLDERS_SQL};
@@ -382,7 +384,6 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     let _seeding = NEIGHBOUR_SEEDING.lock().await;
     let seeded = seeded().await;
     a_deep_writes_folder_statement_is_index_only(&seeded).await;
-    expiry_pass_uses_the_expiry_index(&seeded).await;
     reads_of_the_past_read_only_what_they_answer(&seeded).await;
     let (tenant, doc) = (seeded.tenant, seeded.doc);
     let mut planner = Planner::open(&seeded).await;
@@ -599,7 +600,7 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
 
     // The bulk statements of `POST /v1/batch`.
     planner
-        .check("batch: lock versions", LOCK_VERSIONS_SQL, |q| {
+        .check("batch: lock files", LOCK_FILES_SQL, |q| {
             q.bind(tenant).bind(vec![doc])
         })
         .await;
@@ -665,6 +666,9 @@ async fn hot_queries_use_indexes_as_the_rls_role() {
     }
 
     planner.assert_indexed();
+    // Last: it ends and expires versions and adds folder rows, which the checks above must
+    // not see.
+    expiry_pass_uses_the_expiry_index(&seeded).await;
 }
 
 /// Queued deletes and pending uploads per tenant: one in a hundred due or stale.
@@ -849,8 +853,8 @@ const EXPIRY_INDEX: &str = "tenant_id_expires_at_idx";
 
 /// The expiry pass finds the oldest expired versions and folder rows through their expiry
 /// indexes, never by reading the tenant's history; its locks, its delete and the anchors
-/// listing's per-anchor aggregate are key lookups. Run inside
-/// `hot_queries_use_indexes_as_the_rls_role`, on its seeded data.
+/// listing's per-anchor aggregate are key lookups. Run last inside
+/// `hot_queries_use_indexes_as_the_rls_role`, on its seeded data, which it changes.
 async fn expiry_pass_uses_the_expiry_index(seeded: &Seeded) {
     let tenants = format!("(SELECT $1::uuid AS t UNION ALL SELECT t FROM {NEIGHBOUR_TENANTS} n)");
     seeded

@@ -492,8 +492,9 @@ struct PlannedMove {
 /// key the move adds or releases. Then one statement for the versions (a move version per
 /// moved file whose source or destination is versioned now, with a copy of its content, and
 /// a replaced file's delete version), the end of the newest version of a moved file versioned
-/// on neither side and of a replaced file's outside history, one statement for the folders on both sides, and last the release of the
-/// replaced file's key. Each path's policy is evaluated with the anchors the move takes along.
+/// on neither side and of a replaced file's outside history, one statement for the folders on
+/// both sides, and last the release of the replaced file's key. Each path's policy is
+/// evaluated with the anchors the move takes along.
 async fn record_move_history(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -547,14 +548,21 @@ async fn record_move_history(
                 && after.at(new_path).is_none()
                 && before.at(&row.path).is_none()
         })
-        .filter_map(|(row, _)| {
-            Some(Ending {
+        .map(|(row, _)| {
+            let newest = written
+                .get(&row.id)
+                .ok_or_else(|| AppError::internal("a moved file was not written"))?
+                .history_change_id;
+            let ending = *changes
+                .get(&row.id)
+                .ok_or_else(|| AppError::internal("a moved file has no change"))?;
+            Ok(Ending {
                 node: row.id,
-                newest: written.get(&row.id)?.history_change_id,
-                ending: *changes.get(&row.id)?,
+                newest,
+                ending,
             })
         })
-        .collect();
+        .collect::<AppResult<_>>()?;
     let mut versions = Vec::with_capacity(planned.len() + 1);
     let mut added: Vec<&BlobKey> = Vec::new();
     for plan in &planned {

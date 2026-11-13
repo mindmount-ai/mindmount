@@ -20,7 +20,8 @@ use crate::store::ids::TenantId;
 use crate::store::operation::Operation;
 
 /// Creates a folder node at `physical` that inherits from `carrier_id`. Anchors exist to
-/// hold an ACL, or to be a link target.
+/// hold an ACL, a history policy or history stamps (when the folder's history started or
+/// ended), or to be a link target.
 pub async fn insert_anchor(
     conn: &mut PgConnection,
     tenant: TenantId,

@@ -7,9 +7,7 @@ mod lookup;
 mod read;
 mod run;
 
-pub use bulk::{
-    DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
-};
+pub use bulk::{DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_FILES_SQL, UPDATE_FILES_SQL};
 pub use lookup::lookup;
 pub use read::read_batch;
 pub use run::{BatchRun, ItemDone, check_batch_shape, check_item_count, run_batch};

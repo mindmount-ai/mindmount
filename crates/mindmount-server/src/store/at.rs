@@ -237,22 +237,42 @@ ORDER BY a.path
 LIMIT $5
 "#;
 
+/// The scalar subquery for one folder's own carrier recorded when its newest folder row ended
+/// (`folder_versions_parent`), while that carrier's node exists; `NULL` otherwise. `$parent`
+/// and `$path` are the SQL expressions of the folder's parent and path; `$1` is the tenant.
+/// A macro, not a function, so the statements that use it stay `const` text. Not used by
+/// `PAST_FOLDERS_SQL`, which reads it only for a folder not live now, in a lateral join.
+macro_rules! ended_carrier_sql {
+    ($parent:literal, $path:literal) => {
+        concat!(
+            "(SELECT newest.ended_carrier
+        FROM (SELECT e.ended_carrier FROM folder_versions e
+              WHERE e.tenant_id = $1 AND e.parent_path = ",
+            $parent,
+            " AND e.path = ",
+            $path,
+            "
+              ORDER BY e.change_id DESC LIMIT 1) newest
+        WHERE EXISTS (SELECT 1 FROM nodes z
+                      WHERE z.tenant_id = $1 AND z.id = newest.ended_carrier))"
+        )
+    };
+}
+
 /// For each folder in `$2` (parents `$3`, descendant bounds `$4`, `$5`): whether it has live
 /// entries now, and its own carrier recorded when its newest folder row ended, while that
 /// carrier's node exists (as `FOLDER_CARRIERS_SQL`, for many folders).
-pub const FOLDERS_CARRIERS_SQL: &str = r#"
+pub const FOLDERS_CARRIERS_SQL: &str = concat!(
+    "
 SELECT f.path,
        EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.path > f.lo AND n.path < f.hi)
            AS live,
-       (SELECT newest.ended_carrier
-        FROM (SELECT e.ended_carrier FROM folder_versions e
-              WHERE e.tenant_id = $1 AND e.parent_path = f.parent AND e.path = f.path
-              ORDER BY e.change_id DESC LIMIT 1) newest
-        WHERE EXISTS (SELECT 1 FROM nodes z
-                      WHERE z.tenant_id = $1 AND z.id = newest.ended_carrier))
-           AS ended_carrier
+       ",
+    ended_carrier_sql!("f.parent", "f.path"),
+    " AS ended_carrier
 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS f(path, parent, lo, hi)
-"#;
+"
+);
 
 /// The point-in-time view of `folder` at moment `n`, its whole subtree (spec 9: a folder
 /// restore), with the files the caller sees: each by `file_visibility` (its current access),
@@ -349,16 +369,14 @@ async fn hidden_gone_folders(
 /// For a folder of `$2` at `$3` (`$4`, `$5`: its descendant bounds): whether it has live
 /// entries now, and the folder's own carrier recorded when its newest folder row ended
 /// (`ended_carrier`), when that carrier's node still exists.
-pub const FOLDER_CARRIERS_SQL: &str = r#"
+pub const FOLDER_CARRIERS_SQL: &str = concat!(
+    "
 SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $4 AND path < $5) AS live,
-       (SELECT newest.ended_carrier
-        FROM (SELECT e.ended_carrier FROM folder_versions e
-              WHERE e.tenant_id = $1 AND e.parent_path = $2 AND e.path = $3
-              ORDER BY e.change_id DESC LIMIT 1) newest
-        WHERE EXISTS (SELECT 1 FROM nodes z
-                      WHERE z.tenant_id = $1 AND z.id = newest.ended_carrier))
-           AS ended_carrier
-"#;
+       ",
+    ended_carrier_sql!("$2", "$3"),
+    " AS ended_carrier
+"
+);
 
 /// Whether the caller sees the folder `resolved` in a point-in-time view (spec 7, team lead,
 /// 2026-11-13): while it is live now, by the current carrier of its path; once it is gone,

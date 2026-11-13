@@ -45,7 +45,7 @@ use crate::store::write::{
 };
 
 /// The files a batch replaces or deletes, row-locked and read as `locked_file` reads one.
-pub const LOCK_VERSIONS_SQL: &str = "SELECT id, version, object_key, history_change_id FROM nodes
+pub const LOCK_FILES_SQL: &str = "SELECT id, version, object_key, history_change_id FROM nodes
  WHERE tenant_id = $1 AND id = ANY($2) FOR UPDATE";
 
 /// The node holding each of the external keys in `$2`.
@@ -641,7 +641,7 @@ fn replayed(remembered: Remembered) -> AppResult<ItemDone> {
     })
 }
 
-/// A row of `LOCK_VERSIONS_SQL`.
+/// A row of `LOCK_FILES_SQL`.
 #[derive(sqlx::FromRow)]
 struct LockedFileRow {
     id: NodeId,
@@ -664,7 +664,7 @@ async fn locked_files(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<LockedFileRow> = sqlx::query_as(LOCK_VERSIONS_SQL)
+    let rows: Vec<LockedFileRow> = sqlx::query_as(LOCK_FILES_SQL)
         .bind(tenant)
         .bind(&ids)
         .fetch_all(&mut *conn)
