@@ -17,8 +17,8 @@ use mindmount_server::expiry::{
 use mindmount_server::jobs::PRUNE_IDEMPOTENCY_SQL;
 use mindmount_server::store::anchors::LIST_ANCHORS_SQL;
 use mindmount_server::store::at::{
-    CHAIN_ANCHORS_SQL, FILE_AT_SQL, FOLDER_AT_SQL, LATER_START_BELOW_SQL, MOMENT_TIME_SQL,
-    PAST_FILES_SQL, PAST_FOLDERS_SQL,
+    CHAIN_ANCHORS_SQL, FILE_AT_SQL, FOLDER_AT_SQL, FOLDER_CARRIERS_SQL, LATER_START_BELOW_SQL,
+    MOMENT_TIME_SQL, PAST_FILES_SQL, PAST_FOLDERS_SQL,
 };
 use mindmount_server::store::batch::{
     DELETE_NODES_SQL, KEY_HOLDERS_SQL, LINKS_TO_SQL, LOCK_VERSIONS_SQL, UPDATE_FILES_SQL,
@@ -1062,6 +1062,15 @@ async fn reads_of_the_past_read_only_what_they_answer(seeded: &Seeded) {
     planner
         .check("folder at a moment", FOLDER_AT_SQL, |q| {
             q.bind(tenant).bind("/docs").bind("/docs/sub").bind(moment)
+        })
+        .await;
+    planner
+        .check("folder carriers", FOLDER_CARRIERS_SQL, |q| {
+            q.bind(tenant)
+                .bind("/docs")
+                .bind("/docs/sub")
+                .bind("/docs/sub/")
+                .bind("/docs/sub0")
         })
         .await;
     planner

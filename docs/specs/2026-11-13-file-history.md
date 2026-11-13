@@ -582,8 +582,15 @@ rows; they hold no content).
   decides it. Every version of a visible file shows, wherever it was written; every
   version of a hidden file is left out. The carrier recorded on a version's start change is
   not checked. A read by path at a moment (`?at=`) checks the file that answers there (its
-  current access as above), not the old path. A folder in a
-  point-in-time view is shown when the caller can read the current carrier of its path.
+  current access as above), not the old path. A folder in a point-in-time view (an entry of
+  `list?at=`, `stat?at=` of a folder, or the folder `list?at=` lists) follows the same rule
+  (team lead, 2026-11-13, fail closed): while it is live now (it has live entries), the
+  caller must read the current carrier of its path; once it is gone, the carrier recorded on
+  the change that ended its newest folder row, while that carrier's node exists, and admins
+  only after that. So a restricted folder deleted with its files hides its name as well as
+  its files. A folder delete ends its folders with a change of the deleted subtree, never with
+  the unlink of a link elsewhere that went with it. The folder filter is in the page query,
+  with the same batches and scan cap as files.
   `list?at=` keeps its pages full without collecting every candidate: the page query joins
   `nodes` and filters live files by their carrier in SQL; the deleted files of each scanned
   batch go through `file_visibility` in Rust; the server scans further batches until the page
@@ -599,7 +606,8 @@ rows; they hold no content).
 ### 8. Reading the past
 
 `at` is a change id or an RFC 3339 timestamp. A timestamp means "the last change whose
-`created_at` is at or before it"; from there, change ids order everything. The rule everywhere
+`created_at` is at or before it"; from there, change ids order everything. The path is
+resolved through today's links, as `GET /v1/changes` does. The rule everywhere
 is **what was at this path at this moment**. A path reused by another file reads the file that
 was there at `at`; `history <path>` follows the file now at `path` through its own past.
 
@@ -616,8 +624,10 @@ was there at `at`; `history <path>` follows the file now at `path` through its o
   readable (scope decision 7).
 - `GET /v1/files/{path}?at=` serves that version's own content (its inline bytes or its key), with
   `ETag "{node_id}:c{change_id}:{first 8 hex of content_sha256}"`, so a merge into the version
-  changes its tag and a `Range` read with `If-Range` never joins two contents. `Range` and
-  `redirect=presigned` work as for live files.
+  changes its tag. `If-Match` and `If-None-Match` work on it as on a live file's tag; the
+  server has no `If-Range` yet, so a client that resumes a `Range` read checks the tag
+  itself. `Range` and `redirect=presigned` work as for live files. The `Content-Type` is
+  guessed from the version's path, since a version keeps no media type.
 - `GET /v1/stat?path=&at=` answers the entry as it was: path, size, hash, the version's start
   change, its `updated_at`, actor and op.
 - `GET /v1/list?path=&at=&cursor=&limit=` is the **point-in-time view** of a folder, one level:

@@ -85,9 +85,10 @@ async fn stat_at(
     Ok(entry)
 }
 
-/// The point-in-time view of the folder at `path`. The folder is shown by the current access
-/// of its path; only then are the history refusals checked, so they never tell a caller who
-/// may not see the folder anything about it.
+/// The point-in-time view of the folder at `path`. The folder is shown by its access
+/// (`folder_shown`: the current carrier of its path while it is live, else the carrier
+/// recorded when it ended); only then are the history refusals checked, so they never tell
+/// a caller who may not see the folder anything about it.
 async fn list_at(
     state: &AppState,
     tenant: TenantId,
@@ -114,7 +115,7 @@ async fn list_at(
     let mut access = Access::new(tenant, caller);
     access.check_route(&mut tx, &resolved).await?;
     let readable = access.readable(&mut tx).await?;
-    if !readable.allows(resolved.carrier_id) {
+    if !past::folder_shown(&mut tx, tenant, &resolved, &readable).await? {
         return Err(AppError::not_found(path));
     }
     let n = past::resolve(&mut tx, tenant, at).await?;

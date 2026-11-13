@@ -578,40 +578,74 @@ async fn hidden_deleted_files_ahead_of_visible_ones_keep_the_pages_going() {
     );
 }
 
+/// A restricted folder deleted with its files, its subfolder and a link elsewhere to one of
+/// its files: once its carrier is gone, only admins see the folder or its files at a moment
+/// (team lead, 2026-11-13). A folder deleted in an open folder stays visible.
 #[tokio::test]
-async fn a_deleted_restricted_folder_hides_its_files_at_a_moment() {
+async fn a_deleted_restricted_folder_hides_itself_and_its_files_at_a_moment() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     app.restrict("/docs/team", "bob").await;
     seed(&app, "/docs/team/plan.md", "plan").await;
+    seed(&app, "/docs/team/sub/deep.md", "deep").await;
     seed(&app, "/docs/pub/note.md", "note").await;
+    app.link("/links/plan", "/docs/team/plan.md", false).await;
+    invariant::check(&app, None).await;
     let then = latest(&app).await;
     let removed = delete_folder(app.root(), "/docs/team").await;
     assert_eq!(removed.status(), 200);
     invariant::check(&app, None).await;
     delete(&app, "/docs/pub/note.md").await;
+    let at = then.to_string();
 
     for user in ["alice", "bob"] {
         let actor = reader(&app, user);
-        let hidden = read_at(&actor, "/docs/team/plan.md", &then.to_string()).await;
+        let hidden = read_at(&actor, "/docs/team/plan.md", &at).await;
         assert_refused(hidden, 404, ErrorCode::NotFound).await;
-        assert!(
-            view(&actor, "/docs/team", then, None, None)
-                .await
-                .entries
-                .is_empty()
+        assert_eq!(
+            names(&view(&actor, "/docs", then, None, None).await),
+            ["pub"],
+            "{user}"
         );
-        let open = read_at(&actor, "/docs/pub/note.md", &then.to_string()).await;
+        assert_refused(
+            stat_at(&actor, "/docs/team", &at).await,
+            404,
+            ErrorCode::NotFound,
+        )
+        .await;
+        assert_refused(
+            list_at(&actor, "/docs/team", then, None, None).await,
+            404,
+            ErrorCode::NotFound,
+        )
+        .await;
+        let open = read_at(&actor, "/docs/pub/note.md", &at).await;
         assert_eq!(
             open.status(),
             200,
             "a file deleted in an open folder stays visible"
         );
+        assert_eq!(
+            past_entry(&actor, "/docs/pub", then).await,
+            PastEntry::folder(p("/docs/pub"))
+        );
+        assert_eq!(
+            names(&view(&actor, "/docs/pub", then, None, None).await),
+            ["note.md"]
+        );
     }
     assert_eq!(body_at(&app, "/docs/team/plan.md", then).await, "plan");
     assert_eq!(
+        names(&view(&app.root(), "/docs", then, None, None).await),
+        ["pub", "team"]
+    );
+    assert_eq!(
+        past_entry(&app.root(), "/docs/team", then).await,
+        PastEntry::folder(p("/docs/team"))
+    );
+    assert_eq!(
         names(&view(&app.root(), "/docs/team", then, None, None).await),
-        ["plan.md"]
+        ["plan.md", "sub"]
     );
 }
 

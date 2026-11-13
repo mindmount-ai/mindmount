@@ -622,7 +622,7 @@ pub async fn get_file(
 #[utoipa::path(
     head, path = "/v1/files/{path}",
     params(FilePath, ("at" = Option<String>, Query, description = "A change id or an RFC 3339 time: the file that was at the path then (needs fs:versions)"), ("if-match" = Option<String>, Header, description = "Serve only this version (ETag); 412 otherwise"), ("if-none-match" = Option<String>, Header, description = "One tag, a list, weak tags or `*`; 304 when any names the current version")),
-    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), BadRequest, PreconditionFailed, NotFound),
+    responses((status = 200, description = "File headers"), (status = 304, description = "Not modified"), BadRequest, Forbidden, PreconditionFailed, NotFound),
     tag = "files"
 )]
 pub async fn head_file(

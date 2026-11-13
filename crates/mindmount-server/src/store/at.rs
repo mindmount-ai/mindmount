@@ -184,10 +184,60 @@ pub async fn entry_at(
             .fetch_one(&mut *conn)
             .await
             .db("folder_at")?;
-    if !was_folder || !readable.allows(resolved.carrier_id) {
+    if !was_folder || !folder_shown(conn, tenant, resolved, readable).await? {
         return Err(no_history(shown));
     }
     Ok(PastEntry::folder(shown.clone()))
+}
+
+/// For a folder of `$2` at `$3` (`$4`, `$5`: its descendant bounds): whether it has live
+/// entries now, and the carrier recorded on the change that ended its newest folder row,
+/// when that carrier's node still exists.
+pub const FOLDER_CARRIERS_SQL: &str = r#"
+SELECT EXISTS (SELECT 1 FROM nodes WHERE tenant_id = $1 AND path > $4 AND path < $5) AS live,
+       (SELECT c.acl_node_id
+        FROM (SELECT e.superseded_by FROM folder_versions e
+              WHERE e.tenant_id = $1 AND e.parent_path = $2 AND e.path = $3
+              ORDER BY e.change_id DESC LIMIT 1) newest
+        JOIN changes c ON c.tenant_id = $1 AND c.id = newest.superseded_by
+        WHERE EXISTS (SELECT 1 FROM nodes z WHERE z.tenant_id = $1 AND z.id = c.acl_node_id))
+           AS ended_carrier
+"#;
+
+/// Whether the caller sees the folder `resolved` in a point-in-time view (spec 7, team lead,
+/// 2026-11-13): while it is live now, by the current carrier of its path; once it is gone,
+/// by the carrier recorded on the change that ended its folder row while that carrier's
+/// node exists, and by admins only after that. A gone folder is shown by its own past
+/// access, never by the folder it was in: a restricted folder deleted with its files stays
+/// hidden.
+pub async fn folder_shown(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    resolved: &Resolved,
+    readable: &Readable,
+) -> AppResult<bool> {
+    if matches!(readable, Readable::All) {
+        return Ok(true);
+    }
+    let folder = &resolved.physical;
+    if folder.is_root() || resolved.node.is_some() {
+        return Ok(readable.allows(resolved.carrier_id));
+    }
+    let (lower, upper) = folder.descendant_bounds();
+    let (live, ended_carrier): (bool, Option<CarrierId>) = sqlx::query_as(FOLDER_CARRIERS_SQL)
+        .bind(tenant)
+        .bind(parent_path(folder))
+        .bind(folder.as_str())
+        .bind(lower)
+        .bind(upper)
+        .fetch_one(&mut *conn)
+        .await
+        .db("folder_carriers")?;
+    Ok(if live {
+        readable.allows(resolved.carrier_id)
+    } else {
+        ended_carrier.is_some_and(|carrier| readable.allows(carrier))
+    })
 }
 
 /// One batch of the files directly in folder `$2` at moment `$3`: the next `$5` distinct
@@ -195,7 +245,8 @@ pub async fn entry_at(
 /// answering version, if any. A live file the caller may not read (`$6`, `NULL` for every
 /// carrier) answers nothing here, so the filter is in the query; a deleted file answers with
 /// `live` false, for `file_visibility`. One row per scanned path, so the caller knows how far
-/// the batch reached.
+/// the batch reached; a hidden live file is a scanned path too, and counts toward the scan
+/// cap like a hidden deleted one.
 pub const PAST_FILES_SQL: &str = r#"
 WITH scanned AS (
     SELECT DISTINCT v.path FROM versions v
@@ -230,21 +281,43 @@ LEFT JOIN LATERAL (
 ORDER BY s.path
 "#;
 
-/// The folders directly in folder `$2` at moment `$3` after `$4`, at most `$5`: their
-/// `folder_versions` rows by `parent_path` (`folder_versions_parent`) that started by then
-/// and had not ended. Each is shown by the current carrier of its path: the node there, else
-/// the folder's (`$7`); `$6` is the caller's readable carriers, `NULL` for every carrier.
+/// One batch of the folders directly in folder `$2` at moment `$3`: the next `$5` distinct
+/// paths after `$4` with a `folder_versions` row (by `parent_path`, `folder_versions_parent`)
+/// that started by then and had not ended, each with whether the caller sees it
+/// (`folder_shown`, in the query): a folder live now by the current carrier of its path (the
+/// node there, else the listed folder's `$7`); a gone one by the carrier recorded on the
+/// change that ended its newest row while that carrier's node exists. `$6` is the caller's
+/// readable carriers, `NULL` for every carrier. One row per scanned path, as for files.
 pub const PAST_FOLDERS_SQL: &str = r#"
-SELECT DISTINCT f.path
-FROM folder_versions f
+WITH scanned AS (
+    SELECT DISTINCT f.path FROM folder_versions f
+    WHERE f.tenant_id = $1 AND f.parent_path = $2 AND f.path > $4 AND f.change_id <= $3
+      AND (f.superseded_by IS NULL OR f.superseded_by > $3)
+    ORDER BY f.path
+    LIMIT $5
+)
+SELECT s.path,
+       $6::uuid[] IS NULL OR coalesce(coalesce(live.carrier, ended.carrier) = ANY($6), false)
+           AS shown
+FROM scanned s
+CROSS JOIN LATERAL (
+    SELECT coalesce(
+        (SELECT x.acl_node_id FROM nodes x
+         WHERE x.tenant_id = $1 AND x.path = s.path LIMIT 1),
+        (SELECT $7::uuid FROM nodes y
+         WHERE y.tenant_id = $1 AND y.path > s.path || '/' AND y.path < s.path || '0' LIMIT 1)
+    ) AS carrier
+) live
 LEFT JOIN LATERAL (
-    SELECT x.acl_node_id FROM nodes x WHERE x.tenant_id = $1 AND x.path = f.path LIMIT 1
-) n ON true
-WHERE f.tenant_id = $1 AND f.parent_path = $2 AND f.path > $4 AND f.change_id <= $3
-  AND (f.superseded_by IS NULL OR f.superseded_by > $3)
-  AND ($6::uuid[] IS NULL OR coalesce(n.acl_node_id, $7) = ANY($6))
-ORDER BY f.path
-LIMIT $5
+    SELECT c.acl_node_id AS carrier
+    FROM (SELECT e.superseded_by FROM folder_versions e
+          WHERE e.tenant_id = $1 AND e.parent_path = $2 AND e.path = s.path
+          ORDER BY e.change_id DESC LIMIT 1) newest
+    JOIN changes c ON c.tenant_id = $1 AND c.id = newest.superseded_by
+    WHERE live.carrier IS NULL
+      AND EXISTS (SELECT 1 FROM nodes z WHERE z.tenant_id = $1 AND z.id = c.acl_node_id)
+) ended ON true
+ORDER BY s.path
 "#;
 
 /// A row of `PAST_FILES_SQL`: a scanned path, and its answering version's columns when one
@@ -286,8 +359,9 @@ impl ScannedPath {
     }
 }
 
-/// How many pages' worth of paths one `list?at=` request scans at most while hidden deleted
-/// files keep its page from filling; past that it answers with what it found and a cursor.
+/// How many pages' worth of paths one `list?at=` request scans at most, for files and for
+/// folders each, while hidden entries keep its page from filling; past that it answers with
+/// what it found and a cursor.
 const SCAN_CAP_PAGES: usize = 10;
 
 /// A page of a point-in-time view: the entries after the name `cursor`, at most `limit`.
@@ -300,10 +374,10 @@ pub struct Page<'a> {
 /// The point-in-time view of the folder `resolved` at moment `n`, one level (spec 8): the
 /// files directly in it through their answering versions (by `parent_path`) and the folders
 /// directly in it through their folder rows, never the subtree and no folder derived from
-/// deeper rows. Pages stay full without collecting every candidate: live files are filtered
-/// in the query, deleted ones per batch through `file_visibility`, and batches are scanned
-/// until the page fills or `SCAN_CAP_PAGES` pages' worth of paths were read; then the page
-/// may be short, with `next_cursor` set.
+/// deeper rows. Pages stay full without collecting every candidate: live files and folders
+/// are filtered in the query, deleted files per batch through `file_visibility`, and batches
+/// are scanned until the page fills or `SCAN_CAP_PAGES` pages' worth of paths were read; then
+/// the page may be short, with `next_cursor` set.
 pub async fn view(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -321,20 +395,8 @@ pub async fn view(
     let wanted = page.limit + 1;
     let (files, files_reached) =
         past_files(conn, tenant, folder, n, readable, &after, wanted).await?;
-    let folders: Vec<FsPath> = sqlx::query_scalar(PAST_FOLDERS_SQL)
-        .bind(tenant)
-        .bind(folder.as_str())
-        .bind(n)
-        .bind(&after)
-        .bind(sql_count(wanted))
-        .bind(readable.sql_filter())
-        .bind(resolved.carrier_id)
-        .fetch_all(&mut *conn)
-        .await
-        .db("past_folders")?;
-    let folders_reached = (folders.len() == wanted)
-        .then(|| folders.last().cloned())
-        .flatten();
+    let (folders, folders_reached) =
+        past_folders(conn, tenant, resolved, n, readable, &after, wanted).await?;
 
     // Each list is complete only up to where it stopped; past the nearer of the two stops,
     // an entry of the other list may still be missing.
@@ -373,9 +435,56 @@ pub async fn view(
     })
 }
 
-/// The visible files directly in `folder` at `n` after `after`, scanned in batches until
-/// `wanted` are found, the folder ends, or the scan cap is reached. Also returns the last
-/// path scanned when the folder did not end: the list is complete only up to it.
+/// One scanned batch: how many paths it read, the last one, and the entries the caller sees.
+struct Batch<T> {
+    scanned: usize,
+    last: Option<FsPath>,
+    found: Vec<T>,
+}
+
+/// Scans batches of at most `wanted` paths until `wanted` entries are found, the folder
+/// ends, or `SCAN_CAP_PAGES` × `wanted` paths were read.
+struct Scan<T> {
+    wanted: usize,
+    cap: usize,
+    scanned: usize,
+    after: String,
+    found: Vec<T>,
+}
+
+impl<T> Scan<T> {
+    fn new(after: &str, wanted: usize) -> Self {
+        Self {
+            wanted,
+            cap: SCAN_CAP_PAGES * wanted,
+            scanned: 0,
+            after: after.to_owned(),
+            found: Vec::new(),
+        }
+    }
+
+    /// The size of the next batch.
+    fn size(&self) -> usize {
+        self.wanted.min(self.cap - self.scanned)
+    }
+
+    /// Takes a batch of `size` paths; once the scan stops, returns what it found and the last
+    /// path scanned when the folder did not end: the entries are complete only up to it.
+    fn take(&mut self, size: usize, batch: Batch<T>) -> Option<(Vec<T>, Option<FsPath>)> {
+        self.scanned += batch.scanned;
+        self.found.extend(batch.found);
+        let Some(last) = batch.last.filter(|_| batch.scanned == size) else {
+            return Some((std::mem::take(&mut self.found), None));
+        };
+        if self.found.len() >= self.wanted || self.scanned >= self.cap {
+            return Some((std::mem::take(&mut self.found), Some(last)));
+        }
+        self.after = last.as_str().to_owned();
+        None
+    }
+}
+
+/// The visible files directly in `folder` at `n` after `after`, scanned in batches (`Scan`).
 async fn past_files(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -385,24 +494,20 @@ async fn past_files(
     after: &str,
     wanted: usize,
 ) -> AppResult<(Vec<VersionRow>, Option<FsPath>)> {
-    let cap = SCAN_CAP_PAGES * wanted;
-    let mut after = after.to_owned();
-    let mut found = Vec::new();
-    let mut scanned = 0;
+    let mut scan = Scan::new(after, wanted);
     loop {
-        let batch = wanted.min(cap - scanned);
+        let size = scan.size();
         let rows: Vec<ScannedPath> = sqlx::query_as(PAST_FILES_SQL)
             .bind(tenant)
             .bind(folder.as_str())
             .bind(n)
-            .bind(&after)
-            .bind(sql_count(batch))
+            .bind(&scan.after)
+            .bind(sql_count(size))
             .bind(readable.sql_filter())
             .fetch_all(&mut *conn)
             .await
             .db("past_files")?;
-        let ended = rows.len() < batch;
-        scanned += rows.len();
+        let scanned = rows.len();
         let last = rows.last().map(|row| row.scanned.clone());
         let answers: Vec<(VersionRow, bool)> =
             rows.into_iter().filter_map(ScannedPath::answer).collect();
@@ -412,20 +517,59 @@ async fn past_files(
             .map(|(version, _)| version.node_id)
             .collect();
         let visible = file_visibility(conn, tenant, readable, &deleted).await?;
-        found.extend(
-            answers
+        let found = answers
+            .into_iter()
+            .filter(|(version, live)| *live || visible.allows(version.node_id))
+            .map(|(version, _)| version)
+            .collect();
+        let batch = Batch {
+            scanned,
+            last,
+            found,
+        };
+        if let Some(done) = scan.take(size, batch) {
+            return Ok(done);
+        }
+    }
+}
+
+/// The folders directly in `resolved` at `n` after `after` that the caller sees, scanned in
+/// batches (`Scan`).
+async fn past_folders(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    resolved: &Resolved,
+    n: ChangeId,
+    readable: &Readable,
+    after: &str,
+    wanted: usize,
+) -> AppResult<(Vec<FsPath>, Option<FsPath>)> {
+    let mut scan = Scan::new(after, wanted);
+    loop {
+        let size = scan.size();
+        let rows: Vec<(FsPath, bool)> = sqlx::query_as(PAST_FOLDERS_SQL)
+            .bind(tenant)
+            .bind(resolved.physical.as_str())
+            .bind(n)
+            .bind(&scan.after)
+            .bind(sql_count(size))
+            .bind(readable.sql_filter())
+            .bind(resolved.carrier_id)
+            .fetch_all(&mut *conn)
+            .await
+            .db("past_folders")?;
+        let batch = Batch {
+            scanned: rows.len(),
+            last: rows.last().map(|(path, _)| path.clone()),
+            found: rows
                 .into_iter()
-                .filter(|(version, live)| *live || visible.allows(version.node_id))
-                .map(|(version, _)| version),
-        );
-        if ended {
-            return Ok((found, None));
+                .filter(|(_, shown)| *shown)
+                .map(|(path, _)| path)
+                .collect(),
+        };
+        if let Some(done) = scan.take(size, batch) {
+            return Ok(done);
         }
-        let last = last.expect("a full batch has rows");
-        if found.len() >= wanted || scanned >= cap {
-            return Ok((found, Some(last)));
-        }
-        after = last.as_str().to_owned();
     }
 }
 

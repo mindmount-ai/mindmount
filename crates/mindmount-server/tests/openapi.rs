@@ -518,6 +518,25 @@ async fn conditional_file_operations_document_if_none_match_and_400() {
     }
 }
 
+/// A read with `at` needs `fs:versions`, so every operation that takes `at` documents 403.
+#[tokio::test]
+async fn operations_that_read_the_past_document_403() {
+    let app = common::TestApp::spawn().await;
+    let document = openapi_document(&app).await;
+    let paths = &document["paths"];
+    for (path, method) in [
+        ("/v1/files/{path}", "get"),
+        ("/v1/files/{path}", "head"),
+        ("/v1/stat", "get"),
+        ("/v1/list", "get"),
+    ] {
+        assert!(
+            paths[path][method]["responses"].get("403").is_some(),
+            "{method} {path} documents 403"
+        );
+    }
+}
+
 /// A settings change can be made conditional on the settings an admin read (B-21).
 #[tokio::test]
 async fn tenant_settings_document_their_etag_and_if_match() {
