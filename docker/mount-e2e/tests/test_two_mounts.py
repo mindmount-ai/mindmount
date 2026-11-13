@@ -51,8 +51,8 @@ def test_readers_never_see_a_torn_file(folder):
     thread = threading.Thread(target=reader)
     thread.start()
     for _ in range(10):
-        put(f"{folder}/f", new)
-        put(f"{folder}/f", old)
+        put(f"{folder}/f", new, wait=False)
+        put(f"{folder}/f", old, wait=False)
     stop.set()
     thread.join()
     assert seen <= {old, new}, f"torn reads: {seen - {old, new}}"

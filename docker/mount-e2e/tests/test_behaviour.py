@@ -14,7 +14,7 @@ import pytest
 
 from conftest import (MOUNT_A, MOUNT_B, MOUNT_RO, MOUNT_ROOTED, PAST_FRESHNESS_SECONDS, api,
                       delta, editor_save, errors_of, get, put, requests_of, run_bounded, sync_mount,
-                      toxiproxy, wait_until, batch_put)
+                      toxiproxy, wait_until, wait_until_visible, batch_put)
 
 MIB = 1024 * 1024
 
@@ -297,6 +297,7 @@ def test_read_only_mount_shows_read_only_modes(folder):
 def test_links_are_symlinks(folder):
     put(f"{folder}/docs/a.md", "x")
     api("POST", "/v1/links", {"path": f"{folder}/l", "target": f"{folder}/docs", "traverse": False})
+    wait_until_visible(f"{folder}/l", (MOUNT_A,))
     assert os.readlink(f"{MOUNT_A}{folder}/l") == "docs"
     assert open(f"{MOUNT_A}{folder}/l/a.md").read() == "x"
     with pytest.raises(PermissionError):
@@ -440,6 +441,7 @@ def test_sync_of_a_read_handle_sends_the_queue(folder):
         with open(f"{MOUNT_A}{folder}/{name}", "w") as f:
             f.write(f"content of {name}")
     sh(f"sync {MOUNT_A}{folder}/f0")
+    wait_until_visible(f"{folder}/f19", (MOUNT_B,))
     for name in names:
         assert get(f"{folder}/{name}") == f"content of {name}".encode()
         assert open(f"{MOUNT_B}{folder}/{name}").read() == f"content of {name}"
