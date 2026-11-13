@@ -1159,3 +1159,120 @@ async fn shutdown_lists_a_delete_it_could_not_send() {
         h.core.error_log_text()
     );
 }
+
+/// Review fix: a put that meets a delete sent once (its answer lost) waits for the delete's
+/// replay instead of taking its base: the server may have applied it already.
+#[tokio::test]
+async fn a_create_after_a_lost_delete_answer_saves_a_new_file() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f", "old").await;
+    h.ino("/f").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.unlink(root, "f").await.unwrap();
+    let lose = h.core.lose_answers(RequestKind::Batch);
+    assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::ETIMEDOUT));
+    assert!(h.server_lacks("/f").await, "the server applied the delete");
+    h.write_file("/f", b"x").await.unwrap();
+    lose.release();
+    settle_after_failures(&h).await;
+    assert_eq!(h.server_bytes("/f").await, b"x");
+    let record = h.api().stat(&p("/f")).await.unwrap();
+    assert_eq!(
+        record.version,
+        Some(Version::new(1)),
+        "a new file: the old one was deleted"
+    );
+    let errors = h.core.error_log_text();
+    assert!(!errors.contains("ESTALE"), "{errors}");
+}
+
+/// Review fix: a failed delete's error is kept for the handles open on the unlinked file.
+#[tokio::test]
+async fn a_failed_delete_reaches_the_next_close_of_an_open_handle() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/f", "one").await;
+    let ino = h.ino("/f").await;
+    let reader = h.core.open(ino, OpenMode::read_only()).await.unwrap();
+    h.core
+        .unlink(mindmount_mount::attr::ROOT_INO, "f")
+        .await
+        .unwrap();
+    h.put("/f", "theirs").await;
+    h.settle().await;
+    assert_eq!(h.core.flush(reader.fh).await, Err(Errno::ESTALE));
+    assert_eq!(h.core.flush(reader.fh).await, Ok(()), "once");
+    h.core.release(reader.fh).await;
+}
+
+/// Review fix: `rmdir` while saves below it are sent again after a lost answer fails with
+/// the wait's error, as `rename` and `unlink` do.
+#[tokio::test]
+async fn an_rmdir_while_a_lost_answer_is_retried_fails() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/d/x", "x").await;
+    let d = h.ino("/d").await;
+    h.ino("/d/x").await;
+    h.core.unlink(d, "x").await.unwrap();
+    let lose = h.core.lose_answers(RequestKind::Batch);
+    assert_eq!(h.core.send_queue_and_wait().await, Err(Errno::ETIMEDOUT));
+    let root = mindmount_mount::attr::ROOT_INO;
+    assert_eq!(h.core.rmdir(root, "d").await, Err(Errno::ETIMEDOUT));
+    lose.release();
+    settle_after_failures(&h).await;
+    assert_eq!(h.core.rmdir(root, "d").await, Ok(()));
+}
+
+/// Review focus: `rm -rf pkg; mkdir pkg; echo > pkg/x` with `pkg` hidden by `rmdir`.
+#[tokio::test]
+async fn rm_rf_then_mkdir_and_write_inside_the_hidden_folder() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/pkg/a", "a").await;
+    let root = mindmount_mount::attr::ROOT_INO;
+    let pkg = listed_child(&h, root, "pkg").await;
+    let fh = h.core.opendir(pkg).await.unwrap();
+    h.core.releasedir(fh);
+    h.core.unlink(pkg, "a").await.unwrap();
+    assert_eq!(h.core.rmdir(root, "pkg").await, Ok(()));
+    h.core.mkdir(root, "pkg").await.unwrap();
+    h.write_file("/pkg/x", b"\n").await.unwrap();
+    assert_eq!(h.names_at("/pkg").await, [".", "..", "x"]);
+    h.settle().await;
+    assert_eq!(h.server_bytes("/pkg/x").await, b"\n");
+    assert!(h.server_lacks("/pkg/a").await);
+    assert_eq!(h.names_at("/pkg").await, [".", "..", "x"]);
+    assert_eq!(h.core.error_log_text(), "");
+}
+
+/// Review focus: a rename sends the deletes queued under its root before it moves.
+#[tokio::test]
+async fn a_rename_sends_the_deletes_queued_below_it_first() {
+    let h = Harness::with_config(|config| {
+        config.group_commit_window = NO_WINDOW_END;
+    })
+    .await;
+    h.put("/d/a", "a").await;
+    h.put("/d/b", "b").await;
+    let d = h.ino("/d").await;
+    h.ino("/d/a").await;
+    h.core.unlink(d, "a").await.unwrap();
+    let root = mindmount_mount::attr::ROOT_INO;
+    h.core.rename(root, "d", root, "e", false).await.unwrap();
+    h.settle().await;
+    assert_eq!(h.server_bytes("/e/b").await, b"b");
+    assert!(h.server_lacks("/e/a").await && h.server_lacks("/d/a").await);
+    assert!(h.server_lacks("/d").await);
+    assert_eq!(h.names_at("/e").await, [".", "..", "b"]);
+    assert_eq!(h.core.error_log_text(), "");
+}

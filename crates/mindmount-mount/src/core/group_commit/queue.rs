@@ -20,10 +20,15 @@ pub(crate) enum Condition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryKind {
     /// Save the buffer of this inode.
-    Put {
-        ino: Ino,
-    },
-    Delete,
+    Put { ino: Ino },
+    /// Delete the file at the path; `ino` is the unlinked inode a failure is kept on.
+    Delete { ino: Option<Ino> },
+}
+
+impl Entry {
+    pub fn is_delete(&self) -> bool {
+        matches!(self.kind, EntryKind::Delete { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +54,18 @@ pub(crate) enum Pushed {
     /// A put of a first save met its delete: the file never existed on the server, so
     /// neither is queued any more.
     Dropped,
+    /// A delete met a put sent once already (its answer lost): the put's outcome decides
+    /// the delete's base, so nothing was queued; the caller sends the queue and waits first.
+    MustWait,
+}
+
+/// How a delete sent once (its answer lost) ended, for the put waiting behind it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeleteEnd {
+    /// Applied (or the file was already gone): nothing is at the path.
+    Done,
+    /// Not applied: the file it was conditional on is still the base.
+    Failed(Condition),
 }
 
 /// The entries waiting for the sender, at most one per path, in the order they were queued.
@@ -63,6 +80,10 @@ pub(crate) struct Queue {
     body_bytes: u64,
     /// Queued deletes: lookups check for hides only while there are some.
     delete_count: usize,
+    /// Puts that met a delete sent once already (its answer lost), with their order numbers:
+    /// the server may have applied that delete, so neither its base nor "must not exist"
+    /// is known until its replay is answered (`delete_ended`). Not sendable until then.
+    waiting: HashMap<FsPath, (u64, Entry)>,
 }
 
 impl Queue {
@@ -77,19 +98,34 @@ impl Queue {
     /// replays safely. When the operation changes (delete then put, put then delete) the merged
     /// entry takes the new entry's key: the server may have recorded the first key for the
     /// other operation, and a key recorded for a delete cannot be reused for a put.
+    ///
+    /// An entry sent once already (its answer lost) never takes in an entry of the other
+    /// operation: its outcome is not known, so neither is the base the new one needs. A put
+    /// waits behind such a delete; a delete meeting such a put is refused (`MustWait`).
     pub fn push(&mut self, entry: Entry) -> Pushed {
         let Some(&seq) = self.by_path.get(&entry.path) else {
             self.insert_new(entry);
             return Pushed::Queued;
         };
         let queued = &self.entries[&seq];
+        let same_operation =
+            std::mem::discriminant(&queued.kind) == std::mem::discriminant(&entry.kind);
+        if queued.sent && !same_operation {
+            if queued.is_delete() {
+                self.wait_behind_delete(entry);
+                return Pushed::Queued;
+            }
+            return Pushed::MustWait;
+        }
+        if entry.is_delete() {
+            // A delete supersedes a put waiting behind the queued delete.
+            self.waiting.remove(&entry.path);
+        }
         // Only a put that never went out is known not to be on the server.
-        if queued.first_save && !queued.sent && entry.kind == EntryKind::Delete {
+        if queued.first_save && !queued.sent && entry.is_delete() {
             self.remove(seq);
             return Pushed::Dropped;
         }
-        let same_operation =
-            std::mem::discriminant(&queued.kind) == std::mem::discriminant(&entry.kind);
         let merged = Entry {
             condition: queued.condition.clone(),
             first_save: queued.first_save,
@@ -105,6 +141,43 @@ impl Queue {
         self.delete_count = self.delete_count - is_delete(queued) + is_delete(&merged);
         self.entries.insert(seq, merged);
         Pushed::Queued
+    }
+
+    /// A put meeting a delete sent once: it takes an order number now (waiters wait for it)
+    /// and merges into a put already waiting there (the newer buffer, the first key).
+    fn wait_behind_delete(&mut self, entry: Entry) {
+        if let Some((_, waiting)) = self.waiting.get_mut(&entry.path) {
+            waiting.body_len = entry.body_len;
+            waiting.kind = entry.kind;
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.waiting.insert(entry.path.clone(), (seq, entry));
+    }
+
+    /// The delete of `path` sent once has its answer (spec "Merging entries", the in-flight
+    /// rule): a put waiting behind it joins the queue at its own place, must not exist when
+    /// the delete was applied, and takes the delete's base when it was not.
+    pub fn delete_ended(&mut self, path: &FsPath, end: DeleteEnd) {
+        let Some((seq, mut put)) = self.waiting.remove(path) else {
+            return;
+        };
+        (put.condition, put.first_save) = match end {
+            DeleteEnd::Done => (Condition::MustNotExist, true),
+            DeleteEnd::Failed(condition) => (condition, false),
+        };
+        put.sent = false;
+        self.body_bytes += put.body_len;
+        self.by_path.insert(path.clone(), seq);
+        self.entries.insert(seq, put);
+    }
+
+    /// An entry sent once already (its answer lost) is queued at or below `path`.
+    pub fn sent_at_or_below(&self, path: &FsPath) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.sent && entry.path.is_same_or_descendant_of(path))
     }
 
     /// A full batch is waiting: the sender need not wait out its window, and a save that
@@ -153,7 +226,10 @@ impl Queue {
         self.by_path.insert(entry.path.clone(), seq);
         self.entries.insert(seq, entry);
         if let Some(newer) = newer {
-            self.push(newer);
+            // A delete queued meanwhile cannot meet a put sent once (`unlink` sends the queue
+            // and waits first), so this merges or waits.
+            let pushed = self.push(newer);
+            debug_assert_ne!(pushed, Pushed::MustWait);
         }
     }
 
@@ -165,16 +241,15 @@ impl Queue {
 
     /// A queued delete hides its path from lookups until its result is applied.
     pub fn hides(&self, path: &FsPath) -> bool {
-        self.entry_for(path)
-            .is_some_and(|entry| entry.kind == EntryKind::Delete)
+        self.entry_for(path).is_some_and(Entry::is_delete)
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.waiting.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.waiting.is_empty()
     }
 
     /// The order number the next new entry gets: every entry queued so far has a lower one.
@@ -185,7 +260,9 @@ impl Queue {
 
     /// The order number of the oldest entry still queued.
     pub fn first_seq(&self) -> Option<u64> {
-        self.entries.keys().next().copied()
+        let waiting = self.waiting.values().map(|(seq, _)| *seq).min();
+        let queued = self.entries.keys().next().copied();
+        queued.into_iter().chain(waiting).min()
     }
 
     /// The put half of the in-flight rule (spec "Merging entries"): a put queued while the
@@ -228,7 +305,7 @@ impl Queue {
     pub fn deletes(&self) -> impl Iterator<Item = &FsPath> {
         self.entries
             .values()
-            .filter(|entry| entry.kind == EntryKind::Delete)
+            .filter(|entry| entry.is_delete())
             .map(|entry| &entry.path)
     }
 
@@ -236,6 +313,7 @@ impl Queue {
     pub fn holds_at_or_below(&self, path: &FsPath) -> bool {
         self.by_path
             .keys()
+            .chain(self.waiting.keys())
             .any(|queued| queued.is_same_or_descendant_of(path))
     }
 
@@ -262,7 +340,7 @@ impl Queue {
 }
 
 fn is_delete(entry: &Entry) -> usize {
-    usize::from(entry.kind == EntryKind::Delete)
+    usize::from(entry.is_delete())
 }
 
 /// Whether `path` is at, above or below one of `taken`. Looks up each folder above `path`
@@ -317,7 +395,7 @@ mod tests {
     fn delete(path: &str, base: &str) -> Entry {
         Entry {
             path: p(path),
-            kind: EntryKind::Delete,
+            kind: EntryKind::Delete { ino: None },
             condition: Condition::IfMatch(etag(base)),
             first_save: false,
             key: Uuid::new_v4(),
@@ -349,7 +427,7 @@ mod tests {
         let new_key = new.key;
         assert_eq!(q.push(new), Pushed::Queued);
         let merged = q.entry_for(&p("/a")).unwrap();
-        assert_eq!(merged.kind, EntryKind::Delete);
+        assert_eq!(merged.kind, EntryKind::Delete { ino: None });
         assert_eq!(merged.condition, Condition::IfMatch(etag("\"b\"")));
         assert_eq!(merged.key, new_key);
         assert_eq!(merged.body_len, 0);
@@ -570,21 +648,66 @@ mod tests {
     }
 
     /// Review rule: "an unlink of an unsent new file sends nothing" holds only for a put that
-    /// never went out. One put back after a lost answer may have created the file.
+    /// never went out. One put back after a lost answer may have created the file, so the
+    /// delete is neither dropped nor merged: its base is that put's outcome (`MustWait`).
     #[test]
-    fn a_delete_after_a_lost_first_save_is_kept() {
+    fn a_delete_after_a_lost_first_save_waits_for_it() {
         let mut q = Queue::default();
         q.push(put("/a", Condition::MustNotExist, true, 5));
         let (seq, entry) = q.take_batch().remove(0);
+        let key = entry.key;
         q.put_back(seq, entry);
-        let del = delete("/a", "\"x\"");
-        let del_key = del.key;
-        assert_eq!(q.push(del), Pushed::Queued);
-        let merged = q.entry_for(&p("/a")).unwrap();
-        assert_eq!(merged.kind, EntryKind::Delete);
-        assert_eq!(merged.key, del_key);
-        assert!(merged.sent);
-        assert!(q.hides(&p("/a")));
+        assert_eq!(q.push(delete("/a", "\"x\"")), Pushed::MustWait);
+        let kept = q.entry_for(&p("/a")).unwrap();
+        assert_eq!((kept.key, kept.sent, kept.is_delete()), (key, true, false));
+        assert!(q.sent_at_or_below(&p("/")));
+        assert!(!q.sent_at_or_below(&p("/b")));
+    }
+
+    /// Review fix: a put meeting a delete sent once waits for the delete's replay, then must
+    /// not exist (applied) or takes the delete's base (failed).
+    #[test]
+    fn a_put_behind_a_sent_delete_waits_for_its_answer() {
+        for (end, condition) in [
+            (DeleteEnd::Done, Condition::MustNotExist),
+            (
+                DeleteEnd::Failed(Condition::IfMatch(etag("\"b\""))),
+                Condition::IfMatch(etag("\"b\"")),
+            ),
+        ] {
+            let mut q = Queue::default();
+            q.push(delete("/a", "\"b\""));
+            let (seq, entry) = q.take_batch().remove(0);
+            q.put_back(seq, entry);
+            assert_eq!(
+                q.push(put("/a", Condition::MustNotExist, true, 3)),
+                Pushed::Queued
+            );
+            q.push(put("/a", Condition::None, false, 4));
+            assert_eq!(q.len(), 2);
+            assert!(q.hides(&p("/a")), "the delete still hides");
+            let batch = q.take_batch();
+            assert_eq!(batch.len(), 1, "the waiting put is not sendable");
+            assert_eq!(q.first_seq(), Some(1), "waiters wait for it");
+            q.delete_ended(&p("/a"), end);
+            let put = q.entry_for(&p("/a")).unwrap();
+            assert_eq!(put.condition, condition);
+            assert_eq!(put.body_len, 4, "the newer buffer");
+            assert!(!put.is_delete() && !put.sent);
+        }
+    }
+
+    #[test]
+    fn a_delete_supersedes_a_put_waiting_behind_a_sent_delete() {
+        let mut q = Queue::default();
+        q.push(delete("/a", "\"b\""));
+        let (seq, entry) = q.take_batch().remove(0);
+        q.put_back(seq, entry);
+        q.push(put("/a", Condition::MustNotExist, true, 3));
+        assert_eq!(q.push(delete("/a", "\"c\"")), Pushed::Queued);
+        assert_eq!(q.len(), 1);
+        q.delete_ended(&p("/a"), DeleteEnd::Done);
+        assert!(q.entry_for(&p("/a")).unwrap().is_delete());
     }
 
     #[test]

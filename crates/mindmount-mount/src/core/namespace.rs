@@ -63,9 +63,14 @@ impl MountCore {
             self.inner.group_commit.hide_folder(&path);
             return Ok(());
         }
-        // Holding nothing: the sender needs the locks. A batch failing as a whole leaves its
-        // entries queued, and the check below finds them still on the server.
-        let _ = self.send_queue_and_wait().await;
+        // Holding nothing: the sender needs the locks. While entries below are sent again
+        // after a lost answer the server may still hold them: the wait's error is the answer
+        // (as for rename and unlink). Otherwise the check below finds what is left.
+        if let Err(errno) = self.send_queue_and_wait().await
+            && self.inner.group_commit.retrying_at_or_below(&path)
+        {
+            return Err(errno);
+        }
         let (known_now, _, has_local_entries) = self.folder_facts(&path);
         let known = known || known_now;
         if has_local_entries {
@@ -155,6 +160,11 @@ impl MountCore {
                     drop(_pass);
                     group.wait_for_in_flight().await;
                 }
+                // A save of it sent once is queued: its outcome is the delete's base.
+                Unlinked::AfterTheQueue => {
+                    drop(_pass);
+                    self.send_queue_and_wait().await?;
+                }
             }
         }
     }
@@ -176,9 +186,10 @@ impl MountCore {
             Some((_, Origin::LocalFolder)) => return Err(Errno::EISDIR),
             Some((inode, Origin::PendingCreate)) => {
                 // Only a queued save of it (or of the server file it replaced) is on its way.
-                let queued = group.queue_delete(path, Condition::MustNotExist, false, self);
-                if queued == DeleteQueued::InFlight {
-                    return Ok(Unlinked::InFlight);
+                let ino = Some(inode.ino());
+                let queued = group.queue_delete(path, ino, Condition::None, false, self);
+                if let Some(wait) = Unlinked::waits(&queued) {
+                    return Ok(wait);
                 }
                 self.leave_queue_after_unlink(inode).await;
                 if queued == DeleteQueued::Queued {
@@ -206,8 +217,10 @@ impl MountCore {
             None => meta.etag.clone(),
         };
         let condition = base.map_or(Condition::None, Condition::IfMatch);
-        if group.queue_delete(path, condition, true, self) == DeleteQueued::InFlight {
-            return Ok(Unlinked::InFlight);
+        let ino = known.as_ref().map(|(inode, _)| inode.ino());
+        let queued = group.queue_delete(path, ino, condition, true, self);
+        if let Some(wait) = Unlinked::waits(&queued) {
+            return Ok(wait);
         }
         if let Some((inode, _)) = &known {
             self.leave_queue_after_unlink(inode).await;
@@ -435,6 +448,19 @@ enum Unlinked {
     Done,
     /// The batch in flight carries the file: wait for it and start again.
     InFlight,
+    /// A save of the file sent once is queued: send the queue, wait, and start again.
+    AfterTheQueue,
+}
+
+impl Unlinked {
+    /// The wait a delete the queue did not take asks for.
+    fn waits(queued: &DeleteQueued) -> Option<Self> {
+        match queued {
+            DeleteQueued::InFlight => Some(Self::InFlight),
+            DeleteQueued::AfterTheQueue => Some(Self::AfterTheQueue),
+            DeleteQueued::Queued | DeleteQueued::Dropped | DeleteQueued::Nothing => None,
+        }
+    }
 }
 
 /// The guard `rename` took for `ino`, one of the inodes it locked.

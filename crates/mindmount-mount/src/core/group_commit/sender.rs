@@ -17,7 +17,7 @@ use mindmount_proto::types::EntryMeta;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio::time::Instant;
 
-use super::queue::Pushed;
+use super::queue::{DeleteEnd, Pushed};
 use super::{Condition, Entry, EntryKind, Queue};
 use crate::attr::Ino;
 use crate::buffer::{GroupSend, PendingUpload, WriteState};
@@ -32,6 +32,7 @@ use crate::remote::{Fresh, RemoteResult};
 const IF_NONE_MATCH_ANY: &str = "*";
 const DIRECT_SAVE_FAILED: &str =
     "the queued save, saved directly (too large for a batch, or a replay), failed";
+const DELETE_WITHOUT_BASE: &str = "a delete with no known base is never sent";
 const MISSING_RECORD: &str = "the batch answered a put without its record";
 const DISCARDED_AFTER_QUEUED_SAVE: &str =
     "unsaved changes discarded: the queued save did not save them and no handle is left";
@@ -138,6 +139,9 @@ pub(crate) enum DeleteQueued {
     /// The batch in flight carries this path: its result decides the delete's condition, so
     /// the caller waits for it (holding nothing) and starts again.
     InFlight,
+    /// A save of the path sent once (its answer lost) is queued: nothing was queued; the
+    /// caller sends the queue and waits (holding nothing), then starts again.
+    AfterTheQueue,
 }
 
 impl SenderState {
@@ -277,6 +281,7 @@ impl GroupCommit {
     pub fn queue_delete(
         &self,
         path: &FsPath,
+        ino: Option<Ino>,
         condition: Condition,
         on_server: bool,
         core: &MountCore,
@@ -295,7 +300,7 @@ impl GroupCommit {
             }
             let pushed = state.queue.push(Entry {
                 path: path.clone(),
-                kind: EntryKind::Delete,
+                kind: EntryKind::Delete { ino },
                 condition,
                 first_save: false,
                 key: uuid::Uuid::new_v4(),
@@ -309,6 +314,9 @@ impl GroupCommit {
             }
             pushed
         };
+        if pushed == Pushed::MustWait {
+            return DeleteQueued::AfterTheQueue;
+        }
         if pushed == Pushed::Dropped {
             // The room a dropped entry leaves may be what a save waits for.
             self.shared.room.notify_waiters();
@@ -471,7 +479,10 @@ impl GroupCommit {
                 .iter()
                 .any(|sent| sent.is_same_or_descendant_of(path))
         });
-        state.lost_in_a_row > 0 && (in_flight || state.queue.holds_at_or_below(path))
+        // An entry put back stays queued after a later batch was answered (a retry cut
+        // short by the nesting rule or a cap), when the run of losses already ended.
+        state.queue.sent_at_or_below(path)
+            || (state.lost_in_a_row > 0 && (in_flight || state.queue.holds_at_or_below(path)))
     }
 
     /// The sender stops for good (`shutdown` reported what it could not send): nothing more
@@ -547,7 +558,7 @@ impl GroupCommit {
                 paths: batch.iter().map(|(_, entry)| entry.path.clone()).collect(),
                 deletes: batch
                     .iter()
-                    .filter(|(_, entry)| entry.kind == EntryKind::Delete)
+                    .filter(|(_, entry)| entry.is_delete())
                     .map(|(_, entry)| entry.path.clone())
                     .collect(),
             });
@@ -600,8 +611,16 @@ impl GroupCommit {
         state.window_started.get_or_insert_with(Instant::now);
     }
 
-    fn after_delete(&self, path: &FsPath) {
-        self.shared.state.lock().unwrap().queue.after_delete(path);
+    /// A delete of `path` has its answer: the in-flight rule for a put queued behind it.
+    fn delete_ended(&self, path: &FsPath, end: DeleteEnd) {
+        let mut state = self.shared.state.lock().unwrap();
+        if end == DeleteEnd::Done {
+            state.queue.after_delete(path);
+        }
+        state.queue.delete_ended(path, end);
+        if !state.queue.is_empty() {
+            state.window_started.get_or_insert_with(Instant::now);
+        }
     }
 
     fn rebase_put(&self, path: &FsPath, etag: mindmount_proto::ids::ETag) {
@@ -739,7 +758,7 @@ impl MountCore {
         // inode order, like every holder of several (Concurrency model rule 2).
         entries.sort_by_key(|(_, entry)| match entry.kind {
             EntryKind::Put { ino } => Some(ino),
-            EntryKind::Delete => None,
+            EntryKind::Delete { .. } => None,
         });
         let mut items = Vec::with_capacity(entries.len());
         let mut direct = Vec::new();
@@ -750,7 +769,12 @@ impl MountCore {
                     Copied::Direct(left) => direct.push(left),
                     Copied::Nothing => {}
                 },
-                EntryKind::Delete => items.push(Item::Delete { seq, entry }),
+                // Only a delete merged into a put sent once could lack a base, and the queue
+                // refuses that merge (`Pushed::MustWait`): never sent unconditionally.
+                EntryKind::Delete { .. } if entry.condition == Condition::MustNotExist => {
+                    self.delete_failed(&entry, Errno::EIO, DELETE_WITHOUT_BASE);
+                }
+                EntryKind::Delete { .. } => items.push(Item::Delete { seq, entry }),
             }
         }
         for left in direct {
@@ -879,13 +903,18 @@ impl MountCore {
                 self.inner
                     .group_commit
                     .note_inline_limit(answer.inline_max_bytes);
+                let mut unknown = None;
                 for (item, result) in items.into_iter().zip(answer.items) {
                     match item {
                         Item::Put(put) => self.apply_put(*put, result).await,
-                        Item::Delete { entry, .. } => self.apply_delete(&entry.path, result),
+                        Item::Delete { seq, entry } => {
+                            unknown = self.apply_delete(seq, entry, result).or(unknown);
+                        }
                     }
                 }
-                BatchEnd::Answered
+                // A delete put back with its key is sent again after the retry delay, and its
+                // waiters get the error, as after a lost answer.
+                unknown.map_or(BatchEnd::Answered, BatchEnd::Lost)
             }
             // An answer that breaks the protocol says nothing of what the server applied.
             Ok(answer) => {
@@ -906,7 +935,7 @@ impl MountCore {
                         match item {
                             Item::Put(put) => self.apply_refused(*put, &refused).await,
                             Item::Delete { entry, .. } => {
-                                self.delete_failed(&entry.path, refused.errno, &refused.detail)
+                                self.delete_failed(&entry, refused.errno, &refused.detail)
                             }
                         }
                     }
@@ -948,15 +977,32 @@ impl MountCore {
     /// Applies a delete's result (spec "The queue in the mount's view"). Done (or the file
     /// already gone): the server agrees with what this mount showed; the records of the path
     /// and the folders above, which may have vanished with it, go. A put queued for the path
-    /// meanwhile finds nothing there (the in-flight rule). Failed: the file shows again.
-    fn apply_delete(&self, path: &FsPath, result: RemoteResult<Option<Fresh<EntryMeta>>>) {
+    /// meanwhile finds nothing there (the in-flight rule). Outcome unknown (its own `5xx`):
+    /// back in the queue with its key, as a put keeps its key; returns that error. Failed:
+    /// the file shows again.
+    fn apply_delete(
+        &self,
+        seq: u64,
+        entry: Entry,
+        result: RemoteResult<Option<Fresh<EntryMeta>>>,
+    ) -> Option<Errno> {
+        let path = &entry.path;
         match result {
             Ok(_) => {}
             Err(error) if is_not_found(&error) => {}
+            Err(error) if outcome_unknown(&error) => {
+                let group = &self.inner.group_commit;
+                let errno = errno_for(&error, Op::Delete);
+                if group.first_loss() {
+                    self.log_failure(Op::Delete, path, errno, &error.to_string());
+                }
+                group.put_back(seq, entry);
+                return Some(errno);
+            }
             Err(error) => {
                 let errno = errno_for(&error, Op::Delete);
-                self.delete_failed(path, errno, &error.to_string());
-                return;
+                self.delete_failed(&entry, errno, &error.to_string());
+                return None;
             }
         }
         {
@@ -966,22 +1012,30 @@ impl MountCore {
             meta.own_change_above(path, at);
         }
         self.inner.prefetcher.invalidate(path);
-        self.inner.group_commit.after_delete(path);
+        self.inner.group_commit.delete_ended(path, DeleteEnd::Done);
+        None
     }
 
     /// Spec "Failures of one item": a failed delete gets a line, and the mount never claims
     /// it happened: the hide ends with the delete leaving the batch, the path's record goes
     /// so the server's file shows again, and so do the folders above it that a local `rmdir`
-    /// hid, forgotten or noted as emptied.
-    fn delete_failed(&self, path: &FsPath, errno: Errno, detail: &str) {
+    /// hid, forgotten or noted as emptied. The error is kept for the handles still open on
+    /// the unlinked file. A put waiting behind the delete takes its base.
+    fn delete_failed(&self, entry: &Entry, errno: Errno, detail: &str) {
+        let path = &entry.path;
         self.inner
             .errors
             .record(LoggedOp::Request(Op::Delete), path, errno, detail);
+        if let EntryKind::Delete { ino: Some(ino) } = entry.kind {
+            self.keep_save_error(ino, errno);
+        }
         self.inner.meta.lock().invalidate(path);
         self.inner.inodes.lock().forget_emptied_up_to(path);
         self.inner.listings.forget_above(path);
         self.inner.group_commit.show_folders_above(path);
         self.inner.prefetcher.invalidate(path);
+        let end = DeleteEnd::Failed(entry.condition.clone());
+        self.inner.group_commit.delete_ended(path, end);
     }
 
     /// Spec "A whole batch refused": the item fails, with a line naming the refusal, and is
@@ -1125,12 +1179,12 @@ impl MountCore {
     }
 }
 
-/// A delete's condition: its base, or none for a file whose first save's answer was lost
-/// (its version is not known; the item asks to delete whatever that save made).
+/// A delete conditional on its base (none when the record named no version).
 fn batch_delete(entry: &Entry) -> BatchItem {
     let if_match = match &entry.condition {
         Condition::IfMatch(etag) => Some(etag.clone()),
-        Condition::None | Condition::MustNotExist => None,
+        Condition::None => None,
+        Condition::MustNotExist => unreachable!("never sent: see `send_next_batch`"),
     };
     BatchItem::Delete(BatchDelete {
         path: entry.path.clone(),
@@ -1182,6 +1236,71 @@ fn is_too_large(error: &ClientError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::offline_core;
+    use mindmount_testkit::p;
+
+    fn delete_entry(path: &str) -> Entry {
+        Entry {
+            path: p(path),
+            kind: EntryKind::Delete { ino: None },
+            condition: Condition::IfMatch(mindmount_proto::ids::ETag::from("\"b\"")),
+            first_save: false,
+            key: uuid::Uuid::new_v4(),
+            body_len: 0,
+            sent: false,
+        }
+    }
+
+    /// Review fix: an entry put back after a lost answer is still queued after a later batch
+    /// was answered (the retry was cut short by the nesting rule or a cap): a rename or
+    /// unlink at or above it still waits for it.
+    #[test]
+    fn a_sent_entry_still_queued_blocks_unlink_after_the_run_of_losses_ended() {
+        let group = GroupCommit::default();
+        {
+            let mut state = group.shared.state.lock().unwrap();
+            state.queue.push(Entry {
+                kind: EntryKind::Put { ino: Ino(7) },
+                condition: Condition::MustNotExist,
+                first_save: true,
+                ..delete_entry("/d/a")
+            });
+            let (seq, entry) = state.queue.take_batch().remove(0);
+            state.queue.put_back(seq, entry);
+            state.lost_in_a_row = 0;
+        }
+        assert!(group.retrying_at_or_below(&p("/d")));
+        assert!(group.retrying_at_or_below(&p("/d/a")));
+        assert!(!group.retrying_at_or_below(&p("/e")));
+    }
+
+    /// Review fix: a delete answered with a `5xx` of its own follows the put rule: outcome
+    /// unknown, back in the queue with its key.
+    #[tokio::test]
+    async fn a_delete_answered_with_a_5xx_goes_back_with_its_key() {
+        let cache = tempfile::tempdir().unwrap();
+        let core = offline_core(&cache);
+        let group = &core.inner.group_commit;
+        let entry = delete_entry("/f");
+        group.shared.state.lock().unwrap().queue.push(entry.clone());
+        let (seq, taken) = group.take_batch().remove(0);
+        let unavailable = ClientError::Api {
+            status: 503,
+            error: None,
+            unrecognized: None,
+        };
+        assert_eq!(
+            core.apply_delete(seq, taken, Err(unavailable)),
+            Some(Errno::EIO)
+        );
+        let (back, hidden) = {
+            let state = group.shared.state.lock().unwrap();
+            let back = state.queue.entry_for(&p("/f")).cloned();
+            (back, state.queue.hides(&p("/f")))
+        };
+        let back = back.expect("put back");
+        assert_eq!((back.key, back.sent, hidden), (entry.key, true, true));
+    }
 
     #[test]
     fn the_retry_delay_doubles_up_to_its_cap() {
