@@ -3,10 +3,11 @@
 # in a throwaway stack (Postgres, RustFS or a real bucket, the server, one mount, a runner)
 # behind one toxiproxy. Nothing is mounted on the host; the stack is always torn down.
 # Usage (from anywhere; Linux host with bash, docker and flock):
-#   docker/mount-bench/run.sh [--smoke] [--profile NAME]
+#   docker/mount-bench/run.sh [--smoke] [--profile NAME] [--versioned]
 #   docker/mount-bench/run.sh compare BEFORE_DIR AFTER_DIR   two run folders, side by side
 # --smoke: the small fixtures. --profile NAME: after the local-disk passes, measure only that
 # benchmark profile (one of `node suite/steps.mjs --profiles`, or real-s3, which needs BENCH_S3_BUCKET).
+# --versioned: turns history on (30 days) in the measured folder, to time the suite with file history.
 # Exit 0 when every expected step ran and succeeded; 1 when a step
 # failed, was skipped or is missing (the report is still written), or the set-up failed; 2: usage.
 # Output: target/bench/<UTC time>/ (steps.jsonl, header.json, results.json, report.md, the logs).
@@ -45,6 +46,9 @@ READY_URL=http://mindmount:7070/ready
 READY_LIMIT_SECONDS=120
 READY_BACKOFF_CAP_MS=2000
 REQUEST_POLL_SECONDS=1
+# --versioned: the anchor route of the measured folder, open mode (no headers: root), from the runner.
+ANCHORS_URL=http://mindmount:7070/v1/anchors
+HISTORY_WINDOW_DAYS=30
 LOCAL_PASSES=3
 # What the steps read in the runner, read once before each place's suite (warm_fixtures); /tmp
 # holds node's compile cache, which npm turns on.
@@ -71,6 +75,7 @@ server_blobs=""
 real_s3_prefix=""
 started_utc=""
 smoke=false
+versioned=false
 # The profiles this run measures, comma-separated; set by main, recorded in the header.
 measured_profiles=""
 # The benchmark profile being measured, empty before the first; names the saved logs.
@@ -83,7 +88,7 @@ real_s3_used=false
 
 fail() { echo "run.sh: $*" >&2; exit 1; }
 usage() {
-  echo "usage: docker/mount-bench/run.sh [--smoke] [--profile NAME] | compare BEFORE_DIR AFTER_DIR" >&2
+  echo "usage: docker/mount-bench/run.sh [--smoke] [--profile NAME] [--versioned] | compare BEFORE_DIR AFTER_DIR" >&2
   exit 2
 }
 
@@ -248,6 +253,25 @@ wait_until_ready() {
     }' "$READY_URL" "$READY_LIMIT_SECONDS" "$READY_BACKOFF_CAP_MS"
 }
 
+# turn_history_on PROFILE: history on, with the window, for the profile's folder; the set-up fails
+# on any answer but 2xx.
+turn_history_on() {
+  local profile=$1
+  echo "== history on ($HISTORY_WINDOW_DAYS days) in /$profile"
+  # shellcheck disable=SC2016  # JavaScript template strings
+  runner node --input-type=module -e '
+    const [url, path, windowDays] = process.argv.slice(1);
+    const response = await fetch(url, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path, history: "on", window_days: Number(windowDays) }),
+    });
+    if (!response.ok) {
+      console.error(`PUT ${url} for ${path} answered ${response.status}: ${await response.text()}`);
+      process.exit(1);
+    }' "$ANCHORS_URL" "/$profile" "$HISTORY_WINDOW_DAYS" || fail "cannot turn history on in /$profile"
+}
+
 # recreate_mount REASON: a fresh mount container, empty kernel caches and content cache.
 recreate_mount() {
   save_mount_logs
@@ -327,6 +351,7 @@ measure_profile() {
   echo "== benchmark profile: $profile"
   current_profile=$profile
   reset_database
+  ! $versioned || turn_history_on "$profile"
   toxics=$(runner node "$SUITE/toxics.mjs" "$TOXICS_URL" "$profile")
   toxics_json+="${toxics_json:+,}\"$profile\":$toxics"
   recreate_mount "from the start"
@@ -369,6 +394,7 @@ write_header() {
     HEADER_DIRTY="$dirty" \
     HEADER_STARTED_UTC="$started_utc" \
     HEADER_SMOKE="$smoke" \
+    HEADER_VERSIONED="$versioned" \
     HEADER_PROFILES="$measured_profiles" \
     HEADER_INSTANCE_TYPE="${instance_type:-unknown}" \
     HEADER_CPU_MODEL="$cpu_model" \
@@ -410,6 +436,7 @@ main() {
   while (($# > 0)); do
     case $1 in
       --smoke) smoke=true; prepare_args=(--smoke); shift ;;
+      --versioned) versioned=true; shift ;;
       --profile)
         (($# >= 2)) || usage
         only_profile=$2

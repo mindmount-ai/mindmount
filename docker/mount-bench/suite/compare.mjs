@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { REAL_S3 } from "./steps.mjs";
+import { historyLine } from "./report.mjs";
 
 const USAGE_EXIT = 2;
 // The commit, the dirty flag, the start time and the real-S3 prefix differ between any two runs.
@@ -79,6 +80,7 @@ function profileTable(profile, beforeEntries, afterEntries) {
 
 export function renderComparison(before, after) {
   const lines = ["# Mount benchmark: before and after", ""];
+  lines.push(`Before: ${historyLine(before.header ?? {}).slice(2)}`, `After: ${historyLine(after.header ?? {}).slice(2)}`, "");
   const differences = headerDifferences(before.header ?? {}, after.header ?? {});
   if (differences.length) lines.push("Header differences:", "", ...differences, "");
   const beforeProfiles = Object.keys(before.profiles ?? {});

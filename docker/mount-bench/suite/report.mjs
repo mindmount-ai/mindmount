@@ -40,6 +40,7 @@ const REQUIRED_HEADER_VARIABLES = [
   "HEADER_DIRTY",
   "HEADER_STARTED_UTC",
   "HEADER_SMOKE",
+  "HEADER_VERSIONED",
   "HEADER_PROFILES",
   "HEADER_INSTANCE_TYPE",
   "HEADER_OS",
@@ -68,6 +69,7 @@ export function buildHeader(env, osInfo = os) {
     dirty: env.HEADER_DIRTY === "true",
     started_utc: env.HEADER_STARTED_UTC,
     smoke: env.HEADER_SMOKE === "true",
+    versioned: env.HEADER_VERSIONED === "true",
     profiles_measured: env.HEADER_PROFILES.split(",").filter((name) => name !== ""),
     machine: {
       instance_type: env.HEADER_INSTANCE_TYPE,
@@ -208,6 +210,12 @@ const routeTotals = (routes) =>
 
 const NOT_SETTLED_MARK = " (not settled)";
 
+// The history line of the report header; compare prints it for both runs. A run before the switch
+// existed has no field and was not versioned.
+export const HISTORY_WINDOW_DAYS = 30;
+export const historyLine = (header) =>
+  `- History: ${header.versioned ? `on (${HISTORY_WINDOW_DAYS} days) in the measured folder` : "off"}`;
+
 function headerList(header) {
   const machine = header.machine;
   const fixtures = header.fixtures;
@@ -225,6 +233,7 @@ function headerList(header) {
     `- Commit: ${header.commit}${header.dirty ? " (with uncommitted changes)" : ""}`,
     `- Started: ${header.started_utc}`,
     `- Fixtures set: ${header.smoke ? "smoke" : "full"}`,
+    historyLine(header),
     `- Machine: ${machine.instance_type}, ${machine.cpu_model ?? "unknown CPU"}, ${machine.vcpus} vCPU, ${machine.ram_gb} GB RAM`,
     `- OS: ${header.os}, kernel ${header.kernel}`,
     `- Postgres: ${Object.entries(header.postgres).map(([key, value]) => `${key} = ${value}`).join(", ")}`,
