@@ -1,7 +1,7 @@
 //! Who sees history (spec 7): the version list follows a file through its renames, and all
-//! of a file's history shows to whoever can read the file now (a deleted file: the folder it
-//! was in last), wherever each version was written; the carrier recorded when a version was
-//! written is never checked. The change log keeps its own rule (recorded and current
+//! of a file's history shows to whoever can read the file now, wherever each version was
+//! written. A deleted file's shows by the carrier recorded on its delete change while that
+//! carrier exists, and to admins only once it is gone. The change log keeps its own rule (recorded and current
 //! carrier). Token `paths` fence every path shown, for admins too.
 
 use mindmount_proto::api::{ChangesResponse, MoveRequest, VersionsResponse};
@@ -17,6 +17,7 @@ use super::policy::history_on;
 use super::write::{delete, seed};
 use super::{historian, invariant};
 use crate::common::{ADMIN_SCOPES, Actor, TestApp, assert_refused, p};
+use crate::folders::delete_folder;
 
 async fn versions_query(actor: &Actor<'_>, query: &[(&str, String)]) -> reqwest::Response {
     actor
@@ -232,7 +233,7 @@ async fn a_version_written_under_a_hidden_carrier_shows_after_the_file_moves_to_
 }
 
 #[tokio::test]
-async fn a_deleted_file_follows_the_folder_it_was_in_last() {
+async fn a_deleted_file_follows_the_carrier_recorded_on_its_delete() {
     let app = TestApp::spawn().await;
     history_on(&app, "/docs", 30).await;
     restrict(&app, "/docs/team", "bob").await;
@@ -267,6 +268,34 @@ async fn a_deleted_file_follows_the_folder_it_was_in_last() {
         ],
         "every version shows, the one written in the hidden folder too"
     );
+}
+
+#[tokio::test]
+async fn a_restricted_folder_deleted_with_its_files_hides_them_from_all_but_admins() {
+    let app = TestApp::spawn().await;
+    history_on(&app, "/docs", 30).await;
+    restrict(&app, "/docs/team", "bob").await;
+    let hidden = node_id_of(&app, "/docs/team/plan.md").await;
+    let open = node_id_of(&app, "/docs/pub/note.md").await;
+    let removed = delete_folder(app.root(), "/docs/team").await;
+    assert_eq!(removed.status(), 200, "{}", removed.text().await.unwrap());
+    invariant::check(&app, None).await;
+    delete(&app, "/docs/pub/note.md").await;
+
+    for reader in ["alice", "bob"] {
+        assert_refused(
+            versions_query(&historian(&app, reader), &by_node(hidden)).await,
+            404,
+            ErrorCode::NotFound,
+        )
+        .await;
+        let list = versions(&historian(&app, reader), &by_node(open)).await;
+        assert_eq!(kinds(&list), [VersionKind::Delete, VersionKind::Create]);
+    }
+    let admin = versions(&app.root(), &by_node(hidden)).await;
+    assert_eq!(kinds(&admin), [VersionKind::Delete, VersionKind::Create]);
+    let admin = versions(&app.root(), &by_node(open)).await;
+    assert_eq!(kinds(&admin), [VersionKind::Delete, VersionKind::Create]);
 }
 
 #[tokio::test]

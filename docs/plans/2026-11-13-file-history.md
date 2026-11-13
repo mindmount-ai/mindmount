@@ -688,7 +688,8 @@ callers `fs:history`.
   for Task 11); `check_view_period(conn, tenant, folder, n) -> AppResult<()>` (spec 8 refusals,
   after the access check, naming the folder only when readable). `visibility` is Task 8's
   `file_visibility` (per file, not per version path): an `?at=` read by path checks the file
-  that answers there, by its current path or, if deleted, its last folder, never the old path.
+  that answers there, by its current access (a deleted file: the carrier recorded on its
+  delete change, admins only once it is gone), never the old path.
 - Produces: `versions::read_content(state, conn, tenant, version: &VersionRow) -> AppResult<ContentSource>`
   (the version's own inline bytes or key, reusing `api/files.rs` `ContentSource`).
 

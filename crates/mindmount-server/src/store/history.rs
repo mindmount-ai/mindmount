@@ -4,7 +4,7 @@ use mindmount_proto::ids::{CarrierId, ChangeId, NodeId, OperationId};
 use mindmount_proto::path::FsPath;
 use mindmount_proto::types::VersionKind;
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -252,24 +252,17 @@ fn conceal_link_target(caller: &Caller, context: &mut Option<Value>) -> AppResul
 pub const LIVE_CARRIERS_SQL: &str =
     "SELECT id, acl_node_id FROM nodes WHERE tenant_id = $1 AND id = ANY($2)";
 
-/// For each node among `$2`, the folder its newest version was in: where a deleted file
-/// was last.
-pub const LAST_FOLDERS_SQL: &str = r#"
-SELECT DISTINCT ON (node_id) node_id, parent_path
-FROM versions
-WHERE tenant_id = $1 AND node_id = ANY($2)
-ORDER BY node_id, change_id DESC
-"#;
-
-/// The current carrier of each path: the carrier of the deepest node that exists on its
-/// chain. `$2`, `$3` and `$4` are each path repeated once per step of its chain, the step,
-/// and its depth; Rust computes them, since under row-level security an index condition must
-/// compare against a parameter, never an expression on a column.
-pub const PATH_CARRIERS_SQL: &str = r#"
-SELECT DISTINCT ON (u.path) u.path, n.acl_node_id
-FROM unnest($2::text[], $3::text[], $4::int4[]) AS u(path, step, depth)
-JOIN nodes n ON n.tenant_id = $1 AND n.path = u.step
-ORDER BY u.path, u.depth DESC
+/// For each node among `$2`, the carrier recorded on its newest `delete` change, and whether
+/// that carrier's node still exists: who may see a deleted file's history.
+pub const DELETE_CARRIERS_SQL: &str = r#"
+SELECT u.id, d.acl_node_id,
+       EXISTS (SELECT 1 FROM nodes n WHERE n.tenant_id = $1 AND n.id = d.acl_node_id) AS exists
+FROM unnest($2::uuid[]) AS u(id)
+CROSS JOIN LATERAL (
+    SELECT c.acl_node_id FROM changes c
+    WHERE c.tenant_id = $1 AND c.node_id = u.id AND c.op = 'delete'
+    ORDER BY c.id DESC LIMIT 1
+) d
 "#;
 
 /// The paths a file's versions were written at, for the token's `paths`.
@@ -291,37 +284,27 @@ ORDER BY v.change_id DESC
 LIMIT $5
 "#;
 
-/// The files among a set whose history the caller may see (spec 7, owner 2026-11-13): a file's
-/// history follows the file's current access, as in Google Drive. Every version of a live
-/// file shows to whoever can read the file now, wherever the version was written; a deleted
-/// file's to whoever can read the folder it was in last. The carrier recorded when a version
-/// was written is never checked.
+/// The files among a set whose history the caller may see (spec 7). A live file's history
+/// follows the file's current access (owner, 2026-11-13), as in Google Drive: every version
+/// shows to whoever can read the file now, wherever it was written. A deleted file's follows
+/// the carrier recorded on its delete change while that carrier's node exists; once it is
+/// gone, only admins see it (team lead, 2026-11-13): a restricted folder deleted with its
+/// files does not hand their past to the readers of its parent. This is the one place that
+/// decides it.
 #[derive(Debug, Clone, Default)]
 pub struct VisibleFiles {
-    /// Sorted, for `allows`.
-    node_ids: Vec<NodeId>,
+    node_ids: HashSet<NodeId>,
 }
 
 impl VisibleFiles {
-    fn new(mut node_ids: Vec<NodeId>) -> Self {
-        node_ids.sort_unstable();
-        node_ids.dedup();
-        Self { node_ids }
-    }
-
-    /// The bind value of a `node_id = ANY($n)` filter.
-    pub fn node_ids(&self) -> &[NodeId] {
-        &self.node_ids
-    }
-
     pub fn allows(&self, node_id: NodeId) -> bool {
-        self.node_ids.binary_search(&node_id).is_ok()
+        self.node_ids.contains(&node_id)
     }
 }
 
 /// `node_ids` filtered to the files whose history the caller may see (`VisibleFiles`). A node
-/// with neither a live row nor a version is left out, whoever asks. The token's `paths` are
-/// the caller's to apply to the paths an answer shows.
+/// with neither a live row nor a delete change is left out, whoever asks. The token's `paths`
+/// are the caller's to apply to the paths an answer shows.
 pub async fn file_visibility(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -337,70 +320,35 @@ pub async fn file_visibility(
         .fetch_all(&mut *conn)
         .await
         .db("live_carriers")?;
+    let live_ids: HashSet<NodeId> = live.iter().map(|(id, _)| *id).collect();
     let deleted: Vec<NodeId> = node_ids
         .iter()
         .copied()
-        .filter(|id| !live.iter().any(|(live_id, _)| live_id == id))
+        .filter(|id| !live_ids.contains(id))
         .collect();
-    let last_folders: Vec<(NodeId, FsPath)> = if deleted.is_empty() {
+    let recorded: Vec<(NodeId, CarrierId, bool)> = if deleted.is_empty() {
         Vec::new()
     } else {
-        sqlx::query_as(LAST_FOLDERS_SQL)
+        sqlx::query_as(DELETE_CARRIERS_SQL)
             .bind(tenant)
             .bind(&deleted)
             .fetch_all(&mut *conn)
             .await
-            .db("last_folders")?
+            .db("delete_carriers")?
     };
-    let folders: Vec<&FsPath> = last_folders.iter().map(|(_, folder)| folder).collect();
-    let folder_carriers = path_carriers(conn, tenant, &folders).await?;
-
-    let mut visible: Vec<NodeId> = live
+    let admin = matches!(readable, Readable::All);
+    let mut visible: HashSet<NodeId> = live
         .into_iter()
         .filter(|(_, carrier)| readable.allows(*carrier))
         .map(|(id, _)| id)
         .collect();
     visible.extend(
-        last_folders
-            .iter()
-            .filter(|(_, folder)| {
-                folder_carriers
-                    .get(folder.as_str())
-                    .is_some_and(|carrier| readable.allows(*carrier))
-            })
-            .map(|(id, _)| *id),
+        recorded
+            .into_iter()
+            .filter(|(_, carrier, exists)| admin || (*exists && readable.allows(*carrier)))
+            .map(|(id, _, _)| id),
     );
-    Ok(VisibleFiles::new(visible))
-}
-
-/// The current carrier of each of `paths` (`PATH_CARRIERS_SQL`), keyed by path.
-async fn path_carriers(
-    conn: &mut PgConnection,
-    tenant: TenantId,
-    paths: &[&FsPath],
-) -> AppResult<HashMap<String, CarrierId>> {
-    if paths.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let mut owners = Vec::new();
-    let mut steps = Vec::new();
-    let mut depths = Vec::new();
-    for path in paths {
-        for (depth, step) in path.ancestors_and_self().iter().enumerate() {
-            owners.push(path.as_str());
-            steps.push(step.as_str().to_owned());
-            depths.push(i32::try_from(depth).unwrap_or(i32::MAX));
-        }
-    }
-    let carriers: Vec<(String, CarrierId)> = sqlx::query_as(PATH_CARRIERS_SQL)
-        .bind(tenant)
-        .bind(&owners)
-        .bind(&steps)
-        .bind(&depths)
-        .fetch_all(&mut *conn)
-        .await
-        .db("path_carriers")?;
-    Ok(carriers.into_iter().collect())
+    Ok(VisibleFiles { node_ids: visible })
 }
 
 /// Whose versions `GET /v1/versions` lists.

@@ -101,9 +101,11 @@ comment lists each with its implications and reversibility.
    has no `overwrite`.
 10. **A file's history follows the file's current access** (owner, 2026-11-13; issue #49,
     question on who sees old content). Every version of a file is shown to whoever may read
-    the file now, wherever the version was written; a deleted file's versions to whoever may
-    read the folder it was in last. The carrier recorded when a version was written is not
-    checked. The owner's reason: the usual model, as in Google Drive: whoever has access to a
+    the file now, wherever the version was written. The carrier recorded when a version was
+    written is not checked. On top of the owner's rule (team lead, 2026-11-13): a deleted
+    file's versions show to whoever may read the carrier recorded on its delete change, while
+    that carrier's node exists; once it is gone, only admins see them, so a restricted folder
+    deleted with its files does not hand their past to the readers of its parent. The owner's reason: the usual model, as in Google Drive: whoever has access to a
     document now sees its history. So a version written under a hidden folder becomes visible
     when the file moves to a readable folder, and a file moved under a restricted folder hides
     all its versions, those written at an open path too. `GET /v1/changes` is the audit log,
@@ -569,16 +571,20 @@ rows; they hold no content).
   `fs:admin`.
 - **Path ACLs on top** (owner, 2026-11-13; decision 10). A file's history is shown when the
   caller can read the file's **current access**: for a live file, the carrier of its current
-  path (its own node's carrier); for a deleted file, the current carrier of the folder it was
-  in last (the parent of its newest version's path; the deepest existing node on that
-  folder's chain). Every version of a visible file shows, wherever it was written; every
+  path (its own node's carrier); for a deleted file (team lead, 2026-11-13, on top of the
+  owner's rule), the carrier recorded on its delete change while that carrier's node exists,
+  and admins only once it is gone. `store::history::file_visibility` is the one place that
+  decides it. Every version of a visible file shows, wherever it was written; every
   version of a hidden file is left out. The carrier recorded on a version's start change is
-  not checked. A read by path at a moment (`?at=`) checks the file that answers there: its
-  current path, or its last folder if it was deleted, not the old path. A folder in a
-  point-in-time view is shown when the caller can read the current carrier of its path. In
-  `list?at=` and the version list the filter runs in the query (by node, against the
-  caller's readable carriers, as `store/history.rs` binds `readable.sql_filter()`), so a page
-  never comes back short because of a filter after the query. A file restore also checks this
+  not checked. A read by path at a moment (`?at=`) checks the file that answers there (its
+  current access as above), not the old path. A folder in a
+  point-in-time view is shown when the caller can read the current carrier of its path.
+  `list?at=` keeps its pages full without collecting every candidate: the page query joins
+  `nodes` and filters live files by their carrier in SQL; the deleted files of each scanned
+  batch go through `file_visibility` in Rust; the server scans further batches until the page
+  is full or a scan cap (a multiple of the page size) is reached, and then answers with
+  `next_cursor` set, so a short page means "more may follow", never "done". The version list
+  checks one file, so it filters nothing per row. A file restore also checks this
   access on the source. Not found and forbidden both answer `not_found`. Token `paths` apply
   to every path a history answer shows, for admins too: a version at a path outside them is
   left out, and a requested path outside them keeps its `403 forbidden`.
